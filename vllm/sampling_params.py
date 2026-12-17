@@ -464,6 +464,9 @@ class SamplingParams(
     token IDs during decoding instead of sampling randomly. Real logprobs are
     still computed. Conflict checking is performed at the engine level."""
 
+    return_activation_scores: bool = False
+    """Whether to return activation monitor scores for each generated token."""
+
     @staticmethod
     def from_optional(
         n: int | None = 1,
@@ -503,6 +506,7 @@ class SamplingParams(
         routed_experts_prompt_start: int = 0,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
+        return_activation_scores: bool = False,
     ) -> "SamplingParams":
         if logit_bias is not None:
             # Fast path uses a dict comprehension; on failure we iterate once
@@ -570,6 +574,7 @@ class SamplingParams(
             repetition_detection=repetition_detection,
             routed_experts_prompt_start=routed_experts_prompt_start,
             trace_decode_token_ids=trace_decode_token_ids,
+            return_activation_scores=return_activation_scores,
         )
 
     def __post_init__(self) -> None:

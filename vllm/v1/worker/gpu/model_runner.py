@@ -110,6 +110,10 @@ from vllm.v1.worker.extensible_kv_cache import (
     kv_cache_export_handle_types,
 )
 from vllm.v1.worker.gpu import pcp_manager as pcp
+from vllm.v1.worker.gpu.activation_monitor import (
+    ActivationMonitorRunner,
+    set_activation_monitor_aux_layers,
+)
 from vllm.v1.worker.gpu.async_utils import (
     AsyncOutput,
     AsyncPoolingOutput,
@@ -325,6 +329,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Speculative decoding.
         self.speculator = None
         self.use_aux_hidden_state_outputs = False
+        self.activation_monitor: ActivationMonitorRunner | None = None
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
                 self.speculator = init_speculator(
@@ -447,13 +452,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.model, self.vllm_config, self.device
                 )
 
-            if self.use_aux_hidden_state_outputs:
+            if self.vllm_config.activation_monitor_config is not None:
+                self.use_aux_hidden_state_outputs = True
+                if self.is_last_pp_rank:
+                    self.activation_monitor = ActivationMonitorRunner(
+                        self.model, self.vllm_config, self.device
+                    )
+                else:
+                    # Non-last PP ranks only capture and relay aux layers.
+                    set_activation_monitor_aux_layers(self.model, self.vllm_config)
+            elif self.use_aux_hidden_state_outputs:
                 assert self.speculative_config is not None
                 set_eagle3_aux_hidden_state_layers(
                     self.model, self.speculative_config, self.use_pp
                 )
-                if self.pp_handler is not None:
-                    self.pp_handler.configure_aux_hidden_state_relay(self.model)
+            if self.use_aux_hidden_state_outputs and self.pp_handler is not None:
+                self.pp_handler.configure_aux_hidden_state_relay(self.model)
             if isinstance(self.speculator, DraftModelSpeculator):
                 with self.draft_context(), self.jit_warmup_registry.activate():
                     self.speculator.load_model(self.model)
@@ -1095,6 +1109,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
+            # Slice aux states for aux drafters; pass None to non-aux ones (MTP/EAGLE1).
+            if (am := self.activation_monitor) is not None:
+                aux_hidden_states = am.drafter_aux_hidden_states(aux_hidden_states)
             with self.draft_context():
                 self.speculator.propose(
                     input_batch=input_batch,
@@ -1333,6 +1350,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
         self.draft_tokens_handler.discard(req_id)
+        if self.activation_monitor is not None:
+            self.activation_monitor.remove_request(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
@@ -1422,6 +1441,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 req_index, new_req_data.block_ids, overwrite=True
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
+            if self.activation_monitor is not None:
+                self.activation_monitor.add_request(req_id, sampling_params)
 
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
                 assert self.sampler is not None
@@ -2430,6 +2451,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        activation_scores = None
+        if (am := self.activation_monitor) is not None:
+            activation_scores = am.score(aux_hidden_states, input_batch)
+            # Slice aux states for aux drafters; pass None to non-aux ones (MTP/EAGLE1).
+            aux_hidden_states = am.drafter_aux_hidden_states(aux_hidden_states)
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2485,6 +2511,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            activation_scores=activation_scores,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

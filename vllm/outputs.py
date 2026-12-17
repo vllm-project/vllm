@@ -100,6 +100,7 @@ class CompletionOutput:
     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
     weight_versions: list[WeightVersionSpan] | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    activation_scores: np.ndarray | None = None
 
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -236,6 +237,11 @@ class RequestOutput:
                                 completion.sampling_mask = SamplingMask([])
                             completion.sampling_mask.token_ids.extend(
                                 next_completion.sampling_mask.token_ids
+                            )
+                        if (s := next_completion.activation_scores) is not None:
+                            prev = completion.activation_scores
+                            completion.activation_scores = (
+                                s if prev is None else np.concatenate([prev, s])
                             )
                         if next_completion.spec_decode_metrics is not None:
                             completion.spec_decode_metrics = (

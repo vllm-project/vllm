@@ -26,6 +26,7 @@ from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
 
+from .activation_monitor import ActivationMonitorConfig
 from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
 from .cache import QUANTIZED_MAMBA_SSM_DTYPES, CacheConfig
@@ -541,6 +542,8 @@ class VllmConfig:
     """The configurations for custom encoder cache manager."""
     reasoning_config: ReasoningConfig | None = None
     """The configurations for reasoning model."""
+    activation_monitor_config: ActivationMonitorConfig | None = None
+    """Probe that scores the residual stream of every sampled token."""
     # some opaque config, only used to provide additional information
     # for the hash computation, mainly used for testing, debugging or out of
     # tree config registration.
@@ -625,6 +628,8 @@ class VllmConfig:
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
         }
+        if am := self.activation_monitor_config:
+            factors["activation_monitor"] = am.compile_factors()
         if include_version:
             from vllm import __version__
 
@@ -2582,6 +2587,25 @@ class VllmConfig:
                 "that produces KV (kv_producer or kv_both)."
             )
         self._verify_aux_output_compatibility()
+        if am := self.activation_monitor_config:
+            mc, sc = self.model_config, self.speculative_config
+            if not current_platform.is_cuda_alike():
+                raise NotImplementedError("Activation monitors require CUDA or ROCm")
+            if self.cache_config.kv_sharing_fast_prefill:
+                # Fast prefill skips layers on prompt tokens, breaking tap parity.
+                raise NotImplementedError(
+                    "Activation monitors do not support kv_sharing_fast_prefill"
+                )
+            if sc is not None and sc.enable_adaptive_verification:
+                # Adaptive verification compacts logits without updating cu_num_logits.
+                raise NotImplementedError(
+                    "Activation monitors do not support enable_adaptive_verification"
+                )
+            if mc is not None:
+                # Drafter VllmConfigs use draft_model_config; monitors tap the target.
+                am.verify_with_model_config(
+                    sc.target_model_config if sc and mc is sc.draft_model_config else mc
+                )
 
         # Hybrid KV cache manager (HMA) runtime rules:
         # - Explicit enable (--enable-hybrid-kv-cache-manager): error if runtime

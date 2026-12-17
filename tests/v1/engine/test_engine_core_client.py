@@ -1561,7 +1561,9 @@ def test_engine_core_proc_instantiation_cuda_empty(monkeypatch: pytest.MonkeyPat
         engine_core_proc.shutdown()
 
 
-def _ready_response_with_weight_transfer(weight_transfer_config):
+def _ready_response_with_weight_transfer(
+    weight_transfer_config, activation_monitor_config=None
+):
     """Build a ready response against a mock executor."""
     from vllm.v1.engine.core import EngineCoreProc
 
@@ -1572,6 +1574,7 @@ def _ready_response_with_weight_transfer(weight_transfer_config):
     proc.model_executor = executor
     proc.vllm_config = MagicMock()
     proc.vllm_config.weight_transfer_config = weight_transfer_config
+    proc.vllm_config.activation_monitor_config = activation_monitor_config
     proc.vllm_config.lora_config = None
     proc.vllm_config.model_config.enable_sleep_mode = False
     proc.scheduler = MagicMock()
@@ -1597,6 +1600,13 @@ def test_ready_response_queries_executor_with_weight_transfer():
 
     executor.supports_draft_weight_updates.assert_called_once()
     assert response.supports_draft_weight_updates is True
+
+
+def test_ready_response_supports_activation_scores():
+    assert not _ready_response_with_weight_transfer(None)[0].supports_activation_scores
+    assert _ready_response_with_weight_transfer(None, object())[
+        0
+    ].supports_activation_scores
 
 
 def test_apply_ready_response_retains_kv_event_sources():

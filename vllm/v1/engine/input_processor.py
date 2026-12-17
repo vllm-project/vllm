@@ -206,6 +206,12 @@ class InputProcessor:
                     vocab_size=self.model_config.get_vocab_size(),
                 )
 
+            am_cfg = self.vllm_config.activation_monitor_config
+            if params.return_activation_scores and am_cfg is None:
+                raise VLLMValidationError(
+                    "return_activation_scores requires --activation-monitor-config",
+                    parameter="return_activation_scores",
+                )
             if self.model_config.return_sampling_mask:
                 if params.temperature <= 0:
                     raise ValueError(

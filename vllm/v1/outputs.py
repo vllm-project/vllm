@@ -302,6 +302,27 @@ class ECConnectorOutput:
         )
 
 
+@dataclass
+class ActivationScores:
+    scores: np.ndarray
+    cu_num_logits: np.ndarray
+
+    def slice_request(self, req_idx: int, num_tokens: int) -> np.ndarray:
+        s, e = int(self.cu_num_logits[req_idx]), int(self.cu_num_logits[req_idx + 1])
+        rows = self.scores[s : s + num_tokens]
+        if (
+            s + num_tokens > e
+            or rows.ndim != 2
+            or rows.shape[0] != num_tokens
+            or rows.shape[1] == 0
+        ):
+            raise ValueError(
+                f"Invalid activation score slice: got {rows.shape} "
+                f"for {num_tokens} tokens in [{s}, {e})"
+            )
+        return rows
+
+
 # ModelRunnerOutput is serialized and sent to the scheduler process.
 # This is expensive for torch.Tensor so prefer to use list instead.
 @dataclass(slots=True)
@@ -360,6 +381,7 @@ class ModelRunnerOutput:
 
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
+    activation_scores: ActivationScores | None = None
 
     @staticmethod
     def with_kv_conn_output_only(

@@ -34,6 +34,7 @@ from typing_extensions import TypeIs
 
 import vllm.envs as envs
 from vllm.config import (
+    ActivationMonitorConfig,
     AttentionConfig,
     AuxOutputConfig,
     CacheConfig,
@@ -793,6 +794,7 @@ class EngineArgs:
     logging_config: LoggingConfig | None = None
     log_level: LogLevel | None = None
 
+    activation_monitor_config: ActivationMonitorConfig | None = None
     kv_transfer_config: KVTransferConfig | None = None
     kv_events_config: KVEventsConfig | None = None
 
@@ -903,6 +905,8 @@ class EngineArgs:
                 "enable_tower_connector_lora=True conflicts with enable_lora=False."
             )
 
+        if isinstance(am := self.activation_monitor_config, dict):
+            self.activation_monitor_config = ActivationMonitorConfig(**am)
         # support `EngineArgs(compilation_config={...})`
         # without having to manually construct a
         # CompilationConfig object
@@ -1969,6 +1973,9 @@ class EngineArgs:
         vllm_group.add_argument(
             "--kv-transfer-config", **vllm_kwargs["kv_transfer_config"]
         )
+        vllm_group.add_argument(
+            "--activation-monitor-config", **vllm_kwargs["activation_monitor_config"]
+        )
         vllm_group.add_argument("--kv-events-config", **vllm_kwargs["kv_events_config"])
         vllm_group.add_argument("--ec-events-config", **vllm_kwargs["ec_events_config"])
         vllm_group.add_argument(
@@ -3021,6 +3028,7 @@ class EngineArgs:
             reasoning_config=self.reasoning_config,
             profiler_config=self.profiler_config,
             additional_config=self.additional_config,
+            activation_monitor_config=self.activation_monitor_config,
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
             model_share_config=self.model_share_config,
