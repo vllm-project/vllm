@@ -8433,29 +8433,41 @@ def test_mamba_resumed_request_retains_only_prompt_checkpoints(
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
-def test_mamba_retained_table_checkpoint_keeps_tail_first_eviction():
-    """A retained checkpoint still in the request's table is released next to
-    its table slot, so on free it is evicted before the earlier table block,
-    as without retention."""
-    manager = _make_checkpoint_manager(detached=False, retention_interval=None)
+@pytest.mark.parametrize("detached", [False, True])
+def test_mamba_checkpoints_evicted_earliest_first(detached):
+    """On free, a request's recurrent states are evicted earliest first, so the
+    latest one stays cached the longest, whether the retained checkpoint is
+    still in the request's table or a detached block."""
+    manager = _make_checkpoint_manager(detached, retention_interval=None)
+    if detached:
+        # A prefix hit at 32 in the table, and a detached checkpoint at 48
+        # inside one 32-52 chunk.
+        prompt0 = [i for i in range(2) for _ in range(_CKPT_BLOCK)] + [9] * 4
+        req0 = make_request("0", prompt0, _CKPT_BLOCK, sha256)
+        _ckpt_step(manager, req0, 36)
+        req0.status = RequestStatus.FINISHED_STOPPED
+        manager.free(req0)
     prompt = [i for i in range(3) for _ in range(_CKPT_BLOCK)] + [3] * 4  # 52
-    req = make_request("0", prompt, _CKPT_BLOCK, sha256)
-    _ckpt_step(manager, req, 32)
-    _ckpt_step(manager, req, 48)
-    tables = [
-        [block for block in manager.get_blocks("0").blocks[gid] if not block.is_null]
-        for gid in _RECURRENT_GROUPS
-    ]
+    req = make_request("1", prompt, _CKPT_BLOCK, sha256)
+    if detached:
+        computed, num_hit, _ = manager.get_computed_blocks(req)
+        assert num_hit == 32
+        _ckpt_step(manager, req, 52, num_hit, computed)
+    else:
+        for end in (32, 48, 52):
+            _ckpt_step(manager, req, end)
     earlier = _checkpoint_blocks(manager, req, 32)
     latest = _checkpoint_blocks(manager, req, 48)
-    assert tables == [list(pair) for pair in zip(earlier, latest)]
-    assert _retained(manager, "0") == latest
+    assert _retained(manager, "1") == latest
+    held = [b for gid in _RECURRENT_GROUPS for b in manager.get_blocks("1").blocks[gid]]
+    assert all(block in held for block in earlier)
+    assert all(block not in held for block in latest) == detached
 
     req.status = RequestStatus.FINISHED_ABORTED
     manager.free(req)
     queue = manager.block_pool.free_block_queue.get_all_free_blocks()
     for old, new in zip(earlier, latest):
-        assert queue.index(new) < queue.index(old)
+        assert queue.index(old) < queue.index(new)
 
 
 def test_mamba_checkpoint_retention_records_no_cache_access():

@@ -2725,14 +2725,21 @@ class MambaManager(SingleTypeKVCacheManager):
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
         blocks = super().pop_blocks_for_free(request_id)
+        if not self.prefix_caching:
+            return blocks
+        # (table index, block); a block's state covers its index's tokens.
+        entries = list(enumerate(blocks))
         if retained is not None:
             # The retained checkpoint's extra reference goes back with the
-            # request's blocks, under the same fence: next to its table slot if
-            # it still has one, so the reverse-order free keeps its eviction
-            # position, else first, as an earlier state than the table blocks.
-            idx = next((i for i, b in enumerate(blocks) if b is retained[1]), 0)
-            blocks.insert(idx, retained[1])
-        return blocks
+            # request's blocks, under the same fence, at the position of its
+            # state, in the table (next to its slot) or detached.
+            entries.append((retained[0] // self.block_size - 1, retained[1]))
+        # Unlike attention blocks, Mamba states are self-contained: a later
+        # state is reusable without the earlier ones. Return them latest first,
+        # so that the caller's reverse-order free evicts earlier states first
+        # and keeps the latest one, which a next turn resumes from, the longest.
+        entries.sort(key=lambda entry: entry[0], reverse=True)
+        return [block for _, block in entries]
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
