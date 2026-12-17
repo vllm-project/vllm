@@ -2119,6 +2119,13 @@ class TieringOffloadingManager(OffloadingManager):
         return tier_infos
 
     @override
+    def tier_readiness(self) -> list[tuple[str, bool]]:
+        return [
+            (self._metrics.tier_label(self._tier_index[tier])[0], tier.is_ready())
+            for tier in self.secondary_tiers
+        ]
+
+    @override
     def shutdown(self) -> None:
         """Shut down secondary tiers before releasing primary resources.
 
