@@ -1810,10 +1810,19 @@ def test_triton_convert_rejects_req_id_longer_than_token_indices():
     not current_platform.is_device_capability_family(90),
     reason="Native small-head FlashMLA kernels require SM90",
 )
-@pytest.mark.parametrize("query_waves", [1, 3])
+@pytest.mark.parametrize(
+    "query_batch, padded_query, use_cuda_graph",
+    # Graph replay is checked on the single-query padded path that decode
+    # graphs capture; the eager cases cover every batch size.
+    [("single", True, True)]
+    + [
+        (query_batch, padded_query, False)
+        for query_batch in ("single", "one_wave", "three_waves")
+        for padded_query in (False, True)
+    ],
+)
 @pytest.mark.parametrize("actual_num_heads", [4, 8, 16, 32, 64, 128])
 @pytest.mark.parametrize("head_size", [512, 576])
-@pytest.mark.parametrize("padded_query", [False, True])
 @pytest.mark.parametrize("with_sinks", [False, True])
 def test_flashmla_bf16_preserves_unused_output_heads(
     default_vllm_config,
@@ -1821,18 +1830,20 @@ def test_flashmla_bf16_preserves_unused_output_heads(
     workspace_init,
     actual_num_heads,
     head_size,
+    query_batch,
     padded_query,
-    query_waves,
     with_sinks,
+    use_cuda_graph,
 ):
     """Native heads preserve attention, sinks, and unused output lanes."""
     supported, reason = flashmla.is_flashmla_sparse_supported()
     if not supported:
         pytest.skip(reason)
     device = torch.device("cuda")
-    num_tokens = query_waves * num_compute_units(
-        torch.accelerator.current_device_index()
-    )
+    sm_count = num_compute_units(torch.accelerator.current_device_index())
+    num_tokens = {"single": 1, "one_wave": sm_count, "three_waves": 3 * sm_count}[
+        query_batch
+    ]
     impl_cls = FlashMLASparseImpl
     local_heads = 8
     sinks = None
@@ -1889,19 +1900,40 @@ def test_flashmla_bf16_preserves_unused_output_heads(
         attn_sink=padded_sinks,
         topk_length=lengths,
     )
+    reference_q = q
     if not padded_query:
         q = q[:, :actual_num_heads].contiguous()
     out = torch.full(
         (num_tokens, padded_heads, 512), 123.0, dtype=torch.bfloat16, device=device
     )
-    output, lse = impl._bf16_flash_mla_kernel(
-        q,
-        kv,
-        indices,
-        lengths,
-        actual_num_heads=actual_num_heads if padded_query else None,
-        out=out if padded_query else None,
-    )
+
+    def run():
+        return impl._bf16_flash_mla_kernel(
+            q,
+            kv,
+            indices,
+            lengths,
+            actual_num_heads=actual_num_heads if padded_query else None,
+            out=out if padded_query else None,
+        )
+
+    output, lse = run()
+    if use_cuda_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output, lse = run()
+        kv.mul_(0.5)
+        reference, _, reference_lse = flashmla.flash_mla_sparse_fwd(
+            reference_q,
+            kv,
+            indices,
+            impl.softmax_scale,
+            attn_sink=padded_sinks,
+            topk_length=lengths,
+        )
+        out.fill_(123.0)
+        for _ in range(2):
+            graph.replay()
     torch.testing.assert_close(
         output, reference[:, :actual_num_heads], atol=2e-3, rtol=2e-2
     )
@@ -1909,11 +1941,7 @@ def test_flashmla_bf16_preserves_unused_output_heads(
         lse, reference_lse[:, :actual_num_heads], atol=2e-4, rtol=2e-4
     )
     if padded_query:
-        if (
-            query_waves == 3
-            and current_platform.is_device_capability_family(90)
-            and actual_num_heads in (8, 16, 32)
-        ):
+        if impl._should_use_bf16_small_head_kernel(actual_num_heads):
             assert torch.all(out[:, actual_num_heads:] == 123)
         else:
             torch.testing.assert_close(out, reference, atol=0, rtol=0)
@@ -5708,7 +5736,7 @@ def test_flashmla_fp8_metadata_excludes_zero_token_decode_padding(monkeypatch):
 
 @pytest.mark.parametrize("hy_v4_sinks", [False, True])
 def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
-    workspace_init, hy_v4_sinks
+    workspace_init, monkeypatch, hy_v4_sinks
 ):
     """A non-ShardQ HiSparse call pads to its own width even when the q
     workspace is sized for every TP rank's heads. Run the same 16-head call
@@ -5739,7 +5767,10 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
         impl = object.__new__(FlashMLASparseImpl)
     impl.prefill_padding = 64
     impl.softmax_scale = 0.1
-    impl._sm_count = 128  # 16 tokens <= 128 forces the padding branch
+    # This case covers the padded kernel; SM90 would otherwise pick native.
+    monkeypatch.setattr(
+        impl, "_should_use_bf16_small_head_kernel", lambda actual_num_heads: False
+    )
 
     gen = torch.Generator(device=device).manual_seed(0)
     q = torch.randn(
@@ -5798,8 +5829,7 @@ def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_i
     impl = object.__new__(FlashMLASparseImpl)
     impl.prefill_padding = 64
     impl.softmax_scale = 0.1
-    impl._sm_count = 1  # 16 tokens > 2 * 1 selects the small-head kernel
-    assert impl._should_use_bf16_small_head_kernel(num_tokens, heads)
+    assert impl._should_use_bf16_small_head_kernel(heads)
 
     gen = torch.Generator(device=device).manual_seed(0)
     q = torch.randn(

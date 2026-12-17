@@ -43,7 +43,8 @@ from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
-from .kernel import KernelConfig
+from .fault_tolerance import warn_ft_config_conflicts
+from .kernel import NATIVE_MEGA_MOE_BACKENDS, PASSTHROUGH_ALL2ALL_BACKEND, KernelConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
 from .load import LoadConfig
@@ -1451,12 +1452,13 @@ class VllmConfig:
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""
         transfer = self.weight_transfer_config
-        needs_direct = transfer is not None and transfer.backend == "sharded_rdt"
+        backend = transfer.backend if transfer is not None else None
+        needs_direct = backend in ("sharded_rdt", "sharded_nixl")
         mode = envs.VLLM_RELOAD_MODE
         if needs_direct and mode == "layerwise":
             raise ValueError(
-                "The sharded_rdt weight-transfer backend requires direct reload "
-                "(VLLM_RELOAD_MODE=auto or direct)."
+                f"The {backend} weight-transfer backend requires direct "
+                "reload (VLLM_RELOAD_MODE=auto or direct)."
             )
         # imported only when needed: it loads the model loaders
         if mode != "direct" and not needs_direct:
@@ -1470,7 +1472,7 @@ class VllmConfig:
             reason = "LoRA"  # `auto` reloads LoRA models layerwise
         if reason and needs_direct:
             raise ValueError(
-                "The sharded_rdt weight-transfer backend requires direct "
+                f"The {backend} weight-transfer backend requires direct "
                 f"reload, which does not support {reason}."
             )
         if reason:
@@ -1625,9 +1627,9 @@ class VllmConfig:
                 )
             if not speculative_config.speculator_config.supports_watermarking:
                 raise ValueError(
-                    "Watermarking supports only dflash, dspark, eagle, eagle3 and "
-                    "mtp speculative decoding, and not DFlash2 and LiLiCorr "
-                    "candidate-head drafters yet."
+                    "Watermarking supports only dflash (including DFlash2), dspark, "
+                    "eagle, eagle3 and mtp speculative decoding, and not LiLiCorr "
+                    "or DSpine drafters yet."
                 )
             if (
                 probabilistic_drafts
@@ -1856,6 +1858,14 @@ class VllmConfig:
             )
 
             self.model_config.verify_with_parallel_config(self.parallel_config)
+            if (
+                self.parallel_config.dcp_comm_backend == "flashinfer_a2a_fused"
+                and self.parallel_config.decode_context_parallel_size > 1
+                and not self.model_config.use_mla
+            ):
+                raise ValueError(
+                    "dcp_comm_backend='flashinfer_a2a_fused' supports MLA models only"
+                )
 
             self.parallel_config.is_moe_model = self.model_config.is_moe
 
@@ -2046,6 +2056,8 @@ class VllmConfig:
                 "fault tolerance is enabled.",
             )
             self.parallel_config.disable_nccl_for_dp_synchronization = True
+
+        warn_ft_config_conflicts(self.parallel_config)
 
         if (
             self.observability_config.per_request_spec_decode_metrics != "none"
@@ -3856,6 +3868,33 @@ class VllmConfig:
         parallel_config = self.parallel_config
 
         schedule = parallel_config.dbo_schedule
+        if schedule == "all-reduce-overlap":
+            if parallel_config.enable_expert_parallel and (
+                parallel_config.all2all_backend == PASSTHROUGH_ALL2ALL_BACKEND
+                or self.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
+            ):
+                # Backends that own dispatch/combine can bypass TP all-reduces
+                # even on one DP rank.
+                unsupported.append("all-reduce-overlap with MoE megakernels")
+            # Model-local sequence parallelism is gated on TP > 1 (with or
+            # without EP); uneven microbatches can cross its token threshold
+            # and execute different numbers of all-reduce handoffs.
+            if model_config is not None and (
+                (
+                    model_config.architecture
+                    in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration")
+                    and getattr(model_config.hf_text_config, "enable_ihc", False)
+                )
+                or (
+                    model_config.architecture
+                    in ("DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM")
+                    and current_platform.is_cuda()
+                    and envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
+                )
+            ):
+                unsupported.append(
+                    "all-reduce-overlap with residual sequence parallelism"
+                )
         if self.lora_config is not None:
             unsupported.append("dual batch overlap with LoRA")
         if parallel_config.pipeline_parallel_size > 1:
@@ -3863,7 +3902,13 @@ class VllmConfig:
         if parallel_config.prefill_context_parallel_size > 1:
             unsupported.append("dual batch overlap with prefill context parallelism")
         if model_config is not None and (
-            (model_config.is_multimodal_model and schedule != "all-reduce-overlap")
+            (
+                model_config.is_multimodal_model
+                and (
+                    schedule != "all-reduce-overlap"
+                    or parallel_config.enable_expert_parallel
+                )
+            )
             or model_config.is_encoder_decoder
         ):
             unsupported.append("dual batch overlap with multimodal models")
