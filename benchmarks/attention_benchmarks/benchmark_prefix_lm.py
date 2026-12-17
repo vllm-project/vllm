@@ -152,7 +152,7 @@ def run(
         times = run_do_bench(step, use_cuda_graphs=False, warmup_ms=config.warmup_ms)
     if reference is not None:
         diff = (out.float() - reference.float()).abs().max().item()
-        if diff > 2e-2:
+        if not diff <= 2e-2:
             raise SystemExit(f"{name}: max |diff| {diff:.3g} against the first backend")
     return statistics.median(times), out.clone()
 

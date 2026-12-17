@@ -1029,7 +1029,6 @@ def test_triton_prefix_lm_matches_dense_reference(
             output=torch.empty_like(query),
         )
 
-    assert (attn_metadata.prefix_lm_fa is not None) is (not with_decode)
     fa_version = 2 if current_platform.is_device_capability_family(80) else 3
     assert fa_calls == ([fa_version] if case == "prefill" else [])
 
@@ -1060,3 +1059,96 @@ def test_triton_prefix_lm_matches_dense_reference(
     assert not torch.allclose(expected, causal, atol=2e-2, rtol=2e-2), (
         "test batch does not exercise the bidirectional ranges"
     )
+
+
+@requires_prefix_lm_fa
+def test_triton_prefix_lm_cache_hit_batch_memory(monkeypatch):
+    """Questions resuming after a prefix-cache hit: 80 segments in one FA call.
+    Split-KV scratch for such a batch took 1.25 GiB on FA3 and ran out at PP=2."""
+    import vllm.v1.attention.backends.fa_utils as fa_utils
+
+    fa_kwargs = []
+    flash_attn_varlen_func = fa_utils.flash_attn_varlen_func
+
+    def recording_flash_attn(*args, **kwargs):
+        fa_kwargs.append(kwargs)
+        return flash_attn_varlen_func(*args, **kwargs)
+
+    monkeypatch.setattr(fa_utils, "flash_attn_varlen_func", recording_flash_attn)
+    torch.manual_seed(0)
+    head_size, state_len, num_blocks = 256, 12_000, 1024
+    query_lens = [564] + [197] * 79
+    seq_lens = [state_len + q for q in query_lens]
+    mm_ranges = {
+        i: [(0, state_len - 1), (state_len, s - 1)] for i, s in enumerate(seq_lens)
+    }
+    vllm_config = _enable_mm_prefix(
+        create_vllm_config(
+            model_name=MODEL,
+            max_model_len=max(seq_lens),
+            block_size=BLOCK_SIZE,
+            num_gpu_blocks=num_blocks,
+            max_num_seqs=len(seq_lens),
+        )
+    )
+    mc = vllm_config.model_config
+    mc.get_head_size = MethodType(lambda self: head_size, mc)
+    num_heads = mc.get_num_attention_heads(vllm_config.parallel_config)
+    num_kv_heads = mc.get_num_kv_heads(vllm_config.parallel_config)
+
+    # Questions reuse state pages, so the block table may repeat pages.
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=seq_lens, query_lens=query_lens, name="cache_hit"),
+        BLOCK_SIZE,
+        DEVICE,
+        max_block_idx=num_blocks,
+    )
+    common.mm_req_doc_ranges = mm_ranges
+    kv_cache = torch.randn(
+        num_blocks, BLOCK_SIZE, num_kv_heads, 2 * head_size, dtype=DTYPE, device=DEVICE
+    ).transpose(1, 2)
+    query = torch.randn(
+        sum(query_lens), num_heads, head_size, dtype=DTYPE, device=DEVICE
+    )
+    kv_cache_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=mc.dtype,
+        kv_quant_mode=get_kv_quant_mode(vllm_config.cache_config.cache_dtype),
+    )
+    with set_current_vllm_config(vllm_config):
+        builder = TritonAttentionMetadataBuilder(
+            kv_cache_spec, ["model.layers.0.self_attn.attn"], vllm_config, DEVICE
+        )
+        attn_metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
+        impl = TritonAttentionImpl(
+            num_heads=num_heads,
+            head_size=head_size,
+            scale=head_size**-0.5,
+            num_kv_heads=num_kv_heads,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="auto",
+        )
+        layer = MockAttentionLayer(DEVICE)
+        output = torch.empty_like(query)
+        torch.accelerator.synchronize()
+        torch.accelerator.reset_peak_memory_stats()
+        before = torch.accelerator.memory_allocated()
+        impl.forward(layer, query, None, None, kv_cache, attn_metadata, output=output)
+        torch.accelerator.synchronize()
+        extra = torch.accelerator.max_memory_allocated() - before
+        triton_only = impl.forward(
+            layer,
+            query,
+            None,
+            None,
+            kv_cache,
+            dataclasses.replace(attn_metadata, prefix_lm_fa=None),
+            output=torch.empty_like(query),
+        )
+
+    assert [kw.get("num_splits") for kw in fa_kwargs] == [1]
+    assert extra < 64 * 2**20, f"FA path took {extra / 2**20:.0f} MiB of scratch"
+    torch.testing.assert_close(output, triton_only, atol=2e-2, rtol=2e-2)

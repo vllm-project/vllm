@@ -849,6 +849,9 @@ class TritonAttentionImpl(AttentionImpl):
                 causal=False,
                 block_table=segments.block_table,
                 fa_version=segments.fa_version,
+                # Split-KV scratch grows with the query tokens (GiBs for large
+                # cache-hit batches); these batches fill the GPU without it.
+                num_splits=1,
             )
             return output
 
