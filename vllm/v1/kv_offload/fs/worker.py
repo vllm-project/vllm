@@ -75,7 +75,7 @@ class FSOffloadingWorker(OffloadingWorker):
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """The I/O runs on host threads, so the host waits out the copies."""
-        self.wait(job_ids)
+        self._wait(job_ids, raise_on_error=False)
 
     @abstractmethod
     def submit_io(
@@ -166,6 +166,9 @@ class FSOffloadingWorker(OffloadingWorker):
         return results
 
     def wait(self, job_ids: set[int]) -> None:
+        self._wait(job_ids, raise_on_error=True)
+
+    def _wait(self, job_ids: set[int], *, raise_on_error: bool) -> None:
         for job_id in job_ids:
             t = self._transfers.get(job_id)
             if t is not None:
@@ -173,9 +176,10 @@ class FSOffloadingWorker(OffloadingWorker):
                     try:
                         c.result()
                     except Exception:
-                        # A flush must still wait for the remaining I/O.
-                        # get_finished() reports the failed job to the scheduler.
-                        logger.exception("I/O failed while waiting for job %d", job_id)
+                        # Sync loads must fail before compute. For a flush,
+                        # finish waiting and let get_finished() report errors.
+                        if raise_on_error:
+                            raise
 
     def shutdown(self) -> None:
         try:

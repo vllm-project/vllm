@@ -376,7 +376,7 @@ def test_read_block_short_read_raises(worker, tmp_path):
         worker.read_block(str(path), [FileOp(0x11, _PAGE_SIZE, _PAGE_SIZE)])
 
 
-def test_wait_preserves_failed_store_for_completion_poll(worker, fake, kv_caches):
+def test_flush_preserves_failed_store_for_completion_poll(worker, fake, kv_caches):
     """A store flush fences failed I/O without bypassing failure reporting."""
     tensor = kv_caches.tensors[0].tensor
     device_ptrs = DevicePointers(
@@ -390,10 +390,10 @@ def test_wait_preserves_failed_store_for_completion_poll(worker, fake, kv_caches
     fake.fail = "Write"
     assert worker.submit_store(1, device_ptrs, FSLoadStoreSpec([key]))
     try:
-        worker.wait({1})
+        worker.make_compute_wait({1})
     finally:
         # Also drain on the unfixed implementation, so teardown cannot hide
-        # the exception raised by wait().
+        # the exception raised by the flush.
         results = worker.get_finished()
     assert len(results) == 1
     assert results[0].job_id == 1
@@ -402,11 +402,20 @@ def test_wait_preserves_failed_store_for_completion_poll(worker, fake, kv_caches
 
     fake.fail = None
     assert worker.submit_store(2, device_ptrs, FSLoadStoreSpec([key]))
-    worker.wait({2})
+    worker.make_compute_wait({2})
     results = worker.get_finished()
     assert len(results) == 1
     assert results[0].job_id == 2
     assert results[0].success
+
+    # A synchronous load must fail before compute can use the destination.
+    fake.fail = "Read"
+    assert worker.submit_load(3, FSLoadStoreSpec([key]), device_ptrs, expedited=True)
+    try:
+        with pytest.raises(RuntimeError, match="Read failed"):
+            worker.wait({3})
+    finally:
+        worker.get_finished()
 
 
 @pytest.mark.parametrize("separate_job", [False, True])
@@ -451,17 +460,16 @@ def test_failed_store_flush_waits_for_remaining_io(
             assert worker.submit_store(1, pointers([0, 1, 2]), FSLoadStoreSpec(keys))
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            waited = executor.submit(worker.wait, job_ids)
+            waited = executor.submit(worker.make_compute_wait, job_ids)
             try:
                 assert pending_started.wait(timeout=10)
-                with pytest.raises(TimeoutError):
-                    waited.result(timeout=0.1)
+                assert not waited.done()
             finally:
                 release_pending.set()
             waited.result(timeout=10)
     finally:
         release_pending.set()
-        # Drain even an incorrect wait(), so its failure is not masked by teardown.
+        # Drain even an incorrect flush, so its failure is not masked by teardown.
         worker.shutdown_dispatch()
         results = worker.get_finished()
 
