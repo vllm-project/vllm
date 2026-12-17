@@ -103,8 +103,8 @@ def warm_kda(layer) -> None:
     hd = h * d
     n = 64
     rows = 8
-    beta0 = 4 * hd + d  # in_proj row: q k v | gate | f_a (d) | beta (h), padded to 16
-    row = -(-(beta0 + h) // 16) * 16
+    beta0 = 4 * hd + d  # in_proj row: q k v | gate | f_a (d) | beta (h) | padding
+    row = beta0 + h + layer.in_proj_padding
     proj = torch.zeros(n, row, dtype=torch.bfloat16, device=dev)
     conv_state = torch.zeros(
         rows, 3, 3 * hd, dtype=torch.bfloat16, device=dev
