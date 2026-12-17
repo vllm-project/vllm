@@ -6,7 +6,6 @@ import torch
 
 from vllm.config import CacheConfig, VllmConfig
 from vllm.forward_context import ForwardContext, get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.attention import Attention
 from vllm.utils.math_utils import cdiv
@@ -34,8 +33,6 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
-logger = init_logger(__name__)
-
 
 @functools.lru_cache
 def create_static_sink_attention_backend(
@@ -45,7 +42,7 @@ def create_static_sink_attention_backend(
     prefix = "StaticSink_"
     underlying_builder = underlying_attn_backend.get_builder_cls()
 
-    class StaticSinkAttentionBuilder(underlying_builder):  # type: ignore
+    class StaticSinkAttentionBuilder(underlying_builder):
         def __init__(
             self,
             kv_cache_spec: AttentionSpec,

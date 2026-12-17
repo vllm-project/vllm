@@ -16,7 +16,12 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.utils.host_memory import exclude_from_core_dump, pin_tensor
+from vllm.utils.host_memory import (
+    exclude_from_core_dump,
+    host_error_text,
+    pin_tensor,
+    unregister_host_range,
+)
 from vllm.utils.math_utils import round_up
 from vllm.utils.numa_utils import get_libnuma
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
@@ -114,9 +119,10 @@ def _check_pages(address: int, num_bytes: int, node: int | None, huge: bool) -> 
 
 def _unregister(mapping: mmap.mmap, pointer: int) -> None:
     # Keeps the mapping alive until CUDA has released the registration.
-    cudart = torch.cuda.cudart()
-    if (result := cudart.cudaHostUnregister(pointer)).value != 0:
-        logger.warning("Engram pool cudaHostUnregister failed: %s", result)
+    if (err := unregister_host_range(pointer)) != 0:
+        logger.warning(
+            "Engram pool cudaHostUnregister failed: %s", host_error_text(err)
+        )
 
 
 # Not in Python's mmap module yet (Linux 6.1+).

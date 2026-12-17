@@ -92,7 +92,7 @@ def test_dense_layer_mlp_follows_the_sequence_parallel_layout(
         num_hidden_layers=2,
         first_k_dense_replace=1,
         n_routed_experts=4,
-        layer_types=["linear_attention", "deepseek_sparse_attention"],
+        layer_types=["linear_attention", "indexed_attention"],
         mhc=False,
     )
     vllm_config = SimpleNamespace(

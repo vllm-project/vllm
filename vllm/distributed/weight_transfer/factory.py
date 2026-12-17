@@ -225,6 +225,12 @@ WeightTransferEngineFactory.register_engine(
 )
 
 WeightTransferEngineFactory.register_engine(
+    "sharded_nixl",
+    "vllm.distributed.weight_transfer.sharded_nixl_engine",
+    "ShardedNIXLWeightTransferEngine",
+)
+
+WeightTransferEngineFactory.register_engine(
     "nccl_m2n",
     "vllm.distributed.weight_transfer.m2n_engine",
     "M2NWeightTransferEngine",
@@ -241,6 +247,12 @@ WeightTransferEngineFactory.register_engine(
     "connex",
     "vllm.distributed.weight_transfer.connex_engine",
     "ConnexWeightTransferEngine",
+)
+
+WeightTransferEngineFactory.register_engine(
+    "inproc",
+    "vllm.distributed.weight_transfer.inproc_engine",
+    "InprocWeightTransferEngine",
 )
 
 
@@ -276,6 +288,12 @@ WeightTransferTrainerFactory.register_engine(
 )
 
 WeightTransferTrainerFactory.register_engine(
+    "sharded_nixl",
+    "vllm.distributed.weight_transfer.sharded_nixl_trainer",
+    "ShardedNIXLTrainerWeightTransferEngine",
+)
+
+WeightTransferTrainerFactory.register_engine(
     "nccl_m2n",
     "vllm.distributed.weight_transfer.m2n_trainer",
     "M2NTrainerWeightTransferEngine",
@@ -285,4 +303,10 @@ WeightTransferTrainerFactory.register_engine(
     "connex",
     "vllm.distributed.weight_transfer.connex_engine",
     "ConnexTrainerWeightTransferEngine",
+)
+
+WeightTransferTrainerFactory.register_engine(
+    "inproc",
+    "vllm.distributed.weight_transfer.inproc_engine",
+    "InprocTrainerWeightTransferEngine",
 )

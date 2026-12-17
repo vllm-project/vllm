@@ -99,10 +99,17 @@ def make_hybrid_gdn_kv_cache_config(
     )
 
 
-def make_hybrid_gdn_scheduler(kv_role: str) -> MooncakeConnectorScheduler:
+def make_hybrid_gdn_scheduler(
+    kv_role: str,
+    mamba_checkpoint_backoff: bool = False,
+) -> MooncakeConnectorScheduler:
+    extra_config = (
+        {"mamba_checkpoint_backoff": True} if mamba_checkpoint_backoff else None
+    )
     vllm_config = create_vllm_config(
         kv_connector="MooncakeConnector",
         kv_role=kv_role,
+        kv_connector_extra_config=extra_config,
     )
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
     return MooncakeConnectorScheduler(
@@ -128,21 +135,33 @@ def test_hybrid_gdn_remote_prefill_uses_mamba_n_minus_one():
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("mamba_checkpoint_backoff", [False, True])
 @pytest.mark.parametrize(
-    "kv_role,expected_attn_pull_blocks",
+    "kv_role,expected_backoff_blocks,expected_default_blocks",
     [
-        # The local attention prefix (4 blocks = 64) is kept; only the suffix
-        # up to the Mamba checkpoint C=80 (1 block) and GDN state move.
-        ("kv_consumer", 1),
+        # The local attention prefix (4 blocks = 64) is kept; with checkpoint
+        # backoff only the suffix up to C=80 (1 block) moves, whereas by
+        # default P stops at N-1=95 (2 suffix blocks).
+        ("kv_consumer", 1, 2),
         # Roles that prefill locally keep the reconciled lookup: no local hit,
-        # pulling up to C=80 (5 blocks).
-        ("kv_both", 5),
+        # pulling up to C=80 (5 blocks) or N-1=95 (6 blocks).
+        ("kv_both", 5, 6),
     ],
 )
 def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
-    kv_role: str, expected_attn_pull_blocks: int
+    kv_role: str,
+    expected_backoff_blocks: int,
+    expected_default_blocks: int,
+    mamba_checkpoint_backoff: bool,
 ):
-    vllm_config = create_vllm_config(kv_connector="MooncakeConnector", kv_role=kv_role)
+    extra_config = (
+        {"mamba_checkpoint_backoff": True} if mamba_checkpoint_backoff else None
+    )
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role=kv_role,
+        kv_connector_extra_config=extra_config,
+    )
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
     vllm_config.cache_config.enable_prefix_caching = True
     block_size = vllm_config.cache_config.block_size
@@ -187,6 +206,9 @@ def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
     assert isinstance(output.kv_connector_metadata, MooncakeConnectorMetadata)
     [pull] = output.kv_connector_metadata.reqs_to_recv["prefill-engine"].values()
     attn_pull, gdn_pull = pull.local_block_ids
+    expected_attn_pull_blocks = (
+        expected_backoff_blocks if mamba_checkpoint_backoff else expected_default_blocks
+    )
     assert len(attn_pull) == expected_attn_pull_blocks
     assert len(gdn_pull) == 1
 
@@ -807,8 +829,11 @@ def test_hybrid_gdn_keeps_packed_fa_and_gdn_regions_whole(
         connector.connector_worker = None
 
 
-def _bind_mooncake_mamba_checkpoints(scheduler: MooncakeConnectorScheduler) -> None:
+def _bind_mooncake_mamba_checkpoints(
+    scheduler: MooncakeConnectorScheduler, backoff: bool = True
+) -> None:
     block_size = scheduler.block_size
+    scheduler._mamba_checkpoint_backoff = backoff
     scheduler.bind_kv_cache_manager(
         SimpleNamespace(
             get_state_checkpoint_tokens=lambda num_tokens: (
@@ -819,18 +844,23 @@ def _bind_mooncake_mamba_checkpoints(scheduler: MooncakeConnectorScheduler) -> N
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("backoff", [False, True], ids=["default", "backoff"])
 @pytest.mark.parametrize(
-    "num_tokens,expected",
-    [(50, 48), (49, 48), (10, 9)],
+    "num_tokens,expected_backoff,expected_default",
+    [(50, 48, 49), (49, 48, 48), (10, 9, 9)],
     ids=["cut_to_checkpoint", "n1_is_checkpoint", "no_checkpoint"],
 )
-def test_mooncake_mamba_checkpoint_cut(num_tokens: int, expected: int):
-    """P stops at the Mamba checkpoint a local prefill would cache, and D
-    loads up to it without relying on P's `remote_num_tokens`."""
+def test_mooncake_mamba_checkpoint_cut(
+    num_tokens: int, expected_backoff: int, expected_default: int, backoff: bool
+):
+    """With `mamba_checkpoint_backoff`, P stops at the Mamba checkpoint a
+    local prefill would cache, and D loads up to it without relying on P's
+    `remote_num_tokens`. By default both stop at N-1 so D stays decode-only."""
+    expected = expected_backoff if backoff else expected_default
     p_sched = make_hybrid_gdn_scheduler(kv_role="kv_producer")
     d_sched = make_hybrid_gdn_scheduler(kv_role="kv_consumer")
-    _bind_mooncake_mamba_checkpoints(p_sched)
-    _bind_mooncake_mamba_checkpoints(d_sched)
+    _bind_mooncake_mamba_checkpoints(p_sched, backoff)
+    _bind_mooncake_mamba_checkpoints(d_sched, backoff)
 
     p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
     p_sched.on_new_request(p_req)
