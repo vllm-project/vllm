@@ -67,9 +67,6 @@ class HiSparseForwardState:
     request_offset: int = 0
 
 
-_NO_FORWARD = HiSparseForwardState()
-
-
 def is_hisparse_decode_batch(attn_metadata: Any | None) -> bool:
     return (
         attn_metadata is not None
@@ -1198,7 +1195,9 @@ class HiSparseCacheHandle:
         # Speculator layers write their rows after the target forward.
         self.draft_layer = False
         self.index_group_caches: list[HiSparseCacheHandle] = [self]
-        self._forwards: dict[int | None, HiSparseForwardState] = {}
+        self._forwards: defaultdict[int | None, HiSparseForwardState] = defaultdict(
+            HiSparseForwardState
+        )
         self._reset_binding_state()
 
     def _reset_binding_state(self) -> None:
@@ -1214,7 +1213,7 @@ class HiSparseCacheHandle:
 
     @property
     def forward(self) -> HiSparseForwardState:
-        return self._forwards.get(_ubatch_key(), _NO_FORWARD)
+        return self._forwards[_ubatch_key()]
 
     def clear_forward_state(self) -> None:
         self._forwards.clear()
