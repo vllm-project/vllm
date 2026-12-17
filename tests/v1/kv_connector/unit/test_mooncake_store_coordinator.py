@@ -6,9 +6,11 @@ from math import lcm
 import pytest
 import torch
 
+from tests.v1.kv_connector.unit.utils import create_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
     ExternalCachedBlockPool,
     MooncakeStoreCoordinator,
+    offloads_kv_checksums,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     chunk_hashes_for_block_size,
@@ -21,6 +23,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
     MambaSpec,
@@ -629,3 +632,39 @@ def test_dsv4_five_group_store_lookup_round_trip():
         cached_block_pool=ExternalCachedBlockPool(coord.hash_block_size, exists),
     )
     assert hit == token_len
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ({"hash_block_size": 8}, "hash block size"),
+        ({"partial": True}, "partial hash hits"),
+        ({"host": True}, "HiSparse"),
+        ({"other": _swa()}, "full attention"),
+        ({"other": _mamba_align(16)}, "full attention"),
+    ],
+)
+def test_kv_checksum_rejects_unsupported_store_layouts(case, reason):
+    vllm_config = create_vllm_config(kv_connector="MooncakeStoreConnector")
+    vllm_config.kv_transfer_config.enable_kv_checksum = True
+    groups = [_group(["layer0"], _full())]
+    if case.get("host"):
+        groups.append(_group(["host"], _full(), host_resident=True))
+    if "other" in case:
+        groups.append(_group(["layer1"], case["other"]))
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        hisparse_host_num_blocks=8 if case.get("host") else None,
+    )
+    coord = _make_coord(
+        groups,
+        case.get("hash_block_size", 16),
+        enable_partial_hash_hits=case.get("partial", False),
+    )
+    with pytest.raises(ValueError, match=reason):
+        offloads_kv_checksums(coord, vllm_config, kv_cache_config)
+    vllm_config.kv_transfer_config.enable_kv_checksum = False
+    assert not offloads_kv_checksums(coord, vllm_config, kv_cache_config)

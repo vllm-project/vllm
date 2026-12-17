@@ -376,6 +376,37 @@ class MooncakeStoreCoordinator:
         )
 
 
+def offloads_kv_checksums(
+    coord: MooncakeStoreCoordinator,
+    vllm_config: "VllmConfig",
+    kv_cache_config: KVCacheConfig,
+) -> bool:
+    """Return whether Mooncake Store saves a checksum with each KV block
+    and verifies it on load.
+
+    Return `False` if `enable_kv_checksum` is off for this connector.
+    Otherwise, return `True` for supported configurations or raise `ValueError`
+    at startup. Each rank must store a complete KV block and its checksum
+    under the same rank-local key.
+    """
+    assert vllm_config.kv_transfer_config is not None
+    if not vllm_config.kv_transfer_config.enable_kv_checksum:
+        return False
+    if any(kv_cache_config.block_pool_ids):
+        raise ValueError("Mooncake Store KV checksums are incompatible with HiSparse")
+    if coord.enable_partial_hash_hits:
+        raise ValueError("Mooncake Store KV checksums do not support partial hash hits")
+    for group in coord.kv_cache_groups:
+        if group.manager_config.manager_cls is not FullAttentionManager:
+            raise ValueError("Mooncake Store KV checksums require full attention")
+        if group.block_size != coord.hash_block_size:
+            raise ValueError(
+                "Mooncake Store KV checksums require the hash block size to match "
+                "the KV block size"
+            )
+    return True
+
+
 def _coverage_config(config: ManagerConfig) -> ManagerConfig:
     """The config whose window covers every block an external hit restores.
 

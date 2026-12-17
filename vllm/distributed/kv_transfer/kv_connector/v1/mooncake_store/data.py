@@ -213,6 +213,10 @@ class LoadSpec:
     token_len: int = 0
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
 
+    def start_token(self, block_size: int) -> int:
+        """Skip the complete local blocks before the load."""
+        return self.vllm_cached_tokens // block_size * block_size
+
 
 @dataclass(slots=True)
 class RequestTracker:

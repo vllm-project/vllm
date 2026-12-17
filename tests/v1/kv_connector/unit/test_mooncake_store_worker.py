@@ -8,6 +8,7 @@ import logging
 import math
 import queue
 import sys
+import tempfile
 import threading
 import types
 from collections.abc import Callable, Generator
@@ -21,6 +22,7 @@ import torch
 
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
+from tests.v1.kv_connector.unit import test_kv_checksum as checksum
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     circular_buffer_layer,
     make_kv_cache_group,
@@ -37,6 +39,8 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
+from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumBlocks
+from vllm.distributed.kv_transfer.kv_checksum.worker import _group_fingerprint
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     transfer_engine_registry,
@@ -423,9 +427,11 @@ class _FakeKVTransferConfig:
         *,
         kv_role: str = "kv_both",
         extra_config: dict[str, object] | None = None,
+        enable_kv_checksum: bool = False,
     ) -> None:
         self.kv_role = kv_role
         self.kv_connector_extra_config = extra_config or {}
+        self.enable_kv_checksum = enable_kv_checksum
 
     def get_from_extra_config(self, key: str, default: object) -> object:
         return self.kv_connector_extra_config.get(key, default)
@@ -474,6 +480,7 @@ def _make_vllm_config(
             rank=rank,
             data_parallel_index=0,
             decode_context_parallel_size=decode_context_parallel_size,
+            cp_kv_cache_interleave_size=1,
             prefill_context_parallel_size=1,
         ),
         kv_transfer_config=_FakeKVTransferConfig(
@@ -3990,6 +3997,43 @@ def test_requester_worker_init_builds_replicate_config_for_preferred_segment(
     assert w.store_replicate_config.preferred_segment == "10.0.0.7:50053"
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("checksums", [False, True])
+def test_dcp_interleaves_isolate_store_keys(monkeypatch, checksums):
+    """A lookup or eviction must only reach ranks with the same token layout."""
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    monkeypatch.setattr(
+        worker.MooncakeStoreConfig, "load_from_config", staticmethod(_make_config)
+    )
+
+    def make_worker(interleave, rank=0):
+        _patch_worker_runtime(monkeypatch, tp_rank=rank, tp_size=2, dcp_size=2)
+        config = _make_vllm_config(
+            rank=rank, tensor_parallel_size=2, decode_context_parallel_size=2
+        )
+        config.parallel_config.cp_kv_cache_interleave_size = interleave
+        config.kv_transfer_config.enable_kv_checksum = checksums
+        return worker.MooncakeStoreWorker(config, _make_kv_cache_config(num_kv_heads=1))
+
+    block_hash = BlockHash(b"abc")
+    writer = make_worker(1)
+    other = make_worker(16)
+    keys = {
+        w.token_dbs[0].store_layout.key_for(0, block_hash)
+        for w in (writer, make_worker(1, rank=1))
+    }
+    store.batch_is_exist.side_effect = lambda batch: [int(k in keys) for k in batch]
+    assert _lookup(writer, 33, [block_hash]).hit_length == 32
+    if checksums:
+        store.batch_remove.return_value = [0, 0]
+        assert other.remove_blocks([(0, block_hash)])
+        keys.difference_update(store.batch_remove.call_args.args[0])
+        assert _lookup(writer, 33, [block_hash]).hit_length == 32
+    assert _lookup(other, 33, [block_hash]).hit_length == 0
+
+
 def test_worker_scales_uniform_attention_group_under_dcp(tmp_path, monkeypatch):
     from vllm.v1.kv_cache_interface import (
         KVCacheConfig,
@@ -4908,6 +4952,7 @@ def _make_bare_worker(
     worker.load_async = True
     worker.kv_send_thread = None
     worker.kv_recv_threads = []
+    worker._kv_checksum_worker = None
     worker.num_recv_threads = 1
     worker._device_regions = {}
     worker._released_regions = set()
@@ -4998,7 +5043,7 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
         num_hash_lookahead_tokens=0,
         speculative_config=None,
         kv_transfer_config=SimpleNamespace(
-            kv_role="kv_both", kv_connector_extra_config={}
+            kv_role="kv_both", kv_connector_extra_config={}, enable_kv_checksum=False
         ),
         kv_events_config=None,
         cache_config=SimpleNamespace(
@@ -5072,7 +5117,7 @@ def test_scheduler_follows_core_hit_alignment(alignment, expected):
         num_hash_lookahead_tokens=0,
         speculative_config=None,
         kv_transfer_config=SimpleNamespace(
-            kv_role="kv_both", kv_connector_extra_config={}
+            kv_role="kv_both", kv_connector_extra_config={}, enable_kv_checksum=False
         ),
         kv_events_config=None,
         cache_config=SimpleNamespace(
@@ -6837,3 +6882,140 @@ def test_aborted_request_keeps_hbm_until_native_get_returns(monkeypatch):
     )
     assert all(block.ref_cnt == 0 for block in blocks)
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_before
+
+
+@pytest.fixture
+def checksum_store(monkeypatch):
+    store = MagicMock()
+    store.setup.return_value = store.register_buffer.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    monkeypatch.setattr(
+        worker.MooncakeStoreConfig, "load_from_config", staticmethod(_make_config)
+    )
+    config = _make_vllm_config()
+    config.kv_transfer_config.enable_kv_checksum = True
+    kv_config = as_single_stage(checksum._config(checksum._group(checksum._spec(2))))
+    with monkeypatch.context() as runtime:
+        _patch_worker_runtime(runtime)
+        store_worker = worker.MooncakeStoreWorker(config, kv_config)
+    return store_worker, config, kv_config
+
+
+@pytest.mark.cpu_test
+def test_store_block_descriptors_include_the_matching_checksum(checksum_store):
+    store_worker, _, kv_config = checksum_store
+    # A draft-only stage needs no GPU checksum kernels.
+    cache = torch.zeros(checksum.NUM_BLOCKS, 2, 16, 16, dtype=torch.bfloat16)
+    caches = {checksum._name(0): cache}
+    checker = checksum._worker(kv_config, caches, draft_layers=caches)
+    store_worker.set_kv_checksum_worker(checker)
+    _register_with_mocked_threads(store_worker, caches)
+    checksums = checker.init_block_checksums()
+    store_worker.store.register_buffer.assert_any_call(
+        checksums.data_ptr(), checksums.nbytes
+    )
+    layout = store_worker.token_dbs[0].store_layout
+    addrs, sizes, _ = layout.prepare_values([(0, 16), (16, 32)], [3, 1], [0, 0])
+    assert addrs == [[cache[i].data_ptr(), checksums[i].data_ptr()] for i in (3, 1)]
+    assert sizes == [[cache[0].nbytes, 8]] * 2
+
+
+@checksum._NEEDS_TRITON
+def test_store_saves_checksummed_blocks_after_the_previous_chunk(checksum_store):
+    store_worker, _, kv_config = checksum_store
+    kv = checksum._logical_kv(heads=2)
+    caches = {checksum._name(0): checksum._cache(kv)}
+    checker = checksum._worker(kv_config, caches)
+    store_worker.set_kv_checksum_worker(checker)
+    _register_with_mocked_threads(store_worker, caches)
+    meta = worker.MooncakeStoreConnectorMetadata(set(), set())
+    req = ReqMeta(
+        req_id="req",
+        token_len_chunk=48,
+        block_ids=([1, 2, 3],),
+        block_hashes=_hashes(b"h0", b"h1", b"h2"),
+        can_save=True,
+        token_ids_start=16,
+    )
+    meta.add_request(req)
+    store_worker.wait_for_save(meta)
+    assert req.current_event is not None
+    req.current_event.synchronize()
+    blocks = KVChecksumBlocks(num_tokens=48, groups={0: (1, [2, 3])})
+    values = checksum._reference({0: kv}, blocks)
+    fingerprint = _group_fingerprint(kv_config.kv_cache_groups[0], tp_size=1)
+    expected = [
+        int(value) ^ fingerprint ^ int.from_bytes(h, "little")
+        for value, h in zip(values, (b"h1", b"h2"), strict=True)
+    ]
+    saved = checker.init_block_checksums().cpu().view(torch.uint64)
+    assert saved.tolist() == [0, 0, *expected, 0, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA streams")
+@pytest.mark.parametrize("exists", [[1, 1], [-900, -900]], ids=["duplicate", "error"])
+def test_skipped_put_waits_for_block_checksums(exists):
+    """A load can reuse a checksum slot as soon as the sender reports the save."""
+    store = MagicMock()
+    store.batch_is_exist.return_value = exists
+    db = _rank_local_db(KeyMetadata("test-model", 0, 0, 0, (0, 2)), chunk_size=16)
+    checksums = torch.empty(3, device="cuda", dtype=torch.int64)
+    assert isinstance(db.store_layout, RankLocalStoreLayout)
+    db.store_layout.block_checksums = checksums
+    sender = _make_store_sending_thread(store, token_databases=[db])
+    req = _make_store_req("req", [b"h0", b"h1"])
+
+    # Keep the old checksum write queued on the compute stream.
+    checksums[1:].fill_(0)  # Load the fill kernel before the two streams race.
+    compute = torch.cuda.Stream()
+    compute.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(compute):
+        torch.cuda._sleep(200_000_000)
+        checksums[1:].fill_(1)
+        req.current_event = compute.record_event()
+
+    _run_store_req(sender, req)
+    assert sender.take_completed_saves() == {req.store_job_id: 1}
+    store.batch_put_from_multi_buffers.assert_not_called()
+    # Restore the next load's checksums on an independent stream.
+    checksums[1:].fill_(2)
+    torch.cuda.current_stream().wait_event(req.current_event)
+    assert checksums[1:].tolist() == [2, 2]
+
+
+@pytest.mark.cpu_test
+def test_lookup_server_survives_failed_removal(monkeypatch, checksum_store):
+    store_worker, config, _ = checksum_store
+    store = store_worker.store
+    block_hash = BlockHash(b"abc")
+    key = store_worker.token_dbs[0].store_layout.key_for(0, block_hash)
+    assert (
+        "@store_format:rank_local_tp1_layout_LBHNC@kv_checksums_v1@block_size:16@"
+        in key
+    )
+    # IPC socket paths are limited to ~100 characters.
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        monkeypatch.setenv("VLLM_RPC_BASE_PATH", directory)
+        monkeypatch.setattr(worker.socket, "gethostname", lambda: "host")
+        server = worker.LookupKeyServer(store_worker, config)
+        client = worker.LookupKeyClient(config)
+        try:
+            assert not client.remove([(-1, block_hash)]).result(timeout=10)
+            store.batch_remove.assert_not_called()
+            store.batch_remove.side_effect = [
+                RuntimeError(),
+                [],
+                [0, 0],
+                [-706],
+                [-704],
+                [0],
+            ]
+            for expected in (False, False, False, False, True, True):
+                assert client.remove([(0, block_hash)]).result(timeout=10) is expected
+            store.batch_remove.assert_called_with([key], force=True)
+        finally:
+            store.remove_all.side_effect = lambda **_: setattr(server, "running", False)
+            client.reset()
+            server.thread.join(timeout=10)
+            client.close()
+            server.close()

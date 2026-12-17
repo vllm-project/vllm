@@ -4,6 +4,10 @@ This guide covers configuration of the [`OffloadingConnector`](disagg_prefill.md
 
 !!! note
     The `OffloadingConnector` currently supports CUDA, ROCm, and XPU only.
+    Its tiers, including P2P, do not support KV checksums. Setting
+    `"enable_kv_checksum": true` on this connector causes a startup error.
+    If you enable checksums on the parent `MultiConnector`, set
+    `"enable_kv_checksum": false` on `OffloadingConnector`.
 
 ## Overview
 
