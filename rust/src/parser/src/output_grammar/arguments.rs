@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use xgrammar_structural_tag::format::{EndBoundary, Format, JsonSchemaFormat, TokenFormat};
 
 pub use crate::schema::JsonType;
-use crate::schema::{self, OptionSource, SchemaOption, SchemaRoot};
+use crate::schema::{self, AdditionalProperties, OptionSource, SchemaOption, SchemaRoot};
 
 /// The schema accepting any value.
 static ANY_SCHEMA: Value = Value::Bool(true);
@@ -261,47 +261,25 @@ pub fn parameters(
     let parameter =
         |key: ParameterKey<'_>, schema: &Value| syntax.parameter(key, &cx.value_options(schema));
 
-    match cx.root.resolved() {
-        Value::Object(schema) => {
-            let additional = match schema.get("additionalProperties") {
-                Some(Value::Bool(false)) => None,
-                Some(additional) => parameter(ParameterKey::Free, additional),
-                // Strict schemas allow no undeclared properties, and a schema
-                // without declared properties allows any.
-                None if schema.contains_key("properties") => None,
-                None => parameter(ParameterKey::Free, &ANY_SCHEMA),
-            };
-            let required = schema
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|required| required.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-                .unwrap_or_default();
-            let declared = schema
-                .get("properties")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flatten()
-                .filter_map(|(key, schema)| {
-                    Some(Parameter {
-                        key: key.clone(),
-                        format: parameter(ParameterKey::Declared(key), schema)?,
-                        required: required.contains(&key.as_str()),
-                    })
-                })
-                .collect();
-            Parameters {
-                declared,
-                additional,
-            }
-        }
-        Value::Bool(false) => Parameters {
-            declared: vec![],
-            additional: None,
-        },
-        _ => Parameters {
-            declared: vec![],
-            additional: parameter(ParameterKey::Free, &ANY_SCHEMA),
-        },
+    let object = cx.root.object();
+    let additional = match object.additional {
+        AdditionalProperties::Forbidden => None,
+        AdditionalProperties::Any => parameter(ParameterKey::Free, &ANY_SCHEMA),
+        AdditionalProperties::Schema(schema) => parameter(ParameterKey::Free, schema),
+    };
+    let declared = object
+        .properties()
+        .filter_map(|(key, schema)| {
+            Some(Parameter {
+                key: key.clone(),
+                format: parameter(ParameterKey::Declared(key), schema)?,
+                required: object.is_required(key),
+            })
+        })
+        .collect();
+    Parameters {
+        declared,
+        additional,
     }
 }
 

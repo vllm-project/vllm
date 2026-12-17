@@ -564,6 +564,27 @@ mod tests {
     }
 
     #[test]
+    fn hy_v4_parse_complete_converts_undeclared_keys_by_additional_properties() {
+        let tools = [Tool {
+            name: "tally".to_string(),
+            description: None,
+            parameters: json!({
+                "type": "object",
+                "additionalProperties": { "type": "integer" }
+            }),
+            strict: None,
+            defer_loading: None,
+        }];
+        let output = HyToolParser::new(&tools, "", HyDialect::V4)
+            .parse_complete(
+                "<tool_calls><tool_call>tally<arg_key>b-c</arg_key><arg_value>2</arg_value></tool_call></tool_calls>",
+            )
+            .unwrap();
+
+        assert_eq!(parsed_arguments(&output, 0), json!({ "b-c": 2 }));
+    }
+
+    #[test]
     fn hy_v3_streaming_without_tool_call_emits_text_incrementally() {
         let mut parser = HyToolParser::new(&test_tools(), "", HyDialect::V3);
         let mut output = ToolParserOutput::default();
