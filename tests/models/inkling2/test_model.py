@@ -21,15 +21,19 @@ from vllm.models.inkling2.configs import (
 )
 from vllm.platforms import current_platform
 
+_cuda_sm12x = (
+    current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+)
+
 _is_rocm = current_platform.is_rocm()
 _HOPPER_OR_BLACKWELL = (
     current_platform.is_device_capability_family(100)
     or current_platform.is_device_capability(90)
-    or current_platform.is_device_capability_family(120)
+    or _cuda_sm12x
 )
 requires_hopper_or_blackwell = pytest.mark.skipif(
     not (_HOPPER_OR_BLACKWELL or (_is_rocm and is_supported_rocm_arch())),
-    reason="Inkling2 requires Hopper, Blackwell, gfx942 or gfx950",
+    reason="Inkling2 requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
 )
 
 NUM_LAYERS = 2
@@ -72,28 +76,35 @@ TINY_CONFIG: dict[str, Any] = {
         "target_layer_ids": [1, 2],
     },
 }
-# Experts default to NVFP4; ROCm runs MXFP8 experts only.
-MXFP8_QUANT_CONFIG = {
-    "quant_method": "inkling2",
-    "model": {
-        "parameter_groups": [
-            {
-                "compute_dtype": "mxfp8",
-                "tensors": [
-                    f"model.llm.layers.{layer}.mlp.experts.{name}"
-                    for layer in range(NUM_LAYERS)
-                    for name in ("w13_weight", "w2_weight")
-                ],
-            }
-        ]
-    },
-}
+
+
+def _mixed_quant_config(num_layers: int) -> dict[str, Any]:
+    """Odd layers' experts MXFP8; the rest keep the NVFP4 default."""
+    return {
+        "quant_method": "inkling2",
+        "model": {
+            "parameter_groups": [
+                {
+                    "compute_dtype": "mxfp8",
+                    "tensors": [
+                        f"model.llm.layers.{layer}.mlp.experts.{name}"
+                        for layer in range(1, num_layers, 2)
+                        for name in ("w13_weight", "w2_weight")
+                    ],
+                }
+            ]
+        },
+    }
 
 
 def _write_model(path, config: dict[str, Any]) -> str:
     (path / "config.json").write_text(json.dumps(config))
     if _is_rocm:
-        (path / "hf_quant_config.json").write_text(json.dumps(MXFP8_QUANT_CONFIG))
+        # ROCm runs both expert formats; cover each.
+        num_layers = config["text_config"]["num_hidden_layers"]
+        (path / "hf_quant_config.json").write_text(
+            json.dumps(_mixed_quant_config(num_layers))
+        )
     return str(path)
 
 
@@ -130,7 +141,7 @@ TINY_LOOP_CONFIG: dict[str, Any] = {
 def _tiny_looped_llm(
     tmp_path, text_overrides: dict[str, Any], **engine_overrides: Any
 ) -> LLM:
-    (tmp_path / "config.json").write_text(json.dumps(TINY_LOOP_CONFIG))
+    _write_model(tmp_path, TINY_LOOP_CONFIG)
     options: dict[str, Any] = dict(
         model=str(tmp_path),
         load_format="dummy",
@@ -164,7 +175,6 @@ def _prompt_logprobs(llm: LLM, prompt: list[int]) -> list[float]:
     ]
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @pytest.mark.parametrize("text_overrides", [{}, {"loop_num_passes": 1}])
 @requires_hopper_or_blackwell
 def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
@@ -195,7 +205,6 @@ def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
         assert prefill[token].rank == 1
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @requires_hopper_or_blackwell
 def test_tiny_looped_model_shared_cache(tmp_path):
     """With one KV cache shared by the loop passes, a single prefill (each
@@ -211,8 +220,12 @@ def test_tiny_looped_model_shared_cache(tmp_path):
 
 
 @pytest.mark.skipif(
-    not (_HOPPER_OR_BLACKWELL or current_platform.is_device_capability(80)),
-    reason="Requires SM80, Hopper, or Blackwell",
+    not (
+        _HOPPER_OR_BLACKWELL
+        or current_platform.is_device_capability(80)
+        or (_is_rocm and is_supported_rocm_arch())
+    ),
+    reason="Requires SM80, Hopper, Blackwell, gfx942, gfx950 or RDNA4",
 )
 @pytest.mark.usefixtures("disable_log_dedup")
 @pytest.mark.parametrize(
@@ -319,7 +332,7 @@ def test_portable_fp16_kv_config(tmp_path, looped):
         max_model_len=2048,
     )
     cache = CacheConfig(cache_dtype="float16")
-    if current_platform.is_device_capability_family(120):
+    if _cuda_sm12x:
         config = VllmConfig(model_config=model, cache_config=cache)
         assert config.model_config.dtype == torch.bfloat16
         assert config.cache_config.cache_dtype == "float16"
@@ -328,6 +341,7 @@ def test_portable_fp16_kv_config(tmp_path, looped):
             VllmConfig(model_config=model, cache_config=cache)
 
 
+@pytest.mark.parametrize("num_spec", [7, 3])
 @pytest.mark.parametrize("looped", [False, True])
 @pytest.mark.parametrize(
     "draft_sample_method,kv_cache_dtype,moe_backend",
@@ -345,20 +359,21 @@ def test_portable_fp16_kv_config(tmp_path, looped):
             (None, "fp8_e4m3", "humming"),
             ("greedy", "fp8_e4m3", "humming"),
         ]
-        if current_platform.is_device_capability_family(120)
+        if _cuda_sm12x
         else []
     ),
 )
 @requires_hopper_or_blackwell
 def test_tiny_model_generates(
-    tmp_path, draft_sample_method, kv_cache_dtype, moe_backend, looped
+    tmp_path, draft_sample_method, kv_cache_dtype, moe_backend, looped, num_spec
 ):
     """One local and one full layer load (dummy weights) and decode with the
     paged KV and conv-state caches and CUDA graphs, optionally speculating
-    with the DSpark draft (target feature capture, draft KV and graphs).
-    Probabilistic drafting caches the draft's bf16 logits for rejection."""
-    if looped and _is_rocm:
-        pytest.skip("ROCm runs no looped checkpoints")
+    with the DSpark draft (target feature capture, draft KV and graphs), with
+    the checkpoint's full block or fewer draft tokens. Probabilistic drafting
+    caches the draft's bf16 logits for rejection."""
+    if num_spec != 7 and (draft_sample_method is None or not _is_rocm):
+        pytest.skip("fewer draft tokens are a ROCm option of the draft")
     model = _write_model(tmp_path, TINY_LOOP_CONFIG if looped else TINY_CONFIG)
     llm = LLM(
         speculative_config=(
@@ -366,7 +381,7 @@ def test_tiny_model_generates(
             if draft_sample_method is None
             else {
                 "method": "dspark",
-                "num_speculative_tokens": 7,
+                "num_speculative_tokens": num_spec,
                 "draft_sample_method": draft_sample_method,
             }
         ),
@@ -536,8 +551,9 @@ def _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling):
     return llm, store
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
+@pytest.mark.skipif(_is_rocm, reason="routed-experts capture is not supported on ROCm")
 @pytest.mark.parametrize("async_scheduling", [True, False], ids=["async", "sync"])
+@requires_hopper_or_blackwell
 def test_tiny_loop_model_routed_experts_objects(
     tmp_path, enable_pickle, monkeypatch, async_scheduling
 ):
@@ -647,21 +663,87 @@ RELEASED_QUANTIZATION_CONFIGS = {
 }
 
 
+def _write_quant_companion(
+    tmp_path,
+    groups: list[dict[str, Any]] | None = None,
+    quant_method: str = "inkling2",
+) -> None:
+    companion = {
+        "quant_method": quant_method,
+        "model": {"parameter_groups": groups or []},
+    }
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps(companion))
+
+
+def _make_model_config(
+    tmp_path,
+    quantization_config: dict[str, Any],
+    quantization: str | None = None,
+    nested: bool = False,
+):
+    from vllm.config import ModelConfig
+
+    if nested:
+        config = {
+            **TINY_CONFIG,
+            "text_config": {
+                **TINY_CONFIG["text_config"],
+                "quantization_config": quantization_config,
+            },
+        }
+    else:
+        config = {**TINY_CONFIG, "quantization_config": quantization_config}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    return ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        quantization=quantization,
+    )
+
+
+@pytest.mark.parametrize(
+    "quantization_config,expected",
+    [
+        (RELEASED_QUANTIZATION_CONFIGS["NVFP4"], "modelopt_fp4"),
+        (RELEASED_QUANTIZATION_CONFIGS["MXFP8"], "fp8"),
+        ({"quant_method": "modelopt", "quant_algo": "MXFP8"}, "modelopt_mxfp8"),
+        ({"quant_method": "compressed-tensors"}, "compressed-tensors"),
+        ({"quant_method": "quark"}, "quark"),
+    ],
+    ids=["modelopt-nvfp4", "fp8", "modelopt-mxfp8", "compressed-tensors", "quark"],
+)
+def test_quant_config_without_companion(tmp_path, quantization_config, expected):
+    model_config = _make_model_config(tmp_path, quantization_config)
+    assert model_config.quantization == expected
+
+
+def test_non_native_companion_does_not_override_outer_method(tmp_path):
+    _write_quant_companion(tmp_path, quant_method="modelopt")
+    model_config = _make_model_config(tmp_path, RELEASED_QUANTIZATION_CONFIGS["NVFP4"])
+    assert model_config.quantization == "modelopt_fp4"
+
+
+def test_native_companion_rejects_other_explicit_quantization(tmp_path):
+    _write_quant_companion(tmp_path)
+    with pytest.raises(ValueError, match="quark"):
+        _make_model_config(
+            tmp_path,
+            RELEASED_QUANTIZATION_CONFIGS["NVFP4"],
+            quantization="quark",
+        )
+
+
 @pytest.mark.parametrize("quant_algo", ["NVFP4", "MXFP8"])
 @requires_hopper_or_blackwell
 def test_released_checkpoint_quant_config(tmp_path, quant_algo):
     """Released checkpoints declare a ModelOpt (NVFP4) or FP8 (MXFP8)
     `quantization_config` in config.json; the per-tensor precisions in
     hf_quant_config.json win."""
-    from vllm.config import LoadConfig, ModelConfig
+    from vllm.config import LoadConfig
     from vllm.model_executor.model_loader.weight_utils import get_quant_config
     from vllm.models.inkling2.quant_config import Inkling2QuantConfig
 
-    config = {
-        **TINY_CONFIG,
-        "quantization_config": RELEASED_QUANTIZATION_CONFIGS[quant_algo],
-    }
-    (tmp_path / "config.json").write_text(json.dumps(config))
     experts = "model.llm.layers.{}.mlp.experts.w13_weight"
     mxfp8 = [0, 1] if quant_algo == "MXFP8" else [1]
     groups = [
@@ -670,11 +752,9 @@ def test_released_checkpoint_quant_config(tmp_path, quant_algo):
     ]
     if quant_algo == "NVFP4":
         groups.append({"compute_dtype": "nvfp4", "tensors": [experts.format(0)]})
-    (tmp_path / "hf_quant_config.json").write_text(
-        json.dumps({"quant_method": "inkling2", "model": {"parameter_groups": groups}})
-    )
-    model_config = ModelConfig(
-        model=str(tmp_path), skip_tokenizer_init=True, tokenizer_mode="hf"
+    _write_quant_companion(tmp_path, groups)
+    model_config = _make_model_config(
+        tmp_path, RELEASED_QUANTIZATION_CONFIGS[quant_algo]
     )
     assert model_config.quantization == "inkling2"
     quant_config = get_quant_config(model_config, LoadConfig())
@@ -682,6 +762,20 @@ def test_released_checkpoint_quant_config(tmp_path, quant_algo):
     assert [quant_config.is_mxfp8_layer(i) for i in range(2)] == [
         i in mxfp8 for i in range(2)
     ]
+
+
+def test_released_checkpoint_quant_config_without_outer_method(tmp_path):
+    _write_quant_companion(tmp_path)
+    model_config = _make_model_config(tmp_path, {"quant_algo": "NVFP4"})
+    assert model_config.quantization == "inkling2"
+
+
+def test_released_checkpoint_quant_config_in_text_config(tmp_path):
+    _write_quant_companion(tmp_path)
+    model_config = _make_model_config(
+        tmp_path, RELEASED_QUANTIZATION_CONFIGS["NVFP4"], nested=True
+    )
+    assert model_config.quantization == "inkling2"
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="the low-M head is CUDA's")
@@ -717,3 +811,126 @@ def test_sm12x_logits_preserve_softcap_and_vocabulary(tmp_path, dist_init, token
     assert actual.dtype == torch.float32
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-6)
     assert torch.equal(actual.argmax(-1), expected.argmax(-1))
+
+
+def _write_mixed_model(path, *, with_modelopt_config: bool) -> str:
+    """Write a tiny 2-layer mixed NVFP4 (layer 0) + MXFP8 (layer 1) config."""
+    path.mkdir(parents=True, exist_ok=True)
+    cfg: dict[str, Any] = {**TINY_CONFIG}
+    if with_modelopt_config:
+        cfg["quantization_config"] = RELEASED_QUANTIZATION_CONFIGS["NVFP4"]
+    (path / "config.json").write_text(json.dumps(cfg))
+    (path / "hf_quant_config.json").write_text(
+        json.dumps(
+            {
+                "quant_method": "inkling2",
+                "model": {
+                    "parameter_groups": [
+                        {
+                            "compute_dtype": "nvfp4",
+                            "tensors": [
+                                "model.llm.layers.0.mlp.experts.w13_weight",
+                                "model.llm.layers.0.mlp.experts.w2_weight",
+                            ],
+                        },
+                        {
+                            "compute_dtype": "mxfp8",
+                            "tensors": [
+                                "model.llm.layers.1.mlp.experts.w13_weight",
+                                "model.llm.layers.1.mlp.experts.w2_weight",
+                            ],
+                        },
+                    ]
+                },
+            }
+        )
+    )
+    return str(path)
+
+
+def _rocm_expert_modes(model: torch.nn.Module) -> list[tuple[bool, bool]]:
+    return [
+        (layer.mlp.experts.nvfp4, layer.mlp.experts.bf16_activations)
+        for layer in model.model.layers
+    ]
+
+
+@pytest.mark.skipif(not _is_rocm, reason="ROCm activation override serving test")
+@requires_hopper_or_blackwell
+def test_rocm_mixed_nvfp4_activation_override(tmp_path, monkeypatch):
+    """`--quantization-config` reaches Inkling2Experts through `LLM` on a mixed
+    NVFP4/MXFP8 checkpoint, making NVFP4 W4A4 serving + HIP graph replay
+    reachable for both metadata layouts."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+
+    targets_cfg: dict[str, Any] = {
+        "targets": {
+            r"re:.*layers\.0\.mlp\.experts": {"activation": "nvfp4_per_token"},
+            r"re:.*layers\.1\.mlp\.experts": {"activation": None},
+        }
+    }
+
+    # Verify both metadata layouts (hf_quant_config.json only, and ModelOpt in
+    # config.json + hf_quant_config.json) attach the override to Inkling2QuantConfig.
+    hf_only = _write_mixed_model(tmp_path / "hf_only", with_modelopt_config=False)
+    released = _write_mixed_model(tmp_path / "released", with_modelopt_config=True)
+    for model_dir in (hf_only, released):
+        vllm_cfg = EngineArgs(
+            model=model_dir,
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            max_model_len=2048,
+            limit_mm_per_prompt={"image": 0},
+            quantization_config=targets_cfg,
+        ).create_engine_config()
+        assert isinstance(vllm_cfg.quant_config, Inkling2QuantConfig)
+        assert vllm_cfg.quant_config.online_quantization_config is not None
+
+    # Serve the released-layout mixed checkpoint through LLM with HIP graphs
+    # and compare graph replay against eager with NVFP4 W4A4 active on layer 0.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    prompts = [[7, 8, 9], list(range(2, 66))]
+    params = SamplingParams(
+        max_tokens=8,
+        temperature=0,
+        ignore_eos=True,
+        detokenize=False,
+        prompt_logprobs=0,
+    )
+
+    def run(enforce_eager: bool) -> list[list[float]]:
+        llm = LLM(
+            model=released,
+            load_format="dummy",
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            gpu_memory_utilization=0.05,
+            max_model_len=2048,
+            max_num_seqs=4,
+            max_num_batched_tokens=256,
+            enforce_eager=enforce_eager,
+            compilation_config={"cudagraph_capture_sizes": [1, 4, 8]},
+            limit_mm_per_prompt={"image": 0},
+            quantization_config=targets_cfg,
+        )
+        modes = llm.apply_model(_rocm_expert_modes)[0]
+        assert modes == [(True, False), (False, True)]
+        outputs = llm.generate([{"prompt_token_ids": p} for p in prompts], params)
+        del llm
+        cleanup_dist_env_and_memory()
+        logprobs: list[list[float]] = []
+        for out in outputs:
+            token_ids = out.outputs[0].token_ids
+            assert len(token_ids) == 8
+            assert all(0 <= t < 1000 for t in token_ids)
+            assert out.prompt_logprobs is not None
+            lp = [next(iter(d.values())).logprob for d in out.prompt_logprobs[1:] if d]
+            assert torch.isfinite(torch.tensor(lp)).all()
+            logprobs.append(lp)
+        return logprobs
+
+    graph_lp = run(enforce_eager=False)
+    eager_lp = run(enforce_eager=True)
+    for g, e in zip(graph_lp, eager_lp):
+        torch.testing.assert_close(torch.tensor(g), torch.tensor(e), rtol=0, atol=1e-2)

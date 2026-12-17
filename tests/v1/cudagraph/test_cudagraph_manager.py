@@ -529,6 +529,9 @@ def test_capture_inputs_match_execute_model(
                 return {"inputs_embeds": embeds[:n]}
             return {}
 
+        def full_graph_returns_outputs(self) -> bool:
+            return False
+
     model_state = _RecordingModelState()
     calls = []
 
