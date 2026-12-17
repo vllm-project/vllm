@@ -749,6 +749,10 @@ class EplbState:
             - `balancedness`: The ratio of average load to maximum load.
 
         """
+        if self.async_runner is not None:
+            # Raise before any collective: the step after a failed forward runs
+            # on some ranks only.
+            self.async_runner.raise_if_failed()
         if is_dummy:
             # Do not record load metrics for dummy steps
             for eplb_model_state in self.model_states.values():

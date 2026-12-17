@@ -990,11 +990,16 @@ def test_failure_stops_the_cycle_until_a_reset(
     apply_failed = fails != "transfer" and num_applied >= 0
     assert runner.apply_error is (error if apply_failed else None)
     assert run.transfers == cycle[: num_applied + 1]
-    # Elastic EP must not drain a cycle on a failed runner either.
-    for resume in (run.state.step, run.state.drain_async):
+    # The step after a failed forward runs on some ranks only, so it raises
+    # before any collective. Elastic EP must not drain a cycle on a failed
+    # runner either.
+    all_reduce = MagicMock(wraps=eplb_state_module.all_reduce)
+    monkeypatch.setattr(eplb_state_module, "all_reduce", all_reduce)
+    for resume in (lambda: run.state.step(log_stats=True), run.state.drain_async):
         with pytest.raises(RuntimeError, match=r"EP ranks \[0\] failed") as exc_info:
             resume()
         assert exc_info.value.__cause__ is failure
+    all_reduce.assert_not_called()
 
     if not apply_failed:
         reset_eplb_async_state(run.state)
