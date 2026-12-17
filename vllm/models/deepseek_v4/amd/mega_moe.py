@@ -83,6 +83,7 @@ def _eplb_place_experts_kernel(
     num_unpadded_tokens,
     shared_expert_id,
     TOPK: tl.constexpr,
+    TOPK_P2: tl.constexpr,
     ROUTED_PER_RANK: tl.constexpr,
     FUSE_SHARED: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -90,39 +91,44 @@ def _eplb_place_experts_kernel(
     """EPLB replica mapping and load recording, plus the shared-expert route
     of `_append_shared_expert_kernel` when `FUSE_SHARED`, in one launch."""
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    mask = rows < num_tokens
+    ks = tl.arange(0, TOPK_P2)
+    row_mask = rows < num_tokens
+    mask = row_mask[:, None] & (ks[None, :] < TOPK)
     out_k = TOPK + FUSE_SHARED
-    for k in tl.static_range(TOPK):
-        e = tl.load(topk_ids_ptr + rows * TOPK + k, mask=mask, other=-1)
-        p = eplb_map_and_record(
-            e,
-            rows,
-            mask,
-            logical_to_physical,
-            replica_count,
-            num_logical,
-            map_stride,
-            expert_load,
-            num_physical,
-            record_enabled,
-            num_unpadded_tokens,
-        )
-        if FUSE_SHARED:
-            p = tl.where(p >= 0, p + p // ROUTED_PER_RANK, p)
-            w = tl.load(topk_weights_ptr + rows * TOPK + k, mask=mask, other=0.0)
-            tl.store(out_weights_ptr + rows * out_k + k, w, mask=mask)
-        tl.store(out_ids_ptr + rows * out_k + k, p, mask=mask)
+    # All top-k routes of a row in one [BLOCK_M, TOPK] tile: a decode step has
+    # only a few row blocks, so a per-k loop would serialize TOPK chains of
+    # dependent loads (id -> replica count -> map) and dominate the launch.
+    e = tl.load(topk_ids_ptr + rows[:, None] * TOPK + ks[None, :], mask=mask, other=-1)
+    p = eplb_map_and_record(
+        e,
+        rows[:, None],
+        mask,
+        logical_to_physical,
+        replica_count,
+        num_logical,
+        map_stride,
+        expert_load,
+        num_physical,
+        record_enabled,
+        num_unpadded_tokens,
+    )
     if FUSE_SHARED:
+        p = tl.where(p >= 0, p + p // ROUTED_PER_RANK, p)
+        w = tl.load(
+            topk_weights_ptr + rows[:, None] * TOPK + ks[None, :], mask=mask, other=0.0
+        )
+        tl.store(out_weights_ptr + rows[:, None] * out_k + ks[None, :], w, mask=mask)
         tl.store(
             out_ids_ptr + rows * out_k + TOPK,
             tl.zeros_like(rows) + shared_expert_id,
-            mask=mask,
+            mask=row_mask,
         )
         tl.store(
             out_weights_ptr + rows * out_k + TOPK,
             tl.full([BLOCK_M], 1.0, tl.float32),
-            mask=mask,
+            mask=row_mask,
         )
+    tl.store(out_ids_ptr + rows[:, None] * out_k + ks[None, :], p, mask=mask)
 
 
 # AITER's tuned MegaMoE profile for DeepSeek-V4.1-Flash on EP8 is keyed on 48
@@ -526,6 +532,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 None if unpadded is None else unpadded[dbo_current_ubatch_id()],
                 self.shared_expert_id,
                 TOPK=self.routed_top_k,
+                TOPK_P2=triton.next_power_of_2(self.routed_top_k),
                 ROUTED_PER_RANK=self.num_routed_local_experts,
                 FUSE_SHARED=int(self.fuse_shared_expert),
                 BLOCK_M=block_m,
