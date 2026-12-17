@@ -95,6 +95,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `gemma-4`                  | `Gemma4ForConditionalGeneration`              | `google/gemma-4-E2B-it`, etc.                         |
 | `glm-4v`                   | `Glm4vForConditionalGeneration`               | `zai-org/GLM-4.1V-9B-Thinking`, etc.                  |
 | `glm-ocr`                  | `GlmOcrForConditionalGeneration`              | `zai-org/GLM-OCR`                                     |
+| `granite4-vision`          | `Granite4VisionForConditionalGeneration`      | `ibm-granite/granite-vision-4.1-4b`, etc.             |
 | `h2ovl`                    | `H2OVLChatModel`                              | `h2oai/h2ovl-mississippi-800m`, etc.                  |
 | `idefics3`                 | `Idefics3ForConditionalGeneration`            | `HuggingFaceM4/Idefics3-8B-Llama3`, etc.              |
 | `intern-s1-pro`            | `InternS1ProForConditionalGeneration`         | `internlm/Intern-S1-Pro`                              |
@@ -112,7 +113,6 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `llava-next-video`         | `LlavaNextVideoForConditionalGeneration`      | `llava-hf/LLaVA-NeXT-Video-7B-hf`, etc.               |
 | `llava-onevision`          | `LlavaOnevisionForConditionalGeneration`      | `llava-hf/llava-onevision-qwen2-0.5b-ov-hf`, etc.     |
 | `mistral3`                 | `Mistral3ForConditionalGeneration`            | `mistralai/Mistral-Small-3.2-24B-Instruct-2506`, etc. |
-| `mistral_contrastive`      | `MistralContrastiveModel`                     | `mistralai/Mistral-Multimodal-Embed-1B`               |
 | `nano-nemotron-vl`         | `NemotronH_Nano_VL_V2`                        | `nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16`          |
 | `nano-nemotron-omni`       | `NemotronH_Nano_Omni_Reasoning_V3`            | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4` |
 | `nemotron-omni`            | `NemotronH_Omni_Reasoning_V3`                 | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |
