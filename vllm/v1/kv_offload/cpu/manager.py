@@ -333,26 +333,30 @@ class CPUOffloadingManager(OffloadingManager):
     @override
     def lookup(
         self,
-        key: OffloadKey,
+        keys: Sequence[OffloadKey],
         req_context: ReqContext,
         *,
         record_sync: bool = True,
-    ) -> LookupResult:
-        chunk = self._policy.get(key)
-        if chunk is None or chunk.invalidated:
-            return LookupResult.MISS
-        if not chunk.is_ready:
-            return LookupResult.HIT_PENDING
-        return LookupResult.HIT
+    ) -> Sequence[LookupResult]:
+        results: list[LookupResult] = []
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is None or chunk.invalidated:
+                results.append(LookupResult.MISS)
+            elif chunk.is_ready:
+                results.append(LookupResult.HIT)
+            else:
+                results.append(LookupResult.HIT_PENDING)
+        return results
 
     @override
     def commit_hits(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
         # No pins yet: a present key is committable, even while still pending.
-        if not keys or any(
-            self.lookup(key, req_context) is LookupResult.MISS for key in keys
-        ):
+        if not keys:
+            return None
+        if LookupResult.MISS in self.lookup(list(keys), req_context):
             return None
         return dict.fromkeys(keys, CacheHitSource.HOST)
 
