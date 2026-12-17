@@ -3132,13 +3132,13 @@ def test_packed_and_unpacked_region_lengths_fail_homogeneous_tp_handshake():
 def test_register_kv_caches_shared_mla_storage(transfer_mode, tail):
     """Only request mode collapses the writers of overlaid cache groups."""
     num_blocks = 4
-    packed_row = 1024
     kv_cache_config, caches = _allocate_kv_caches(
         _make_packed_mla_kv_cache_config(num_blocks, num_groups=2).kv_cache_groups,
         num_blocks,
         layout=KVCacheLayout.LBNHC,
         allocate=lambda size: torch.zeros(size + tail, dtype=torch.int8),
     )
+    packed_row = kv_cache_config.kv_cache_groups[0].page_size_bytes
     (raw,) = caches.memory.base_tensors
     with mooncake_register_worker(kv_cache_config, transfer_mode=transfer_mode) as (
         worker,
