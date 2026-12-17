@@ -102,7 +102,9 @@ steps:
       --ignore tests/models/multimodal/generation/test_memory_leak.py
       --ignore tests/models/multimodal/generation/test_vit_cudagraph.py
       --ignore tests/models/multimodal/processing
-      --deselect="tests/models/multimodal/generation/test_moss_audio.py::test_moss_audio_parallel_smoke"'
+      --deselect="tests/models/multimodal/generation/test_moss_audio.py::test_moss_audio_parallel_smoke"
+      --deselect="tests/models/multimodal/generation/test_nemotron_parse.py::test_completion_echo" &&
+      pytest -v -s tests/models/multimodal/generation/test_nemotron_parse.py::test_completion_echo -m core_model'
 
 - label: ":intel: (BMG) Multi-Modal ViT CUDA Graph"
   key: multi-modal-vit-cudagraph
