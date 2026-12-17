@@ -11,6 +11,7 @@ metrics to hint at.
 
 import math
 
+import numpy as np
 import pytest
 import torch
 
@@ -717,3 +718,27 @@ def test_warmup_covers_every_batch_size_and_the_refit():
 
     assert estimator._refits == 1
     assert compiled_variants() == warmed
+
+
+def test_step_excludes_target_only_sampling_from_fit():
+    device = current_platform.device_type
+    estimator = _make_estimator(device)
+    slots = torch.tensor([7, 2], device=device, dtype=torch.int32)
+    estimator.predict(
+        torch.zeros(2, VOCAB_SIZE, device=device),
+        slots,
+        torch.tensor(0, device=device, dtype=torch.int32),
+        torch.zeros(MAX_NUM_REQS, NUM_STEPS, device=device),
+        torch.ones(MAX_NUM_REQS, device=device),
+    )
+    sampled = torch.tensor([2, 1], device=device, dtype=torch.int32)
+    rejected = torch.tensor([0, 1], device=device, dtype=torch.int32)
+
+    estimator.step(slots, sampled, rejected, skip_np=np.array([True, True]))
+    assert estimator._steps_since_refit == 0
+    assert estimator.counts.sum().item() == 0
+
+    estimator.step(slots, sampled, rejected, skip_np=np.array([True, False]))
+    assert estimator._steps_since_refit == 1
+    assert estimator.counts.sum().item() == 1
+    assert estimator.grad[0, 1].item() < 0  # Only the rejected draft contributed.
