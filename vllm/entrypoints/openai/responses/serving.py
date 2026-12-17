@@ -135,6 +135,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             reasoning_parser_name=reasoning_parser,
             enable_auto_tools=enable_auto_tools,
             tool_strict_level=tool_strict_level,
+            enable_in_reasoning=engine_client.vllm_config.structured_outputs_config.enable_in_reasoning,
             model_name=self.model_config.model,
             is_harmony=self.model_config.hf_config.model_type == "gpt_oss",
             tokenizer=self.renderer.tokenizer,

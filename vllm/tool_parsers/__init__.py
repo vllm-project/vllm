@@ -70,6 +70,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "glm47_moe_tool_parser",
         "Glm47MoeModelToolParser",
     ),
+    "hydra": (
+        "glm47_moe_tool_parser",
+        "HydraToolParser",
+    ),
     "ling3": (
         "ling3_tool_parser",
         "Ling3ToolParser",

@@ -17,6 +17,7 @@ from xgrammar.structural_tag import (
     JSONSchemaFormat,
     OrFormat,
     RegexFormat,
+    SequenceFormat,
     TagFormat,
     TriggeredTagsFormat,
 )
@@ -126,6 +127,7 @@ class Parser:
     # None for the tool parser's default level.
     tool_strict_level: ToolStrictLevel | None = None
     always_adjust_request: bool = False
+    grammar_in_reasoning: bool = False
 
     def __init__(
         self,
@@ -570,9 +572,12 @@ class DelegatingParser(Parser):
                 # Use tag "required" here to ensure structured-output branch
                 # remains meaningful.
                 tag_request = request.model_copy(update={"tool_choice": "required"})
+            include_reasoning = getattr(
+                type(tool_parser), "prefills_reasoning", False
+            ) and (self._reasoning_parser is None or self.grammar_in_reasoning)
             tools_structural_tag = tool_parser.get_structural_tag(
                 tag_request,
-                reasoning=False,
+                reasoning=include_reasoning,
                 strict_level=strict_level,
             )
         else:
@@ -592,9 +597,16 @@ class DelegatingParser(Parser):
             limit_to_single_tool_call(tools_structural_tag)
         structural_tag = tools_structural_tag
         if output_format is not None:
-            structural_tag = StructuralTag(
-                format=OrFormat(elements=[tools_structural_tag.format, output_format])
-            )
+            # The reasoning prefix applies to both the tool and response branches.
+            body = tools_structural_tag.format
+            if include_reasoning and isinstance(body, SequenceFormat):
+                body.elements[-1] = OrFormat(
+                    elements=[body.elements[-1], output_format]
+                )
+            else:
+                structural_tag = StructuralTag(
+                    format=OrFormat(elements=[body, output_format])
+                )
         elif structured_outputs is not None and not is_auto:
             logger.warning_once(
                 "structured outputs are ignored because tool_choice forces tool call.",
