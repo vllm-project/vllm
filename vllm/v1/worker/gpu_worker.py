@@ -1178,7 +1178,7 @@ class Worker(WorkerBase):
             assert kv_cache is not None
             # The blocks warmup_kernels committed hold garbage and can take
             # nearly all the memory warmup may commit: release them, so the
-            # sizing steps and capture run beside only the blocks they address.
+            # sizing steps and capture run beside only the null block.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
             run_kv_cache_sizing_warmup(
                 self.model_runner, self.execute_model, self.sample_tokens
@@ -1187,6 +1187,10 @@ class Worker(WorkerBase):
             # hide part of the peak from a later peak - current.
             kv_cache.record_transient_peak()
             active_peak_tracker.reset(peak_tracker_token)
+            # Sliding-window attention loads the null block under mask, where a
+            # NaN would still propagate: remap it to drop the steps' KV.
+            kv_cache.release_physical()
+            kv_cache.recommit()
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
