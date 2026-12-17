@@ -166,3 +166,20 @@ def test_pypi_wheel_skips_other_images(tmp_path, tag, env):
     status, calls = run_image_build(tmp_path, tag, PYPI_WHEEL="1", **env)
     assert status == 0
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("filename", "option"),
+    [("arm64.hcl", "cache-to ="), ("image_build_cpu.sh", "--cache-to ")],
+)
+def test_cache_converts_imported_gzip_layers(filename, option):
+    # Metadata jobs have no Docker daemon. Check the cache exporter separately
+    # from the image exporter, which can convert layers only for the image.
+    script = ROOT / ".buildkite/image_build" / filename
+    (cache_to,) = (
+        line
+        for line in script.read_text().splitlines()
+        if line.lstrip().startswith(option)
+    )
+    assert "compression=zstd" in cache_to
+    assert "force-compression=true" in cache_to

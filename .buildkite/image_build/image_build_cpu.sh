@@ -108,17 +108,17 @@ else
   docker buildx create --name vllm-cpu-builder --driver docker-container --driver-opt network=host --use
   docker buildx inspect --bootstrap
 
+  # Convert imported gzip layers once so the next builder can reuse zstd.
   # build and push. ignore-error=true covers the cache export only: a failed
   # cache write is a warning, a failed build or image push still fails the step.
   docker buildx build --file docker/Dockerfile.cpu \
     --build-arg max_jobs=16 \
     --build-arg buildkite_commit="$BUILDKITE_COMMIT" \
     "${BUILD_ARGS[@]}" \
-    --tag "$IMAGE" \
     --target vllm-test \
     "${CACHE_FROM_ARGS[@]}" \
-    --cache-to "type=registry,ref=${CACHE_TO},mode=max,ignore-error=true" \
-    --push \
+    --cache-to "type=registry,ref=${CACHE_TO},mode=max,compression=zstd,compression-level=3,force-compression=true,ignore-error=true" \
+    --output "type=registry,name=${IMAGE},compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true" \
     --progress plain .
 fi
 

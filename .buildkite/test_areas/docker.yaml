@@ -30,6 +30,7 @@ steps:
     - tools/ci/rocm_kernel_symbol_map.py
     - .buildkite/image_build/image_build.sh
     - .buildkite/image_build/arm64.hcl
+    - .buildkite/image_build/image_build_cpu.sh
     - tests/tools/test_image_build.py
     - tools/kv_connector_lock.py
     - tests/tools/test_kv_connector_lock.py

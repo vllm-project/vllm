@@ -24,7 +24,8 @@ target "test-ci-arm64" {
     for ref in compact(distinct([CACHE_FROM, CACHE_FROM_BASE_BRANCH, CACHE_FROM_MAIN])) :
     "type=registry,ref=${ref}"
   ]
-  cache-to = CACHE_TO == "" ? [] : ["type=registry,ref=${CACHE_TO},mode=max,ignore-error=true"]
+  # Convert imported gzip layers once so the next builder can reuse zstd.
+  cache-to = CACHE_TO == "" ? [] : ["type=registry,ref=${CACHE_TO},mode=max,compression=zstd,compression-level=3,force-compression=true,ignore-error=true"]
   tags     = [IMAGE_TAG]
-  output   = ["type=registry"]
+  output   = ["type=registry,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true"]
 }
