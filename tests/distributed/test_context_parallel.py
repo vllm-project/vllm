@@ -23,7 +23,11 @@ import pytest
 import torch
 
 import vllm.envs as envs
-from tests.models.utils import check_logprobs_close
+from tests.models.utils import (
+    TokensTextLogprobs,
+    check_logprobs_close,
+    check_logprobs_shift,
+)
 from tests.utils import (
     RemoteOpenAIServer,
     create_new_process_for_each_test,
@@ -31,7 +35,7 @@ from tests.utils import (
     multi_gpu_marks,
     multi_gpu_test,
 )
-from vllm import SamplingParams, TextPrompt, TokensPrompt
+from vllm import LLM, SamplingParams, TextPrompt, TokensPrompt
 from vllm.config import ECTransferConfig, KVTransferConfig
 from vllm.config.model import RunnerOption
 from vllm.inputs import MultiModalDataDict
@@ -304,7 +308,7 @@ def _test_cp_gsm8k(
             str(pp_size),
             "--decode-context-parallel-size",
             str(dcp_size),
-            "--dcp-kv-cache-interleave-size",
+            "--cp-kv-cache-interleave-size",
             str(cp_kv_cache_interleave_size),
             "--distributed-executor-backend",
             distributed_backend,
@@ -394,6 +398,106 @@ def test_cp_generation(
     )
 
 
+def _cp_generate(
+    llm: LLM, prompts: list[TokensPrompt], *, cached: int | None = None
+) -> list[TokensTextLogprobs]:
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
+    results = llm.generate(prompts, params, use_tqdm=False)
+    outputs = []
+    for prompt, result in zip(prompts, results, strict=True):
+        assert result.prompt_token_ids == prompt["prompt_token_ids"]
+        if cached is not None:
+            assert result.num_cached_tokens == cached
+        (output,) = result.outputs
+        assert len(output.token_ids) == params.max_tokens
+        assert output.logprobs is not None
+        for token, step in zip(output.token_ids, output.logprobs, strict=True):
+            assert token in step and len(step) >= 5
+            assert all(math.isfinite(lp.logprob) for lp in step.values())
+        outputs.append((list(output.token_ids), output.text, output.logprobs))
+    return outputs
+
+
+def _compare_cp_outputs(
+    reference: list[TokensTextLogprobs], actual: list[TokensTextLogprobs], dcp_size: int
+):
+    name = f"DCP={dcp_size}"
+    check_logprobs_close(
+        outputs_0_lst=reference, outputs_1_lst=actual, name_0="DCP=1", name_1=name
+    )
+    # Bound drift over shared contexts separately for each request.
+    for ref, out in zip(reference, actual, strict=True):
+        check_logprobs_shift(
+            outputs_0_lst=[ref],
+            outputs_1_lst=[out],
+            name_0="DCP=1",
+            name_1=name,
+            num_logprobs=5,
+            max_mean_shift=0.1,
+            max_shift=0.5,
+        )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(90),
+    reason="Four-GPU GQA and MLA comparison on Hopper",
+)
+@pytest.mark.parametrize(
+    "model_id,setup,options",
+    [
+        pytest.param(
+            model_id,
+            setup,
+            opts,
+            id=f"{model_id}-{opts.attn_backend}-dcp{setup.dcp_size}",
+        )
+        for model_id, settings in CP_TEXT_GENERATION_MODELS.items()
+        for setting in settings
+        for _, setup, _, _, opts in setting.iter_params(model_id)
+        if opts.attn_backend is not None
+    ],
+)
+@multi_gpu_test(num_gpus=4)
+def test_cuda_cp_generation_short(
+    vllm_runner, model_id: str, setup: ParallelSetup, options: CPTestOptions
+):
+    """Compare explicit GSM8K backends with the same TP layout and DCP off."""
+    if (
+        options.dcp_comm_backend == "flashinfer_a2a_fused"
+        and not has_flashinfer_dcp_a2a_lse_reduce()
+    ):
+        pytest.skip("Needs FlashInfer >= 0.7.6.")
+    interleave = setup.cp_kv_cache_interleave_size
+    rng = np.random.default_rng(42)
+    prompts = [
+        _random_prompt(rng, n) for n in (max(1, interleave - 1), interleave + 1, 513)
+    ]
+    outputs = []
+    for dcp_size in (1, setup.dcp_size):
+        with vllm_runner(
+            model_id,
+            dtype="bfloat16",
+            tensor_parallel_size=setup.tp_size,
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=interleave,
+            block_size=64 if options.attn_backend == "FLASHMLA" else 16,
+            attention_config={"backend": options.attn_backend},
+            dcp_comm_backend=options.dcp_comm_backend,
+            distributed_executor_backend="mp",
+            enforce_eager=True,
+            enable_prefix_caching=False,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=256,
+            max_num_seqs=4,
+            max_model_len=1024,
+        ) as runner:
+            parallel = runner.llm.llm_engine.vllm_config.parallel_config
+            assert parallel.decode_context_parallel_size == dcp_size
+            assert parallel.cp_kv_cache_interleave_size == interleave
+            outputs.append(_cp_generate(runner.llm, prompts))
+    _compare_cp_outputs(outputs[0], outputs[1], setup.dcp_size)
+
+
 def _mooncake_control_port() -> int:
     # Keep both ports out of the range used by Mooncake's bind(0) event sockets.
     with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
@@ -462,11 +566,8 @@ def test_mooncake_consumer_starts_with_two_pcp_shards(vllm_runner, monkeypatch):
     ],
 )
 @multi_gpu_test(num_gpus=2)
-def test_kimi_image_pcp_matches_unpartitioned(
-    vllm_runner, image_assets, monkeypatch, architecture
-):
+def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, architecture):
     """Compare generation when an image spans multiple prefill chunks."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model = HF_EXAMPLE_MODELS.get_hf_info(architecture).default
     image = image_assets[0].pil_image.resize((560, 560))
     mm_data: MultiModalDataDict

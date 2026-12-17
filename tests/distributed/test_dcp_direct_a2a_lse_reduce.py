@@ -1383,10 +1383,12 @@ def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
             ),
         ),
     ],
+    ids=["ws2", "ws4"],
 )
 @pytest.mark.parametrize(
     "lse_layout,lse_dtype,lse_base_e",
     [("packed", "bfloat16", "0"), ("transposed", "float32", "1")],
+    ids=["packed", "transposed"],
 )
 @pytest.mark.parametrize(
     "impl",

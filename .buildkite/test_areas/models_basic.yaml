@@ -71,6 +71,32 @@ steps:
       - vllm/models/hy_v4/
       - vllm/models/hy_v4_flash/
 
+- label: ":nvidia: (H200) [Nightly] DeepSeek V4.1 PCP with PP or DP"
+  key: dsv41-pcp-pp-dp-8xh200
+  optional: true
+  soft_fail: false
+  timeout_in_minutes: 60
+  device: h200
+  num_devices: 8
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - tests/models/test_deepseek_v41_pcp.py
+  - tests/utils.py
+  - vllm/models/deepseek_v41/
+  - vllm/config/parallel.py
+  - vllm/distributed/
+  - vllm/v1/engine/
+  - vllm/v1/executor/
+  - vllm/v1/worker/gpu/
+  - vllm/v1/attention/
+  - vllm/model_executor/layers/fused_moe/
+  # V4.1 shards exceed the regular HTTP download limit.
+  env:
+    HF_HUB_DISABLE_XET: "0"
+    HF_ENDPOINT: "https://huggingface.co"
+  commands:
+  - pytest -v -s tests/models/test_deepseek_v41_pcp.py::test_pcp_generates_with_pipeline_or_data_parallelism
+
 - label: ":nvidia: (H200 MIG 35GB) Basic Models (Other)"
   device: h200_35gb
   key: basic-models-tests-other
@@ -118,6 +144,7 @@ steps:
       tests/models/test_deepseek_v41_decoder_replay_layers.py
       tests/models/test_deepseek_v41_replay_batch.py
       tests/models/test_deepseek_v41_pcp.py
+      --deselect=tests/models/test_deepseek_v41_pcp.py::test_pcp_generates_with_pipeline_or_data_parallelism
       tests/models/test_deepseek_v41_pipeline.py
       tests/models/deepseek_v41/nvidia/test_fused_markov.py
       tests/models/test_muse_spark_rocm_loading.py
