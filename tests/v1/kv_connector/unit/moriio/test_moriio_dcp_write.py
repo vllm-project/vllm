@@ -599,6 +599,7 @@ def test_owned_layers_reach_only_versioned_producers_at_their_tp():
             assert (sock.recv_multipart()[1] != b"") == served
     producer = _worker(0, 8, SPECS)
     producer.is_producer, producer.cp_kv_cache_interleave_size = True, 1
+    producer.sliding_window_reaches = []
     with pytest.raises(HandshakeRefusedError, match="needs TP 4, got 8"):
         producer._moriio_handshake("127.0.0.1", port, 4, "decode")
 

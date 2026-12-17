@@ -20,7 +20,7 @@ use vllm_engine_core_client::protocol::multimodal::{
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
+    MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
     VisionModalitySupport, tensor,
 };
 use crate::error::{Result, bail_multimodal, multimodal};
@@ -48,7 +48,7 @@ impl MultimodalModelInfo {
         &self,
         sources: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>,
         model_dtype: ModelDtype,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<PreparedMedia> {
         let support = self
             .video
@@ -289,6 +289,7 @@ mod tests {
                 Arc::new(qwen3_vl_tokenizer()),
                 std::collections::HashMap::new(),
                 &std::collections::HashMap::new(),
+                &Default::default(),
                 &crate::multimodal::models::test_helpers::builtin(),
             )
         };

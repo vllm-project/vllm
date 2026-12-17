@@ -17,7 +17,9 @@ use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::error::{Error, ErrorKind};
 use crate::event::{AssistantContentBlock, AssistantToolCall};
-use crate::renderer::test_utils::{FixtureFile, FixtureRequestOptions, fixture_chat_request};
+use crate::renderer::test_utils::{
+    FixtureFile, FixtureRequestOptions, fixture_chat_request, tool_search_request,
+};
 use crate::request::{ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode};
 
 const PINNED_DATE: &str = "2025-06-28";
@@ -310,7 +312,6 @@ struct PythonParityCase {
 /// Token IDs match Python vLLM's Harmony path, with both tokenizer backends
 /// of the GPT-OSS checkpoint.
 #[tokio::test]
-#[serial_test::file_serial(hf_gpt_oss)]
 async fn matches_python_token_ids() {
     let fixtures: PythonParityFixtures =
         serde_json::from_str(include_str!("fixtures/python_parity.json")).unwrap();
@@ -344,4 +345,18 @@ async fn matches_python_token_ids() {
             assert_eq!(rendered, case.token_ids, "{name}");
         }
     }
+}
+
+/// Harmony has no form of a tool reference: a tool search result is written
+/// as the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let mut request = tool_search_request(&["get_weather", "get_time"]);
+    request.chat_options.template_kwargs.clear();
+    let prompt = render_prompt_text(&request);
+    let result = prompt.split_once("<|start|>functions.tool_search").unwrap().1;
+    let result = result.split_once("<|end|>").unwrap().0;
+    expect![[r#"
+        <|channel|>commentary to=assistant<|message|>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}"#]].assert_eq(result);
 }

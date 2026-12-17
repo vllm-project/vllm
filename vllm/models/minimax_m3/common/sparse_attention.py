@@ -81,6 +81,10 @@ from vllm.v1.kv_cache_interface import (
 
 logger = init_logger(__name__)
 
+# Transformers v5.26 renamed `minimax_m3_sparse` to `indexed_attention`
+# TODO: Delete minimax_m3_sparse once Transformers 5.26.0 is the minimum version.
+SPARSE_LAYER_TYPES = ("minimax_m3_sparse", "indexed_attention")
+
 
 def _minimax_m3_aiter_sparse_pa_requested() -> bool:
     return rocm_aiter_ops.is_enabled() and rocm_aiter_ops.is_shuffle_kv_cache_enabled()

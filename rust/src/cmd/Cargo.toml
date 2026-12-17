@@ -43,6 +43,7 @@ vllm-tracing.workspace = true
 
 [dev-dependencies]
 expect-test.workspace = true
+libc.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 tempfile.workspace = true
 vllm-engine-core-client = { workspace = true, features = ["test-util"] }
