@@ -68,7 +68,7 @@ does not declare how to split counts as one head per TP shard, so only equal TP
 sizes can compare it.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -79,6 +79,7 @@ from vllm.triton_utils import HAS_TRITON
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, VllmConfig
+    from vllm.v1.request import Request
 
 MAX_KV_HEADS_PER_LAYER = 1 << 16
 """The stride between layers' slice IDs (`H` in the slice factor).
@@ -91,6 +92,18 @@ global positions."""
 
 ReplicaKey = tuple[int, int]
 """`(replicas, replica_index)` of the layers a partial checksum covers."""
+
+KVChecksumMismatchCallback = Callable[["Request", dict[int, list[int]]], None]
+"""Request and mismatched block positions per KV cache group."""
+
+
+@dataclass(frozen=True)
+class KVStoreChecksumLoad:
+    """Full blocks loaded from a store, with one prefix hash per block."""
+
+    # Group ID -> first block position and physical IDs in position order.
+    groups: dict[int, tuple[int, list[int]]]
+    on_mismatch: KVChecksumMismatchCallback | None = None
 
 
 @dataclass

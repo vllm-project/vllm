@@ -203,25 +203,32 @@ The figure below shows how the worker connector works with the attention module 
 
 ### Adding checksum support to a KV connector
 
-Override `KVConnectorBase_V1.validate_kv_checksum` to check connector options before
-vLLM loads weights. The default raises `NotImplementedError`. For a P/D connector,
-forward the producer checksum to the consumer through `kv_transfer_params` or the
-connector's transfer protocol.
+Before loading weights, vLLM checks that each enabled connector implements a
+checksum interface from `kv_connector/v1/base.py`. To reject unsupported options,
+override the class method `validate_checksum_config(cls, kv_transfer_config)`.
 
-For a store that saves full blocks per rank, return `False` from `sends_kv_checksums`
-and implement these steps.
+For P/D handoff, inherit `SupportsKVHandoffChecksum`. Report handoff loads as
+`CacheHitSource.P2P` and forward the producer's checksums through
+`kv_transfer_params` or the connector's transfer protocol.
+
+For a store, implement `SupportsKVStoreChecksum`. Use the same rank layout on
+save and load. Each full KV block must cover one request hash block.
 
 1. Accept the shared worker in `set_kv_checksum_worker` before cache registration.
-   A disabled child of `MultiConnector` can also receive this worker.
-2. Call `init_block_checksums()` to get one eight-byte entry per physical block.
-   After the forward pass, call `save_block_checksums()` with the group, starting
-   block position, block IDs and prefix hashes. Wait for those writes before
-   reading the entries or releasing the blocks, even if you skip a save.
-3. Store each entry with its KV. Restore both before reporting a completed load.
-4. Return `(True, on_mismatch)` from `get_kv_checksum_policy(request)` for a
-   verified store load. The callback receives the request and the mismatched
-   block positions by cache group. An incomplete report fails verification
-   without identifying corrupt blocks for eviction.
+   Call `init_block_checksums()` to get one eight-byte entry per physical block.
+2. When the KV is ready, call `save_block_checksums()` for the blocks this worker
+   will save. Pass the group, first block position, block IDs and prefix hashes.
+   The worker tags each checksum with the prefix hash and layer fingerprint.
+   Order store reads and block release after the checksum writes on the stream.
+3. Store each entry with its KV. Restore both before reporting success.
+   Report a failed load if the stored checksum is missing.
+4. Import `KVStoreChecksumLoad` from `kv_checksum/checksum.py`. In
+   `get_kv_checksum_load(request, num_tokens, num_external_tokens)`, return
+   `KVStoreChecksumLoad(groups, on_mismatch)` before `update_state_after_alloc`.
+   Map each group ID to its first block position and physical IDs in position
+   order. Return `None` only if the request has no store load. The optional
+   callback receives the request and confirmed mismatched positions per group.
+   Missing reports fail verification without eviction.
 
 ## Third-party contributions
 

@@ -1824,27 +1824,38 @@ def test_scheduler_removes_blocks_that_failed_kv_checksums():
     """Send only mismatched hashes, translating engine groups to Store groups."""
     vllm_config = _make_vllm_config()
     vllm_config.kv_transfer_config.enable_kv_checksum = True
-    kv_config = _make_kv_cache_config()
     ring = circular_buffer_layer(
         block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
     )
-    kv_config.kv_cache_groups.insert(0, make_kv_cache_group(["ring"], ring))
-    (request,) = create_requests(1, num_tokens=48)
-    with (
-        set_current_vllm_config(vllm_config),
-        patch.object(worker, "make_zmq_socket") as socket,
-    ):
-        conn = mooncake_store_connector.MooncakeStoreConnector(
-            vllm_config, KVConnectorRole.SCHEDULER, kv_config
-        )
+    full = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    kv_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["ring"], ring),
+            make_kv_cache_group(["full"], full),
+        ],
+    )
+    (request,) = create_requests(1, num_tokens=64)
+    with patch.object(worker, "make_zmq_socket") as socket:
+        engine = create_scheduler(vllm_config, num_blocks=16, kv_cache_config=kv_config)
+    conn = engine.connector
+    assert isinstance(conn, mooncake_store_connector.MooncakeStoreConnector)
+    socket.return_value.recv.return_value = (48).to_bytes(4, "big")
+    assert conn.get_num_new_matched_tokens(request, 16) == (32, True)
+    blocks = engine.kv_cache_manager.allocate_slots(request, num_new_tokens=48)
+    assert blocks is not None
+    load = conn.get_kv_checksum_load(request, 48, 32)
+    assert load.groups == {1: (1, blocks.get_block_ids()[1][1:3])}
+    assert load.on_mismatch is not None
+
     socket.return_value.recv.return_value = protocol.RESP_OK
-    enabled, on_mismatch = conn.get_kv_checksum_policy(request)
-    assert enabled
-    assert on_mismatch is not None
-    on_mismatch(request, {})
-    on_mismatch(request, {1: [1, 2]})
+    load.on_mismatch(request, {})
+    load.on_mismatch(request, {1: [1, 2]})
     assert conn.reset_cache()  # Wait for the queued removal.
-    removal, reset = socket.return_value.send_multipart.call_args_list
+    _, removal, reset = socket.return_value.send_multipart.call_args_list
     tag, payload = removal.args[0]
     assert tag == protocol.REMOVE_MSG
     assert msgspec.msgpack.decode(payload) == [

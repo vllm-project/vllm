@@ -27,13 +27,13 @@ from vllm.distributed.kv_events import (
     KVConnectorKVEvents,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    KVChecksumMismatchCallback,
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
     SupportsHMA,
+    SupportsKVStoreChecksum,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -56,6 +56,7 @@ from .scheduler import MooncakeStoreScheduler
 from .worker import MooncakeStoreWorker
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_checksum.checksum import KVStoreChecksumLoad
     from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
 
 
@@ -127,7 +128,7 @@ class MooncakeStoreKVEvents(KVConnectorKVEvents):
         return f"<MooncakeStoreKVEvents events={self.get_all_events()}>"
 
 
-class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
+class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA, SupportsKVStoreChecksum):
     """KV connector using MooncakeDistributedStore as shared KV pool."""
 
     @staticmethod
@@ -141,7 +142,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     @classmethod
-    def validate_kv_checksum(cls, kv_transfer_config: KVTransferConfig) -> None:
+    def validate_checksum_config(cls, kv_transfer_config: KVTransferConfig) -> None:
         if cls._is_capacity_only(kv_transfer_config):
             return
         extra = kv_transfer_config.kv_connector_extra_config
@@ -386,17 +387,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 self._kv_cache_events = None
             yield from events
 
-    @property
-    def sends_kv_checksums(self) -> bool:
-        return False
-
-    def get_kv_checksum_policy(
-        self, request: Request
-    ) -> tuple[bool, KVChecksumMismatchCallback | None]:
+    def get_kv_checksum_load(
+        self, request: Request, num_tokens: int, num_external_tokens: int
+    ) -> "KVStoreChecksumLoad":
         assert self.connector_scheduler is not None
-        if self.connector_scheduler.kv_checksums:
-            return True, self.connector_scheduler.on_kv_checksum_mismatch
-        return False, None
+        return self.connector_scheduler.get_kv_checksum_load(request)
 
     # ============================================================
     # Worker-side methods

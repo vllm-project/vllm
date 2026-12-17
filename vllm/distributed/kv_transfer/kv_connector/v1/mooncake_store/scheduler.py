@@ -8,6 +8,7 @@
 from collections.abc import Sequence
 
 from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_checksum.checksum import KVStoreChecksumLoad
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
@@ -169,7 +170,6 @@ class MooncakeStoreScheduler:
         )
         self._store_coord: MooncakeStoreCoordinator | None = None
         self.enable_partial_hash_hits = False
-        self.kv_checksums = False
         if not self._capacity_only:
             assert all(map(is_mamba_prefix_caching_group, mamba_groups.values())), (
                 "MooncakeStoreScheduler requires prefix caching for Mamba layers"
@@ -178,9 +178,7 @@ class MooncakeStoreScheduler:
                 kv_cache_config, vllm_config, self._block_size, self._hash_block_size
             )
             self.enable_partial_hash_hits = self._store_coord.enable_partial_hash_hits
-            self.kv_checksums = offloads_kv_checksums(
-                self._store_coord, vllm_config, kv_cache_config
-            )
+            offloads_kv_checksums(self._store_coord, vllm_config, kv_cache_config)
 
         self.client = LookupKeyClient(vllm_config)
         self._kv_cache_manager: KVCacheManager | None = None
@@ -826,6 +824,19 @@ class MooncakeStoreScheduler:
         request no longer defers its own free.
         """
         return bool(self._pinned_saves)
+
+    def get_kv_checksum_load(self, request: Request) -> KVStoreChecksumLoad:
+        """Select the full blocks this lookup will restore, by engine group ID."""
+        assert self._kv_cache_manager is not None
+        spec = self.load_specs[request.request_id]
+        rows = self._kv_cache_manager.get_blocks(request.request_id).blocks
+        first = spec.start_token(self._block_size) // self._hash_block_size
+        end = spec.kvpool_cached_tokens // self._hash_block_size
+        groups = {
+            group_id: (first, [b.block_id for b in rows[group_id][first:end]])
+            for group_id in self._store_group_ids
+        }
+        return KVStoreChecksumLoad(groups, self.on_kv_checksum_mismatch)
 
     def on_kv_checksum_mismatch(
         self, request: Request, mismatches: dict[int, list[int]]
