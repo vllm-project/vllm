@@ -910,10 +910,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     endif()
 
     # Octave KV cache (store, decode, rotation, prefill): only built for the
-    # validated architectures, gfx1100 (RDNA3), gfx1151 (RDNA3.5) and gfx942
-    # (MI300).
+    # validated architectures, gfx1100 (RDNA3), gfx1150/gfx1151 (RDNA3.5) and
+    # gfx942 (MI300).
     set(VLLM_OCTAVE_KV OFF)
-    if(VLLM_GPU_ARCHES MATCHES "gfx942|gfx1100|gfx1151")
+    if(VLLM_GPU_ARCHES MATCHES "gfx942|gfx1100|gfx1150|gfx1151")
       set(VLLM_OCTAVE_KV ON)
       list(APPEND VLLM_STABLE_EXT_SRC
         "csrc/attention/octave_torch_bindings.cpp"
@@ -1066,6 +1066,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       HIP_STANDARD_REQUIRED ON
       HIP_ARCHITECTURES "${VLLM_OCTAVE_RDNA4_ARCHES}"
       POSITION_INDEPENDENT_CODE ON)
+    # Compressed like the rest of _C_stable_libtorch: llvm-objdump --offloading (the release
+    # arch check in Dockerfile.rocm) reads only the bundles of the first one's kind.
+    target_compile_options(octave_rdna4 PRIVATE --offload-compress)
     target_link_libraries(_C_stable_libtorch PRIVATE octave_rdna4)
     message(STATUS
       "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
