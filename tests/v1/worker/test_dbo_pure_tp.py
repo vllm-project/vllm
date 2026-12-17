@@ -122,7 +122,7 @@ def _config(
             is_multimodal_model=mm,
             is_encoder_decoder=enc_dec,
             is_hybrid=False,
-            architecture="ErgoForCausalLM",
+            architecture="LlamaForCausalLM",
             hf_text_config=SimpleNamespace(enable_ihc=False),
         ),
         kernel_config=SimpleNamespace(moe_backend="auto"),
@@ -201,6 +201,19 @@ def test_all_reduce_overlap_rejects_cuda_residual_sequence_parallel(
     unsupported = VllmConfig._get_dbo_unsupported_features(cfg)
     assert any("sequence parallelism" in reason for reason in unsupported)
     monkeypatch.setattr(envs, "VLLM_RESIDUAL_SP_MIN_TOKENS", 0)
+    assert not VllmConfig._get_dbo_unsupported_features(cfg)
+
+
+@pytest.mark.parametrize("ep", [False, True])
+def test_all_reduce_overlap_rejects_ergo_on_rocm(monkeypatch, ep):
+    from vllm.platforms import current_platform
+
+    cfg = _config(ep=ep, schedule="all-reduce-overlap")
+    cfg.model_config.architecture = "ErgoForCausalLM"
+    monkeypatch.setattr(type(current_platform), "is_rocm", lambda self: True)
+    unsupported = VllmConfig._get_dbo_unsupported_features(cfg)
+    assert any("Ergo" in reason for reason in unsupported)
+    monkeypatch.setattr(type(current_platform), "is_rocm", lambda self: False)
     assert not VllmConfig._get_dbo_unsupported_features(cfg)
 
 
