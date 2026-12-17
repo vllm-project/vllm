@@ -360,6 +360,8 @@ class SharedOffloadRegion:
 
     `private=True` declares that no peer maps this file: it takes no barrier
     or shard population, and its unlink owner removes the path after mapping.
+    `join_only=True` refuses to create the file. The opener must find one
+    that workers already mapped.
     """
 
     BLOCK_SIZE_ALIGNMENT: int = mmap.PAGESIZE
@@ -377,6 +379,7 @@ class SharedOffloadRegion:
         populate_shard: tuple[int, int] | None = None,
         num_segments: int = 1,
         unlink_owner: bool,
+        join_only: bool = False,
         private: bool = False,
         populate: bool = True,
         mmap_path: str | None = None,
@@ -385,6 +388,7 @@ class SharedOffloadRegion:
         assert not private or (
             unlink_owner and barrier is None and populate_shard is None
         )
+        assert not (private and join_only)
         self.page_size = mmap.PAGESIZE
         assert kv_bytes_per_chunk % self.page_size == 0
         # The runtime that registered pinned ranges is also the one that
@@ -456,8 +460,10 @@ class SharedOffloadRegion:
                 # to reach expected size.
                 _wait_for_file_size(self.fd, self._segments[0][2])
                 if not mmap_path or unlink_owner:
-                    for path, _, _ in self._segments:
-                        stat = os.stat(path)
+                    for path, offset, _ in self._segments:
+                        # Segment 0 is self.fd. stat(path) can name a file
+                        # created after this open.
+                        stat = os.fstat(self.fd) if offset == 0 else os.stat(path)
                         self._mmap_identities[path] = (stat.st_dev, stat.st_ino)
                 logger.info("Opened existing mmap file %s", self.mmap_path)
             else:
@@ -468,6 +474,11 @@ class SharedOffloadRegion:
                 created_path = True
                 stat = os.fstat(self.fd)
                 self._mmap_identities[self.mmap_path] = (stat.st_dev, stat.st_ino)
+                if join_only:
+                    raise RuntimeError(
+                        f"{self.mmap_path} must already exist; "
+                        "the scheduler only joins a region workers mapped"
+                    )
                 if not mmap_path:
                     # Reclaim orphaned engine files before checking capacity.
                     # Unlinking keeps any surviving workers' mappings intact.
@@ -621,13 +632,12 @@ class SharedOffloadRegion:
                 if fd != self.fd:
                     os.close(fd)
 
-    def _unlink(self) -> bool:
+    def _unlink(self) -> None:
         """Unlink only segment paths that still name this generation.
 
         The first file goes last: while it exists, its lock keeps the startup
         sweep away, and once it is unlocked the sweep can finish the rest.
         """
-        unlinked = False
         for path, _, _ in reversed(self._segments):
             identity = self._mmap_identities.get(path)
             if identity is None:
@@ -637,12 +647,10 @@ class SharedOffloadRegion:
                 if (stat.st_dev, stat.st_ino) == identity:
                     os.unlink(path)
                     logger.info("Unlinked mmap file %s", path)
-                    unlinked = True
                 else:
                     logger.warning(
                         "Kept mmap file %s: it no longer names our region", path
                     )
-        return unlinked
 
     def prefault_ranges(
         self, shard: tuple[int, int] | None = None
@@ -848,7 +856,12 @@ class SharedOffloadRegion:
             logger.warning("Failed to unlink path %s", self.mmap_path, exc_info=True)
 
     def cleanup(self) -> None:
-        """Release resources owned by this process during normal shutdown."""
+        """Release this process's mapping.
+
+        Also unlinks the default path when this process created it for its
+        peers. A SIGKILL before the owner's unlink still leaks that file;
+        #73343 reclaims it.
+        """
         if self._created_for_peers and self.fd is not None:
             self._unlink_for_abort()
         self._cleanup_local_resources()

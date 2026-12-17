@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.cpu.helpers import _nhd_mapping, _ref
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -16,33 +17,16 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.endpoints.local import pin_mmap_region
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
+from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.worker import (
     SingleDirectionOffloadingHandler,
     _build_copy_plan,
-    _canonical_block_sizes,
     _canonical_page_ids,
-    pin_mmap_region,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
-
-
-def _ref(mapping: CanonicalPageMapping, tensor_idx: int = 0) -> CanonicalKVCacheRef:
-    return CanonicalKVCacheRef(
-        tensor_idx=tensor_idx,
-        page_size_bytes=mapping.local_page_size_bytes,
-        mapping=mapping,
-    )
-
-
-def _nhd_mapping() -> CanonicalPageMapping:
-    # 4-token NHD page at tp=4, rank 2: K and V runs of 4x128B fragments
-    runs = (
-        CopyRun(0, 256, 128, 4, 128, 512),
-        CopyRun(512, 2304, 128, 4, 128, 512),
-    )
-    return CanonicalPageMapping(4096, 1024, runs, 1, 0, True)
 
 
 def test_copy_plan_unrolls_runs():
@@ -73,13 +57,6 @@ def test_writer_rotation_matches_is_writer():
     assert ids.tolist() == [14, 15, 28, 29, 30, 31, 36, 37, 38, 39]
     mask = ids % mapping.num_writers == mapping.writer_index
     assert mask.tolist() == [mapping.is_writer(int(b)) for b in ids]
-
-
-def test_canonical_block_sizes_take_max_per_tensor():
-    identity = CopyRun(0, 0, 512, 1, 512, 512)
-    small = CanonicalPageMapping(2048, 512, (identity,), 1, 0, False)
-    refs = [[_ref(_nhd_mapping(), 0), _ref(small, 0)], [_ref(small, 1)]]
-    assert _canonical_block_sizes(refs, 2) == [4096, 2048]
 
 
 def _tp2_rank_mapping(rank: int) -> CanonicalPageMapping:
@@ -127,7 +104,7 @@ def _canonical_handler(cpu_tensor, mapping, device_to_cpu):
     page = mapping.local_page_size_bytes
     refs = [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page, mapping=mapping)]]
     return SingleDirectionOffloadingHandler(
-        cpu_tensors=[cpu_tensor],
+        cpu_rows=[TensorRows.of(cpu_tensor)],
         blocks_per_chunk=1,
         layer_refs_per_group=refs,
         device_to_cpu=device_to_cpu,
