@@ -41,6 +41,16 @@ new, reading vLLM's KV records and weights as loaded.
   (`MonoBuild.tp4_tuned`) also moves tag-free peer words and runs a shorter
   chain in front of the MoE; the FFN seam's tag-free words
   (`MonoBuild.dense_seam`) serve every TP4 layer at up to 24 rows.
+- gfx942's fast build (`MonoBuild.fast`): at TP8 on an MI300X (304 compute
+  units), K2 runs one CTA a CU (`arch.k2_ctas`) and the whole
+  layers take paths built for that grid: the attention all-reduce as a
+  reduce-scatter and an all-gather on the CTAs past 256, a split K1 seam and
+  front, the MoE's up / gate GEMVs on a fold-encoded copy of w13
+  (`weights942.fold_copy`). They give the other paths' values bit for bit.
+  The FFN launch, with a plain copy of w13, is unchanged. Under
+  `VLLM_BATCH_INVARIANT`, on another GPU (an MI325X among them), in a TP
+  group that mixes MI300X with another GPU, and at TP4, gfx942 compiles its
+  256-CTA kernels unchanged.
 - Contract: a drop-in for `DeepseekV4DecoderLayer.forward`:
   in  `x` (the previous FFN output, reduced, bf16 [M, 5120]), `residual`
       (bf16 [M, 4, 5120]), `post_mix` [M, 4, 1], `res_mix` [M, 4, 4],
@@ -101,6 +111,8 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   of a peer (each step's reduce waits on every rank's push).
   The TP4 tuned build's two all-gathers (FFN seam, MoE) push tag-free words
   instead (`common/sync.py`, `dense_put`), in regions past the tagged ones.
+  gfx942's fast build keeps its reduce-scatter and all-gather regions there
+  (`layer.rsag_shift`).
 
 ## DSpark draft head and glue (outside the layer launches)
 
