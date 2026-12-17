@@ -1098,9 +1098,8 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     assert copied == 4
     assert embedding.weight.device.type == "cpu"
     assert embedding.weight.is_pinned()
-    if current_platform.is_cuda():
-        # Pinned at its exact size, not through torch's power-of-two allocator.
-        assert pinned_after == pinned_before
+    # Pinned at its exact size, not through torch's power-of-two allocator.
+    assert pinned_after == pinned_before
     assert output.dtype == storage_dtype
     expected = loaded_weight[input_ids.cpu()].to(device="cuda:0")
     torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
