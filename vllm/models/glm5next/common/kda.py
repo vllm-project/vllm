@@ -1289,6 +1289,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             if attn_metadata_narrowed.num_prefills == 0:
                 return
+            if replayssm_spec_out is not None:
+                assert non_spec_token_indx is not None
+                f_a = f_a.index_select(0, non_spec_token_indx)
+                g_a = g_a.index_select(0, non_spec_token_indx)
             g1, g2 = self._gates(f_a, g_a)
         assert g1 is not None and g2 is not None
         g1 = g1[:, :num_actual_tokens]
@@ -1345,7 +1349,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 beta_spec = beta.index_select(1, spec_token_indx)
             if non_spec_token_indx is not None and non_spec_token_indx.numel() > 0:
                 qkv_ns = qkv_proj_states.index_select(0, non_spec_token_indx)
-                g1_ns = g1.index_select(1, non_spec_token_indx)
+                g1_ns = (
+                    g1
+                    if replayssm_spec_out is not None
+                    else g1.index_select(1, non_spec_token_indx)
+                )
                 beta_ns = beta.index_select(1, non_spec_token_indx)
             else:
                 qkv_ns = g1_ns = beta_ns = None
@@ -1594,6 +1602,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # --- merge spec / non-spec outputs back into token order ---
         if use_spec and core_attn_out_non_spec is not None:
             assert core_attn_out_spec is not None
+            if replayssm_spec_out is not None:
+                # ReplaySSM already normalized the verification rows.
+                core_attn_out_non_spec = self.o_norm(core_attn_out_non_spec, g2)
             core_attn_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
             core_attn_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
         elif use_spec:
@@ -1606,12 +1617,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 core_attn_out[0, num_fused_decodes:num_actual_tokens] = (
                     core_attn_out_non_spec[0, : num_actual_tokens - num_fused_decodes]
                 )
-        if self._norm_in_forward:
+        if self._norm_in_forward and replayssm_spec_out is None:
             # Rows from the fused decode kernel are normed already.
             live_out = core_attn_out[:, num_fused_decodes:num_actual_tokens]
             normed = self.o_norm(live_out, g2[num_fused_decodes:num_actual_tokens])
             if normed.data_ptr() != live_out.data_ptr():
                 live_out.copy_(normed)
-        if replayssm_spec_out is not None:
-            # The kernel's verify rows are normed already.
-            core_attn_out.index_copy_(1, spec_token_indx, replayssm_spec_out)
