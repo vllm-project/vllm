@@ -1259,6 +1259,7 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
         last_token_indices=None,
         current_draft_step=None,
         input_buffers=None,
+        early_exit=None,
         _copy_request_inputs=lambda *a, **kw: None,
     )
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
