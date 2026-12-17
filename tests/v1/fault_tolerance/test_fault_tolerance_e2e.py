@@ -43,7 +43,8 @@ SCALE_DOWN_DEADLINE_S = 20
 
 
 # Patches ``gpu.dp_utils.sync_cudagraph_and_dp_padding`` (or, with
-# ``target=async_eplb``, the async EPLB worker between two layer transfers) to
+# ``target=async_eplb``, the async EPLB worker between two layer transfers, or
+# with ``target=async_eplb_apply``, the apply of a layer on the main thread) to
 # raise on ``rank`` once armed (via /collective_rpc). Gated on
 # VLLM_FT_TEST_INJECT_FAULT.
 _FAULT_INJECT_SITECUSTOMIZE = """\
@@ -56,6 +57,7 @@ _MODULE = "vllm.v1.worker.gpu.dp_utils"
 _ATTR = "sync_cudagraph_and_dp_padding"
 _WORKER_MODULE = "vllm.v1.worker.gpu_worker"
 _EPLB_MODULE = "vllm.distributed.eplb.async_worker"
+_EPLB_STATE_MODULE = "vllm.distributed.eplb.eplb_state"
 
 if _SPEC:
     _f = dict(kv.split("=", 1) for kv in _SPEC.split(","))
@@ -100,6 +102,18 @@ if _SPEC:
 
         m.transfer_layer_to_buffer = _faulting_job
 
+    def _patch_eplb_apply(m):
+        _orig_apply = m.EplbModelState._move_to_workspace
+
+        def _faulting_apply(*args, **kwargs):
+            rank = m.get_ep_group().rank_in_group
+            if _TARGET == "async_eplb_apply" and rank == _RANK and _ARMED[0]:
+                _ARMED[0] = False
+                raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
+            return _orig_apply(*args, **kwargs)
+
+        m.EplbModelState._move_to_workspace = _faulting_apply
+
     _real_import = builtins.__import__
 
     def _hook(name, *a, **k):
@@ -122,6 +136,14 @@ if _SPEC:
         ):
             e._ft_patched = True
             _patch_eplb(e)
+        s = sys.modules.get(_EPLB_STATE_MODULE)
+        if (
+            s is not None
+            and hasattr(s, "EplbModelState")
+            and not getattr(s, "_ft_patched", False)
+        ):
+            s._ft_patched = True
+            _patch_eplb_apply(s)
         # Expose arming to /collective_rpc via a Worker method.
         w = sys.modules.get(_WORKER_MODULE)
         if (
@@ -607,6 +629,48 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
             f"(diff: {recovered_accuracy - initial_accuracy:+.3f})\n"
             f"  Tolerance:   {ACCURACY_TOL:.3f}"
         )
+
+
+@pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
+@multi_gpu_test(num_gpus=2)
+def test_async_eplb_apply_failure_fails_retry_on_every_engine(monkeypatch, tmp_path):
+    """A layer that fails to apply on one rank can leave the ranks with
+    different placements, and nothing restores them. Every engine stops, and
+    the recovery vote fails retry on every engine, so none serves again.
+    """
+    faulted_rank = 1
+    _install_fault_injection(
+        monkeypatch, tmp_path, rank=faulted_rank, target="async_eplb_apply"
+    )
+    server_args = [
+        "--enable-eplb",
+        "--eplb-config.use_async",
+        "true",
+        "--eplb-config.step_interval",
+        "16",
+        "--eplb-config.window_size",
+        "16",
+    ]
+    with _ft_manager(server_args) as servers:
+        servers_by_rank = _servers_by_rank(servers, 2)
+        engines = list(servers_by_rank.values())
+        _assert_serving_and_healthy(engines)
+        _arm_ft_injection(engines)
+        _drive_to_faulted(servers_by_rank, match_values={"unhealthy"})
+
+        round_id = str(uuid.uuid4())
+        for server in engines:
+            _apply_ft(server, "retry", request_id=round_id)
+        failed = _wait_for_engines(
+            engines, match_key="ft_state", match_values={"failed"}
+        )
+        assert all(failed), failed
+        assert "restart the engine" in failed[faulted_rank]["ft_error"], failed
+        assert "Recovery vote failed" in failed[1 - faulted_rank]["ft_error"], failed
+        assert [_get_ft_status(s)["engines"][0]["status"] for s in engines] == [
+            "unhealthy",
+            "unhealthy",
+        ]
 
 
 @pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
