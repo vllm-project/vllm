@@ -220,6 +220,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CacheConfig,
+    CUDAGraphMode,
     ModelConfig,
     VllmConfig,
     get_current_vllm_config,
@@ -235,6 +236,7 @@ from vllm.forward_context import (
     ForwardContext,
     get_forward_context,
     in_piecewise_cudagraph,
+    is_forward_context_available,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
@@ -260,6 +262,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
     get_and_maybe_dequant_weights,
+    get_fp8_min_max,
     kFp8Dynamic64Sym,
     kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
@@ -339,6 +342,23 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _FP8_DTYPE = current_platform.fp8_dtype()
+
+
+# ForwardContext.additional_kwargs key: layer name -> _DeferredRoPEKVCache.
+_DEFERRED_ROPE_KV_CACHE_KEY = "mla_deferred_rope_kv_cache"
+
+
+@dataclass(slots=True)
+class _DeferredRoPEKVCache:
+    """fused_rope_unified_mla_kv_cache_update inputs that forward_impl's fused
+    decode query kernel needs to do the RoPE and KV-cache write instead."""
+
+    positions: torch.Tensor
+    cos_sin_cache: torch.Tensor
+    is_neox: bool
+    slot_mapping: torch.Tensor
+    k_scale: torch.Tensor
+    num_padded_heads: int
 
 
 def _detect_output_quant_key(
@@ -461,6 +481,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     supports_dense_mha_prefill: ClassVar[bool] = True
     # PCP+DCP is validated per model; subclasses opt in.
     supports_pcp_dcp: ClassVar[bool] = False
+    # Sparse MLA PCP CUDA graphs (dcp == 1) are validated per model; subclasses opt in.
+    supports_sparse_pcp_cudagraph: bool = False
     # Models using a compatible paged sparse backend may opt in.
     supports_fp8_ds_mla_sliding_window: ClassVar[bool] = False
 
@@ -640,7 +662,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         )
         self.impl = impl  # type: ignore[assignment]
         # ShardQ (see vllm.v1.attention.ops.shardq), if the impl supports it.
-        self.use_shardq = shardq_eligible and getattr(impl, "use_shardq", False)
+        self.use_shardq = shardq_eligible and impl.use_shardq
+        impl.use_shardq = self.use_shardq
         # Indexer cache bytes per token, for DCP ShardQ (0: no indexer).
         self.shardq_index_entry_bytes = 0
         if self.use_shardq:
@@ -820,7 +843,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.is_aiter_triton_bf16_bmm_enabled = rocm_aiter_ops.is_mla_enabled()
         # Replaces the bf16 W_UK bmm, the q concat + fp8 quant and the head
         # padding, so only the torch.bmm path qualifies.
-        self.is_aiter_fused_decode_query_enabled = (
+        aiter_fused_decode_query_supported = (
             rocm_aiter_ops.is_mla_enabled()
             and not self.is_aiter_triton_fp8_bmm_enabled
             and not self.is_aiter_triton_fp4_bmm_enabled
@@ -829,7 +852,23 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             and is_quantized_kv_cache(self.kv_cache_dtype)
             and getattr(self.impl, "supports_quant_query_input", False)
             and self.impl.dcp_world_size == 1
+        )
+        self.is_aiter_fused_decode_query_enabled = (
+            aiter_fused_decode_query_supported
             and rocm_aiter_ops.is_fused_bf16_bmm_cat_quant_pad_mla_tuned(
+                self.num_heads, self.kv_lora_rank, self.qk_nope_head_dim
+            )
+        )
+        # The variant that also does the RoPE and the KV-cache write of
+        # fused_rope_unified_mla_kv_cache_update.
+        self.is_aiter_fused_rope_kv_cache_decode_query_enabled = (
+            aiter_fused_decode_query_supported
+            and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and not self.impl.is_sparse
+            and not self.use_pcp
+            and not self.use_shardq
+            and self.hisparse_cache is None
+            and rocm_aiter_ops.is_fused_bf16_bmm_rope_cat_quant_pad_cache_mla_tuned(
                 self.num_heads, self.kv_lora_rank, self.qk_nope_head_dim
             )
         )
@@ -902,6 +941,20 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     @property
     def writes_kv_cache(self) -> bool:
         return self.kv_sharing_target_layer_name is None or self.writes_shared_kv_cache
+
+    def reserve_profile_memory(self, like: torch.Tensor) -> None:
+        """Claim in the memory profile run, which skips attention, what a real
+        step allocates. A full chunk's `kv_b_proj` output and concatenated `k`
+        are alive together in `_compute_prefill_context`."""
+        shape = (self.chunked_prefill_workspace_size, self.num_heads)
+        kv_nope = like.new_empty((*shape, self.qk_nope_head_dim + self.v_head_dim))
+        k = like.new_empty((*shape, self.qk_nope_head_dim + self.qk_rope_head_dim))
+        del kv_nope, k
+        self.impl.reserve_workspace()
+        if self.use_shardq and self.impl.dcp_world_size > 1:
+            from vllm.v1.attention.ops.dcp_shardq.context import reserve_dcp_shardq
+
+            reserve_dcp_shardq(self, like.device)
 
     @property
     def chunked_prefill_workspace_size(self) -> int:
@@ -1122,26 +1175,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
 
         if attn_metadata is None:
-            # During the profile run try to simulate to worse case output size
-            # for `self.kv_b_proj(kv_c_normed)` in `_compute_prefill_context`
-            # since this can be large
-            _ = torch.empty(
-                (
-                    self.chunked_prefill_workspace_size,
-                    self.num_heads,
-                    self.qk_nope_head_dim + self.v_head_dim,
-                ),
-                device=k_c_normed.device,
-                dtype=k_c_normed.dtype,
-            )
-            self.impl.reserve_workspace()
-            if self.use_shardq and self.impl.dcp_world_size > 1:
-                from vllm.v1.attention.ops.dcp_shardq.context import (
-                    reserve_dcp_shardq,
-                )
-
-                reserve_dcp_shardq(self, k_c_normed.device)
-
+            self.reserve_profile_memory(k_c_normed)
             # The zero fill is required when used with DP + EP
             # to ensure all ranks within a DP group compute the
             # same expert outputs.
@@ -1150,6 +1184,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             return output.fill_(0)
 
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
+        deferred_rope_kv_cache = self._take_deferred_rope_kv_cache()
 
         num_actual_toks = attn_metadata.num_actual_tokens
         if self.use_pcp and self.impl.dcp_world_size > 1 and quant_key is not None:
@@ -1170,6 +1205,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # Opaque per-token byte formats stay as raw uint8
             "fp8_ds_mla",
             "nvfp4_ds_mla",
+            "nvfp4",
         ):
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
@@ -1187,6 +1223,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             if not use_mha:
                 num_mqa_tokens = q.size(0)
                 num_mha_tokens = 0
+        assert deferred_rope_kv_cache is None or (
+            num_mha_tokens == 0 and mqa_q_prepared is None and q_dcp_replicated is None
+        ), "a deferred RoPE + KV-cache write needs a pure decode step"
 
         shardq = getattr(attn_metadata, "shardq", None)
         gathered_context = None if shardq is None else shardq.gathered_context
@@ -1246,7 +1285,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 and gathered_context is None
             )
             mqa_output_slice = output[:num_mqa_tokens]
-            if mqa_q_prepared is not None:
+            if deferred_rope_kv_cache is not None:
+                mqa_q = self._prepare_mqa_query_with_rope_kv_cache(
+                    q[:num_mqa_tokens],
+                    k_c_normed[:num_mqa_tokens],
+                    k_pe[:num_mqa_tokens],
+                    kv_cache,
+                    deferred_rope_kv_cache,
+                )
+            elif mqa_q_prepared is not None:
                 mqa_q = mqa_q_prepared[:num_mqa_tokens]
             elif q_dcp_replicated is not None and gathered_context is None:
                 mqa_q = self._prepare_mqa_query(
@@ -1360,15 +1407,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     "Group FP8 output quant requested but "
                     "quant_group_size not passed through custom op"
                 )
-                finfo = torch.finfo(_FP8_DTYPE)
+                fp8_min, fp8_max = get_fp8_min_max()
                 torch.ops._C.per_token_group_fp8_quant(
                     actual,
                     quant_output[:quant_idx],
                     output_block_scale[:quant_idx],
                     quant_group_size,
                     1e-10,  # eps
-                    finfo.min,
-                    finfo.max,
+                    fp8_min,
+                    fp8_max,
                     quant_scale_ue8m0,
                     quant_col_major,
                     quant_tma_aligned,
@@ -1457,6 +1504,37 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         ):
             return None
         return self.impl.decode_query_padded_num_heads(attn_metadata)  # type: ignore[attr-defined]
+
+    def _prepare_mqa_query_with_rope_kv_cache(
+        self,
+        mqa_q: torch.Tensor,
+        kv_c: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: torch.Tensor,
+        rope_kv_cache: "_DeferredRoPEKVCache",
+    ) -> torch.Tensor:
+        """The fused AITER decode query of _prepare_mqa_query, which also does
+        the RoPE and the KV-cache write that fused_rope_unified_mla_kv_cache_update
+        deferred to this step."""
+        num_tokens = mqa_q.shape[0]
+        mqa_q_nope, mqa_q_pe = mqa_q.split(
+            [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+        )
+        return rocm_aiter_ops.fused_bf16_bmm_rope_cat_quant_pad_cache_mla(
+            mqa_q_nope.transpose(0, 1),
+            self.W_UK_T,
+            mqa_q_pe,
+            self._q_scale,
+            kv_c,
+            k_pe.squeeze(1),
+            kv_cache,
+            rope_kv_cache.slot_mapping[:num_tokens],
+            rope_kv_cache.k_scale,
+            rope_kv_cache.positions[:num_tokens],
+            rope_kv_cache.cos_sin_cache,
+            rope_kv_cache.is_neox,
+            rope_kv_cache.num_padded_heads,
+        )
 
     def _prepare_mqa_query(
         self,
@@ -1766,6 +1844,63 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             is_index_group_leader=self.indexer is not None,
         )
         return FullAttentionManager.layer_config(spec)
+
+    def defer_rope_kv_cache_update(
+        self,
+        attn_metadata: "MLACommonMetadata | None",
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        is_neox: bool,
+        slot_mapping: torch.Tensor,
+        k_scale: torch.Tensor,
+    ) -> bool:
+        """Whether forward_impl's fused decode query kernel does this step's RoPE
+        and KV-cache write, so fused_rope_unified_mla_kv_cache_update skips them.
+        Only when both ops run their host code in this forward: eager, or a FULL
+        cudagraph capture. A piecewise or breakable capture bakes the cache
+        update into the graph but runs attention eagerly at each replay."""
+        # The fused query kernel cannot add kv_b_proj adapters.
+        if not self.is_aiter_fused_rope_kv_cache_decode_query_enabled or hasattr(
+            self.kv_b_proj, "apply_mla_absorbed_kv_b_lora"
+        ):
+            return False
+        forward_context = get_forward_context()
+        if not (
+            attn_metadata is not None
+            and forward_context.cudagraph_runtime_mode
+            in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
+            and forward_context.ubatch_slices is None
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_decode_tokens == attn_metadata.num_actual_tokens
+            and cos_sin_cache.dtype == torch.bfloat16
+            and cos_sin_cache.shape[-1] == self.qk_rope_head_dim
+        ):
+            return False
+        num_padded_heads = self.impl.decode_query_padded_num_heads(attn_metadata)  # type: ignore[attr-defined]
+        if num_padded_heads is None:
+            return False
+        deferred = forward_context.additional_kwargs.setdefault(
+            _DEFERRED_ROPE_KV_CACHE_KEY, {}
+        )
+        deferred[self.layer_name] = _DeferredRoPEKVCache(
+            positions, cos_sin_cache, is_neox, slot_mapping, k_scale, num_padded_heads
+        )
+        return True
+
+    def _take_deferred_rope_kv_cache(self) -> _DeferredRoPEKVCache | None:
+        """The RoPE + KV-cache write that defer_rope_kv_cache_update stored for
+        this layer in the current forward, if any. Taking it removes it, so a
+        second forward_impl of the layer in the same forward takes the normal
+        path."""
+        if not (
+            self.is_aiter_fused_rope_kv_cache_decode_query_enabled
+            and is_forward_context_available()
+        ):
+            return None
+        deferred = get_forward_context().additional_kwargs.get(
+            _DEFERRED_ROPE_KV_CACHE_KEY, {}
+        )
+        return deferred.pop(self.layer_name, None)
 
     def _apply_lora_projection(
         self, x: torch.Tensor, out: torch.Tensor, *, is_query: bool
@@ -2747,7 +2882,8 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             self.determine_chunked_prefill_workspace_size(vllm_config)
         )
 
-        use_packed_fp8_cache = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
+        # The fp8_ds_mla and nvfp4 context gathers always dequantize to BF16.
+        bf16_workspace = vllm_config.cache_config.cache_dtype in ("fp8_ds_mla", "nvfp4")
         self.dcp_manager: MLADCPManager | None = None
         if self.dcp_world_size > 1:
             # Note(hc): The local kvcache is incomplete when DCP is triggered,
@@ -2761,9 +2897,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                     + self.chunked_prefill_workspace_size // self.dcp_world_size,
                     self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim,
                 ),
-                dtype=torch.bfloat16
-                if use_packed_fp8_cache
-                else self.model_config.dtype,
+                dtype=torch.bfloat16 if bf16_workspace else self.model_config.dtype,
                 device=device,
             )
             self.dcp_manager = getattr(attention_layer, "dcp_manager", None)
@@ -2778,7 +2912,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                     self.chunked_prefill_workspace_size,
                     self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim,
                 ),
-                dtype=torch.bfloat16 if use_packed_fp8_cache else self.q_data_type,
+                dtype=torch.bfloat16 if bf16_workspace else self.q_data_type,
                 device=device,
             )
 
@@ -3295,7 +3429,7 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                     batch_size=chunk.num_requests,
                     seq_starts=chunk.starts,
                 )
-            elif self.kv_cache_dtype == "nvfp4_ds_mla":
+            elif self.kv_cache_dtype in ("nvfp4_ds_mla", "nvfp4"):
                 ops.cp_gather_and_upconvert_nvfp4_kv_cache(
                     src_cache=kv_c_and_k_pe_cache,
                     dst=workspace[:toks],
@@ -3303,6 +3437,8 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                     workspace_starts=chunk.cu_seq_lens,
                     batch_size=chunk.num_requests,
                     seq_starts=chunk.starts,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                    scale=k_scale,
                 )
             elif current_platform.is_cpu():
                 assert not is_quantized_kv_cache(self.kv_cache_dtype), (
@@ -3431,7 +3567,7 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                     batch_size=chunk.num_requests,
                     seq_starts=chunk.starts,
                 )
-            elif self.kv_cache_dtype == "nvfp4_ds_mla":
+            elif self.kv_cache_dtype in ("nvfp4_ds_mla", "nvfp4"):
                 ops.cp_gather_and_upconvert_nvfp4_kv_cache(
                     src_cache=kv_c_and_k_pe_cache,
                     dst=workspace[:toks],
@@ -3439,6 +3575,8 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                     workspace_starts=padded_local_cu_seq_lens,
                     batch_size=chunk.num_requests,
                     seq_starts=chunk.starts,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                    scale=k_scale,
                 )
             elif is_quantized_kv_cache(self.kv_cache_dtype):
                 assert k_scale is not None
