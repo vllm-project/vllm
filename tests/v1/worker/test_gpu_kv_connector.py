@@ -159,6 +159,31 @@ def test_deferred_finalize_collects_results_before_saving(
     assert events == ["handle", "bind", "start", "results", "wait", "clear"]
 
 
+def test_deferred_worker_meta_reported_in_same_step(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Wait-for-save after the drafter can complete work (e.g. a store job)
+    that only exists in the worker metadata; it must reach this step's output
+    rather than the next one."""
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events)
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    meta = Mock()
+    backend.build_connector_worker_meta.side_effect = [meta]
+    output = _scheduler_output(False)
+    connector.pre_forward(output)
+
+    kv_output = connector.post_forward(set(), defer_finalize=True)
+    assert kv_output is not None
+    assert kv_output.kv_connector_worker_meta is None
+    assert backend.build_connector_worker_meta.call_count == 0
+
+    connector.finalize_step(kv_output)
+    assert kv_output.kv_connector_worker_meta is meta
+    assert backend.build_connector_worker_meta.call_count == 1
+
+
 def _polling_connector(
     monkeypatch: pytest.MonkeyPatch, *results: KVConnectorTransferResults
 ) -> ActiveKVConnector:
