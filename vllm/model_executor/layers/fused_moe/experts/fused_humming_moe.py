@@ -619,7 +619,10 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return apply_moe_activation_supported(activation)
+        return (
+            apply_moe_activation_supported(activation)
+            or activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+        )
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
@@ -795,6 +798,11 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
+        if (
+            moe_config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+            and moe_config.moe_backend != "humming"
+        ):
+            return False, "Humming runs CLAMPED_RELU2_NO_MUL only when requested"
         # Check the gemm type first: the base check warns about activation
         # quantization fallbacks of kernels it accepts.
         if cls._supports_current_device():

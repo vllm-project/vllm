@@ -57,25 +57,35 @@ def _quantize_mxfp4_moe_weight(
 
     Returns packed FP4 weights (uint8, two values per byte) and per-block
     (group-32) e8m0 scales (uint8), one pair per expert.
+
+    `weight` may be staged on the CPU: experts then move to the accelerator
+    one at a time, where all outputs are returned.
     """
     num_experts = weight.size(0)
-    first_quant, first_scale = mxfp4_quantize(weight[0])
+    # Stream CPU-staged experts onto the accelerator one at a time so
+    # online MXFP4 quantization never holds full-precision MoE weights in HBM.
+    device = (
+        torch.accelerator.current_accelerator()
+        if weight.device.type == "cpu"
+        else weight.device
+    )
+    first_quant, first_scale = mxfp4_quantize(weight[0].to(device).contiguous())
     # Pre-allocate the output tensors rather than stacking.
     # This is important for consistent memory layout.
     w_quant = torch.empty(
         (num_experts, *first_quant.shape),
         dtype=first_quant.dtype,
-        device=weight.device,
+        device=first_quant.device,
     )
     w_scales = torch.empty(
         (num_experts, *first_scale.shape),
         dtype=first_scale.dtype,
-        device=weight.device,
+        device=first_scale.device,
     )
     w_quant[0] = first_quant
     w_scales[0] = first_scale
     for i in range(1, num_experts):
-        w_quant[i], w_scales[i] = mxfp4_quantize(weight[i])
+        w_quant[i], w_scales[i] = mxfp4_quantize(weight[i].to(device).contiguous())
 
     return w_quant, w_scales
 

@@ -1,0 +1,6 @@
+{
+  "side_all_reduce_max_tokens": 0,
+  "green_min_tokens": 1,
+  "clc_min_tokens": 2,
+  "green_sm_count": 112
+}

@@ -38,6 +38,8 @@ QuantizationMethods = Literal[
     "gpt_oss_mxfp4",
     "deepseek_v4_fp8",
     "inkling2",
+    "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
+    "mistral_bf16_mxfp4_mxfp8_routed_experts",
     "online",
     # Below are online quant shorthand names (see vllm.config.quantization).
     # Listed here as strings to avoid a circular import; kept in sync with
@@ -136,6 +138,12 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         deepseek_config = DeepseekV4FP8Config
 
     from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+    from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
+        ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
+        ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
+        MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
+        MistralModelOptMxfp4Mxfp8RoutedExpertsConfig,
+    )
 
     from .auto_awq import AutoAWQConfig
     from .auto_gptq import AutoGPTQConfig
@@ -185,6 +193,12 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "gpt_oss_mxfp4": GptOssMxfp4Config,
         "deepseek_v4_fp8": deepseek_config,
         "inkling2": Inkling2QuantConfig,
+        ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION: (
+            MistralModelOptMxfp4Mxfp8RoutedExpertsConfig
+        ),
+        ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION: (
+            MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
+        ),
         "humming": HummingConfig,
         "online": OnlineQuantizationConfig,
         # MiniMax-style checkpoints tag `quant_method: "mxfp8"`; load with the

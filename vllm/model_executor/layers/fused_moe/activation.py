@@ -43,6 +43,8 @@ class MoEActivation(Enum):
     GELU_NO_MUL = "gelu_no_mul"
     GELU_TANH_NO_MUL = "gelu_tanh_no_mul"
     RELU2_NO_MUL = "relu2_no_mul"
+    # Tanh soft-clamped ReLU^2 used by Mistral Large 5 routed experts.
+    CLAMPED_RELU2_NO_MUL = "clamped_relu2_no_mul"
 
     @property
     def is_gated(self) -> bool:
@@ -171,6 +173,8 @@ class ApplyMoEActivationConfig:
     beta: float = 0.0
     activation_situ_beta: float | None = None
     activation_situ_linear_beta: float | None = None
+    # Tanh clamp scale of CLAMPED_RELU2_NO_MUL.
+    activation_clamped_relu2_limit: float | None = None
 
     @classmethod
     def from_configs(
@@ -194,6 +198,7 @@ class ApplyMoEActivationConfig:
             beta=0.0 if beta is None else beta,
             activation_situ_beta=moe_config.activation_situ_beta,
             activation_situ_linear_beta=moe_config.activation_situ_linear_beta,
+            activation_clamped_relu2_limit=moe_config.activation_clamped_relu2_limit,
         )
 
 
