@@ -6,10 +6,10 @@ A downsampled mirror holds, per KV cache group and token slot, `K` 4-byte
 samples of the slot's KV. After each forward, the slots the step wrote are
 recorded, then the KV every request of the step attended to (its context before
 the step) is compared with the mirror. A mismatch means bytes changed outside the
-forward's own writes, e.g. a stray RDMA write or a block reused while still
-referenced. Each request's first changed position is added to the step's output,
-for the scheduler to fail the affected requests before they return anything
-computed from it (except with pipeline parallelism, where it is only logged).
+forward's own writes, e.g. by a stray RDMA write. Each request's first changed
+position is added to the step's output, for the scheduler to fail the affected
+requests before they return anything computed from it (except with pipeline
+parallelism, where it is only logged).
 
 Sample positions depend only on a slot's offset within its block, so copying a
 block (copy-on-write) is mirrored by copying its mirror rows. The `K` samples of
@@ -44,7 +44,7 @@ import vllm.envs as envs
 from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.torch_utils import async_tensor_h2d, current_stream
 from vllm.v1.core.kv_integrity import KVLoads
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -79,8 +79,8 @@ class _GroupMirror:
     group_id: int
     # Tokens per block on this rank.
     block_size: int
-    # (size, rank) of DCP if it shards the group's tokens, else (1, 0).
-    dcp: tuple[int, int]
+    # (size, rank, interleave) of DCP if it shards the group's tokens, else (1, 0, 1).
+    dcp: tuple[int, int, int]
     # [num_blocks, block_size * K] samples.
     mirror: torch.Tensor
     # [block_size * K, 4]: where each sample is read from, as (off, sb, sn, n).
@@ -98,14 +98,12 @@ class KVIntegrityChecker:
         num_samples: int,
         report_failures: bool,
         pcp_manager: "PCPManager | None",
-        cp_interleave: int,
     ):
         self.base = base
         self.groups = groups
         self.num_samples = num_samples
         self.report_failures = report_failures
         self.pcp_manager = pcp_manager
-        self.cp_interleave = cp_interleave
         # The ranks holding other KV of the same requests (DCP spans these too).
         self.replica_groups = [
             group.device_group
@@ -223,8 +221,7 @@ class KVIntegrityChecker:
 
         num_bad = self.num_bad.to("cpu", non_blocking=True)
         records = self.records.to("cpu", non_blocking=True)
-        event = torch.cuda.Event()
-        event.record()
+        event = current_stream().record_event()
         self._pending.append((event, num_bad, records, input_batch.req_ids))
 
     def _no_mismatches(self, num_rows: int) -> torch.Tensor:
@@ -252,11 +249,11 @@ class KVIntegrityChecker:
         def take(output: ModelRunnerOutput) -> None:
             if take_results is not None:
                 take_results(output)
-            positions = first_bad_pos.numpy()
-            if rows := np.flatnonzero(positions != _NO_MISMATCH).tolist():
-                output.corrupted_kv = {
-                    req_ids[row]: int(positions[row]) for row in rows
-                }
+            output.corrupted_kv = {
+                req_id: pos
+                for req_id, pos in zip(req_ids, first_bad_pos.tolist(), strict=True)
+                if pos != _NO_MISMATCH
+            }
 
         return take
 
@@ -282,7 +279,6 @@ class KVIntegrityChecker:
             self.records,
             first_bad_pos,
             *g.dcp,
-            self.cp_interleave,
             MAX_RECORDS=_MAX_RECORDS,
             K=self.num_samples,
             ALIGNED=g.aligned,
@@ -356,6 +352,7 @@ def maybe_create_kv_integrity_checker(
     kv_caches = model_runner.kv_caches_by_layer
     forward_context = vllm_config.compilation_config.static_forward_context
 
+    dcp = (model_runner.dcp_size, model_runner.dcp_rank, model_runner.cp_interleave)
     shared_layers = get_shared_kv_cache_layers(vllm_config)
     storage: torch.UntypedStorage | None = None
     groups: list[_GroupMirror] = []
@@ -386,8 +383,7 @@ def maybe_create_kv_integrity_checker(
             continue
         if storage is None:
             storage = layers[0].untyped_storage()
-        bs = group.block_size
-        num_entries = bs * num_samples
+        num_entries = group.block_size * num_samples
         layout = np.empty((num_entries, 4), dtype=np.int64)
         for i in range(num_entries):
             view = layers[i % len(layers)]
@@ -405,23 +401,18 @@ def maybe_create_kv_integrity_checker(
                 view.stride(2) * es,
                 view.shape[2],
             )
-        device = layers[0].device
         groups.append(
             _GroupMirror(
                 group_id=group_id,
-                block_size=bs,
-                dcp=(
-                    (model_runner.dcp_size, model_runner.dcp_rank)
-                    if group.dcp_sharded
-                    else (1, 0)
-                ),
+                block_size=group.block_size,
+                dcp=dcp if group.dcp_sharded else (1, 0, 1),
                 mirror=torch.zeros(
                     kv_cache_config.num_blocks,
                     num_entries,
                     dtype=torch.int32,
-                    device=device,
+                    device=storage.device,
                 ),
-                layout=torch.from_numpy(layout).to(device),
+                layout=torch.from_numpy(layout).to(storage.device),
                 aligned=not np.any(layout[:, :3] % 4),
             )
         )
@@ -429,8 +420,7 @@ def maybe_create_kv_integrity_checker(
         logger.warning("KV integrity check: no supported KV cache groups.")
         return None
 
-    base = torch.empty(0, dtype=torch.uint8, device=groups[0].mirror.device)
-    base.set_(storage)
+    base = torch.empty(0, dtype=torch.uint8, device=storage.device).set_(storage)
     logger.info(
         "KV integrity check enabled: %d samples per token, groups %s checked, "
         "groups %s skipped, %.1f MiB of mirrors.",
@@ -451,7 +441,6 @@ def maybe_create_kv_integrity_checker(
         num_samples,
         report_failures=report_failures,
         pcp_manager=model_runner.pcp_manager,
-        cp_interleave=model_runner.block_tables.cp_interleave,
     )
 
 
