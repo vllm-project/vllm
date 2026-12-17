@@ -8,7 +8,7 @@ from typing import Any, Protocol, TypeGuard
 import torch
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.base import CanonicalKVCaches
+from vllm.v1.kv_offload.base import CanonicalKVCaches, KVCacheAccess
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.worker import FSOffloadingWorker
 
@@ -131,6 +131,10 @@ class FSWorkerFactory:
         return worker_cls
 
     @classmethod
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        return cls.get_worker_cls(extra_config).kv_cache_access(extra_config)
+
+    @classmethod
     def create_worker(
         cls,
         extra_config: Mapping[str, Any],
@@ -154,4 +158,7 @@ class FSWorkerFactory:
 
 FSWorkerFactory.register_backend(
     "gds", "vllm.v1.kv_offload.fs.gds.worker", "GDSOffloadingWorker"
+)
+FSWorkerFactory.register_backend(
+    "hipfile", "vllm.v1.kv_offload.fs.hipfile.worker", "HipFileOffloadingWorker"
 )
