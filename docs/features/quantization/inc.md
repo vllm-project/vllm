@@ -69,6 +69,10 @@ autoround.quantize_and_save(output_dir, format="auto_round")
 
 ## Deploying AutoRound Quantized Models in vLLM
 
+Packed AutoRound MXFP4 MoE checkpoints use unquantized activations by default
+when `act_bits` is absent or at least 16. A W4A4 checkpoint declares
+`act_bits=4` and requests dynamic MXFP4 activations for its experts.
+
 ```bash
 vllm serve Intel/DeepSeek-R1-0528-Qwen3-8B-int4-AutoRound \
     --max-model-len 4096

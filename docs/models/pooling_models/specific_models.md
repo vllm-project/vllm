@@ -236,6 +236,103 @@ curl -s http://localhost:8000/score -H "Content-Type: application/json" -d '{
 
 An example can be found here: [examples/pooling/score/colqwen3_5_rerank_online.py](../../../examples/pooling/score/colqwen3_5_rerank_online.py)
 
+## OmniEVIE
+
+[OmniEVIE-4B](https://huggingface.co/tencent/OmniEVIE-4B) is a multi-vector
+retrieval model based on Qwen3.5-VL. Its vision encoder and patch merger turn
+images and video into visual tokens. The language backbone processes text and
+visual tokens, and a Prefix-MRL projection head produces the retrieval vectors.
+
+A text, image, or video input produces a sequence of L2-normalized vectors, one
+per token. Each vector is 2048 dimensions by default. For shorter vectors,
+set `PoolingParams.dimensions` to 64, 128, 256, 512, or 1024 in offline requests.
+
+MaxSim scores the relevance of a candidate to a query. For each query vector, it
+finds the highest dot product with any candidate vector, then sums those scores.
+For the same query, a higher score ranks the candidate higher.
+
+### Text-to-image retrieval
+
+This example ranks two COCO images against one text query. The checkpoint's
+chat template uses `task="query"` for the query and `task="document"` for each
+image document. The template accepts at most one image or video per input.
+Visual queries can include text, and visual documents contain only the media.
+
+```python
+import torch
+
+from vllm import LLM
+from vllm.multimodal.utils import fetch_image
+
+
+def main() -> None:
+    image_base_url = "https://s3.us-east-1.amazonaws.com/images.cocodataset.org/val2014"
+    image_names = [
+        "COCO_val2014_000000483108.jpg",  # A cyclist next to a train.
+        "COCO_val2014_000000060623.jpg",  # A girl blowing out a candle.
+    ]
+
+    llm = LLM("tencent/OmniEVIE-4B", runner="pooling", max_model_len=4096)
+    tokenizer = llm.get_tokenizer()
+    query_prompt = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "A man on a bicycle riding next to a train."}],
+        task="query",
+        tokenize=False,
+    )
+    document_prompt = tokenizer.apply_chat_template(
+        [{"role": "user", "content": [{"type": "image"}]}],
+        task="document",
+        tokenize=False,
+    )
+    documents = [
+        {
+            "prompt": document_prompt,
+            "multi_modal_data": {"image": fetch_image(f"{image_base_url}/{name}")},
+        }
+        for name in image_names
+    ]
+
+    query_output, *image_outputs = llm.encode(
+        [query_prompt, *documents], pooling_task="token_embed"
+    )
+    query_vectors = query_output.outputs.data.float()
+    image_token_id = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+    scores = {}
+    for name, output in zip(image_names, image_outputs, strict=True):
+        # Keep only the image-token vectors for this candidate.
+        image_mask = torch.tensor(output.prompt_token_ids) == image_token_id
+        image_vectors = output.outputs.data[image_mask].float()
+        scores[name] = (query_vectors @ image_vectors.T).amax(dim=1).sum().item()
+
+    for name, score in sorted(scores.items(), key=lambda item: item[1], reverse=True):
+        print(f"{name}  {score:.2f}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+The example scores each image using its visual-token rows. The image showing a
+cyclist next to a train ranks first.
+
+```text
+COCO_val2014_000000483108.jpg  15.60
+COCO_val2014_000000060623.jpg  2.76
+```
+
+For video documents, use a `video` content item in the chat template and pass
+the frames with their metadata in `multi_modal_data`. Select the `<|video_pad|>`
+rows to score the visual tokens.
+
+Use the [Tencent OmniEVIE package](https://github.com/Tencent/OmniEVIE) for
+ST-HAC compression, query saliency gating, and indexing.
+
+Vision attention uses `TORCH_SDPA`. Vision FP8 attention, `compile_mm_encoder`,
+and `cudagraph_mm_encoder` are unsupported. Language model compilation is
+supported.
+
+For online use, request `token_embed` from the [Pooling API](README.md#pooling-api).
+
 ## ColUltraVBERT Multi-Modal Late Interaction Models
 
 ColUltraVBERT pairs the UltraBERT text encoder with a SigLIP vision encoder and returns per-token vectors for MaxSim scoring.

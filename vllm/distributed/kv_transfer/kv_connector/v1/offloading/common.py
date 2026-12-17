@@ -50,7 +50,7 @@ class TransferStats:
         return self.load.is_empty() and self.store.is_empty()
 
 
-@dataclass
+@dataclass(slots=True)
 class TransferJob:
     """A transfer job bundling request context with transfer spec.
 
@@ -81,6 +81,8 @@ class TransferJobStatus:
     # Unlike an async load, store jobs may be created next to it.
     is_sync_load: bool = False
     failed: bool = False
+    # The failure was fatal: its memory must be quarantined, not released.
+    fatal: bool = False
     # Store source blocks fenced after the request finishes.
     deferred_fence_block_ids: list[int] | None = None
     # Store source blocks fenced when the transfer is created.
@@ -95,6 +97,8 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     load_jobs: dict[int, TransferJob]
     store_jobs: dict[int, TransferJob]
     jobs_to_flush: set[int] | None = None
+    # False until every worker reported ready under async_init.
+    offloading_enabled: bool = True
 
 
 @dataclass
@@ -109,13 +113,20 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
 
     completed_jobs: dict[int, int] = field(default_factory=dict)
     failed_jobs: set[int] = field(default_factory=set)
+    fatal_jobs: set[int] = field(default_factory=set)
     transfer_stats: TransferStats = field(default_factory=TransferStats)
+    # Ranks of workers that became ready, under async_init. Each reports once.
+    ready_ranks: set[int] = field(default_factory=set)
 
-    def mark_completed(self, job_id: int, success: bool = True) -> None:
+    def mark_completed(
+        self, job_id: int, success: bool = True, fatal: bool = False
+    ) -> None:
         """Record a transfer job completion from this worker."""
         self.completed_jobs[job_id] = 1
         if not success:
             self.failed_jobs.add(job_id)
+        if fatal:
+            self.fatal_jobs.add(job_id)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -129,5 +140,7 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
         return OffloadingWorkerMetadata(
             completed_jobs=merged,
             failed_jobs=self.failed_jobs | other.failed_jobs,
+            fatal_jobs=self.fatal_jobs | other.fatal_jobs,
             transfer_stats=self.transfer_stats.aggregate(other.transfer_stats),
+            ready_ranks=self.ready_ranks | other.ready_ranks,
         )

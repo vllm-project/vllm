@@ -22,6 +22,9 @@ from vllm.model_executor.layers.mamba.kda_checkpoint import (
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
 from vllm.models.kimi_k3.amd.ops.third_party.kda import (
+    chunk_kda_with_fused_gate as chunk_kda_with_fused_gate_amd,
+)
+from vllm.models.kimi_k3.amd.ops.third_party.kda import (
     fused_recurrent_kda as fused_recurrent_kda_amd,
 )
 from vllm.models.kimi_k3.amd.ops.third_party.kda import (
@@ -58,8 +61,11 @@ from vllm.models.kimi_k3.nvidia.ops.third_party.kda import (
     fused_recurrent_kda as fused_recurrent_kda_nvidia,
 )
 from vllm.platforms import current_platform
+from vllm.third_party.flash_linear_attention.ops.kda import chunk_kda as fla_chunk_kda
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+from vllm.triton_utils.allocation import set_triton_allocator
 from vllm.utils.flashinfer import flashinfer_fused_kda_decode
+from vllm.v1.attention.backends.gdn_attn import build_flashinfer_kda_checkpoint_plan
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 DEVICE = current_platform.device_type
@@ -1769,3 +1775,218 @@ def test_flashkda_checkpoint_correctness(state_dtype: torch.dtype, tolerance: fl
     )
     torch.testing.assert_close(conv_state[1], q[0, 13:16].flatten(1).transpose(0, 1))
     torch.testing.assert_close(recurrent_state[1], checkpoint_state[0])
+
+
+def _kda_gate(raw_g, A_log, g_bias, lower_bound):
+    return lower_bound * torch.sigmoid(
+        A_log.exp()[None, None, :, None] * (raw_g.float() + g_bias[None, None])
+    )
+
+
+def _fla_chunk_kda(*, raw_g, raw_beta, A_log, g_bias, lower_bound, **kwargs):
+    # Bailing V3 gates outside the shared FLA entry point.
+    return fla_chunk_kda(
+        g=_kda_gate(raw_g, A_log, g_bias, lower_bound),
+        beta=raw_beta.float().sigmoid(),
+        **kwargs,
+    )
+
+
+def _amd_chunk_kda_with_fused_gate(**kwargs):
+    # Its tensor descriptors need a scratch allocator off ROCm.
+    set_triton_allocator(torch.device(DEVICE))
+    return chunk_kda_with_fused_gate_amd(**kwargs)
+
+
+# Kimi-K3 and Kimi-Linear (NVIDIA), Kimi-Linear (ROCm), Bailing V3.
+TRITON_CHECKPOINT_IMPLS: dict[str, Callable[..., tuple[torch.Tensor, torch.Tensor]]] = {
+    "kimi_nvidia": chunk_kda_with_fused_gate,
+    "kimi_amd": _amd_chunk_kda_with_fused_gate,
+    "fla": _fla_chunk_kda,
+}
+
+
+@pytest.mark.parametrize("impl", TRITON_CHECKPOINT_IMPLS)
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_triton_kda_checkpoint_correctness(state_dtype: torch.dtype, impl: str):
+    """The Triton chunk path stores each row's chunk-aligned checkpoint, leaves
+    rows without one untouched, and keeps its output and final state."""
+    lower_bound = -3.0
+    H, D = 2, 128
+    torch.manual_seed(5)
+    cu_seqlens_list = [0, 200, 330, 400, 600]
+    offsets = [128, 64, 0, 192]
+    T, N = cu_seqlens_list[-1], len(offsets)
+    q, k, v, raw_g = [
+        torch.randn(1, T, H, D, dtype=torch.bfloat16, device=DEVICE) for _ in range(4)
+    ]
+    raw_beta = torch.randn(1, T, H, dtype=torch.bfloat16, device=DEVICE)
+    A_log = torch.randn(H, dtype=torch.float32, device=DEVICE) * 0.5
+    dt_bias = torch.randn(H, D, dtype=torch.float32, device=DEVICE) * 0.1
+    initial_state = torch.randn(N, H, D, D, dtype=torch.float32, device=DEVICE)
+    cu_seqlens = torch.tensor(cu_seqlens_list, dtype=torch.int32, device=DEVICE)
+
+    def run(**checkpoint_kwargs):
+        return TRITON_CHECKPOINT_IMPLS[impl](
+            q=q,
+            k=k,
+            v=v.clone(),
+            raw_g=raw_g,
+            raw_beta=raw_beta,
+            A_log=A_log,
+            g_bias=dt_bias,
+            lower_bound=lower_bound,
+            initial_state=initial_state,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu_seqlens,
+            **checkpoint_kwargs,
+        )
+
+    out, final_state = run()
+    checkpoint_state = torch.full(
+        (N, H, D, D), float("nan"), dtype=state_dtype, device=DEVICE
+    )
+    checkpoint_out, checkpoint_final_state = run(
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=torch.tensor(offsets, dtype=torch.int32, device=DEVICE),
+    )
+    torch.testing.assert_close(checkpoint_out, out)
+    torch.testing.assert_close(checkpoint_final_state, final_state)
+    assert checkpoint_state[offsets.index(0)].isnan().all()
+
+    gate = _kda_gate(raw_g, A_log, dt_bias, lower_bound)
+    beta = raw_beta.float().sigmoid()
+    q_norm = l2norm_fwd(q.contiguous())
+    k_norm = l2norm_fwd(k.contiguous())
+    for i, offset in enumerate(offsets):
+        if offset == 0:
+            continue
+        tokens = slice(cu_seqlens_list[i], cu_seqlens_list[i] + offset)
+        _, expected = naive_recurrent_kda(
+            q_norm[:, tokens],
+            k_norm[:, tokens],
+            v[:, tokens],
+            gate[:, tokens],
+            beta[:, tokens],
+            initial_state=initial_state[i : i + 1].transpose(-1, -2),
+            output_final_state=True,
+        )
+        assert expected is not None
+        assert_close(
+            f"checkpoint{i}",
+            expected[0].transpose(-1, -2).to(state_dtype),
+            checkpoint_state[i],
+            0.005,
+        )
+
+
+@torch.inference_mode()
+def test_flashinfer_kda_checkpoint_correctness():
+    """FlashInfer KDA prefill writes 32-aligned checkpoints under seq_order and
+    exports them into row-strided conv and recurrent cache pools."""
+    lower_bound = -5.0
+    H, D, state_dtype = 2, 128, torch.bfloat16
+    _require_kda_prefill_backend("flashinfer", state_dtype, lower_bound)
+    torch.manual_seed(7)
+    query_lens = [1, 200, 50, 260]
+    offsets = [0, 96, 0, 128]
+    cu_seqlens_list = [0, 1, 201, 251, 511]
+    T, N = cu_seqlens_list[-1], len(offsets)
+    q, k, v, raw_g = [
+        torch.randn(1, T, H, D, dtype=torch.bfloat16, device=DEVICE) for _ in range(4)
+    ]
+    raw_beta = torch.randn(1, T, H, dtype=torch.bfloat16, device=DEVICE)
+    A_log = torch.randn(H, dtype=torch.float32, device=DEVICE) * 0.5
+    dt_bias = torch.randn(H, D, dtype=torch.float32, device=DEVICE) * 0.1
+    initial_state = torch.randn(N, H, D, D, dtype=state_dtype, device=DEVICE)
+    cu_seqlens_i32 = torch.tensor(cu_seqlens_list, dtype=torch.int32, device=DEVICE)
+    cu_seqlens_i64 = cu_seqlens_i32.to(torch.int64)
+    seq_order = torch.argsort(cu_seqlens_i64.diff(), descending=True).to(torch.int32)
+
+    def run(**ckpt_kwargs):
+        return _flashinfer_kda_prefill(
+            q=q,
+            k=k,
+            v=v,
+            raw_g=raw_g,
+            raw_beta=raw_beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            lower_bound=lower_bound,
+            initial_state=initial_state.clone(),
+            cu_seqlens=cu_seqlens_i64,
+            out=torch.empty_like(v),
+            seq_order=seq_order,
+            **ckpt_kwargs,
+        )
+
+    out, final_state = run()
+    state_indices = torch.tensor(
+        [NULL_BLOCK_ID, 1, NULL_BLOCK_ID, 2], dtype=torch.int32, device=DEVICE
+    )
+    checkpoint = MambaPrefillCheckpointMetadata(
+        torch.tensor(offsets, dtype=torch.int32, device=DEVICE),
+        state_indices,
+        offsets=offsets,
+        query_lens=query_lens,
+    )
+    plan = build_flashinfer_kda_checkpoint_plan(checkpoint, torch.device(DEVICE))
+    state_checkpoints = torch.full(
+        (plan.num_checkpoints, H, D, D), float("nan"), dtype=state_dtype, device=DEVICE
+    )
+    ckpt_out, ckpt_final_state = run(
+        state_checkpoints=state_checkpoints,
+        checkpoint_cu_starts=plan.cu_starts,
+        checkpoint_every_n_tokens=plan.every_n_tokens,
+        checkpoint_state_indices=plan.slots,
+    )
+    # Baseline backend="auto" may route small B*H to small-bh while checkpoints
+    # run on the bt16 CuTe DSL kernel, so compare within bf16 kernel tolerance.
+    assert_close("o", out, ckpt_out, 0.01)
+    assert_close("ht", final_state, ckpt_final_state, 0.01)
+
+    conv_state = torch.zeros(3, H * D, 3, dtype=q.dtype, device=DEVICE)
+    recurrent_storage = torch.zeros(3, H * D * D + 8, dtype=state_dtype, device=DEVICE)
+    recurrent_state = recurrent_storage[:, : H * D * D].view(3, H, D, D)
+    FlashKDAPrefillCheckpointExporter().export(
+        checkpoint,
+        raw_qkv=q[0].flatten(1),
+        conv_state=conv_state,
+        recurrent_checkpoint=state_checkpoints,
+        recurrent_state=recurrent_state,
+        cu_seqlens=cu_seqlens_i32,
+        recurrent_rows=plan.rows,
+    )
+    assert torch.count_nonzero(conv_state[0]) == 0
+    assert torch.count_nonzero(recurrent_state[0]) == 0
+
+    gate = _kda_gate(raw_g, A_log, dt_bias, lower_bound)
+    beta = raw_beta.float().sigmoid()
+    q_norm, k_norm = l2norm_fwd(q.contiguous()), l2norm_fwd(k.contiguous())
+    for i, offset in enumerate(offsets):
+        if offset == 0:
+            continue
+        start = cu_seqlens_list[i]
+        slot = int(state_indices[i])
+        torch.testing.assert_close(
+            conv_state[slot], q[0, start + offset - 3 : start + offset].flatten(1).T
+        )
+        tokens = slice(start, start + offset)
+        _, expected = naive_recurrent_kda(
+            q_norm[:, tokens],
+            k_norm[:, tokens],
+            v[:, tokens],
+            gate[:, tokens],
+            beta[:, tokens],
+            initial_state=initial_state[i : i + 1].float().transpose(-1, -2),
+            output_final_state=True,
+        )
+        assert expected is not None
+        assert_close(
+            f"fi_ckpt{i}",
+            expected[0].transpose(-1, -2).to(state_dtype),
+            recurrent_state[slot],
+            0.03,
+        )
