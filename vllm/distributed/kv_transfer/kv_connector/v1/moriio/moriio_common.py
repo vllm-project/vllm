@@ -167,6 +167,29 @@ class MoRIIOAgentMetadata(
     dcp_size: int | None = None
     cp_kv_cache_interleave_size: int | None = None
     tp_size: int | None = None
+    # Per-transfer-group sliding-window reach in tokens (0: not a
+    # sliding-window group). WRITE peers cut sliding-window prompt spans from
+    # it, so they must agree. None: a peer that does not advertise it.
+    sliding_window_reaches: list[int] | None = None
+
+
+def validate_peer_window_reaches(
+    local: list[int] | None, remote: list[int] | None
+) -> None:
+    """Both WRITE peers select a sliding-window group's prompt blocks from
+    N - reach, and the engine pairs the two block lists front-aligned, so a
+    different reach (e.g. different speculative configs on the two
+    instances, which set the cache manager's extra retained tokens) would
+    shift the sliding-window KV by whole blocks without any error."""
+    if local is None or remote is None or list(local) == list(remote):
+        return
+    raise ValueError(
+        f"sliding-window reach per transfer group differs: {list(local)} here, "
+        f"{list(remote)} on the peer. It is the window minus one plus the "
+        "cache manager's extra retained tokens, which depend on the "
+        "speculative config; run both instances with the same speculative "
+        "config (method and number of speculative tokens)"
+    )
 
 
 class RoleManager:

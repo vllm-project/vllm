@@ -24,6 +24,7 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.forward_context import set_forward_context
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
@@ -50,6 +51,7 @@ from vllm.multimodal.processing import (
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from .interfaces import (
     IsHybrid,
@@ -536,7 +538,7 @@ class Lfm2VLMultiModalProjector(nn.Module):
             offset += length
 
         if gather_idx_parts:
-            gather_idx = torch.cat(gather_idx_parts).to(device=device)
+            gather_idx = async_tensor_h2d(torch.cat(gather_idx_parts), device=device)
             return self.forward_with_gather_idx(vision_features_packed, gather_idx)
         else:
             unshuffled = vision_features_packed.new_empty(
@@ -579,6 +581,7 @@ class Lfm2VLForConditionalGeneration(
     IsHybrid,
 ):
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -654,6 +657,7 @@ class Lfm2VLForConditionalGeneration(
                     config=vision_config,
                     quant_config=quant_config,
                     prefix=maybe_prefix(prefix, "vision_tower"),
+                    input_norm=build_mm_input_norm(vllm_config.model_config),
                 )
             else:
                 raise ValueError(
@@ -703,10 +707,6 @@ class Lfm2VLForConditionalGeneration(
             "variable-length packing."
         )
 
-        pixel_values = pixel_values.to(
-            dtype=self.vision_tower.vision_model.embeddings.patch_embedding.weight.dtype
-        )  # fp16 compatibility
-
         # LFM2-VL's HF processor pads patch sequences with trailing zeros.
         # Pack patch tokens upfront so the vision tower runs entirely unpadded.
         spatial_shapes_list: list[list[int]] = spatial_shapes.tolist()
@@ -737,8 +737,8 @@ class Lfm2VLForConditionalGeneration(
             offset += length
         packed_pixel_values = packed_pixel_values.unsqueeze(0)
 
-        lengths = torch.tensor(
-            lengths_list, dtype=torch.int32, device=pixel_values.device
+        lengths = async_tensor_h2d(
+            lengths_list, device=pixel_values.device, dtype=torch.int32
         )
         cu_seqlens = torch.zeros(
             lengths.shape[0] + 1,
@@ -1108,14 +1108,13 @@ class Lfm2VLForConditionalGeneration(
         input_lengths = self._get_lfm2vl_tile_input_lengths(spatial_shapes_list)
         total_input_tokens = sum(input_lengths)
 
-        patch_dim = (
-            self.vision_tower.vision_model.embeddings.patch_embedding.weight.shape[1]
-        )
-        dummy_pixel_values = torch.randn(
+        embeddings = self.vision_tower.vision_model.embeddings
+        patch_dim = embeddings.patch_embedding.weight.shape[1]
+        dummy_pixel_values = torch.zeros(
             total_input_tokens,
             patch_dim,
             device=device,
-            dtype=dtype,
+            dtype=embeddings.input_norm.input_dtype or dtype,
         )
         pos_embeds = self._get_lfm2vl_pos_embeds(
             spatial_shapes,
@@ -1160,12 +1159,9 @@ class Lfm2VLForConditionalGeneration(
         values: dict[str, torch.Tensor],
         path: str = "default",
     ) -> torch.Tensor:
-        embeddings = self.vision_tower.vision_model.embeddings
-        pixel_values = values["pixel_values_packed"].to(
-            dtype=embeddings.patch_embedding.weight.dtype
+        hidden_states = self.vision_tower.vision_model.embeddings(
+            values["pixel_values_packed"], pos_embeds=values["pos_embeds"]
         )
-        patch_embeds = embeddings.patch_embedding(pixel_values)
-        hidden_states = (patch_embeds + values["pos_embeds"]).unsqueeze(0)
 
         with set_forward_context(None, self.vllm_config):
             encoder_outputs = self.vision_tower.vision_model.encoder(
