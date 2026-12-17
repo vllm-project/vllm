@@ -326,6 +326,8 @@ def save_tiny_llava_onevision_1_5(path) -> str:
         ("HuggingFaceTB/SmolVLM-256M-Instruct", 2, {}),
         # Batches images by `cu_seqlens`, so each of its 6 blocks is compiled
         ("tiny-random/qwen3-vl", 7, {}),
+        # FlashInfer keeps its per-image split, so only the language model is compiled
+        ("tiny-random/qwen3-vl", 1, {"mm_encoder_attn_backend": "FLASHINFER"}),
         # Its 2 blocks get `position_embeddings` through `**kwargs`
         ("llava-onevision-1.5", 3, {}),
         # Its 4 layers derive `max_seqlen` from `cu_seqlens`

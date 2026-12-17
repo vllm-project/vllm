@@ -1475,8 +1475,21 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                 "blocks) being the dynamic dimension (e.g. sequence length).\n"
                 "Please report any issues you encounter to help us improve it."
             )
+            # With FlashInfer, encoders batching images by `cu_seqlens` keep splitting
+            # them per image (see `_create_model`), which cannot be compiled
+            mm_config = self.model_config.get_multimodal_config()
+            flashinfer = (
+                mm_config.mm_encoder_attn_backend == AttentionBackendEnum.FLASHINFER
+            )
             # One encoder can serve several modalities, and must only be decorated once
             for encoder_cls, block_cls in dict.fromkeys(encoder_classes.values()):
+                if block_cls is not None and flashinfer:
+                    logger.warning_once(
+                        "%s is not compiled with the FlashInfer encoder attention "
+                        "backend, as it splits the images to attend to them.",
+                        encoder_cls.__name__,
+                    )
+                    continue
                 # Encoders batching images by `cu_seqlens` derive it with data-dependent
                 # ops, so only their blocks are compiled, like native vLLM
                 if block_cls is None:
