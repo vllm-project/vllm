@@ -147,7 +147,7 @@ def test_object_key_prefix_config_is_validated(kwargs, error):
 
 
 def test_hidden_states_config_validation_and_dense_pp_compatibility():
-    with pytest.raises(ValueError, match="requires object_key_prefix"):
+    with pytest.raises(ValueError, match="require object_key_prefix"):
         AuxOutputConfig(enable_return_hidden_states=True)
 
     cfg = AuxOutputConfig(

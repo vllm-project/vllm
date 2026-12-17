@@ -40,24 +40,33 @@ FieldSnapshot = Callable[
 FieldBinder = Callable[[torch.nn.Module, "VllmConfig"], FieldSnapshot]
 
 
+def snapshot_field_tensor(
+    field: str,
+    tensor: torch.Tensor,
+    num_rows: int,
+) -> tuple[torch.Tensor, dict[str, str]]:
+    """Copy the first `num_rows` rows of `tensor` into a contiguous GPU snapshot.
+
+    NumPy has no native bfloat16 dtype, so bfloat16 rows travel as contiguous
+    int16 bit patterns paired with `f"{field}_dtype"` metadata for generic
+    restoration by `read_aux_tensors(_batch)`.
+    """
+    rows = tensor[:num_rows]
+    dtype_name = str(rows.dtype).removeprefix("torch.")
+    if rows.dtype == torch.bfloat16:
+        rows = rows.view(torch.int16)
+    return rows.clone(memory_format=torch.contiguous_format), {
+        f"{field}_dtype": dtype_name
+    }
+
+
 def _snapshot_hidden_states(
     num_rows: int,
     ctx: FieldCaptureContext,
 ) -> tuple[torch.Tensor, dict[str, str]]:
-    """Copy the step's first `num_rows` LM-head input rows on the GPU.
-
-    NumPy has no native bfloat16 dtype, so bfloat16 rows travel as contiguous
-    int16 bit patterns paired with `hidden_states_dtype="bfloat16"` metadata.
-    """
     if ctx.hidden_states is None:
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
-    hs = ctx.hidden_states[:num_rows]
-    dtype_name = str(hs.dtype).removeprefix("torch.")
-    if hs.dtype == torch.bfloat16:
-        hs = hs.view(torch.int16)
-    return hs.clone(memory_format=torch.contiguous_format), {
-        f"{HIDDEN_STATES}_dtype": dtype_name
-    }
+    return snapshot_field_tensor(HIDDEN_STATES, ctx.hidden_states, num_rows)
 
 
 FIELD_BINDERS: dict[str, FieldBinder] = {
