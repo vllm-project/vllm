@@ -434,31 +434,31 @@ const DEFINITIONS: &[Definition] = &[
     Definition {
         name: "vllm:kvcr_duration_seconds",
         help: "KVCR operation and stage duration in seconds",
-        labels: &["scope", "result"],
+        labels: &["tier", "scope", "result"],
         kind: Kind::Histogram(PROMETHEUS_CLIENT_DEFAULT_BUCKETS),
     },
     Definition {
         name: "vllm:kvcr_transfer_bytes",
         help: "Bytes transferred by KVCR operations",
-        labels: &["operation"],
+        labels: &["tier", "operation"],
         kind: Kind::Counter,
     },
     Definition {
         name: "vllm:kvcr_transfer_blocks",
         help: "KV blocks transferred by successful KVCR operations",
-        labels: &["operation"],
+        labels: &["tier", "operation"],
         kind: Kind::Counter,
     },
     Definition {
         name: "vllm:kvcr_unserved_blocks",
         help: "KV blocks a KVCR remote operation could not serve",
-        labels: &["scope", "reason"],
+        labels: &["tier", "scope", "reason"],
         kind: Kind::Counter,
     },
     Definition {
         name: "vllm:kvcr_state",
         help: "Current KVCR metadata and operation counts",
-        labels: &["resource"],
+        labels: &["tier", "resource"],
         kind: Kind::Gauge,
     },
 ];
@@ -844,28 +844,31 @@ mod tests {
                 (
                     "vllm:kvcr_duration_seconds".to_string(),
                     sample(
-                        &["remote_deliver", "success"],
+                        &["1:kvcr", "remote_deliver", "success"],
                         OffloadingSample::Observations(vec![0.003, 0.2]),
                     ),
                 ),
                 (
                     "vllm:kvcr_transfer_bytes".to_string(),
-                    sample(&["remote_deliver"], OffloadingSample::Value(8192.0)),
+                    sample(
+                        &["1:kvcr", "remote_deliver"],
+                        OffloadingSample::Value(8192.0),
+                    ),
                 ),
                 (
                     "vllm:kvcr_transfer_blocks".to_string(),
-                    sample(&["remote_deliver"], OffloadingSample::Value(2.0)),
+                    sample(&["1:kvcr", "remote_deliver"], OffloadingSample::Value(2.0)),
                 ),
                 (
                     "vllm:kvcr_unserved_blocks".to_string(),
                     sample(
-                        &["remote_deliver", "not_resident"],
+                        &["1:kvcr", "remote_deliver", "not_resident"],
                         OffloadingSample::Value(128.0),
                     ),
                 ),
                 (
                     "vllm:kvcr_state".to_string(),
-                    sample(&["in_flight_ops"], OffloadingSample::Value(3.0)),
+                    sample(&["1:kvcr", "in_flight_ops"], OffloadingSample::Value(3.0)),
                 ),
             ]),
             info: None,
@@ -878,26 +881,26 @@ mod tests {
             # HELP vllm:kvcr_transfer_blocks KV blocks transferred by successful KVCR operations.
             # HELP vllm:kvcr_transfer_bytes Bytes transferred by KVCR operations.
             # HELP vllm:kvcr_unserved_blocks KV blocks a KVCR remote operation could not serve.
-            vllm:kvcr_duration_seconds_bucket{le="+Inf",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="0.005",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.01",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.025",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.05",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.075",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.1",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.25",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="0.5",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="0.75",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="1.0",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="10.0",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="2.5",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="5.0",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="7.5",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_count{model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_sum{model_name="model",engine="0",scope="remote_deliver",result="success"} 0.203
-            vllm:kvcr_state{model_name="model",engine="0",resource="in_flight_ops"} 3.0
-            vllm:kvcr_transfer_blocks_total{model_name="model",engine="0",operation="remote_deliver"} 2.0
-            vllm:kvcr_transfer_bytes_total{model_name="model",engine="0",operation="remote_deliver"} 8192.0
-            vllm:kvcr_unserved_blocks_total{model_name="model",engine="0",scope="remote_deliver",reason="not_resident"} 128.0"##]].assert_eq(&kvcr_series());
+            vllm:kvcr_duration_seconds_bucket{le="+Inf",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="0.005",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.01",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.025",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.05",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.075",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.1",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.25",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="0.5",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="0.75",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="1.0",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="10.0",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="2.5",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="5.0",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="7.5",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_count{model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_sum{model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 0.203
+            vllm:kvcr_state{model_name="model",engine="0",tier="1:kvcr",resource="in_flight_ops"} 3.0
+            vllm:kvcr_transfer_blocks_total{model_name="model",engine="0",tier="1:kvcr",operation="remote_deliver"} 2.0
+            vllm:kvcr_transfer_bytes_total{model_name="model",engine="0",tier="1:kvcr",operation="remote_deliver"} 8192.0
+            vllm:kvcr_unserved_blocks_total{model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",reason="not_resident"} 128.0"##]].assert_eq(&kvcr_series());
     }
 }

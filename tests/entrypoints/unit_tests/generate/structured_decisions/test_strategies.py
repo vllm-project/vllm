@@ -2122,7 +2122,10 @@ async def test_knowline_trusted_request_template(
     monkeypatch.setattr(
         renderer,
         "chat_template_config",
-        ChatTemplateConfig(trust_request_chat_template=True),
+        ChatTemplateConfig(
+            trust_request_chat_template=True,
+            default_chat_template_kwargs={"continue_final_message": True},
+        ),
     )
     engine = knowline_reader.context.engine_client
     request = StructuredDecisionRequest(
