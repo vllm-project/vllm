@@ -89,7 +89,7 @@ def _quantizes_weights(args: QuantizationConfigArgs | None) -> bool:
     return args is not None and (
         any(
             spec is not None and spec.weight is not None
-            for spec in (args.linear, args.moe)
+            for spec in (args.linear, args.moe, args.lm_head)
         )
         or any(
             isinstance(target, str) or target.weight is not None
@@ -1609,7 +1609,8 @@ class ModelConfig:
                 raise ValueError(
                     "quantization_config quantizes no weights and the checkpoint "
                     "is not quantized, so it would have no effect. Give a weight "
-                    "spec in `linear`, `moe` or `targets`, or set `quantization`."
+                    "spec in `linear`, `moe`, `lm_head` or `targets`, or set "
+                    "`quantization`."
                 )
             self.quantization = "online"
             self.quantization_config = online_args
@@ -2293,10 +2294,6 @@ class ModelConfig:
     @property
     def is_multimodal_model(self) -> bool:
         return self.multimodal_config is not None
-
-    @property
-    def is_multimodal_raw_input_only_model(self) -> bool:
-        return self._model_info.supports_multimodal_raw_input_only
 
     @property
     def supports_multimodal_inputs(self) -> bool:

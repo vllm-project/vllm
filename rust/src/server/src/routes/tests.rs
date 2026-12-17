@@ -3774,6 +3774,32 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn render_chat_handles_strftime_formats() {
+    let backend = hf_chat_backend("{{ strftime_now(date_format) }}").await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        chat: ChatRequestProcessor::new(backend, None, None),
+        ..test_render_state(Some(128))
+    }));
+    let request = |format: &str| {
+        json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "chat_template_kwargs": {"date_format": format},
+        })
+    };
+    let uri = "/v1/chat/completions/render";
+    // Chrono accepts %#z for parsing only.
+    let (status, body) = post_json(&mut app, uri, request("%#z")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("invalid strftime format"));
+
+    let (status, body) = post_json(&mut app, uri, request("%Q %% %")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["token_ids"], json!(token_ids("%Q % %")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn render_chat_response_can_be_submitted_to_generate_unchanged() {
     let mut render_app = test_render_app();
     let render_response = render_app
@@ -8227,6 +8253,7 @@ async fn render_chat_bypasses_shm_processor_cache() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400() {
+    let metrics = vllm_metrics::Metrics::new();
     let (mut app, cache, engine_task) = test_shm_chat_app(|dealer, push| {
         boxed_test_future(async move {
             let mut first_data = None;
@@ -8256,6 +8283,7 @@ async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400
         })
     })
     .await;
+    cache.set_metrics(metrics.mm_cache.resolve("model", 0));
 
     let chat_req = |url: &str, uuid: &str| {
         json!({
@@ -8293,6 +8321,21 @@ async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400
             .unwrap_or_default()
             .contains("Cache miss for image at index 0 but data is not provided."),
         "{body}"
+    );
+    // One query per prepared image: the probe that lets a UUID-only request
+    // skip the fetch is not another one, nor is the rejected reference.
+    let rendered = metrics.render().unwrap();
+    assert_eq!(
+        metric_value(
+            &rendered,
+            "vllm:mm_cache_queries_total",
+            Some("engine=\"0\"")
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        metric_value(&rendered, "vllm:mm_cache_hits_total", Some("engine=\"0\"")),
+        Some(1.0)
     );
 
     engine_task.await.expect("mock engine task");
@@ -11328,6 +11371,179 @@ async fn logprob_tokens_with_server_flag(
         }
     }
     tokens
+}
+
+/// Chat logprob `bytes` are each token's raw bytes, as OpenAI reports them:
+/// with the real Qwen3 tokenizer, `ធ` (E1 9E 92) is split into tokens 20879
+/// and 240, whose bytes join back into it, while token 5691 is a literal
+/// U+FFFD. The bytes follow the token ID, not the label its history gives it,
+/// in JSON and SSE alike, and `return_tokens_as_token_ids` changes only the
+/// label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_logprob_bytes_are_raw_token_bytes_with_real_qwen3_tokenizer() {
+    let model_id = "Qwen/Qwen3-0.6B";
+    let backends = vllm_chat::load_model_backends(
+        model_id,
+        vllm_chat::LoadModelBackendsOptions {
+            language_model_only: true,
+            ..Default::default()
+        },
+        &crate::builtin_registry(),
+    )
+    .await
+    .expect("load qwen backends");
+
+    // Sampled `ធ` (as 20879 and 240), U+FFFD and `Hi`, each with candidates:
+    // whole `ធ`, `Ĵáŀ` (92 E1 9E) and the special `<|im_end|>`.
+    let positions: [&[u32]; 4] = [
+        &[20879, 149314, 72496],
+        &[240, 20879, 72496],
+        &[5691, 13048, 0],
+        &[13048, 151645, 1879],
+    ];
+    let mut rendered = Vec::new();
+    for return_tokens_as_token_ids in [false, true] {
+        for stream in [false, true] {
+            let ipc = IpcNamespace::new().expect("create ipc namespace");
+            let handshake_address = ipc.handshake_endpoint();
+            let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+                handshake_address.clone(),
+                b"engine-openai-chat-raw-token-bytes".to_vec(),
+                move |dealer, push| {
+                    boxed_test_future(async move {
+                        let add = recv_engine_message(dealer).await;
+                        let request = decode_add_request(&add);
+                        let logprobs = Logprobs {
+                            positions: positions
+                                .iter()
+                                .map(|ids| PositionLogprobs {
+                                    entries: ids
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(rank, &token_id)| TokenLogprob {
+                                            token_id,
+                                            logprob: -(rank as f32),
+                                            rank: rank as u32 + 1,
+                                        })
+                                        .collect(),
+                                })
+                                .collect(),
+                        };
+                        send_outputs(
+                            push,
+                            RequestBatchOutputs {
+                                outputs: vec![request_output_with_logprobs(
+                                    &request.request_id,
+                                    positions.iter().map(|ids| ids[0]).collect(),
+                                    Some(EngineCoreFinishReason::Length),
+                                    None,
+                                    Some(logprobs),
+                                    None,
+                                )],
+                                finished_requests: Some(BTreeSet::from([request
+                                    .request_id
+                                    .clone()])),
+                                ..Default::default()
+                            }
+                            .into(),
+                        )
+                        .await;
+                    })
+                },
+            ));
+            let client = EngineCoreClient::connect(
+                EngineCoreClientConfig::new_single(handshake_address)
+                    .with_model_name(model_id)
+                    .with_local_input_output_addresses(
+                        Some(ipc.input_endpoint()),
+                        Some(ipc.output_endpoint()),
+                    ),
+            )
+            .await
+            .expect("connect client");
+            let chat = ChatLlm::new(
+                TextLlm::new(test_llm(client), backends.text_backend.clone()),
+                backends.chat_backend.clone(),
+            );
+            let mut app = build_router(Arc::new(AppState::new(vec![model_id.to_string()], chat)));
+            let response = app
+                .call(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "messages": [{"role": "user", "content": "hello"}],
+                                "chat_template_kwargs": {"enable_thinking": false},
+                                "stream": stream,
+                                "logprobs": true,
+                                "top_logprobs": 3,
+                                "return_tokens_as_token_ids": return_tokens_as_token_ids,
+                            })
+                            .to_string(),
+                        ))
+                        .expect("build request"),
+                )
+                .await
+                .expect("call app");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+            engine_task.await.expect("mock engine task");
+            let payloads = if stream {
+                sse_json_payloads(std::str::from_utf8(&body).expect("utf-8 body"))
+            } else {
+                vec![serde_json::from_slice(&body).expect("decode json")]
+            };
+
+            let mut text = String::new();
+            let mut lines = Vec::new();
+            for choice in payloads.iter().map(|payload| &payload["choices"][0]) {
+                let message = if stream {
+                    &choice["delta"]
+                } else {
+                    &choice["message"]
+                };
+                text.push_str(message["content"].as_str().unwrap_or_default());
+                let Some(content) = choice["logprobs"]["content"].as_array() else {
+                    continue;
+                };
+                for entry in content {
+                    let candidates = std::iter::once(entry)
+                        .chain(entry["top_logprobs"].as_array().unwrap())
+                        .map(|entry| format!("{} {}", entry["token"], entry["bytes"]));
+                    lines.push(candidates.collect::<Vec<_>>().join(", "));
+                }
+            }
+            assert_eq!(text, "ធ\u{FFFD}Hi");
+            rendered.push(format!(
+                "as_token_ids={return_tokens_as_token_ids} stream={stream}\n{}",
+                lines.join("\n")
+            ));
+        }
+    }
+    // Streaming reports the same entries as the whole response.
+    assert_eq!(
+        rendered[0].split_once('\n').unwrap().1,
+        rendered[1].split_once('\n').unwrap().1
+    );
+    assert_eq!(
+        rendered[2].split_once('\n').unwrap().1,
+        rendered[3].split_once('\n').unwrap().1
+    );
+    expect_test::expect![[r#"
+        as_token_ids=false stream=false
+        "" [225,158], "" [225,158], "ធ" [225,158,146], "" [146,225,158]
+        "ធ" [146], "ធ" [146], "" [225,158], "ធ" [146,225,158]
+        "" [239,191,189], "" [239,191,189], "Hi" [72,105], "!" [33]
+        "�Hi" [72,105], "�Hi" [72,105], "<|im_end|>" [60,124,105,109,95,101,110,100,124,62], "� world" [32,119,111,114,108,100]
+        as_token_ids=true stream=false
+        "token_id:20879" [225,158], "token_id:20879" [225,158], "token_id:149314" [225,158,146], "token_id:72496" [146,225,158]
+        "token_id:240" [146], "token_id:240" [146], "token_id:20879" [225,158], "token_id:72496" [146,225,158]
+        "token_id:5691" [239,191,189], "token_id:5691" [239,191,189], "token_id:13048" [72,105], "token_id:0" [33]
+        "token_id:13048" [72,105], "token_id:13048" [72,105], "token_id:151645" [60,124,105,109,95,101,110,100,124,62], "token_id:1879" [32,119,111,114,108,100]
+    "#]].assert_eq(&format!("{}\n{}\n", rendered[0], rendered[2]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
