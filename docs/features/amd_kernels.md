@@ -105,7 +105,7 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 Without `--enable-expert-parallel` the routed experts are TP-sharded (w1 by
 intermediate rows, w2 by hidden rows) and run AITER's MXFP4 stages, with the
 MXFP8 intermediate and the routed rows all-gathered on the SDMA engines on
-eager steps of 2048+ tokens. The shared expert's down projection is split by
+eager steps of 3072+ tokens. The shared expert's down projection is split by
 hidden rows too, and rides the routed experts' chain. `moe_experts` (and with
 it `moe_router` and `shared_overlap`) and `shared_ffn` then take the stock
 path; the other routes, and `--monokernel` on the same weights, apply as above.

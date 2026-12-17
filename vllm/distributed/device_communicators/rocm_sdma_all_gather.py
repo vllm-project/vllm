@@ -77,6 +77,13 @@ class _GatherSignals(NamedTuple):
     starts: tuple  # one a chunk, opened by the stream
     data: tuple  # one a (chunk, peer), counts its tensor copies
     words: tuple  # one a (chunk, peer), its arrival-word copy
+    # built once: each start's value address and each signal as a one-entry
+    # dependency list of the copies that wait on it
+    start_ptrs: tuple
+    start_deps: tuple
+    data_deps: tuple
+    # the signals armed since the entry's last `begin`, the only ones it waits on
+    armed: list
 
 
 class SdmaAllGather:
@@ -184,17 +191,22 @@ class SdmaAllGather:
                 self._close.append(close)
                 self.base[p] = ptr
             n = max_chunks * len(self.peers)
-            self.ring[:] = [
-                _GatherSignals(
-                    tuple(hsa.signal() for _ in range(max_chunks)),
-                    tuple(hsa.signal() for _ in range(n)),
-                    tuple(hsa.signal() for _ in range(n)),
-                )
-                for _ in range(ring)
-            ]
-            for entry in self.ring:
-                for sig in itertools.chain(*entry):
+            self.ring[:] = []
+            for _ in range(ring):
+                starts = tuple(hsa.signal() for _ in range(max_chunks))
+                data = tuple(hsa.signal() for _ in range(n))
+                words = tuple(hsa.signal() for _ in range(n))
+                for sig in itertools.chain(starts, data, words):
                     hsa.store(sig, 0)
+                self.ring.append(
+                    _GatherSignals(
+                        starts, data, words,
+                        tuple(hsa.value_pointer(s) for s in starts),
+                        tuple(hsa.deps([s]) for s in starts),
+                        tuple(hsa.deps([s]) for s in data),
+                        [],
+                    )
+                )  # fmt: skip
 
         agree(open_peers)
         buf = device_bytes(self.base[self.rank], size)
@@ -216,8 +228,9 @@ class SdmaAllGather:
         self.source = self.base[self.rank] + self.sources + 8 * i
         self.exchanges += 1
         # A signal that a queued copy still depends on must not be re-armed.
-        for sig in itertools.chain(*self.sig):
+        for sig in self.sig.armed:
             hsa.wait_zero(sig)
+        self.sig.armed.clear()
         self.epoch = self.epoch % (_GATHER_EPOCHS - 1) + 1
 
     def push(self, chunk: int, row0: int, tensors: Sequence[torch.Tensor]) -> None:
@@ -230,26 +243,35 @@ class SdmaAllGather:
         for slot, t, w in zip(self.slots, tensors, self.widths):
             assert t.view(torch.uint8).shape == (rows, w), (t.shape, w)
             slot[self.rank, row0 : row0 + rows].copy_(t.view(torch.uint8))
-        start = self.sig.starts[chunk]
+        sig, armed = self.sig, self.sig.armed
+        start = sig.starts[chunk]
         hsa.store(start, 1)
+        armed.append(start)
         own, at_word = self.agents[self.rank], 8 * (chunk * self.world + self.rank)
+        own_base, start_dep = self.base[self.rank], sig.start_deps[chunk]
+        n_tensors = len(tensors)
+        spans = [
+            (o + (self.rank * self.max_rows + row0) * w, rows * w)
+            for o, w in zip(self.offsets, self.widths)
+        ]
         for j, p in enumerate(self.peers):
-            data = self.sig.data[chunk * len(self.peers) + j]
-            word = self.sig.words[chunk * len(self.peers) + j]
-            hsa.store(data, len(tensors))
+            k = chunk * len(self.peers) + j
+            data, word = sig.data[k], sig.words[k]
+            hsa.store(data, n_tensors)
             hsa.store(word, 1)
-            for o, w in zip(self.offsets, self.widths):
-                at = o + (self.rank * self.max_rows + row0) * w
+            armed += (data, word)
+            peer_base, peer, engine = self.base[p], self.agents[p], self.engines[p]
+            for at, size in spans:
                 hsa.copy(
-                    self.base[p] + at, self.agents[p], self.base[self.rank] + at,
-                    own, rows * w, [start], data, self.engines[p],
+                    peer_base + at, peer, own_base + at, own, size, start_dep, data,
+                    engine,
                 )  # fmt: skip
             hsa.copy(
-                self.base[p] + self.words_at + at_word, self.agents[p], self.source,
-                own, 8, [data], word, self.engines[p],
+                peer_base + self.words_at + at_word, peer, self.source, own, 8,
+                sig.data_deps[k], word, engine,
             )  # fmt: skip
         SdmaCopyEngines.write_flag(stream, self.source, self.epoch)
-        SdmaCopyEngines.write_flag(stream, hsa.value_pointer(start), 0)
+        SdmaCopyEngines.write_flag(stream, sig.start_ptrs[chunk], 0)
 
     def wait(self, chunk: int) -> None:
         """Hold the current stream until every rank's rows of chunk `chunk`

@@ -167,6 +167,11 @@ class _Hsa:
         ):
             pass
 
+    def deps(self, signals: list[_Signal]) -> ctypes.Array:
+        """`signals` as the dependency list `copy` takes, to build once and
+        pass to many copies."""
+        return (_Signal * len(signals))(*signals)
+
     def copy(
         self,
         dst: int,
@@ -174,13 +179,13 @@ class _Hsa:
         src: int,
         src_agent: _Agent,
         size: int,
-        deps: list[_Signal],
+        deps: "list[_Signal] | ctypes.Array",
         done: _Signal,
         engine: int,
     ) -> None:
         """Queue a copy on `engine` that starts once every signal in `deps` is
         0 and decrements `done` when it finishes."""
-        dep_array = (_Signal * len(deps))(*deps)
+        dep_array = deps if isinstance(deps, ctypes.Array) else self.deps(deps)
         if self.lib.hsa_amd_memory_async_copy_on_engine(
             dst,
             dst_agent,

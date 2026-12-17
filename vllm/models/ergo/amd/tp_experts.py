@@ -62,8 +62,19 @@ MXFP8_BLOCK_M = 32
 GATHER_DIM0_MIN_TOKENS = 512
 # Fewest tokens whose intermediate and routed rows are gathered on the copy
 # engines (`SdmaAllGather`), pipelined with the experts in token chunks.
-CE_MIN_TOKENS = 2048
+CE_MIN_TOKENS = 3072
+# Copy-engine steps from this many tokens run in CE_CHUNKS token chunks, so
+# a chunk's copies run under the next chunk's experts; smaller ones run in
+# one, where each chunk's host-side submissions cost more than the overlap.
+CE_CHUNK_MIN_TOKENS = 6144
 CE_CHUNKS = 2
+
+
+def ce_chunks(num_tokens: int) -> int:
+    """The token chunks of a copy-engine step of `num_tokens` tokens."""
+    return CE_CHUNKS if num_tokens >= CE_CHUNK_MIN_TOKENS else 1
+
+
 # columns a program of the route-sum and finalize kernels
 COLS = 1024
 
@@ -552,7 +563,8 @@ class HsplitExperts:
         all-reduce of the sums that every rank enters after its previous
         gathers from, or reads of, the same buffer."""
         num_tokens, top_k = topk_ids.shape
-        bounds = [num_tokens * c // CE_CHUNKS for c in range(CE_CHUNKS + 1)]
+        n_chunks = ce_chunks(num_tokens)
+        bounds = [num_tokens * c // n_chunks for c in range(n_chunks + 1)]
         chunks = list(itertools.pairwise(bounds))
         inter_gather.begin()
         out_gather.begin()

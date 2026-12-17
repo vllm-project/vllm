@@ -17,15 +17,14 @@ them.
   `tp_stage1` route on, whose MXFP8 intermediate comes from the MXFP8 hidden
   rows, straight from fp32, and with the `tp_stage2` route on, whose stage 2
   reads the copy engines' intermediate where it landed, on every copy-engine
-  chunk. At row counts on
-  and around each branch's threshold: a bf16 or an MXFP8 intermediate,
-  gathered by RCCL or on the copy engines in even and uneven token chunks (one
-  exchange after another), and a last-dim or a dim-0 gather of the routed
-  rows. Also replayed from a CUDA graph of a decode-sized step past the
-  launch's widths, whose last rows are graph padding (expert ids -1), on new
-  rows. A row whose top-8 sits at a near tie in the reference may route
-  differently; at most a quarter of a step's rows (one at fewer) may be set
-  aside for that.
+  chunk. At row counts on and around each branch's threshold: a bf16 or an
+  MXFP8 intermediate, gathered by RCCL or on the copy engines in one chunk or
+  in even and uneven token chunks (one exchange after another), and a
+  last-dim or a dim-0 gather of the routed rows. Also replayed from a CUDA
+  graph of a decode-sized step past the launch's widths, whose last rows are
+  graph padding (expert ids -1), on new rows. A row whose top-8 sits at a near
+  tie in the reference may route differently; at most a quarter of a step's
+  rows (one at fewer) may be set aside for that.
 """
 
 import functools
@@ -39,19 +38,22 @@ from tests.models.ergo.amd import mono_reference as M
 from tests.utils import multi_process_parallel
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.tp_experts import (
-    CE_CHUNKS,
+    CE_CHUNK_MIN_TOKENS,
     CE_MIN_TOKENS,
     GATHER_DIM0_MIN_TOKENS,
     MXFP8_MIN_ROUTES,
+    ce_chunks,
 )
 
 F64 = torch.float64
 # a decode step, a verify step, the fewest rows of an MXFP8 intermediate, and
 # around the fewest of a dim-0 gather of the routed rows and of the copy-engine
-# gathers, and uneven chunks past them
+# gathers, an uneven step past them, and the fewest of a chunked copy-engine
+# step with an uneven one past it
 ROWS = sorted(
     {1, 7, MXFP8_MIN_ROUTES // L.TOPK, 3 * CE_MIN_TOKENS // 2 + 1}
     | {n + d for n in (GATHER_DIM0_MIN_TOKENS, CE_MIN_TOKENS) for d in (-1, 0, 1)}
+    | {CE_CHUNK_MIN_TOKENS, CE_CHUNK_MIN_TOKENS + 1}
 )
 # a graph-captured step past the launch's widths, and its rows of padding
 GRAPH_ROWS, PADDING = 24, 5
@@ -201,7 +203,7 @@ def _check_layer(tp: int, rank: int, device, routes: tuple[str, ...] = ()) -> No
             mxfp8 = moe.mxfp8_activations and s * L.TOPK >= MXFP8_MIN_ROUTES
             # stage 1 serves every copy-engine chunk of the step or none
             served = len(calls[0]) - before
-            assert served in ((0,) if s < CE_MIN_TOKENS else (0, CE_CHUNKS)), (
+            assert served in ((0,) if s < CE_MIN_TOKENS else (0, ce_chunks(s))), (
                 s,
                 served,
             )
@@ -222,7 +224,7 @@ def _check_layer(tp: int, rank: int, device, routes: tuple[str, ...] = ()) -> No
     assert moe.ce_gathers[0].exchanges - exchanges == sum(
         s >= CE_MIN_TOKENS for s in rows
     )
-    assert len(calls[1]) == (CE_CHUNKS * len(rows) if tp_stage2 else 0)
+    assert len(calls[1]) == (sum(map(ce_chunks, rows)) if tp_stage2 else 0)
     if not routes:
         _check_graph(vc, moe, experts[i], tp, rank, device)
 
