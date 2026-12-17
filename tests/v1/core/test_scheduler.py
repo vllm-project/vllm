@@ -2910,7 +2910,13 @@ def _local_opt_model(tmp_path):
 
 @contextmanager
 def _shared_host_scheduler(
-    tmp_path, host_blocks=5, policy="fcfs", *, scheduler_cls=Scheduler
+    tmp_path,
+    host_blocks=5,
+    policy="fcfs",
+    *,
+    scheduler_cls=Scheduler,
+    max_num_batched_tokens=256,
+    reserve_full_isl=True,
 ):
     from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_config
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
@@ -2928,8 +2934,9 @@ def _shared_host_scheduler(
         scheduling_policy=policy,
         num_blocks=64,
         max_model_len=256,
-        max_num_batched_tokens=256,
+        max_num_batched_tokens=max_num_batched_tokens,
     )
+    template.scheduler_config.scheduler_reserve_full_isl = reserve_full_isl
     template.vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="HiSparseConnector",
         kv_role="kv_both",
@@ -2955,7 +2962,7 @@ def _shared_host_scheduler(
         connector.shutdown()
 
 
-def _host_model_output(output: SchedulerOutput, token: int) -> ModelRunnerOutput:
+def _host_model_output(output: SchedulerOutput, token: int | None) -> ModelRunnerOutput:
     """Complete the scheduled page transfers as a single worker."""
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
         HiSparseConnectorMetadata,
@@ -2969,7 +2976,7 @@ def _host_model_output(output: SchedulerOutput, token: int) -> ModelRunnerOutput
     counts = {transfer.transfer_id: 1 for transfer in transfers}
     return ModelRunnerOutput(
         req_ids=request_ids,
-        sampled_token_ids=[[token] for _ in request_ids],
+        sampled_token_ids=[[] if token is None else [token] for _ in request_ids],
         kv_connector_output=KVConnectorOutput(
             kv_connector_worker_meta=HiSparseConnectorWorkerMetadata(
                 enqueued_transfer_counts=counts,
@@ -3440,6 +3447,84 @@ def test_shared_host_resumed_session_precedes_new_demand(tmp_path, policy):
         assert not scheduler.schedule().num_scheduled_tokens
         assert peer.reclamation_target() == 1
         assert session.num_preemptions == 0
+
+
+@pytest.mark.parametrize("reserve_full_isl", [True, False])
+def test_shared_host_recall_preserves_inflight_prefill(tmp_path, reserve_full_isl):
+    # Ten usable pages. The first chunk takes two of the eight needed.
+    with _shared_host_scheduler(
+        tmp_path,
+        host_blocks=11,
+        max_num_batched_tokens=32,
+        reserve_full_isl=reserve_full_isl,
+    ) as (scheduler, peer):
+        (request,) = create_requests(1, num_tokens=128)
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        assert output.total_num_scheduled_tokens == 32
+        scheduler.update_from_output(output, _host_model_output(output, None))
+
+        assert peer.try_acquire(8, 8) is HostAllocationStatus.DEFERRED
+        assert scheduler.prepare_host_block_reclamation()
+        scheduler.finish_host_block_reclamation()
+        if not reserve_full_isl:
+            assert len(peer.try_acquire(8, 8)) == 8
+            assert not scheduler.schedule().num_scheduled_tokens
+            assert peer.respond_to_recall(0) == 0
+            assert not scheduler.schedule().num_scheduled_tokens
+            assert request.num_preemptions == 1
+            return
+
+        assert peer.try_acquire(8, 8) is HostAllocationStatus.INSUFFICIENT
+        assert len(peer.try_acquire(2, 8)) == 2
+        for token in (None, None, 1):
+            # All remaining free pages are needed for the next chunks.
+            assert peer.try_acquire(1, 1) is HostAllocationStatus.DEFERRED
+            assert not scheduler.prepare_host_block_reclamation()
+            assert peer.try_acquire(1, 1) is HostAllocationStatus.INSUFFICIENT
+            output = scheduler.schedule()
+            assert output.total_num_scheduled_tokens == 32
+            scheduler.update_from_output(output, _host_model_output(output, token))
+        assert not request.is_prefill_chunk
+        assert request.num_preemptions == 0
+
+
+def test_shared_host_recall_skips_prefills_without_peer_demand(tmp_path):
+    with _shared_host_scheduler(tmp_path, max_num_batched_tokens=16) as (scheduler, _):
+        (request,) = create_requests(1, num_tokens=48)
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        scheduler.update_from_output(output, _host_model_output(output, None))
+
+        coordinator = get_hisparse_coordinator(scheduler.kv_cache_manager)
+        prefills = iter(scheduler.running)
+        assert not coordinator.prepare_host_block_reclamation(
+            idle=False, inflight_prefills=prefills
+        )
+        assert next(prefills) is request
+
+
+def test_shared_host_recall_counts_imported_prefill_once(tmp_path, monkeypatch):
+    with _shared_host_scheduler(
+        tmp_path, host_blocks=11, max_num_batched_tokens=32
+    ) as (scheduler, peer):
+        monkeypatch.setattr(
+            scheduler.connector,
+            "get_num_new_matched_tokens",
+            lambda request, num_computed_tokens: (16, False),
+        )
+        (request,) = create_requests(1, num_tokens=128)
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        scheduler.update_from_output(output, _host_model_output(output, None))
+
+        # One imported page and two computed pages leave five still to prefill.
+        coordinator = get_hisparse_coordinator(scheduler.kv_cache_manager)
+        assert coordinator.reserved_import_pages == 5
+        assert peer.try_acquire(7, 7) is HostAllocationStatus.DEFERRED
+        assert scheduler.prepare_host_block_reclamation()
+        scheduler.finish_host_block_reclamation()
+        assert len(peer.try_acquire(2, 7)) == 2
 
 
 @pytest.mark.parametrize("reserved", [1, 3])

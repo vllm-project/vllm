@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_events import KVCacheEvent
@@ -104,14 +105,24 @@ class SharedHostBlockPool(SharedEventQueueBlockPool):
             self.free_block_queue.remove(block)
         self.num_gpu_blocks -= len(grant)
 
-    def prepare_reclamation(self, *, keep_free: int = 0) -> bool:
+    def prepare_reclamation(
+        self, *, keep_free: int = 0, prefill_reservations: Iterable[int] = ()
+    ) -> bool:
         """Isolate free blocks and report whether a batch still needs a fence."""
         if keep_free < 0:
             raise ValueError("Host page counts must be non-negative")
         if self._pending_return_block_ids:
             return True
-        available = max(0, self.get_num_free_blocks() - keep_free)
-        count = self.allocator.respond_to_recall(available)
+        if not self.allocator.has_pending_recall():
+            return False
+        available = self.get_num_free_blocks() - keep_free
+        if available > 0:
+            for reserved in prefill_reservations:
+                available -= reserved
+                if available <= 0:
+                    break
+        # Always acknowledge a live ticket, even if no pages are available.
+        count = self.allocator.respond_to_recall(max(0, available))
         if not count:
             return False
         blocks = self.free_block_queue.popleft_n(count)

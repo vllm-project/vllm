@@ -120,6 +120,17 @@ def test_pressure_persists_until_grant_or_withdrawal(tmp_path):
         assert owner.reclamation_target() == 0
 
 
+def test_impossible_demand_does_not_recall_peer_blocks(tmp_path):
+    with _open_ranks(tmp_path, 11, world_size=2) as (requester, donor):
+        requester.try_acquire(6, 6)
+        donor.try_acquire(4, 4)
+
+        assert requester.try_acquire(4, 16) is HostAllocationStatus.DEFERRED
+        assert donor.reclamation_target() == 4
+        assert requester.try_acquire(5, 16) is HostAllocationStatus.INSUFFICIENT
+        assert donor.respond_to_recall(4) == 0
+
+
 def test_later_waiter_can_only_borrow_surplus(tmp_path):
     with _open_ranks(tmp_path, 7) as (donor, first, later):
         ids = donor.try_acquire(6, 6)

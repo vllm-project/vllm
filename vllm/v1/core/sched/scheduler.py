@@ -2709,7 +2709,10 @@ class Scheduler(SchedulerInterface):
 
     def prepare_host_block_reclamation(self) -> bool:
         return self._host_reclaimer.prepare_host_block_reclamation(
-            idle=not self.has_requests()
+            idle=not self.has_requests(),
+            inflight_prefills=(
+                self._inflight_prefills if self.scheduler_reserve_full_isl else ()
+            ),
         )
 
     def finish_host_block_reclamation(self) -> None:

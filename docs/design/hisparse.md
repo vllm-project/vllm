@@ -126,92 +126,15 @@ footprint. Host-pool metrics are listed in
 | Evict | The pool handing a released block to another allocation, which destroys any GPU copy it held. |
 | Residency update | The scheduler telling the worker which GPU block, if any, each of a request's pages is read from (`take_residency_updates`). The block table stays append-only. |
 
-## Sharing host capacity between local DP replicas
+## Sharing host capacity across DP replicas
 
-For replicated MLA source pages, configure `dp_shared_host_pool_gib` on a
-standalone `HiSparseConnector`. This sets the total budget for all DP replicas
-in one launch. When using `dp_shared_host_pool_gib`, omit `host_pool_gib`
-and `hisparse_config.auto_total_host_mem_gib`, even if their values match.
-A shared budget cannot use a second connector for indexer offload.
-A local prefix hit still requires the replica's GPU indexer entries.
+Set `dp_shared_host_pool_gib` on a standalone `HiSparseConnector` to
+share a single host memory budget across local data-parallel (DP)
+replicas. Each replica acquires and releases host blocks on demand.
+Use `host_pool_gib` for a dedicated per-replica budget.
 
-The following configuration shares 16 GiB between two local DP replicas
-and enables each replica's local prefix cache.
-
-```bash
-vllm serve MODEL --data-parallel-size 2 --enable-prefix-caching \
-  --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"dp_shared_host_pool_gib":16}}'
-```
-
-Before starting the engines, the launcher creates a private directory on
-`/dev/shm`. Each replica plans the same number of host blocks from the full
-budget. During KV cache initialization, the first worker to acquire the lock
-creates and prefaults the backing files, then publishes the layout. Later
-workers verify the layout and map the same files. The launcher removes the
-directory after the engines exit.
-
-Provision enough shared memory for the backing and ownership metadata. The
-schedulers acquire block IDs on demand. Each replica keeps its own prefix
-hashes, device indexer and hot cache. Sending a prompt to a cold second
-replica still performs prefill.
-
-The connector reports host cache usage per replica. For example, a replica
-using 8 of its 16 leased pages reports 50% usage, regardless of node capacity.
-Pages isolated for return count as in use until the device fence succeeds.
-
-The scheduler checks both the full-sequence and step requirements. If
-device capacity falls short, HiSparse first checks that the Hot buffers fit
-and that releasing clean resident pages can cover the deficit. A failed
-check withdraws this request's outstanding host demand. A request waiting
-for host blocks leaves Hot and resident pages unchanged and repeats the
-check on retry. Once the larger host requirement is covered, HiSparse can
-allocate Hot and release resident pages in the same allocation attempt.
-If device reclamation raises, the scheduler returns only the unused host
-blocks acquired in this attempt.
-
-A replica advertises one pending request at a time. The scheduler serves
-running requests first, then waiting requests that already hold KV blocks,
-then new requests. Within each group, FCFS keeps the current applicant
-and priority scheduling uses the normal request ordering, breaking ties
-by arrival time and request ID. A replacement needs fresh replies even if
-the block count is unchanged.
-The allocator protects older outstanding requests across replicas and lets
-newer requests use the surplus.
-
-Replicas with leased pages reply to the oldest pending request. A replica
-with no free pages also replies. Busy engines check for requests on each
-step. Idle engines check before blocking for input, including after control
-messages, and periodically wake up when there is no input. The poll interval
-does not determine whether an allocation has failed. A donor removes
-the pages it can spare from its local prefix cache, drains in-flight work
-and submits pending draft writes before synchronizing every worker device.
-If a worker fails to synchronize, the isolated IDs stay with the donor.
-
-The scheduler defers the request while replies are outstanding or the
-promised pages can cover the deficit. Once the replies confirm a shortage,
-the requester yields its place in the queue. Running requests follow the
-normal local preemption policy. A resumed streaming session can release its
-KV and replay its token history. New waiting requests stay queued.
-
-This mode requires a single local multiprocess launch, with PP, PCP and DCP
-set to one. Each replica keeps its own TP host writer. Worker failure ends
-the session. A new launch creates a fresh pool.
-
-### Scheduler and backend integration
-
-`KVCacheManager.allocate_slots()` returns `KVCacheBlocks` on success and
-`None` on failure by default. A scheduler that overrides `schedule()` must
-opt in by overriding `supports_shared_host_pool()` to return `True`. It
-can delegate to the standard loop or call `allocate_slots` with
-`return_host_status=True` and handle both host outcomes in the running
-and waiting queues. Defer on `HostAllocationStatus.DEFERRED`. On
-`HostAllocationStatus.INSUFFICIENT`, apply the local preemption policy.
-
-Backends opt in through `supports_node_host_pool(tp_size)`. All workers
-must map the launch's backing files. Each TP group orders its readers
-behind its own writer. The backend must drain device work before the
-scheduler publishes returned IDs. TP-local sharing alone cannot provide
-this guarantee across independent DP schedulers.
+Prefix caches remain local to each replica. A prefix hit still requires
+the corresponding GPU indexer entries.
 
 ## QSA models
 

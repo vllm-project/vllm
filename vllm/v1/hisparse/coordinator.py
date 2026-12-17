@@ -31,7 +31,7 @@ from vllm.v1.kv_cache_interface import (
     HostAllocationStatus,
     KVCacheConfig,
 )
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -115,6 +115,7 @@ class HiSparseCoordinator:
     ) -> None:
         # Spec decode step tokens an import needs beyond its sequence.
         self.import_step_tokens = import_step_tokens
+        self.max_model_len = max_model_len
         self.num_reprefillable_tokens = num_reprefillable_tokens
         groups = kv_cache_config.kv_cache_groups
 
@@ -379,12 +380,29 @@ class HiSparseCoordinator:
                 raise
         return None
 
-    def prepare_host_block_reclamation(self, *, idle: bool) -> bool:
+    def _prefill_reservations(self, requests: Iterable[Request]) -> Iterator[int]:
+        """Yield remaining host pages not already reserved for an import."""
+        manager = self.host_manager
+        assert manager is not None
+        for request in requests:
+            if request.status != RequestStatus.RUNNING:
+                continue
+            request_id = request.request_id
+            num_tokens = min(request.num_tokens, self.max_model_len)
+            held = len(manager.req_to_blocks.get(request_id, ()))
+            # A promoted import may still have a reservation for the same pages.
+            reserved = self._import_reservations.get(request_id, 0)
+            yield max(0, cdiv(num_tokens, manager.block_size) - held - reserved)
+
+    def prepare_host_block_reclamation(
+        self, *, idle: bool, inflight_prefills: Iterable[Request]
+    ) -> bool:
         assert self.shared_host_pool is not None
         if idle:
             self.cancel_host_demand()
         return self.shared_host_pool.prepare_reclamation(
-            keep_free=self.reserved_import_pages
+            keep_free=self.reserved_import_pages,
+            prefill_reservations=self._prefill_reservations(inflight_prefills),
         )
 
     def finish_host_block_reclamation(self) -> None:

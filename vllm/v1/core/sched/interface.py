@@ -46,7 +46,9 @@ class HostBlockReclaimer(Protocol):
     host_block_fence: HostBlockFence
     should_replace_host_demand_owner: Callable[["Request", "Request"], bool] | None
 
-    def prepare_host_block_reclamation(self, *, idle: bool) -> bool: ...
+    def prepare_host_block_reclamation(
+        self, *, idle: bool, inflight_prefills: Iterable["Request"]
+    ) -> bool: ...
 
     def finish_host_block_reclamation(self) -> None: ...
 

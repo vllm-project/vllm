@@ -139,7 +139,8 @@ class SharedHostBlockAllocator:
         if required < 0 or preferred < required:
             raise ValueError("Expected 0 <= required <= preferred")
         with self._locked():
-            if not required or required >= self.num_blocks:
+            max_additional_blocks = self.num_blocks - 1 - self._held_blocks[self.rank]
+            if not required or required > max_additional_blocks:
                 self._set_demand(0)
                 return [] if not required else HostAllocationStatus.INSUFFICIENT
 
@@ -245,15 +246,18 @@ class SharedHostBlockAllocator:
         with self._locked():
             return self._shortfall(self._oldest_waiting_rank())
 
+    def has_pending_recall(self) -> bool:
+        """Check for peer demand before computing local reservations."""
+        # A concurrent request missed here will be seen on the next step.
+        with self._open_handle():
+            if not self._tickets[self.rank]:
+                return any(self._tickets)
+            return self._oldest_waiting_rank() != self.rank
+
     def respond_to_recall(self, available: int) -> int:
         """Reply to the current ticket, even when all local pages are pinned."""
         if available < 0:
             raise ValueError("Available page count must be non-negative")
-        # A concurrent request missed here will be seen on the next step.
-        # Always reply to a live ticket, even if available is zero.
-        with self._open_handle():
-            if not self._pending_returns[self.rank] and not any(self._tickets):
-                return 0
         with self._locked():
             if self._pending_returns[self.rank]:
                 raise RuntimeError("A previous host recall is still in flight")
