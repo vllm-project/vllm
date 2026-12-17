@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen3.8-Flash-Next specialized decode on MI355X (TP1 or TP2), enabled by
-`--monokernel` (`KernelConfig.monokernel`).
+"""Qwen3.8-Flash-Next specialized decode on MI355X (TP1 or TP2) and MI350P (TP1),
+enabled by `--monokernel` (`KernelConfig.monokernel`).
 
 `specialized_decode_config` runs in the model's `__init__`, before the
 weights load. It returns None for the stock decode, and raises with every
@@ -28,6 +28,7 @@ __all__ = [
     "build_specialized_decode",
     "decode_widths",
     "piecewise_graphs_only",
+    "serves_wide",
     "specialized_decode_config",
     "unsupported",
 ]
@@ -57,15 +58,24 @@ def decode_widths(vllm_config) -> tuple[int, ...]:
     return tuple(sorted(s for s in set(sizes) if L.MIN_TOKENS <= s <= cap))
 
 
+def serves_wide(vllm_config) -> bool:
+    """`--monokernel` runs the wide kernels: TP2, or TP1 of Qwen3.8-Flash-Next."""
+    if vllm_config.parallel_config.tensor_parallel_size != 1:
+        return True
+    text = vllm_config.model_config.hf_text_config
+    return getattr(text, "hidden_size", None) == L.HIDDEN
+
+
 def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     """The deployment's specialized decode settings, None for the stock decode.
     Raises when `--monokernel` is set for an unsupported deployment, listing
     every reason."""
     if not vllm_config.kernel_config.monokernel:
         return None
-    # TP1 is served by the Qwen4-35B monokernel (`runtime.mono`), validated in
-    # `Qwen4ExpModel.__init__` via `build_specialized_decode`.
-    if vllm_config.parallel_config.tensor_parallel_size == 1:
+    # TP1 of other model shapes is served by the Qwen4-35B monokernel
+    # (`runtime.mono`), validated in `Qwen4ExpModel.__init__` via
+    # `build_specialized_decode`.
+    if not serves_wide(vllm_config):
         return None
     reasons = unsupported(vllm_config)
     widths = decode_widths(vllm_config)
