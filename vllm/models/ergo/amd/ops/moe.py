@@ -153,6 +153,32 @@ def rocm_aiter_relu2_mxfp4_routes(
     )
 
 
+def relu2_topk_sort(
+    topk_ids: torch.Tensor,
+    ones: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    dtype: torch.dtype,
+    expert_mask: torch.Tensor | None = None,
+) -> tuple:
+    """Stage 1's top-k sort (`relu2_mxfp4_stage1`): sorted ids, weights,
+    expert ids and valid counts, at `_relu2_routes_block_m` of the routes."""
+    from aiter.fused_moe import get_inter_dim, moe_sorting
+
+    _, hidden_size, _ = get_inter_dim(w1.shape, w2.shape)
+    num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
+    return moe_sorting(
+        topk_ids,
+        ones,
+        num_experts,
+        hidden_size,
+        dtype,
+        block_size=_relu2_routes_block_m(topk_ids.numel()),
+        expert_mask=expert_mask,
+        accumulate=False,
+    )[:4]
+
+
 def relu2_mxfp4_stage1(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -161,27 +187,20 @@ def relu2_mxfp4_stage1(
     topk_ids: torch.Tensor,
     ones: torch.Tensor,
     expert_mask: torch.Tensor | None = None,
+    srt: tuple | None = None,
 ) -> torch.Tensor:
     """Stage 1 of gate-only ReLU² MXFP4 experts on the unexpanded bf16 rows
-    with the top-k sort: `[num_tokens, top_k, intermediate]` (`w2` for its
-    shape only)."""
+    with the top-k sort (`srt`, else `relu2_topk_sort`): `[num_tokens, top_k,
+    intermediate]` (`w2` for its shape only)."""
     from aiter import ActivationType
-    from aiter.fused_moe import cktile_moe_stage1, get_inter_dim, moe_sorting
+    from aiter.fused_moe import cktile_moe_stage1, get_inter_dim
 
     num_tokens, top_k = topk_ids.shape
-    _, hidden_size, inter_dim = get_inter_dim(w1.shape, w2.shape)
-    num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
+    _, _, inter_dim = get_inter_dim(w1.shape, w2.shape)
     block_m = _relu2_routes_block_m(num_tokens * top_k)
-    sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
-        topk_ids,
-        ones,
-        num_experts,
-        hidden_size,
-        hidden_states.dtype,
-        block_size=block_m,
-        expert_mask=expert_mask,
-        accumulate=False,
-    )
+    if srt is None:
+        srt = relu2_topk_sort(topk_ids, ones, w1, w2, hidden_states.dtype, expert_mask)
+    sorted_ids, _, sorted_expert_ids, num_valid_ids = srt
     act = hidden_states.new_empty(num_tokens, top_k, inter_dim)
     cktile_moe_stage1(
         hidden_states,

@@ -34,7 +34,12 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.utils import copy_weight_
 from vllm.triton_utils import tl, triton
 
-from .ops.moe import relu2_mxfp4_stage1, relu2_mxfp4_stage2, relu2_route_sort
+from .ops.moe import (
+    relu2_mxfp4_stage1,
+    relu2_mxfp4_stage2,
+    relu2_route_sort,
+    relu2_topk_sort,
+)
 
 if TYPE_CHECKING:
     from vllm.distributed.device_communicators.rocm_sdma_all_gather import SdmaAllGather
@@ -116,6 +121,42 @@ def _finalize_slice_kernel(
     term = (sh / rms * sw).to(dt).to(tl.float32)
     out = acc.to(dt).to(tl.float32) + term
     tl.store(out_ptr + t * Hs + cols, out.to(dt), mask=mask)
+
+
+@triton.jit
+def _route_sort_kernel(
+    ids_ptr,
+    valid_ptr,
+    out_ids_ptr,
+    out_valid_ptr,
+    routes_ptr,
+    n_ids,
+    n_zero,
+    tokens,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Stage 2's top-1 sort from stage 1's top-k sort at the same block size:
+    each id `t | k << 24` becomes route `t TOPK + k` (padding: `tokens TOPK |
+    1 << 24`), the valid counts carry the route count, and the programs past
+    the ids zero the `[routes, w2 rows]` output stage 2 accumulates into."""
+    pid = tl.program_id(0)
+    n_id_blocks = tl.cdiv(n_ids, BLOCK)
+    offs = tl.arange(0, BLOCK)
+    if pid < n_id_blocks:
+        ii = pid * BLOCK + offs
+        m = ii < n_ids
+        v = tl.load(ids_ptr + ii, mask=m, other=0)
+        t = v & 0xFFFFFF
+        r = t * TOPK + ((v >> 24) & 0xFF)
+        pad = tokens * TOPK | 1 << 24
+        tl.store(out_ids_ptr + ii, tl.where(t < tokens, r, pad), mask=m)
+        if pid == 0:
+            tl.store(out_valid_ptr, tl.load(valid_ptr))
+            tl.store(out_valid_ptr + 1, tokens * TOPK)
+    else:
+        z = (pid - n_id_blocks).to(tl.int64) * BLOCK + offs
+        tl.store(routes_ptr + z, tl.zeros([BLOCK], dtype=tl.int32), mask=z < n_zero)
 
 
 @triton.jit
@@ -360,12 +401,14 @@ class HsplitExperts:
             return None
         return self.moe.ce_gathers
 
-    def _stage1(self, x, topk_ids, ones) -> torch.Tensor:
-        """`[tokens * top_k, I / tp]` ReLU² rows of this rank's slice."""
+    def _stage1(self, x, topk_ids, ones, srt=None) -> torch.Tensor:
+        """`[tokens * top_k, I / tp]` ReLU² rows of this rank's slice (on the
+        top-k sort `srt` when given)."""
         w13 = self.routed.w13_weight
         act = relu2_mxfp4_stage1(
-            x, w13, self._w2_like, self.experts.quant_config.w1_scale, topk_ids, ones
-        )
+            x, w13, self._w2_like, self.experts.quant_config.w1_scale, topk_ids, ones,
+            srt=srt,
+        )  # fmt: skip
         return act.view(topk_ids.numel(), -1)
 
     def _stage2(self, act, act_scale, srt, block_m=None) -> torch.Tensor:
@@ -393,8 +436,14 @@ class HsplitExperts:
         RCCL all-gathers of the routed and shared intermediates (MXFP8: one, the
         shared rows split to the routed width; bf16: one each, written where
         stage 2 and the shared down read them), stage 2, the shared down
-        projection."""
-        act = self._stage1(x, topk_ids, ones)
+        projection. On bf16 steps stage 2's sort is derived from stage 1's,
+        which shares its block size."""
+        srt1 = None
+        if not mxfp8:
+            srt1 = relu2_topk_sort(
+                topk_ids, ones, self.routed.w13_weight, self._w2_like, x.dtype
+            )
+        act = self._stage1(x, topk_ids, ones, srt1)
         if mxfp8:
             (codes, sh_codes), (scales, sh_scales) = (
                 self._gather_rows(a, b)
@@ -406,10 +455,31 @@ class HsplitExperts:
             tp = get_tp_group()
             act, act_scale, block_m = tp.all_gather(act, dim=-1), None, None
             shared = self._shared_rows(tp.all_gather(shared_act, dim=-1))
-        srt = relu2_route_sort(
-            topk_ids, ones, self.routed.w2_weight, x.dtype, None, block_m
-        )
+        if srt1 is None:
+            srt = relu2_route_sort(
+                topk_ids, ones, self.routed.w2_weight, x.dtype, None, block_m
+            )
+        else:
+            srt = self._route_sort(srt1, topk_ids.shape[0], x.dtype)
         return self._stage2(act, act_scale, srt, block_m), shared
+
+    def _route_sort(self, srt1, num_tokens: int, dtype) -> tuple:
+        """`relu2_route_sort` derived from stage 1's top-k sort `srt1` (same
+        block size) in one launch, with its zeroed output."""
+        sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids = srt1
+        top_k = self.moe.top_k
+        routes = torch.empty(
+            num_tokens * top_k, self.routed.w2_weight.shape[1], dtype=dtype,
+            device=sorted_ids.device,
+        )  # fmt: skip
+        ids, valid = torch.empty_like(sorted_ids), torch.empty_like(num_valid_ids)
+        n_ids, n_zero, block = sorted_ids.numel(), routes.numel() // 2, 1024
+        grid = (triton.cdiv(n_ids, block) + triton.cdiv(n_zero, block),)
+        _route_sort_kernel[grid](
+            sorted_ids, num_valid_ids, ids, valid, routes.view(torch.int32),
+            n_ids, n_zero, num_tokens, TOPK=top_k, BLOCK=block, num_warps=4,
+        )  # fmt: skip
+        return ids, sorted_weights, sorted_expert_ids, valid, routes
 
     def _gather_rows(self, a, b):
         """(`a`, `b`) of every rank side by side along the last dim (rank
