@@ -47,8 +47,8 @@ The following metrics are exposed:
 
 ## HiSparse KV Connector Metrics
 
-These metrics are exposed when the `HiSparseConnector` KV connector is
-configured. The host-pool gauges are reported by the scheduler once per engine
+These metrics are exposed when HiSparse is enabled, through
+`hisparse_config.auto_total_host_mem_gib` or an explicit `HiSparseConnector`. The host-pool gauges are reported by the scheduler once per engine
 step, for the host pool shared by all tensor-parallel ranks; evictable cached
 blocks count as free. With `--kv-cache-metrics`, the
 `vllm:hisparse_host_block_*_seconds` histograms sample host-pool block
@@ -109,7 +109,7 @@ Each family key overrides a group of related histograms:
 | `request_latency` | `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`, `vllm:request_inference_time_seconds`, `vllm:request_prefill_time_seconds`, `vllm:request_decode_time_seconds` |
 | `time_to_first_token` | `vllm:time_to_first_token_seconds` |
 | `inter_token_latency` | `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds` |
-| `iteration_tokens` | `vllm:iteration_tokens_total` |
+| `iteration_tokens` | `vllm:iteration_tokens_total`, `vllm:cudagraph_step_tokens` |
 | `request_params_n` | `vllm:request_params_n` |
 | `request_num_preemptions` | `vllm:request_num_preemptions` |
 | `request_tokens` | `vllm:request_prompt_tokens`, `vllm:request_generation_tokens`, `vllm:request_max_num_generation_tokens`, `vllm:request_params_max_tokens`, `vllm:request_prefill_kv_computed_tokens` |

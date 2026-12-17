@@ -38,6 +38,7 @@ from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -99,7 +100,7 @@ class ErgoSharedExpert(nn.Module):
         )
         self.act_fn = ReLUSquaredActivation()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         up, _ = self.up_proj(x)
         output, _ = self.down_proj(self.act_fn(up))
         return output
@@ -113,11 +114,9 @@ class ErgoMLP(nn.Module):
         config: ErgoConfig,
         quant_config: QuantizationConfig | None,
         prefix: str,
-        sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
         assert config.first_dense_intermediate_size is not None
-        self.sequence_parallel = sequence_parallel
         self.up = ColumnParallelLinear(
             config.hidden_size,
             config.first_dense_intermediate_size,
@@ -129,26 +128,21 @@ class ErgoMLP(nn.Module):
             config.first_dense_intermediate_size,
             config.hidden_size,
             bias=False,
-            reduce_results=not sequence_parallel,
+            # Reduced at the block boundary, or reduce-scattered.
+            reduce_results=False,
             quant_config=quant_config,
             prefix=f"{prefix}.down",
         )
         self.act_fn = ReLUSquaredActivation()
 
     def forward(self, x: torch.Tensor, sequence_parallel: bool) -> torch.Tensor:
-        """Under sequence parallelism `x` and the output are token shards."""
+        """Under sequence parallelism `x` and the output are token shards;
+        otherwise the output is TP-partial."""
         if sequence_parallel:
             x = sp_all_gather(x)
         up, _ = self.up(x)
         output, _ = self.down(self.act_fn(up))
-        if sequence_parallel:
-            return sp_reduce_scatter(output)
-        # `down` leaves the reduction to us when sequence parallelism may run.
-        return (
-            tensor_model_parallel_all_reduce(output)
-            if self.sequence_parallel
-            else output
-        )
+        return sp_reduce_scatter(output) if sequence_parallel else output
 
 
 class ErgoMoE(nn.Module):
@@ -232,6 +226,15 @@ class ErgoMoE(nn.Module):
                     "Ergo's TP-sharded experts need DP=1 without sequence "
                     "parallelism; enable expert parallelism instead."
                 )
+            routed_experts.moe_config.skip_final_all_reduce = True
+        # Experts sharded over the TP group without all2all leave their sum, and
+        # the shared expert's, to the block boundary.
+        self.partial_outputs = (
+            moe_parallel.use_ep
+            and not moe_parallel.use_all2all_kernels
+            and not self.is_sequence_parallel
+        )
+        if self.partial_outputs:
             routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
@@ -345,7 +348,7 @@ class ErgoMoE(nn.Module):
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
-        which the block boundary applies."""
+        which the block boundary applies; TP-partial with `partial_outputs`."""
         if self.tp_experts:
             # The hook swaps the partial shared row for the reduced one.
             self._tp_shared = self.shared_expert(x)
@@ -359,6 +362,8 @@ class ErgoMoE(nn.Module):
             *self._events,
             self._aux_stream if overlap else None,
         )
+        if self.partial_outputs:
+            return routed, shared
         return routed, tensor_model_parallel_all_reduce(shared)
 
     def _routed(self, x: torch.Tensor) -> torch.Tensor:

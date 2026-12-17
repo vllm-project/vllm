@@ -192,6 +192,7 @@ class MyConfig(PreTrainedConfig):
 
 - `base_model_tp_plan` is a `dict` that maps fully qualified layer name patterns to tensor parallel styles (currently only `"colwise"` and `"rowwise"` are supported).
     - vLLM infers the tensor parallel style of standard attention (`q`/`k`/`v`/`o_proj`) and gated-MLP/experts (`gate`/`up`/`down_proj`) projections if it can fuse them, so these may not need to be listed. `base_model_tp_plan` is only _required_ for layers that do not follow these patterns; any linear that is neither fused nor named in the plan is replicated.
+    - If vLLM fuses projections but cannot find the output projection that consumes them, or q/k/v are viewed with a fixed head count instead of `-1`, it only shards them if the plan makes all of them `"colwise"`, and replicates them otherwise.
 - `base_model_pp_plan` is a `dict` that maps direct child layer names to `tuple`s of `list`s of `str`s:
     - You only need to do this for layers which are not present on all pipeline stages
     - vLLM assumes that there will be only one `nn.ModuleList`, which is distributed across the pipeline stages
@@ -471,7 +472,7 @@ th {
 | `Step1ForCausalLM` | Step-Audio | `stepfun-ai/Step-Audio-EditX`, etc. | ✅︎ | ✅︎ |
 | `Step3p5ForCausalLM` | Step-3.5-flash | `stepfun-ai/Step-3.5-Flash`, etc. | | ✅︎ |
 | `Zamba2ForCausalLM` | Zamba2 | `Zyphra/Zamba2-7B-instruct`, `Zyphra/Zamba2-2.7B-instruct`, `Zyphra/Zamba2-1.2B-instruct`, etc. | | |
-| `ZayaForCausalLM` | ZAYA1 | `Zyphra/ZAYA1-8B`, `Zyphra/ZAYA1-74B-preview`, etc. | | |
+| `ZayaForCausalLM` | ZAYA1, ZAYA1.5 Diffusion ([single- and double-forward drafting](../features/speculative_decoding/single_forward.md)) | `Zyphra/ZAYA1-8B`, `Zyphra/ZAYA1-74B-preview`, `Zyphra/ZAYA1.5-8B-Diffusion`, etc. | | |
 
 Some models are supported only via the [Transformers modeling backend](#transformers). The purpose of the table below is to acknowledge models which we officially support in this way. The logs will say that the Transformers modeling backend is being used, and you will see no warning that this is fallback behaviour. This means that, if you have issues with any of the models listed below, please [make an issue](https://github.com/vllm-project/vllm/issues/new/choose) and we'll do our best to fix it!
 
@@ -524,6 +525,21 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 
 !!! note
     LoRA on `BeamForCausalLM` has been validated with BF16 checkpoints only.
+
+!!! note
+    On ROCm with tensor and expert parallelism, `ErgoForCausalLM` steps of at least
+    `VLLM_RESIDUAL_SP_MIN_TOKENS` tokens shard the residual stream by token. On those
+    steps, `--kernel-config '{"amd_kernels": {"ergo_fused_ep_prefill": true}}'` runs the
+    MoE as `amd_kernels` fused expert parallelism (BF16 combine) with the shared expert
+    replicated on every rank, so the MoE block needs no TP collective. Per-GPU memory
+    at TP8: about 0.5 GiB for the fused-EP pool, plus about 15.8 GiB for the BF16
+    shared-expert copy, or about 8.1 GiB with `"ergo_fused_ep_shared_mxfp8": true`
+    (preshuffled MXFP8 weights and activations, CDNA4+ only, off by default).
+    A step replayed from a CUDA graph takes the path chosen for the graph's captured
+    size: a step below `VLLM_RESIDUAL_SP_MIN_TOKENS` that is padded up to a captured
+    size at or above it runs sharded.
+    `kernel_config.amd_kernels.ergo_prefill_fp8kv_max_query_len` sets the largest
+    `max_seqlen_q` served by `attn_prefill_fp8kv` (default `4096`).
 
 ## List of Multimodal Language Models
 
@@ -630,6 +646,7 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `Mistral3ForConditionalGeneration` | Mistral3 (HF Transformers) | T + I<sup>+</sup> | `mistralai/Mistral-Small-3.1-24B-Instruct-2503`, etc. | ✅︎ | ✅︎ |
 | `MolmoForCausalLM` | Molmo | T + I<sup>+</sup> | `allenai/Molmo-7B-D-0924`, `allenai/Molmo-7B-O-0924`, etc. | ✅︎ | ✅︎ |
 | `Molmo2ForConditionalGeneration` | Molmo2 | T + I<sup>+</sup> / V | `allenai/Molmo2-4B`, `allenai/Molmo2-8B`, `allenai/Molmo2-O-7B`, `allenai/MolmoWeb-4B`<sup>^</sup>, `allenai/MolmoWeb-8B`<sup>^</sup> | ✅︎ | ✅︎ |
+| `Molmo3ForConditionalGeneration` | Molmo3 | T + I<sup>+</sup> / V | `allenai/Molmo3-4B` | ✅︎ | ✅︎ |
 | `MossAudioModel` | MOSS-Audio | T + A<sup>+</sup> | `OpenMOSS-Team/MOSS-Audio-4B-Instruct`, `OpenMOSS-Team/MOSS-Audio-4B-Thinking`, `OpenMOSS-Team/MOSS-Audio-8B-Instruct`, `OpenMOSS-Team/MOSS-Audio-8B-Thinking` | ✅︎ | ✅︎ |
 | `MossTranscribeDiarizeForConditionalGeneration` | MOSS-Transcribe-Diarize | T + A | `OpenMOSS-Team/MOSS-Transcribe-Diarize` | | ✅︎ |
 | `Moondream3ForCausalLM` | Moondream3 | T + I | `moondream/moondream3-preview` | | ✅︎ |
@@ -857,8 +874,10 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     (FP8 `o_proj` is not validated, and the Ulysses prefill requires BF16). The DSpark
     draft (it does not take `--quantization-config`), the router and `lm_head`
     stay BF16. It lowers decode step time and frees BF16 weight memory for the KV
-    cache. It cannot be combined with LoRA,
-    `--monokernel` or `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
+    cache. With `--monokernel`, the launches for 1-4 requests read the FP8
+    weights and their row scales in place (W8A16); 5+ requests run the FP8
+    layers. It cannot be combined with LoRA or
+    `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
 
 !!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to
