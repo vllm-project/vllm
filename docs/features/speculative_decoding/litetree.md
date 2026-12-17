@@ -79,10 +79,11 @@ drafts trees (see
 [Custom Speculators](README.md#custom-speculators-experimental)). The config
 of such a speculator sets `drafts_trees`, and the speculator owns a table of
 parents, `spec_tree_parents`. In each step the runner gathers the table into
-the batch and places every verify row at its depth in the tree, and vLLM's
-tree sampler, `TreeRejectionSampler`, accepts along it. LiteTree supplies the
-rest: the tree, the tree layers with their kernels, and the commit of the
-accepted path.
+the batch and places every verify row at its depth in the tree, vLLM's tree
+sampler, `TreeRejectionSampler`, accepts along it, and the runner then calls
+the speculator's `commit_spec_tree`. LiteTree supplies the rest: the tree,
+the tree layers with their kernels, and the commit of the accepted path in
+that hook.
 
 ```mermaid
 flowchart TD
@@ -186,10 +187,13 @@ own sampling.
 
 ### Commit
 
-The tree forward writes only the stock caches. After acceptance the key/value
-rows, Mamba states and convolution columns of the accepted path are moved to
-prefix order, so the next step starts from the caches a chain step leaves. The
-accepted rows are the ones the tree sampler leaves in
+The tree forward writes only the stock caches. After the acceptance, and
+before it post-processes the target's state (which saves it for prefix
+caching, for example), vLLM calls the speculator's `commit_spec_tree`.
+LiteTree commits there: the key/value rows, Mamba states and convolution
+columns of the accepted path are moved to prefix order, so that
+post-processing and the next step start from the caches a chain step leaves.
+The accepted rows are the ones the tree sampler leaves in
 `InputBatch.spec_tree_path`.
 
 ## Requirements
@@ -239,10 +243,10 @@ vLLM makes part of these checks itself, for every speculator that drafts trees
 (see [Custom Speculators](README.md#custom-speculators-experimental)): it
 refuses to start with watermarking, adaptive verification, a rejection
 sampling method other than `standard`, trace replay, sampling masks,
-batch-sharded sampling, microbatching, prefill context parallelism, custom
-logits processors, a model-specific sampler, or a target attention backend
-that does not verify trees; the backends of LiteTree's tree layers do.
-LiteTree makes the other checks of the list.
+batch-sharded sampling, microbatching, pipeline or prefill context
+parallelism, custom logits processors, a model-specific sampler, or a target
+attention backend that does not verify trees; the backends of LiteTree's tree
+layers do. LiteTree makes the other checks of the list.
 
 ## Limitations
 

@@ -47,7 +47,7 @@ class TreeVerifyMixin(DefaultModelState):
     (`InputBatch.spec_tree_path`) to the commit. Place it before the model
     state of the target.
 
-    It overrides six hooks of that model state, and each calls the base.
+    It overrides five hooks of that model state, and each calls the base.
     `custom_sampler` turns the fused top-k / top-p samplers of the runner's
     sampler off, so that the target draws every token with its keyed noise.
     `initialize_kv_cache` binds the commit after the base bound its own
@@ -55,9 +55,13 @@ class TreeVerifyMixin(DefaultModelState):
     the drafts of a step that is no tree step, before the runner reads them.
     `prepare_attn` records the step (`record_tree_step`) with the metadata
     the base built. `compute_sample_logits` keeps the logits of a tree step
-    for the proposer. `postprocess_state` commits the accepted path
-    (`commit_tree_step`) before the base, which reads the state slot of the
-    accepted position.
+    for the proposer.
+
+    `commit_tree_step` commits the accepted path. It is no hook of the model
+    state: the speculator calls it from `commit_spec_tree`, which the runner
+    calls once it has accepted a path and before it post-processes the
+    state. `postprocess_state` of the base reads the state slot of the
+    accepted position, and finds the path committed.
 
     The FULL CUDA graph of one request with N rows, one per tree node, holds
     the tree kernels and a replay runs no Python of the layers: `tree.active`
@@ -259,22 +263,6 @@ class TreeVerifyMixin(DefaultModelState):
             self.tree.logits = logits
         return logits
 
-    def postprocess_state(
-        self,
-        idx_mapping: torch.Tensor,
-        num_sampled: torch.Tensor | int,
-        num_computed_tokens: torch.Tensor | None = None,
-    ) -> None:
-        # The base reads the state slot of the accepted position, so the
-        # accepted path is first moved to where a chain verify leaves it.
-        self.commit_tree_step(num_sampled)
-        super().postprocess_state(
-            idx_mapping,
-            # The model state behind the mixin takes the int too.
-            num_sampled,  # type: ignore[arg-type]
-            num_computed_tokens,
-        )
-
     def record_tree_step(
         self,
         input_batch: InputBatch,
@@ -322,18 +310,19 @@ class TreeVerifyMixin(DefaultModelState):
             tree.parent[:num_reqs].copy_(parents[:num_reqs])
         tree.prepare_step(input_batch.seq_lens)
 
-    def commit_tree_step(self, num_sampled: torch.Tensor | int) -> None:
+    def commit_tree_step(self, num_sampled: torch.Tensor) -> None:
         """Move the accepted path of the tree step in flight into chain order,
         if the runner verified one, and leave what the proposer reads of it
         in the tree state: the path, the number of accepted drafts, the node
         tokens and the logits (`tree.logits`, None after any other step).
-        `num_sampled` is the argument of `postprocess_state`."""
+
+        The speculator calls it once per step from `commit_spec_tree`, with
+        the `num_sampled` of that hook: after the runner's sampler and
+        before `postprocess_state`."""
         tree = self.tree
         batch, self._tree_batch = self._tree_batch, None
         if (
             batch is None
-            # A pipeline rank that does not sample passes 0.
-            or isinstance(num_sampled, int)
             # The plain sampler ran.
             or batch.spec_tree_path is None
         ):

@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """`TreeVerifyMixin`: the hooks with which a model state verifies draft trees
-along the parents of the runner. The hooks are first called one by one on
-stand-in batches, and flags, tables and recorded calls are compared. A whole
-step then runs with the runner's tree inputs and its tree sampler, and the
-acceptance kernel of that sampler runs on the trees of each size: the results
-are node indices and token ids, so they are compared exactly. The tree
-kernels of the target are tested with the model (`tests/models/nemotron_h`)."""
+along the parents of the runner, and the commit of the accepted path that the
+speculator calls from `commit_spec_tree`. The hooks and the commit are first
+called one by one on stand-in batches, and flags, tables and recorded calls
+are compared. A whole step then runs with the runner's tree inputs and its
+tree sampler, and the acceptance kernel of that sampler runs on the trees of
+each size: the results are node indices and token ids, so they are compared
+exactly. The tree kernels of the target are tested with the model
+(`tests/models/nemotron_h`)."""
 
 from types import SimpleNamespace
 
@@ -165,9 +167,10 @@ def make_server():
 
 class BaseState(DefaultModelState):
     """The model state that the mixin is placed before, as far as the hooks
-    in which the mixin calls it. The two hooks around the forward append
-    their call to `events`; `base_metadata` is what `prepare_attn` builds;
-    the hidden states of the model are its logits."""
+    in which the mixin calls it and `postprocess_state`, which the mixin
+    leaves to it. The two hooks around the forward append their call to
+    `events`; `base_metadata` is what `prepare_attn` builds; the hidden
+    states of the model are its logits."""
 
     def preprocess_state(self, *args):
         self.events.append(("preprocess_state", *args))
@@ -611,17 +614,21 @@ def test_logits_of_a_tree_step_are_kept_by_reference(prepared, events, step, par
     assert model_state.tree.logits is (logits if step == "decode" else None)
 
 
-def test_postprocess_state_commits_the_accepted_path_before_the_base(
+def test_commit_tree_step_commits_the_accepted_path_once_before_the_base(
     monkeypatch, prepared, events
 ):
-    """The step as the runner calls the hooks around its tree sampler. When
-    the request accepted a path, `postprocess_state` first leaves in the tree
-    state what the commit and the proposer read (the path, the number of
-    accepted drafts, the node tokens as int64, the logits), then runs the
-    commit of the key/value rows and that of the Mamba2 states with the
-    metadata that the base built and the slot mappings that `prepare_attn`
-    was given, and only then the base, which reads the state slot of the
-    accepted position. The step is committed once."""
+    """The step as the runner calls the hooks around its tree sampler. Behind
+    the sampler the runner calls the speculator's `commit_spec_tree`, which
+    hands the number of sampled tokens to `commit_tree_step`, and only then
+    post-processes the model state. When the request accepted a path,
+    `commit_tree_step` first leaves in the tree state what the commit and the
+    proposer read (the path, the number of accepted drafts, the node tokens
+    as int64, the logits), then runs the commit of the key/value rows and
+    that of the Mamba2 states with the metadata that the base built and the
+    slot mappings that `prepare_attn` was given. `postprocess_state` is the
+    hook of the base, which reads the state slot of the accepted position:
+    the mixin adds nothing to it, so the step is committed once and the
+    proposer finds what the commit left."""
     model_state = make_model_state(events)
     tree = model_state.tree
     # What the tree state holds when a commit runs.
@@ -642,50 +649,66 @@ def test_postprocess_state_commits_the_accepted_path_before_the_base(
     assert not events
     num_sampled = accept(input_batch, [0, 2, 3])
     path = [0, 2, 3, 3, 4, 5, 6, 7]
-    args = (input_batch.idx_mapping, num_sampled, torch.zeros(1, dtype=torch.int32))
 
-    model_state.postprocess_state(*args)
+    model_state.commit_tree_step(num_sampled)
 
-    # The key/value rows, then the Mamba2 states, then the base.
-    assert names(events) == ["KeyValueCommit", "MambaCommit", "postprocess_state"]
-    for _, *step in events[:2]:
+    # The key/value rows, then the Mamba2 states.
+    assert names(events) == ["KeyValueCommit", "MambaCommit"]
+    for _, *step in events:
         assert_same_objects(step, (model_state.base_metadata, slot_mappings))
-    assert_same_objects(events[2][1:], args)
     assert seen == [([path], [2])] * 2
-    assert tree.accepted_path.tolist() == [path]
-    assert tree.num_accepted_drafts.tolist() == [2]
-    assert tree.node_tokens.dtype == torch.int64
-    assert tree.node_tokens.tolist() == [tokens]
-    assert tree.logits is logits
+
+    def assert_left_for_the_proposer():
+        assert tree.accepted_path.tolist() == [path]
+        assert tree.num_accepted_drafts.tolist() == [2]
+        assert tree.node_tokens.dtype == torch.int64
+        assert tree.node_tokens.tolist() == [tokens]
+        assert tree.logits is logits
+
+    assert_left_for_the_proposer()
     # The path is a copy: the sampler writes the next step into its buffer.
     input_batch.spec_tree_path.zero_()
     assert tree.accepted_path.tolist() == [path]
 
-    # Without a new step the hook commits nothing more.
-    events.clear()
+    # The runner then post-processes the model state. The hook of the base
+    # runs with the runner's arguments: the mixin has none of its own, which
+    # could commit the step again or take the logits from the proposer.
+    args = (input_batch.idx_mapping, num_sampled, torch.zeros(1, dtype=torch.int32))
     model_state.postprocess_state(*args)
-    assert names(events) == ["postprocess_state"]
+
+    assert ModelState.postprocess_state is BaseState.postprocess_state
+    assert names(events) == ["KeyValueCommit", "MambaCommit", "postprocess_state"]
+    assert_same_objects(events[2][1:], args)
+    assert_left_for_the_proposer()
+
+    # Without a new step a further call commits nothing, and tells the
+    # proposer that no tree was verified.
+    events.clear()
+    model_state.commit_tree_step(num_sampled)
+    assert events == []
+    assert tree.logits is None
 
 
 @pytest.mark.parametrize(
-    ("step", "parents", "path", "samples"),
+    ("step", "parents", "path"),
     [
-        # A pipeline rank that does not sample passes the int 0.
-        pytest.param("decode", TREE, [0, 2], False, id="no_sampling"),
-        # The plain sampler ran and left no path.
-        pytest.param("decode", TREE, None, True, id="no_path"),
+        # The plain sampler ran and left no path: on a tree step, and on a
+        # prompt chunk, which is no tree step.
+        pytest.param("decode", TREE, None, id="no_path"),
+        pytest.param("prompt_chunk", CHAIN, None, id="prompt_chunk"),
         # The tree sampler also leaves the path of these steps, a path of
         # their rows as a chain.
-        pytest.param("padded_prompt_tail", CHAIN, [0], True, id="padded_prompt_tail"),
-        pytest.param("short_step", CHAIN, [0, 1], True, id="short_step"),
+        pytest.param("padded_prompt_tail", CHAIN, [0], id="padded_prompt_tail"),
+        pytest.param("short_step", CHAIN, [0, 1], id="short_step"),
     ],
 )
-def test_postprocess_state_commits_a_verified_tree_only(
-    prepared, events, step, parents, path, samples
+def test_commit_tree_step_commits_a_verified_tree_only(
+    prepared, events, step, parents, path
 ):
-    """No path is committed, and no logits are left for the proposer, unless
-    the runner's tree sampler accepted a path of a tree step. The base runs
-    all the same, with the argument it was given."""
+    """The runner calls the speculator's `commit_spec_tree`, and so
+    `commit_tree_step`, behind the sampler of every step. No path is
+    committed, and no logits are left for the proposer, unless the runner's
+    tree sampler accepted a path of a tree step."""
     model_state = make_model_state(events)
     tree = model_state.tree
     input_batch = make_step(step, parents)
@@ -694,13 +717,10 @@ def test_postprocess_state_commits_a_verified_tree_only(
     num_sampled = torch.ones(1, dtype=torch.int32)
     if path is not None:
         num_sampled = accept(input_batch, path)
-    if not samples:
-        num_sampled = 0
 
-    model_state.postprocess_state(input_batch.idx_mapping, num_sampled)
+    model_state.commit_tree_step(num_sampled)
 
-    assert names(events) == ["postprocess_state"]
-    assert events[0][2] is num_sampled
+    assert events == []
     assert tree.logits is None
     assert model_state._tree_batch is None
     # As a tree state starts.
@@ -807,8 +827,9 @@ def test_step_emits_the_tokens_of_the_stock_sampler(
     events, step, mismatched, want_path, sampling_params, use_fp64_gumbel
 ):
     """A step through the hooks of the model state, the tree inputs of the
-    runner (`SpecTreeInputs`) and its tree sampler (`TreeRejectionSampler`),
-    in the order in which the runner calls them. Lossless: every emitted
+    runner (`SpecTreeInputs`), its tree sampler (`TreeRejectionSampler`) and
+    the commit that the speculator calls from `commit_spec_tree`, in the
+    order in which the runner calls them. Lossless: every emitted
     token is the token that `Sampler.sample` samples from the same logits at
     the position of that token, whatever the drafts. A tree step accepts a
     path of the speculator's tree, which is committed and left for the
@@ -872,6 +893,8 @@ def test_step_emits_the_tokens_of_the_stock_sampler(
     slot_mappings = run_prepare_attn(model_state, input_batch)
     assert model_state.compute_sample_logits(logits) is logits
     output = rejection_sampler(logits, input_batch)
+    # The speculator's `commit_spec_tree`, then the runner's post-processing.
+    model_state.commit_tree_step(output.num_sampled)
     model_state.postprocess_state(input_batch.idx_mapping, output.num_sampled)
 
     # The runner and the layers verified the same rows the same way.

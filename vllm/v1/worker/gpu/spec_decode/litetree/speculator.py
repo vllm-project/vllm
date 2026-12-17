@@ -88,8 +88,9 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
     pending token and the `num_speculative_tokens` draft tokens as a tree:
     the draft tokens are the nodes from 1 on in node order, and the parents
     go to `spec_tree_parents`, along which the runner verifies the tree. The
-    head's Markov tables are rebuilt when a request finishes its prefill and
-    updated after every verified tree.
+    accepted path is committed in `commit_spec_tree`, by the model state of
+    the target. The head's Markov tables are rebuilt when a request finishes
+    its prefill and updated after every verified tree.
     """
 
     _speculator_name = "LiteTree"
@@ -263,6 +264,21 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
         rows = self.hidden_states[: self.num_speculative_steps + 1]
         rows.copy_(rows.index_select(0, self._accepted_rows))
         self._accepted_rows.copy_(self._chain_rows)
+
+    def commit_spec_tree(
+        self, input_batch: InputBatch, num_sampled: torch.Tensor
+    ) -> None:
+        """Commit the accepted path of the tree that this step verified, if
+        any, through the target's model state: it moves the caches of the
+        path into chain order and leaves in the tree state what
+        `prepare_propose` reads."""
+        model_state = self.model_state
+        # `set_attn` refused any other model state.
+        assert isinstance(model_state, TreeVerifyMixin)
+        # The model state kept `input_batch` when it recorded a tree step and
+        # reads the accepted path from it. It keeps no batch of any other
+        # step, whose path is a chain or None, and then commits nothing.
+        model_state.commit_tree_step(num_sampled)
 
     def prepare_propose(
         self,

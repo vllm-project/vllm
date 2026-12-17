@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """`LiteTreeSpeculator` on the tree verification of the runner: the server
 shapes it refuses at start-up, the parents table that the runner verifies
-along, when the tables of the tree head are rebuilt, what a verified tree
-feeds the head, and the positions and hidden rows that the drafter gets after
-one. The drafter is neither loaded nor run: the hooks that LiteTree extends
-are recorded where it inherits them, at the LiLiCorr speculator. The tree
-head is tested in `test_litetree_head.py`, the model state that verifies the
-tree in `test_tree_utils_verify_state.py`."""
+along, when the tables of the tree head are rebuilt, the commit of the
+accepted path that the runner asks it for (`commit_spec_tree`), what a
+verified tree feeds the head, and the positions and hidden rows that the
+drafter gets after one. The drafter is neither loaded nor run: the hooks that
+LiteTree extends are recorded where it inherits them, at the LiLiCorr
+speculator. The tree head is tested in `test_litetree_head.py`, the model
+state that verifies the tree in `test_tree_utils_verify_state.py`."""
 
 from dataclasses import fields, replace
 from types import SimpleNamespace
@@ -92,12 +93,38 @@ def record_base(monkeypatch, name, result=None):
 
 def make_model_state():
     """The model state of the target as the speculator reads it: a
-    `TreeVerifyMixin` with its tree state and no parents table yet, without
-    its constructor, which binds the layers of a model."""
+    `TreeVerifyMixin` with its tree state, no parents table yet and no tree
+    step in flight, without its constructor, which binds the layers of a
+    model."""
     model_state = object.__new__(TreeVerifyMixin)
     model_state.tree = TreeState(1, torch.device("cpu"), NUM_NODES)
     model_state._tree_parents = None
+    model_state._tree_batch = None
+    model_state._tree_commits = []
+    model_state._tree_attn_metadata = {}
+    model_state._tree_slot_mappings = None
     return model_state
+
+
+def bind_model_state(speculator):
+    """Give the speculator a model state, as `set_attn` and its base do, and
+    a tree head. The commit of the model state moves rows of the caches of
+    the target and the update of the head is a kernel: both are recorded.
+    Returns the model state, the calls of its commit, each as its arguments
+    and the path and the number of accepted drafts that the tree state held,
+    and the calls of the head's update."""
+    model_state = speculator.model_state = make_model_state()
+    tree = speculator.tree = model_state.tree
+    commits, head_calls = [], []
+
+    def commit(*step):
+        commits.append(
+            (step, tree.accepted_path.tolist(), tree.num_accepted_drafts.tolist())
+        )
+
+    model_state._tree_commits = [(SimpleNamespace(commit=commit), ["layer"])]
+    speculator.head = SimpleNamespace(update=lambda *args: head_calls.append(args))
+    return model_state, commits, head_calls
 
 
 def make_input_batch(num_rows: int = NUM_NODES) -> InputBatch:
@@ -339,6 +366,158 @@ def test_set_attn_refuses_a_model_state_that_verifies_no_trees(monkeypatch, spec
         speculator.set_attn(*args)
 
     assert speculator.tree is None
+
+
+def test_commit_spec_tree_hands_every_step_to_the_commit_of_the_model_state(
+    monkeypatch, speculator
+):
+    """The runner calls `commit_spec_tree` behind its sampler on every step
+    of a server that drafts trees, whether the step verified a tree or not,
+    and the hook of the base speculator raises. LiteTree's hook hands each
+    call to the commit of the target's model state
+    (`TreeVerifyMixin.commit_tree_step`), once, with the runner's count of
+    sampled tokens: that model state recorded the step and knows whether it
+    verified a tree."""
+    committed = []
+    monkeypatch.setattr(
+        TreeVerifyMixin,
+        "commit_tree_step",
+        lambda self, num_sampled: committed.append((self, num_sampled)),
+    )
+    # What the `set_attn` of the base speculator keeps.
+    model_state = speculator.model_state = make_model_state()
+    input_batch = make_input_batch()
+    # A verified tree, a step that samples one token, a prompt chunk.
+    steps = [torch.tensor([count], dtype=torch.int32) for count in (3, 1, 0)]
+
+    for num_sampled in steps:
+        assert speculator.commit_spec_tree(input_batch, num_sampled) is None
+
+    assert len(committed) == len(steps)
+    for (state, handed), num_sampled in zip(committed, steps):
+        assert state is model_state
+        assert handed is num_sampled
+
+
+def test_commit_spec_tree_commits_a_verified_tree_once_and_leaves_it_for_the_head(
+    monkeypatch, speculator
+):
+    """A tree step from the runner's sampler to the head, through the commit
+    of the model state itself. The model state holds the batch of the tree
+    step, its attention metadata, its slot mappings and its logits, and the
+    tree sampler left the accepted path 0-2-3 in the batch.
+    `commit_spec_tree` commits the path once, with the metadata and the slot
+    mappings of the step, when the tree state holds the path and the number
+    of accepted drafts. `prepare_propose`, which the runner calls after it
+    post-processed the step, feeds the head what the commit left: the logits
+    that were sampled from, the node tokens, the path and the number of
+    accepted drafts. On the next call, without a new tree step, nothing is
+    committed and the head is fed nothing."""
+    base_calls = record_base(monkeypatch, "prepare_propose")
+    model_state, commits, head_calls = bind_model_state(speculator)
+    tree = model_state.tree
+    tokens = [7, 11, 13, 17, 19, 23, 29, 31]
+    input_batch = replace(
+        make_input_batch(),
+        input_ids=torch.tensor(tokens, dtype=torch.int32),
+        logits_indices=torch.arange(NUM_NODES),
+    )
+    # What the hooks of the model state leave of a tree step.
+    metadata = {"layer": object()}
+    slot_mappings = torch.zeros((1, NUM_NODES), dtype=torch.int64)
+    logits = torch.randn(NUM_NODES, 16)
+    model_state._tree_batch = input_batch
+    model_state._tree_attn_metadata = metadata
+    model_state._tree_slot_mappings = slot_mappings
+    tree.logits = logits
+    # What the tree sampler leaves.
+    input_batch.spec_tree_path = torch.tensor([ACCEPTED_ROWS], dtype=torch.int32)
+    num_sampled = torch.tensor([3], dtype=torch.int32)
+
+    speculator.commit_spec_tree(input_batch, num_sampled)
+
+    assert len(commits) == 1
+    step, committed_path, num_committed_drafts = commits[0]
+    assert len(step) == 2
+    assert step[0] is metadata
+    assert step[1] is slot_mappings
+    assert committed_path == [ACCEPTED_ROWS]
+    assert num_committed_drafts == [2]
+    assert model_state._tree_batch is None
+    assert tree.logits is logits
+
+    # The token that the target sampled behind node 3, which the runner
+    # notes when it post-processes the step.
+    speculator.req_states.last_sampled_tokens.fill_(42)
+    args = (input_batch, num_sampled, object(), object())
+    speculator.prepare_propose(*args)
+
+    assert len(base_calls) == 1
+    assert speculator._tree_verified
+    assert len(head_calls) == 1
+    head_logits, node_tokens, accepted_path, num_accepted_drafts, bonus = head_calls[0]
+    assert head_logits is logits
+    assert node_tokens.tolist() == [tokens]
+    assert accepted_path.tolist() == ACCEPTED_ROWS
+    assert num_accepted_drafts.tolist() == [2]
+    assert bonus.tolist() == [42]
+    assert speculator._accepted_rows.tolist() == ACCEPTED_ROWS
+
+    # The batch still carries the path, and the step was committed.
+    speculator.commit_spec_tree(input_batch, num_sampled)
+    speculator.prepare_propose(*args)
+
+    assert len(commits) == 1
+    assert len(head_calls) == 1
+    assert not speculator._tree_verified
+
+
+@pytest.mark.parametrize(
+    ("tree_step", "path"),
+    [
+        # A tree step on which the plain sampler ran, which leaves no path.
+        pytest.param(True, None, id="no_path"),
+        # A step with drafts that is no tree step: the tree sampler leaves a
+        # path of its rows as a chain.
+        pytest.param(False, list(range(NUM_NODES)), id="no_tree_step"),
+        # A step without drafts: no tree step and no path.
+        pytest.param(False, None, id="no_drafts"),
+    ],
+)
+def test_commit_spec_tree_commits_nothing_without_a_verified_tree(
+    monkeypatch, speculator, tree_step, path
+):
+    """The runner calls the hook with whatever its sampler left. Unless the
+    model state holds the batch of a tree step and the tree sampler left a
+    path in it, nothing is committed, the tree state keeps no logits, and
+    `prepare_propose` feeds the head nothing."""
+    record_base(monkeypatch, "prepare_propose")
+    model_state, commits, head_calls = bind_model_state(speculator)
+    tree = model_state.tree
+    input_batch = make_input_batch()
+    if tree_step:
+        # The model state keeps the batch and the logits of a tree step.
+        model_state._tree_batch = input_batch
+        tree.logits = torch.randn(NUM_NODES, 16)
+    if path is not None:
+        input_batch.spec_tree_path = torch.tensor([path], dtype=torch.int32)
+    num_sampled = torch.ones(1, dtype=torch.int32)
+
+    speculator.commit_spec_tree(input_batch, num_sampled)
+
+    assert commits == []
+    assert model_state._tree_batch is None
+    assert tree.logits is None
+    # As a tree state starts.
+    assert tree.accepted_path.tolist() == [list(range(NUM_NODES))]
+    assert tree.num_accepted_drafts.tolist() == [0]
+    assert not tree.node_tokens.any()
+
+    speculator.prepare_propose(input_batch, num_sampled, object(), object())
+
+    assert head_calls == []
+    assert not speculator._tree_verified
+    assert speculator._accepted_rows.tolist() == list(range(NUM_NODES))
 
 
 def test_prepare_propose_feeds_the_head_once_per_verified_tree(monkeypatch, speculator):
