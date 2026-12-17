@@ -235,6 +235,27 @@ fn tool_declare_omits_absent_fields_and_preserves_parameter_nulls() {
     assert!(!rendered.contains(r#""strict":"#));
 }
 
+/// A tool sent without `parameters` (lowered to `null`) declares no
+/// `parameters` key, like the other absent fields.
+#[test]
+fn tool_declare_omits_absent_parameters() {
+    let mut request = crate::request::ChatRequest::for_test();
+    let tools = vec![ChatTool {
+        name: "ping".to_string(),
+        description: None,
+        parameters: json!(null),
+        strict: None,
+        defer_loading: None,
+    }];
+    request.tool_context =
+        crate::request::ResolvedToolContext::new(&request.messages, tools, None, true)
+            .expect("tool context should resolve");
+
+    let rendered = render_request(&request);
+
+    assert!(rendered.contains(r#"[{"function":{"name":"ping"},"type":"function"}]"#));
+}
+
 #[test]
 fn tool_declare_preserves_present_optional_fields() {
     let mut request = crate::request::ChatRequest::for_test();
