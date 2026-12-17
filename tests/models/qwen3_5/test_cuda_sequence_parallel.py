@@ -13,6 +13,20 @@ from vllm.platforms import current_platform
 MODEL_ID = "vllm/Qwen3.5-0.8B-text-only"
 
 
+def _observe_prefill(worker):
+    model = worker.get_model().model
+
+    def record_rows(layer, args, kwargs):
+        worker.prefill_rows = (
+            kwargs["hidden_states"].shape[0],
+            kwargs["positions"].shape[-1],
+        )
+        handle.remove()
+
+    handle = model.layers[0].register_forward_pre_hook(record_rows, with_kwargs=True)
+    return model.use_residual_sequence_parallel
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda(),
     reason="CUDA Qwen3.5 SP requires NVIDIA.",
@@ -32,6 +46,7 @@ def test_cuda_tp_sp_generation(
         "Hello, my name is Alice",
         "Summarize: " + "The quick brown fox jumps over the lazy dog. " * 260,
     ]
+    capture_sizes = [1, 2, 4, 8]
     outputs = []
     for min_tokens in ("0", "1"):
         monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", min_tokens)
@@ -46,21 +61,19 @@ def test_cuda_tp_sp_generation(
             compilation_config=CompilationConfig(
                 mode=CompilationMode.NONE,
                 cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
-                cudagraph_capture_sizes=[1, 2, 4, 8],
+                cudagraph_capture_sizes=capture_sizes,
             ),
             tensor_parallel_size=2,
             distributed_executor_backend="mp",
         ) as llm:
-            enabled = llm.apply_model(
-                lambda model: model.model.use_residual_sequence_parallel
-            )
+            enabled = llm.collective_rpc(_observe_prefill)
             assert enabled == [min_tokens == "1"] * 2
-            # With one output token, this request ends on its prefill forward.
             llm.generate_greedy_logprobs([prompts[1]], max_tokens=1, num_logprobs=1)
-            prefill_used_sp = llm.apply_model(
-                lambda model: model.model.residual_sp_num_tokens is not None
-            )
-            assert prefill_used_sp == [min_tokens == "1"] * 2
+            rows = llm.collective_rpc(lambda worker: worker.prefill_rows)
+            assert len(rows) == 2
+            for local, total in rows:
+                assert total > max(capture_sizes)
+                assert local == ((total + 1) // 2 if min_tokens == "1" else total)
             outputs.append(
                 llm.generate_greedy_logprobs(prompts, max_tokens=8, num_logprobs=5)
             )

@@ -1754,7 +1754,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         `qkvz_input`, if given, is `hidden_states` pre-quantized for
         in_proj_qkvz; in_proj_ba still reads `hidden_states`.
-        `output_projection` can replace the final BF16 projection for SP.
+        `output_projection` replaces the BF16 projection after fused gated norm.
         """
         num_tokens = hidden_states.size(0)
         # ============================================================
@@ -1871,8 +1871,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
-        if output_projection is not None:
-            return output_projection(self.norm(core_attn_out, z).flatten(-2))
+        assert output_projection is None
         return self._output_projection(core_attn_out, z)
 
     def forward_xpu(
