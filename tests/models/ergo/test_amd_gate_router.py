@@ -34,7 +34,7 @@ def _inputs(m, seed):
     return x, w, bias
 
 
-@pytest.mark.parametrize("m", [289, 360, 512, 513, 777, 1024])
+@pytest.mark.parametrize("m", [289, 360, 433, 511, 512])
 def test_matches_reference_and_is_deterministic(m):
     x, w, bias = _inputs(m, seed=m)
     assert gr.serves(x, w)
@@ -56,5 +56,6 @@ def test_serves_only_declined_sizes():
     x, w, _ = _inputs(289, seed=0)
     assert gr.serves(x, w)
     assert not gr.serves(x[:288], w)
-    assert not gr.serves(torch.empty(1025, gr.HIDDEN_SIZE).bfloat16(), w)
+    assert gr.serves(torch.empty(512, gr.HIDDEN_SIZE).bfloat16(), w)
+    assert not gr.serves(torch.empty(513, gr.HIDDEN_SIZE).bfloat16(), w)
     assert not gr.serves(x.float(), w)

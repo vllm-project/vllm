@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo's gate GEMM, sigmoid + bias top-8, renormalize and routed scaling in
-two Triton launches, for the steps above `ROUTER_MAX_ROWS` that the
-`moe_router` route declines.
+two Triton launches, for the steps of 289..512 rows: above `ROUTER_MAX_ROWS`,
+which the `moe_router` route declines, and up to the size where the stock gate
+linear + router is as fast.
 
 `_gate_gemm` writes each program's fp32 partial of one K slice to a slab;
 `_gate_top8` sums the slices in slice order (the result does not depend on the
@@ -18,16 +19,14 @@ NUM_EXPERTS = 256
 HIDDEN_SIZE = 8192
 TOP_K = 8
 MIN_ROWS = 289
-MAX_ROWS = 1024
+# Above 512 rows the stock gate linear + router is as fast or faster on MI355X.
+MAX_ROWS = 512
 # Slab rows: static, so one compiled variant serves every step size.
 _SLAB_ROWS = MAX_ROWS + 64
 _MAX_SPLITS = 16
 
 # Rows upper bound -> (BM, BN, BK, K splits, num_warps), measured on MI355X.
-_CONFIGS = (
-    (512, (64, 128, 64, 16, 4)),
-    (1024, (64, 128, 64, 8, 4)),
-)
+_CONFIGS = ((512, (64, 128, 64, 16, 4)),)
 
 _slabs: dict[torch.device, torch.Tensor] = {}
 
