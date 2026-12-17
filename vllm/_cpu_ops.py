@@ -800,7 +800,9 @@ class CPUDNNLGEMMHandler:
         self.handler_tensor: torch.Tensor | None = None
         self.n = -1
         self.k = -1
-        self.weight_scales: torch.Tensor | None = None
+        self.weight_scales: torch.Tensor | None = (  # unref: ignore[unused-attribute]
+            None
+        )
         self.dtor = torch.ops._C.release_dnnl_matmul_handler
 
     def __del__(self):
