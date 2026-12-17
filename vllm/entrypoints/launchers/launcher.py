@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import (
     init_parser_plugin,
+    resolve_keep_alive_on_engine_death,
     validate_api_server_args,
 )
 from vllm.entrypoints.common.startup import (
@@ -280,9 +281,14 @@ async def serve_http(
     app.state.request_shutdown = request_shutdown
 
     engine_client = app.state.engine_client
+    keep_alive_on_engine_death = getattr(app.state, "keep_alive_on_engine_death", None)
+    if keep_alive_on_engine_death is None:
+        # Apps built without init_app_state keep env-only control, like
+        # the pre-flag watchdog read.
+        keep_alive_on_engine_death = resolve_keep_alive_on_engine_death(False)
     watchdog_task = (
         loop.create_task(
-            watchdog_loop(server, engine_client, app.state.keep_alive_on_engine_death)
+            watchdog_loop(server, engine_client, keep_alive_on_engine_death)
         )
         if engine_client is not None
         else None

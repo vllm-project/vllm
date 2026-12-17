@@ -69,7 +69,7 @@ async def init_app_state(
     state.engine_client = engine_client
     state.log_stats = not args.disable_log_stats
     state.keep_alive_on_engine_death = resolve_keep_alive_on_engine_death(
-        args.keep_alive_on_engine_death
+        getattr(args, "keep_alive_on_engine_death", False)
     )
     state.vllm_config = vllm_config
     state.args = args
