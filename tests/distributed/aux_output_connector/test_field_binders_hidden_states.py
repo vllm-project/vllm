@@ -53,7 +53,6 @@ def test_field_binders_snapshot_bfloat16_and_extensibility(monkeypatch):
     )
     vllm_cfg = _make_vllm_config(aux_cfg)
     capturer = AuxFieldCapturer(torch.nn.Linear(8, 8), vllm_cfg)
-    assert capturer.fields == (HIDDEN_STATES,)
 
     hs = torch.randn((10, 8), dtype=torch.bfloat16)
     tensors, meta = capturer.snapshot(6, FieldCaptureContext(hidden_states=hs))

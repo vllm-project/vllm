@@ -335,15 +335,15 @@ class AuxOutputWorkerConnector(ABC):
         model: torch.nn.Module,
     ) -> None:
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        aux_cfg = getattr(vllm_config, "aux_output_config", None)
+        aux_cfg = vllm_config.aux_output_config
         self._model = model
         self._capturer: RoutedExpertsCapturer | None = None
-        if aux_cfg is None or getattr(aux_cfg, "enable_return_routed_experts", True):
+        if aux_cfg.enable_return_routed_experts:
             capturer = RoutedExpertsCapturer(
                 max_num_batched_tokens=max_num_batched_tokens, vllm_config=vllm_config
             )
             layer_ids = bind_routed_experts_capturer(model, capturer)
-            if aux_cfg is not None and getattr(aux_cfg, "compact_layers", False):
+            if aux_cfg.compact_layers:
                 capturer.set_capture_layers(layer_ids)
             self._capturer = capturer
         # Field binders are bound on the owning output rank in
@@ -808,7 +808,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         if not get_tp_group().is_first_rank or not get_pp_group().is_last_rank:
             return
         config = self._vllm_config.aux_output_config
-        if getattr(config, "aux_fields", frozenset()):
+        if config.aux_fields:
             self._field_capturer = AuxFieldCapturer(self._model, self._vllm_config)
         self._writer = AuxObjectWriter(
             create_aux_object_store(
@@ -844,8 +844,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                     fields: dict[str, np.ndarray] = {"token_ids": input_ids[kept]}
                     if routed_experts is not None:
                         fields["routed_experts"] = routed_experts[kept]
-                    for name, array in field_arrays.items():
-                        fields[name] = array[kept]
+                    fields.update((n, a[kept]) for n, a in field_arrays.items())
                     run = pending.runs[request_id]
                     run.add(token_start, fields, extra_metadata=extra_meta)
                     objects.extend(run.take_ready(recyclable=recyclable))

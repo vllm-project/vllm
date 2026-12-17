@@ -453,25 +453,16 @@ def _hidden_out_to_numpy(buf: torch.Tensor | np.ndarray) -> np.ndarray:
         return buf
     import torch
 
-    if buf.device.type != "cpu":
-        raise ValueError("Pre-allocated `out` tensor must reside on CPU.")
-    if not buf.is_contiguous():
-        raise ValueError("Pre-allocated `out` tensor must be contiguous.")
-    if buf.dtype == torch.bfloat16:
-        return buf.view(torch.int16).numpy()
-    return buf.numpy()
+    if buf.device.type != "cpu" or not buf.is_contiguous():
+        raise ValueError("Pre-allocated `out` tensor must be contiguous on CPU.")
+    return (buf.view(torch.int16) if buf.dtype == torch.bfloat16 else buf).numpy()
 
 
 def _rows_to_hidden_tensor(rows: np.ndarray, metadata: dict[str, str]) -> torch.Tensor:
     import torch
 
-    if rows.size == 0:
-        return torch.empty(0)
     tensor = torch.from_numpy(np.ascontiguousarray(rows))
-    dtype_name = metadata.get("hidden_states_dtype")
-    if dtype_name == "bfloat16" or (dtype_name is None and rows.dtype == np.int16):
-        return tensor.view(torch.bfloat16)
-    target = getattr(torch, dtype_name, None) if dtype_name is not None else None
+    target = getattr(torch, metadata.get("hidden_states_dtype", ""), None)
     if isinstance(target, torch.dtype) and tensor.dtype != target:
         return tensor.view(target)
     return tensor
@@ -788,11 +779,7 @@ def read_aux_hidden_states_batch(
     """Batch-read `"hidden_states"` for multiple sequences using double-buffered
     RDMA `batch_get_into`, optional CP `token_ranges_list`, and pre-allocated
     CPU `torch.Tensor` or NumPy `out` buffers."""
-    np_out = (
-        [_hidden_out_to_numpy(out[i]) for i in range(len(out))]
-        if out is not None
-        else None
-    )
+    np_out = [_hidden_out_to_numpy(b) for b in out] if out is not None else None
     raw = read_aux_spans_batch(
         store,
         spans_list,

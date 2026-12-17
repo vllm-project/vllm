@@ -69,15 +69,10 @@ class AuxFieldCapturer:
     """Capture every auxiliary field enabled by `AuxOutputConfig.aux_fields`."""
 
     def __init__(self, model: torch.nn.Module, vllm_config: VllmConfig) -> None:
-        self._snapshots: dict[str, FieldSnapshot] = {}
-        for name in sorted(vllm_config.aux_output_config.aux_fields):
-            if (binder := FIELD_BINDERS.get(name)) is None:
-                raise KeyError(f"Unknown auxiliary output field: {name!r}")
-            self._snapshots[name] = binder(model, vllm_config)
-
-    @property
-    def fields(self) -> tuple[str, ...]:
-        return tuple(self._snapshots)
+        self._snapshots: dict[str, FieldSnapshot] = {
+            name: FIELD_BINDERS[name](model, vllm_config)
+            for name in sorted(vllm_config.aux_output_config.aux_fields)
+        }
 
     def snapshot(
         self,
