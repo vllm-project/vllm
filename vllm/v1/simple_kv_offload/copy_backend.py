@@ -10,6 +10,7 @@ import threading
 import torch
 
 from vllm.platforms import current_platform
+from vllm.utils.inflight_d2h import register_inflight_d2h
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
     CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
@@ -124,4 +125,6 @@ class DmaCopyBackend:
             copy_blocks(src_blocks, dst_blocks, params)
             event = torch.Event()
             event.record(stream)
+            if is_store:
+                register_inflight_d2h(event.query)
             events_list.append((event_idx, event))
