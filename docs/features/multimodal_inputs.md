@@ -943,6 +943,14 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
   to `"nearest"` to replace each uniform frame position with the closest
   keyframe, keeping distinct frames in chronological order; if a video has too
   few keyframes, it falls back to uniform positions for that video.
+- `max_width`, `max_height`: Largest video dimensions accepted, in either
+  orientation. They default to 1920×1080, which also accepts portrait
+  1080×1920 videos. **Larger videos are rejected unless you set both**, for
+  example to 3840 and 2160 for 4K. At startup, vLLM reserves GPU memory for
+  these dimensions out of the KV cache: 1.8 GiB per API server, plus 128 MiB
+  and 129 bytes per pixel of `max_width × max_height` for each hardware decoder
+  (`hw_decoders`). That is 383 MiB per hardware decoder at 1920×1080 and
+  1.1 GiB at 3840×2160.
 
 ```bash
 # Example: explicitly use the recommended 2 hardware decoders
