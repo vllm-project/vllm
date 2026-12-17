@@ -2339,17 +2339,26 @@ class TestFarPush:
             r.kv_transfer_params["transfer_id"] = f"xfer-{i}"
             reqs.append(r)
         sched.add_request(reqs[0])
-        metas = [sched.schedule().kv_connector_metadata for _ in range(3)]
+        metas = [
+            m
+            for _ in range(3)
+            if isinstance(
+                m := sched.schedule().kv_connector_metadata, NixlConnectorMetadata
+            )
+        ]
+        assert len(metas) == 3
         assert [m.push_armed_blocks for m in metas[:2]] == [{}, {}]
         assert len(metas[2].push_armed_blocks["id-1"][0][0]) == 10
 
         sched.add_request(reqs[1])
         sched.add_request(reqs[2])
         out = sched.schedule()
+        assert isinstance(out.kv_connector_metadata, NixlConnectorMetadata)
         assert {"id-2", "id-3"} <= set(out.kv_connector_metadata.push_armed_blocks)
         sched.finish_requests(reqs[2].request_id, RequestStatus.FINISHED_ABORTED)
         sched.update_from_output(out, create_model_runner_output([reqs[1]]))
         meta = sched.schedule().kv_connector_metadata
+        assert isinstance(meta, NixlConnectorMetadata)
         assert set(meta.reqs_to_send) == {"id-2"} and "id-3" in meta.reqs_not_processed
         assert not meta.push_finished_blocks and not meta.push_armed_blocks
 
@@ -2389,9 +2398,7 @@ class TestFarPush:
         pw.wait_for_save(arm)
         pw._sending_transfers["req"], pw._inflight_pushes["req"] = [101], "d"
         pw._sending_transfers["req2"], pw._inflight_pushes["req2"] = [102], "d"
-        pw.nixl_wrapper.check_xfer_state.side_effect = (
-            lambda h: "DONE" if h == 101 else "PROC"
-        )
+        pw.nixl_wrapper.check_xfer_state.side_effect = {101: "DONE", 102: "PROC"}.get
         assert pw.get_transfer_results().finished_sending == set()
         assert pw._armed_pushes["req"] and "req" not in pw._sending_transfers
         settle = NixlConnectorMetadata()
