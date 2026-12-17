@@ -165,9 +165,11 @@ stopping one DP worker does not affect sibling DP ranks. The loader's existing
 
 Private pinned PLE (CUDA and ROCm) and DP-shared pinned PLE (CUDA) use
 `ipc_cache` with either local GPU sharing backend. Disk-backed tables
-(`disk_offload=true`), non-UVA host staging, Engram peer pools
-(`peer_group_size > 0`), Qwen4Exp HiSparse, and peer seeding of CPU-offloaded
-PLE tables are outside the supported configurations.
+(`disk_offload=true`, CUDA) work too: the daemon caches no rows for them, and
+each engine reads the rows from the checkpoint files as a disk-loaded engine
+does, so the engine needs the same checkpoint on its node. Non-UVA host
+staging, Engram peer pools (`peer_group_size > 0`), Qwen4Exp HiSparse, and peer
+seeding of CPU-offloaded PLE tables are outside the supported configurations.
 
 ## Preloading the FlashInfer autotune cache
 
