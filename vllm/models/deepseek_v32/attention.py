@@ -11,6 +11,7 @@ from vllm.config import CacheConfig, CUDAGraphMode, ParallelGroup, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
@@ -45,6 +46,7 @@ from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops.pcp import maybe_gather_mla_latent_cache_inputs
+from vllm.v1.attention.ops.shardq import ATTENTION_ONLY
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 if TYPE_CHECKING:
@@ -52,6 +54,8 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
+
+logger = init_logger(__name__)
 
 
 class DeepseekV32Indexer(nn.Module):
@@ -123,11 +127,35 @@ class DeepseekV32Indexer(nn.Module):
 
 
 def _local_query_tokens(metadata: "MLACommonMetadata | None") -> int | None:
-    rows = getattr(metadata, "prefill_rows", None)
-    exchange = rows.exchange if rows is not None else None
+    prefill_batch = getattr(metadata, "prefill_batch", None)
+    exchange = prefill_batch.exchange if prefill_batch is not None else None
     if exchange is not None and ParallelGroup.Q_PROJ in exchange.token_sharded_groups:
         return exchange.common_attn_metadata.num_actual_tokens
     return None
+
+
+def _prefill_groups(config: VllmConfig) -> frozenset[ParallelGroup]:
+    parallel = config.parallel_config
+    sizes = parallel.prefill_context_parallel_group_sizes
+    q_pcp = sizes.get(ParallelGroup.Q_PROJ, 1)
+    if q_pcp == 1:
+        return ATTENTION_ONLY
+    if parallel.max_dcp_size > 1:
+        raise ValueError("pcp.q_proj cannot be combined with DCP.")
+    tp = parallel.tensor_parallel_size
+    if q_pcp != tp or sizes.get(ParallelGroup.ATTENTION) != tp:
+        raise ValueError("pcp.q_proj and pcp.attention must both equal tp.")
+    if (
+        not current_platform.is_cuda()
+        or parallel.pipeline_parallel_size > 1
+        or config.attention_config.hisparse_config is not None
+        or config.lora_config is not None
+    ):
+        logger.warning_once(
+            "Ignoring -pcp.q_proj. It requires CUDA, PP=1 and no HiSparse or LoRA."
+        )
+        return ATTENTION_ONLY
+    return ATTENTION_ONLY | {ParallelGroup.Q_PROJ}
 
 
 class _ReplicatedQProjection(ColumnParallelLinear):
@@ -150,7 +178,6 @@ class DeepseekV32Attention(MLAAttention):
     indexer: "DeepseekV32Indexer | None"
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
     supports_pcp_dcp: ClassVar[bool] = True
-    supported_pcp_groups = MLAAttention.supported_pcp_groups | {ParallelGroup.Q_PROJ}
     supports_sparse_pcp_cudagraph: bool = True
 
     def __init__(
@@ -162,6 +189,7 @@ class DeepseekV32Attention(MLAAttention):
         attn_backend: "type | None" = None,
         index_group_builder: "SparseMLAIndexGroupBuilder | None" = None,
     ) -> None:
+        pcp_groups = _prefill_groups(vllm_config)
         quant_config = vllm_config.quant_config
         cache_config = vllm_config.cache_config
 
@@ -232,6 +260,7 @@ class DeepseekV32Attention(MLAAttention):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             use_sparse=True,
+            pcp_groups=ATTENTION_ONLY if is_mtp_layer else pcp_groups,
             indexer=indexer,
             topk_indices_buffer=topk_indices_buffer,
             index_group_builder=index_group_builder,
@@ -275,9 +304,7 @@ class DeepseekV32Attention(MLAAttention):
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
         self.q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
-        replicate_q = (
-            not is_mtp_layer and ParallelGroup.Q_PROJ in self.token_sharded_groups
-        )
+        replicate_q = ParallelGroup.Q_PROJ in self.token_sharded_groups
         q_proj = _ReplicatedQProjection if replicate_q else ColumnParallelLinear
         self.q_b_proj = q_proj(
             q_lora_rank,

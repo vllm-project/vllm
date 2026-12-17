@@ -305,18 +305,18 @@ from vllm.v1.attention.backends.utils import (
     get_num_attention_heads_from_layers,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.attention_pcp import (
-    ATTENTION_ONLY,
-    AttentionPCPBatch,
-    allocate_attention_pcp_buffers,
-    remap_parallelism,
-)
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
 from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
     maybe_gather_mla_latent_cache_inputs,
+)
+from vllm.v1.attention.ops.shardq import (
+    ATTENTION_ONLY,
+    AttentionPCPBatch,
+    allocate_shardq_buffers,
+    remap_parallelism,
 )
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -486,7 +486,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     supports_dense_mha_prefill: ClassVar[bool] = True
     # PCP+DCP is validated per model; subclasses opt in.
     supports_pcp_dcp: ClassVar[bool] = False
-    supported_pcp_groups: ClassVar[frozenset[ParallelGroup]] = ATTENTION_ONLY
     # Sparse MLA PCP CUDA graphs (dcp == 1) are validated per model; subclasses opt in.
     supports_sparse_pcp_cudagraph: bool = False
     # Models using a compatible paged sparse backend may opt in.
@@ -516,6 +515,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         prefill_backend_cls: type[MLAPrefillBackend] | None = None,
         kv_sharing_target_layer_name: str | None = None,
         writes_shared_kv_cache: bool = False,
+        pcp_groups: frozenset[ParallelGroup] = ATTENTION_ONLY,
         **extra_impl_args,
     ):
         super().__init__()
@@ -679,15 +679,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         indexer_cache = getattr(indexer, "k_cache", None)
         self.token_sharded_groups: frozenset[ParallelGroup] = frozenset()
         if (
-            getattr(impl, "use_attention_pcp", False)
+            getattr(impl, "use_shardq", False)
             and not non_causal_multi_token_decode
             and (impl.dcp_world_size == 1 or can_gather(self, indexer_cache))
         ):
             self.parallel_group = ParallelGroup.ATTENTION
             sizes = parallel_config.prefill_context_parallel_group_sizes
-            self.token_sharded_groups = frozenset(
-                g for g in self.supported_pcp_groups if sizes.get(g, 1) > 1
-            )
+            self.token_sharded_groups = pcp_groups
             logger.info_once(
                 "Sharding sparse MLA prefill steps of >= %d tokens across %d TP "
                 "ranks for %s.",
@@ -702,7 +700,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 is_quantized_kv_cache(self.kv_cache_dtype)
                 and self.impl.supports_quant_query_input
             )
-            allocate_attention_pcp_buffers(
+            allocate_shardq_buffers(
                 vllm_config,
                 self.num_heads,
                 self.kv_lora_rank + self.qk_rope_head_dim,
@@ -1244,8 +1242,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         # prefill token exchange only take this TP rank's heads.
         q_dcp_replicated = None
         if self.dcp_q_replicate:
-            rows = getattr(attn_metadata, "prefill_rows", None)
-            if rows is None or rows.exchange is None:
+            prefill_batch = getattr(attn_metadata, "prefill_batch", None)
+            if prefill_batch is None or prefill_batch.exchange is None:
                 q_dcp_replicated = q
             if num_mha_tokens or q_dcp_replicated is None:
                 start = self.impl.dcp_rank * self.num_heads
@@ -1382,13 +1380,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         """Attend the ordinary batch (or just its decode prefix) over local KV.
         Separately planned prefills attend complete KV and need no DCP merge.
         """
-        rows: PrefillRows | None = getattr(metadata, "prefill_rows", None)
+        prefill_batch: PrefillBatch | None = getattr(metadata, "prefill_batch", None)
         dcp = self.dcp_manager
         out = None
-        if rows is None or rows.num_decode_tokens:
+        if prefill_batch is None or prefill_batch.num_decode_tokens:
             local_q = q
-            if rows is not None:
-                n = rows.num_decode_tokens
+            if prefill_batch is not None:
+                n = prefill_batch.num_decode_tokens
                 if isinstance(q, tuple):
                     nope, pe = q
                     local_q, q = (nope[:n], pe[:n]), (nope[n:], pe[n:])
@@ -1411,7 +1409,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 seq_lens, query_start_loc = self._dcp_mask(metadata)
                 if (
                     self.W_UV_dcp is not None
-                    and rows is None
+                    and prefill_batch is None
                     and not hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
                 ):
                     assert dcp.v_up_proj_combine is not None
@@ -1437,8 +1435,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 if self.use_pcp:
                     out = finalize_mla_pcp_decode(out, self.num_heads)
 
-        if rows is not None:
-            out = self._forward_prefill_rows(q, kv_cache, rows, out)
+        if prefill_batch is not None:
+            out = self._forward_prefill_batch(q, kv_cache, prefill_batch, out)
         assert out is not None
         self._v_up_proj(out, output)
 
@@ -1446,14 +1444,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self, metadata: "MLACommonMetadata"
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Sequence lengths and row boundaries of the DCP partials."""
-        rows = metadata.prefill_rows
-        if self.impl.is_sparse and rows is None and not self.use_pcp:
+        prefill_batch = metadata.prefill_batch
+        if self.impl.is_sparse and prefill_batch is None and not self.use_pcp:
             # Only the sparse backend knows whether this rank owns any
             # selected keys. It returns (0, -inf) for empty rows.
             return None, None
         n = metadata.num_decodes
-        if rows is not None and rows.exchange is not None:
-            n = rows.exchange.num_decodes
+        if prefill_batch is not None and prefill_batch.exchange is not None:
+            n = prefill_batch.exchange.num_decodes
         if metadata.decode is not None:
             seq_lens = metadata.decode.seq_lens
         else:
@@ -1462,31 +1460,31 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             seq_lens = sparse.seq_lens[:n]
         return seq_lens, metadata.query_start_loc[: n + 1]
 
-    def _forward_prefill_rows(
+    def _forward_prefill_batch(
         self,
         q: _MQAQuery,
         kv_cache: torch.Tensor,
-        rows: "PrefillRows",
+        batch: "PrefillBatch",
         decode_out: torch.Tensor | None,
     ) -> torch.Tensor:
         # Keep split queries for the backend's fused pack unless they move.
-        if rows.exchange is not None:
+        if batch.exchange is not None:
             if isinstance(q, tuple):
                 q = torch.cat(q, dim=-1)
             q = remap_parallelism(
-                q, ParallelGroup.Q_PROJ, ParallelGroup.ATTENTION, rows.exchange
+                q, ParallelGroup.Q_PROJ, ParallelGroup.ATTENTION, batch.exchange
             )
-        if rows.context is not None:
-            kv_cache = rows.context.gather(kv_cache)
+        if batch.context is not None:
+            kv_cache = batch.context.gather(kv_cache)
         # Last: the output may be a view of the backend's workspace.
         out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-            q, kv_cache, rows.attn_metadata, self
+            q, kv_cache, batch.attn_metadata, self
         )
-        out = remap_parallelism(out, ParallelGroup.ATTENTION, None, rows.exchange)
+        out = remap_parallelism(out, ParallelGroup.ATTENTION, None, batch.exchange)
         if decode_out is not None:
-            if rows.exchange is None:
+            if batch.exchange is None:
                 return torch.cat((decode_out, out))
-            out[: rows.num_decode_tokens] = decode_out
+            out[: batch.num_decode_tokens] = decode_out
         return out
 
     def prepare_mqa_query(
@@ -1509,8 +1507,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             assert self.dcp_manager is not None
             if q.shape[0] > self.dcp_manager.direct_query_gather_max_tokens:
                 return None
-            # DCP attention PCP steps do not gather the query.
-            if getattr(attn_metadata, "prefill_rows", None) is not None:
+            # DCP ShardQ steps do not gather the query.
+            if getattr(attn_metadata, "prefill_batch", None) is not None:
                 return None
         if self.writes_kv_cache:
             torch.ops.vllm.unified_mla_kv_cache_update(
@@ -2245,11 +2243,12 @@ D = TypeVar("D", bound=MLACommonDecodeMetadata)
 
 
 @dataclass
-class PrefillRows:
-    """The rows after a step's `num_decode_tokens` decode tokens, attending
-    as their own batch: this rank's rows of an attention PCP step
-    (`exchange`), over every DCP rank's KV shard of their requests under DCP
-    (`context`, see vllm.v1.attention.ops.gathered_context)."""
+class PrefillBatch:
+    """Prefill tokens processed separately from the step's decode prefix.
+
+    `exchange` distributes queries across PCP ranks. `context` gathers KV
+    from DCP ranks for the requests assigned to this rank.
+    """
 
     num_decode_tokens: int
     attn_metadata: Any
@@ -2296,8 +2295,7 @@ class MLACommonMetadata(AttentionMetadata, Generic[D]):
 
     prefill: MLACommonPrefillMetadata | None = None
     decode: D | None = None
-    # Set when the prefill rows attend as their own batch.
-    prefill_rows: "PrefillRows | None" = None
+    prefill_batch: "PrefillBatch | None" = None
 
     def __post_init__(self):
         if self.head_dim is not None and not MLACommonBackend.supports_head_size(

@@ -6,9 +6,17 @@ from typing import Any, Literal
 
 from pydantic import Field, field_validator
 
-from vllm.config.utils import CompileFactors, config, get_compile_factors
+from vllm.config.utils import (
+    CompileFactors,
+    config,
+    get_compile_factors,
+    handle_deprecated,
+)
+from vllm.logger import init_logger
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+logger = init_logger(__name__)
 
 IndexerKVDType = Literal["auto", "bf16", "fp8", "mxfp4", "nvfp4"]
 MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
@@ -156,6 +164,17 @@ class AttentionConfig:
     MQA-logits path (`indexer_sparse_logits`) emits BF16 on SM100 and FP32
     on SM90 and ROCm, independently of this setting."""
 
+    sparse_mla_shard_q: bool | None = None
+    """Deprecated. Use `-pcp.attention` instead. Removed in v0.38.0."""
+    sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] | None = None
+    """Deprecated. Use `-pcp.q_proj` instead. Removed in v0.38.0."""
+    sparse_mla_shard_q_min_tokens: int | None = Field(default=None, ge=1)
+    """Deprecated. Use `sparse_mla_attention_pcp_min_tokens` instead.
+    Removed in v0.38.0."""
+    sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
+    """Deprecated. Use `sparse_mla_attention_pcp_min_avg_context` instead.
+    Removed in v0.38.0."""
+
     sparse_mla_attention_pcp_min_tokens: int = Field(default=1024, ge=1)
     """Minimum number of tokens after a step's decodes (requests of at most
     `max_decode_query_len` tokens) for attention PCP (`-pcp.attention`)
@@ -226,6 +245,21 @@ class AttentionConfig:
     for encoder-only attention."""
 
     def __post_init__(self) -> None:
+        if (
+            self.sparse_mla_shard_q is not None
+            or self.sparse_mla_shard_q_mode is not None
+        ):
+            logger.warning_once(
+                "sparse_mla_shard_q and sparse_mla_shard_q_mode are deprecated "
+                "and will be removed in v0.38.0. Use -pcp.attention and -pcp.q_proj."
+            )
+        for suffix in ("min_tokens", "min_avg_context"):
+            old = f"sparse_mla_shard_q_{suffix}"
+            handle_deprecated(
+                self, old, f"sparse_mla_attention_pcp_{suffix}", "v0.38.0"
+            )
+            setattr(self, old, None)
+
         msa_aliases: dict[AttentionBackendEnum, MiniMaxM3MSADecodeBackend] = {
             AttentionBackendEnum.CUTLASS_MSA: "cutlass",
             AttentionBackendEnum.TRITON_MSA: "triton",

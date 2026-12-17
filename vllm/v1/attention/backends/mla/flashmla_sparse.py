@@ -45,7 +45,6 @@ from vllm.v1.attention.backends.utils import (
     reshape_query_for_spec_decode,
     split_prefill_chunks,
 )
-from vllm.v1.attention.ops.attention_pcp import attention_pcp_rank_tokens
 from vllm.v1.attention.ops.flashmla import (
     FlashMLASchedMeta,
     flash_mla_sparse_fwd,
@@ -53,6 +52,7 @@ from vllm.v1.attention.ops.flashmla import (
     get_mla_metadata,
     get_sparse_decode_padded_heads,
 )
+from vllm.v1.attention.ops.shardq import shardq_rank_tokens
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -419,7 +419,7 @@ def _localize_prefill_chunks(
 
     covered = sum(end - start for _, start, end in ranges)
     assert covered == len(local_ids), (
-        "Attention PCP prefill chunks must cover every local token: "
+        "ShardQ prefill chunks must cover every local token: "
         f"covered {covered}, local {len(local_ids)}"
     )
     return request_ids, ranges
@@ -482,10 +482,9 @@ class FlashMLASparseMetadataBuilder(
 
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
         self.fp8_use_mixed_batch = layer.impl.fp8_use_mixed_batch
-        # Separately attending prefill rows run outside the DCP merge, so they
-        # pick their kernel as without DCP; attention PCP's attend in one
-        # mixed-batch call.
-        self.rows_mixed_batch = (
+        # The separate prefill batch skips the DCP merge. Attention PCP
+        # keeps the mixed-batch kernel for its rank-local queries.
+        self.pcp_mixed_batch = (
             self.fp8_use_mixed_batch
             if self.plan_rank_local
             else use_fp8_mixed_batch(self.num_heads, False, False)
@@ -692,9 +691,9 @@ class FlashMLASparseMetadataBuilder(
         assert isinstance(full, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
         prefill = full.prefill
         assert prefill is not None
-        assert metadata.prefill_rows is not None
-        assert metadata.prefill_rows.exchange is not None
-        local_ids = metadata.prefill_rows.exchange.local_token_ids_cpu
+        assert metadata.prefill_batch is not None
+        assert metadata.prefill_batch.exchange is not None
+        local_ids = metadata.prefill_batch.exchange.local_token_ids_cpu
 
         local_request_ids, chunk_ranges = _localize_prefill_chunks(
             common_attn_metadata.query_start_loc_cpu,
@@ -726,14 +725,14 @@ class FlashMLASparseMetadataBuilder(
         fast_build: bool = False,
     ) -> FlashMLASparseMetadata:
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        rows = metadata.prefill_rows
+        prefill_batch = metadata.prefill_batch
         if (
-            rows is not None
-            and rows.exchange is not None
+            prefill_batch is not None
+            and prefill_batch.exchange is not None
             and not metadata.fp8_use_mixed_batch
             and self.use_fp8_kv_cache
         ):
-            local = rows.attn_metadata
+            local = prefill_batch.attn_metadata
             assert isinstance(local, FlashMLASparseMetadata)
             local.fp8_extra_metadata = self._build_fp8_separate_prefill_decode_local(
                 common_attn_metadata, metadata
@@ -745,25 +744,25 @@ class FlashMLASparseMetadataBuilder(
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-        prefill_rows_start: int | None = None,
-        rows_topk_start: int | None = None,
+        separate_prefill_start: int | None = None,
+        prefill_topk_start: int | None = None,
     ) -> FlashMLASparseMetadata:
         metadata = super()._build_batch(
             common_prefix_len,
             common_attn_metadata,
             fast_build,
-            prefill_rows_start,
-            rows_topk_start,
+            separate_prefill_start,
+            prefill_topk_start,
         )
         metadata.fp8_use_mixed_batch = (
             self.fp8_use_mixed_batch
-            if rows_topk_start is None
-            else self.rows_mixed_batch
+            if prefill_topk_start is None
+            else self.pcp_mixed_batch
         )
         if self.use_fp8_kv_cache:
             if metadata.fp8_use_mixed_batch:
                 metadata.fp8_extra_metadata = self._build_fp8_mixed_decode_prefill()
-            elif rows_topk_start is None or not self.plan_rank_local:
+            elif prefill_topk_start is None or not self.plan_rank_local:
                 metadata.fp8_extra_metadata = self._build_fp8_separate_prefill_decode(
                     common_attn_metadata, metadata
                 )
@@ -771,7 +770,7 @@ class FlashMLASparseMetadataBuilder(
 
 
 class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
-    supports_attention_pcp: ClassVar[bool] = True
+    supports_shardq: ClassVar[bool] = True
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
@@ -842,8 +841,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             # kv_lora_rank-wide workspace, too narrow for the 576 rows.
             self.supports_dense_mha_prefill = False
 
-        self.use_attention_pcp = (
-            self.use_attention_pcp
+        self.use_shardq = (
+            self.use_shardq
             and kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS
             and num_heads < MIN_HEADS_FOR_BF16_PREFILL
         )
@@ -890,14 +889,12 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             )
             self.workspace_specs.append((self.prefill_workspace_shape, torch.bfloat16))
             padded_head_rows = max_tokens * round_up(num_heads, self.prefill_padding)
-            if self.use_attention_pcp and not self.fp8_use_mixed_batch:
+            if self.use_shardq and not self.fp8_use_mixed_batch:
+                world = get_pcp_group(ParallelGroup.ATTENTION).world_size
                 padded_head_rows = max(
                     padded_head_rows,
-                    attention_pcp_rank_tokens(vllm_config, max_tokens)
-                    * round_up(
-                        num_heads * get_pcp_group(ParallelGroup.ATTENTION).world_size,
-                        self.prefill_padding,
-                    ),
+                    shardq_rank_tokens(vllm_config, max_tokens, world)
+                    * round_up(num_heads * world, self.prefill_padding),
                 )
             self.workspace_specs.extend(
                 (shape, torch.bfloat16)
@@ -919,14 +916,13 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             self.mixed_batch_profile_bytes = self._mixed_batch_peak_bytes(
                 max_tokens, num_heads
             )
-            if self.use_attention_pcp:
-                # An attention PCP call attends this rank's token slice with all heads.
-                tp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
+            if self.use_shardq:
+                world = get_pcp_group(ParallelGroup.ATTENTION).world_size
                 self.mixed_batch_profile_bytes = max(
                     self.mixed_batch_profile_bytes,
                     self._mixed_batch_peak_bytes(
-                        attention_pcp_rank_tokens(vllm_config, max_tokens),
-                        num_heads * tp_size,
+                        shardq_rank_tokens(vllm_config, max_tokens, world),
+                        num_heads * world,
                     ),
                 )
 

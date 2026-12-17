@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Attention PCP: token-sharded sparse-MLA prefill under TP
-(`-pcp.attention <qp>`).
+"""ShardQ splits sparse MLA prefill tokens across TP ranks with `-pcp.attention`.
 
 TP shards Q by heads, so every rank runs the indexer for all tokens and the
-sparse-MLA kernel pads its few local heads. Attention PCP gives each rank of
+sparse-MLA kernel pads its few local heads. ShardQ gives each rank of
 the attention layers' PCP group, `qp` adjacent ranks of their TP group, a
 rank-local batch of the query tokens instead, as PCP does for a whole model:
 the indexer scores only the rank's tokens, an all-to-all moves Q from
@@ -379,7 +378,7 @@ def make_prefill_planners(
 
 
 @triton.jit
-def _push_tokens_kernel(
+def _shard_q_kernel(
     q,
     q_stride,
     token_ids,
@@ -405,7 +404,7 @@ def _push_tokens_kernel(
 
 
 @triton.jit(do_not_specialize=["num_decode_tokens"])
-def _push_heads_kernel(
+def _unshard_out_kernel(
     out,
     out_stride,
     local_token_ids,
@@ -431,7 +430,7 @@ def _push_heads_kernel(
 _PUSH_BLOCK = 1024
 
 
-class _ExchangeWorkspace(DirectCPWorkspace):
+class ShardQWorkspace(DirectCPWorkspace):
     """The exchange buffers in symmetric memory, with one slot per ubatch."""
 
     def __init__(
@@ -450,19 +449,17 @@ class _ExchangeWorkspace(DirectCPWorkspace):
         self.handle = self._allocations[0][1]
 
 
-# Shared by every attention PCP layer; without it the exchanges use NCCL.
-_workspace: _ExchangeWorkspace | None = None
+# Shared by every ShardQ layer; without it the exchanges use NCCL.
+_workspace: ShardQWorkspace | None = None
 
 
-def attention_pcp_rank_tokens(vllm_config: "VllmConfig", num_tokens: int) -> int:
-    """Most of `num_tokens` a TP rank owns under attention PCP: at most two chunks of
-    ceil(n / (2 * tp)) per request."""
-    tp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
+def shardq_rank_tokens(vllm_config: "VllmConfig", num_tokens: int, world: int) -> int:
+    """A rank owns at most two chunks of ceil(n / (2 * world)) per request."""
     max_reqs = vllm_config.scheduler_config.max_num_seqs
-    return min(num_tokens, -(-num_tokens // tp_size) + 2 * max_reqs)
+    return min(num_tokens, -(-num_tokens // world) + 2 * max_reqs)
 
 
-def allocate_attention_pcp_buffers(
+def allocate_shardq_buffers(
     vllm_config: "VllmConfig",
     num_heads: int,
     query_head_dim: int,
@@ -477,12 +474,12 @@ def allocate_attention_pcp_buffers(
     if _workspace is not None or not direct_cp_enabled(group, torch.bfloat16, None):
         return
     max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-    max_local_tokens = attention_pcp_rank_tokens(vllm_config, max_num_tokens)
+    max_local_tokens = shardq_rank_tokens(vllm_config, max_num_tokens, group.world_size)
     num_ubatches = max(vllm_config.parallel_config.num_ubatches, 1)
     device = torch.device(
         current_platform.device_type, torch.accelerator.current_device_index()
     )
-    _workspace = _ExchangeWorkspace(
+    _workspace = ShardQWorkspace(
         group.device_group,
         device,
         num_ubatches,
@@ -555,7 +552,7 @@ def _split_by_token(q: torch.Tensor, metadata: AttentionPCPBatch) -> torch.Tenso
     # Peers may still read the previous exchange from their buffers.
     _workspace.handle.barrier(channel=ubatch)
     grid = (max(metadata.num_tokens_per_rank), world, triton.cdiv(width, _PUSH_BLOCK))
-    _push_tokens_kernel[grid](
+    _shard_q_kernel[grid](
         q,
         q.stride(0),
         metadata.token_ids,
@@ -593,7 +590,7 @@ def _split_by_head(out: torch.Tensor, metadata: AttentionPCPBatch) -> torch.Tens
         ubatch = dbo_current_ubatch_id()
         width = heads * dim
         _workspace.handle.barrier(channel=ubatch)
-        _push_heads_kernel[(num_local * world, triton.cdiv(width, _PUSH_BLOCK))](
+        _unshard_out_kernel[(num_local * world, triton.cdiv(width, _PUSH_BLOCK))](
             out,
             out.stride(0),
             metadata.local_token_ids,

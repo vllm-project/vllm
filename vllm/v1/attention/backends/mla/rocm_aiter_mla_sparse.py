@@ -57,7 +57,6 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 from vllm.v1.attention.backends.utils import (
     split_prefill_chunks,
 )
-from vllm.v1.attention.ops.attention_pcp import gather_full_sinks_
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
 from vllm.v1.attention.ops.mxfp4_mla.store import store_mxfp4_mla
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
@@ -66,6 +65,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_attn_prefill,
     rocm_sparse_decode_bf16_num_splits,
 )
+from vllm.v1.attention.ops.shardq import gather_full_sinks_
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -991,7 +991,7 @@ class ROCMAiterMLASparseMetadataBuilder(
             [max_num_batched_tokens + 1], dtype=torch.int32, device=device
         )
         if self.plan_rank_local:
-            self._rows_kv_indptr = torch.zeros_like(self.paged_kv_indptr)
+            self._pcp_kv_indptr = torch.zeros_like(self.paged_kv_indptr)
 
         # ----- Persistent MLA metadata buffers -----
         # The aiter sparse decode kernel supports a "persistent" path that
@@ -1085,18 +1085,18 @@ class ROCMAiterMLASparseMetadataBuilder(
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-        prefill_rows_start: int | None = None,
-        rows_topk_start: int | None = None,
+        separate_prefill_start: int | None = None,
+        prefill_topk_start: int | None = None,
     ) -> ROCMAiterMLASparseMetadata:
         metadata = super()._build_batch(
             common_prefix_len,
             common_attn_metadata,
             fast_build,
-            prefill_rows_start,
-            rows_topk_start,
+            separate_prefill_start,
+            prefill_topk_start,
         )
-        if rows_topk_start is not None:
-            return self._build_rows_metadata(common_attn_metadata, metadata)
+        if prefill_topk_start is not None:
+            return self._build_rank_local_metadata(common_attn_metadata, metadata)
         use_dense_prefill = (
             metadata.prefill is not None
             and metadata.prefill.route is SparseMLAPrefillRoute.DENSE_MHA
@@ -1311,17 +1311,16 @@ class ROCMAiterMLASparseMetadataBuilder(
             )
         return chunks
 
-    def _build_rows_metadata(
+    def _build_rank_local_metadata(
         self,
         common_attn_metadata: CommonAttentionMetadata,
         metadata: ROCMAiterMLASparseMetadata,
     ) -> ROCMAiterMLASparseMetadata:
-        """The paged KV fields of attention PCP's rank-local rows, in their own
-        buffers past the decode tokens' entries, which the decode call
-        remaps."""
+        """Build paged KV metadata for this rank's prefill tokens after the
+        decode prefix, whose indices are remapped by the decode call."""
         cam = common_attn_metadata
         num_rows = int(cam.query_start_loc_cpu[cam.num_reqs])
-        indptr = self._rows_kv_indptr[: num_rows + 1]
+        indptr = self._pcp_kv_indptr[: num_rows + 1]
         sparse_seqlen = generate_sparse_seqlen_triton(
             cam.seq_lens[: cam.num_reqs],
             cam.query_start_loc[: cam.num_reqs + 1],
@@ -1343,7 +1342,7 @@ class ROCMAiterMLASparseMetadataBuilder(
 
 class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     supports_dcp = True
-    supports_attention_pcp: ClassVar[bool] = True
+    supports_shardq: ClassVar[bool] = True
     can_return_lse_for_decode = True
     use_aiter_sparse_mla = False
     use_hisparse = False
@@ -1498,8 +1497,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
         # Attention PCP queries carry every rank's heads; only Triton takes any
         # count.
-        self.use_attention_pcp = (
-            self.use_attention_pcp
+        self.use_shardq = (
+            self.use_shardq
             and (kv_cache_dtype == "fp8_ds_mla" or self.use_aiter_sparse_mla)
             # The ROCm kpool indexer scores every token.
             and not getattr(indexer, "index_kpool", None)
@@ -1507,14 +1506,14 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         # Below this tile, attention PCP's all-head query covers more heads per
         # KV read; at or above it, it only adds the exchange. Per-tensor fp8
         # tiles wider and is unmeasured, so it stays off there too.
-        if self.use_attention_pcp and self.num_heads >= AITER_SPARSE_MLA_HEAD_TILE:
+        if self.use_shardq and self.num_heads >= AITER_SPARSE_MLA_HEAD_TILE:
             logger.info_once(
-                "Disabling sparse MLA attention PCP: %d local heads already fill "
+                "Disabling sparse MLA ShardQ: %d local heads already fill "
                 "AITER's %d-head tile, so it adds only exchange cost.",
                 self.num_heads,
                 AITER_SPARSE_MLA_HEAD_TILE,
             )
-            self.use_attention_pcp = False
+            self.use_shardq = False
 
         self.use_hisparse = isinstance(self.index_group, HiSparseMLAIndexGroup)
         if self.use_hisparse:
@@ -1542,7 +1541,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
         super().process_weights_after_loading(act_dtype)
-        if self.sinks is None or not self.use_attention_pcp:
+        if self.sinks is None or not self.use_shardq:
             return
         self._sinks_full = gather_full_sinks_(self.sinks, self._sinks_full)
 

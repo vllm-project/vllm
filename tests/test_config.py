@@ -2254,17 +2254,90 @@ def _parallel_config(**kwargs) -> ParallelConfig:
     return ParallelConfig(**kwargs)
 
 
+def _group_config(*, tp=None, pcp=None, dcp=None, model_pcp=1, model_dcp=1):
+    return _parallel_config(
+        tensor_parallel_size=4,
+        prefill_context_parallel_size=model_pcp,
+        decode_context_parallel_size=model_dcp,
+        tensor_parallel_group_sizes=tp or {},
+        prefill_context_parallel_group_sizes=pcp or {},
+        decode_context_parallel_group_sizes=dcp or {},
+    )
+
+
+def test_deprecated_dcp_q_replicate(monkeypatch):
+    def q_tp(**kwargs):
+        pc = _parallel_config(
+            tensor_parallel_size=4, decode_context_parallel_size=2, **kwargs
+        )
+        return pc.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
+
+    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    assert q_tp(dcp_q_replicate=True) == 2
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "0")
+    assert q_tp(dcp_q_replicate=True) == 4
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "1")
+    assert q_tp(dcp_q_replicate=False) == 2
+    assert q_tp(tensor_parallel_group_sizes={"q_proj": 4}) == 4
+
+
+@pytest.mark.parametrize(
+    "groups, expected",
+    [
+        ({}, {}),
+        ({"attention": 2}, {"attention": 2}),
+        ({"q_proj": 4}, {"attention": 4, "q_proj": 4}),
+    ],
+)
+def test_sparse_mla_parallel_groups_are_opt_in(groups, expected):
+    config = VllmConfig(
+        model_config=ModelConfig(hf_overrides={"index_topk": 2048}),
+        parallel_config=_group_config(pcp=groups),
+    )
+    assert config.parallel_config.prefill_context_parallel_group_sizes == expected
+
+
+@pytest.mark.parametrize(
+    "enabled, mode, groups, expected",
+    [
+        (None, None, {}, {}),
+        (True, None, {}, {"attention": 4}),
+        (None, "fuse_sp", {}, {"attention": 4, "q_proj": 4}),
+        (False, "fuse_sp", {}, {}),
+        (False, None, {"q_proj": 4}, {"attention": 4, "q_proj": 4}),
+        (True, "fuse_sp", {"attention": 2}, {"attention": 2}),
+        (True, "fuse_sp", {"q_proj": 1}, {"attention": 4, "q_proj": 1}),
+    ],
+)
+def test_deprecated_shard_q_settings(enabled, mode, groups, expected):
+    config = VllmConfig(
+        model_config=ModelConfig(hf_overrides={"index_topk": 2048, "num_experts": 8}),
+        parallel_config=_parallel_config(
+            tensor_parallel_size=4,
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+            prefill_context_parallel_group_sizes=groups,
+        ),
+        attention_config=AttentionConfig(
+            sparse_mla_shard_q=enabled,
+            sparse_mla_shard_q_mode=mode,
+            sparse_mla_shard_q_min_tokens=512,
+            sparse_mla_shard_q_min_avg_context=1024,
+        ),
+    )
+    assert config.parallel_config.prefill_context_parallel_group_sizes == expected
+    assert config.attention_config.sparse_mla_attention_pcp_min_tokens == 512
+    assert config.attention_config.sparse_mla_attention_pcp_min_avg_context == 1024
+
+
 def test_parallel_group_sizes_override_model_wide_sizes():
     # The ranks sharing the KV cache hold the same heads.
-    config = _parallel_config(tensor_parallel_size=4, decode_context_parallel_size=4)
+    config = _group_config(model_dcp=4)
     assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 4
     assert config.for_group(ParallelGroup.ATTENTION).tensor_parallel_size == 1
 
-    config = _parallel_config(
-        tensor_parallel_size=4,
-        tensor_parallel_group_sizes={"q_proj": 2},
-        decode_context_parallel_size=2,
-    )
+    config = _group_config(tp={"q_proj": 2}, model_dcp=2)
     assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 2
     attention = config.for_group(ParallelGroup.ATTENTION)
     assert attention.tensor_parallel_size == 2
@@ -2273,26 +2346,19 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     assert config.for_group(ParallelGroup.INDEXER).tensor_parallel_size == 2
     assert config.tensor_parallel_size == 4
 
-    config = _parallel_config(
-        tensor_parallel_size=4, decode_context_parallel_group_sizes={"indexer": 4}
-    )
+    config = _group_config(dcp={"indexer": 4})
     assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 4
     assert config.for_group(None).decode_context_parallel_size == 1
     assert config.max_dcp_size == 4
 
     # Only attention layers use DCP, so `-dcp.attention` is `-dcp`.
-    config = _parallel_config(
-        tensor_parallel_size=4,
-        decode_context_parallel_group_sizes={"attention": 4, "indexer": 1},
-    )
+    config = _group_config(dcp={"attention": 4, "indexer": 1})
     assert config.decode_context_parallel_size == 4
     assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 1
     draft = replace(config, decode_context_parallel_size=1)
     assert draft.max_dcp_size == 1
 
-    config = _parallel_config(
-        tensor_parallel_size=4, prefill_context_parallel_group_sizes={"attention": 4}
-    )
+    config = _group_config(pcp={"attention": 4})
     attention = config.for_group(ParallelGroup.ATTENTION)
     assert attention.tensor_parallel_size == 1
     assert attention.prefill_context_parallel_size == 4
@@ -2314,54 +2380,22 @@ def test_parallel_group_paths():
 @pytest.mark.parametrize(
     ("sizes", "error"),
     [
-        ({"tensor_parallel_group_sizes": {"q_proj": 3}}, "tp.q_proj=3"),
-        ({"tensor_parallel_group_sizes": {"attention": 1}}, "tp.attention=1"),
-        ({"decode_context_parallel_group_sizes": {"q_proj": 2}}, "dcp.q_proj"),
-        (
-            {
-                "tensor_parallel_group_sizes": {"q_proj": 2},
-                "prefill_context_parallel_size": 2,
-                "decode_context_parallel_size": 2,
-            },
-            "tp.q_proj=2",
-        ),
-        (
-            {
-                "decode_context_parallel_size": 2,
-                "decode_context_parallel_group_sizes": {"indexer": 4},
-            },
-            "must be the same",
-        ),
-        ({"decode_context_parallel_group_sizes": {"indexer": 3}}, "divisible"),
-        ({"prefill_context_parallel_group_sizes": {"attention": 3}}, "divisible"),
-        ({"prefill_context_parallel_group_sizes": {"q_proj": 2}}, "pcp.q_proj"),
-        (
-            {"prefill_context_parallel_group_sizes": {"q_proj": 4, "attention": 1}},
-            "pcp.q_proj",
-        ),
-        (
-            {
-                "prefill_context_parallel_group_sizes": {"q_proj": 4},
-                "decode_context_parallel_size": 4,
-            },
-            "pcp.q_proj",
-        ),
-        (
-            {"prefill_context_parallel_group_sizes": {"indexer": 4}},
-            "pcp.attention.indexer is not supported",
-        ),
-        (
-            {
-                "prefill_context_parallel_size": 2,
-                "prefill_context_parallel_group_sizes": {"attention": 4},
-            },
-            "cannot be combined",
-        ),
+        ({"tp": {"q_proj": 3}}, "tp.q_proj=3"),
+        ({"tp": {"attention": 1}}, "tp.attention=1"),
+        ({"tp": {"q_proj": 2}, "model_pcp": 2, "model_dcp": 2}, "tp.q_proj=2"),
+        ({"tp": {"q_proj": 2}, "model_dcp": 8}, "divisible by dcp_size=8"),
+        ({"dcp": {"q_proj": 2}}, "dcp.q_proj"),
+        ({"dcp": {"indexer": 4}, "model_dcp": 2}, "must be the same"),
+        ({"dcp": {"indexer": 3}}, "divisible"),
+        ({"pcp": {"attention": 3}}, "divisible"),
+        ({"pcp": {"q_proj": 3}}, "divisible"),
+        ({"pcp": {"indexer": 4}}, "pcp.attention.indexer is not supported"),
+        ({"pcp": {"attention": 4}, "model_pcp": 2}, "cannot be combined"),
     ],
 )
 def test_parallel_group_sizes_validation(sizes, error):
     with pytest.raises(ValueError, match=error):
-        _parallel_config(tensor_parallel_size=4, **sizes)
+        _group_config(**sizes)
 
 
 @pytest.fixture

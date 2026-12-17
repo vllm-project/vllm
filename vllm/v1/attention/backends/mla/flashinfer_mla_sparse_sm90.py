@@ -579,23 +579,22 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             if hisparse
             else None
         )
-        # Plans attention PCP's rank-local rows, which attend every rank's
-        # heads.
-        self.rows_state: _SM90State | None = None
-        if impl.use_attention_pcp:
+        # Each PCP rank processes its own prefill tokens with all heads.
+        self.pcp_state: _SM90State | None = None
+        if impl.use_shardq:
             world = get_pcp_group(ParallelGroup.ATTENTION).world_size
             scheduler = vllm_config.scheduler_config
             # Each rank owns at most two rounded chunks per request.
-            rank_rows = min(
+            rank_tokens = min(
                 scheduler.max_num_batched_tokens,
                 -(-scheduler.max_num_batched_tokens // world)
                 + 2 * scheduler.max_num_seqs,
             )
-            self.rows_state = _SM90State(
+            self.pcp_state = _SM90State(
                 device,
                 impl.num_heads * world,
                 kv_plan_dtype,
-                rank_rows,
+                rank_tokens,
                 topk_indices_buffer.shape[1],
                 impl.kv_lora_rank,
                 impl.qk_rope_head_dim,
@@ -662,15 +661,15 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-        prefill_rows_start: int | None = None,
-        rows_topk_start: int | None = None,
+        separate_prefill_start: int | None = None,
+        prefill_topk_start: int | None = None,
     ) -> FlashInferMLASparseSM90Metadata:
         metadata = super()._build_batch(
             common_prefix_len,
             common_attn_metadata,
             fast_build,
-            prefill_rows_start,
-            rows_topk_start,
+            separate_prefill_start,
+            prefill_topk_start,
         )
         assert isinstance(metadata, FlashInferMLASparseSM90Metadata)
         # Plan outside any CUDA graph capture; captured runs read the
@@ -684,16 +683,16 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         ):
             num_rows = metadata.num_decode_tokens
             kv_lens = kv_lens[:num_rows]
-        if rows_topk_start is not None:
-            assert self.rows_state is not None
-            metadata.state = metadata.prefill_state = self.rows_state
+        if prefill_topk_start is not None:
+            assert self.pcp_state is not None
+            metadata.state = metadata.prefill_state = self.pcp_state
             self._plan(
-                self.rows_state, kv_lens, None, exact, common_attn_metadata, metadata
+                self.pcp_state, kv_lens, None, exact, common_attn_metadata, metadata
             )
             return metadata
-        if prefill_rows_start is not None:
-            # The prefill rows attend as their own batch.
-            num_rows = prefill_rows_start
+        if separate_prefill_start is not None:
+            # Only the decode prefix uses the main plan.
+            num_rows = separate_prefill_start
             kv_lens = kv_lens[:num_rows]
             if num_rows == 0:
                 return metadata
@@ -742,7 +741,7 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
 
 
 class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Metadata]):
-    supports_attention_pcp: ClassVar[bool] = True
+    supports_shardq: ClassVar[bool] = True
     use_index_group_remap: Callable[[], bool] | None = None
 
     def __init__(
@@ -784,7 +783,7 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
         assert self.topk_indices_buffer is not None
         self.supports_quant_query_input = False
         self.use_fp8_kv_cache = self.kv_cache_dtype in _FP8_KV_DTYPES
-        self.use_attention_pcp &= self.qk_rope_head_dim == 0
+        self.use_shardq &= self.qk_rope_head_dim == 0
 
     def forward_mqa(
         self,
