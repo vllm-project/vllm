@@ -371,18 +371,19 @@ def test_weight_cache_key_tracks_targets(tmp_path):
 
 def test_drafter_lm_head_copy_matches_as_draft_model(use_config, monkeypatch):
     """The quantized lm_head copy a drafter uses, on creation and refresh."""
+    from vllm.model_executor.layers import vocab_parallel_embedding
     from vllm.model_executor.layers.quantization.online import lm_head
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
     )
 
     seen: list = []
-
-    class Method(_RecordingMethod):
-        def __init__(self):
-            super().__init__(seen)
-
-    monkeypatch.setitem(lm_head._LM_HEAD_METHODS, "fp8", Method)
+    monkeypatch.setattr(lm_head, "lm_head_quant_config", lambda q: SimpleNamespace())
+    monkeypatch.setattr(
+        vocab_parallel_embedding,
+        "resolve_quant_method",
+        lambda quant_config, layer, prefix: _RecordingMethod(seen),
+    )
     targets = {
         "language_model.lm_head": "b12x",
         "draft_model.language_model.lm_head": "auto",
