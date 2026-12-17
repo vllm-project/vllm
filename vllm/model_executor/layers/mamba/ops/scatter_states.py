@@ -34,7 +34,7 @@ def _scatter_states_kernel(
     NULL_BLOCK_ID: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
-    batch_idx = tl.program_id(1)
+    batch_idx = tl.program_id(1).to(tl.int64)
     offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < row_size
 
