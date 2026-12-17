@@ -408,7 +408,11 @@ def weighted_sum(
     ).sum(dim)
     # Each product rounds once, and summing n of them in a fixed order
     # rounds `depth` more, all relative to the sum of the magnitudes.
+    # Counted on `terms`, not on `values`: the two operands broadcast against
+    # each other, so a caller whose values are shared across `dim` still sums
+    # as many terms as the weights have, and counting on `values` would
+    # declare depth 0 and drop the add rounding entirely.
     if depth is None:
-        depth = values.value.shape[dim] - 1
+        depth = terms.shape[dim] - 1
     generated = (depth + 1) * F32_ROUNDOFF * terms.abs().sum(dim)
     return Bounded(value, propagated + generated)

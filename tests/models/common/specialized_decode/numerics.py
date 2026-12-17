@@ -124,18 +124,21 @@ class Routing:
         return picked.sort(dim=-1).values
 
     def undetermined(self) -> torch.Tensor:
-        """`[tokens]`: rows where the k-th and (k+1)-th scores are closer
-        than the bound on them, so either choice is consistent with the
-        declared arithmetic and a difference is not evidence of a bug.
+        """`[tokens]`: rows where some expert outside the top-k could reach
+        it within the declared bound, so either choice is consistent with
+        the declared arithmetic and a difference is not evidence of a bug.
 
-        The margin is `e_k + e_(k+1)`, the two bounds that would have to
-        point at each other to swap the pair."""
+        Compared as sets, not as the adjacent pair: an expert well down the
+        order but carrying a much wider bound can still overtake a selected
+        one, and testing only the k-th against the (k+1)-th would call that
+        row determined and reject a legitimate choice. The two agree when
+        the per-expert bounds are equal, which is the common case."""
         order = self.scores.value.argsort(dim=-1, descending=True)
         value = self.scores.value.gather(-1, order)
         error = self.scores.error.gather(-1, order)
-        gap = value[..., self.topk - 1] - value[..., self.topk]
-        margin = error[..., self.topk - 1] + error[..., self.topk]
-        return gap <= margin
+        lowest_selected = (value - error)[..., : self.topk].min(dim=-1).values
+        highest_unselected = (value + error)[..., self.topk :].max(dim=-1).values
+        return lowest_selected <= highest_unselected
 
 
 # ------------------------------------------------------------------- spec
@@ -242,6 +245,12 @@ class DecodeNumerics:
             inputs = spec.build(width, seed=width)
             declared = spec.declare(inputs)
             result = spec.run(inputs).double()
+            assert result.shape == declared.value.shape, (
+                f"width {width}: the kernel returned {tuple(result.shape)} "
+                f"where the declaration says {tuple(declared.value.shape)}. "
+                "Every comparison below broadcasts, so a missing or extra "
+                "dimension would be compared against without complaint."
+            )
             _assert_finite(result, "the kernel's output", width)
             _assert_finite(declared.value, "the declared reference", width)
             _assert_finite(declared.error, "the declared bound", width)

@@ -304,6 +304,20 @@ def test_a_non_finite_output_is_rejected_rather_than_passing_every_comparison():
         N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(NotANumber())
 
 
+def test_a_kernel_that_returns_the_wrong_shape_is_rejected():
+    """An extra leading dimension broadcasts against the reference, so every
+    comparison in the suite still runs and still passes. The shape has to be
+    asserted before any of them."""
+
+    @dataclass(frozen=True)
+    class Reshaped(SyntheticDecode):
+        def run(self, inputs: _Weights) -> torch.Tensor:
+            return super().run(inputs)[None]
+
+    with pytest.raises(AssertionError, match="where the declaration says"):
+        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(Reshaped())
+
+
 def test_an_excusal_by_the_vllm_path_is_counted_against_the_declared_cap():
     """A spec may let vLLM excuse an element where vLLM is itself further
     off, but not silently and not without limit: the default cap is 0.0, so
@@ -360,6 +374,30 @@ def test_an_undetermined_route_is_counted_rather_than_quietly_dropped():
 
     with pytest.raises(AssertionError, match="over the declared"):
         N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(Tied())
+
+
+def test_a_wider_bound_further_down_the_order_leaves_the_route_undetermined():
+    """`undetermined` compares the selected set against the unselected set,
+    not the k-th score against the (k+1)-th.
+
+    Here the top-1 is separated from the runner-up by far more than either
+    bound, so an adjacent-pair test would call the row determined. The third
+    expert is lower but carries a bound wide enough to reach the top, so the
+    choice really is undetermined and a kernel picking it is not wrong."""
+    value = torch.tensor([[1.0, 0.999, 0.998]]).double()
+    error = torch.tensor([[1e-6, 1e-6, 3e-3]]).double()
+    routing = N.Routing(
+        chosen=torch.tensor([[0]]), scores=B.Bounded(value, error), topk=1
+    )
+    assert routing.undetermined().all()
+
+    # Equal bounds collapse the set comparison back to the adjacent pair.
+    flat = N.Routing(
+        chosen=torch.tensor([[0]]),
+        scores=B.Bounded(value, torch.full_like(value, 1e-6)),
+        topk=1,
+    )
+    assert not flat.undetermined().any()
 
 
 def test_routing_to_every_expert_is_refused_rather_than_indexing_off_the_end():
@@ -571,6 +609,26 @@ def test_a_weighted_sum_counts_a_rounding_for_every_step_it_takes():
     # A pinned tree of 6 is 3 steps deep, so it pays half of the chain's.
     pinned = B.weighted_sum(B.Bounded.exact(values), B.Bounded.exact(weights), depth=3)
     assert torch.allclose(pinned.error, 4 * B.F32_ROUNDOFF * terms)
+
+
+def test_a_weighted_sum_counts_the_terms_it_actually_sums():
+    """The two operands broadcast against each other, so the default depth
+    has to come from the product, not from `values`.
+
+    A value shared across the summed dimension is the case that breaks a
+    count taken on `values`: it has extent 1 there, which would declare
+    depth 0 and drop every add's rounding from the bound."""
+    shared = B.Bounded.exact(torch.ones(1, 4).double())
+    per_expert = B.Bounded.exact(torch.ones(3, 1).double())
+    broadcast = B.weighted_sum(shared, per_expert, dim=-2)
+    spelled_out = B.weighted_sum(
+        B.Bounded.exact(torch.ones(3, 4).double()), per_expert, dim=-2
+    )
+    assert torch.equal(broadcast.value, spelled_out.value)
+    assert torch.equal(broadcast.error, spelled_out.error), (
+        "broadcasting the values must not change the bound: the same three "
+        "terms are summed either way"
+    )
 
 
 def test_a_stored_input_holds_what_the_kernel_was_handed():
