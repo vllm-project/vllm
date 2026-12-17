@@ -2153,17 +2153,16 @@ def make_mxfp4_moe_kernel(
     vllm_config = get_current_vllm_config_or_none()
     if (
         vllm_config is not None
-        and vllm_config.kernel_config.b12x_moe_mxfp4_compressed_scales
+        and vllm_config.kernel_config.b12x_moe_keeps_compressed_scales(mxfp4=True)
         and mxfp4_backend in B12X_BACKENDS
     ):
         if mxfp4_backend_supports_csf_scales(mxfp4_backend, moe_config):
             experts_kwargs["csf_scales"] = True
         else:
             logger.warning_once(
-                "--kernel-config.b12x_moe_mxfp4_compressed_scales is enabled, "
-                "but the selected b12x backend, layer geometry or installed "
-                "package does not support compressed MXFP4 scales. Keeping "
-                "uncompressed scales."
+                "--kernel-config.b12x_moe_compressed_scales is enabled, but "
+                "the selected b12x backend or layer geometry does not support "
+                "compressed MXFP4 scales. Keeping uncompressed scales."
             )
 
     return make_moe_kernel(

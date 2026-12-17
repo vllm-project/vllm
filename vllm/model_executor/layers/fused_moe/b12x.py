@@ -738,14 +738,10 @@ class B12xExperts(mk.FusedMoEExpertsModular):
     @staticmethod
     def supports_mxfp4_csf_scales(moe_config: mk.FusedMoEConfig) -> bool:
         """Whether MXFP4 W4A8 can use CSF without padded scale storage."""
-        fused_moe = get_b12x_fused_moe()
         hidden = moe_config.hidden_dim
         intermediate = moe_config.intermediate_size_per_partition
         return (
-            hasattr(fused_moe, "Mxfp4CsfWeights")
-            and hasattr(fused_moe, "ExecutionCapacity")
-            and get_b12x_preparation() is not None
-            and moe_config.is_act_and_mul
+            moe_config.is_act_and_mul
             and hidden % 256 == 0
             and (
                 intermediate % 128 == 0
