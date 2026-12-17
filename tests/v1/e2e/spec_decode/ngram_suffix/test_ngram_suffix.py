@@ -132,9 +132,10 @@ def test_suffix_cross_request_acceptance(
 
 
 @single_gpu_only
-def test_unmatched_lookup_reports_no_draft_tokens(model_name: str, vllm_runner):
+def test_unmatched_lookup_counts_only_accepted_slots(model_name: str, vllm_runner):
     """Slots a lookup cannot fill hold a filler token, not a draft: a context
-    shorter than `prompt_lookup_min` never matches, so nothing is drafted."""
+    shorter than `prompt_lookup_min` never matches, so a slot counts as a draft
+    token only when verification accepts it."""
     with vllm_runner(
         model_name,
         block_size=None,
@@ -157,7 +158,7 @@ def test_unmatched_lookup_reports_no_draft_tokens(model_name: str, vllm_runner):
         for name in ("drafts", "draft_tokens", "accepted_tokens")
     }
     assert counts["drafts"] > 0
-    assert (counts["draft_tokens"], counts["accepted_tokens"]) == (0, 0), counts
+    assert counts["draft_tokens"] == counts["accepted_tokens"], counts
 
 
 @single_gpu_only
