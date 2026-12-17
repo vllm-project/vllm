@@ -42,6 +42,34 @@ ARGS_REGEX = re.compile(
     re.DOTALL,
 )
 
+_BRACKET_STOP_MARKERS = ("<|message_sep|>", "<|function_call|>")
+_FUNCTION_CALL_MARKER = "function call<|role_sep|>\n"
+_CONTENT_STOP_MARKERS = (*_BRACKET_STOP_MARKERS, _FUNCTION_CALL_MARKER)
+_MIN_INLINE_FUNC_PREFIX_LEN = len("function call")
+
+
+def _longest_trailing_marker_prefix(text: str, at_start: bool) -> int:
+    """Return length of trailing suffix of `text` that could start a stop marker."""
+    hold = 0
+    for marker in _BRACKET_STOP_MARKERS:
+        max_k = min(len(text), len(marker) - 1)
+        for k in range(max_k, 0, -1):
+            if marker.startswith(text[-k:]):
+                hold = max(hold, k)
+                break
+
+    min_k = (
+        1
+        if at_start and _FUNCTION_CALL_MARKER.startswith(text)
+        else _MIN_INLINE_FUNC_PREFIX_LEN
+    )
+    max_k = min(len(text), len(_FUNCTION_CALL_MARKER) - 1)
+    for k in range(max_k, min_k - 1, -1):
+        if _FUNCTION_CALL_MARKER.startswith(text[-k:]):
+            hold = max(hold, k)
+            break
+    return hold
+
 
 class GigaChat3ToolParser(ToolParser):
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
@@ -51,7 +79,18 @@ class GigaChat3ToolParser(ToolParser):
         self.tool_id: str | None = None
         self.prev_tool_call_arr: list[dict] = []
         self.end_content: bool = False
+        self.content_pos: int = 0
         self.streamed_args_for_tool: list[str] = []
+
+    def _record_streamed_args(self, cur_args: str) -> None:
+        self.prev_tool_call_arr[0]["arguments_str"] = cur_args
+        try:
+            self.prev_tool_call_arr[0]["arguments"] = json.loads(cur_args, strict=False)
+        except json.JSONDecodeError:
+            self.prev_tool_call_arr[0]["arguments"] = {}
+        if not self.streamed_args_for_tool:
+            self.streamed_args_for_tool.append("")
+        self.streamed_args_for_tool[0] = cur_args
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -125,24 +164,38 @@ class GigaChat3ToolParser(ToolParser):
         delta_token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> DeltaMessage | None:
-        content = None
+        content: str | None = None
         func_name = None
         cur_args = None
-        m_func = REGEX_FUNCTION_CALL.search(current_text)
-        if not self.tool_started:
-            m_content = REGEX_CONTENT_PATTERN.search(delta_text)
-            if m_content:
-                content = m_content.group(1)
+
+        if not self.end_content:
+            unemitted = current_text[self.content_pos :]
+            stop_positions = [
+                idx
+                for marker in _CONTENT_STOP_MARKERS
+                if (idx := unemitted.find(marker)) != -1
+            ]
+            if stop_positions:
+                stop_idx = min(stop_positions)
+                if stop_idx > 0:
+                    content = unemitted[:stop_idx]
+                    self.content_pos += stop_idx
                 self.end_content = True
             else:
-                if not self.end_content:
-                    content = delta_text
-            if m_func:
-                self.tool_started = True
-            if content:
-                return DeltaMessage(content=content)
+                hold = _longest_trailing_marker_prefix(
+                    unemitted, at_start=(self.content_pos == 0)
+                )
+                emit_len = len(unemitted) - hold
+                if emit_len > 0:
+                    content = unemitted[:emit_len]
+                    self.content_pos += emit_len
+
+        m_func = REGEX_FUNCTION_CALL.search(current_text)
+        if m_func:
+            self.tool_started = True
         if not m_func:
-            return None
+            return DeltaMessage(content=content) if content else None
+
         json_tail = m_func.group(1).strip()
         name_match = NAME_REGEX.search(json_tail)
         if name_match:
@@ -151,7 +204,7 @@ class GigaChat3ToolParser(ToolParser):
         if args_match:
             cur_args = args_match.group(1).strip()
             if cur_args.endswith("</s>"):
-                cur_args = cur_args[: -len("</s>")]
+                cur_args = cur_args[: -len("</s>")].rstrip()
             if cur_args.endswith("}"):  # last '}' end of json
                 try:
                     candidate = cur_args[:-1].strip()
@@ -163,11 +216,16 @@ class GigaChat3ToolParser(ToolParser):
             self.prev_tool_call_arr.append({})
         if not self.tool_name_sent:
             if not func_name:
-                return None
+                return DeltaMessage(content=content) if content else None
             self.tool_name_sent = True
             self.tool_id = make_tool_call_id()
             self.prev_tool_call_arr[0]["name"] = func_name
+            initial_args: str | None = None
+            if cur_args:
+                initial_args = cur_args
+                self._record_streamed_args(cur_args)
             return DeltaMessage(
+                content=content,
                 tool_calls=[
                     DeltaToolCall(
                         index=0,
@@ -175,31 +233,25 @@ class GigaChat3ToolParser(ToolParser):
                         type="function",
                         function=DeltaFunctionCall(
                             name=func_name,
+                            arguments=initial_args,
                         ).model_dump(exclude_none=True),
                     )
                 ],
             )
         if cur_args is None:
-            return None
+            return DeltaMessage(content=content) if content else None
         prev_args = self.prev_tool_call_arr[0].get("arguments_str", "")
         if not prev_args:
             delta_args = cur_args
         elif cur_args.startswith(prev_args):
             delta_args = cur_args[len(prev_args) :]
         else:
-            return None
+            return DeltaMessage(content=content) if content else None
         if not delta_args:
-            return None
-        self.prev_tool_call_arr[0]["arguments_str"] = cur_args
-        try:
-            args_dict = json.loads(cur_args, strict=False)
-            self.prev_tool_call_arr[0]["arguments"] = args_dict
-        except json.JSONDecodeError:
-            self.prev_tool_call_arr[0]["arguments"] = {}
-        if len(self.streamed_args_for_tool) <= 0:
-            self.streamed_args_for_tool.append("")
-        self.streamed_args_for_tool[0] = cur_args
+            return DeltaMessage(content=content) if content else None
+        self._record_streamed_args(cur_args)
         return DeltaMessage(
+            content=content,
             tool_calls=[
                 DeltaToolCall(
                     index=0,
