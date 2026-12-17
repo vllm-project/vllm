@@ -13,11 +13,12 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   sizes (`moe.expert_routing`, up to `ROUTER_MAX_ROWS`), in place of the gate
   linear and vLLM's router, on its own copy of the gate (+4 MiB per layer).
   Needs `moe_experts`, which reads its MXFP8 rows.
-- `moe_fused_ep`: on token-sharded prefill steps (`VLLM_RESIDUAL_SP_MIN_TOKENS`
-  + `kernel_config.amd_kernels.ergo_fused_ep_prefill`), runs `amd_kernels`
-  fused expert-parallel MoE (`moe.relu2_norm_expert_parallel`, BF16 combine)
-  with replicated shared-expert weights (MXFP8 on CDNA4+ or BF16), removing
-  both the TP all-gather and reduce-scatter around the MoE block.
+- `moe_fused_ep`: with `kernel_config.amd_kernels.ergo_fused_ep_prefill`, the
+  MoE of token-sharded steps from 1024 tokens (`ErgoShardingPlan`) as
+  `amd_kernels` fused expert-parallel MoE (`moe.relu2_norm_expert_parallel`,
+  BF16 combine) with replicated shared-expert weights in the shared linears'
+  format, removing both the TP all-gather and reduce-scatter around the MoE
+  block. Declined for the model when the shared expert cannot be replicated.
 - `shared_ffn` / `dense_ffn`: the shared expert's and the layer-0 dense FFN's
   ReLU² MLP shard at decode sizes (`decoder/bf16_relu2_mlp_h8192`), on a copy
   of their weights in the kernel layout, in the linears' own format (BF16 or
@@ -627,14 +628,6 @@ class AkrFusedEp:
 ReplicatedWeight = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
-def _codes(w: ReplicatedWeight) -> torch.Tensor:
-    return w[0] if isinstance(w, tuple) else w
-
-
-def _format_name(w: ReplicatedWeight) -> str:
-    return "MXFP8" if isinstance(w, tuple) else "BF16"
-
-
 def _replicate(
     linear: torch.nn.Module, dim: int, quantize: bool, mx: bool
 ) -> ReplicatedWeight | None:
@@ -713,12 +706,14 @@ class ReplicatedSharedExpert:
         if up is None or down is None:
             return None
         inst = cls(up, down)
-        up_shape, down_shape = (tuple(_codes(w).shape) for w in (up, down))
+        up_shape, down_shape = (
+            tuple((w[0] if isinstance(w, tuple) else w).shape) for w in (up, down)
+        )
         logger.info_once(
             "Ergo moe_fused_ep replicated shared expert: up %s %s, down %s %s",
-            _format_name(up),
+            "MXFP8" if isinstance(up, tuple) else "BF16",
             up_shape,
-            _format_name(down),
+            "MXFP8" if isinstance(down, tuple) else "BF16",
             down_shape,
         )
         warm_key = (up_proj.weight.device.index or 0, up_shape, down_shape)
