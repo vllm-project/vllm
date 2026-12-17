@@ -559,7 +559,6 @@ mod tests {
     /// character and start the next, and at once for a token that is U+FFFD
     /// itself. Each delta lists the tokens anchored in it.
     #[tokio::test]
-    #[serial_test::file_serial(hf_qwen3)]
     async fn streams_real_qwen3_characters_as_they_complete() {
         use crate::backend::hf::{HfTextBackend, ResolvedModelFiles};
         use crate::backend::{GenerationConfigMode, TextBackend as _};
