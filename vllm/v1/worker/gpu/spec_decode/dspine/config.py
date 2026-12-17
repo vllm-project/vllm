@@ -9,3 +9,4 @@ class DSpineSpeculatorConfig(DFlash2SpeculatorConfig):
     )
     # Draft-side watermarking isn't validated for DSpine drafting yet.
     supports_watermarking = False
+    supported_options = frozenset()

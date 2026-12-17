@@ -8,7 +8,7 @@ from typing import TypeVar
 _KernelT = TypeVar("_KernelT", bound=type | Enum)
 
 # Compute capabilities where Humming outranks Marlin.
-_HUMMING_PREFERRED_CAPABILITIES = frozenset({90})
+_HUMMING_PREFERRED_CAPABILITIES = frozenset({90, 110})
 
 
 def prefers_humming(compute_capability: int | None = None) -> bool:
