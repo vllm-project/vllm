@@ -99,6 +99,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
             FlashInferPcieIpcAllReduce,
         )
+        from vllm.distributed.device_communicators.hip_custom_communicator import (
+            HipCustomCommunicator,
+        )
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
         from vllm.distributed.device_communicators.quick_all_reduce import (
             QuickAllReduce,
@@ -123,6 +126,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
+        self.hip_custom_communicator: HipCustomCommunicator | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
@@ -151,6 +155,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.use_flashinfer_allreduce and self.world_size > 1:
             self.fi_ar_comm = FlashInferAllReduce(
                 group=self.cpu_group,
+                device=self.device,
+            )
+
+        if (
+            use_custom_allreduce
+            and register
+            and self.world_size > 1
+            and current_platform.is_rocm()
+            and envs.VLLM_ROCM_USE_HIP_CUSTOM_COMMUNICATOR
+        ):
+            self.hip_custom_communicator = HipCustomCommunicator(
+                cpu_group=self.cpu_group,
+                device_group=self.device_group,
                 device=self.device,
             )
 
@@ -348,6 +365,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "FLASHINFER_PCIE_IPC",
             "FLASHINFER",
             "NCCL_SYMM_MEM",
+            "HIP_CUSTOM_COMMUNICATOR",
             "QUICK_REDUCE",
             "AITER_CUSTOM",
             "CUSTOM",
@@ -386,6 +404,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and nccl_symm_ws_ok
         ):
             enabled_ar_backends.append("NCCL_SYMM_MEM")
+        if (
+            self.hip_custom_communicator is not None
+            and not self.hip_custom_communicator.disabled
+        ):
+            enabled_ar_backends.append("HIP_CUSTOM_COMMUNICATOR")
         if self.qr_comm is not None and not self.qr_comm.disabled:
             enabled_ar_backends.append("QUICK_REDUCE")
         if (
@@ -432,6 +455,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = torch.ops.vllm.all_reduce_symmetric_with_copy(input_)
             if out is not None:
                 return out
+        hip_custom_communicator = self.hip_custom_communicator
+        if (
+            hip_custom_communicator is not None
+            and not hip_custom_communicator.disabled
+            and hip_custom_communicator.should_allreduce(input_)
+        ):
+            return hip_custom_communicator.all_reduce(input_)
         qr_comm = self.qr_comm
         if (
             qr_comm is not None
@@ -931,6 +961,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None
+        if self.hip_custom_communicator is not None:
+            self.hip_custom_communicator.close()
+            self.hip_custom_communicator = None
         if self.ca_comm is not None:
             self.ca_comm = None
         # Under PyTorch's NCCL symmetric-memory backend this buffer is

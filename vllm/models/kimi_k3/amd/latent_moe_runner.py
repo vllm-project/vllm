@@ -27,6 +27,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     _resolve_layer_name,
     get_layer_from_name,
 )
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.online.fp8 import Fp8PtpcOnlineLinearMethod
 from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineLinearMethod
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -106,9 +107,17 @@ class ROCmLatentMoERunner(MoERunner):
         transform = self.routed_output_transform
         assert transform is not None
 
-        latent = tensor_model_parallel_all_reduce(fused_output)
-        if transform.norm is not None:
-            latent = transform.norm(latent)
+        fused_communicator = getattr(transform, "fused_communicator", None)
+        if fused_communicator is not None and isinstance(transform.norm, RMSNorm):
+            # The latent's all-reduce and RMSNorm in one kernel.
+            latent = fused_communicator.all_reduce_add_rms_norm(
+                fused_output, transform.norm.weight, transform.norm.variance_epsilon
+            )
+            assert isinstance(latent, torch.Tensor)
+        else:
+            latent = tensor_model_parallel_all_reduce(fused_output)
+            if transform.norm is not None:
+                latent = transform.norm(latent)
 
         shard_size = self._up_proj_shard_size
         shard_start = get_tensor_model_parallel_rank() * shard_size
