@@ -528,7 +528,7 @@ def compute_mm_encoder_budget(
         )
 
     largest_modality = max(mm_max_toks_per_item, key=lambda m: mm_max_toks_per_item[m])
-    items_per_step = getattr(scheduler_config, "max_encoder_items_per_step", None)
+    items_per_step = scheduler_config.max_encoder_items_per_step
     if items_per_step is not None and max_item_embeds:
         # Sized from the largest item the server accepts (a processed dummy at
         # the server's media limits), not from the processor's declared maximum.
