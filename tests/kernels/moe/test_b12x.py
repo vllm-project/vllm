@@ -1664,14 +1664,17 @@ def test_b12x_compressed_csf_scales_match_decoded_scales(
 
 
 @pytest.mark.skipif(not _has_b12x_moe(), reason="requires b12x MoE on SM120")
+@pytest.mark.parametrize("intermediate_size", [192, 256])
 @torch.inference_mode()
-def test_b12x_mxfp4_w4a8_compact_n64_runs(workspace_init) -> None:
-    # An intermediate size of 192 is 64 modulo 128, so b12x repacks the weights
-    # to compact N64 and must execute them through the prepared native path.
+def test_b12x_mxfp4_w4a8_prepared_runs(workspace_init, intermediate_size) -> None:
+    # W4A8 MXFP4 runs through the prepared native path. b12x repacks 192, which
+    # is 64 modulo 128, to compact N64 weights; 256 keeps full N128 tiles.
     with set_current_vllm_config(
         VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=1))
     ):
-        case = _make_b12x_moe_case("mxfp4", "mxfp8", intermediate_size=192)
+        case = _make_b12x_moe_case(
+            "mxfp4", "mxfp8", intermediate_size=intermediate_size
+        )
         reference = torch_moe(
             case.hidden_states,
             case.w1_ref,

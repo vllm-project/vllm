@@ -484,16 +484,10 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             )
             return fused_moe.prepare_weights(plan=csf_plan, weights=weights)._impl
 
-        # W4A8 MXFP4 with an intermediate size of 64 modulo 128 is repacked to
-        # compact N64 weights. Their micro plans need the launchers of the
-        # prepared API, which the legacy plan/bind path cannot build.
-        compact_n64 = (
-            quant_mode == "w4a8_mx"
-            and hasattr(fused_moe, "ExecutionCapacity")
-            and get_b12x_preparation() is not None
-            and intermediate_size % 128 == 64
-        )
-        if compact_n64:
+        # W4A8 MXFP4 runs through the prepared API. FlashInfer repacks some
+        # sizes to compact N64 weights, and only that API builds the launchers
+        # of their micro plans.
+        if quant_mode == "w4a8_mx":
             limit, alpha, beta = self._swiglu_params(activation)
             prepared_plan = fused_moe.plan_weights(
                 source=fused_moe.PackedSource(
@@ -616,6 +610,8 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         )
         prepared = self._reuse_prepared_storage(layer, prepared)
         if self._native_experts is not None:
+            # Plan every layer before warmup, which compiles only one layer per
+            # shape, so that CUDA graph capture finds all plans.
             self._plan(
                 tokens=1,
                 topk=self.moe_config.experts_per_token,
