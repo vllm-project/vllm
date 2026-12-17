@@ -60,15 +60,14 @@ def test_request_template_is_rejected_by_default(server):
     assert "--trust-request-chat-template" in response.json()["error"]["message"]
 
 
-@pytest.mark.parametrize("enable_thinking", [False, None, "auto"])
-def test_choice_decision(server, enable_thinking):
+def test_choice_decision(server):
     response = post(
         server,
         {
             "model": MODEL_NAME,
             "state": {"team": "billing", "language": "French"},
             "questions": COPY,
-            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+            "chat_template_kwargs": {"enable_thinking": False},
         },
     )
     assert response.status_code == 200, response.text

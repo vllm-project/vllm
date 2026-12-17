@@ -239,6 +239,16 @@ class TestValidateChatTemplateUntrusted:
             _call_validate_chat_template(renderer, "template.jinja", None)
 
 
+class TestValidateChatTemplateEnableThinking:
+    """Only booleans and None are valid, even without a custom template."""
+
+    @pytest.mark.parametrize("value", [0, "false"])
+    def test_non_boolean_value_raises(self, make_renderer, value) -> None:
+        renderer = make_renderer()
+        with pytest.raises(VLLMValidationError, match="enable_thinking"):
+            _call_validate_chat_template(renderer, None, {"enable_thinking": value})
+
+
 class TestValidateChatTemplateOverrideConfig:
     """An explicit `template_config` wins over `self.chat_template_config`."""
 
@@ -489,9 +499,7 @@ class TestResolveChatParamsTemplateKwargs:
         renderer = make_renderer()
         resolved = _call_resolve(
             renderer,
-            _make_chat_params(
-                chat_template_kwargs={"mode": value, "enable_thinking": value}
-            ),
+            _make_chat_params(chat_template_kwargs={"mode": value}),
         )
         assert resolved.chat_template_kwargs == {}
 

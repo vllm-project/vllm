@@ -163,10 +163,7 @@ async def test_reads_match_qev_byte_for_byte(tokenizer):
     # The Qwen3.5 base model takes images, but read() renders none.
     assert strategy.modalities == frozenset()
     request = StructuredDecisionRequest(
-        state=PROBE_STATE,
-        questions=PROBE_QUESTIONS,
-        cache_salt="salt",
-        chat_template_kwargs={"enable_thinking": "auto"},
+        state=PROBE_STATE, questions=PROBE_QUESTIONS, cache_salt="salt"
     )
     questions, reads = await read(strategy, request)
 

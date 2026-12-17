@@ -2133,9 +2133,8 @@ async def test_knowline_trusted_request_template(
         state="short",
         questions={"q": {"type": "noul"}},
         chat_template_kwargs={
-            "enable_thinking": "auto",
             "chat_template": "{{ 'MARKER-' ~ (6 * 7) ~ '-EVAL' }}"
-            + knowline_tokenizer.chat_template,
+            + knowline_tokenizer.chat_template
         },
     )
     response = await serving(engine, knowline_reader).create_decision(request)
@@ -2513,7 +2512,6 @@ async def test_nemotron_reads_the_checkpoint_prompt_on_both_apis(nemotron):
                 model="Qwen/Qwen3-0.6B",
                 state=state,
                 questions={name: NEMOTRON_QUESTIONS[name] for name in names},
-                chat_template_kwargs={"enable_thinking": "auto"},
             ),
             raw_request,
         )

@@ -134,7 +134,7 @@ class QuestionRead:
 
 
 def _read_template_kwargs(kwargs: dict[str, Any] | None) -> dict[str, Any]:
-    if filter_unset_kwargs(kwargs).get("enable_thinking"):
+    if filter_unset_kwargs(kwargs, unset_values=(None,)).get("enable_thinking"):
         raise StructuredDecisionError(
             "a read is the reply's first token, so thinking must be off"
         )

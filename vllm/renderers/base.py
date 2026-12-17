@@ -671,8 +671,15 @@ class BaseRenderer(ABC, Generic[_T]):
         *,
         template_config: "ChatTemplateConfig | None" = None,
     ) -> None:
-        """Enforce the configured trust policy for request-supplied templates."""
+        """Validate request template options and enforce the template trust policy."""
         from .chat_utils.chat_template import has_request_chat_template
+
+        enable_thinking = (chat_template_kwargs or {}).get("enable_thinking")
+        if enable_thinking is not None and not isinstance(enable_thinking, bool):
+            raise VLLMValidationError(
+                "enable_thinking must be a boolean or null",
+                parameter="chat_template_kwargs.enable_thinking",
+            )
 
         if not has_request_chat_template(request_chat_template, chat_template_kwargs):
             return
