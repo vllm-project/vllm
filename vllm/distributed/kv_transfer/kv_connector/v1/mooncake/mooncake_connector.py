@@ -29,10 +29,12 @@ from numpy.typing import NDArray
 from vllm import envs
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
+from vllm.config.utils import hash_factors
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
     TransferTopology,
     get_current_attn_backends,
+    revision_compat_factor,
     sliding_window_transfer_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -1052,6 +1054,8 @@ class MooncakeXferMetadata(
     # Per-request token counts assigned to this connector by D's scheduler.
     # Independent of layout caching; zero means a release-only notification.
     req_num_external_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
+    # Empty means the peer does not send it; see compute_mooncake_compat_hash.
+    compat_hash: str = ""
 
     @property
     def worker_key(self) -> WorkerKey:
@@ -2634,6 +2638,7 @@ class MooncakeConnectorWorker:
         self.block_size = vllm_config.cache_config.block_size
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
+        self.compat_hash = compute_mooncake_compat_hash(vllm_config)
         self.kv_cache_config = kv_cache_config
         self.use_mla = self.model_config.use_mla
         # Filled in by `register_kv_caches` from `KVCacheViews.kernel_block_sizes`.
@@ -2970,6 +2975,13 @@ class MooncakeConnectorWorker:
     ):
         if meta.protocol_version != int(self._layerwise):
             raise ValueError("Mooncake peers must use the same transfer_mode")
+        if err := self.compat_hash_mismatch(meta):
+            logger.error(err)
+            response = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.ERROR, err_msg=err
+            )
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+            return
         if (
             self._layerwise
             and meta.requires_draft_context_kv
@@ -4741,6 +4753,17 @@ class MooncakeConnectorWorker:
                 meta.cache_specs = self._cache_specs
         return meta
 
+    def compat_hash_mismatch(self, meta: MooncakeXferMetadata) -> str | None:
+        """Describe why the peer's KV is not interchangeable, if it is not."""
+        if not meta.compat_hash or meta.compat_hash == self.compat_hash:
+            return None
+        return (
+            f"Mooncake compatibility hash mismatch with {meta.remote_hostname}:"
+            f"{meta.remote_port}: local {self.compat_hash}, remote "
+            f"{meta.compat_hash}. Prefill and decode must serve the same model, "
+            "pinned revision, dtype and KV cache dtype."
+        )
+
     def _build_xfer_metadata(
         self,
         req_blocks: dict[ReqId, tuple[TransferId, list[list[int]]]],
@@ -4767,6 +4790,7 @@ class MooncakeConnectorWorker:
                 else False
             ),
             read_lease_timeout_s=read_lease_timeout_s,
+            compat_hash=self.compat_hash,
         )
         if include_regions:
             meta.kv_caches_base_addr = self.kv_caches_base_addr
@@ -5651,6 +5675,19 @@ def _normalize_paired_block_order(
         src_ids[start : stop + 1] = src_ids[start : stop + 1][::-1]
         dst_ids[start : stop + 1] = dst_ids[start : stop + 1][::-1]
     return src_ids, dst_ids
+
+
+def compute_mooncake_compat_hash(vllm_config: VllmConfig) -> str:
+    """Hash what makes KV interchangeable beyond the layout the handshake checks."""
+    model_config = vllm_config.model_config
+    return hash_factors(
+        {
+            "model": model_config.model,
+            "revision": revision_compat_factor(model_config.revision),
+            "dtype": str(model_config.dtype),
+            "cache_dtype": str(vllm_config.cache_config.cache_dtype),
+        }
+    )
 
 
 def get_mooncake_side_channel_port(vllm_config: VllmConfig) -> int:
