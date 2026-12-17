@@ -3,6 +3,7 @@
 
 import gc
 import sys
+from array import array
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
@@ -184,17 +185,20 @@ class _WarmupBlockIds:
         num_blocks = 1 + num_reqs * self._blocks_per_pool(block_counts)[0]
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
 
-    def alloc(self, block_counts: Sequence[int]) -> tuple[list[int], ...]:
+    def alloc(self, block_counts: Sequence[int]) -> "tuple[array[int], ...]":
         block_ids = []
         for pool_id, num_blocks in zip(self._pool_ids, block_counts):
             num_usable = self._capacities[pool_id] - 1
             start = self._num_allocated[pool_id]
             self._num_allocated[pool_id] += num_blocks
             block_ids.append(
-                [
-                    1 + i % num_usable if num_usable else 0
-                    for i in range(start, start + num_blocks)
-                ]
+                array(
+                    "i",
+                    [
+                        1 + i % num_usable if num_usable else 0
+                        for i in range(start, start + num_blocks)
+                    ],
+                )
             )
         return tuple(block_ids)
 
@@ -379,7 +383,7 @@ def run_mixed_prefill_decode_warmup(
             mm_features=[],
             sampling_params=sampling_params,
             pooling_params=None,
-            block_ids=blocks.alloc(decode_prefill_block_counts),
+            packed_block_ids=blocks.alloc(decode_prefill_block_counts),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=decode_token_ids,
@@ -396,7 +400,7 @@ def run_mixed_prefill_decode_warmup(
     cached_decode_req.num_computed_tokens = [decode_prompt_len]
     cached_decode_req.num_output_tokens = [1]
     cached_decode_req.new_block_ids = [
-        decode_new_blocks if any(decode_block_deltas) else None
+        tuple(map(list, decode_new_blocks)) if any(decode_block_deltas) else None
     ]
 
     mixed_output = SchedulerOutput.make_empty()
@@ -430,7 +434,7 @@ def run_mixed_prefill_decode_warmup(
                 mm_features=[],
                 sampling_params=prefill_sampling_params,
                 pooling_params=None,
-                block_ids=blocks.alloc(block_counts),
+                packed_block_ids=blocks.alloc(block_counts),
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=prefill_token_ids,
@@ -507,7 +511,7 @@ def run_context_prefill_warmup(
             mm_features=[],
             sampling_params=sampling_params,
             pooling_params=None,
-            block_ids=blocks.alloc(block_counts),
+            packed_block_ids=blocks.alloc(block_counts),
             num_computed_tokens=context_len,
             lora_request=None,
             prefill_token_ids=token_ids,
@@ -758,7 +762,7 @@ def _warmup_kernels(
                 pooling_params,
                 mm_features=warmup_mm_features,
             ),
-            block_ids=blocks.alloc(prefill_block_counts),
+            packed_block_ids=blocks.alloc(prefill_block_counts),
             prefill_token_ids=prompt_token_ids,
         )
         for i in range(num_reqs)
@@ -816,7 +820,7 @@ def _warmup_kernels(
                     for spec, held in zip(kv_cache_groups, req_blocks[i])
                 ]
                 cached_req_data.new_block_ids.append(
-                    blocks.alloc(deltas) if any(deltas) else None
+                    tuple(map(list, blocks.alloc(deltas))) if any(deltas) else None
                 )
                 req_blocks[i] = [
                     held + delta for held, delta in zip(req_blocks[i], deltas)
