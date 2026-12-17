@@ -67,6 +67,45 @@ class _RequestCacheAccess:
     counted_keys: set[OffloadKey] = field(default_factory=set)
 
 
+def store_order(
+    keys: Iterable[OffloadKey], req_context: ReqContext
+) -> dict[OffloadKey, tuple[float, int]]:
+    """The order in which a partial store keeps offered keys: token position,
+    then offer order. Each group is retried from its first key that is cut."""
+    return {
+        key: (
+            math.inf
+            if (position := req_context.get_offload_key_position(key)) is None
+            else position,
+            offer_idx,
+        )
+        for offer_idx, key in enumerate(keys)
+    }
+
+
+def keys_from_group_cuts(
+    keys: Iterable[OffloadKey],
+    cut_keys: Iterable[OffloadKey],
+    order: Mapping[OffloadKey, tuple[float, int]],
+) -> list[OffloadKey]:
+    """The offered keys at or after their group's first cut key in `order`.
+
+    A partial store retries each group from its first key that is cut, as the
+    connector offers all of the group's keys from there on again.
+    """
+    cuts: dict[int, tuple[float, int]] = {}
+    for key in cut_keys:
+        group_idx = get_offload_group_idx(key)
+        if group_idx not in cuts or order[key] < cuts[group_idx]:
+            cuts[group_idx] = order[key]
+    return [
+        key
+        for key in keys
+        if (cut := cuts.get(get_offload_group_idx(key))) is not None
+        and order[key] >= cut
+    ]
+
+
 class CPUOffloadingManager(OffloadingManager):
     """An OffloadingManager with a pluggable CachePolicy, resolved by name via
     CachePolicyFactory (built in: "lru", "arc"; external policies can either
@@ -128,6 +167,43 @@ class CPUOffloadingManager(OffloadingManager):
         )
 
     # --- chunk pool ---
+
+    def num_chunks_short(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        drain: bool = False,
+    ) -> int:
+        """How many more chunks than there is room for an offer of `keys` adds.
+
+        Read-only; ignores store admission, so it can only overestimate.
+        """
+        num_new = sum(1 for key in keys if self._policy.get(key) is None)
+        if not num_new:
+            return 0
+        protected = self._store_protected_keys(keys, req_context, drain)
+        return max(0, num_new - self._store_room(protected))
+
+    def _store_protected_keys(
+        self, keys: Collection[OffloadKey], req_context: ReqContext, drain: bool
+    ) -> set[OffloadKey]:
+        """Chunks a store does not evict. Offered chunks must stay in the cache,
+        and a drain extends the request's stored prefix, so evicting that
+        prefix would make the stored suffix unreachable."""
+        protected = set(keys)
+        state = self._request_accesses.get(req_context.req_id)
+        if drain and state is not None:
+            protected |= state.inserted_keys
+        return protected
+
+    def _store_room(self, protected: set[OffloadKey]) -> int:
+        """Chunks a store can take; protected chunks are not evicted for it."""
+        return (
+            self._get_num_free_chunks()
+            + self._num_evictable_cache_chunks
+            - sum(1 for key in protected if self.is_evictable(key))
+        )
 
     def _get_num_free_chunks(self) -> int:
         return len(self._free_list) + self._num_chunks - self._num_allocated_chunks
@@ -484,46 +560,18 @@ class CPUOffloadingManager(OffloadingManager):
                 evicted_keys=[],
             )
 
-        # Chunks from the original input are excluded from eviction candidates:
-        # a chunk that was already stored must remain in the cache after this call.
-        protected = set(keys)
-        if drain:
-            # A drain extends the request's stored prefix; evicting that
-            # prefix would make the stored suffix unreachable.
-            protected |= state.inserted_keys
+        protected = self._store_protected_keys(keys, req_context, drain)
 
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
-            # Protected chunks are not evicted, so they are not room for the offer.
-            num_storable_keys = (
-                self._get_num_free_chunks()
-                + self._num_evictable_cache_chunks
-                - sum(1 for key in protected if self.is_evictable(key))
-            )
+            num_storable_keys = self._store_room(protected)
             if len(keys_to_store) > num_storable_keys:
                 # Store the lowest positions, so that the groups stay aligned.
-                order = {
-                    key: (
-                        math.inf
-                        if (position := req_context.get_offload_key_position(key))
-                        is None
-                        else position,
-                        offer_idx,
-                    )
-                    for offer_idx, key in enumerate(keys)
-                }
+                order = store_order(keys, req_context)
                 keys_by_position = sorted(keys_to_store, key=order.__getitem__)
-                # Retry each group from its first key that does not fit, resident
-                # keys included, as the connector offers all of them again.
-                group_cuts: dict[int, tuple[float, int]] = {}
-                for key in keys_by_position[num_storable_keys:]:
-                    group_cuts.setdefault(get_offload_group_idx(key), order[key])
-                keys_to_retry = [
-                    key
-                    for key in keys
-                    if (cut := group_cuts.get(get_offload_group_idx(key))) is not None
-                    and order[key] >= cut
-                ]
+                keys_to_retry = keys_from_group_cuts(
+                    keys, keys_by_position[num_storable_keys:], order
+                )
                 retried_keys = set(keys_to_retry)
                 keys_to_store = [k for k in keys_to_store if k not in retried_keys]
                 if not keys_to_store:
