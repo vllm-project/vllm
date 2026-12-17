@@ -2174,9 +2174,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT": lambda: int(
         os.getenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "480")
     ),
-    # Timeout (in seconds) for unclaimed Mooncake transfer placeholders.
-    # Limits how long a sender task waits for a transfer ID that was never
-    # registered on the P side (e.g. request rejected before engine admission).
+    # Seconds to wait for an unclaimed MooncakeConnector request-mode transfer.
     "VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT": lambda: int(
         os.getenv("VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT", "60")
     ),
@@ -2724,6 +2722,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_POOLING_PREPROCESSING_TIMEOUT_S",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
+        "VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         "VLLM_IMAGE_FETCH_TIMEOUT",
         "VLLM_VIDEO_FETCH_TIMEOUT",

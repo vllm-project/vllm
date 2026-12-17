@@ -29,9 +29,11 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
-from vllm import envs
+from vllm import SamplingParams, envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import CUDAGraphMode, KVTransferConfig, set_current_vllm_config
+from vllm.distributed.kv_transfer import get_kv_transfer_group
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     kv_connector_may_load_foreign_kv,
 )
@@ -86,6 +88,7 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
 )
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
@@ -2046,7 +2049,8 @@ async def test_kv_consumuer(monkeypatch, pcp_size, pcp_rank):
 
 
 @pytest.mark.asyncio
-async def test_worker_get_finished_timeout(monkeypatch):
+@pytest.mark.parametrize("producer_id", ["p-req-expired", ""])
+async def test_worker_get_finished_timeout(request, producer_id):
     """Tests the cleanup mechanism for requests."""
     vllm_config = _make_worker_vllm_config("kv_producer")
     with set_current_vllm_config(vllm_config), patch_worker_dependencies():
@@ -2057,10 +2061,11 @@ async def test_worker_get_finished_timeout(monkeypatch):
         )
         prefill_worker = prefill_connector.connector_worker
         assert prefill_worker is not None
+        request.addfinalizer(prefill_worker.shutdown)
 
         # Add an expired request (expire_time is in the past).
         prefill_worker.reqs_need_send["tx-expired"] = SendBlockMeta(
-            p_req_id="p-req-expired",
+            p_req_id=producer_id,
             transfer_id="tx-expired",
             local_block_ids=[[1, 2]],
             ready=MagicMock(),
@@ -2079,7 +2084,7 @@ async def test_worker_get_finished_timeout(monkeypatch):
         prefill_worker._expire_sends()
         finished_reqs = prefill_worker.get_transfer_results().finished_sending
 
-        assert "p-req-expired" in finished_reqs
+        assert producer_id in finished_reqs
         assert "p-req-active" not in finished_reqs
         assert "tx-expired" not in prefill_worker.reqs_need_send
         assert "tx-active" in prefill_worker.reqs_need_send
@@ -3769,65 +3774,332 @@ def test_sleep_unregisters_and_restores_kv_caches():
         reg.assert_called_once_with([raw.data_ptr()], [raw.nbytes])
 
 
-@pytest.mark.asyncio
-async def test_send_kv_to_decode_orphan_timeout_and_cleanup(monkeypatch):
-    """An unclaimed transfer must not occupy a sender until the abort timeout."""
-    monkeypatch.setitem(vars(envs), "VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT", 0)
-    config, caches = _single_layer_cache()
-    with mooncake_register_worker(config, kv_role="kv_producer") as (worker, _):
+@contextlib.asynccontextmanager
+async def _pending_mooncake_pull(
+    monkeypatch, *, sibling=None, request_id="d", second_orphan=False
+):
+    """Start a pull and let the test trigger the registration deadline."""
+    monkeypatch.setitem(vars(envs), "VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT", 30)
+    config = _make_worker_vllm_config(
+        "kv_producer", {"num_workers": 1, "kv_lease_duration": 300}
+    )
+    waiting: asyncio.Queue[asyncio.Timeout] = asyncio.Queue()
+    expired: asyncio.Queue[None] = asyncio.Queue()
+    real_timeout = asyncio.timeout
+
+    @contextlib.asynccontextmanager
+    async def registration_timeout(delay):
+        assert delay == 30
         try:
-            worker.register_kv_caches(caches)
-            meta = _xfer_meta(
-                worker.registered_regions,
-                {"d": ("orphan", [[1]])},
-            )
-            sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
-            await asyncio.wait_for(worker.send_kv_to_decode(b"decoder", sock, meta), 2)
-            _, payload = sock.send_multipart.call_args.args[0]
-            response = worker._xfer_resp_decoder.decode(payload)
-            assert response.status == MooncakeXferResponseStatus.FINISH
-            assert response.err_reqs == ["d"]
-            assert response.err_msg and "Timeout" in response.err_msg
-            assert "orphan" not in worker.reqs_need_send
-            assert worker.get_finished()[0] is None
+            async with real_timeout(None) as deadline:
+                waiting.put_nowait(deadline)
+                yield
         finally:
-            worker.shutdown()
+            expired.put_nowait(None)
 
+    async def expire():
+        now = asyncio.get_running_loop().time()
+        for deadline in deadlines:
+            deadline.reschedule(now)
+        for _ in deadlines:
+            await expired.get()
 
-@pytest.mark.asyncio
-async def test_claimed_placeholder_uses_full_timeout():
-    """Only unclaimed transfers expire before the normal handoff deadline."""
-    config = _make_test_kv_cache_config()
-    with mooncake_register_worker(config, kv_role="kv_producer") as (worker, _):
-        try:
-            now = time.perf_counter()
-            for tid, expiry in (
-                ("orphan", now - 1),
-                ("active", now + 60),
-                ("claimed", now - 1),
-            ):
-                worker.reqs_need_send[tid] = SendBlockMeta(
-                    p_req_id="",
-                    transfer_id=tid,
-                    local_block_ids=[],
-                    ready=asyncio.Event(),
-                    expire_time=expiry,
-                )
+    with set_current_vllm_config(config), patch_worker_dependencies():
+        worker = _single_layer_worker(config)
+        requests = {request_id: ("pending", [[1]])}
+        if second_orphan:
+            requests["d2"] = ("pending2", [[3]])
+        if sibling:
             meta = MooncakeConnectorMetadata()
-            meta.reqs_to_send = {"p": ("claimed", [])}
+            meta.reqs_to_send = {
+                f"p-{sibling}": (sibling, [[2]] if sibling == "ready" else [])
+            }
             await worker.record_send_reqs(meta)
-            worker._expire_sends()
-            assert set(worker.reqs_need_send) == {"active", "claimed"}
-            assert worker.get_finished()[0] is None
-            meta.reqs_to_send = {"p": ("claimed", [[1]])}
-            await worker.record_send_reqs(meta)
-            claimed = worker.reqs_need_send["claimed"]
-            assert claimed.expire_time >= now + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
-            claimed.expire_time = now - 1
-            worker._expire_sends()
-            assert worker.get_finished()[0] == {"p"}
+            requests[f"d-{sibling}"] = (sibling, [[2]])
+        pull = _xfer_meta(worker.registered_regions, requests)
+        replies: asyncio.Queue[MooncakeXferResponse] = asyncio.Queue()
+
+        async def send(frames):
+            replies.put_nowait(worker._xfer_resp_decoder.decode(frames[1]))
+
+        sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=send)
+        try:
+            async with asyncio.timeout(5):
+                with (
+                    patch.object(worker, "sender_loop", asyncio.get_running_loop()),
+                    patch.object(asyncio, "timeout", registration_timeout),
+                ):
+                    task = asyncio.create_task(
+                        worker.send_kv_to_decode(b"d", sock, pull)
+                    )
+                    try:
+                        with patch.object(
+                            time, "perf_counter", return_value=time.perf_counter()
+                        ):
+                            deadlines = [await waiting.get()]
+                            if second_orphan:
+                                deadlines.append(await waiting.get())
+                        yield worker, expire, replies
+                        await task
+                    finally:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
         finally:
             worker.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sibling", [None, "ready"])
+async def test_send_kv_to_decode_orphan_timeout_and_cleanup(monkeypatch, sibling):
+    """Simultaneous timeouts share one reply even with a blocked ready transfer."""
+    async with _pending_mooncake_pull(
+        monkeypatch, sibling=sibling, second_orphan=True
+    ) as (
+        worker,
+        expire,
+        replies,
+    ):
+        pending = worker.reqs_need_send["pending"]
+        before = pending.expire_time
+        worker._renew_kv_leases(["pending"])
+        assert pending.expire_time == before
+
+        async with worker._sender_transfer_semaphore:
+            if sibling:
+                while not worker._sender_transfer_semaphore._waiters:
+                    await asyncio.sleep(0)
+            await expire()
+            response = await replies.get()
+            assert sorted(response.err_reqs or []) == ["d", "d2"]
+            assert response.err_msg and "Timeout" in response.err_msg
+            assert "pending" not in worker.reqs_need_send
+            assert "pending2" not in worker.reqs_need_send
+            assert worker.get_finished()[0] is None
+        if sibling:
+            assert response.status == MooncakeXferResponseStatus.CONTINUE
+            response = await replies.get()
+            assert response.ok_reqs == ["d-ready"]
+            assert worker.get_finished()[0] == {"p-ready"}
+        assert response.status == MooncakeXferResponseStatus.FINISH
+
+
+@pytest.mark.asyncio
+async def test_orphan_timeout_preserves_sibling_deadline(monkeypatch):
+    """Finishing an orphan must not restart a queued sibling's ready wait."""
+    now = time.perf_counter()
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    async with _pending_mooncake_pull(monkeypatch, sibling="queued") as (
+        _,
+        expire,
+        replies,
+    ):
+        now += envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+        await expire()
+        assert (await replies.get()).err_reqs == ["d"]
+        response = await replies.get()
+        assert response.status == MooncakeXferResponseStatus.FINISH
+        assert response.err_reqs == ["d-queued"]
+        assert response.err_msg == "Timeout waiting for P side ready."
+
+
+@pytest.mark.asyncio
+async def test_orphan_timeout_fails_decode_and_frees_blocks(monkeypatch):
+    """An unregistered prefill fails the pending load under the fail policy."""
+    config = _make_worker_vllm_config("kv_consumer")
+    scheduler = create_scheduler(config)
+    request = _remote_prefill_request(1, scheduler.block_size)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["transfer_id"] = "pending"
+    pool = scheduler.kv_cache_manager.block_pool
+    free = pool.get_num_free_blocks()
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert pool.get_num_free_blocks() < free
+    metadata = output.kv_connector_metadata
+    assert isinstance(metadata, MooncakeConnectorMetadata)
+    async with _pending_mooncake_pull(monkeypatch, request_id=request.request_id) as (
+        _,
+        expire,
+        replies,
+    ):
+        await expire()
+        response = await replies.get()
+    with mooncake_register_worker(_make_test_kv_cache_config(), vllm_config=config) as (
+        worker,
+        _,
+    ):
+        try:
+            worker.process_pulling_result(
+                response, metadata.reqs_to_recv["my-engine-id"]
+            )
+            results = worker.get_transfer_results()
+            scheduler.update_from_output(
+                output,
+                create_model_runner_output(
+                    [],
+                    finished_recving=results.finished_recving,
+                    failed_recving=results.failed_recving,
+                    invalid_block_ids=worker.get_block_ids_with_load_errors(),
+                ),
+            )
+        finally:
+            worker.shutdown()
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert pool.get_num_free_blocks() == free
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late,producer_id", [(False, "p"), (False, ""), (True, "p")])
+async def test_claimed_placeholder_uses_full_timeout(monkeypatch, late, producer_id):
+    """A timely admission keeps the pull alive while prefill is queued."""
+    monkeypatch.setitem(
+        KVConnectorFactory._registry, "MooncakeAlias", lambda: MooncakeConnector
+    )
+    config = create_vllm_config(kv_connector="MooncakeAlias", kv_role="kv_producer")
+    # Exercise registration through request_finished even on CUDA.
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.enable_kv_checksum = True
+    scheduler = create_scheduler(config)
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    request = create_request(do_remote_decode=True)
+    request.request_id = producer_id
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["transfer_id"] = "pending"
+    async with _pending_mooncake_pull(monkeypatch) as (worker, expire, replies):
+        scheduler.add_request(request)
+        deadline = worker.reqs_need_send["pending"].expire_time
+        now = deadline + 1 if late else deadline - 1
+        monkeypatch.setattr(time, "perf_counter", lambda: now)
+        await worker.record_send_reqs(scheduler.schedule().kv_connector_metadata)
+        await expire()
+        now = deadline + 1
+        worker._expire_sends()
+        assert worker.get_finished()[0] is None
+        scheduler.set_pause_state(PauseState.UNPAUSED)
+        scheduler.update_from_output(
+            scheduler.schedule(), create_model_runner_output([request])
+        )
+        await worker.record_send_reqs(scheduler.schedule().kv_connector_metadata)
+        response = await replies.get()
+        assert response.status == MooncakeXferResponseStatus.FINISH
+        if late:
+            assert response.err_reqs == ["d"]
+            assert worker.reqs_need_send["pending"].ready.is_set()
+        else:
+            assert response.ok_reqs == ["d"]
+            assert worker.get_finished()[0] == {request.request_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,flush",
+    [
+        (RequestStatus.FINISHED_ABORTED, False),
+        (RequestStatus.FINISHED_ABORTED, True),
+        (RequestStatus.FINISHED_LENGTH_CAPPED, True),
+    ],
+)
+async def test_queued_prefill_without_blocks_releases_registration(
+    monkeypatch, status, flush
+):
+    """A paused scheduler flushes metadata once and cancellation wakes the pull."""
+    scheduler = create_scheduler(_make_worker_vllm_config("kv_producer"))
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    request = create_request(do_remote_decode=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["transfer_id"] = "pending"
+    async with _pending_mooncake_pull(monkeypatch) as (worker, expire, replies):
+        scheduler.add_request(request)
+        if flush:
+            assert scheduler.has_requests()
+            await worker.record_send_reqs(scheduler.schedule().kv_connector_metadata)
+            assert not scheduler.has_requests()
+            assert worker.reqs_need_send["pending"].p_req_id == request.request_id
+            await expire()
+        scheduler.finish_requests(request.request_id, status)
+        await worker.record_send_reqs(scheduler.schedule().kv_connector_metadata)
+        assert not scheduler.has_requests()
+        response = await replies.get()
+        assert response.status == MooncakeXferResponseStatus.FINISH
+        assert response.err_reqs == ["d"]
+        assert "pending" not in worker.reqs_need_send
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_orphan_timeout_dual_role_registration(scheduled):
+    """Keep the outgoing handoff registered while waiting for an upstream KV load."""
+    scheduler = create_scheduler(_make_worker_vllm_config("kv_both"))
+    request = _remote_prefill_request(1, scheduler.block_size)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["do_remote_decode"] = True
+    scheduler.add_request(request)
+    admission = scheduler.schedule().kv_connector_metadata if scheduled else None
+    if scheduled:
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    cancellation = scheduler.schedule().kv_connector_metadata
+    assert isinstance(cancellation, MooncakeConnectorMetadata)
+    meta = admission or cancellation
+    assert isinstance(meta, MooncakeConnectorMetadata)
+    assert meta.reqs_to_send[request.request_id] == ("xfer-1", [])
+    received = meta.reqs_to_recv["my-engine-id"][request.request_id]
+    assert received.transfer_id == "xfer-1"
+    assert bool(received.local_block_ids) == scheduled
+    assert cancellation.reqs_not_processed == {"xfer-1"}
+
+
+def test_orphan_timeout_allows_subsequent_generation(
+    vllm_runner, bootstrap_server, monkeypatch, caplog_vllm
+):
+    """A missing loopback prefill fails only its generation request."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
+    monkeypatch.setenv("VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT", "1")
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "10")
+    monkeypatch.setattr(
+        mooncake_connector, "_load_transfer_engine", lambda: FakeMooncakeWrapper
+    )
+    address = f"127.0.0.1:{bootstrap_server.port}"
+    config = KVTransferConfig(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_both",
+        kv_load_failure_policy="fail",
+        kv_connector_extra_config={"bootstrap_server_address": address},
+    )
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=1,
+        extra_args={
+            "kv_transfer_params": {
+                "do_remote_prefill": True,
+                "remote_engine_id": config.engine_id,
+                "remote_bootstrap_addr": f"http://{address}",
+                "transfer_id": "unregistered",
+            }
+        },
+    )
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        kv_transfer_config=config,
+        enforce_eager=True,
+        max_model_len=256,
+        gpu_memory_utilization=0.3,
+        kv_cache_memory_bytes=128 * 1024 * 1024,
+    ) as runner:
+        connector = get_kv_transfer_group()
+        assert isinstance(connector, MooncakeConnector)
+        assert connector.connector_worker is not None
+        try:
+            (failed,) = runner.llm.generate("Hello " * 64, params, use_tqdm=False)
+            assert failed.outputs[0].finish_reason == "error"
+            (local,) = runner.llm.generate(
+                "Hello", SamplingParams(temperature=0, max_tokens=1), use_tqdm=False
+            )
+            assert len(local.outputs[0].token_ids) == 1
+        finally:
+            connector.connector_worker.shutdown()
+        assert "Timeout waiting for P side registration." in caplog_vllm.text
 
 
 @pytest.mark.asyncio
@@ -4033,6 +4305,7 @@ def test_config_tent_timeout_default(extra):
         ("bootstrap_port", 8998, 9100),
         ("connector_timeout", 30.0, 0.5),
         ("abort_request_timeout", 480, 7),
+        ("orphan_transfer_timeout", 60, 3),
     ],
 )
 def test_config_env_sources(monkeypatch, key, default, other):
