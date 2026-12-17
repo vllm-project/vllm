@@ -114,7 +114,8 @@ class ErgoAttention(nn.Module):
         if sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
         output = self.akr.wo_proj(self, self.core(positions, x))
-        return sp_reduce_scatter(output) if sequence_parallel else output
+        # BF16 partials summed in FP32, like the fused all-reduce boundary.
+        return sp_reduce_scatter(output, torch.float32) if sequence_parallel else output
 
     def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """The attention output before `wo` (its input)."""

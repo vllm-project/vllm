@@ -79,16 +79,26 @@ def sp_all_gather_matmul(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return outputs[0]
 
 
-def sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
+def sp_reduce_scatter(
+    x: torch.Tensor, reduce_dtype: torch.dtype | None = None
+) -> torch.Tensor:
+    """Sum `x` over the TP ranks and keep this rank's `sp_shard` rows.
+
+    With `reduce_dtype`, the partials are summed in that dtype and the result
+    is cast back to `x.dtype` once, e.g. FP32 accumulation of BF16 partials.
+    """
     assert x.ndim == 2
+    out_dtype = x.dtype
+    if reduce_dtype is not None:
+        x = x.to(reduce_dtype)
     tp_size = get_tensor_model_parallel_world_size()
     sp_pad = (-x.shape[0]) % tp_size
     if sp_pad > 0:
         x = torch.nn.functional.pad(x, (0, 0, 0, sp_pad))
     output = _custom_collective("custom_reduce_scatter", x)
-    if output is not None:
-        return output
-    return tensor_model_parallel_reduce_scatter(x, 0)
+    if output is None:
+        output = tensor_model_parallel_reduce_scatter(x, 0)
+    return output.to(out_dtype)
 
 
 def sp_shard(x: torch.Tensor) -> torch.Tensor:

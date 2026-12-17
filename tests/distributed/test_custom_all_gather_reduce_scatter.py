@@ -394,3 +394,49 @@ def test_mnnvl_multimem_reduce_scatter(monkeypatch: pytest.MonkeyPatch, tp_size:
     if torch.accelerator.device_count() < tp_size:
         pytest.skip(f"Need at least {tp_size} GPUs to run the test.")
     multi_process_parallel(monkeypatch, tp_size, 1, _run_multimem_reduce_scatter_test)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _run_reduce_dtype_test(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size,
+    pp_size,
+    rank,
+    distributed_init_port,
+):
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        m.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+
+        rows, hidden = 64 * tp_size, 256
+        partials = [
+            (
+                1 + torch.rand(rows, hidden, generator=torch.Generator().manual_seed(r))
+            ).to(torch.bfloat16)
+            for r in range(tp_size)
+        ]
+        # Sums of up to 8 values in [1, 2) are exact in FP32, so FP32
+        # accumulation rounds once, to the BF16 nearest the exact sum.
+        expected = torch.stack(partials).double().sum(0).to(torch.bfloat16)
+        chunk = rows // tp_size
+        expected = expected[rank * chunk : (rank + 1) * chunk].to(device)
+
+        out = sp_reduce_scatter(partials[rank].to(device), torch.float32)
+        assert out.dtype == torch.bfloat16
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+def test_sp_reduce_scatter_reduce_dtype(monkeypatch: pytest.MonkeyPatch, tp_size: int):
+    """`reduce_dtype=torch.float32` sums BF16 partials in FP32 and rounds once.
+
+    From 4 ranks up, a BF16 reduce-scatter that rounds the running sum at every
+    hop differs from the exact result on a large share of these elements.
+    """
+    if torch.accelerator.device_count() < tp_size:
+        pytest.skip(f"Need at least {tp_size} GPUs to run the test.")
+    multi_process_parallel(monkeypatch, tp_size, 1, _run_reduce_dtype_test)

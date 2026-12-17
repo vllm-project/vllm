@@ -148,7 +148,9 @@ class ErgoMLP(nn.Module):
         """With `sequence_parallel`, `x` and the output hold the current rank's
         `sp_shard` rows."""
         if sequence_parallel:
-            return sp_reduce_scatter(self.forward(sp_all_gather(x)))
+            # Sequence-parallel reduce-scatters sum the BF16 partials in FP32,
+            # like the fused all-reduce boundaries of the replicated stream.
+            return sp_reduce_scatter(self.forward(sp_all_gather(x)), torch.float32)
         if self.akr is not None and self.akr.serves(x):
             # amd_kernels route `dense_ffn` (decoder relu2_mlp). The partial is
             # left unreduced when the `ergo_boundary_ffn` route reduces it.
@@ -672,7 +674,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if self.replicated_shared is not None:
             shared = self.replicated_shared(x, self.shared_act_fn)
         else:
-            shared = sp_reduce_scatter(self._shared_partial(sp_all_gather(x)))
+            shared = sp_reduce_scatter(
+                self._shared_partial(sp_all_gather(x)), torch.float32
+            )
         return routed, shared
 
     def forward(
@@ -701,13 +705,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                     routed = self.experts(
                         hidden_states=x_full, router_logits=router_logits
                     )
-                return sp_reduce_scatter(routed), shared
+                return sp_reduce_scatter(routed, torch.float32), shared
             if self.akr_experts is not None and self.akr_experts.serves(x_full):
                 routed, shared = self._forward_amd_kernels(x_full, router_logits)
             else:
                 shared = self._shared_expert(x_full)
                 routed = self.experts(hidden_states=x_full, router_logits=router_logits)
-            return sp_reduce_scatter(routed), sp_reduce_scatter(shared)
+            return sp_reduce_scatter(routed, torch.float32), sp_reduce_scatter(
+                shared, torch.float32
+            )
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
         shared = self._shared_expert(x)
