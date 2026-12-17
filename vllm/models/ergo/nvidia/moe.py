@@ -245,6 +245,12 @@ class ErgoMoE(nn.Module):
             is_fused_checkpoint_transposed=not vllm_config.model_config.is_quantized,
         )
         routed_experts = self.experts.routed_experts
+        if routed_experts.moe_config.is_lora_enabled:
+            raise NotImplementedError(
+                "Ergo routed-expert LoRA is not supported. Set "
+                "--lora-target-modules wqkv wo up down up_proj down_proj "
+                "to enable LoRA only on the supported projections."
+            )
         moe_parallel = routed_experts.moe_config.moe_parallel_config
         # Without EP the experts are TP-sharded and their rows partial: the
         # hook all-reduces them with the shared expert's before the norm.

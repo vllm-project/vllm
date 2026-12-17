@@ -404,7 +404,7 @@ th {
 | `DomynEdgeForCausalLM` | Domyn Edge | `domyn/Domyn-Edge-Base`, `domyn/Domyn-Edge-SFT`, etc. | | |
 | `DoryForCausalLM` | Dory | `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | | |
 | `DotsOCRForCausalLM` | [dots_ocr](../usage/troubleshooting.md#gpu-cpu-synchronization-errors) | `rednote-hilab/dots.ocr` | ✅︎ | ✅︎ |
-| `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo`, `Amazon-FMR/Ergo-mxfp8`, `Amazon-FMR/Ergo-bf16`, `nvidia/Amazon-FMR-Ergo-NVFP4` | | |
+| `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo`, `Amazon-FMR/Ergo-mxfp8`, `Amazon-FMR/Ergo-bf16`, `nvidia/Amazon-FMR-Ergo-NVFP4` | ✅︎ | |
 | `Ernie4_5_MoeForCausalLM` | Ernie4.5MoE | `baidu/ERNIE-4.5-21B-A3B-PT`, `baidu/ERNIE-4.5-300B-A47B-PT`, etc. | ✅︎ | ✅︎ |
 | `ExaoneMoeForCausalLM` | K-EXAONE, K-EXAONE-2 | `LGAI-EXAONE/K-EXAONE-236B-A23B`, `LGAI-EXAONE/K-EXAONE-2.0-750B-A37B`, etc. | | |
 | `Exaone4ForCausalLM` | EXAONE-4 | `LGAI-EXAONE/EXAONE-4.0-32B`, etc. | ✅︎ | ✅︎ |
@@ -540,6 +540,39 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     size at or above it runs sharded.
     `kernel_config.amd_kernels.ergo_prefill_fp8kv_max_query_len` sets the largest
     `max_seqlen_q` served by `attn_prefill_fp8kv` (default `4096`).
+
+### Ergo LoRA adapters
+
+The native NVIDIA Ergo model accepts adapters saved by PEFT from the Transformers
+Ergo model for attention, dense feed-forward and shared-expert projections.
+For example, use
+`LoraConfig(r=8, lora_alpha=16, target_modules=["qkv_proj", "o_proj", "up_proj", "down_proj"])`
+with `get_peft_model`, then save with `model.save_pretrained(adapter_path)`.
+Load that directory with `LoRARequest` or `--lora-modules` as described in the
+[LoRA guide](../features/lora.md); adapter keys do not need renaming.
+Adapters using native projection names, such as `layers.N.attention.wo`, are
+also accepted.
+
+When serving, explicitly restrict LoRA to the supported native module suffixes:
+
+```text
+--enable-lora --lora-target-modules wqkv wo up down up_proj down_proj
+```
+
+For the Python API, pass
+`enable_lora=True, lora_target_modules=["wqkv", "wo", "up", "down", "up_proj", "down_proj"]`.
+These serving names differ from the Transformers names used by `LoraConfig`.
+If you narrow the list, include every native target used by your adapter:
+factors for excluded projections can load without error but are not applied.
+
+Routed-expert LoRA is unsupported, including PEFT `target_parameters` factors
+and native-named expert factors. PEFT encodes all experts together in
+two-dimensional factors, which this integration does not convert. Loading these
+adapters raises an error. Merge them into the base model before serving, or
+train adapters for the supported projections above. Omitting the serving
+allowlist enables routed-expert LoRA and is rejected during model construction.
+Expert backend selection must still match the base checkpoint's quantization
+format.
 
 ## List of Multimodal Language Models
 
