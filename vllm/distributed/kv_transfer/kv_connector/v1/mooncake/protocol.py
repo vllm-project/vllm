@@ -33,9 +33,6 @@ class MooncakeXferMetadata(
     # peer did not send the field, so the run must not be promoted.
     registered_row_offsets: list[int] = msgspec.field(default_factory=list)
     remote_pp_size: int = 1
-    # Physical blocks per logical block, as this worker's cache packs them.
-    # Only a reader that plans the copy itself needs this.
-    physical_blocks_per_logical: int = 1
     # Whether the sending worker's KV cache is replicated across its TP ranks.
     # Only a reader that plans the copy itself needs this.
     producer_cache_replicated: bool = False
@@ -53,7 +50,9 @@ class MooncakeXferMetadata(
     remote_pcp_size: int = 1
     cache_specs: dict[str, str] = msgspec.field(default_factory=dict)
     logical_block_size: int = 0
-    kernel_block_size: int = 0
+    # Kernel blocks per logical block, per transfer group, as this worker's
+    # cache packs them.
+    physical_blocks_per_group: list[int] = msgspec.field(default_factory=list)
     protocol_version: int = 0
     # Per-request token counts assigned to this connector by D's scheduler.
     # Independent of layout caching; zero means a release-only notification.

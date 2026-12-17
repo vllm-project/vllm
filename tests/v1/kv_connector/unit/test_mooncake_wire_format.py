@@ -40,7 +40,6 @@ EXPECTED_METADATA_SCHEMA = [
     ("registered_shared_group_ids", "list[list[int]]", "factory=list"),
     ("registered_row_offsets", "list[int]", "factory=list"),
     ("remote_pp_size", "int", "default=1"),
-    ("physical_blocks_per_logical", "int", "default=1"),
     ("producer_cache_replicated", "bool", "default=False"),
     ("layout_id", "int", "default=0"),
     ("requires_draft_context_kv", "bool", "default=False"),
@@ -51,7 +50,7 @@ EXPECTED_METADATA_SCHEMA = [
     ("remote_pcp_size", "int", "default=1"),
     ("cache_specs", "dict[str, str]", "factory=dict"),
     ("logical_block_size", "int", "default=0"),
-    ("kernel_block_size", "int", "default=0"),
+    ("physical_blocks_per_group", "list[int]", "factory=list"),
     ("protocol_version", "int", "default=0"),
     ("req_num_external_tokens", "dict[str, int]", "factory=dict"),
 ]

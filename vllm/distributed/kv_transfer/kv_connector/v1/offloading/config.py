@@ -29,10 +29,32 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+
+
+_CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
+    {"block_size", "blocks_per_chunk", "canonical_layout", "sync_load_budget_bytes"}
+)
+
+
+def validate_extra_config(config: OffloadingConfig) -> None:
+    """Reject unknown top-level keys before constructing the selected spec."""
+    spec_cls = OffloadingSpecFactory.get_spec_cls(config.extra_config)
+    allowed_keys = (
+        OffloadingSpecFactory.extra_config_keys
+        | _CONNECTOR_EXTRA_CONFIG_KEYS
+        | spec_cls.get_extra_config_keys(config.extra_config)
+    )
+    unexpected_keys = config.extra_config.keys() - allowed_keys
+    if unexpected_keys:
+        raise ValueError(
+            f"Unexpected kv_connector_extra_config keys for "
+            f"{spec_cls.__name__}: {', '.join(sorted(unexpected_keys))}"
+        )
 
 
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
@@ -51,13 +73,7 @@ def get_sliding_window_size_in_chunks(
     config = kv_cache_group.manager_config
     if isinstance(config.params, SlidingWindowManager.Params):
         assert config.params.sliding_window > 0
-        return max(
-            cdiv(config.params.sliding_window, tokens_per_chunk),
-            cdiv(
-                config.params.sliding_window - 1 + config.params.extra_retained_tokens,
-                tokens_per_chunk,
-            ),
-        )
+        return max(1, cdiv(kv_cache_group.sliding_window_reach, tokens_per_chunk))
 
     if isinstance(config.params, ChunkedLocalAttentionManager.Params):
         # Attention never reaches back past one chunk
@@ -103,6 +119,14 @@ def build_offloading_config(
     engine_id = kv_transfer_config.engine_id
 
     parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.distributed_executor_backend == "external_launcher"
+        and parallel_config.data_parallel_size > 1
+    ):
+        # Each external-launcher process owns one DP engine.  TP ranks within
+        # that engine must share a region, while different DP engines need
+        # separate regions even when they receive the same base engine_id.
+        engine_id = f"{engine_id}_dp{parallel_config.data_parallel_index}"
     selected_groups = tuple(
         (group_id, kv_cache_config.kv_cache_groups[group_id])
         for group_id in get_offloading_group_ids(kv_cache_config)
@@ -344,6 +368,9 @@ def build_offloading_config(
             data_parallel_size=parallel_config.data_parallel_size,
             data_parallel_rank_local=parallel_config.data_parallel_rank_local,
             is_parallelism_agnostic=is_parallelism_agnostic,
+            per_rank_engine=(
+                parallel_config.distributed_executor_backend == "external_launcher"
+            ),
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
