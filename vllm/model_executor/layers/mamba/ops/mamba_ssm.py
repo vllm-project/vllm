@@ -202,20 +202,32 @@ else:
 
 
 if current_platform.is_rocm():
+    # Stochastic rounding calls an LLVM intrinsic instead of inline asm, so LLVM
+    # inserts the waits it needs after a tl.dot. Kernels that call
+    # convert_rs_fp16x2 must be launched with **CONVERT_RS_LAUNCH_KWARGS.
+    CONVERT_RS_LAUNCH_KWARGS: dict[str, Any] = {
+        "extern_libs": {
+            "vllm_cvt_sr": os.path.join(os.path.dirname(__file__), "cvt_sr_f16_f32.ll")
+        }
+    }
+
+    @tl.core.extern
+    def _cvt_sr_f16_f32(x, rand, _semantic=None):
+        return tl.core.extern_elementwise(
+            "vllm_cvt_sr",
+            "",
+            [x, rand],
+            {(tl.float32, tl.uint32): ("vllm_cvt_sr_f16_f32", tl.float16)},
+            is_pure=True,
+            _semantic=_semantic,
+        )
 
     @triton.jit
     def convert_rs_fp16x2(x: tl.tensor, rand: tl.tensor) -> tl.tensor:
         # gfx950 only. Rounds with rand[31:19]; cvt.rs.f16x2 uses [12:0] and [28:16].
-        y = tl.inline_asm_elementwise(
-            asm="v_cvt_sr_f16_f32 $0, $1, $2",
-            constraints="=v,v,v",
-            args=(x, rand),
-            dtype=tl.float16,
-            is_pure=True,
-            pack=1,
-        )
-        return y
+        return _cvt_sr_f16_f32(x, rand)
 else:
+    CONVERT_RS_LAUNCH_KWARGS = {}
 
     @triton.jit
     def convert_rs_fp16x2(x: tl.tensor, rand: tl.tensor) -> tl.tensor:
@@ -707,6 +719,7 @@ def selective_state_update(
             num_warps=num_warps,
             USE_RS_ROUNDING=enable_stochastic_rounding,
             PHILOX_ROUNDS=cache_philox_rounds,
+            **CONVERT_RS_LAUNCH_KWARGS,
         )
 
 
