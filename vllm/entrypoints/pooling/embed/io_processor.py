@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import Any, Literal, cast
 
 import torch
@@ -18,8 +19,12 @@ from vllm.outputs import PoolingOutput, PoolingRequestOutput
 from vllm.renderers.chat_utils import (
     ChatCompletionContentPartParam,
     ChatCompletionMessageParam,
+    ChatTemplateConfig,
     CustomChatCompletionMessageParam,
     ImageURL,
+)
+from vllm.transformers_utils.config import (
+    get_sentence_transformers_chat_template_kwargs,
 )
 from vllm.utils.collection_utils import chunk_list
 
@@ -86,6 +91,8 @@ class EmbedIOProcessor(PoolingIOProcessor):
                 "Loaded prompt prefixes for input_type: %s",
                 list(self.task_instructions.keys()),
             )
+
+        self._resolve_embed_template_config()
 
     def get_request_factory_online(
         self, ctx: PoolingServeContext
@@ -355,6 +362,46 @@ class EmbedIOProcessor(PoolingIOProcessor):
         ]
 
         return requests
+
+    def _resolve_template_config(self) -> ChatTemplateConfig:
+        return self._resolve_embed_template_config()
+
+    def _resolve_embed_template_config(self) -> ChatTemplateConfig:
+        config = self.chat_template_config
+        if config.chat_template is not None:
+            return config
+
+        checkpoint = self.load_sentence_transformers_config
+        if checkpoint is None:
+            return config
+
+        return replace(
+            config,
+            default_chat_template_kwargs=(
+                (checkpoint.default_chat_template_kwargs or {})
+                | (config.default_chat_template_kwargs or {})
+            ),
+        )
+
+    @cached_property
+    def load_sentence_transformers_config(self) -> ChatTemplateConfig | None:
+        saved_kwargs = get_sentence_transformers_chat_template_kwargs(
+            self.model_config.model,
+            self.model_config.revision,
+            model_type="SentenceTransformer",
+        )
+        if saved_kwargs is None or (
+            saved_kwargs.get("chat_template", "default") != "default"
+        ):
+            return None
+        saved_kwargs = {k: v for k, v in saved_kwargs.items() if k != "chat_template"}
+        if saved_kwargs:
+            logger.info_once(
+                "Chat requests that use the model's chat template follow the "
+                "Sentence Transformers config: chat_template_kwargs=%s",
+                str(saved_kwargs),
+            )
+        return ChatTemplateConfig(default_chat_template_kwargs=saved_kwargs)
 
     #################################################################
     # Cohere Request Preprocessing & Postprocessing
