@@ -310,9 +310,10 @@ fn try_convert_value(param_type: &JsonParamType<'_>, input: &ParamInput) -> Opti
 fn try_convert_text_value(param_type: &JsonParamType<'_>, value: &str) -> Option<Value> {
     match param_type {
         JsonParamType::String => Some(Value::String(value.to_string())),
-        JsonParamType::Integer => {
-            convert_integer_text(value).or_else(|| convert_whole_number_text(value))
+        JsonParamType::Integer if value.contains(['.', 'e', 'E']) => {
+            convert_whole_number_text(value)
         }
+        JsonParamType::Integer => convert_integer_text(value),
         JsonParamType::Number => convert_number_text(value),
         JsonParamType::Boolean => try_convert_boolean(value),
         JsonParamType::Object(_) if value.trim().is_empty() => Some(Value::Object(Map::new())),
@@ -413,9 +414,9 @@ fn without_digit_separators(value: &str) -> Option<std::borrow::Cow<'_, str>> {
 /// Convert raw text to a JSON integer, as for an `integer` parameter.
 pub(crate) fn convert_integer_text(value: &str) -> Option<Value> {
     without_digit_separators(value.trim())?
-        .parse::<i64>()
+        .parse::<i128>()
         .ok()
-        .map(Number::from)
+        .and_then(Number::from_i128)
         .map(Value::Number)
 }
 

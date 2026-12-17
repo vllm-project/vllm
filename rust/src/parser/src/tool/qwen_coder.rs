@@ -635,6 +635,21 @@ mod tests {
     }
 
     #[test]
+    fn qwen_coder_preserves_integer_arguments_outside_i64() {
+        let output = parser()
+            .parse_complete(&build_tool_call(
+                "add",
+                &[("x", "9223372036854775809"), ("y", "-9223372036854775809")],
+            ))
+            .unwrap();
+
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({"x": 9223372036854775809_u64, "y": "-9223372036854775809"})
+        );
+    }
+
+    #[test]
     fn qwen_coder_parse_complete_extracts_empty_arguments() {
         let mut parser = parser();
         let output = parser.parse_complete(&build_tool_call("get_weather", &[])).unwrap();
