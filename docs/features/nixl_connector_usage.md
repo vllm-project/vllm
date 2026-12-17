@@ -469,14 +469,25 @@ The `kv_load_failure_policy` setting controls how the system handles failures wh
 
 ### KV Block Validation
 
-NIXL moves KV blocks by block ID, so a read that succeeds can still deliver the
-wrong content: a prefiller block freed and reused before the decoder read it,
-a block overwritten while being read, or a block-ID mapping bug. With
+NIXL moves KV blocks by block ID, so a read that succeeds can still deliver KV
+that belongs to another request or was computed with other weights. With
 `kv_block_validation`, every KV block has a small metadata entry holding its
-prefix-caching block hash. The prefiller invalidates an entry before the block
-is rewritten and publishes the hash after the forward pass that filled it. The
-decoder reads the entries after the KV data and compares them with the hashes
-it computes from its own prompt before it uses the blocks.
+prefix-caching block hash and the prefiller's weight version. The prefiller
+invalidates an entry before the block is rewritten and publishes it after the
+forward pass that filled it. The decoder reads the entries after the KV data
+and compares them with the hashes it computes from its own prompt, and with its
+own weight version, before it uses the blocks.
+
+This checks block identity, not bytes, and complements
+[KV cache checksums](#kv-cache-checksums):
+
+- Both catch a prefiller block reused or rewritten before or during the read.
+- Only KV cache checksums catch bit corruption inside a block.
+- Only `kv_block_validation` catches correct bytes for the wrong request (for
+  example mispaired or replayed `kv_transfer_params`, or a prefiller exporting
+  block IDs that hold other content) and KV computed with another weight
+  version. In both cases the prefiller's checksum is taken over the same content
+  the decoder reads, so checksums agree.
 
 Set the same value on the prefiller and the decoder:
 
@@ -509,7 +520,7 @@ also invalidates every entry on the prefiller.
 Validation currently requires pull mode, prefix caching, and a single KV cache
 group, and does not support `kv_buffer_device="cpu"`, bidirectional transfer,
 or context or pipeline parallelism. The partial last block of a prompt is not
-validated. See the [design](../design/nixl_kv_checksum.md) for details.
+validated. See the [design](../design/nixl_kv_block_identity.md) for details.
 
 ### For NVIDIA GB-series GPUs
 

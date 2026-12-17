@@ -6,7 +6,7 @@ Every KV block has a metadata entry naming the content it holds: its
 prefix-caching block hash. The producer invalidates an entry before the block
 is rewritten and publishes the hash after the forward pass that filled it. The
 consumer reads the entries after the KV data and compares them with the hashes
-it computes from its own prompt. See docs/design/nixl_kv_checksum.md.
+it computes from its own prompt. See docs/design/nixl_kv_block_identity.md.
 """
 
 import hashlib

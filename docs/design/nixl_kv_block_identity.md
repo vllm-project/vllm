@@ -1,4 +1,4 @@
-# NIXL KV Block Content Validation
+# NIXL KV Block Identity Validation
 
 > **Status:** Draft. A first implementation (pull mode only) is described in
 > [Implementation status](#implementation-status). Sections marked _TODO_ are
@@ -6,9 +6,16 @@
 
 This document describes adding a **KV block metadata pool** to `NixlConnector`.
 Every KV data block gets a small metadata entry that records which content the
-block holds. Transfers move the metadata together with the data, and the
-receiving instance (the decoder) validates each block's content identity
-before the block is used for attention.
+block holds: its prefix-caching block hash and the weight version that computed
+it. Transfers move the metadata together with the data, and the receiving
+instance (the decoder) checks each block's identity against its own prompt and
+weights before the block is used for attention.
+
+It checks _what_ a block holds, not its bytes. Byte integrity is covered by
+KV cache checksums (`enable_kv_checksum`, see
+[KV cache checksums](../features/disagg_prefill.md#kv-cache-checksums)), and
+the two check different things; see
+[Relation to KV cache checksums](#relation-to-kv-cache-checksums).
 
 ## Problem
 
@@ -31,10 +38,41 @@ KV:
 - **Missing writes (push).** A write that never landed leaves D's destination
   block with whatever it held before.
 
+- **Right bytes, wrong request.** D's `kv_transfer_params` name another
+  request's blocks: replayed or mispaired transfer parameters, or a P-side
+  bookkeeping bug that exports block IDs already holding other content. D reads
+  exactly what P exported.
+- **Wrong weights.** P computed the KV with another weight version than D's,
+  for example during an unsynchronized weight update. Block hashes name the
+  tokens, not the weights.
+
 All of these show up only as degraded or garbled output, with nothing in the
 logs. They are indistinguishable from model or kernel bugs.
 
 _TODO: add concrete incidents and repro notes, if any._
+
+### Relation to KV cache checksums
+
+KV cache checksums (`enable_kv_checksum`) compare a checksum P computes over the
+blocks it exports with one D computes over what it received. That catches every
+byte difference, including bit corruption, and also blocks P reused or
+rewrote before or during the read. It cannot see the last two cases above: in
+both, P's checksum is taken over the same content D reads, so the two agree.
+This document's check compares each block's identity with hashes D derives from
+its _own_ prompt and its own weight version, so it catches them, but it does
+not look at bytes.
+
+| Failure | KV cache checksums | Block identity (this design) |
+| --- | --- | --- |
+| Bit corruption inside a correct block | Yes | No |
+| P reuses or rewrites a block before or during the read | Yes | Yes |
+| D reads the wrong P block (D-side ID mapping bug) | Yes | Yes |
+| Right bytes, wrong request (mispaired or replayed transfer, P exports wrong IDs) | No | Yes |
+| KV computed with another weight version | No | Yes |
+| Cost | Checksum kernel over all KV, both sides | 64 B entry per block, one small READ |
+
+Each fails the load through `kv_load_failure_policy`. Running both on the same
+deployment has not been validated yet (see [Open questions](#open-questions)).
 
 ## Goals
 
@@ -59,9 +97,8 @@ _TODO: add concrete incidents and repro notes, if any._
 ### Non-goals
 
 - Detecting bit-level corruption inside a block whose identity is correct. The
-  metadata identifies the content; it does not checksum the bytes. A per-block
-  data checksum can be added to the same metadata entry later (see
-  [Extensions](#extensions)).
+  metadata identifies the content; it does not checksum the bytes. Use KV cache
+  checksums (`enable_kv_checksum`) for that.
 - Correcting bad data (detection only; recovery is recompute).
 - Integrity of the KV cache outside the connector (offload tiers, GPU memory
   errors during compute).
@@ -489,16 +526,20 @@ If the enabled cost exceeds the budget, mitigations to evaluate:
 
 - **Transport checksums only** (RDMA ICRC, TCP): cover bits on the wire, not
   stale blocks, torn reads, or wrong block IDs.
-- **Checksum of the block bytes, computed by P:** needs a full read of every
-  block on both sides and still needs a content identity to catch reuse. It
-  fits better as an extension of the metadata entry.
+- **Checksum of the block bytes, computed by P:** this is KV cache checksums
+  (`enable_kv_checksum`). It reads every block on both sides and catches bit
+  corruption, but P's checksum is taken over the content P exports, so it
+  cannot tell that content belongs to another request or other weights. It
+  complements this check rather than replacing it.
+- **Adding P's block hashes and weight version to the KV checksum payload:**
+  catches mispaired requests and weight skew without a metadata pool, but the
+  hashes would come from P's request, not from the blocks, so a P-side block-ID
+  bug still passes.
 - **Trusting leases and timeouts alone:** that is the current state. It cannot
   catch bugs, only narrow the timing windows.
 
 ### Extensions
 
-- Add a per-block data checksum (for example, CRC32C over all layers' bytes)
-  to the reserved field to catch bit-level corruption.
 - Reuse the metadata pool for other KV movers (offload tiers, P2P) that copy
   blocks by ID.
 
@@ -520,7 +561,7 @@ The first PR implements the pull path for the common deployment:
   so it skips the per-step pool updates (measured at about 50 µs of host time
   per step that has updates). With `kv_both`, validated blocks are also
   published in the local pool.
-- `NIXL_CONNECTOR_VERSION` 18 adds `kv_meta_base_addr`, `kv_meta_num_entries`
+- `NIXL_CONNECTOR_VERSION` 21 adds `kv_meta_base_addr`, `kv_meta_num_entries`
   and `kv_meta_hash_identity` (a digest of the hash algorithm and seed) to
   `NixlAgentMetadata`.
 - [Weight updates](#weight-updates): entries carry an 8 B weight-version
@@ -534,6 +575,8 @@ validated (warned once). Partial last blocks are not validated.
 
 ## Open questions
 
+- Running together with KV cache checksums (`enable_kv_checksum`), which also
+  changes when a finished load is reported.
 - Exact worker hook points that guarantee stream ordering with every KV write
   (CUDA graphs, DBO, async scheduling).
 - GPU → NIC visibility ordering for GPUDirect reads (is a fence needed?).
