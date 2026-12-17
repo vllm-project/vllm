@@ -84,7 +84,6 @@ steps:
       - vllm/distributed/
       - vllm/_aiter_ops.py
       - vllm/config/
-      - vllm/envs.py
       - tests/compile/passes/
       - tests/compile/correctness_e2e/test_attn_quant.py
       - vllm/model_executor/kernels/linear/

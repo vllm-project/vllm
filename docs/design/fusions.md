@@ -253,14 +253,13 @@ Supported quantization scheme/hardware combinations:
 - FP8 dynamic per-group (128/64): CUDA kernel (sm89+, not active when DeepGemm is used on sm100+)
 - NVFP4 dynamic: CUDA sm100+ only with FlashInfer
 - FP8 per-token-group (128): ROCm AITER only
-- MXFP4 dynamic (SiLU/GELU+Mul → asm MXFP4 GEMM): ROCm AITER on gfx950 only, opt-in with
-  `VLLM_ROCM_USE_AITER_FP4_ACT_QUANT_FUSION=1` (needs `VLLM_ROCM_USE_AITER=1`); it applies
-  to the layers where AITER selects the asm GEMM from its tuned configs, and other layers
-  are left unfused. When M <= 64 and AITER has a tuned preshuffled Triton config for the
-  shape, the op runs the activation separately. With the flag on and `fuse_act_quant`
-  on (the default optimization levels set it only when act fusion is enabled), the
-  compile ranges split at 64 tokens for any model, so batches of 64 tokens or fewer
-  compile without the fusion (one more compile at start-up).
+- MXFP4 dynamic (SiLU/GELU+Mul → asm MXFP4 GEMM): ROCm AITER on gfx950 only. On by default
+  with `VLLM_ROCM_USE_AITER=1`: AITER linear turns `quant_fp8` on, which turns
+  `fuse_act_quant` on at optimization levels O1 to O3. It applies to the layers where AITER
+  picks the asm GEMM; other layers are left unfused. The compile ranges split at 64 tokens
+  only for MXFP4 W4A4 models (one extra compile at start-up); batches of 64 tokens or fewer
+  compile without the fusion. `-cc.pass_config.fuse_act_quant=False` turns it off, and the
+  AITER FP8 activation fusions with it.
 
 **Code locations.**
 

@@ -909,11 +909,8 @@ class RocmAiterSiluMulFp8GroupQuantFusionPass(VllmFusionPatternMatcherPass):
 class AiterActMulMxfp4GemmPattern(VllmPatternReplacement):
     """Folds act_and_mul into the AITER MXFP4 GEMM that consumes it.
 
-    The ASM MXFP4 linear quantizes its input inside
-    rocm_aiter_mxfp4_gemm_dynamic_quant, a custom op Inductor cannot fuse into. This
-    pattern hands the op the concatenated gate/up tensor plus the activation name
-    instead, and the op runs aiter's act_mul_and_mxfp4_quant: one kernel instead of an
-    activation kernel plus a quant kernel.
+    The op receives the concatenated gate/up tensor and the activation name, and
+    runs aiter's act_mul_and_mxfp4_quant.
     """
 
     def __init__(
@@ -922,9 +919,7 @@ class AiterActMulMxfp4GemmPattern(VllmPatternReplacement):
         activation: str,
         out_dtype: torch.dtype,
     ) -> None:
-        # rocm_aiter_mxfp4_gemm_dynamic_quant is registered by vllm._aiter_ops (see
-        # rocm_aiter_ops.register_ops_once) only where AITER is usable, so resolve it
-        # here rather than at class definition.
+        # Resolved here: the op is registered only where AITER is usable.
         self.gemm_op = torch.ops.vllm.rocm_aiter_mxfp4_gemm_dynamic_quant.default
         self.act_matcher = act_matcher
         self.activation = activation
@@ -951,8 +946,8 @@ class AiterActMulMxfp4GemmPattern(VllmPatternReplacement):
         def _replacement(
             x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
         ) -> torch.Tensor:
-            # By keyword: the parameters after out_dtype are shared with other
-            # features (hadamard_rotate), so their order must not matter here.
+            # By keyword: the parameters after out_dtype are shared with
+            # other features.
             return self.gemm_op(
                 x,
                 weight,
@@ -974,9 +969,8 @@ class RocmAiterActMulMxfp4GemmFusionPass(VllmFusionPatternMatcherPass):
         matchers: dict[tuple[bool, str], MatcherGeluAndMul | MatcherSiluAndMul] = {}
         silu = MatcherSiluAndMul()
         matchers[(silu.enabled, "silu")] = silu
-        # gelu_and_mul off: on ROCm MatcherGeluAndMul.activation falls back
-        # to exact GELU, so tanh and "none" share a key. Building tanh just
-        # instantiates GeluAndMul("tanh") and logs its ROCm tanh warning on each start.
+        # With gelu_and_mul off, ROCm falls back to exact GELU, so tanh and
+        # "none" share a key.
         approximations = ("none", "tanh") if GeluAndMul.enabled() else ("none",)
         for approximate in approximations:
             gelu = MatcherGeluAndMul(approximate)
@@ -987,16 +981,15 @@ class RocmAiterActMulMxfp4GemmFusionPass(VllmFusionPatternMatcherPass):
         self.dump_patterns(config, self.pm_pass)
 
     def is_applicable_for_range(self, compile_range: Range) -> bool:
-        # Ranges of MXFP4_PRESHUFFLE_MAX_M tokens or fewer compile the unfused graph:
-        # there the activation is split out again in the `activation` branch of
-        # rocm_aiter_mxfp4_gemm_dynamic_quant (vllm/_aiter_ops.py, which also defines
-        # the constant), so the fusion saves nothing. A single-size range follows the
-        # same rule.
+        # Ranges starting at MXFP4_PRESHUFFLE_MAX_M tokens or fewer compile the
+        # unfused graph.
         return compile_range.start > MXFP4_PRESHUFFLE_MAX_M
 
     def __call__(self, graph: torch.fx.Graph) -> None:
         super().__call__(graph)
-        logger.info(
+        # Nothing matched: stay at DEBUG so a default start logs no line per piece.
+        log = logger.info if self.matched_count > 0 else logger.debug
+        log(
             "AITER act-mul + MXFP4 GEMM fusion: replaced %s pattern(s)",
             self.matched_count,
         )

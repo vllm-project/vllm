@@ -37,9 +37,9 @@ HIDDEN_SIZE = 1024
 
 
 def _is_gfx950() -> bool:
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import get_cdna_version
 
-    return on_gfx950()
+    return get_cdna_version() == 4
 
 
 def _skip_unless_gfx950() -> None:
@@ -55,11 +55,9 @@ def _fusion_pass_under_test(
     monkeypatch: pytest.MonkeyPatch,
     presh_ws_tuned: bool = False,
 ) -> Iterator[tuple["RocmAiterActMulMxfp4GemmFusionPass", TestBackend]]:
-    """Yield the act fusion pass and a TestBackend that runs it.
+    """Yield the act fusion pass and a TestBackend that runs the given custom ops.
 
-    Compiles with the given custom ops, bfloat16 on the default CUDA/HIP device, and
-    a fixed seed. AITER is on and the tuned preshuffled lookup is pinned to
-    `presh_ws_tuned` (off by default) until the block exits.
+    `presh_ws_tuned` pins the tuned preshuffled lookup the pass sees.
     """
     torch.set_default_device("cuda")
     torch.set_default_dtype(DTYPE)
@@ -76,8 +74,7 @@ def _fusion_pass_under_test(
     with set_current_vllm_config(config), monkeypatch.context() as m:
         m.setenv("VLLM_ROCM_USE_AITER", "1")
         rocm_aiter_ops.refresh_env_variables()
-        # Off keeps the fused path under test at every M. On sends M <= 64 down the
-        # small-M branch, which runs the activation as a separate kernel call.
+        # Off keeps the fused path at every M; on sends M <= 64 to the small-M branch.
         m.setattr(
             rocm_aiter_ops,
             "is_triton_gemm_afp4wfp4_presh_ws_tuned",
@@ -115,8 +112,7 @@ class ActMulMxfp4Model(torch.nn.Module):
         self.w_ref = w
         w_q, w_s = aiter.per_1x32_f4_quant_hip(w, shuffle=False)
         w_q, w_s = w_q.view(torch.uint8), w_s.view(torch.uint8)
-        # The layouts AiterMxfp4LinearKernel.process_weights_after_loading
-        # produces for each GEMM path.
+        # The layouts AiterMxfp4LinearKernel.process_weights_after_loading produces.
         if use_asm_gemm:
             sm, sn = w_s.shape
             w_s = (
@@ -149,10 +145,9 @@ class ActMulMxfp4Model(torch.nn.Module):
         )
 
 
-# Input: num_tokens rows. Expected: one fused GEMM, and a fused error against
-# the exact product within 1.05x of the eager path's. 72 is a decode capture
-# size above 64 whose last 32-row tile is partial (24 rows masked): the only
-# parametrized M with several tiles and a partial one.
+# Input: an act-and-mul feeding an MXFP4 GEMM with 16, 72 or 256 rows. Expected: one
+# fused GEMM whose error against the exact product stays within 1.05x of the eager one.
+# 72 is above 64 with a partial last 32-row tile, the only such M tested.
 @pytest.mark.parametrize("use_asm_gemm", [True, False])
 @pytest.mark.parametrize("num_tokens", [16, 72, 256])
 @pytest.mark.parametrize("act_name", ["silu", "gelu", "gelu_tanh"])
@@ -180,8 +175,7 @@ def test_rocm_aiter_act_mul_mxfp4_gemm_fusion(
         out = torch.compile(model, backend=backend)(x)
 
         if not use_asm_gemm:
-            # The Triton GEMM path keeps Inductor's act_and_mul: measured on
-            # MI355X, aiter's fused act + quant was slower there.
+            # The Triton GEMM path is not the asm one, so nothing matches.
             assert fusion_pass.matched_count == 0
             return
         assert fusion_pass.matched_count == 1
@@ -191,8 +185,8 @@ def test_rocm_aiter_act_mul_mxfp4_gemm_fusion(
             if n.target == torch.ops.vllm.rocm_aiter_mxfp4_gemm_dynamic_quant.default
         ]
         assert len(gemm_nodes) == 1
-        # The fused op must compute what the matched graph computed: on ROCm the
-        # native GeluAndMul drops the tanh approximation (see forward_native).
+        # On ROCm without the custom op, native tanh GELU is exact GELU,
+        # so the fused op takes "gelu" for gelu_tanh.
         if act_name == "silu":
             expected = "silu"
         elif act_name == "gelu_tanh" and (
@@ -203,9 +197,8 @@ def test_rocm_aiter_act_mul_mxfp4_gemm_fusion(
             expected = "gelu"
         assert gemm_nodes[0].args[-1] == expected
 
-        # The fused path quantizes act(gate) * up with aiter's Triton kernel
-        # instead of the HIP quant, so individual MXFP4 roundings differ. Hold it
-        # to the unfused path's accuracy against the exact product.
+        # Individual MXFP4 roundings differ, so hold the fused output to the unfused
+        # path's accuracy.
         exact = model.exact(x, act_name)
 
         def rel(y: torch.Tensor) -> float:
@@ -218,13 +211,9 @@ def test_rocm_aiter_act_mul_mxfp4_gemm_fusion(
 def test_rocm_aiter_act_mul_mxfp4_small_m_tuned_path_matches_eager(
     act_name: str, monkeypatch: pytest.MonkeyPatch
 ):
-    # Input: 16 rows of gate and up with the tuned preshuffled lookup pinned on, so the
-    # fused op takes the M <= 64 branch that runs _act_and_mul as a separate
-    # kernel call.
-    # Expected: the pass still matches the one act-and-GEMM pair, and the compiled
-    # output equals the eager model's output within bfloat16 tolerance.
-    # Why: this branch had no test, so a change to _act_and_mul could break the
-    # small-M path without any test noticing.
+    # Input: 16 rows with the tuned preshuffled lookup on, the M <= 64 branch that runs
+    # _act_and_mul as a separate call. Expected: one match and the eager output.
+    # Why: no other test covers the M <= 64 branch that runs _act_and_mul.
     _skip_unless_gfx950()
     custom_op = "gelu_and_mul" if act_name.startswith("gelu") else "silu_and_mul"
     with _fusion_pass_under_test(
@@ -249,12 +238,8 @@ def test_rocm_aiter_act_mul_mxfp4_small_m_tuned_path_matches_eager(
 def test_asm_mxfp4_gemm_on_a_plain_input_is_not_rewritten(
     num_tokens: int, monkeypatch: pytest.MonkeyPatch
 ):
-    # Input: an asm MXFP4 GEMM fed by a plain tensor, as qkv_proj is, with no SiLU or
-    # GELU-and-mul in front. Expected: the pass matches nothing, the graph still calls
-    # rocm_aiter_mxfp4_gemm_dynamic_quant with no activation, and the output equals the
-    # eager one.
-    # Why: a loosened pattern would apply an activation to a qkv_proj input and give
-    # wrong output silently.
+    # Input: an asm MXFP4 GEMM fed by a plain tensor, as qkv_proj is, 16 or 256 rows.
+    # Expected: no match, eager output. Why: loosening it gives silently wrong output.
     _skip_unless_gfx950()
     with _fusion_pass_under_test(["none"], monkeypatch) as (fusion_pass, backend):
         # Identity in front: the GEMM's input is the plain tensor itself.
@@ -274,8 +259,7 @@ def test_asm_mxfp4_gemm_on_a_plain_input_is_not_rewritten(
             if n.target == torch.ops.vllm.rocm_aiter_mxfp4_gemm_dynamic_quant.default
         ]
         assert len(gemm_nodes) == 1
-        # The activation is the op's seventh argument or keyword. The plain call
-        # passes neither, so the activation is None.
+        # The activation is the op's seventh argument, absent for a plain call.
         gemm_node = gemm_nodes[0]
         activation = gemm_node.args[6] if len(gemm_node.args) > 6 else None
         assert activation is None and "activation" not in gemm_node.kwargs
@@ -288,14 +272,8 @@ def test_asm_mxfp4_gemm_on_a_plain_input_is_not_rewritten(
 )
 @pytest.mark.parametrize("use_asm_gemm", [True, False])
 def test_gemm_refuses_an_activation_together_with_hadamard_rotate(use_asm_gemm: bool):
-    # Input: the op's implementation called with an activation and
-    # hadamard_rotate=True, with and without the asm GEMM, on empty meta tensors. The
-    # registered op would send meta tensors to its fake, so the test calls the
-    # implementation function itself.
-    # Expected: an AssertionError that names both arguments, raised before any tensor
-    # is read or any AITER kernel runs.
-    # Why: the fused act-mul quant does not rotate, so a call that kept both would drop
-    # the Hadamard rotation and return wrong output silently.
+    # Input: the impl function, called with an activation and hadamard_rotate=True.
+    # Expected: AssertionError naming both. Why: both together give wrong output.
     from vllm._aiter_ops import _rocm_aiter_mxfp4_gemm_dynamic_quant_impl
 
     x = torch.empty(16, 2 * HIDDEN_SIZE, dtype=DTYPE, device="meta")
@@ -335,9 +313,7 @@ class ActMulMxfp4HadamardModel(ActMulMxfp4Model):
 def _gemm_args_by_name(node: torch.fx.Node) -> dict[str, Any]:
     """The arguments of an MXFP4 GEMM op node, keyed by parameter name.
 
-    A traced op call leaves out the trailing arguments that equal their default, so a
-    name missing from the result has its default. Reading by name keeps a check
-    independent of how many parameters follow the one it looks at.
+    A traced call leaves out trailing arguments equal to their default.
     """
     schema = torch.ops.vllm.rocm_aiter_mxfp4_gemm_dynamic_quant.default._schema
     names = [argument.name for argument in schema.arguments]
@@ -348,12 +324,8 @@ def _gemm_args_by_name(node: torch.fx.Node) -> dict[str, Any]:
 def test_act_mul_pass_does_not_rewrite_a_hadamard_rotated_gemm(
     enable_act_custom_op: bool, monkeypatch: pytest.MonkeyPatch
 ):
-    # Input: a SiLU-and-mul feeding an asm MXFP4 GEMM called with hadamard_rotate=True,
-    # as a layer with a fused input Hadamard rotation calls it, 256 rows.
-    # Expected: the pass matches nothing, and the graph keeps its one GEMM node with
-    # hadamard_rotate=True and no activation.
-    # Why: the fused act-mul quant does not rotate, so rewriting this GEMM would drop
-    # the rotation and return wrong output silently.
+    # Input: SiLU-and-mul into an asm MXFP4 GEMM with hadamard_rotate=True, 256 rows.
+    # Expected: no match, GEMM unchanged. Why: a rewrite drops the rotation silently.
     _skip_unless_gfx950()
     import aiter
 
@@ -362,8 +334,7 @@ def test_act_mul_pass_does_not_rewrite_a_hadamard_rotated_gemm(
     def quant_without_rotation(
         x: torch.Tensor, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Only the graph is under test, so the run must not depend on the installed
-        # AITER taking hadamard_rotate: drop it and quantize as usual.
+        # The run must not depend on the installed AITER taking hadamard_rotate.
         kwargs.pop("hadamard_rotate", None)
         return real_quant(x, **kwargs)
 
@@ -397,9 +368,7 @@ def _act_mul_pass_built_with(
 ) -> Iterator["RocmAiterActMulMxfp4GemmFusionPass"]:
     """Yield the act fusion pass built with the given custom ops.
 
-    Unlike _fusion_pass_under_test this leaves the torch default device and dtype
-    alone and builds no TestBackend, so the pass can be inspected without a GPU
-    device.
+    Leaves the torch default device and dtype alone, and builds no TestBackend.
     """
     config = VllmConfig(
         compilation_config=CompilationConfig(
@@ -423,8 +392,7 @@ def _act_mul_pass_built_with(
 def _record_gelu_builds(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Return a list collecting the approximate mode of every GeluAndMul built.
 
-    Install the spy before the pass is built: the pass constructs its matchers, and
-    with them the activation layers, in its own __init__.
+    Install it before the pass is built, since its __init__ builds the matchers.
     """
     built: list[str] = []
     original_init = GeluAndMul.__init__
@@ -440,11 +408,7 @@ def _record_gelu_builds(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 def _registered_activations(
     fusion_pass: "RocmAiterActMulMxfp4GemmFusionPass",
 ) -> list[str]:
-    """The activation names the pass registered patterns for, sorted.
-
-    The pass keeps every pattern replacement it registered in _pattern_replacements,
-    and the isinstance check gives the type checker the activation attribute.
-    """
+    """The activation names the pass registered patterns for, sorted."""
     from vllm.compilation.passes.fusion.rocm_aiter_fusion import (
         AiterActMulMxfp4GemmPattern,
     )
@@ -456,11 +420,8 @@ def _registered_activations(
     )
 
 
-# Input: custom_ops = ["none"], so the gelu_and_mul custom op is off and only the
-# native GELU graph can ever be matched. Expected: no GeluAndMul is built with the
-# tanh approximation. Why: the pass built MatcherGeluAndMul("tanh") anyway, which
-# constructs GeluAndMul("tanh") and logs ROCm's tanh warning, even though the matcher
-# is later dropped when its key collapses onto "gelu".
+# Input: custom_ops = ["none"], so only the native GELU graph can be matched. Expected:
+# no GeluAndMul is built with the tanh approximation.
 def test_act_mul_pass_builds_no_tanh_gelu_when_gelu_custom_op_is_off(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -470,9 +431,8 @@ def test_act_mul_pass_builds_no_tanh_gelu_when_gelu_custom_op_is_off(
 
 
 # Input: custom_ops = ["none"], so both GELU matchers trace to the same native graph.
-# Expected: the pass registers exactly the "gelu" and "silu" patterns. Why: guard for
-# the fix, dropping the tanh build must not drop the exact GELU fusion, the only GELU
-# one ROCm can match.
+# Expected: the pass registers exactly the "gelu" and "silu" patterns.
+# Why: exact GELU is the only GELU fusion ROCm can match; keep it.
 def test_act_mul_pass_registers_only_silu_and_gelu_when_gelu_custom_op_is_off(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -480,10 +440,8 @@ def test_act_mul_pass_registers_only_silu_and_gelu_when_gelu_custom_op_is_off(
         assert _registered_activations(fusion_pass) == ["gelu", "silu"]
 
 
-# Input: custom_ops = ["none", "+gelu_and_mul"], so the custom-op form of GELU is
-# matched and tanh is a graph of its own. Expected: a GeluAndMul with the tanh
-# approximation is built and the pass registers "gelu", "gelu_tanh" and "silu".
-# Why: guard for the fix, the tanh build is only wrong while the custom op is off.
+# Input: custom_ops = ["none", "+gelu_and_mul"], so tanh is a graph of its own.
+# Expected: a tanh GeluAndMul is built, and "gelu", "gelu_tanh" and "silu" register.
 def test_act_mul_pass_registers_gelu_tanh_when_gelu_custom_op_is_on(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -495,12 +453,9 @@ def test_act_mul_pass_registers_gelu_tanh_when_gelu_custom_op_is_on(
         assert _registered_activations(fusion_pass) == ["gelu", "gelu_tanh", "silu"]
 
 
-# Input: the pass built with custom_ops ["none"], and the base __call__ reporting 3
-# rewritten sites.
-# Expected: exactly one INFO record from the pass logger, with the text "AITER act-mul
-# + MXFP4 GEMM fusion: replaced 3 pattern(s)".
-# Why: the count is the pass's only log line. A level change back to debug would hide
-# it on every start, and this test must fail then.
+# Input: the pass with custom_ops ["none"] and a base __call__ reporting 3 rewritten
+# sites. Expected: one INFO record from the pass logger with the replaced count.
+# Why: the count is the pass's only log line; debug would hide it on every start.
 def test_act_mul_pass_call_logs_rewritten_count_at_info(
     monkeypatch: pytest.MonkeyPatch, caplog_vllm: pytest.LogCaptureFixture
 ):
@@ -526,3 +481,35 @@ def test_act_mul_pass_call_logs_rewritten_count_at_info(
     assert [(r.levelno, r.getMessage()) for r in records] == [
         (logging.INFO, "AITER act-mul + MXFP4 GEMM fusion: replaced 3 pattern(s)")
     ]
+
+
+# Input: the pass with custom_ops ["none"] and a base __call__ reporting 0 rewritten
+# sites, the count of a non-matching range. Expected: one DEBUG record with the count
+# and none at INFO. Why: a pass that matched nothing must not add an INFO line per
+# piece to every start.
+def test_act_mul_pass_call_with_no_matches_logs_count_at_debug_not_info(
+    monkeypatch: pytest.MonkeyPatch, caplog_vllm: pytest.LogCaptureFixture
+):
+    from vllm.compilation.passes.vllm_inductor_pass import (
+        VllmFusionPatternMatcherPass,
+    )
+
+    def count_no_sites(
+        self: VllmFusionPatternMatcherPass, graph: torch.fx.Graph
+    ) -> None:
+        self.matched_count = 0
+
+    monkeypatch.setattr(VllmFusionPatternMatcherPass, "__call__", count_no_sites)
+
+    pass_logger = "vllm.compilation.passes.fusion.rocm_aiter_fusion"
+    with (
+        _act_mul_pass_built_with(["none"], monkeypatch) as fusion_pass,
+        caplog_vllm.at_level(logging.DEBUG, logger=pass_logger),
+    ):
+        fusion_pass(torch.fx.Graph())
+
+    records = [r for r in caplog_vllm.records if r.name == pass_logger]
+    assert [(r.levelno, r.getMessage()) for r in records] == [
+        (logging.DEBUG, "AITER act-mul + MXFP4 GEMM fusion: replaced 0 pattern(s)")
+    ]
+    assert not [r for r in records if r.levelno >= logging.INFO]

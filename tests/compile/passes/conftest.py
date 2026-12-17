@@ -61,8 +61,7 @@ def _workspace_manager_for_compile_passes(cleanup_fixture):
 def rocm_aiter_fusion():
     """The ROCm AITER fusion pass module, skipped where AITER cannot run.
 
-    Its patterns name AITER custom ops, which are registered only where AITER is
-    usable, so the module is imported lazily.
+    Its patterns name AITER custom ops, so the module is imported lazily.
     """
     from vllm._aiter_ops import is_aiter_found_and_supported
 

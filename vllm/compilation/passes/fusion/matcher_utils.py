@@ -555,8 +555,7 @@ class MatcherGeluAndMul(MatcherCustomOp):
     def activation(self) -> str:
         """The activation this matcher's graph computes, as aiter names it.
 
-        On ROCm the native form falls back from tanh to the exact GELU (see
-        GeluAndMul.forward_native), so a fused replacement must do the same.
+        On ROCm the native form uses exact GELU in place of tanh.
         """
         approximate = self.gelu_and_mul.approximate
         if not self.enabled and current_platform.is_rocm():
