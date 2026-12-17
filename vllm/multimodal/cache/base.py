@@ -418,9 +418,7 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
             MultiModalProcessorCacheItem,
         )
         self._lock = threading.RLock()
-        self._pinned_by_thread: dict[
-            int, dict[str, MultiModalProcessorCacheItem]
-        ] = {}
+        self._pinned_by_thread: dict[int, dict[str, MultiModalProcessorCacheItem]] = {}
 
     @override
     def is_cached_item(self, mm_hash: str) -> bool:
@@ -442,9 +440,9 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
         with self._lock:
             cached_item = self._cache.peek(mm_hash)
             if cached_item is None:
-                cached_item = self._pinned_by_thread.get(
-                    threading.get_ident(), {}
-                ).get(mm_hash)
+                cached_item = self._pinned_by_thread.get(threading.get_ident(), {}).get(
+                    mm_hash
+                )
             if cached_item is not None:
                 return cached_item.item, cached_item.prompt_updates
             return None
@@ -459,9 +457,9 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
             if (cached_item := self._cache.get(mm_hash)) is not None:
                 return cached_item.item, cached_item.prompt_updates
             if mm_item is None:
-                pinned_item = self._pinned_by_thread.get(
-                    threading.get_ident(), {}
-                ).get(mm_hash)
+                pinned_item = self._pinned_by_thread.get(threading.get_ident(), {}).get(
+                    mm_hash
+                )
                 if pinned_item is not None:
                     return pinned_item.item, pinned_item.prompt_updates
 
