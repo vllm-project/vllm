@@ -18,6 +18,7 @@
   order and its bf16 roundings separate the two.
 """
 
+import inspect
 import json
 import tempfile
 import zlib
@@ -96,6 +97,16 @@ def on_gfx950() -> bool:
     from vllm.platforms.rocm import on_gfx950
 
     return on_gfx950()
+
+
+def w2_rows_ready() -> bool:
+    """Whether the installed amd_kernels lays w2 out in rows
+    (`ergo_relu2_row_skip`)."""
+    try:
+        from amd_kernels.moe import prepare_relu2_norm_expert_weights
+    except ImportError:
+        return False
+    return "w2_rows" in inspect.signature(prepare_relu2_norm_expert_weights).parameters
 
 
 # ---------------------------------------------------------------- the model
