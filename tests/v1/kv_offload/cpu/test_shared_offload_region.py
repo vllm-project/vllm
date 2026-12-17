@@ -1514,6 +1514,35 @@ def test_joiner_owner_unlinks_ready_file(iid, tmp_path, monkeypatch, barrier):
         assert not path.exists()
 
 
+def test_joiner_preserves_replacement_after_open(iid, tmp_path, monkeypatch):
+    """Once the opened file is fully sized, a replacement at the same path
+    must survive the owner's unlink."""
+    path = tmp_path / "region.mmap"
+    path.write_bytes(bytes(4 * PAGE_SIZE))
+    original = path.stat()
+    real_fstat = os.fstat
+    replaced = False
+
+    def fstat_then_replace(fd):
+        nonlocal replaced
+        stat_result = real_fstat(fd)
+        if (
+            not replaced
+            and stat_result.st_dev == original.st_dev
+            and stat_result.st_ino == original.st_ino
+            and stat_result.st_size >= 4 * PAGE_SIZE
+        ):
+            replaced = True
+            path.unlink()
+            path.write_bytes(b"replacement")
+        return stat_result
+
+    monkeypatch.setattr(os, "fstat", fstat_then_replace)
+    with _region(iid, mmap_path=str(path), unlink_owner=True, populate=False):
+        assert replaced
+        assert path.read_bytes() == b"replacement"
+
+
 @pytest.mark.parametrize("replicated", [False, True])
 def test_mp_barrier_unlinks_file_and_survives_sigkill(iid, replicated):
     """With a real cross-process barrier every worker maps one shared inode,

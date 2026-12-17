@@ -252,8 +252,10 @@ class SharedOffloadRegion:
                 self.fd = os.open(self.mmap_path, os.O_RDWR)
                 _wait_for_file_size(self.fd, self._segments[0][2])
                 if not mmap_path or unlink_owner:
-                    for path, _, _ in self._segments:
-                        stat = os.stat(path)
+                    for path, offset, _ in self._segments:
+                        # Segment 0 is self.fd. stat(path) can name a file
+                        # created after this open.
+                        stat = os.fstat(self.fd) if offset == 0 else os.stat(path)
                         self._mmap_identities[path] = (stat.st_dev, stat.st_ino)
                 logger.info("Opened existing mmap file %s", self.mmap_path)
             else:
