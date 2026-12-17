@@ -99,6 +99,7 @@ def test_padded_first_decode_step_reports_zero_drafted_and_verified():
 
     runner: Any = GPUModelRunner.__new__(GPUModelRunner)
     runner.speculator = object()
+    runner.draft_early_exit = None
     runner.req_states = states
     runner.model_state = SimpleNamespace(num_new_sampled_tokens_per_step=1)
 
@@ -185,7 +186,7 @@ def test_combine_and_gather_preserve_embedding_safety_and_reject_unproposed():
         expanded_idx_mapping,
         expanded_local_pos,
         prefill_len,
-        draft_tokens,
+        draft_tokens=draft_tokens,
     )
 
     # Request 0: prompt tail token 31 at local_pos 0, all 3 padded slots -> -1.
