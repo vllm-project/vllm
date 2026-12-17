@@ -48,7 +48,12 @@ from .test_mooncake_connector import (
     _remote_prefill_request,
     patch_worker_dependencies,
 )
-from .utils import create_model_runner_output, create_request, create_scheduler
+from .utils import (
+    create_model_runner_output,
+    create_request,
+    create_scheduler,
+    kv_cache_views,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -65,13 +70,18 @@ def _layerwise_copy_worker(
     manager_config=None,
     array_api=False,
     before_copy=None,
+    block_outer=False,
 ):
     config = _make_worker_vllm_config(
         kv_role, {"transfer_mode": "layerwise", **(extra or {})}
     )
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    if block_outer:
+        config.cache_config.kv_cache_layout = "BLHNC"
     spec = spec or AttentionSpec(
-        block_size=config.cache_config.block_size,
+        block_size=config.cache_config.block_size // 2
+        if block_outer
+        else config.cache_config.block_size,
         num_kv_heads=1,
         head_size=8,
         dtype=torch.float16,
@@ -92,6 +102,13 @@ def _layerwise_copy_worker(
     with (
         set_current_vllm_config(config),
         patch_worker_dependencies(),
+        (
+            patch.object(
+                mooncake_connector.current_platform, "is_cuda", return_value=True
+            )
+            if block_outer
+            else contextlib.nullcontext()
+        ),
         patch.object(mooncake_connector.httpx, "AsyncClient", _BootstrapClientStub),
         patch.object(torch.accelerator, "current_stream", return_value=None),
         patch.object(torch, "Event", return_value=MagicMock()),
@@ -113,10 +130,15 @@ def _layerwise_copy_worker(
         try:
             if register:
                 worker.register_kv_caches(
-                    {
-                        name: torch.zeros((64, spec.page_size_bytes), dtype=torch.uint8)
-                        for name in names
-                    }
+                    kv_cache_views(
+                        worker.kv_cache_config,
+                        {
+                            name: torch.zeros(
+                                (64, spec.page_size_bytes), dtype=torch.uint8
+                            )
+                            for name in names
+                        },
+                    )
                 )
             assert isinstance(
                 worker.transfer_backend, mooncake_connector.TransferEngineBackend
@@ -210,9 +232,14 @@ async def test_layerwise_missing_layers_only_fail_the_affected_request(num_peers
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source_blocks", [(1, 2), (2, 1), (1, 3)])
-async def test_layerwise_batch_copies_each_request_and_layer(source_blocks):
+@pytest.mark.parametrize(
+    "block_outer", [False, True], ids=["layer-outer", "block-outer"]
+)
+async def test_layerwise_batch_copies_each_request_and_layer(
+    source_blocks, block_outer
+):
     names = ("model.layers.0.self_attn", "model.layers.1.self_attn")
-    with _layerwise_copy_worker(names=names) as worker:
+    with _layerwise_copy_worker(names=names, block_outer=block_outer) as worker:
         sources = [worker.device_kv_caches[name] for name in names]
         destinations = [torch.zeros_like(source) for source in sources]
         for layer, source in enumerate(sources):
@@ -488,7 +515,9 @@ async def test_layerwise_ready_at_bootstrap_publication_copies_registered_cache(
             return httpx.Response(200, request=httpx.Request("POST", url))
 
         with patch.object(_BootstrapClientStub, "post", side_effect=publish):
-            worker.register_kv_caches({name: source})
+            worker.register_kv_caches(
+                kv_cache_views(worker.kv_cache_config, {name: source})
+            )
         count = worker.logical_block_size
         metadata = MooncakeConnectorMetadata()
         metadata.requests = (
@@ -1096,3 +1125,27 @@ def test_layerwise_rejects_hisparse(role):
     cache.hisparse_host_num_blocks = 64
     with pytest.raises(ValueError, match="HiSparse"):
         MooncakeConnector(config, KVConnectorRole.SCHEDULER, cache)
+
+
+def test_layerwise_validates_kernel_split_on_remapped_remote_group():
+    """Layerwise checks splits using each layer's original remote group index."""
+    name = "model.layers.0.self_attn"
+    with _layerwise_copy_worker(names=(name,)) as worker:
+        destination = torch.zeros_like(worker.device_kv_caches[name])
+        remote = _copy_destination_metadata(worker, [destination], {"a": (1,)})
+        # Peer places the layer in group 1 while local places it in group 0.
+        remapped_ok = msgspec.structs.replace(
+            remote,
+            registered_group_indices=[1],
+            registered_shared_group_ids=[[1]],
+            physical_blocks_per_group=[2, 1],
+        )
+        local_regions, remote_regions = worker._prepare_layerwise_regions(remapped_ok)
+        assert len(local_regions) == len(remote_regions) == 1
+        assert remote_regions[0].group_index == 0
+
+        remapped_mismatch = msgspec.structs.replace(
+            remapped_ok, physical_blocks_per_group=[1, 2]
+        )
+        with pytest.raises(ValueError, match="kernel block splits"):
+            worker._prepare_layerwise_regions(remapped_mismatch)

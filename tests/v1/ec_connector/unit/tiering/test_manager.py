@@ -314,7 +314,7 @@ def test_shutdown_drains_prefetch_and_releases_ready_reservations():
 
 
 @pytest.fixture
-def indexed_scheduler(tmp_path, request, monkeypatch):
+def indexed_scheduler(tmp_path, request):
     """Real local config, mmap, index, executor and scheduler."""
     from transformers import LlamaConfig
 
@@ -329,7 +329,6 @@ def indexed_scheduler(tmp_path, request, monkeypatch):
         ECTieringScheduler,
     )
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model_path = tmp_path / "model"
     LlamaConfig(
         architectures=["LlamaForCausalLM"],
@@ -348,6 +347,7 @@ def indexed_scheduler(tmp_path, request, monkeypatch):
         ec_transfer_config=ECTransferConfig(
             ec_connector="ECTieringConnector",
             ec_role="ec_both",
+            ec_connector_extra_config={"ec_cpu_bytes": 1 << 20},
         ),
     )
     ec_config = config.ec_transfer_config
@@ -778,6 +778,15 @@ def test_cache_reset_during_filesystem_read_keeps_admission_working(
     assert primary.get("A") is None
     scheduler.request_finished(request)
     assert primary.alloc("pressure", primary._region.num_blocks) is not None
+
+
+def test_waiting_request_hold_does_not_keep_engine_stepping(indexed_scheduler):
+    scheduler = indexed_scheduler
+    scheduler._primary.alloc("C", 2, (2, 32))
+    scheduler._primary.mark_ready("C")
+    scheduler.on_new_request(image_request("C", request_id="waiting"))
+    assert not scheduler._primary.get("C").evictable
+    assert not scheduler.has_pending_push_work()
 
 
 def test_cpu_full_is_feature_miss_but_submitted_read_stays_pending(
