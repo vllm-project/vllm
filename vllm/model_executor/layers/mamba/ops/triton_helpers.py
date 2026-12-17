@@ -19,7 +19,7 @@ def launch_autotuned(
     argument, several microseconds of host time per launch. This builds an
     equivalent key directly from `kwargs`: the values of the kernel's
     autotune `key` arguments plus the dtype (or `None`) of every argument.
-    The picked config's keyword arguments are kept, not rebuilt per launch.
+    It also caches the picked config's keyword arguments.
 
     `variant` holds extra kernel arguments that make the kernel skip or
     redirect work. The variant runs with the config picked for `kwargs`

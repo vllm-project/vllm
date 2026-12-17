@@ -117,6 +117,7 @@ def _mamba_chunk_scan_combined_fwd(
     if short_seq_path is None:
         if num_single_chunk_seqs is None:
             # Each sequence has one chunk or at least two.
+            assert cu_chunk_seqlens is not None and last_chunk_indices is not None
             nchunks = cu_chunk_seqlens.shape[0] - 1
             num_single_chunk_seqs = 2 * last_chunk_indices.shape[0] - nchunks
         short_seq_path = num_single_chunk_seqs >= _SHORT_SEQ_PATH_MIN_SEQS

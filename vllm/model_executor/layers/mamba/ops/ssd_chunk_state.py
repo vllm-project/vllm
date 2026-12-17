@@ -245,8 +245,7 @@ def _chunk_state_fwd_kernel(
     # compiled out.
     USE_TD: tl.constexpr = False,
     # Final-state write (see _chunk_state_fwd): (seq_idx, initial_states or
-    # None, final_states, final_state_indices). Launches without it compile
-    # as before; one tuple instead of four pointers costs them less host time.
+    # None, final_states, final_state_indices).
     final_states=None,
     stride_final_states_slot: tl.int64 = 0,
     stride_final_state_indices: tl.int64 = 0,
@@ -489,6 +488,7 @@ def _chunk_state_fwd(
     if final_states is not None:
         assert final_states.stride()[1:] == states.stride()[1:]
         assert initial_states is None or initial_states.is_contiguous()
+        assert final_state_indices is not None
         variant = dict(
             final_states=(seq_idx, initial_states, final_states, final_state_indices),
             stride_final_states_slot=final_states.stride(0),

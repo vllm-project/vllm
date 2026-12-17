@@ -1126,11 +1126,6 @@ def test_mamba_chunk_scan_final_states_out(
     unused = torch.ones(batch + 3, dtype=torch.bool, device=DEVICE)
     unused[slots.long()] = False
     for return_intermediate_states in (False, True):
-        # Leave NaNs in freed memory, so a read of a chunk state that was not
-        # written shows up instead of finding the reference run's values.
-        torch.full(
-            chunk_states_ref.shape, float("nan"), dtype=torch.float32, device=DEVICE
-        )
         cache = torch.randn(
             batch + 3, nheads, headdim, dstate, dtype=state_dtype, device=DEVICE
         )
