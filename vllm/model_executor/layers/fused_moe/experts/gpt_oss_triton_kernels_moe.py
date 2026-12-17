@@ -1520,6 +1520,17 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
         if global_num_experts == -1:
             global_num_experts = E
 
+        lora = self.fork_w13_lora(
+            hidden_states,
+            global_topk_ids,
+            topk_weights,
+            expert_map,
+            w1,
+            w2,
+            w13_out_dim=N,
+            input_is_unquantized=True,
+        )
+
         # Note that the output tensor might be in workspace13
         intermediate_cache1 = _resize_cache(workspace2, (batch_dim, M * topk, N))
         intermediate_cache3 = _resize_cache(workspace2, (batch_dim, M * topk, K))
@@ -1546,36 +1557,14 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
         # before passing it to activation — exactly mirroring the old
         # decorator approach which modified the gathered tensor in-place.
         act_input = intermediate_cache1.view(-1, N)[gather_indx.dst_indx]
-
-        sorted_token_ids_lora = None
-        expert_ids_lora = None
-        num_tokens_post_padded_lora = None
-        token_lora_mapping = None
-        lora_context = self._lora_context
-        if lora_context is not None:
-            (
-                sorted_token_ids_lora,
-                expert_ids_lora,
-                num_tokens_post_padded_lora,
-                token_lora_mapping,
-            ) = self.apply_w13_lora(
-                lora_context,
-                y=act_input,
-                x=hidden_states,
-                topk_ids=global_topk_ids,
-                topk_weights=topk_weights,
-                expert_map=expert_map,
-                w1=w1,
-                w2=w2,
-                num_tokens=M,
-                top_k_num=topk,
-            )
+        self.join_w13_lora(lora, act_input)
 
         self.activation(
             activation,
             intermediate_cache2,
             act_input,
         )
+        self.fork_w2_lora(lora, intermediate_cache2)
 
         # matmul_ogs grouped reduction fuses sum across multiple experts:
         # y[dst_indx // n_expts_act, :] += x
@@ -1595,21 +1584,7 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
 
         # w2 LoRA: after matmul_ogs with scatter_indx, intermediate_cache3 is
         # in token-topk order, matching the (M, topk, K) layout add_lora_w2 expects.
-        if lora_context is not None:
-            self.apply_w2_lora(
-                lora_context,
-                y=intermediate_cache3.view(-1, topk, K),
-                x=intermediate_cache2,
-                topk_weights=topk_weights,
-                sorted_token_ids_lora=sorted_token_ids_lora,
-                expert_ids_lora=expert_ids_lora,
-                num_tokens_post_padded_lora=num_tokens_post_padded_lora,
-                token_lora_mapping=token_lora_mapping,
-                num_tokens=M,
-                w1=w1,
-                w2=w2,
-                top_k_num=topk,
-            )
+        self.join_w2_lora(lora, intermediate_cache3.view(-1, topk, K))
 
         # matmul_ogs leaves invalid (-1 / non-local EP) slots unwritten.
         # Reduce over topk skipping those slots.

@@ -69,7 +69,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 
 
 @triton.jit
@@ -357,12 +356,23 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             torch.int8,
         ]
 
+        # LoRA w13 only needs routing and the unquantized input, so with dual
+        # stream it overlaps everything up to the base w13 GEMM.
+        lora = self.fork_w13_lora(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            expert_map,
+            w1,
+            w2,
+            w13_out_dim=w1.size(1),
+            input_is_unquantized=self.expects_unquantized_inputs,
+        )
+
         # Quantize gathered activations after dispatch when prepare deferred
-        # quantization. LoRA also needs the floating-point gathered input.
-        lora_unquantized_hidden_states: torch.Tensor | None = None
+        # quantization.
         if self.expects_unquantized_inputs:
             assert a1q_scale is None
-            lora_unquantized_hidden_states = hidden_states
             hidden_states, a1q_scale = moe_kernel_quantize_input(
                 hidden_states,
                 self.a1_scale,
@@ -503,35 +513,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             # GEMM fills padding inside active blocks; quantization skips the tail.
             intermediate_cache1 = workspace2.new_empty((num_sorted_rows, 1, N))
 
-        # LoRA w13: applied to intermediate_cache1 before activation. When
-        # the LoRA layer requested a dual-stream schedule, we run base w13
-        # GEMM on the default stream and the LoRA fast-path on aux_stream;
-        # the LoRA writes its delta into a fresh zero buffer (add_inputs=
-        # False) and we sum it into intermediate_cache1 after both finish.
-        #
-        # The LoRA shrink kernel needs unquantized, gathered-layout
-        # activations. When activation quant was deferred to this kernel
-        # (expects_unquantized_inputs), the input we quantized above is exactly
-        # that, so use it directly. Otherwise fall back to the context stash
-        # (e.g. weight-only quant), guarding on a row-count match so a
-        # DP-gathered layout never indexes a local stash out of bounds.
-        sorted_token_ids_lora = None
-        expert_ids_lora = None
-        num_tokens_post_padded_lora = None
-        token_lora_mapping = None
-        lora_context = self._lora_context
-        aux_stream = lora_context and lora_context.aux_stream_for(num_tokens)
-        if lora_unquantized_hidden_states is not None:
-            lora_x = lora_unquantized_hidden_states
-        elif (
-            lora_context is not None
-            and lora_context.original_hidden_states is not None
-            and lora_context.original_hidden_states.shape[0] == hidden_states.shape[0]
-        ):
-            lora_x = lora_context.original_hidden_states
-        else:
-            lora_x = hidden_states
-
         # TODO: The fallback to self.a1_scale was added for deferred static
         # activation quantization in https://github.com/vllm-project/vllm/pull/40857.
         # Activation emulation relies solely on `a1q_scale` output of
@@ -549,89 +530,31 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             and self.router_weight_application() == mk.RouterWeightApplication.GEMM1
         )
 
-        def _base_w13_fn():
-            invoke_fused_moe_triton_kernel(
-                hidden_states,
-                w1,
-                intermediate_cache1,
-                input_scale,
-                self.w1_scale,
-                topk_weights if weight_in_gemm1 else None,
-                sorted_token_ids,
-                expert_ids,
-                num_tokens_post_padded,
-                weight_in_gemm1,
-                top_k_num,
-                config,
-                compute_type=compute_type,
-                use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
-                use_int8_w8a8=self.quant_config.use_int8_w8a8,
-                use_int8_w8a16=self.quant_config.use_int8_w8a16,
-                use_int4_w4a16=self.quant_config.use_int4_w4a16,
-                per_channel_quant=self.per_act_token_quant,
-                per_out_ch_quant=self.per_out_ch_quant,
-                block_shape=self.block_shape,
-                B_bias=self.w1_bias,
-                C_is_sorted=use_sorted_a,
-            )
-
-        if lora_context is not None and aux_stream is not None:
-            # add_inputs=False: kernel overwrites lora_delta_w13. zeros (not
-            # empty) so untouched rows -- e.g. blocks where every program
-            # early-exits because lora_id<0 -- stay at zero and the trailing
-            # add_() is a no-op there.
-            lora_delta_w13 = torch.zeros_like(intermediate_cache1)
-
-            def _lora_w13_fn():
-                return self.apply_w13_lora(
-                    lora_context,
-                    y=lora_delta_w13,
-                    x=lora_x,
-                    topk_ids=topk_ids,
-                    topk_weights=topk_weights,
-                    expert_map=expert_map,
-                    w1=w1,
-                    w2=w2,
-                    num_tokens=num_tokens,
-                    top_k_num=top_k_num,
-                    add_inputs=False,
-                )
-
-            assert lora_context.events is not None
-            _, lora_meta = maybe_execute_in_parallel(
-                _base_w13_fn,
-                _lora_w13_fn,
-                lora_context.events[0],
-                lora_context.events[1],
-                aux_stream,
-            )
-            (
-                sorted_token_ids_lora,
-                expert_ids_lora,
-                num_tokens_post_padded_lora,
-                token_lora_mapping,
-            ) = lora_meta
-            intermediate_cache1.add_(lora_delta_w13)
-        else:
-            _base_w13_fn()
-            if lora_context is not None:
-                (
-                    sorted_token_ids_lora,
-                    expert_ids_lora,
-                    num_tokens_post_padded_lora,
-                    token_lora_mapping,
-                ) = self.apply_w13_lora(
-                    lora_context,
-                    y=intermediate_cache1,
-                    x=lora_x,
-                    topk_ids=topk_ids,
-                    topk_weights=topk_weights,
-                    expert_map=expert_map,
-                    w1=w1,
-                    w2=w2,
-                    num_tokens=num_tokens,
-                    top_k_num=top_k_num,
-                )
+        invoke_fused_moe_triton_kernel(
+            hidden_states,
+            w1,
+            intermediate_cache1,
+            input_scale,
+            self.w1_scale,
+            topk_weights if weight_in_gemm1 else None,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            weight_in_gemm1,
+            top_k_num,
+            config,
+            compute_type=compute_type,
+            use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
+            use_int8_w8a8=self.quant_config.use_int8_w8a8,
+            use_int8_w8a16=self.quant_config.use_int8_w8a16,
+            use_int4_w4a16=self.quant_config.use_int4_w4a16,
+            per_channel_quant=self.per_act_token_quant,
+            per_out_ch_quant=self.per_out_ch_quant,
+            block_shape=self.block_shape,
+            B_bias=self.w1_bias,
+            C_is_sorted=use_sorted_a,
+        )
+        self.join_w13_lora(lora, intermediate_cache1)
 
         a2q_scale: torch.Tensor | None = None
 
@@ -665,7 +588,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             and self.activation_config.clamp_limit is None
             and self.quant_config.use_fp8_w8a8
             and self.block_shape == [128, 128]
-            and lora_context is None
+            and lora is None
             and not is_deep_gemm_e8m0_used()
         ):
             qintermediate_cache2, a2q_scale = ops.silu_and_mul_per_block_quant(
@@ -683,7 +606,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             and self.block_shape is None
             and a2_scale is None
             and not self.quantization_emulation
-            and lora_context is None
+            and lora is None
         ):
             assert cache2_dim * 2 == N, (
                 "silu_mul_token_quant fuses SiLU-and-mul, which halves N "
@@ -703,6 +626,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             self.activation(
                 activation, intermediate_cache2, intermediate_cache1.view(-1, N)
             )
+            self.fork_w2_lora(lora, intermediate_cache2)
 
             # Row-local schemes quantize per row, but a per-tensor dynamic
             # scale spans the whole activation. Restrict it to routed rows so
@@ -723,92 +647,40 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 quantization_emulation=self.quantization_emulation,
             )
 
-        # LoRA w2: applied to intermediate_cache3 before moe_sum, using the
-        # unquantized intermediate_cache2 as the lora_a input.  Reuses the
-        # sorted_token_ids_lora computed above. Same dual-stream pattern as
-        # the w13 pair: base GEMM on default stream, LoRA delta on aux,
-        # join via .add_() into intermediate_cache3.
-        def _base_w2_fn():
-            if use_sorted_a:
-                assert tma_down_config is not None
-                down_config = {
-                    **tma_down_config,
-                    "BLOCK_SIZE_M": config["BLOCK_SIZE_M"],
-                }
-            else:
-                down_config = config
-            invoke_fused_moe_triton_kernel(
-                qintermediate_cache2,
-                w2,
-                intermediate_cache3,
-                a2q_scale,
-                self.w2_scale,
-                topk_weights,
-                sorted_token_ids,
-                expert_ids,
-                num_tokens_post_padded,
-                not defer
-                and self._apply_router_weight_in_gemm2(apply_router_weight_on_input),
-                1,
-                down_config,
-                compute_type=compute_type,
-                use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
-                use_int8_w8a8=self.quant_config.use_int8_w8a8,
-                use_int8_w8a16=self.quant_config.use_int8_w8a16,
-                use_int4_w4a16=self.quant_config.use_int4_w4a16,
-                per_channel_quant=self.per_act_token_quant,
-                per_out_ch_quant=self.per_out_ch_quant,
-                block_shape=self.block_shape,
-                B_bias=self.w2_bias,
-                A_is_sorted=use_sorted_a,
-            )
-
-        if lora_context is not None and aux_stream is not None:
-            lora_delta_w2 = torch.zeros_like(intermediate_cache3)
-
-            def _lora_w2_fn():
-                self.apply_w2_lora(
-                    lora_context,
-                    y=lora_delta_w2,
-                    x=intermediate_cache2,
-                    topk_weights=topk_weights,
-                    sorted_token_ids_lora=sorted_token_ids_lora,
-                    expert_ids_lora=expert_ids_lora,
-                    num_tokens_post_padded_lora=num_tokens_post_padded_lora,
-                    token_lora_mapping=token_lora_mapping,
-                    num_tokens=num_tokens,
-                    w1=w1,
-                    w2=w2,
-                    top_k_num=top_k_num,
-                    add_inputs=False,
-                )
-
-            assert lora_context.events is not None
-            maybe_execute_in_parallel(
-                _base_w2_fn,
-                _lora_w2_fn,
-                lora_context.events[2],
-                lora_context.events[3],
-                aux_stream,
-            )
-            intermediate_cache3.add_(lora_delta_w2)
+        if use_sorted_a:
+            assert tma_down_config is not None
+            down_config = {
+                **tma_down_config,
+                "BLOCK_SIZE_M": config["BLOCK_SIZE_M"],
+            }
         else:
-            _base_w2_fn()
-            if lora_context is not None:
-                self.apply_w2_lora(
-                    lora_context,
-                    y=intermediate_cache3,
-                    x=intermediate_cache2,
-                    topk_weights=topk_weights,
-                    sorted_token_ids_lora=sorted_token_ids_lora,
-                    expert_ids_lora=expert_ids_lora,
-                    num_tokens_post_padded_lora=num_tokens_post_padded_lora,
-                    token_lora_mapping=token_lora_mapping,
-                    num_tokens=num_tokens,
-                    w1=w1,
-                    w2=w2,
-                    top_k_num=top_k_num,
-                )
+            down_config = config
+        invoke_fused_moe_triton_kernel(
+            qintermediate_cache2,
+            w2,
+            intermediate_cache3,
+            a2q_scale,
+            self.w2_scale,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            not defer
+            and self._apply_router_weight_in_gemm2(apply_router_weight_on_input),
+            1,
+            down_config,
+            compute_type=compute_type,
+            use_fp8_w8a8=self.quant_config.use_fp8_w8a8,
+            use_int8_w8a8=self.quant_config.use_int8_w8a8,
+            use_int8_w8a16=self.quant_config.use_int8_w8a16,
+            use_int4_w4a16=self.quant_config.use_int4_w4a16,
+            per_channel_quant=self.per_act_token_quant,
+            per_out_ch_quant=self.per_out_ch_quant,
+            block_shape=self.block_shape,
+            B_bias=self.w2_bias,
+            A_is_sorted=use_sorted_a,
+        )
+        self.join_w2_lora(lora, intermediate_cache3)
 
         if defer:
             routed = route_major_moe_output(
