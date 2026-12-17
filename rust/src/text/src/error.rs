@@ -73,6 +73,10 @@ pub enum Error {
     TruncateUnsupportedWithMultimodal,
     #[error("invalid repetition detection params: {message}")]
     InvalidRepetitionDetection { message: String },
+    #[error("`{param}` is not supported with beam search.")]
+    UnsupportedWithBeamSearch { param: &'static str },
+    #[error("a beam search step returned no logprobs")]
+    BeamStepWithoutLogprobs,
     #[error("text request stream `{request_id}` closed before terminal output")]
     StreamClosedBeforeTerminalOutput { request_id: String },
     #[error(transparent)]
@@ -90,6 +94,13 @@ pub enum ErrorKind {
     /// with the canonical offending parameter name when attributable to a
     /// single field.
     InvalidRequest { param: Option<&'static str> },
+    /// The request is well-formed but names content that cannot be used,
+    /// such as a media URL that cannot be fetched (HTTP 422 / gRPC
+    /// `INVALID_ARGUMENT`).
+    Unprocessable,
+    /// The request could not be taken now, so retrying later may succeed
+    /// (HTTP 503 / gRPC `UNAVAILABLE`).
+    Unavailable,
     /// Server-side or internal failure (HTTP 500 / gRPC `INTERNAL`).
     Internal,
 }
@@ -113,7 +124,8 @@ impl ErrorKind {
 
 impl Error {
     /// Classify this error as a client request-validation failure (with its
-    /// canonical OpenAI `param`, if any) or an internal server failure.
+    /// canonical OpenAI `param`, if any), a request that cannot be taken now,
+    /// or an internal server failure.
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::PromptTooLong { .. } | Self::PromptFillsContext { .. } => {
@@ -138,12 +150,13 @@ impl Error {
             Self::InvalidRepetitionDetection { .. } => {
                 ErrorKind::invalid_param("repetition_detection")
             }
+            Self::UnsupportedWithBeamSearch { param } => ErrorKind::invalid_param(param),
             Self::TokenizerUnavailable
             | Self::MinTokensExceedsMaxTokens { .. }
             | Self::GreedyParallelSampling { .. } => ErrorKind::invalid_request(),
-            Self::Tokenizer(_) | Self::StreamClosedBeforeTerminalOutput { .. } => {
-                ErrorKind::Internal
-            }
+            Self::Tokenizer(_)
+            | Self::StreamClosedBeforeTerminalOutput { .. }
+            | Self::BeamStepWithoutLogprobs => ErrorKind::Internal,
             Self::Llm(error) => match error {
                 // An empty tokenized prompt detected later, at request prepare
                 // time, surfaces through the transparent Llm wrapper.
@@ -156,26 +169,15 @@ impl Error {
                 | LlmError::InvalidMultimodalInput { .. }
                 | LlmError::RemoteInvalidRequest { .. } => ErrorKind::invalid_request(),
                 LlmError::EngineCoreClient(error) => engine_core_error_kind(error),
+                LlmError::Unavailable { .. }
+                | LlmError::QueueFull
+                | LlmError::PrefillBacklogFull => ErrorKind::Unavailable,
                 LlmError::SamplingMaskTokenCountMismatch { .. }
                 | LlmError::AuxOutputRows(_)
-                | LlmError::Unavailable { .. }
-                | LlmError::QueueFull
-                | LlmError::PrefillBacklogFull
                 | LlmError::Remote { .. } => ErrorKind::Internal,
             },
             Self::EngineCore(error) => engine_core_error_kind(error),
         }
-    }
-
-    /// Whether the request could not be taken now, so retrying later may
-    /// succeed.
-    pub fn is_unavailable(&self) -> bool {
-        matches!(
-            self,
-            Self::Llm(
-                LlmError::Unavailable { .. } | LlmError::QueueFull | LlmError::PrefillBacklogFull
-            )
-        )
     }
 }
 
