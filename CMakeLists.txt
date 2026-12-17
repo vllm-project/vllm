@@ -1074,7 +1074,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
     # Registrations of the ROCm ops built into _C_stable_libtorch, in the
     # _rocm_C namespace.
-    list(APPEND VLLM_STABLE_EXT_SRC "csrc/rocm/torch_bindings_stable.cpp")
+    list(APPEND VLLM_STABLE_EXT_SRC "csrc/rocm/torch_bindings.cpp")
   endif()
 
   message(STATUS "Enabling C_stable extension.")
@@ -1115,7 +1115,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     message(STATUS
       "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
   endif()
-  # These gate the RDNA registrations in rocm/torch_bindings_stable.cpp.
+  # These gate the RDNA registrations in rocm/torch_bindings.cpp.
   if(VLLM_ROCM_HAS_GFX1100)
     target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_GFX1100)
   endif()
@@ -1422,7 +1422,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int8_n4.cu"
     "csrc/rocm/skinny_gemms_int8_n5.cu")
   # All families are built into _rocm_C_skinny below. Their op registrations
-  # are in rocm/torch_bindings_stable.cpp, built into _C_stable_libtorch.
+  # are in rocm/torch_bindings.cpp, built into _C_stable_libtorch.
   list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC} ${VLLM_SKINNY_INT8_SRC})
 
   # skinny_gemms*.cu are built on gfx9/gfx11 ISA (MFMA, dot2/dot4, legacy
