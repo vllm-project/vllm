@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import torch
 
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed.eplb.eplb_state import EplbLayerState, EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
@@ -142,6 +143,12 @@ class RoutedExperts(PluggableLayer):
         self.global_num_experts = moe_config.num_experts
         self.local_num_experts = moe_config.num_local_experts
         self.params_dtype = params_dtype
+        # An `initial_placement` plan puts any expert in a redundant slot.
+        vllm_config = get_current_vllm_config_or_none()
+        self.has_initial_placement = (
+            vllm_config is not None
+            and vllm_config.parallel_config.eplb_config.initial_placement is not None
+        )
 
         # Register buffers for state_dict compatibility
         self.update_expert_map_info()
@@ -726,18 +733,29 @@ class RoutedExperts(PluggableLayer):
         loaded = [self._load_expert_weight(*args, slot, True) for slot in slots]
         return any(loaded) if return_success else None
 
+    def _fills_copies(self) -> bool:
+        """Whether `weight_loader` writes each routed expert into every slot
+        that starts as its copy: EPLB initializes redundant slot `p` as a copy
+        of expert `p % num_logical`, until it registers its own map."""
+        return not (
+            self.moe_config.num_experts == self.moe_config.num_logical_experts
+            or getattr(self, "expert_substitution", None) is not None
+            or self.has_initial_placement
+            or (
+                self.eplb_state is not None
+                and self.eplb_state.logical_to_physical_map is not None
+            )
+        )
+
     def _eplb_slots(self, expert_id: int) -> list[int] | None:
-        """The physical slots that start with routed expert `expert_id`: EPLB
-        initializes redundant slot `p` as a copy of expert `p % num_logical`.
-        None loads `expert_id` as given."""
+        """The physical slots that start with routed expert `expert_id`, or
+        None to load `expert_id` as given."""
         num_physical = self.moe_config.num_experts
         num_logical = self.moe_config.num_logical_experts
         if (
-            num_physical == num_logical
-            or expert_id is None  # gpt-oss MXFP4 loads all experts at once
+            expert_id is None  # gpt-oss MXFP4 loads all experts at once
             or expert_id >= num_physical  # fused shared expert
-            or getattr(self, "expert_substitution", None) is not None
-            or (self.eplb_state and self.eplb_state.logical_to_physical_map is not None)
+            or not self._fills_copies()
         ):
             return None
         if expert_id >= num_logical:
@@ -1189,8 +1207,8 @@ class RoutedExperts(PluggableLayer):
 
                 # Unified loading logic for fused and non-fused experts
                 loaded_experts = experts_shard.unbind()
-                if is_fused and self.eplb_state is not None:
-                    # Once EPLB is registered ids name slots: refill the copies.
+                if is_fused and not self._fills_copies():
+                    # The loader does not fill the copies: expand to every slot.
                     physical_to_logical = (
                         EplbState.build_initial_global_physical_to_logical_map(
                             len(loaded_experts),

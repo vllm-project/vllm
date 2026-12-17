@@ -583,6 +583,8 @@ class TestLoadWeightsExpertMapping:
             num_logical_experts=16,
         )
         experts.eplb_state = None
+        experts.has_initial_placement = False
+        experts._fills_copies = partial(RoutedExperts._fills_copies, experts)
         experts.get_expert_mapping = lambda **_: mapping
         experts.is_fused_checkpoint_transposed = transposed
         experts._orient_fused_weight = RoutedExperts._orient_fused_weight
@@ -709,7 +711,14 @@ class TestLoadWeightsExpertMapping:
             torch.testing.assert_close(call[3], expected, rtol=0, atol=0)
 
     @staticmethod
-    def _load_slots(mapping, weights, *, num_redundant_experts=4, eplb_map=None):
+    def _load_slots(
+        mapping,
+        weights,
+        *,
+        num_redundant_experts=4,
+        eplb_map=None,
+        initial_placement=False,
+    ):
         """Load through `RoutedExperts.weight_loader`; return the written slots."""
         experts = torch.nn.Module()
         experts.layer_name = "model.layers.0.mlp.experts"
@@ -720,6 +729,8 @@ class TestLoadWeightsExpertMapping:
             num_logical_experts=16,
         )
         experts.eplb_state = SimpleNamespace(logical_to_physical_map=eplb_map)
+        experts.has_initial_placement = initial_placement
+        experts._fills_copies = partial(RoutedExperts._fills_copies, experts)
         experts.get_expert_mapping = lambda **_: mapping
         experts.is_fused_checkpoint_transposed = False
         experts._orient_fused_weight = RoutedExperts._orient_fused_weight
@@ -765,6 +776,15 @@ class TestLoadWeightsExpertMapping:
             self._mapping(),
             [("1.down_proj.weight", torch.ones(4, 3))],
             eplb_map=torch.zeros(16, 2, dtype=torch.long),
+        )
+        assert [slot[:2] for slot in slots] == [("w2", 1)]
+
+    def test_ids_load_as_given_with_an_initial_placement(self):
+        """An `initial_placement` plan may put any expert in a redundant slot."""
+        slots = self._load_slots(
+            self._mapping(),
+            [("1.down_proj.weight", torch.ones(4, 3))],
+            initial_placement=True,
         )
         assert [slot[:2] for slot in slots] == [("w2", 1)]
 
