@@ -5,6 +5,9 @@ from typing import TYPE_CHECKING, Any, get_args
 
 from vllm.config.speculative import MTPModelTypes
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kNvfp4Static,
+)
 from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     SpeculatorConfig,
@@ -121,8 +124,13 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
                 raise ValueError(
                     "draft_token_map_dynamic_rows needs draft_token_map_static_rows."
                 )
-        elif spec.draft_lm_head_quantization == "fp8":
-            raise ValueError("draft_token_map rows are NVFP4, not fp8.")
+        elif (
+            quant := spec.draft_lm_head_quantization
+        ) is not None and quant.weight != kNvfp4Static:
+            raise ValueError(
+                "draft_token_map rows are NVFP4: leave draft_lm_head_quantization "
+                "unset or set it to 'nvfp4'."
+            )
         if spec.index_share_for_mtp_iteration is None:
             return
         if spec.draft_model_config is None:

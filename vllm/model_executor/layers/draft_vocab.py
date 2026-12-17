@@ -23,6 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
+from vllm.config.quantization import QuantSpec
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
@@ -30,6 +31,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTensorSym,
     kFp8StaticChannelSym,
+    kNvfp4Static,
     weight_amax,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -230,7 +232,9 @@ class DraftVocab:
         self.head = head
         self.num_static_rows = static_rows
         self.num_dynamic_rows = dynamic_rows
-        self.static_head = quantized_lm_head_copy(head, "nvfp4", static_rows)
+        self.static_head = quantized_lm_head_copy(
+            head, QuantSpec(weight=kNvfp4Static), static_rows
+        )
         if dynamic_rows:
             self.rank_rows = math.ceil((vocab_size - static_rows) / head.tp_size)
             self.first_row = head.tp_rank * self.rank_rows
