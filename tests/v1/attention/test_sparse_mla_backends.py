@@ -4105,7 +4105,7 @@ def test_hisparse_kv_update_writes_device_cache():
         k_pe,
         attention_cache,
         slots,
-        SimpleNamespace(num_decode_tokens=0),
+        SimpleNamespace(num_decode_tokens=0, pcp_partitioned=False),
         "auto",
         torch.tensor(1.0, device=device),
     )
