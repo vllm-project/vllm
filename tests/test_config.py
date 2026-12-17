@@ -1631,6 +1631,35 @@ def test_breakable_cudagraph_platform_default(
         default_breakable_cudagraph_architectures.cache_clear()
 
 
+@pytest.mark.parametrize("requested", [True, False])
+def test_breakable_cudagraph_requested_in_config(monkeypatch, requested):
+    """A value set in CompilationConfig wins over the architecture default,
+    including when a derived config resolves it again."""
+    from vllm.config.vllm import default_breakable_cudagraph_architectures
+    from vllm.platforms import current_platform
+
+    monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
+    for name in ("cuda", "rocm", "xpu", "cpu"):
+        monkeypatch.setattr(current_platform, f"is_{name}", lambda n=name: n == "rocm")
+    default_breakable_cudagraph_architectures.cache_clear()
+    # The architecture default is the opposite of the request.
+    architecture = "LlamaForCausalLM" if requested else "Qwen4ExpForCausalLM"
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(architectures=[architecture]),
+        compilation_config=CompilationConfig(use_breakable_cudagraph=requested),
+    )
+    config._uses_breakable_cudagraph_by_default = lambda: (
+        VllmConfig._uses_breakable_cudagraph_by_default(config)
+    )
+
+    try:
+        for _ in range(2):
+            assert VllmConfig._maybe_enable_breakable_cudagraph(config) is requested
+            assert config.compilation_config.use_breakable_cudagraph is requested
+    finally:
+        default_breakable_cudagraph_architectures.cache_clear()
+
+
 @pytest.mark.parametrize(
     "case,hidden,heads,intermediate,tp,expected",
     [
