@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Main-attention metadata shared by the QSA platform implementations."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
 import torch
@@ -25,7 +25,7 @@ class Qwen4ExpQSAMetadata(AttentionMetadata):
     slot_mapping: torch.Tensor
     # Every row's selection is its whole causal prefix, so the attention may
     # run dense; set only by a platform builder that has a dense path.
-    use_dense_attention: bool = False
+    use_dense_attention: bool = field(default=False, kw_only=True)
 
 
 class Qwen4ExpQSAMetadataBuilder(AttentionMetadataBuilder[Qwen4ExpQSAMetadata]):
