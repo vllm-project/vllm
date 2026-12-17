@@ -20,9 +20,40 @@ from vllm.v1.worker.gpu.input_batch import (
     get_num_sampled_and_rejected,
     set_dummy_context,
 )
+from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import (
+    prepare_prefill_inputs,
+)
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 DEVICE = current_platform.device_type
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="triton kernel needs CUDA or XPU",
+)
+def test_standalone_draft_prefill_masks_only_out_of_vocab_ids():
+    device = torch.device(DEVICE)
+    batch = InputBatch.make_dummy(
+        1, 4, InputBuffers(1, 4, device), is_padding=False, is_prefill=True
+    )
+    ids = [0, 31, 32, -1]
+    batch.input_ids.copy_(torch.tensor(ids, device=device))
+    draft = InputBuffers(1, 5, device)
+    prepare_prefill_inputs(
+        input_buffers=draft,
+        input_batch=batch,
+        last_sampled=torch.tensor([7], device=device),
+        num_rejected=torch.tensor([0], device=device),
+        expanded_input_ids=draft.input_ids,
+        expanded_positions=draft.positions,
+        last_token_indices=torch.empty(1, dtype=torch.int64, device=device),
+        max_num_reqs=1,
+        max_model_len=16,
+        vocab_size=32,
+    )
+    assert draft.input_ids.tolist() == [0, 31, 0, 0, 7]
+    assert batch.input_ids.tolist() == ids
 
 
 def test_dummy_profile_context_preserves_padded_rows():
