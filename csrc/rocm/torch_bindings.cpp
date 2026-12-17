@@ -12,58 +12,8 @@
 // https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/README.md#annotations
 
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
-  // vLLM custom ops for rocm
-
-// The skinny GEMM sources (LLMM1/wvSplitK/wvSplitKrc/wvSplitKQ,
-// csrc/rocm/skinny_gemms*.cu) are excluded on gfx1250 (gfx9/gfx11 ISA,
-// unsupported there); skip these registrations to avoid undefined symbols. vLLM
-// uses default/Triton GEMM for these ops on gfx1250.
-#ifndef VLLM_SKIP_SKINNY_GEMMS
-  // Custom gemm op for matrix-vector multiplication
-  rocm_ops.def(
-      "LLMM1(Tensor in_a, Tensor in_b, int rows_per_block) -> "
-      "Tensor");
-  rocm_ops.impl("LLMM1", torch::kCUDA, &LLMM1);
-
-  // Custom gemm op for skinny matrix-matrix multiplication
-  rocm_ops.def(
-      "wvSplitK(Tensor in_a, Tensor in_b, Tensor? in_bias, int CuCount) -> "
-      "Tensor");
-  rocm_ops.impl("wvSplitK", torch::kCUDA, &wvSplitK);
-
-  // W4A16 grouped skinny GEMM: packed int4 weights, per-group scales,
-  // optional zero points [M/8, K/group_size] int32 for asymmetric
-  // quantization
-  rocm_ops.def(
-      "wvSplitK_int4_g(Tensor in_a, Tensor in_b, Tensor in_scale, "
-      "Tensor? in_zero_points, Tensor? in_bias, int CuCount, "
-      "int group_size) -> Tensor");
-  rocm_ops.impl("wvSplitK_int4_g", torch::kCUDA, &wvSplitK_int4_g);
-
-  // W8A16 skinny GEMM: int8 weights [M, K], scale [M] or [M, K/group_size]
-  rocm_ops.def(
-      "wvSplitK_int8(Tensor in_a, Tensor in_b, Tensor in_scale, "
-      "Tensor? in_bias, int CuCount) -> Tensor");
-  rocm_ops.impl("wvSplitK_int8", torch::kCUDA, &wvSplitK_int8);
-
-  // Custom gemm op for skinny matrix-matrix multiplication
-  rocm_ops.def(
-      "wvSplitKrc(Tensor in_a, Tensor in_b, Tensor? in_bias, int CuCount) -> "
-      "Tensor");
-  rocm_ops.impl("wvSplitKrc", torch::kCUDA, &wvSplitKrc);
-
-  // wvSplitK for fp8
-  rocm_ops.def(
-      "wvSplitKQ(Tensor in_a, Tensor in_b, Tensor? in_bias, Tensor! out_c, "
-      "Tensor scale_a, "
-      "          Tensor scale_b, int CuCount) -> ()");
-  rocm_ops.impl("wvSplitKQ", torch::kCUDA, &wvSplitKQ);
-
-  rocm_ops.def(
-      "swmmacGEMM(Tensor in_a, Tensor in_b, "
-      "Tensor? in_bias, int logical_M, int CuCount) -> Tensor");
-  rocm_ops.impl("swmmacGEMM", torch::kCUDA, &swmmacGEMM);
-#endif  // VLLM_SKIP_SKINNY_GEMMS
+  // vLLM custom ops for rocm. The skinny GEMMs (LLMM1, wvSplitK*, swmmacGEMM)
+  // are registered into this namespace by torch_bindings_stable.cpp.
 
 #ifdef VLLM_ROCM_GFX1100
   // MXFP4 weights x int8 activations GEMV for RDNA3/RDNA3.5 (gfx11) decode,
@@ -113,7 +63,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
 #endif
 
 #ifdef VLLM_ROCM_RDNA_ATTN
-  // RDNA3.5 decode attention (gfx1151).
+  // RDNA decode attention (gfx1150..gfx1153, RDNA4).
   rocm_ops.def("rdna_decode_configs() -> int[]", &rdna_decode_configs);
   rocm_ops.def("rdna_decode_batch_configs() -> int[]",
                &rdna_decode_batch_configs);
@@ -123,7 +73,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor! cnt, Tensor seq_lens, float scale, Tensor? mm_ranges=None, "
       "bool batched=False) -> ()");
   rocm_ops.impl("rdna_decode_attn", torch::kCUDA, &rdna_decode_attn);
-  // RDNA3.5 prefill attention (gfx1151).
+  // RDNA prefill attention (gfx1150..gfx1153, RDNA4).
   rocm_ops.def("rdna_prefill_configs() -> int[]", &rdna_prefill_configs);
   rocm_ops.def("rdna_prefill_batch_configs() -> int[]",
                &rdna_prefill_batch_configs);
@@ -137,26 +87,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("rdna_prefill_attn", torch::kCUDA, &rdna_prefill_attn);
 #endif
 
-  // Custom attention op
-  // Compute the attention between an input query and the cached
-  // keys/values using PagedAttention.
-  rocm_ops.def(
-      "paged_attention(Tensor! out, Tensor exp_sums,"
-      "                Tensor max_logits, Tensor tmp_out,"
-      "                Tensor query, Tensor key_cache,"
-      "                Tensor value_cache, int num_kv_heads,"
-      "                float scale, Tensor block_tables,"
-      "                Tensor seq_lens,"
-      "                Tensor? query_start_loc,"
-      "                int block_size,"
-      "                int max_seq_len,"
-      "                Tensor? alibi_slopes,"
-      "                str kv_cache_dtype,"
-      "                Tensor k_scale, Tensor v_scale,"
-      "                Tensor? fp8_out_scale,"
-      "                str mfma_type,"
-      "                bool use_interleaved_v_cache=False) -> ()");
-  rocm_ops.impl("paged_attention", torch::kCUDA, &paged_attention);
+  // The paged attention op (paged_attention) is registered into this
+  // namespace by torch_bindings_stable.cpp.
 
 #ifdef VLLM_ROCM_GFX115X
   rocm_ops.def(
