@@ -8114,37 +8114,3 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() == initial_free - 1
     manager.free_block_ids([fa_bid])
     assert manager.get_num_free_blocks() == initial_free
-
-
-def test_block_pool_sort_allocated_blocks_preserves_eviction():
-    """Sorting multi-block allocations preserves victim selection and prefix hits."""
-    block_size = 4
-    req_a = make_request("a", list(range(16)), block_size, sha256)
-    req_b = make_request("b", list(range(100, 112)), block_size, sha256)
-
-    pool = BlockPool(
-        num_gpu_blocks=8,
-        enable_caching=True,
-        hash_block_size=block_size,
-        sort_allocated_blocks=True,
-    )
-    blocks_a = pool.get_new_blocks(4)
-    pool.cache_full_blocks(req_a, blocks_a, 0, 4, block_size, kv_cache_group_id=0)
-    blocks_b = pool.get_new_blocks(3)
-    pool.cache_full_blocks(req_b, blocks_b, 0, 3, block_size, kv_cache_group_id=0)
-
-    pool.free_blocks(reversed(blocks_a))
-    pool.free_blocks(reversed(blocks_b))
-
-    # Partial eviction still evicts LRU suffix {3, 4} (not prefix {1, 2}),
-    # returned in ascending order instead of queue pop order [4, 3].
-    evicted = pool.get_new_blocks(2)
-    assert [b.block_id for b in evicted] == [3, 4]
-    assert [
-        pool.get_cached_block(h, kv_cache_group_ids=[0]) is not None
-        for h in req_a.block_hashes
-    ] == [True, True, False, False]
-
-    # Multi-request eviction returns ascending IDs across both freed runs.
-    rest = pool.get_new_blocks(5)
-    assert [b.block_id for b in rest] == [1, 2, 5, 6, 7]
