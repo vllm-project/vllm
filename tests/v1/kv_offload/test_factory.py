@@ -596,9 +596,7 @@ def test_tiering_spec_cleanup_before_scheduler_mapping(
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
-    monkeypatch.setattr(
-        "vllm.v1.kv_offload.cpu.endpoints.local.PIN_MEMORY", False
-    )
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.endpoints.local.PIN_MEMORY", False)
     config = make_offloading_config(
         spec_name="TieringOffloadingSpec",
         worker_kv_bytes_per_block=8,
@@ -778,8 +776,9 @@ def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch, worker_fails):
     if worker_fails:
         with pytest.raises(RuntimeError, match="worker setup failed"):
             spec.create_worker(kv_caches)
-        endpoint.cleanup.assert_called_once_with()
-        region.abort_startup_cleanup.assert_called_once_with()
+        endpoint.abort_startup_cleanup.assert_called_once_with()
+        endpoint.cleanup.assert_not_called()
+        region.abort_startup_cleanup.assert_not_called()
         return
     spec.create_worker(kv_caches)
 

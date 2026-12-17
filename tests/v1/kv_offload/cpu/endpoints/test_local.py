@@ -136,6 +136,30 @@ def test_local_endpoint_cleans_region_when_construction_fails(iid, monkeypatch):
         assert region.mmap_obj is None
 
 
+def test_local_endpoint_aborts_caller_path_when_construction_fails(
+    iid, tmp_path, monkeypatch
+):
+    """Construction failure removes a caller-owned path normal cleanup leaves."""
+    path = tmp_path / "region.mmap"
+
+    def fail() -> int:
+        raise RuntimeError("device init failed")
+
+    monkeypatch.setattr(torch.accelerator, "current_device_index", fail)
+    with _region(
+        iid, mmap_path=str(path), unlink_owner=False, populate=False
+    ) as region:
+        with pytest.raises(RuntimeError, match="device init failed"):
+            LocalCPUEndpoint(
+                kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
+                blocks_per_chunk=1,
+                num_cpu_chunks=3,
+                mmap_region=region,
+                defer_host_setup=True,
+            )
+        assert not path.exists()
+
+
 def test_stop_joins_deferred_setup(iid, monkeypatch):
     """stop() waits for an in-flight host setup before rows can be released."""
     entered = threading.Event()

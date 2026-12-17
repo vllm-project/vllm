@@ -654,8 +654,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         try:
             return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            endpoint.cleanup()
-            worker_mmap.abort_startup_cleanup()
+            endpoint.abort_startup_cleanup()
             raise
 
     @property

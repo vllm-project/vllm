@@ -403,9 +403,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         try:
             return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            endpoint.cleanup()
-            if mmap_region is not None:
-                mmap_region.abort_startup_cleanup()
+            endpoint.abort_startup_cleanup()
             raise
 
     @override
