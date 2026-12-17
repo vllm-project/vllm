@@ -201,6 +201,11 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
 # pad byte (584 B, 576 B pages). The Ampere kernels decode the V4.1 records
 # too (nvidia/specialized_decode/ampere).
 def _use_v41_mxfp8_kv_record() -> bool:
+    if current_platform.is_xpu():
+        from vllm.utils.import_utils import mayiuse_deepklox
+
+        # deepklox's Xe3P sparse decode reads the V4.1 record.
+        return mayiuse_deepklox()
     if current_platform.is_device_capability_family(100):
         return True
     if not current_platform.is_cuda():
@@ -387,6 +392,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
         candidate_block_buffer: torch.Tensor | None = None,
+        replicate_heads: bool = False,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -467,7 +473,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.padded_heads = self.get_padded_num_q_heads(self.n_local_heads)
         # Sink padded to the same head count, initialized to -inf (no sink
         # effect). Weight loading fills the first n_local_heads slots.
-        self.attn_sink = make_attention_sink(self.padded_heads, torch.float32)
+        sink_heads = (
+            self.get_padded_num_q_heads(self.n_heads)
+            if replicate_heads
+            else self.padded_heads
+        )
+        self.attn_sink = make_attention_sink(sink_heads, torch.float32)
 
         self.fused_wqa_wkv = MergedColumnParallelLinear(
             self.hidden_size,
@@ -485,6 +496,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wq_b",
+            disable_tp=replicate_heads,
         )
 
         self.kv_norm = RMSNorm(self.head_dim, self.eps)
@@ -496,9 +508,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=self._wo_a_quant_config(quant_config),
             return_bias=False,
             prefix=f"{prefix}.wo_a",
+            disable_tp=replicate_heads,
         )
         self.wo_a.is_bmm = True
-        self.wo_a.bmm_batch_size = self.n_local_groups
+        self.wo_a.bmm_batch_size = (
+            self.n_groups if replicate_heads else self.n_local_groups
+        )
         self._o_proj_block_size = (
             32 if getattr(self.wo_a, "weight_block_size", None) == [1, 32] else 128
         )
@@ -509,6 +524,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_b",
+            disable_tp=replicate_heads,
         )
         # Set by ``bind_gemm_rs`` when the decoder layer runs sequence
         # parallel and the fused GEMM + reduce-scatter kernel accepts wo_b.
@@ -770,6 +786,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 "FLASHMLA_SPARSE_DSV41",
                 "FLASHMLA_MEGA_ATTN_DSV41",
                 "ROCM_FLASHMLA_SPARSE_DSV41",
+                "XPU_V41_MLA_SPARSE",
             ):
                 from vllm.models.deepseek_v41.common.ops.cache_utils import (
                     _COMBINE_TOPK_SWA_INDICES_KERNEL,
@@ -816,9 +833,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         cache_positions = positions
         pcp_partitioned = False
         if isinstance(attn_metadata, dict):
-            # The KV half of _fused_qnorm_rope_kv_insert, bit for bit, without
-            # the unused query; same as dspark's _insert_context_kv.
-            cache = self.swa_cache_layer.kv_cache
             swa_metadata = cast(
                 "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
             )
@@ -830,18 +844,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 assert swa_metadata.cache_positions is not None
                 slot_mapping = swa_metadata.cache_slot_mapping
                 cache_positions = swa_metadata.cache_positions
-            torch.ops._C.fused_deepseek_v4_kv_rope_insert(
-                cache_kv,
-                cache,
-                slot_mapping,
-                cache_positions,
-                self.rotary_emb.cos_sin_cache,
-                self.swa_cache_layer.block_size,
-                self._flashinfer_fp8_kv_scale
-                if cache.dtype == torch.float8_e4m3fn
-                else None,
-                self.kv_mxfp8,
-            )
+            self._kv_rope_insert(cache_kv, slot_mapping, cache_positions)
         if self.compressor is not None:
             latent = self.compressor(kv_score, positions)
             if pcp_partitioned and latent is not None:
@@ -851,6 +854,25 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 self.indexer._produce_k(
                     latent, cache_positions, self.indexer_rotary_emb
                 )
+
+    def _kv_rope_insert(
+        self, kv: torch.Tensor, slot_mapping: torch.Tensor, positions: torch.Tensor
+    ) -> None:
+        """The KV half of _fused_qnorm_rope_kv_insert, bit for bit, without
+        the unused query; same as dspark's _insert_context_kv."""
+        cache = self.swa_cache_layer.kv_cache
+        torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+            kv,
+            cache,
+            slot_mapping,
+            positions,
+            self.rotary_emb.cos_sin_cache,
+            self.swa_cache_layer.block_size,
+            self._flashinfer_fp8_kv_scale
+            if cache.dtype == torch.float8_e4m3fn
+            else None,
+            self.kv_mxfp8,
+        )
 
     def bind_gemm_rs(self) -> None:
         """Fuse `wo_b` with the sequence-parallel TP reduce-scatter.
@@ -1403,17 +1425,21 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             # DeepGEMM's paged sparse logits need a 256B-aligned block stride;
             # V4 records keep their TMA stride (V4.1's is on the SWA spec).
             block_stride_alignment=(
-                math.lcm(
+                math.lcm(512, page_alignment)
+                if current_platform.is_xpu()
+                else math.lcm(
                     256,
                     1
                     if uses_fp8_ds_mla_layout and _use_v41_mxfp8_kv_record()
                     else page_alignment,
                 )
-                if self.sparse_logits
+            )
+            if (
+                self.sparse_logits
                 and not self.rocm_mxfp4
                 and not current_platform.is_device_capability_family(90)
-                else None
-            ),
+            )
+            else None,
         )
         return FullAttentionManager.layer_config(spec)
 

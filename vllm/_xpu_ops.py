@@ -941,7 +941,7 @@ class xpu_ops:
         return _mhc_pre(*args)
 
     @staticmethod
-    def mhc_pre_delayed(  # unref: ignore[unused-method]
+    def mhc_pre_delayed(
         residual: torch.Tensor,
         fn: torch.Tensor,
         hc_scale: torch.Tensor,
@@ -972,7 +972,7 @@ class xpu_ops:
         )
 
     @staticmethod
-    def mhc_fused_post_pre_delayed(  # unref: ignore[unused-method]
+    def mhc_fused_post_pre_delayed(
         x: torch.Tensor,
         residual: torch.Tensor,
         post_layer_mix: torch.Tensor,
@@ -1343,7 +1343,7 @@ class xpu_ops:
         )
 
     @staticmethod
-    def has_qnorm_rope_kv_quant_insert() -> bool:  # unref: ignore[unused-method]
+    def has_qnorm_rope_kv_quant_insert() -> bool:
         return _DEEPKLOX_AVAILABLE
 
     @staticmethod
