@@ -619,7 +619,10 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             # Per-tensor FP8 KV alone (no ShardQ) also runs at DCP1, e.g. a PP
             # prefill whose KV a DCP8 ShardQ decode receives in the same format.
             if dcp != 8 and (envs.VLLM_ROCM_DCP_SHARDQ or dcp != 1):
-                raise ValueError("ROCm ShardQ requires DCP8")
+                raise ValueError(
+                    "ROCm ShardQ requires DCP8; per-tensor FP8 MLA KV without "
+                    "ShardQ also runs at DCP1"
+                )
             if not envs.VLLM_ROCM_DCP_SHARDQ_FP8_Q:
                 raise ValueError("576B ShardQ requires FP8 Q")
             if cache_config.cache_dtype not in ("auto", "fp8", "fp8_e4m3"):
