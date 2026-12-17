@@ -75,6 +75,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayout,
+    KVCacheTensor,
     KVCacheViews,
     MLAAttentionSpec,
 )
@@ -245,6 +246,29 @@ def _make_worker_vllm_config(
     )
 
 
+def _make_two_attention_group_kv_cache_config() -> KVCacheConfig:
+    spec = AttentionSpec(
+        block_size=maybe_update_block_size(16),
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    layer_groups = [["model.layers.0.self_attn"], ["model.layers.1.self_attn"]]
+    return KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=spec.page_size_bytes * 4,
+                layers=layers,
+                layer_stride=spec.page_size_bytes * 4,
+                block_stride=spec.page_size_bytes,
+            )
+            for layers in layer_groups
+        ],
+        kv_cache_groups=[make_kv_cache_group(layers, spec) for layers in layer_groups],
+    )
+
+
 def _make_compressed_kv_cache_config() -> KVCacheConfig:
     spec = MLAAttentionSpec(
         block_size=384,
@@ -253,7 +277,13 @@ def _make_compressed_kv_cache_config() -> KVCacheConfig:
         dtype=torch.uint8,
         tokens_per_state=8,
     )
-    return KVCacheConfig(2, [], [make_kv_cache_group(["summary"], spec)])
+    page = spec.page_size_bytes
+    layer = "model.layers.0.summary"
+    return KVCacheConfig(
+        2,
+        [KVCacheTensor(2 * page, [layer], layer_stride=2 * page, block_stride=page)],
+        [make_kv_cache_group([layer], spec)],
+    )
 
 
 def _make_packed_mla_kv_cache_config(
@@ -421,7 +451,7 @@ async def test_build_transfer_params_separates_prefill_pp_layers():
     worker.tp_size = 1
     worker.use_mla = False
     worker.kv_cache_config = _make_test_kv_cache_config()
-    worker._physical_blocks_per_logical_kv_block = 1
+    worker._physical_blocks_per_logical_kv_block = [1]
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=4,
@@ -1395,11 +1425,24 @@ def _xfer_meta(
     **overrides,
 ) -> MooncakeXferMetadata:
     """Handshake metadata derived from the regions under test."""
+    max_group = max(
+        (
+            gid
+            for region in regions
+            for gid in (
+                region.shared_group_ids
+                if region.group_index < 0
+                else (region.group_index,)
+            )
+        ),
+        default=-1,
+    )
     fields = dict(
         remote_hostname="consumer-host",
         remote_port=54321,
         remote_tp_size=1,
         remote_tp_rank=0,
+        physical_blocks_per_group=[1] * (max_group + 1),
         req_blocks=req_blocks,
         kv_caches_base_addr=[region.base_addr for region in regions],
         block_lens=[region.block_len for region in regions],
@@ -1659,28 +1702,50 @@ def test_resolve_need_send_accounts_for_remote_tp_fanout():
     assert send_meta.need_send == 2
 
 
-@pytest.mark.parametrize("kernel_block_size,raises", [(384, False), (64, True)])
-def test_mooncake_compressed_kernel_split(kernel_block_size, raises):
+@pytest.mark.parametrize("ratio,raises", [(1, False), (2, True)])
+def test_mooncake_compressed_kernel_split(ratio, raises):
     """Mooncake keeps compressed pages whole or rejects a layer-outer split."""
     config = _make_worker_vllm_config("kv_both")
     config.cache_config.block_size = 384
     config.cache_config.kv_cache_layout = "LBHNC"
+    kv_cache_config = _make_compressed_kv_cache_config()
+    layer_name = kv_cache_config.transfer_groups[0].layer_names[0]
+    spec = kv_cache_config.transfer_groups[0].kv_cache_specs[layer_name]
+    kv_caches = allocate_kv_cache(
+        kv_cache_config, torch.device("cpu"), KVCacheLayout.LBHNC
+    )
     ctx = pytest.raises(NotImplementedError) if raises else contextlib.nullcontext()
     with (
-        set_current_vllm_config(config),
-        patch_worker_dependencies(),
-        patch.object(
-            mooncake_connector,
-            "select_common_block_size",
-            return_value=kernel_block_size,
-        ),
+        mooncake_register_worker(kv_cache_config, vllm_config=config) as (worker, _),
         ctx,
     ):
-        worker = MooncakeConnector(
-            config, KVConnectorRole.WORKER, _make_compressed_kv_cache_config()
-        ).connector_worker
-        assert worker is not None
-        worker.shutdown()
+        worker.register_kv_caches(
+            KVCacheViews(kv_caches, kv_caches.memory, (spec.block_size // ratio,))
+        )
+        assert worker._physical_blocks_per_logical_kv_block == [ratio]
+
+
+def test_register_kv_caches_resolves_kernel_split_per_group():
+    """Each group's split comes off the kernel block size core selected."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    kv_cache_config = _make_two_attention_group_kv_cache_config()
+    spec = next(iter(kv_cache_config.transfer_groups[0].kv_cache_specs.values()))
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [spec.block_size // 2, spec.block_size],
+    )
+    with mooncake_register_worker(kv_cache_config) as (worker, _reg):
+        worker.register_kv_caches(kv_caches)
+
+        assert worker._physical_blocks_per_logical_kv_block == [2, 1]
+        assert worker.kv_block_len_per_layer == [
+            spec.page_size_bytes // 2,
+            spec.page_size_bytes,
+        ]
+        assert worker._logical_to_kernel_block_ids([[2], [2]]) == [[4, 5], [2]]
 
 
 @pytest.mark.asyncio
@@ -1693,11 +1758,7 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers(
 ):
     """Retain KV until every D PP/PCP worker finishes, including no-op pulls."""
     config = _make_worker_vllm_config("kv_producer")
-    with (
-        set_current_vllm_config(config),
-        patch_worker_dependencies(),
-        patch.object(MooncakeConnectorWorker, "_sync_block_size_with_kernel"),
-    ):
+    with set_current_vllm_config(config), patch_worker_dependencies():
         worker = MooncakeConnector(
             config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
         ).connector_worker
@@ -3138,7 +3199,9 @@ async def test_build_transfer_params_sends_packed_region_once(
     worker.kv_cache_config = _make_packed_mla_kv_cache_config(
         num_blocks=4, num_groups=len(local_ids)
     )
-    worker._physical_blocks_per_logical_kv_block = 1
+    worker._physical_blocks_per_logical_kv_block = [1] * len(
+        worker.kv_cache_config.transfer_groups
+    )
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=1,
@@ -3224,7 +3287,7 @@ async def test_build_transfer_params_fragmented_block_ids(kv_block_len):
     worker.tp_size = 1
     worker.use_mla = False
     worker.kv_cache_config = _make_test_kv_cache_config()
-    worker._physical_blocks_per_logical_kv_block = 1
+    worker._physical_blocks_per_logical_kv_block = [1]
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=4,
@@ -3504,6 +3567,74 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     assert calls == 6
 
 
+def test_prepare_transfer_regions_validates_kernel_splits():
+    """Peer splits are checked per aligned region for push, pull, and region maps."""
+    worker, _, _, _ = _register_sliced_packed_mla([0, 1])
+    regions = worker._get_transfer_regions(
+        worker.kv_caches_base_addr,
+        worker.block_len_per_layer,
+        worker.kv_block_len_per_layer,
+        worker.registered_layer_names,
+        worker.registered_layer_indices,
+        worker.registered_group_indices,
+        [tuple(groups) for groups in worker.region_shared_groups],
+        worker.region_row_offsets,
+    )
+    base_meta = _xfer_meta(
+        regions,
+        {},
+        remote_hostname="peer",
+        remote_port=1,
+        remote_tp_size=worker.tp_size,
+        remote_pp_size=worker.pp_size,
+    )
+    for bad_splits in ([2], []):
+        bad_meta = msgspec.structs.replace(
+            base_meta, physical_blocks_per_group=bad_splits
+        )
+        local, remote, err = worker._prepare_transfer_regions(bad_meta)
+        assert not local and not remote and err is not None
+
+    # Region-mapped pull: producer has 1 group ([1]), decoder has 2 ([1, 1]).
+    decoder_cfg = _make_packed_mla_kv_cache_config(4, num_groups=2)
+    names = [group.layer_names[0] for group in decoder_cfg.kv_cache_groups]
+    page = decoder_cfg.kv_cache_groups[0].kv_cache_specs[names[0]].page_size_bytes
+    # Layer-outermost, so each layer is its own region of its own group.
+    decoder_cfg.kv_cache_tensors = [
+        KVCacheTensor(8 * page, names, layer_stride=4 * page, block_stride=page)
+    ]
+    caches = allocate_kv_cache(decoder_cfg, torch.device("cpu"), KVCacheLayout.LBNHC)
+    mla_vllm_cfg = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_consumer",
+        hf_overrides={"model_type": "deepseek_v2", "kv_lora_rank": 16},
+    )
+    with mooncake_register_worker(decoder_cfg, vllm_config=mla_vllm_cfg) as (
+        decoder,
+        _,
+    ):
+        decoder.register_kv_caches(caches)
+        producer_regions = [
+            _region(
+                0x1000 + i * page,
+                block_len=page,
+                kv_block_len=page,
+                row_offset=0,
+                layer_name=layer_name,
+                layer_index=i,
+                group_index=0,
+            )
+            for i, layer_name in enumerate(caches)
+        ]
+        ok_meta = _xfer_meta(producer_regions, {}, physical_blocks_per_group=[1])
+        local, remote, err = decoder._prepare_transfer_regions(ok_meta, is_pull=True)
+        assert err is None and len(local) == len(remote) == 2
+
+        split_meta = msgspec.structs.replace(ok_meta, physical_blocks_per_group=[2])
+        local, remote, err = decoder._prepare_transfer_regions(split_meta, is_pull=True)
+        assert not local and not remote and err is not None
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     ("token_end", "destination", "expected_source", "expected_end"),
@@ -3618,6 +3749,7 @@ def _short_xfer_meta(worker, layout_id: int, req_blocks: dict) -> MooncakeXferMe
         remote_tp_size=worker.tp_size,
         remote_tp_rank=0,
         remote_pp_size=worker.pp_size,
+        physical_blocks_per_group=list(worker._physical_blocks_per_logical_kv_block),
         layout_id=layout_id,
         req_blocks=req_blocks,
         kv_caches_base_addr=[],

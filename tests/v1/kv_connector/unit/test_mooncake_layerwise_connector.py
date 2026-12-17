@@ -68,8 +68,6 @@ def _layerwise_copy_worker(
     array_api=False,
     before_copy=None,
     block_outer=False,
-    groups=None,
-    layout=None,
 ):
     config = _make_worker_vllm_config(
         kv_role, {"transfer_mode": "layerwise", **(extra or {})}
@@ -77,8 +75,6 @@ def _layerwise_copy_worker(
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     if block_outer:
         config.cache_config.kv_cache_layout = "BLHNC"
-    elif layout is not None:
-        config.cache_config.kv_cache_layout = layout
     spec = spec or AttentionSpec(
         block_size=config.cache_config.block_size // 2
         if block_outer
@@ -87,11 +83,8 @@ def _layerwise_copy_worker(
         head_size=8,
         dtype=torch.float16,
     )
-    groups = groups or [
-        make_kv_cache_group(list(names), spec, manager_config=manager_config)
-    ]
     cache, kv_caches = _allocate_kv_caches(
-        groups,
+        [make_kv_cache_group(list(names), spec, manager_config=manager_config)],
         64,
         KVCacheLayout[config.cache_config.kv_cache_layout],
     )
@@ -273,30 +266,6 @@ async def test_layerwise_batch_copies_each_request_and_layer(
             assert torch.equal(destination[7:9], source[3:5])
             assert not torch.any(destination[:5])
             assert not torch.any(destination[9:])
-
-
-def test_layerwise_sends_whole_pages_of_a_group_with_larger_blocks():
-    """A group whose blocks are larger than the cache's block size, as hybrid
-    models give the group with fewer KV heads to equalize pages, keeps its
-    pages whole in its views when the kernel takes its block size. Layerwise
-    then sends each block's page whole, as one kernel block."""
-    block_size = _make_worker_vllm_config("kv_producer").cache_config.block_size
-    names = ("model.layers.0.self_attn", "model.layers.1.self_attn")
-    larger = AttentionSpec(
-        block_size=2 * block_size, num_kv_heads=1, head_size=8, dtype=torch.float16
-    )
-    smaller = AttentionSpec(
-        block_size=block_size, num_kv_heads=2, head_size=8, dtype=torch.float16
-    )
-    assert larger.page_size_bytes == smaller.page_size_bytes
-    groups = [
-        make_kv_cache_group([names[0]], larger),
-        make_kv_cache_group([names[1]], smaller),
-    ]
-    # The layout MooncakeConnector requires for non-MLA models.
-    with _layerwise_copy_worker(groups=groups, layout="LBHNC") as worker:
-        assert worker.kv_block_len_per_layer == [larger.page_size_bytes] * 2
-        assert worker._logical_to_kernel_block_ids([[3], [3]]) == [[3], [3]]
 
 
 @pytest.mark.asyncio
@@ -1146,3 +1115,27 @@ def test_layerwise_rejects_hisparse(role):
     cache.hisparse_host_num_blocks = 64
     with pytest.raises(ValueError, match="HiSparse"):
         MooncakeConnector(config, KVConnectorRole.SCHEDULER, cache)
+
+
+def test_layerwise_validates_kernel_split_on_remapped_remote_group():
+    """Layerwise checks splits using each layer's original remote group index."""
+    name = "model.layers.0.self_attn"
+    with _layerwise_copy_worker(names=(name,)) as worker:
+        destination = torch.zeros_like(worker.device_kv_caches[name])
+        remote = _copy_destination_metadata(worker, [destination], {"a": (1,)})
+        # Peer places the layer in group 1 while local places it in group 0.
+        remapped_ok = msgspec.structs.replace(
+            remote,
+            registered_group_indices=[1],
+            registered_shared_group_ids=[[1]],
+            physical_blocks_per_group=[2, 1],
+        )
+        local_regions, remote_regions = worker._prepare_layerwise_regions(remapped_ok)
+        assert len(local_regions) == len(remote_regions) == 1
+        assert remote_regions[0].group_index == 0
+
+        remapped_mismatch = msgspec.structs.replace(
+            remapped_ok, physical_blocks_per_group=[1, 2]
+        )
+        with pytest.raises(ValueError, match="kernel block splits"):
+            worker._prepare_layerwise_regions(remapped_mismatch)
