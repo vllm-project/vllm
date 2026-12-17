@@ -1085,3 +1085,33 @@ def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
 
     finished = worker.get_finished()
     assert [(r.job_id, r.success) for r in finished] == [(1, True)]
+
+
+def test_block_error_recovery_requires_one_full_attention_group():
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        _supports_block_error_recovery,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        MambaManager,
+        SingleTypeKVCacheManager,
+        SlidingWindowManager,
+    )
+
+    def config(params, count: int = 1):
+        group = SimpleNamespace(
+            manager_config=SimpleNamespace(params=params),
+        )
+        return SimpleNamespace(kv_cache_groups=[group] * count)
+
+    assert _supports_block_error_recovery(config(SingleTypeKVCacheManager.Params()))
+    assert not _supports_block_error_recovery(
+        config(SlidingWindowManager.Params(sliding_window=32))
+    )
+    assert not _supports_block_error_recovery(
+        config(MambaManager.Params(enable_prefix_caching=True))
+    )
+    assert not _supports_block_error_recovery(
+        config(SingleTypeKVCacheManager.Params(), count=2)
+    )
