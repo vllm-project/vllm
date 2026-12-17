@@ -516,7 +516,8 @@ def test_inc_maybe_update_config_detects_unquantized_checkpoint_modules(
     layer = object.__new__(LinearBase)
     method = config.get_quant_method(layer, "model.layers.0.mlp.gate")
     assert isinstance(method, UnquantizedLinearMethod)
-    assert config._is_checkpoint_unquantized("model.layers.0.self_attn.qkv_proj")
+    method = config.get_quant_method(layer, "model.layers.0.self_attn.qkv_proj")
+    assert isinstance(method, UnquantizedLinearMethod)
     assert not config._is_checkpoint_unquantized("model.layers.1.mlp.gate")
 
 
