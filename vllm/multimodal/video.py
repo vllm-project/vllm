@@ -740,22 +740,23 @@ class DynamicVideoBackend(VideoBackend):
         fps = target.fps
         max_frame_idx = total_frames_num - 1
 
-        if total_frames_num <= 0:
-            raise ValueError("video has no decodable frames")
-        if not math.isfinite(original_fps) or original_fps <= 0:
-            raise ValueError("video has an unknown frame rate")
-        if not math.isfinite(duration) or duration <= 0:
-            raise ValueError("video has an unknown duration")
-        if not math.isfinite(fps):
-            raise ValueError(f"fps must be a finite number, got {fps}")
-        if fps <= 0:
-            raise ValueError(f"fps must be positive, got {fps}")
-        if not math.isfinite(max_duration):
+        if (
+            total_frames_num <= 0
+            or not math.isfinite(original_fps)
+            or original_fps <= 0
+            or not math.isfinite(duration)
+            or duration <= 0
+            or not math.isfinite(fps)
+            or fps <= 0
+            or not math.isfinite(max_duration)
+            or max_duration <= 0
+        ):
             raise ValueError(
-                f"max_duration must be a finite number, got {max_duration}"
+                "video sampling inputs must be positive and finite: "
+                f"total_frames_num={total_frames_num}, "
+                f"original_fps={original_fps}, duration={duration}, "
+                f"fps={fps}, max_duration={max_duration}"
             )
-        if max_duration <= 0:
-            raise ValueError(f"max_duration must be positive, got {max_duration}")
 
         # Refer to:
         # https://github.com/huggingface/transformers/blob/v4.55.4/src/transformers/models/glm4v/video_processing_glm4v.py#L103-L140
