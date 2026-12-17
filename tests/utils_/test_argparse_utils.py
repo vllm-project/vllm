@@ -76,6 +76,21 @@ def test_with_int_value(parser):
     assert args.batch_size == 32
 
 
+@pytest.mark.parametrize("value", ["-0.5", "-.5"])
+def test_negative_decimal_at_end(parser, value):
+    parser.add_argument("--presence-penalty", type=float)
+    args = parser.parse_args(["--presence-penalty", value])
+    assert args.presence_penalty == -0.5
+
+
+def test_negative_decimal_before_option(parser):
+    parser.add_argument("--presence-penalty", type=float)
+    parser.add_argument("--temperature", type=float)
+    args = parser.parse_args(["--presence-penalty", "-0.5", "--temperature", "0.7"])
+    assert args.presence_penalty == -0.5
+    assert args.temperature == 0.7
+
+
 def test_with_bool_flag(parser):
     args = parser.parse_args(["--enable_feature"])
     assert args.enable_feature is True
