@@ -145,7 +145,10 @@ class MTPSpeculator(TargetDependentARSpeculator):
             query_start_loc_cpu=torch.from_numpy(self.arange_np[: num_reqs + 1]),
             max_query_len=1,
             seq_lens=self._kept_seq_lens,
-            max_seq_len=self.draft_max_seq_len,
+            # The worst case, as in CUDA graph capture: the sparse MLA decode
+            # derives its split-K count, a Triton constexpr, from this value, so
+            # a per-step value would compile new kernel variants at runtime.
+            max_seq_len=self.max_model_len,
             block_tables=[bt[:num_reqs] for bt in self.block_tables.input_block_tables],
             slot_mappings=self.block_tables.slot_mappings[:, rows],
             kv_cache_config=self.kv_cache_config,
