@@ -3,10 +3,12 @@
 
 use std::ops::Deref;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use futures::Stream;
 use futures::stream::FusedStream;
+use futures::{Stream, StreamExt as _};
+use itertools::Either;
 use thiserror_ext::AsReport as _;
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
@@ -29,6 +31,7 @@ enum State {
 pub struct EngineCoreStreamOutput {
     pub engine_index: u32,
     pub timestamp: f64,
+    pub weight_version: Option<Arc<str>>,
     pub output: EngineCoreOutput,
 }
 
@@ -40,15 +43,97 @@ impl Deref for EngineCoreStreamOutput {
     }
 }
 
+/// Consecutive outputs of one request, delivered to its stream together and in
+/// order. Outputs are grouped by the request's `stream_interval` (see
+/// [`EngineCoreClient::call`]) but not merged; consumers merge them after
+/// observing each raw output.
+///
+/// [`EngineCoreClient::call`]: crate::EngineCoreClient::call
+#[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "single outputs stay inline, avoiding an allocation per engine step"
+)]
+pub enum EngineCoreStreamDelivery {
+    /// A single output, sent without being held back.
+    One(EngineCoreStreamOutput),
+    /// Outputs held back by the stream interval, in order. Never empty.
+    Many(Vec<EngineCoreStreamOutput>),
+}
+
+impl EngineCoreStreamDelivery {
+    /// Return the first output.
+    pub fn first(&self) -> &EngineCoreStreamOutput {
+        match self {
+            Self::One(output) => output,
+            Self::Many(outputs) => outputs.first().expect("deliveries are never empty"),
+        }
+    }
+
+    /// Return the last output, the only one that can be terminal.
+    pub fn last(&self) -> &EngineCoreStreamOutput {
+        match self {
+            Self::One(output) => output,
+            Self::Many(outputs) => outputs.last().expect("deliveries are never empty"),
+        }
+    }
+
+    /// Iterate over the outputs in order.
+    pub fn iter(
+        &self,
+    ) -> Either<
+        std::iter::Once<&EngineCoreStreamOutput>,
+        std::slice::Iter<'_, EngineCoreStreamOutput>,
+    > {
+        match self {
+            Self::One(output) => Either::Left(std::iter::once(output)),
+            Self::Many(outputs) => Either::Right(outputs.iter()),
+        }
+    }
+
+    /// Cut every output's sample logprobs rows to their first `width` entries.
+    fn cut_sample_logprobs(&mut self, width: usize) {
+        let outputs = match self {
+            Self::One(output) => std::slice::from_mut(output),
+            Self::Many(outputs) => outputs.as_mut_slice(),
+        };
+        for logprobs in outputs.iter_mut().filter_map(|output| output.output.new_logprobs.as_mut())
+        {
+            for position in &mut logprobs.positions {
+                position.entries.truncate(width);
+            }
+        }
+    }
+}
+
+impl IntoIterator for EngineCoreStreamDelivery {
+    type Item = EngineCoreStreamOutput;
+    type IntoIter =
+        Either<std::iter::Once<EngineCoreStreamOutput>, std::vec::IntoIter<EngineCoreStreamOutput>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::One(output) => Either::Left(std::iter::once(output)),
+            Self::Many(outputs) => Either::Right(outputs.into_iter()),
+        }
+    }
+}
+
 /// Stream of raw engine-core outputs for one request.
 ///
 /// The stream yields only [`EngineCoreStreamOutput`] values whose embedded
 /// output `request_id` matches the originating `add_request()` call. Normal
 /// request completion is expected to include a final output object whose
 /// `finish_reason` is non-`None`.
+///
+/// The engine fills every sample logprobs row to the widest request in its
+/// batch; the stream cuts each row to the entries this request asked for, as
+/// Python's `LogprobsProcessor` does.
 pub struct EngineCoreOutputStream {
     request_id: String,
     engine_index: u32,
+    /// See [`crate::protocol::sampling::EngineCoreSamplingParams::sample_logprobs_width`].
+    sample_logprobs_width: Option<usize>,
     abort_tx: mpsc::UnboundedSender<AbortRequest>,
     state: State,
     rx: OutputReceiver,
@@ -58,12 +143,14 @@ impl EngineCoreOutputStream {
     pub(crate) fn new(
         request_id: String,
         engine_index: u32,
+        sample_logprobs_width: Option<usize>,
         abort_tx: mpsc::UnboundedSender<AbortRequest>,
         rx: OutputReceiver,
     ) -> Self {
         Self {
             request_id,
             engine_index,
+            sample_logprobs_width,
             abort_tx,
             state: State::Running,
             rx,
@@ -79,10 +166,21 @@ impl EngineCoreOutputStream {
     pub fn engine_index(&self) -> u32 {
         self.engine_index
     }
+
+    /// Flatten the stream into one item per raw output, for consumers that do
+    /// not care how outputs are grouped into deliveries.
+    pub fn into_outputs(self) -> impl Stream<Item = Result<EngineCoreStreamOutput>> + Send + Unpin {
+        self.flat_map(|item| {
+            futures::stream::iter(match item {
+                Ok(delivery) => Either::Left(delivery.into_iter().map(Ok)),
+                Err(error) => Either::Right(std::iter::once(Err(error))),
+            })
+        })
+    }
 }
 
 impl Stream for EngineCoreOutputStream {
-    type Item = Result<EngineCoreStreamOutput>;
+    type Item = Result<EngineCoreStreamDelivery>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.is_terminated() {
@@ -91,14 +189,23 @@ impl Stream for EngineCoreOutputStream {
 
         match Pin::new(&mut self.rx).poll_recv(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(item)) => {
-                match &item {
-                    Ok(output) => {
+            Poll::Ready(Some(mut item)) => {
+                match &mut item {
+                    Ok(delivery) => {
+                        if let Some(width) = self.sample_logprobs_width {
+                            delivery.cut_sample_logprobs(width);
+                        }
                         // If the output indicates the request is finished, mark the stream as
                         // terminated with cleanly-finished state and expect no more outputs to
-                        // come.
+                        // come. Only the last output of a delivery can be terminal.
+                        let output = delivery.last();
                         if output.finished() {
-                            if output.finish_reason == Some(EngineCoreFinishReason::Error) {
+                            // Validation failures and retryable rejections are expected.
+                            if output.finish_reason == Some(EngineCoreFinishReason::Error)
+                                && !output.error.as_ref().is_some_and(|error| {
+                                    error.retryable || error.is_validation_error()
+                                })
+                            {
                                 error!(
                                     self.request_id,
                                     "request failed with an internal error during generation"

@@ -80,7 +80,6 @@ def _run_eagle_correctness(
             target_model=model_name,
             target_engine_kwargs=dict(
                 block_size=None,
-                trust_remote_code=False,
                 max_model_len=max_model_len,
                 tensor_parallel_size=tp_size,
                 attention_config=attention_config,
@@ -91,7 +90,6 @@ def _run_eagle_correctness(
             spec_model=model_name,
             spec_engine_kwargs=dict(
                 block_size=None,
-                trust_remote_code=True,
                 tensor_parallel_size=tp_size,
                 speculative_config={
                     "method": method,

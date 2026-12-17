@@ -502,7 +502,8 @@ void fused_experts_kernel_impl(
 
       } else {
         const int64_t offset = offsets[mb];
-        if (act_func == CPUActMethod::swiglu) {
+        // the fused path below hardcodes SiLU in its store step
+        if (act_func != CPUActMethod::silu_and_mul) {
           tinygemm_kernel(
               /* A     */ A,
               /* B     */ B0,
@@ -544,11 +545,15 @@ void fused_experts_kernel_impl(
           add_bias_stub(C1 + m * BLOCK_N, B1_bias, n_size);
         }
       }
-      // 1.d silu and mul
+      // 1.d activation and mul
       const int64_t offset = offsets[mb];
       if (act_func == CPUActMethod::silu_and_mul && use_brgemm) {
         for (int64_t m = 0; m < m_size; ++m) {
           silu_and_mul_stub(ic1 + (offset + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N);
+        }
+      } else if (act_func == CPUActMethod::gelu_and_mul) {
+        for (int64_t m = 0; m < m_size; ++m) {
+          gelu_and_mul_stub(ic1 + (offset + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N);
         }
       } else if (act_func == CPUActMethod::swiglu) {
         for (int64_t m = 0; m < m_size; ++m) {
@@ -861,15 +866,15 @@ static inline void check_moe_scales(
 }
 
 // CHECK_MOE_SCALES_FP8: validate scale shapes for FP8_W8A16.
-// w1s shape [E, 2N/block_N, K/block_K, block_N]: DIM0=1, DIM1=2
+// w1s shape [E, W1_ROWS/block_N, K/block_K, block_N]: DIM0=1, DIM1=2
 // w2s shape [E, K/block_N, N/block_K]: DIM0=1, DIM1=2
-#define CHECK_MOE_SCALES_FP8(DIM0, DIM1)                      \
+#define CHECK_MOE_SCALES_FP8(DIM0, DIM1, W1_ROWS)             \
   auto w1s = w1_scale.value();                                \
   auto w2s = w2_scale.value();                                \
   auto block_size_val = block_size.value();                   \
   int64_t block_size_N = block_size_val[0];                   \
   int64_t block_size_K = block_size_val[1];                   \
-  TORCH_CHECK(w1s.size(DIM0) == div_up(2 * N, block_size_N)); \
+  TORCH_CHECK(w1s.size(DIM0) == div_up(W1_ROWS, block_size_N)); \
   TORCH_CHECK(w1s.size(DIM1) == div_up(K, block_size_K));     \
   TORCH_CHECK(w2s.size(DIM0) == div_up(K, block_size_N));     \
   TORCH_CHECK(w2s.size(DIM1) == div_up(N, block_size_K))
@@ -910,7 +915,24 @@ void fused_experts_cpu(
     const std::optional<at::Tensor>& w2_bias,
     const std::optional<double>& alpha,
     const std::optional<double>& limit,
-    bool is_vnni) {
+    bool is_vnni,
+    int64_t act_method) {
+  const CPUActMethod act_func = act_method_from_int(act_method);
+  TORCH_CHECK(
+      act_func != CPUActMethod::swiglu || (alpha.has_value() && limit.has_value()),
+      "fused_experts_cpu: swiglu requires alpha and limit");
+  // the int8 and int4 kernels only support silu or gelu_tanh in their fused store step
+  const bool is_int_quant =
+      moe_comp_method == CPUQuantMethod::INT8_W8A8 || moe_comp_method == CPUQuantMethod::INT4_W4A8;
+  TORCH_CHECK(
+      !is_int_quant || act_func == CPUActMethod::silu_and_mul || act_func == CPUActMethod::gelu_tanh_and_mul,
+      "fused_experts_cpu: INT8_W8A8 and INT4_W4A8 support silu or gelu_tanh only, got act_method: ",
+      act_method);
+  const bool is_gated = act_func != CPUActMethod::relu2_no_mul;
+  TORCH_CHECK(
+      is_gated || moe_comp_method == CPUQuantMethod::FP8_W8A16,
+      "fused_experts_cpu: relu2_no_mul is only supported for FP8_W8A16");
+
   auto packed_w1 = is_vnni ? w1 : convert_weight_packed(w1);
   auto packed_w2 = is_vnni ? w2 : convert_weight_packed(w2);
 
@@ -942,6 +964,7 @@ void fused_experts_cpu(
   }
   CHECK_DIM(2, topk_weights);
   CHECK_DIM(2, topk_ids_);
+
   CHECK_EQ(topk_ids_.scalar_type(), at::kInt);
 
   // TODO: support topk_weights to be bf16 or fp16 in the kernel.
@@ -954,7 +977,9 @@ void fused_experts_cpu(
   int64_t K = hidden_states.size(1);
   int64_t N = moe_comp_method == CPUQuantMethod::INT4_W4A8
                   ? w1_scale.value().size(1) * w1_scale.value().size(3) / 2
-                  : (moe_comp_method == CPUQuantMethod::FP8_W8A8 ? w2.size(2) : w1.size(1) / 2);
+                  : (moe_comp_method == CPUQuantMethod::FP8_W8A8 ? w2.size(2) : w1.size(1) / (is_gated ? 2 : 1));
+  // output rows of w1: gate and up for gated activations, up only otherwise
+  const int64_t N1 = is_gated ? 2 * N : N;
   int64_t E = w1.size(0);
   int64_t topk = topk_weights_.size(1);
 
@@ -1097,7 +1122,8 @@ void fused_experts_cpu(
           K,
           E,
           topk,
-          num_tokens_post_pad);
+          num_tokens_post_pad,
+          act_func);
     } else if (moe_comp_method == CPUQuantMethod::FP8_W8A16) {
       // here we just ignore C_tmp as it is not used
       scalar_t* __restrict__ A_tmp = (scalar_t*)((void*)(intermediate_cache2 + M * topk * K));
@@ -1105,9 +1131,8 @@ void fused_experts_cpu(
       scalar_t* __restrict__ intermediate_cache0 = (scalar_t*)((void*)(C_tmp + num_threads * 2 * BLOCK_M * BLOCK_N));
       scalar_t* __restrict__ B_tmp = (scalar_t*)((void*)(intermediate_cache0 + M * topk * 2 * N));
       bool with_bias = w1_bias.has_value();
-      auto act_func = alpha.has_value() && limit.has_value() ? CPUActMethod::swiglu : CPUActMethod::silu_and_mul;
 
-      CHECK_MOE_SCALES_FP8(1, 2);
+      CHECK_MOE_SCALES_FP8(1, 2, N1);
       fused_experts_fp_kernel_impl<scalar_t, at::Float8_e4m3fn, float, false>(
           out_hidden_states.data_ptr<scalar_t>(),
           intermediate_cache0,
@@ -1145,7 +1170,6 @@ void fused_experts_cpu(
       scalar_t* __restrict__ intermediate_cache0 = (scalar_t*)((void*)(C_tmp + num_threads * 2 * BLOCK_M * BLOCK_N));
       scalar_t* __restrict__ B_tmp = (scalar_t*)((void*)(intermediate_cache0 + M * topk * 2 * N));
       bool with_bias = w1_bias.has_value();
-      auto act_func = alpha.has_value() && limit.has_value() ? CPUActMethod::swiglu : CPUActMethod::silu_and_mul;
 
       // mxfp4 supports only group size of 32 (2^5)
       constexpr int64_t group_size = 32;
@@ -1225,7 +1249,8 @@ void fused_experts_cpu(
           K,
           E,
           topk,
-          num_tokens_post_pad);
+          num_tokens_post_pad,
+          act_func);
     } else if (moe_comp_method == CPUQuantMethod::FP8_W8A8) {
       // Stage 1: FP8×FP8 GEMM (hidden_states is FP8 input)
       // Stage 2: BF16×FP8 GEMM (W8A16 path for down-projection)
@@ -1266,12 +1291,12 @@ void fused_experts_cpu(
           K,
           E,
           topk,
-          num_tokens_post_pad);
+          num_tokens_post_pad,
+          act_func);
     } else {
       scalar_t* __restrict__ A_tmp = intermediate_cache2 + M * topk * K;
       float* __restrict__ C_tmp = (float*)((void*)(A_tmp + num_threads * BLOCK_M * K));
       bool with_bias = w1_bias.has_value();
-      auto act_func = alpha.has_value() && limit.has_value() ? CPUActMethod::swiglu : CPUActMethod::silu_and_mul;
 
       fused_experts_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
@@ -1423,7 +1448,7 @@ at::Tensor shared_expert_cpu(
       scalar_t* __restrict__ intermediate_cache0 = (scalar_t*)((void*)(C_tmp + num_threads * 2 * BLOCK_M * BLOCK_N));
       scalar_t* __restrict__ B_tmp = (scalar_t*)((void*)(intermediate_cache0 + M * 2 * N));
 
-      CHECK_MOE_SCALES_FP8(0, 1);
+      CHECK_MOE_SCALES_FP8(0, 1, 2 * N);
       shared_expert_fp8_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
           intermediate_cache0,

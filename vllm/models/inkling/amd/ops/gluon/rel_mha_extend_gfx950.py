@@ -24,21 +24,21 @@
 """rel_mha extend Gluon kernel for AMD GFX950.
 
 This handles ragged, multi-token queries against a paged KV cache. The query
-axis is tiled into the MFMA ``M`` dimension (prefill-style): ``BLOCK_M`` query
+axis is tiled into the MFMA `M` dimension (prefill-style): `BLOCK_M` query
 rows of a single q-head share each paged KV tile, so every KV tile is loaded
 once and reused across all rows in the tile. The grid is
-``(blocks_per_req, batch, n_heads)`` -- all host-known sizes -- and each program
-self-locates its request from ``cu_seqlens_q`` / ``cache_seqlens`` in-kernel, so
+`(blocks_per_req, batch, n_heads)` -- all host-known sizes -- and each program
+self-locates its request from `cu_seqlens_q` / `cache_seqlens` in-kernel, so
 the launch stays CUDA-graph static with no device->host sync.
 
-Visibility per query row depends on ``is_causal`` and the optional sliding
+Visibility per query row depends on `is_causal` and the optional sliding
 window:
 
-* ``is_causal=False``: every query token attends the full visible cache, i.e.
-  ``visible_kv = cache_seqlens[batch]``.
-* ``is_causal=True``: query tokens are a causal suffix, so the ``i``-th query
-  token of a request (0-indexed) attends ``prefix + i + 1`` tokens, where
-  ``prefix = cache_seqlens[batch] - query_len[batch]``.
+* `is_causal=False`: every query token attends the full visible cache, i.e.
+  `visible_kv = cache_seqlens[batch]`.
+* `is_causal=True`: query tokens are a causal suffix, so the `i`-th query
+  token of a request (0-indexed) attends `prefix + i + 1` tokens, where
+  `prefix = cache_seqlens[batch] - query_len[batch]`.
 
 Causal masking only touches the few KV tiles that reach the diagonal; the long
 prefix is a mask-free fast path. Sinks and sliding windows (causal or not) are
@@ -94,21 +94,17 @@ def _select_extend_tile(max_seqlen_q: int, page_size: int) -> tuple[int, int, in
 @aggregate
 class ExtendConfig:
     N_HEADS: gl.constexpr
-    N_KV_HEADS: gl.constexpr
     GROUP_SIZE: gl.constexpr
     HEAD_DIM: gl.constexpr
     SM_SCALE: gl.constexpr
     BLOCK_M: gl.constexpr
     BLOCK_N: gl.constexpr
-    NUM_WARPS: gl.constexpr
     PAGE_SIZE: gl.constexpr
     PAGE_TABLE_STRIDE: gl.constexpr
-    IS_CAUSAL: gl.constexpr
     HAS_LSE: gl.constexpr
     WINDOW_LEFT: gl.constexpr
     REL_EXTENT: gl.constexpr
     REL_BIAS_QK_SCALE: gl.constexpr
-    IS_FP8: gl.constexpr
     q_strides: InputStrides
     rel_strides: InputStrides
     k_strides: PagedKVStrides
@@ -136,7 +132,6 @@ class ExtendConfig:
         NUM_WARPS,
         PAGE_SIZE,
         PAGE_TABLE_STRIDE,
-        IS_CAUSAL,
         HAS_LSE,
         WINDOW_LEFT,
         REL_EXTENT,
@@ -186,21 +181,17 @@ class ExtendConfig:
         )
 
         self.N_HEADS = gl.constexpr(N_HEADS)
-        self.N_KV_HEADS = gl.constexpr(N_KV_HEADS)
         self.GROUP_SIZE = gl.constexpr(N_HEADS // N_KV_HEADS)
         self.HEAD_DIM = gl.constexpr(HEAD_DIM)
         self.SM_SCALE = gl.constexpr(SM_SCALE)
         self.BLOCK_M = gl.constexpr(BLOCK_M)
         self.BLOCK_N = gl.constexpr(BLOCK_N)
-        self.NUM_WARPS = gl.constexpr(NUM_WARPS)
         self.PAGE_SIZE = gl.constexpr(PAGE_SIZE)
         self.PAGE_TABLE_STRIDE = gl.constexpr(PAGE_TABLE_STRIDE)
-        self.IS_CAUSAL = gl.constexpr(IS_CAUSAL)
         self.HAS_LSE = gl.constexpr(HAS_LSE)
         self.WINDOW_LEFT = gl.constexpr(WINDOW_LEFT)
         self.REL_EXTENT = gl.constexpr(REL_EXTENT)
         self.REL_BIAS_QK_SCALE = gl.constexpr(REL_BIAS_QK_SCALE)
-        self.IS_FP8 = gl.constexpr(IS_FP8)
         self.q_strides = q_strides
         self.rel_strides = rel_strides
         self.k_strides = k_strides
@@ -553,7 +544,6 @@ def _rel_mha_extend_fp16(
         NUM_WARPS,
         PAGE_SIZE,
         PAGE_TABLE_STRIDE,
-        IS_CAUSAL,
         HAS_LSE,
         WINDOW_LEFT,
         REL_EXTENT,

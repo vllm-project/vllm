@@ -52,11 +52,9 @@ def test_speculators_model_integration(
     test_prompts = get_test_prompts(mm_enabled=False)
     engine_kwargs = dict(
         block_size=None,
-        trust_remote_code=False,
         enable_chunked_prefill=None,
         compilation_config=CompilationConfig(),
         max_model_len=4096,
-        gpu_memory_utilization=0.92,
     )
     check_spec_decode_matches_reference(
         vllm_runner,
