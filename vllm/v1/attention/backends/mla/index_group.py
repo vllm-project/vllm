@@ -22,7 +22,7 @@ from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
 )
-from vllm.v1.worker.ubatching import dbo_ubatch_rows
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 
 @dataclass
@@ -105,6 +105,7 @@ class SparseMLAIndexGroup:
             attn_metadata.block_size,
             block_stride_rows=block_stride_rows,
             return_valid_counts=return_valid_counts,
+            topk_start=attn_metadata.topk_start,
         )
 
     def _convert_once(
@@ -118,12 +119,14 @@ class SparseMLAIndexGroup:
         block_stride_rows: int | None,
         return_valid_counts: bool,
         idx_mapping: torch.Tensor | None = None,
+        topk_start: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        num_tokens = logical_topk_indices.shape[0]
-        # Microbatches interleave between a leader and its followers, so each
-        # converts into its own rows.
-        physical_topk_indices = dbo_ubatch_rows(self.physical_topk_indices)
-        if num_tokens > physical_topk_indices.shape[0]:
+        # A mixed ShardQ step converts its token shard after the decode tokens,
+        # into the rows after theirs, so the group keeps both conversions. A
+        # DBO microbatch likewise converts into its own rows of the step.
+        topk_start += dbo_current_ubatch_token_offset()
+        rows = slice(topk_start, topk_start + logical_topk_indices.shape[0])
+        if rows.stop > self.physical_topk_indices.shape[0]:
             return triton_convert_req_index_to_global_index(
                 req_id_per_token,
                 block_table,
@@ -135,8 +138,8 @@ class SparseMLAIndexGroup:
                 idx_mapping=idx_mapping,
             )
 
-        physical_topk_indices = physical_topk_indices[:num_tokens]
-        valid_topk_counts = dbo_ubatch_rows(self.valid_topk_counts)[:num_tokens]
+        physical_topk_indices = self.physical_topk_indices[rows]
+        valid_topk_counts = self.valid_topk_counts[rows]
         compute_stream = self._current_stream()
         if layer_index == 0:
             if self.has_indexer and not in_piecewise_cudagraph():
@@ -254,6 +257,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
                 block_stride_rows=leader.view.attention_block_stride,
                 return_valid_counts=return_valid_counts,
                 idx_mapping=leader.runtime.request_state_indices,
+                topk_start=attn_metadata.topk_start,
             )
         host_block_table = cache.host_block_table
         assert host_block_table is not None

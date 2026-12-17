@@ -673,10 +673,8 @@ fn admits_only_string(parameters: &Value, key: &str) -> bool {
 /// Types the schema of parameter `key` admits; empty when unconstrained.
 fn parameter_types(parameters: &Value, key: &str) -> Vec<JsonType> {
     let root = SchemaRoot::new(parameters);
-    root.resolved()
-        .get("properties")
-        .and_then(|properties| properties.get(key))
-        .or_else(|| root.resolved().get("additionalProperties"))
+    root.object()
+        .property(key)
         .and_then(|schema| schema_types(root, schema))
         .unwrap_or_default()
 }
@@ -1774,5 +1772,44 @@ mod tests {
                 assert_eq!(value, case[2], "{schema} {key} {raw:?}");
             }
         }
+    }
+
+    #[test]
+    fn answer_with_calls_is_refused_without_a_tool_grammar() {
+        use xgrammar_structural_tag::ToolChoice;
+        use xgrammar_structural_tag::format::Format;
+
+        use crate::output_grammar::{OutputGrammarContext, OutputGrammarError};
+
+        let tools = [Tool {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: json!({"type": "object"}),
+            strict: None,
+            defer_loading: None,
+        }];
+        let answer = Format::json_schema(json!({"type": "object"}));
+        let parser = MuseUnifiedParser::new(&tools, Arc::new(tokenizer())).unwrap();
+        let build = |tool_choice: &ToolChoice, answer: Option<&Format>| {
+            parser.build_output_grammar(&OutputGrammarContext {
+                tools: &tools,
+                tool_choice,
+                tool_strict_level: Default::default(),
+                parallel_tool_calls: true,
+                answer,
+            })
+        };
+        for tool_choice in [ToolChoice::auto(), ToolChoice::required()] {
+            assert!(
+                matches!(
+                    build(&tool_choice, Some(&answer)),
+                    Err(OutputGrammarError::UnsupportedRequest(_))
+                ),
+                "{tool_choice:?}"
+            );
+            assert!(build(&tool_choice, None).unwrap().is_none());
+        }
+        // Without calls the request keeps its own constraint.
+        assert!(build(&ToolChoice::none(), Some(&answer)).unwrap().is_none());
     }
 }

@@ -32,6 +32,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 )
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
+from vllm.utils import host_memory
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
@@ -269,15 +270,45 @@ def test_hisparse_appends_reference_slots_within_a_mirror_phase(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("mode", "expected_calls"),
-    [(CUDAGraphMode.PIECEWISE, 1), (CUDAGraphMode.FULL, 0)],
+    ("mode", "ubatch", "expected_calls"),
+    [
+        (CUDAGraphMode.PIECEWISE, None, 1),
+        (CUDAGraphMode.FULL, None, 0),
+        (
+            CUDAGraphMode.NONE,
+            SimpleNamespace(id=1, token_offset=2, request_offset=2),
+            0,
+        ),
+    ],
 )
 def test_hisparse_submits_layer_mirror_at_replayed_attention_boundary(
-    monkeypatch, mode, expected_calls
+    monkeypatch, mode, ubatch, expected_calls
 ):
-    """Piecewise replay must pipeline DMA; FULL replay uses the batch fallback."""
-    handle = object.__new__(hisparse_runtime_module.HiSparseCacheHandle)
-    handle._forward = hisparse_runtime_module._UBatchLocal(HiSparseForwardState)
+    """Piecewise replay must pipeline DMA; FULL replay uses the batch fallback.
+
+    So does a DBO microbatch: both microbatches pass every layer, and a layer
+    mirrors the whole step's rows once.
+    """
+    monkeypatch.setattr(
+        hisparse_runtime_module, "dbo_current_ubatch_context", lambda: ubatch
+    )
+    handle = hisparse_runtime_module.HiSparseCacheHandle(
+        SimpleNamespace(
+            is_group_leader=True,
+            eager_host_mirror=False,
+            begin_forward=MagicMock(),
+            max_swap_rows=4,
+        )
+    )
+    handle.prepare_group_for_batch(
+        SimpleNamespace(
+            num_actual_tokens=4,
+            num_decode_tokens=4,
+            num_reqs=2,
+            max_query_len=2,
+            req_id_per_token=torch.arange(4) // 2,
+        )
+    )
     handle.submit_layer_mirror = MagicMock()
     monkeypatch.setattr(
         hisparse_runtime_module,
@@ -442,6 +473,7 @@ def test_hisparse_shared_host_pool_uses_one_replicated_mmap(
         "barrier": tp_group.barrier,
         "creator_memory_check": hisparse_runtime_module.check_hisparse_host_memory,
         "populate_shard": populate_shard,
+        "unlink_owner": tp_rank == leader_rank,
         "num_segments": hisparse_runtime_module.REGION_SEGMENTS,
     }
     registration_ranges.assert_called_once_with([24, 40], 4, 4 * page)
@@ -478,11 +510,10 @@ def test_shared_host_pool_tracks_successful_registrations(
         lambda *args: ((0, page), (page, 3 * page)),
     )
     cudart = MagicMock()
-    cudart.cudaHostRegister.side_effect = [
-        SimpleNamespace(value=int(fail_registration == i)) for i in (1, 2)
-    ]
-    cudart.cudaHostUnregister.return_value = SimpleNamespace(value=0)
-    monkeypatch.setattr(torch.cuda, "cudart", lambda: cudart)
+    cudart.cudaHostRegister.side_effect = [int(fail_registration == i) for i in (1, 2)]
+    cudart.cudaHostUnregister.return_value = 0
+    cudart.cudaGetErrorString.return_value = "invalid argument"
+    monkeypatch.setattr(host_memory, "_cudart", lambda: cudart)
     config = SimpleNamespace(
         instance_id="test",
         parallel_config=SimpleNamespace(data_parallel_index=0, local_world_size=1),
@@ -518,7 +549,7 @@ def test_shared_host_pool_tracks_successful_registrations(
         assert cudart.cudaHostUnregister.call_args_list == [
             call(ptr) for ptr in reversed(pinned_ptrs)
         ]
-        region.cleanup.assert_called_once_with()
+        region.abort_startup_cleanup.assert_called_once_with()
 
 
 def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):
@@ -1555,6 +1586,7 @@ class _TestReplaySSMMixer(MambaMixer2):
         self.use_replayssm = True
         self.use_flashinfer_replayssm = backend == MambaBackendEnum.FLASHINFER
         self.use_replayssm_trackers = self.use_flashinfer_replayssm
+        self.ssm_state_quantized = False
         self.mamba_config = MambaConfig(backend=backend)
         self.cache_config = SimpleNamespace(enable_prefix_caching=True)
 

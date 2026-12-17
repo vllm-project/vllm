@@ -36,7 +36,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerMetadata,
 )
-from vllm.v1.worker.ubatching import dbo_ubatch_rows_property
+from vllm.v1.attention.backends.mla.sparse_utils import dbo_ubatch_rows_property
 from vllm.v1.worker.workspace import current_workspace_manager
 
 
@@ -124,6 +124,8 @@ class SparseMQAIndexer(nn.Module):
         self.candidate_blocks = candidate_blocks
         self.candidate_block_size = candidate_block_size
         self.use_fp4_cache = dsa_indexer_uses_fp4(get_current_vllm_config())
+        # Set by a caller that has already reset the step's top-k rows.
+        self.skip_topk_buffer_clear = False
 
     topk_indices_buffer = dbo_ubatch_rows_property("topk_indices_buffer")
     candidate_blocks = dbo_ubatch_rows_property("candidate_blocks")
@@ -167,7 +169,8 @@ class SparseMQAIndexer(nn.Module):
         kv_cache = self.k_cache.kv_cache
         topk_tokens = self.topk_tokens
         topk_indices_buffer = self.topk_indices_buffer
-        topk_indices_buffer[: hidden_states.shape[0]] = -1
+        if not self.skip_topk_buffer_clear:
+            topk_indices_buffer[: hidden_states.shape[0]] = -1
         sparse_block_kv = metadata.sparse_block_kv
 
         if metadata.num_prefills > 0:

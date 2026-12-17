@@ -6,11 +6,12 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+from vllm.v1.attention.backends.mla.sparse_utils import dbo_ubatch_rows_property
 from vllm.v1.worker import ubatching
 from vllm.v1.worker.ubatch_utils import maybe_create_ubatch_slices
 from vllm.v1.worker.ubatching import (
+    dbo_current_ubatch_context,
     dbo_current_ubatch_token_offset,
-    dbo_ubatch_rows_property,
     make_ubatch_contexts,
 )
 
@@ -25,6 +26,7 @@ class _SharedRows:
 
 def test_token_offset_without_dbo_context():
     assert dbo_current_ubatch_token_offset() == 0
+    assert dbo_current_ubatch_context() is None
 
 
 def test_token_offset_defaults_to_zero():
@@ -51,12 +53,14 @@ def test_token_offset_per_ubatch_thread():
         forward_contexts=[object(), object()],  # type: ignore[list-item]  # stand-ins
         ready_barrier=ready_barrier,
         token_offsets=[0, 7],
+        request_offsets=[0, 3],
     )
     assert [ctx.token_offset for ctx in ctxs] == [0, 7]
 
     offsets_seen: dict[int, int] = {}
     first_rows_seen: dict[int, tuple[int, int]] = {}
     opted_in, opted_out = _SharedRows(True), _SharedRows(False)
+    request_offsets_seen: dict[int, int] = {}
 
     def run(ctx: ubatching.UBatchContext) -> None:
         with ctx:
@@ -65,6 +69,9 @@ def test_token_offset_per_ubatch_thread():
                 int(opted_in.buffer[0]),
                 int(opted_out.buffer[0]),
             )
+            current = dbo_current_ubatch_context()
+            assert current is ctx
+            request_offsets_seen[ctx.id] = current.request_offset
 
     # Keep torch.cuda.set_stream out of the way. Patch once here rather than
     # per thread: a per-thread patch exit would restore the real function
@@ -80,6 +87,7 @@ def test_token_offset_per_ubatch_thread():
 
     assert offsets_seen == {0: 0, 1: 7}
     assert first_rows_seen == {0: (0, 0), 1: (7, 0)}
+    assert request_offsets_seen == {0: 0, 1: 3}
 
 
 def test_ubatch_slice_bounds_are_python_ints():

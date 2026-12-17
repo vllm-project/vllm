@@ -30,7 +30,8 @@ from vllm.models.deepseek_v41.amd.akr_routes import (
     indexer_rows_ok,
     prepared,
 )
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_ubatch_rows
+from vllm.v1.attention.backends.mla.sparse_utils import dbo_ubatch_rows
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 logger = init_logger(__name__)
 
