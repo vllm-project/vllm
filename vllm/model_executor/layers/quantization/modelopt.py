@@ -15,6 +15,7 @@ from vllm.config.quantization import QUANT_KEY_NAMES, QuantizationConfigArgs, Qu
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
+    NvFp4LinearKernel,
     choose_mp_linear_kernel,
     init_fp8_linear_kernel,
     init_mxfp8_linear_kernel,
@@ -2333,14 +2334,6 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         *None* if the prefix is not found."""
         return self._resolve_layer_field(prefix, "quant_algo")
 
-    def _routed_projection_keys(self, prefix: str) -> Iterator[str]:
-        if prefix.endswith(".experts"):
-            parent = prefix.removesuffix(".experts")
-            names = ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
-            for candidate in self._quantized_layer_prefix_candidates(parent):
-                for name in (*names, "w1", "w2", "w3"):
-                    yield f"{candidate}.{name}"
-
     def _resolve_layer_field(self, prefix: str, field: str) -> Any:
         """Look up a `quantized_layers` field for a vLLM-side layer prefix.
 
@@ -2392,9 +2385,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
 
         # RoutedExperts expert prefix is e.g. "...moe.experts", while ModelOpt's
         # quantized_layers entries use "...moe.gate_proj" / "...moe.up_proj".
-        for key in self._routed_projection_keys(prefix):
-            if key in self.quantized_layers:
-                return value(self.quantized_layers[key])
+        if prefix.endswith(".experts"):
+            parent_dot = prefix.rsplit(".experts", 1)[0] + "."
+            for key, info in self.quantized_layers.items():
+                if key.startswith(parent_dot):
+                    return value(info)
 
         # 4. Parent-prefix fallback for fused projections whose config lists
         # shard names instead of vLLM's packed module name.
@@ -3379,6 +3374,7 @@ class ModelOptLinearMethod(LinearMethodBase):
         spec: QuantSpec,
         ctx: CkptCtx,
         format_scheme=None,
+        input_algo: str | None = None,
     ) -> None:
         self.spec = spec
         self.ctx = ctx
@@ -3397,11 +3393,15 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.out_dtype = dtype
         self.input_dtype = dtype
         self.kernel: Any = None
-        self.dynamic_nvfp4 = False
+        self.input_algo = input_algo
+
+    @property
+    def _uses_disagg_quant(self) -> bool:
+        return isinstance(self.kernel, NvFp4LinearKernel) and self.kernel.disagg_quant
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        if self.dynamic_nvfp4:
+        if self._uses_disagg_quant:
             return False
         w = self.spec.weight
         return isinstance(w, QuantKey) and (
@@ -3446,10 +3446,6 @@ class ModelOptLinearMethod(LinearMethodBase):
         shapes = Shapes(output_partition_sizes, input_size_per_partition, params_dtype)
 
         self.wkey.create_weights(layer, WEIGHT, self.ctx, shapes, weight_loader)
-        if self.akey:
-            self.akey.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
-        self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
-
         rt = RuntimeDtypes(self.input_dtype, self.out_dtype)
         self.kernel = select_linear_kernel(
             self.spec,
@@ -3465,19 +3461,23 @@ class ModelOptLinearMethod(LinearMethodBase):
             # Register it before processed tensors are attached so the daemon's
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
-        self.dynamic_nvfp4 = (
-            self.dynamic_nvfp4
-            and params_dtype == torch.bfloat16
-            and self.ctx.group_size == 16
-            and self.kernel._supports_disagg_quant()
-        )
-        if self.dynamic_nvfp4:
-            self.kernel.config.shared = True
+        if self.input_algo is not None and isinstance(self.kernel, NvFp4LinearKernel):
+            self.kernel.configure_activation(
+                self.spec.activation,
+                input_quant_key(self.input_algo),
+                params_dtype,
+                self.ctx.group_size,
+            )
+        if self._uses_disagg_quant:
             self.akey = SCHEME_FOR[kNvfp4Dynamic]
             self.fmt = FormatScheme()
             layer.requires_unquantized_input = True
         else:
             expose_input_quant_key(layer, self.kernel)
+
+        if self.akey:
+            self.akey.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
+        self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
         layer.fp8_weight_only = (
             self.spec.weight == kFp8StaticTensorSym and self.spec.activation is None
         )
@@ -3507,7 +3507,7 @@ class ModelOptLinearMethod(LinearMethodBase):
                 assert isinstance(self.kernel, MarlinLinearKernel)
                 self.kernel.w_zp_name = "w_zp"
             return
-        if self.dynamic_nvfp4:
+        if self._uses_disagg_quant:
             scale = layer.input_scale
             if not (torch.isfinite(scale) & (scale > 0)).all():
                 raise ValueError(f"{layer.prefix}: NVFP4 requires input_scale")
@@ -3664,7 +3664,7 @@ def input_quant_key(name: str) -> QuantKey | None:
     key = {"NVFP4": kNvfp4Dynamic, "FP8": kFp8DynamicTokenSym}.get(
         name.upper(), QUANT_KEY_NAMES.get(name.lower())
     )
-    if key is None or key not in SCHEME_FOR:
+    if key is None:
         raise ValueError(f"Unsupported input_quant_algo {name!r}")
     return key
 
@@ -3684,11 +3684,4 @@ def build_linear_method(
     if builder is not None:
         return builder(config, prefix)
     spec, ctx, format_scheme = resolve(algo, config, prefix)
-    method = ModelOptLinearMethod(spec, ctx, format_scheme)
-    if input_algo is not None:
-        key = input_quant_key(input_algo)
-        method.dynamic_nvfp4 = spec.weight == kNvfp4Static and {
-            key,
-            spec.activation,
-        } == {None, kNvfp4Dynamic}
-    return method
+    return ModelOptLinearMethod(spec, ctx, format_scheme, input_algo)

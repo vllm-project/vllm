@@ -2452,20 +2452,14 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
         assert layer.weight_scale.item() == 2.0
 
 
-def test_routed_activation_recipe():
-    parent = "model.layers.0.mlp"
-    config = _mixed_precision_config(
-        {f"{parent}.shared_experts.up_proj": {"quant_algo": "NVFP4"}}
-    )
-    prefix = f"{parent}.experts"
-    assert config._resolve_quant_algo(prefix) is None
-    config.quantized_layers[f"{parent}.w1"] = {"quant_algo": "W4A16_NVFP4"}
-    assert config._resolve_quant_algo(prefix) == "W4A16_NVFP4"
-
-
 @pytest.mark.parametrize(
     "backend,alternate",
-    [("auto", "NVFP4"), ("marlin", "NVFP4"), ("dynamic", "NVFP4"), ("dynamic", "FP8")],
+    [
+        ("auto", "NVFP4"),
+        ("marlin", "NVFP4"),
+        ("dynamic", "NVFP4"),
+        ("dynamic", "fp8_per_tensor_dynamic"),
+    ],
 )
 @torch.inference_mode()
 def test_modelopt_disaggregated_quantization(

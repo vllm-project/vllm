@@ -137,7 +137,7 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
         from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
 
-        if self.config.shared:
+        if self.disagg_quant:
             out = _cutedsl_dynamic_nvfp4(
                 x_2d,
                 layer.weight,
