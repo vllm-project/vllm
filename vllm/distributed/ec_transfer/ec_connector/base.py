@@ -30,7 +30,6 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
 
@@ -44,8 +43,6 @@ if TYPE_CHECKING:
     )
     from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
     from vllm.v1.request import Request
-
-logger = init_logger(__name__)
 
 
 class ECConnectorRole(enum.Enum):
@@ -273,6 +270,14 @@ class ECConnectorBase(ABC):
         """Provide a read-only query for each input's cached embedding count."""
         return
 
+    def set_waiting_lora_blocked(self, is_blocked: Callable[["Request"], bool]) -> None:
+        """Supply this step's LoRA eligibility query until metadata is built."""
+        return
+
+    def set_waiting_kv_lookup_blocked(self, request: "Request", blocked: bool) -> None:
+        """Report whether a waiting request's KV lookup is pending."""
+        return
+
     @abstractmethod
     def has_cache_item(
         self,
@@ -289,6 +294,21 @@ class ECConnectorBase(ABC):
 
         """
         pass
+
+    def get_cache_publication_rows(
+        self, request: "Request", input_id: int
+    ) -> int | None:
+        """Return the row count of a ready or incompatible publication entry.
+
+        This lookup does not acquire a pin. Return None when neither applies.
+        """
+        return None
+
+    def commit_cache_publication(
+        self, request: "Request", input_ids: list[int], start: int, end: int
+    ) -> None:
+        """Reserve publication entries used in the committed token range."""
+        return None
 
     def ensure_cache_available(
         self,
@@ -332,6 +352,20 @@ class ECConnectorBase(ABC):
 
     def update_state_after_free(self, request: "Request", index: int):
         """Notify the connector that an encoder cache entry was released."""
+        return
+
+    def cancel_pending_load(self, identifier: str) -> bool:
+        """Cancel an external load queued for this step, before worker dispatch."""
+        return False
+
+    def on_encoder_cache_allocated(
+        self, request: "Request", index: int, *, external_load: bool
+    ) -> None:
+        """Notify the connector of a provisional encoder cache allocation."""
+        self.update_state_after_alloc(request, index)
+
+    def commit_local_encode(self, request: "Request", index: int) -> None:
+        """Prepare write-side work for an encode in the finalized batch."""
         return
 
     @abstractmethod
@@ -394,6 +428,10 @@ class ECConnectorBase(ABC):
         leave this as False.
         """
         return False
+
+    def request_shutdown(self) -> None:
+        """Called once when engine shutdown starts; stop idle keep-alive."""
+        return
 
     @classmethod
     def build_ec_connector_stats(

@@ -100,6 +100,10 @@ class DecisionRequest(DecisionModel):
     joint: StrictBool = Field(
         default=False, description="vLLM extension: joint reads, diffusion models only."
     )
+    read_kwargs: dict[str, Any] | None = Field(
+        default=None,
+        description="vLLM extension: options of the model's read strategy.",
+    )
     cache_salt: str | None = Field(
         default=None,
         min_length=1,
