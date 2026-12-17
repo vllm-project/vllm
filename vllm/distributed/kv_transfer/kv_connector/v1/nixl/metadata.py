@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 from vllm.logger import init_logger
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 logger = init_logger(__name__)
 
@@ -83,6 +84,22 @@ NIXL_CONNECTOR_VERSION: int = 20
 
 
 @dataclass(slots=True)
+class StateLayout:
+    """Type information lost in byte views. Replicas are opaque to TP slicing."""
+
+    dtypes: tuple[str, ...]
+    replicated_shapes: tuple[tuple[int, ...], ...] | None
+
+    @classmethod
+    def from_spec(cls, spec: MambaSpec | AttentionSpec) -> "StateLayout":
+        if isinstance(spec, AttentionSpec):
+            return cls((str(spec.dtype),), None)
+        return cls(
+            tuple(map(str, spec.dtypes)), spec.shapes if spec.tp_replicated else None
+        )
+
+
+@dataclass(slots=True)
 class NixlAgentMetadata:
     engine_id: str
     agent_metadata: bytes
@@ -109,6 +126,10 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    # Only a one-way producer of materialized state advertises a depth.
+    # Zero is a valid depth for non-speculative decoding.
+    checkpoint_depth: int | None = None
+    state_layouts: dict[str, StateLayout] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

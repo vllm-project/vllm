@@ -938,6 +938,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_caches_by_layer = kv_caches_dict
+            self.model_state.register_block_import_handlers(
+                self.kv_cache_config, kv_caches_dict
+            )
             self.kv_connector = get_kv_connector(
                 self.vllm_config,
                 self.kv_cache_config,

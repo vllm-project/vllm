@@ -450,6 +450,26 @@ def create_conv_temporal_state_spec(
     )
 
 
+def create_gdn_state_spec(spec: MambaSpec) -> MambaSpec:
+    """Shard the materialized Conv and SSM, keeping replay history page-local."""
+    if len(spec.shapes) != len(spec.dtypes) or len(spec.shapes) not in (2, 6):
+        raise ValueError("Expected a materialized or ReplaySSM GDN state")
+    if len(spec.shapes) == 6:
+        if (
+            spec.tp_replicated
+            or spec.shapes[-1] != (2,)
+            or spec.dtypes[-1] != torch.int32
+        ):
+            raise ValueError("Invalid GDN ReplaySSM page or tracker")
+        checkpoint = replace(spec, shapes=spec.shapes[:2], dtypes=spec.dtypes[:2])
+        return replace(spec, checkpoint_spec=create_gdn_state_spec(checkpoint))
+    conv, temporal = spec.shapes
+    # Conv stores Q | K | V with equally sized Q and K partitions.
+    value = temporal[0] * temporal[1]
+    key = (conv[0 if is_conv_state_dim_first() else 1] - value) // 2
+    return create_conv_temporal_state_spec(spec, {"q": key, "k": key, "v": value})
+
+
 @dataclass(slots=True)
 class MambaCopySpec:
     """Data class specifying the memory-copy parameters for Mamba states used for

@@ -105,6 +105,15 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
+_QWEN4_EXP_ARCHITECTURES = frozenset(
+    {
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4ExpMTP",
+    }
+)
+
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
@@ -141,10 +150,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MistralLarge4ForCausalLM",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4MoeForConditionalGeneration",
-        "Qwen4ExpMTP",
+        *_QWEN4_EXP_ARCHITECTURES,
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
     }
@@ -178,10 +184,7 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4MTPModel",
                     "GlmMoeDsaForCausalLM",
                     "DeepseekV32MTPModel",
-                    "Qwen4ExpForCausalLM",
-                    "Qwen4ExpForConditionalGeneration",
-                    "Qwen4MoeForConditionalGeneration",
-                    "Qwen4ExpMTP",
+                    *_QWEN4_EXP_ARCHITECTURES,
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -4347,11 +4350,48 @@ class VllmConfig:
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
         ):
-            raise ValueError(
-                "--use-replayssm is incompatible with KV connectors "
-                "(P/D disaggregation, KV cache offload)"
-            )
+            self._validate_gdn_replayssm_transfer()
         return self
+
+    def _validate_gdn_replayssm_transfer(self) -> None:
+        transfer = self.kv_transfer_config
+        assert transfer is not None
+        model = self.model_config
+        spec = self.speculative_config
+        # MTP draft configs inherit the target's cache and KV connector.
+        if spec is not None and model is spec.draft_model_config:
+            model = spec.target_model_config
+        if (
+            model is None
+            or model.architecture
+            not in _QWEN3_5_ARCHITECTURES | _QWEN4_EXP_ARCHITECTURES
+            or self.mamba_config.backend != MambaBackendEnum.TRITON
+            or transfer.kv_connector_module_path is not None
+            or transfer.kv_connector not in ("NixlConnector", "NixlPullConnector")
+            or transfer.get_from_extra_config("transfer_mode", "pull") != "pull"
+            or transfer.get_from_extra_config("bidirectional_kv_xfer", False)
+            or transfer.kv_role != "kv_consumer"
+        ):
+            raise ValueError(
+                "--use-replayssm is incompatible with KV connectors except for "
+                "KDA RecoverSSM and Qwen GDN on a one-way NIXL Pull "
+                "kv_consumer with the Triton backend"
+            )
+        if spec is not None and spec.method != "mtp":
+            raise ValueError("GDN ReplaySSM with NIXL supports only MTP speculation")
+        if (
+            self.parallel_config.pipeline_parallel_size != 1
+            or self.parallel_config.decode_context_parallel_size != 1
+            or self.parallel_config.prefill_context_parallel_size != 1
+            or self.scheduler_config.disable_hybrid_kv_cache_manager
+            or transfer.kv_buffer_device != "cuda"
+            or transfer.enable_kv_checksum
+            or not transfer.get_from_extra_config("enforce_handshake_compat", True)
+        ):
+            raise ValueError(
+                "GDN ReplaySSM with NIXL requires PP=PCP=DCP=1, hybrid KV cache "
+                "management, direct GPU transfer, handshake checks and no KV checksum"
+            )
 
 
 _current_vllm_config: VllmConfig | None = None

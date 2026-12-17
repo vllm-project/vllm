@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -20,7 +21,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     ShortConvAttentionMetadataBuilder,
 )
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews, MambaSpec
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -34,7 +35,10 @@ from vllm.v1.worker.mamba_utils import (
     preprocess_mamba_align_fused_kernel,
     validate_mamba_state_copy_funcs,
 )
-from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
+from vllm.v1.worker.replayssm_utils import (
+    ReplaySSMModelContext,
+    assign_replayssm_decode_planners,
+)
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -183,6 +187,32 @@ class MambaHybridModelState(DefaultModelState):
             [block_tables.block_tables[gid].gpu for gid in mamba_group_ids],
             [block_tables.input_block_tables[gid] for gid in mamba_group_ids],
         )
+
+    def register_block_import_handlers(
+        self, kv_cache_config: KVCacheConfig, kv_caches: KVCacheViews
+    ) -> None:
+        if (
+            not self.cache_config.use_replayssm
+            or self.cache_config.use_kda_recoverssm
+            or self.vllm_config.kv_transfer_config is None
+        ):
+            return
+        # Non-speculative decode can import a checkpoint without a pre-copy
+        # context. The layers' bound tracker views exist in both cases.
+        layers = self.vllm_config.compilation_config.static_forward_context
+        for gid in kv_cache_config.transfer_group_ids:
+            group = kv_cache_config.kv_cache_groups[gid]
+            mixers = [
+                layers[name]
+                for name, spec in group.kv_cache_specs.items()
+                if isinstance(spec, MambaSpec) and spec.checkpoint_spec is not None
+            ]
+            if mixers:
+                kv_caches.block_import_handlers[gid] = partial(
+                    ReplaySSMModelContext.reset_imported_slots, mixers
+                )
+        if not kv_caches.block_import_handlers:
+            raise ValueError("ReplaySSM import requires a transferable GDN cache group")
 
     def preprocess_state(
         self,

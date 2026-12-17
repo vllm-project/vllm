@@ -530,6 +530,13 @@ class ReplaySSMModelContext:
             return None
         return layer.replayssm_prefilling_rows(metadata, num_reqs)
 
+    @staticmethod
+    def reset_imported_slots(mixers: Sequence[MambaBase], slots: set[int]) -> None:
+        """The imported checkpoint can be a pre-copy source on the first step."""
+        torch._foreach_zero_(
+            [layer.kv_cache[-1][slot] for layer in mixers for slot in slots]
+        )
+
     def reset_new_slots(
         self,
         *,

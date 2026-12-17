@@ -6,9 +6,10 @@ from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
+    StateLayout,
 )
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, MambaSpec
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
@@ -107,11 +108,102 @@ def check_remote_pp_supported(
         )
 
 
+def validate_checkpoint_import(
+    worker: "NixlBaseConnectorWorker",
+    remote: NixlAgentMetadata,
+    tp_size: int,
+) -> None:
+    """Check typed state and shard geometry before preparing a partial READ."""
+    if remote.checkpoint_depth != worker.vllm_config.num_speculative_tokens:
+        raise ValueError(
+            "Checkpoint import requires a one-way Pull kv_producer with "
+            "materialized state and matching speculative depth"
+        )
+    for name, (local, _) in worker._layer_views.items():
+        group = remote.layer_group_ids[name]
+        if not worker._is_state_group(group):
+            continue
+        views = remote.layer_meta_tensors.get(name, {})
+        spec = worker._checkpoint_layers.get(name) or worker._layer_specs[name]
+        layout = remote.state_layouts.get(name)
+        if not isinstance(
+            spec, (MambaSpec, AttentionSpec)
+        ) or layout != StateLayout.from_spec(spec):
+            raise ValueError(f"Incompatible state layout for {name} (shape or dtype)")
+        if isinstance(spec, MambaSpec) and not spec.tp_replicated:
+            # Unlike replicated heads, every shard contributes distinct data.
+            if views.keys() != local.keys() or any(
+                len(shape) != local[key].ndim
+                or shape[1] * tp_size != local[key].size(1) * worker.transfer_tp_size
+                or shape[2:] != local[key].shape[2:]
+                for key, (_, shape, _) in views.items()
+            ):
+                raise ValueError(f"Incompatible checkpoint for {name}")
+            continue
+        # Circular buffers and replicated states move whole, at equal capacity.
+        if views.keys() != local.keys() or any(
+            shape[1:] != local[key].shape[1:] for key, (_, shape, _) in views.items()
+        ):
+            raise ValueError(f"Incompatible state layout for {name}")
+
+
+def token_slice_incompatibility(
+    worker: "NixlBaseConnectorWorker", remote: NixlAgentMetadata, pp_size: int
+) -> str | None:
+    """Reason a hybrid pull cannot pair tokens directly in the native layouts."""
+    if (
+        worker.use_mla
+        or worker.use_host_buffer
+        or worker._bidirectional_kv_xfer_enabled
+        or worker.kv_transfer_config.kv_role != "kv_consumer"
+        or pp_size != 1
+        or worker.pp_size != 1
+        or worker.dcp_size != 1
+        or remote.dcp_size != 1
+        or worker.pcp_size != 1
+        or remote.pcp_size != 1
+        or remote.kv_cache_layout != worker.transfer_kv_cache_layout
+        or remote.layer_group_ids
+        != worker.kv_cache_config.transfer_group_index_by_layer
+        or len(remote.physical_blocks_per_group) != len(worker._group_spec_types)
+    ):
+        return (
+            "Direct token slices require one-way hybrid Pull with PP=PCP=DCP=1 "
+            "and matching KV layout and groups"
+        )
+    has_attention = False
+    for name, (local, _) in worker._layer_views.items():
+        group = remote.layer_group_ids[name]
+        if worker._is_state_group(group):
+            if (
+                worker._physical_blocks_per_group[group] != 1
+                or remote.physical_blocks_per_group[group] != 1
+            ):
+                return f"Expected one physical block per state for {name}"
+            continue
+        views = remote.layer_meta_tensors.get(name, {})
+        spec = worker._layer_specs[name]
+        # An integral number of states per block on both sides also makes
+        # their greatest common divisor a whole number of compression groups.
+        if (
+            not isinstance(spec, AttentionSpec)
+            or local.keys() != {""}
+            or views.keys() != {""}
+            or len(views[""][1]) != local[""].ndim
+            or local[""].size(2) * spec.tokens_per_state != worker.block_size
+            or views[""][1][2] * spec.tokens_per_state != remote.block_size
+        ):
+            return f"Incompatible block size or tokens_per_state for {name}"
+        has_attention = True
+    return None if has_attention else "No paged attention to pair"
+
+
 def validate_remote_agent_handshake(
     worker: "NixlBaseConnectorWorker",
     nixl_agent_meta: NixlAgentMetadata,
     remote_tp_size: int,
     remote_dcp_size: int = 1,
+    direct_token_slices: bool = False,
 ):
     """Validate the remote agent handshake metadata ensuring the
     invariants hold true."""
@@ -190,10 +282,12 @@ def validate_remote_agent_handshake(
             "Different NIXL cache-group layouts with DCP require matching "
             "logical and physical block sizes"
         )
+    # Only position-based pairing can skip a local hit with unequal page counts.
     if (
         worker._has_mamba
         and remote_physical_per_logical != worker._physical_blocks_per_logical_kv_block
         and worker.vllm_config.cache_config.enable_prefix_caching
+        and not direct_token_slices
     ):
         raise RuntimeError(
             "Prefix caching with heterogeneous physical_blocks_per_logical "

@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -57,6 +57,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlHandshakePayload,
     ReqId,
     ReqMeta,
+    StateLayout,
     TransferHandle,
     compute_nixl_compatibility_hash,
     get_nixl_compatibility_factors,
@@ -74,6 +75,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     check_remote_pp_supported,
+    token_slice_incompatibility,
+    validate_checkpoint_import,
     validate_csa_linear_tp_layout,
     validate_push_block_sizes,
     validate_remote_agent_handshake,
@@ -173,6 +176,8 @@ class _RemoteStage:
     layers: list[str]
     # Number of blocks of each of the stage's regions.
     region_num_blocks: list[int]
+    # Token ranges land at their native head and token strides on receipt.
+    direct_token_slices: bool = False
     # Remote TP rank -> prepped descriptor list of that rank's paired regions.
     xfer_side_handles: dict[int, int] = field(default_factory=dict)
     # What each pair of regions moves with each remote TP rank:
@@ -226,6 +231,8 @@ class NixlBaseConnectorWorker:
     num_blocks: int
     pp_size: int
     _has_mamba: bool
+    _circular_groups: frozenset[int] = frozenset()
+    _block_import_handlers: dict[int, Callable[[set[int]], None]] | None = None
     vllm_config: "VllmConfig"
     kv_cache_config: "KVCacheConfig"
     region_members: list[list[str]]
@@ -262,6 +269,13 @@ class NixlBaseConnectorWorker:
         block = torch.empty_permuted(shape, layout, dtype=torch.int8, device="meta")
         return block.as_strided(shape, (block_len, *block.stride()[1:]))
 
+    def _is_state_group(self, group: int) -> bool:
+        """These groups move whole slots even when attention blocks split."""
+        return (
+            _is_ssm_spec(self._group_spec_types[group])
+            or group in self._circular_groups
+        )
+
     def _tp_byte_ranges(
         self,
         nixl_agent_meta: NixlAgentMetadata,
@@ -269,6 +283,7 @@ class NixlBaseConnectorWorker:
         remote_tp_size: int,
         remote_dcp_size: int,
         receiving: bool,
+        direct_token_slices: bool = False,
     ) -> list[dict[int, list[tuple[int, int, int]]]]:
         """What each `(local region, cache group)` moves with each remote
         rank, from both sides' `slice_for_tp_transfer` views:
@@ -294,6 +309,14 @@ class NixlBaseConnectorWorker:
                 raise ValueError(f"The remote advertised no views of {name!r}.")
             views, contiguous = self._layer_views[name]
             remote_views = remote_views_by_layer[name]
+            if direct_token_slices and not self._is_state_group(group):
+                # Pair a common token interval in place, keeping each side's
+                # head stride. A split interval cannot take the whole page.
+                unit = spec.get_num_kernel_states(nixl_agent_meta.block_size)
+                if views[""].size(2) != unit or remote_views[""].size(2) != unit:
+                    views = {"": views[""][:, :, :unit]}
+                    remote_views = {"": remote_views[""][:, :, :unit]}
+                    contiguous = False
 
             # Block size and layout: the transfer block. The receiver decides
             # where bytes land; a sender pairs the views of its cache with the
@@ -384,6 +407,7 @@ class NixlBaseConnectorWorker:
         byte_ranges: list[tuple[int, int, int, int]],
         regions: Sequence[tuple[int, int, int, int]],
         device_id: int,
+        unit_strides: dict[int, int] | None = None,
     ) -> tuple[np.ndarray, dict[tuple[int, int, int, int], int], list[int]]:
         """Nx5 strided descs of each distinct `(region, offset, num_bytes,
         block_size_ratio)` byte range of a region's blocks, the first desc id
@@ -391,9 +415,12 @@ class NixlBaseConnectorWorker:
 
         `regions[i]` is `(base_addr, block_len, block_stride, num_blocks)`; a
         range moves `num_bytes` from `offset` of each of the
-        `block_size_ratio` units of every block.
+        `block_size_ratio` units of every block. A token interval within
+        each head advances by `unit_strides[region]` bytes.
         """
         starts: dict[tuple[int, int, int, int], int] = {}
+        if unit_strides is None:
+            unit_strides = {}
         parts = [np.empty((0, 5), dtype=np.uint64)]
         row_regions: list[int] = []
         num_descs = 0
@@ -405,7 +432,7 @@ class NixlBaseConnectorWorker:
             descs = cls._block_strided_descs(
                 base_addr + offset,
                 num_bytes,
-                block_len // ratio,
+                unit_strides.get(region, block_len // ratio),
                 stride,
                 num_blocks,
                 ratio,
@@ -624,11 +651,18 @@ class NixlBaseConnectorWorker:
             kv_cache_config.global_kv_cache_groups[group_id]
             for group_id in kv_cache_config.transfer_group_ids
         ]
+        self._circular_groups = frozenset(
+            i
+            for i, group in enumerate(global_transfer_groups)
+            if issubclass(group.manager_cls, CircularBufferManager)
+        )
+        self._group_spec_types = tuple(
+            get_representative_spec_type(g) for g in global_transfer_groups
+        )
         transfer_block_sizes = [
             group.block_size
-            for group in global_transfer_groups
-            if not _is_ssm_spec(get_representative_spec_type(group))
-            and not issubclass(group.manager_cls, CircularBufferManager)
+            for i, group in enumerate(global_transfer_groups)
+            if not self._is_state_group(i)
         ]
         self.block_size = (
             math.lcm(*transfer_block_sizes)
@@ -980,9 +1014,6 @@ class NixlBaseConnectorWorker:
         self._physical_blocks_per_group = [1] * len(kv_cache_config.transfer_groups)
         self._logical_num_blocks = getattr(self, "_logical_num_blocks", self.num_blocks)
 
-        self._group_spec_types = tuple(
-            get_representative_spec_type(g) for g in global_transfer_groups
-        )
         # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
         # them in full on every rank.
         self._dcp_replicated_groups = get_dcp_replicated_group_ids(
@@ -1466,6 +1497,11 @@ class NixlBaseConnectorWorker:
 
     def register_kv_caches(self, kv_caches: KVCacheViews):
         """Register the KV Cache data in nixl."""
+        self._checkpoint_layers = {
+            name: spec.checkpoint_spec
+            for name, spec in self._layer_specs.items()
+            if isinstance(spec, MambaSpec) and spec.checkpoint_spec is not None
+        }
         # Regions are arrays of the kernel blocks the attention kernels split a
         # cache group's blocks into (hybrid MLA+SSM splits attention, not SSM).
         config = self.kv_cache_config
@@ -1589,9 +1625,10 @@ class NixlBaseConnectorWorker:
                 block = byte_view(cache)
             else:
                 block = self._transfer_block(layer_spec, group_id, block_len, layout)
+            checkpoint = self._checkpoint_layers.get(layer_name)
             self._layer_views[layer_name] = (
-                layer_spec.slice_for_tp_transfer(block),
-                contiguous,
+                (checkpoint or layer_spec).slice_for_tp_transfer(block),
+                contiguous and checkpoint is None,
             )
             # Layers that view the same blocks are one region.
             region = (base_addr, block_len, block_stride, group_id, mem_type)
@@ -1643,6 +1680,7 @@ class NixlBaseConnectorWorker:
         }
 
         self.device_kv_caches = kv_caches
+        self._block_import_handlers = kv_caches.block_import_handlers
         self.dst_num_blocks[self.engine_id] = self.num_blocks
 
         if self._has_mamba:
@@ -1668,6 +1706,15 @@ class NixlBaseConnectorWorker:
             self._registered_descs.append(descs)
 
         # After KV Caches registered, listen for new connections.
+        can_export = (
+            self._has_mamba
+            and not self._checkpoint_layers
+            and self._TRANSFER_MODE == "pull"
+            and self.kv_transfer_config.kv_role == "kv_producer"
+            and not self._bidirectional_kv_xfer_enabled
+            and self.kv_transfer_config.kv_buffer_device == "cuda"
+            and not self.kv_transfer_config.enable_kv_checksum
+        )
         agent_metadata = NixlAgentMetadata(
             engine_id=self.engine_id,
             agent_metadata=self.nixl_wrapper.get_agent_metadata(),
@@ -1686,6 +1733,19 @@ class NixlBaseConnectorWorker:
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
             region_members=self.region_members,
+            checkpoint_depth=self.vllm_config.num_speculative_tokens
+            if can_export
+            else None,
+            state_layouts={
+                name: StateLayout.from_spec(spec)
+                for name, spec in self._layer_specs.items()
+                if isinstance(spec, (MambaSpec, AttentionSpec))
+                and self._is_state_group(
+                    self.kv_cache_config.transfer_group_index_by_layer[name]
+                )
+            }
+            if can_export
+            else {},
             layer_group_ids={
                 name: self.kv_cache_config.transfer_group_index_by_layer[name]
                 for names in self.region_members
@@ -1694,6 +1754,7 @@ class NixlBaseConnectorWorker:
             layer_meta_tensors={
                 name: serialize_layer_meta_tensors(views)
                 for name, (views, _) in self._layer_views.items()
+                if name not in self._checkpoint_layers
             },
         )
         # Wrap metadata in payload with hash for defensive decoding
@@ -1809,9 +1870,22 @@ class NixlBaseConnectorWorker:
         # those they can coalesce with: of a remote rank and cache group, in
         # blocks that repeat alike.
         moved: dict[tuple, list[tuple]] = defaultdict(list)
+        local_steps: dict[int, int] = {}
+        remote_steps: dict[int, int] = {}
         for (remote, local, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
-            ssm = _is_ssm_spec(self._group_spec_types[group])
-            units = (1, 1) if ssm else (block_size_ratio, remote_split)
+            units = (
+                (1, 1)
+                if self._is_state_group(group)
+                else (block_size_ratio, remote_split)
+            )
+            if stage.direct_token_slices and units != (1, 1):
+                name = self.region_members[local][0]
+                unit = self._layer_specs[name].get_num_kernel_states(
+                    nixl_agent_meta.block_size
+                )
+                local_steps[local] = self._layer_views[name][0][""].stride(2) * unit
+                _, _, strides = nixl_agent_meta.layer_meta_tensors[name][""]
+                remote_steps[remote] = strides[2] * unit
             addr, _, *blocks = local_regions[local]
             remote_addr, _, *remote_blocks = remote_regions[remote]
             mem_types = self.region_mem_types[local], remote_mem_types[remote]
@@ -1843,7 +1917,7 @@ class NixlBaseConnectorWorker:
         local_ranges = tuple(local_range for _, _, local_range, _ in xfers)
         if local_ranges not in self._local_desc_lists:
             descs, starts, row_regions = self._byte_range_descs(
-                list(local_ranges), local_regions, self.device_id
+                list(local_ranges), local_regions, self.device_id, local_steps
             )
             if not self._mixed_mem_types:
                 handle = self.nixl_wrapper.prep_xfer_dlist(
@@ -1886,6 +1960,7 @@ class NixlBaseConnectorWorker:
             [remote_range for _, _, remote_range in rank_xfers],
             remote_regions,
             nixl_agent_meta.device_id,
+            remote_steps,
         )
         # Per cache group, the first desc id of each of its ranges on each
         # side, so a request's desc ids are one add away from its block ids.
@@ -1909,19 +1984,23 @@ class NixlBaseConnectorWorker:
             )
             stage.xfer_side_handles[remote_tp_rank] = handle
 
-    def _split_remote_blocks(self, meta: NixlAgentMetadata) -> None:
+    def _split_remote_blocks(self, meta: NixlAgentMetadata, direct: bool) -> None:
         """View remote blocks as gcd-sized kernel blocks when the local block
         size is not a multiple of the remote one.
 
-        Hybrid blocks are sized to cover the TP-sharded SSM page, so P and D
-        differ with TP. Backends that accept any kernel block size keep them
-        whole, and non-multiples cannot otherwise be paired.
+        MLA splits a contiguous block. Direct reads retain each head's stride.
         """
-        if self.block_size % meta.block_size == 0:
-            return
         unit = math.gcd(self.block_size, meta.block_size)
         split = meta.block_size // unit
+        if split == 1 and not direct:
+            return
         if max(split, self.block_size // unit) > _MAX_HYBRID_BLOCK_SPLIT:
+            if direct:
+                raise ValueError(
+                    f"Attention blocks of {meta.block_size} and "
+                    f"{self.block_size} tokens require more than "
+                    f"{_MAX_HYBRID_BLOCK_SPLIT} splits. Set a common --block-size."
+                )
             logger.warning(
                 "Not pairing remote %d-token blocks with local %d-token blocks: "
                 "their %d-token common unit would split each block into more "
@@ -1932,14 +2011,14 @@ class NixlBaseConnectorWorker:
                 _MAX_HYBRID_BLOCK_SPLIT,
             )
             return
+        if split == 1:
+            return
         # Only token blocks split; recurrent state blocks move whole.
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
-        if any(
+        if self.use_mla and any(
             block_len % split
             for block_len, names in zip(meta.block_lens, meta.region_members)
-            if not all(
-                _is_ssm_spec(self._group_spec_types[group_by_layer[n]]) for n in names
-            )
+            if not all(self._is_state_group(group_by_layer[n]) for n in names)
         ):
             logger.warning(
                 "Not pairing remote %d-token blocks with local %d-token blocks: "
@@ -1959,12 +2038,16 @@ class NixlBaseConnectorWorker:
         meta.block_size //= split
         meta.num_blocks *= split
         meta.physical_blocks_per_group = [
-            num * (1 if _is_ssm_spec(self._group_spec_types[group]) else split)
+            num * (1 if self._is_state_group(group) else split)
             for group, num in enumerate(meta.physical_blocks_per_group)
         ]
+        self._remote_block_splits[meta.engine_id] = split
+        if direct:
+            # Slice the original multi-head views in _tp_byte_ranges.
+            return
         # An MLA block has one head, so a cut in its tokens is contiguous.
         for name, views in meta.layer_meta_tensors.items():
-            if not isinstance(self._layer_specs.get(name), MambaSpec):
+            if not self._is_state_group(group_by_layer[name]):
                 meta.layer_meta_tensors[name] = {
                     component: (
                         offset // split,
@@ -1977,7 +2060,6 @@ class NixlBaseConnectorWorker:
                         (stride, *strides),
                     ) in views.items()
                 }
-        self._remote_block_splits[meta.engine_id] = split
 
     def add_remote_agent(
         self,
@@ -2078,10 +2160,18 @@ class NixlBaseConnectorWorker:
                 "KV cache groups on both sides."
             )
         # The push WRITE path is not validated with split remote blocks.
-        if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
-            self._split_remote_blocks(nixl_agent_meta)
+        direct = False
+        if self._has_mamba and self._TRANSFER_MODE == "pull":
+            reason = token_slice_incompatibility(self, nixl_agent_meta, remote_pp_size)
+            if self._checkpoint_layers:
+                if reason is not None:
+                    raise ValueError(reason)
+                validate_checkpoint_import(self, nixl_agent_meta, remote_tp_size)
+            direct = reason is None
+            if direct or self.use_mla:
+                self._split_remote_blocks(nixl_agent_meta, direct)
         stage = self._add_remote_stage(
-            nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
+            nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size, direct
         )
 
         ### Register remote engine in TransferTopology (idempotent).
@@ -2125,7 +2215,7 @@ class NixlBaseConnectorWorker:
             nixl_agent_meta.kv_caches_base_addr
         )
         validate_remote_agent_handshake(
-            self, nixl_agent_meta, remote_tp_size, remote_dcp_size
+            self, nixl_agent_meta, remote_tp_size, remote_dcp_size, direct
         )
 
         # The byte ranges of each block moved with each remote rank, per the
@@ -2142,6 +2232,7 @@ class NixlBaseConnectorWorker:
                 remote_tp_size,
                 remote_dcp_size,
                 receiving=self._TRANSFER_MODE == "pull",
+                direct_token_slices=direct,
             )
             # Every stage adds the ranks its cache groups move with.
             source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
@@ -2164,6 +2255,7 @@ class NixlBaseConnectorWorker:
         pairs: list[RegionPair],
         pp_rank: int,
         pp_size: int,
+        direct_token_slices: bool,
     ) -> _RemoteStage:
         """Register one PP stage of a remote engine (the whole engine when
         `pp_size` is 1) once for all its TP ranks."""
@@ -2172,6 +2264,7 @@ class NixlBaseConnectorWorker:
         stage = _RemoteStage(
             pp_rank=pp_rank,
             pairs=pairs,
+            direct_token_slices=direct_token_slices,
             layers=sorted(
                 {
                     name
@@ -2185,7 +2278,11 @@ class NixlBaseConnectorWorker:
         )
         stages = self._remote_stages.setdefault(engine_id, {})
         # Another TP rank of the stage may have registered it already.
-        if stages.setdefault(pp_rank, stage).pairs != pairs:
+        existing = stages.setdefault(pp_rank, stage)
+        if (
+            existing.pairs != pairs
+            or existing.direct_token_slices != direct_token_slices
+        ):
             raise RuntimeError(
                 f"The TP ranks of PP stage {pp_rank} of engine {engine_id} lay "
                 "out their KV regions differently."
@@ -2505,8 +2602,14 @@ class NixlBaseConnectorWorker:
             )
             if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
                 remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
+                stage = self._remote_stages[meta.remote.engine_id][0]
+                convert = (
+                    not self.use_mla
+                    and not stage.direct_token_slices
+                    and (block_size_ratio > 1 or self.enable_permute_local_kv)
+                )
                 for g, local_group in enumerate(meta.local_physical_block_ids):
-                    if not local_group or _is_ssm_spec(self._group_spec_types[g]):
+                    if not local_group or self._is_state_group(g):
                         continue
                     # Range of remote-sized sub-blocks the transfer covered;
                     # everything outside it was clipped and must be zeroed.
@@ -2520,23 +2623,18 @@ class NixlBaseConnectorWorker:
                             )
                         )
                     )
-                    block_ids_for_blocksize_post_process[block_size_ratio].append(
-                        (g, local_group, covered_sub_blocks)
-                    )
+                    block_ids_for_blocksize_post_process[
+                        block_size_ratio, convert
+                    ].append((g, local_group, covered_sub_blocks))
             # post processing for heterogeneous attention
             if self.enable_heterogeneous_attn_post_process:
                 block_ids_for_heterogeneous_attn_post_process.append(
                     meta.local_physical_block_ids[0]
                 )
         for (
-            block_size_ratio,
+            (block_size_ratio, convert),
             block_ids_list,
         ) in block_ids_for_blocksize_post_process.items():
-            # MLA never needs the block-size/layout conversion, but its
-            # clipped blocks still need zeroing.
-            convert = not self.use_mla and (
-                block_size_ratio > 1 or self.enable_permute_local_kv
-            )
             self.post_process_device_kv_on_receive(
                 block_size_ratio, block_ids_list, convert
             )
@@ -2987,7 +3085,7 @@ class NixlBaseConnectorWorker:
             for i, prefill_group in enumerate(prefill_block_ids):
                 num_decode_blocks = len(decode_block_ids[i])
                 num_prefill_blocks = len(prefill_group)
-                if _is_ssm_spec(self._group_spec_types[i]):
+                if self._is_state_group(i):
                     if num_decode_blocks == num_prefill_blocks:
                         continue
                     # Only state-bearing slots reach here, normally just one
@@ -3293,6 +3391,7 @@ class NixlBaseConnectorWorker:
             # Drop cache references before their owners release registered
             # host memory; handshake futures may outlive model-runner shutdown.
             self.device_kv_caches = {}
+            self._block_import_handlers = None
             self.host_xfer_buffers = {}
 
     def _create_nixl_wrapper(self) -> Any:

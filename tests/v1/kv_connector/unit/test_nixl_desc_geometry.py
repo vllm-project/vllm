@@ -30,6 +30,7 @@ from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
     make_kv_cache_group_from_specs,
     remote_stage,
+    set_mtp_config,
 )
 from vllm.config import ParallelConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -1382,11 +1383,13 @@ def _make_remote_meta(
 
 def _register_remote_agents(worker, metadata, tp_size):
     """Mirror the async handshake callback that publishes prepared agents."""
-    worker._remote_agents[metadata.engine_id] = {
+    if isinstance(metadata, NixlAgentMetadata):
+        metadata = [metadata] * tp_size
+    worker._remote_agents[metadata[0].engine_id] = {
         (0, rank): worker.add_remote_agent(
-            metadata, remote_tp_rank=rank, remote_tp_size=tp_size
+            meta, remote_tp_rank=rank, remote_tp_size=tp_size
         )
-        for rank in range(tp_size)
+        for rank, meta in enumerate(metadata)
     }
 
 
@@ -1945,22 +1948,6 @@ def _make_csa_linear_ple_worker(
     """`scratch_aliases` selects which pages the compressor ring overlays;
     `ple_page_size` widens the PLE page beyond the page it shares a region
     with (block-outer layout: both start at byte 0 of the block)."""
-    from unittest.mock import MagicMock
-
-    from vllm.config import set_current_vllm_config
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-        KVCacheConfig,
-        KVCacheTensor,
-        MambaSpec,
-        MLAAttentionSpec,
-    )
-
     main_kv_specs = {
         f"main_kv.{index}": AttentionSpec(
             block_size=4,
@@ -2059,13 +2046,34 @@ def _make_csa_linear_ple_worker(
             KVCacheGroupSpec(["mamba.ple"], ple_spec),
         ],
     )
+    return _register_csa_worker(kv_cache_config, 4)
 
-    vllm_config = create_vllm_config(block_size=4)
-    vllm_config.cache_config.enable_prefix_caching = False
+
+def _register_csa_worker(
+    kv_cache_config,
+    block_size,
+    *,
+    tp=1,
+    rank=0,
+    replay=False,
+    consumer=False,
+    depth=0,
+    prefix=False,
+    layout=KVCacheLayout.LBNHC,
+):
+    consumer = consumer or replay
+    vllm_config = create_vllm_config(
+        block_size=block_size, kv_role="kv_consumer" if consumer else "kv_producer"
+    )
+    if depth:
+        set_mtp_config(vllm_config, depth)
+    vllm_config.cache_config.enable_prefix_caching = prefix
+    vllm_config.cache_config.use_replayssm = replay
+    vllm_config.cache_config.kv_cache_layout = layout.name
     assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
     fake_backend = MagicMock()
-    fake_backend.get_supported_kernel_block_sizes.return_value = [4]
+    fake_backend.get_supported_kernel_block_sizes.return_value = [block_size]
     fake_backend.get_name.return_value = "TEST_ATTN"
     fake_backend.full_cls_name.return_value = "test.AttentionBackend"
     fake_platform = MagicMock()
@@ -2074,8 +2082,8 @@ def _make_csa_linear_ple_worker(
 
     with (
         patch.object(bw, "NixlWrapper", _RecordingNixl),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=rank),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=tp),
         patch.object(bw, "get_current_attn_backends", return_value=[fake_backend]),
         patch.object(bw, "current_platform", fake_platform),
         patch(
@@ -2084,11 +2092,11 @@ def _make_csa_linear_ple_worker(
         ),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(
-            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+        worker = NixlPullConnectorWorker(
+            vllm_config, "D" if consumer else "P", as_single_stage(kv_cache_config)
         )
         worker.register_kv_caches(
-            allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
+            allocate_kv_cache(kv_cache_config, torch.device("cpu"), layout)
         )
     return worker
 
@@ -2155,6 +2163,310 @@ def test_csa_linear_ple_moves_whole_from_one_rank(ple_page_size):
     assert sorted(sharded) == [0, 1]
     state_bytes = worker._layer_specs["mamba.sharded"].state_content_size_bytes
     assert sum(n for ranges in sharded.values() for *_, n in ranges) == state_bytes
+
+
+def _qsa_worker(
+    block,
+    tp,
+    rank,
+    depth,
+    *,
+    replay=False,
+    consumer=False,
+    prefix=False,
+    ratio=4,
+    ple_shape=None,
+    conv_dtype=torch.float16,
+):
+    # The replicated PLE page is wider than the GDN and main KV pages at
+    # the same base. Raw keys have a single circular block per request.
+    heads = 4 // tp
+    shapes = ((12 * heads, 3 + depth), (heads, 4, 4))
+    dtypes = (conv_dtype, torch.float32)
+    if replay:
+        window = 8 + (1 + depth if depth else 0)
+        shapes += ((heads, window, 4), (heads, window, 4), (heads, window), (2,))
+        dtypes += (torch.float32, torch.float32, torch.float32, torch.int32)
+    gdn = gdn_spec(block_size=block, shapes=shapes, dtypes=dtypes, mamba_type=_GDN)
+    ple = MambaSpec(
+        block_size=block,
+        shapes=(ple_shape or (192, 9 + depth),),
+        dtypes=(torch.float16,),
+        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+        tp_replicated=True,
+    )
+    main = AttentionSpec(
+        block, num_kv_heads=max(2 // tp, 1), head_size=4, dtype=torch.float16
+    )
+    compressed = MLAAttentionSpec(
+        block,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float16,
+        tokens_per_state=ratio,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    raw = AttentionSpec(
+        1 << (ratio + depth - 1).bit_length(),
+        num_kv_heads=1,
+        head_size=8,
+        head_size_v=0,
+        dtype=torch.float16,
+    )
+    groups = [
+        # The transfer group index is not the local cache group ID.
+        make_kv_cache_group(["private"], main, enable_kv_transfer=False),
+        make_kv_cache_group_from_specs({"main": main, "compressed": compressed}),
+        make_kv_cache_group(["raw"], raw, CircularBufferManager),
+        make_kv_cache_group(["gdn"], gdn),
+        make_kv_cache_group(["ple"], ple),
+    ]
+    stride = ple.page_size_bytes + (64 if replay else 0)
+    size = 12 * stride
+    config = KVCacheConfig(
+        num_blocks=12,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * size,
+                layers=[name],
+                block_stride=stride,
+                layer_stride=size,
+                offset=size if name == "compressed" else 0,
+            )
+            for group in groups
+            for name in group.layer_names
+        ],
+        kv_cache_groups=groups,
+    )
+    return _register_csa_worker(
+        config,
+        block,
+        tp=tp,
+        rank=rank,
+        replay=replay,
+        consumer=consumer,
+        depth=depth,
+        prefix=prefix,
+        layout=KVCacheLayout.BLNHC,
+    )
+
+
+def _bind_import_state(worker):
+    from tests.v1.attention.utils import register_mamba_layers
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    config = worker.vllm_config
+    register_mamba_layers(config, ["gdn"], checkpoint_alignment=1)
+    layer = config.compilation_config.static_forward_context["gdn"]
+    cache = worker.device_kv_caches
+    layer.kv_cache = worker._layer_specs["gdn"].split_states(cache["gdn"])
+    state = MambaHybridModelState(config, torch.nn.Module(), None, torch.device("cpu"))
+    state.register_block_import_handlers(worker.kv_cache_config, cache)
+    return layer.kv_cache
+
+
+def _qsa_request(p_blocks, d_blocks, tokens, p_tp):
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req",
+        local_block_ids=(d_blocks, [9], [10, 3], [11]) if d_blocks else (),
+        kv_transfer_params={
+            "remote_block_ids": (p_blocks, [4], [5], [6]),
+            "remote_engine_id": "P",
+            "remote_request_id": "req-p",
+            "remote_host": "prefill",
+            "remote_port": 1234,
+            "remote_num_tokens": tokens,
+            "tp_size": p_tp,
+        },
+    )
+    return metadata
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("with_model", [False, True])
+@pytest.mark.parametrize(
+    "p_tp,d_tp,p_block,d_block,depth,prefix",
+    [
+        (1, 1, 16, 16, 0, False),
+        (1, 1, 16, 32, 7, False),
+        (2, 2, 16, 16, 3, True),
+        (4, 2, 32, 48, 3, True),
+        (2, 4, 32, 16, 7, False),
+    ],
+)
+def test_qsa_replayssm_pull(p_tp, d_tp, p_block, d_block, depth, prefix, with_model):
+    producers = [_qsa_worker(p_block, p_tp, r, depth) for r in range(p_tp)]
+    d_rank = d_tp - 1
+    d = _qsa_worker(d_block, d_tp, d_rank, depth, replay=True, prefix=prefix)
+    if with_model:
+        _bind_import_state(d)
+    # Leave an open compression group and a clipped tail on the larger D page.
+    tokens = d_block + 1
+    p_blocks = list(range(1, 1 + math.ceil(tokens / p_block)))
+    d_blocks = [8, 7][int(prefix) :]
+
+    def fill(caches, blocks, raw, gdn, ple, tp, rank, start):
+        # Tag each state by its global head and position, independent of TP.
+        heads = 4 // tp
+        for i, b in enumerate(blocks):
+            for name, ratio in (("main", 1), ("compressed", 4)):
+                page = caches[name][b]
+                for h, head in enumerate(page):
+                    offset = 100 * (2 * rank // tp + h) if name == "main" else 0
+                    pos = start // ratio + i * head.size(0)
+                    head.copy_((torch.arange(head.size(0)) + pos + offset)[:, None])
+        for name, b in (("raw", raw), ("ple", ple)):
+            page = caches[name][b]
+            page.copy_(_tag(page, name))
+        conv, ssm, *_ = gdn
+        for h in range(heads):
+            for part, shard in enumerate(conv.view(3, heads, 4, -1)[:, h]):
+                shard.copy_(_tag(shard, part, rank * heads + h))
+            ssm[h].copy_(_tag(ssm[h], "ssm", rank * heads + h))
+
+    def states(worker, slot):
+        cache = worker.device_kv_caches["gdn"]
+        spec = worker.kv_cache_config.transfer_groups[2].kv_cache_specs["gdn"]
+        return [s[slot] for s in spec.split_states(cache)]
+
+    peers = []
+    for r, p in enumerate(producers):
+        fill(p.device_kv_caches, p_blocks, 4, states(p, 5), 6, p_tp, r, 0)
+        peers.append(_pp_stage_metadata(p, 0))
+    _register_remote_agents(d, peers, p_tp)
+    caches = d.device_kv_caches
+    (storage,) = caches.memory.base_tensors
+    storage.fill_(37)
+    fill(caches, d_blocks, 9, states(d, 10), 11, d_tp, d_rank, d_block if prefix else 0)
+    if with_model:
+        states(d, 10)[-1].zero_()
+    unit = math.gcd(p_block, d_block)
+    caches["main"][7, :, unit:].zero_()
+    caches["compressed"][7, :, unit // 4 :].zero_()
+    expected = storage.clone()
+    storage.fill_(37)
+    d.start_load_kv(_qsa_request(p_blocks, d_blocks, tokens, p_tp))
+    # Model initialization is visible before completion, even without prefix
+    # caching. The extra slot for local recomputation has no remote source.
+    if with_model:
+        assert states(d, 10)[-1].tolist() == [0, 0]
+    _run_recorded_copies(d.nixl_wrapper)
+    assert d.get_transfer_results().finished_recving == {"req"}
+    assert len(d.nixl_wrapper.xfers) == max(p_tp // d_tp, 1)
+    # Without a model subscriber even the tracker must retain its sentinel.
+    torch.testing.assert_close(storage, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "options,match",
+    [
+        (dict(depth=3, ratio=2), "tokens_per_state for compressed"),
+        (dict(depth=7), "state layout for raw"),
+        (dict(depth=3, ple_shape=(12, 192)), "state layout for ple"),
+        (dict(depth=1), "checkpoint for gdn"),
+        (dict(depth=3, conv_dtype=torch.bfloat16), "state layout for gdn"),
+    ],
+)
+def test_qsa_replayssm_incompatible_producer(options, match):
+    p = _qsa_worker(16, 1, 0, **options)
+    d = _qsa_worker(16, 1, 0, 3, replay=True)
+    meta = _pp_stage_metadata(p, 0)
+    # Exercise the actual layout check independently of the advertised depth.
+    meta.checkpoint_depth = 3
+    with pytest.raises(ValueError, match=match):
+        _register_remote_agents(d, meta, 1)
+
+
+@pytest.mark.cpu_test
+def test_qsa_replayssm_requires_materialized_checkpoint():
+    d = _qsa_worker(16, 1, 0, 3, replay=True)
+    live = _pp_stage_metadata(d, 0)
+    assert "gdn" not in live.layer_meta_tensors
+    assert live.checkpoint_depth is None
+    live.engine_id = "P"
+    with pytest.raises(ValueError, match="materialized state"):
+        _register_remote_agents(d, live, 1)
+    p = _qsa_worker(16, 1, 0, 3)
+    meta = _pp_stage_metadata(p, 0)
+    assert meta.checkpoint_depth == 3
+    with pytest.raises(ValueError, match="speculative depth"):
+        _register_remote_agents(d, replace(meta, checkpoint_depth=7), 1)
+    del meta.state_layouts["gdn"]
+    with pytest.raises(ValueError, match="state layout for gdn"):
+        _register_remote_agents(d, meta, 1)
+
+
+@pytest.mark.cpu_test
+def test_qsa_ordinary_pull_without_checkpoint_metadata():
+    p = _qsa_worker(16, 1, 0, 3)
+    d = _qsa_worker(32, 1, 0, 3, consumer=True, prefix=True)
+    meta = _pp_stage_metadata(p, 0)
+    _register_remote_agents(
+        d, replace(meta, checkpoint_depth=None, state_layouts={}), 1
+    )
+    assert not d.device_kv_caches.block_import_handlers
+    p.device_kv_caches["gdn"][5].fill_(17)
+    p.device_kv_caches["main"][3].fill_(29)
+    d.start_load_kv(_qsa_request([1, 2, 3], [7], 33, 1))
+    _run_recorded_copies(d.nixl_wrapper)
+    assert d.get_transfer_results().finished_recving == {"req"}
+    assert (d.device_kv_caches["gdn"][10] == 17).all()
+    assert (d.device_kv_caches["main"][7, :, :16] == 29).all()
+    assert (d.device_kv_caches["main"][7, :, 16:] == 0).all()
+
+
+@pytest.mark.cpu_test
+def test_qsa_prefix_hit_requires_pairable_token_views():
+    p = _qsa_worker(16, 1, 0, 3, ratio=2)
+    d = _qsa_worker(16, 1, 0, 3, consumer=True, prefix=True)
+    meta = _pp_stage_metadata(p, 0)
+    meta.physical_blocks_per_group[0] = 2
+    with pytest.raises(RuntimeError, match="Prefix caching with heterogeneous"):
+        _register_remote_agents(d, meta, 1)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("failure", ["submit", "async"])
+def test_qsa_replayssm_retry_and_local_hit(failure):
+    producers = [_qsa_worker(16, 4, r, 3) for r in range(4)]
+    d = _qsa_worker(16, 2, 1, 3, replay=True, prefix=True)
+    _register_remote_agents(d, [_pp_stage_metadata(p, 0) for p in producers], 4)
+    *_, tracker = _bind_import_state(d)
+    tracker.fill_(37)
+    nixl = d.nixl_wrapper
+    request = _qsa_request([1], [7], 16, 4)
+    if failure == "submit":
+        # The first shard was submitted but the second failed.
+        with patch.object(nixl, "transfer", side_effect=[None, RuntimeError("READ")]):
+            d.start_load_kv(request)
+        assert tracker[10].tolist() == [37, 37]
+        result = d.get_transfer_results()
+    else:
+        d.start_load_kv(request)
+        assert tracker[10].tolist() == [0, 0]
+        tracker[10].fill_(41)
+        with patch.object(nixl, "check_xfer_state", return_value="ERR"):
+            result = d.get_transfer_results()
+        assert tracker[10].tolist() == [41, 41]
+    assert result.failed_recving == {"req"}
+    assert len(nixl.xfers) == 2
+
+    nixl.xfers.clear()
+    tracker[10].fill_(53)
+    d.start_load_kv(_qsa_request([1], [7], 16, 4))
+    assert tracker[10].tolist() == [0, 0]
+    assert tracker[3].tolist() == [37, 37]
+    _run_recorded_copies(nixl)
+    assert d.get_transfer_results().finished_recving == {"req"}
+
+    # The same slot now belongs to a local prefix. No READ may reset it.
+    tracker[10].fill_(71)
+    nixl.xfers.clear()
+    d.start_load_kv(_qsa_request([1], [], 16, 4))
+    assert not nixl.xfers
+    assert tracker[10].tolist() == [71, 71]
 
 
 def _make_ring_worker():

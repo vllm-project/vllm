@@ -324,7 +324,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # A hybrid model's decode may hold one more state block than
                 # its prefill, for the final token it recomputes:
                 # `_apply_prefix_caching` pairs state blocks.
-                if not _is_attention_spec(self._group_spec_types[group]):
+                if self._is_state_group(group) or not _is_attention_spec(
+                    self._group_spec_types[group]
+                ):
                     covered[group] = range(len(local))
                     return local, remote
                 assert not replicated or len(local) <= len(remote), (
@@ -408,6 +410,25 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     stage=stage,
                 ):
                     return
+
+        if local_block_ids and self._block_import_handlers:
+            # Queue initialization of bytes outside the READ on the model
+            # stream, before completion can release the request for pre-copy.
+            for group, gid in enumerate(self.kv_cache_config.transfer_group_ids):
+                handler = self._block_import_handlers.get(gid)
+                if handler is None:
+                    continue
+                slots = {
+                    slot
+                    for rank, (local, _) in reads.items()
+                    if local
+                    and any(
+                        group in stage.desc_starts[rank] for stage in stages.values()
+                    )
+                    for slot in local[group]
+                }
+                if slots:
+                    handler(slots)
 
         # Remote ranks we handshook with but read nothing from (e.g. replicas of
         # replicated KV) still need to hear that we have the blocks we need, so
