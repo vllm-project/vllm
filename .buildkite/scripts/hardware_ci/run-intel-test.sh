@@ -370,6 +370,7 @@ export HF_TOKEN ZE_AFFINITY_MASK
     --privileged \
     -v /dev/dri/by-path:/dev/dri/by-path \
     -v "/data/huggingface:/root/.cache/huggingface" \
+    -v "/data/vllm-assets:/root/.cache/vllm/assets" \
     --entrypoint='' \
     -e HF_TOKEN \
     -e ZE_AFFINITY_MASK \
