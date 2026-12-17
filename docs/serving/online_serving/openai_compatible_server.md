@@ -265,13 +265,14 @@ token IDs, so a separate `/tokenize` call is not needed.
 On the Python frontend, append `{"type": "compaction_trigger"}` as the last
 input item of a foreground `POST /v1/responses` request. The model summarizes
 the preceding conversation without calling tools. The summary ignores
-`text.format` and `structured_outputs` constraints. Harmony clients can supply
-history through `previous_input_messages` and send only the trigger in `input`.
+`text.format`, `structured_outputs`, `stop`, and `stop_token_ids` from the request.
+Harmony clients can supply history through `previous_input_messages` and send
+only the trigger in `input`.
 
 A completed response contains one `compaction` item.
 When streaming, read it from `response.output_item.done`
 and wait for `response.completed` before replacing history. Keep the original
-history if generation fails or the response is incomplete.
+history if generation fails, is cancelled, or reaches the output token limit.
 
 Send the returned item followed by the next user message in a new request.
 Compaction is stateless and does not require the response store. For example,

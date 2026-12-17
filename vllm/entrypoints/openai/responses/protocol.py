@@ -1147,6 +1147,8 @@ class ResponsesRequest(OpenAIBaseModel):
         self.tool_choice = "none"
         self.text = None
         self.structured_outputs = None
+        self.stop = []
+        self.stop_token_ids = []
         self.enable_response_messages = False
         self.store = False
         return self

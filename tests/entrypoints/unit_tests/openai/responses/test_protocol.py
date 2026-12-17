@@ -189,19 +189,25 @@ def test_compaction_trigger_requires_history() -> None:
 
 def test_compaction_ignores_output_constraints_only_for_summary() -> None:
     user = {"role": "user", "content": "Is Saturn a planet?"}
-    constraints = {"choice": ["yes", "no"]}
+    constraints = {
+        "structured_outputs": {"choice": ["yes", "no"]},
+        "stop": ["\n\n"],
+        "stop_token_ids": [42],
+    }
     request = ResponsesRequest.model_validate(
-        {
-            "input": [user, {"type": "compaction_trigger"}],
-            "structured_outputs": constraints,
-        }
+        {"input": [user, {"type": "compaction_trigger"}], **constraints}
     )
-    assert request.to_sampling_params(128).structured_outputs is None
-    normal = ResponsesRequest.model_validate(
-        {"input": [user], "structured_outputs": constraints}
-    )
-    outputs = normal.to_sampling_params(128).structured_outputs
-    assert outputs is not None and outputs.choice == ["yes", "no"]
+    summary = request.to_sampling_params(128)
+    assert summary.structured_outputs is None
+    assert summary.stop == []
+    assert summary.stop_token_ids == []
+
+    normal = ResponsesRequest.model_validate({"input": [user], **constraints})
+    params = normal.to_sampling_params(128)
+    assert params.structured_outputs is not None
+    assert params.structured_outputs.choice == ["yes", "no"]
+    assert params.stop == ["\n\n"]
+    assert params.stop_token_ids == [42]
 
 
 def test_compaction_preserves_user_content_parts() -> None:

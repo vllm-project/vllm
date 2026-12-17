@@ -803,13 +803,14 @@ class OpenAIServingResponses(GenerateBaseServing):
                 input_messages = context.messages[: context.num_init_messages]
                 output_messages = context.messages[context.num_init_messages :]
             num_tool_output_tokens = context.num_tool_output_tokens
+            finish_reason = context.finish_reason
             if len(output) > 0:
-                if context.finish_reason == "length":
+                if finish_reason == "length":
                     status = "incomplete"
-                elif context.finish_reason == "abort":
+                elif finish_reason == "abort":
                     status = "cancelled"
                 else:
-                    self._raise_if_error(context.finish_reason, request.request_id)
+                    self._raise_if_error(finish_reason, request.request_id)
             else:
                 status = "incomplete"
         elif isinstance(context, ParsableContext):
@@ -824,7 +825,8 @@ class OpenAIServingResponses(GenerateBaseServing):
             num_tool_output_tokens = 0
 
             # Check finish reason from the parser
-            if context.finish_reason == "length":
+            finish_reason = context.finish_reason
+            if finish_reason == "length":
                 status = "incomplete"
         else:
             assert isinstance(context, SimpleContext)
@@ -833,12 +835,13 @@ class OpenAIServingResponses(GenerateBaseServing):
             assert final_res is not None
             assert len(final_res.outputs) == 1
             final_output = final_res.outputs[0]
+            finish_reason = final_output.finish_reason
 
             # finish_reason='error' indicates retryable internal error
-            self._raise_if_error(final_output.finish_reason, request.request_id)
+            self._raise_if_error(finish_reason, request.request_id)
 
             # Check if generation was stopped due to max_tokens
-            if final_output.finish_reason == "length":
+            if finish_reason == "length":
                 status = "incomplete"
 
             streamed_items = context.streamed_output_items
@@ -914,7 +917,14 @@ class OpenAIServingResponses(GenerateBaseServing):
                 ),
             )
         if request._is_compaction:
-            output = [compact_output(output)] if status == "completed" else []
+            if finish_reason == "abort":
+                status = "cancelled"
+            if status != "completed":
+                output = []
+            elif finish_reason == "stop":
+                output = [compact_output(output)]
+            else:
+                raise GenerationError("The compaction summary ended unexpectedly.")
 
         response = ResponsesResponse.from_request(
             request,
@@ -1507,6 +1517,16 @@ class OpenAIServingResponses(GenerateBaseServing):
                 )
             terminal_event: StreamingResponsesResponse
             if (
+                request._is_compaction
+                and isinstance(final_response, ResponsesResponse)
+                and final_response.status == "cancelled"
+            ):
+                terminal_event = ResponseErrorEvent(
+                    type="error",
+                    message="Compaction was cancelled.",
+                    sequence_number=-1,
+                )
+            elif (
                 isinstance(final_response, ResponsesResponse)
                 and final_response.status == "incomplete"
             ):

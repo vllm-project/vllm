@@ -36,6 +36,7 @@ async def test_inline_compaction_round_trip(client: openai.AsyncOpenAI):
         extra_body={
             "chat_template_kwargs": {"enable_thinking": False},
             "structured_outputs": {"choice": ["yes", "no"]},
+            "stop": ["Saturn"],
         },
     )
     events = [event async for event in stream]
