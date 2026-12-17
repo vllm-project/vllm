@@ -32,7 +32,13 @@ def test_activation_monitor_scores(vllm_runner, tmp_path):
         SamplingParams(temperature=0, max_tokens=8, return_activation_scores=True),
         SamplingParams(temperature=0, max_tokens=8),
     ]
-    kw = {"activation_monitor_config": {"model": str(tmp_path)}, "max_model_len": 256}
+    # fp32 on both sides: this checks the probe math and tap placement, not
+    # bf16 drift between vLLM kernels and HF at deep layers.
+    kw = {
+        "activation_monitor_config": {"model": str(tmp_path)},
+        "max_model_len": 256,
+        "dtype": "float32",
+    }
     with vllm_runner(MODEL, gpu_memory_utilization=0.5, **kw) as runner:
         outs = runner.llm.generate(["The capital of France is", "Hello world"], sp)
 
@@ -41,7 +47,7 @@ def test_activation_monitor_scores(vllm_runner, tmp_path):
     assert scored.activation_scores.shape == (len(scored.token_ids), 2)
     p_ids = list(outs[0].prompt_token_ids)
     ids = torch.tensor([p_ids + list(scored.token_ids)[:-1]], device="cuda")
-    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16).cuda()
+    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).cuda()
     with torch.inference_mode():
         hs = model(ids, output_hidden_states=True).hidden_states
     exp = tensors["bias"].cuda().expand(len(scored.token_ids), -1).clone()
