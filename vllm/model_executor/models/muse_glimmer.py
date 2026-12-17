@@ -639,6 +639,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
         self.merge_size = config.merge_size
         self.pos_emb_height = config.pos_emb_height
         self.pos_emb_width = config.pos_emb_width
+        self.use_ij_pos_encoding = bool(getattr(config, "use_ij_pos_encoding", False))
         self.head_dim = hidden_size // config.num_attention_heads
         self.layer_types = list(config.layer_types)
         if len(self.layer_types) != config.num_hidden_layers:
@@ -700,9 +701,10 @@ class MuseGlimmerVisionEncoder(nn.Module):
     def _get_pos_emb_layout(
         self, grid_height: int, grid_width: int
     ) -> tuple[np.ndarray, np.ndarray]:
-        # Matches the trainer reference, which samples the position grid with
-        # `meshgrid(pos_h, pos_w, indexing="xy")`: height and width swap roles.
-        grid_height, grid_width = grid_width, grid_height
+        # 1.0 samples the position grid with `meshgrid(pos_h, pos_w, indexing="xy")`
+        # (swapping height and width); 1.5+ (`use_ij_pos_encoding=True`) uses `indexing="ij"`.
+        if not self.use_ij_pos_encoding:
+            grid_height, grid_width = grid_width, grid_height
         h_grid = (np.arange(grid_height, dtype=np.float32) + np.float32(0.5)) * (
             np.float32(self.pos_emb_height / grid_height)
         ) - np.float32(0.5)
