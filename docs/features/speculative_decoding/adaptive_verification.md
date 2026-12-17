@@ -53,7 +53,7 @@ Set `enable_adaptive_verification: false` to verify the full block for every req
 
 ## Draft early exit
 
-Adaptive verification limits how many draft tokens are verified, but the drafter still produces all `num_speculative_tokens`. With `draft_early_exit`, an autoregressive drafter (EAGLE, MTP) also stops drafting once the next position is not worth its cost. The decision is made on the GPU, once per step for the whole batch. It is off by default:
+Adaptive verification limits how many draft tokens are verified, but the drafter still produces all `num_speculative_tokens`. With `draft_early_exit`, an autoregressive drafter (EAGLE, MTP) also stops drafting once the next position is not worth its cost. The decision is made on the GPU, once per step for the whole batch. It is off by default. To use it:
 
 ```bash
 vllm serve deepseek-ai/DeepSeek-V4-Flash \
