@@ -412,19 +412,40 @@ def test_rocm_aiter_custom_ag_rs(
     )
 
 
-def _uses_rccl(fn) -> bool:
-    """Run `fn` under the profiler; whether an RCCL kernel ran."""
+# Substrings of the kernels that do the DP group's all-gather / reduce-scatter on
+# each path. The profiler reports AITER's bf16 instances as mangled symbols and
+# others demangled, so match a substring of the function name.
+_AITER_AG_RS_KERNELS = ("allgather_vec", "reduce_scatter_split_first_dim")
+_RCCL_KERNEL = "nccl"
+
+
+def _gpu_kernels(fn) -> list[str]:
+    """Names of the GPU kernels `fn` runs, from the profiler."""
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CUDA]
     ) as prof:
         fn()
         torch.accelerator.synchronize()
-        # On ROCm the kernel records reach the profiler after the kernels finish;
-        # stopping right after the sync drops some or all of them.
+        # rocprofiler-sdk can deliver a kernel record after the kernel has
+        # finished, and Kineto drops records that arrive after it stops
+        # (ROCm/rocm-systems#14378; pytorch/pytorch#202758 proposed waiting for
+        # them in Kineto). No condition can be polled before the profiler stops,
+        # so wait; 10 ms already kept every record in 100 of 100 windows.
         time.sleep(0.1)
     names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
     assert names, "the profiler recorded no GPU kernels"
-    return any("nccl" in name.lower() for name in names)
+    return names
+
+
+def _assert_dp_path(names: list[str], expect_aiter: bool, case) -> None:
+    """Exactly one of the two paths ran: AITER's all-gather and reduce-scatter
+    kernels and no RCCL kernel, or RCCL kernels and none of AITER's."""
+    aiter = {k for k in _AITER_AG_RS_KERNELS if any(k in n for n in names)}
+    rccl = any(_RCCL_KERNEL in n.lower() for n in names)
+    if expect_aiter:
+        assert aiter == set(_AITER_AG_RS_KERNELS) and not rccl, (case, names)
+    else:
+        assert rccl and not aiter, (case, names)
 
 
 # (cudagraph mode, uniform capture, unequal per-rank sizes, expect AITER)
@@ -476,7 +497,7 @@ def _check_dp_gate_case(device, mode, uniform, unequal, expect_aiter) -> None:
         fill(2)
         torch.accelerator.synchronize()
         dist.barrier(group=dp_group.cpu_group)
-        assert _uses_rccl(run) is not expect_aiter, (mode, uniform, sizes)
+        _assert_dp_path(_gpu_kernels(run), expect_aiter, (mode, uniform, sizes))
 
     gathered, gathered_ids, scattered = outs
     start = 0
