@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ctypes
+import time
 
 import pytest
 import ray
@@ -418,6 +419,9 @@ def _uses_rccl(fn) -> bool:
     ) as prof:
         fn()
         torch.accelerator.synchronize()
+        # On ROCm the kernel records reach the profiler after the kernels finish;
+        # stopping right after the sync drops some or all of them.
+        time.sleep(0.1)
     names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
     assert names, "the profiler recorded no GPU kernels"
     return any("nccl" in name.lower() for name in names)
