@@ -168,3 +168,36 @@ def test_e2e_streaming_with_multimodal_features(
 
     # Verify updated prefill length
     assert req_states.prefill_len.np[new_idx] == 21
+
+
+def test_streaming_update_of_a_resident_request_is_not_an_arrival(
+    gpu_model_runner_for_requests, monkeypatch
+):
+    """The model state hears of requests new to the worker, not of a streaming
+    update of a resident one, whose state is live."""
+    runner = gpu_model_runner_for_requests
+    arrived = []
+    monkeypatch.setattr(
+        runner.model_state,
+        "on_request_arrived",
+        lambda req_index, new_req_data: arrived.append(new_req_data.req_id),
+    )
+
+    def new_req(req_id, block_ids, num_computed_tokens):
+        return NewRequestData(
+            req_id=req_id,
+            prompt_token_ids=[1, 2, 3],
+            prefill_token_ids=[1, 2, 3],
+            mm_features=[],
+            sampling_params=None,
+            pooling_params=None,
+            block_ids=block_ids,
+            num_computed_tokens=num_computed_tokens,
+            lora_request=None,
+        )
+
+    runner.add_requests(_make_scheduler_output([new_req("a", ([0],), 3)]))
+    runner.add_requests(_make_scheduler_output([new_req("a", ([0, 1],), 4)]))
+    runner.add_requests(_make_scheduler_output([new_req("b", ([2],), 0)]))
+
+    assert arrived == ["a", "b"]
