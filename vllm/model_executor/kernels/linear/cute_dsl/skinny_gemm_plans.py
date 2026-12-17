@@ -72,7 +72,10 @@ SM121_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
 # - the Qwen3 MoE attention, router and LM head local shapes (Qwen3-30B-A3B
 #   TP=1/2/4, Qwen3-235B-A22B TP=4/8);
 # - the dense Llama-3.1-8B MLP local shapes at TP=1/2 and its TP=2 LM head (its
-#   attention projections share the Qwen3-8B shapes).
+#   attention projections share the Qwen3-8B shapes);
+# - the dense Mistral-Small-24B, Mistral-Nemo-12B and Llama-3.2-3B / Phi-4-mini
+#   attention and MLP local shapes at TP=1 (the Mistral o projection shares
+#   the Qwen3-32B TP=2 shape).
 SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     # Qwen3.6-35B-A3B / Qwen4-35B-A3B TP1 GDN in_proj_ba.
     (64, 2048): {
@@ -200,6 +203,24 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         1: SkinnyGemmConfig(1, 160, 2, k_unroll=2, vector_width=4, static_k=3200),
         2: SkinnyGemmConfig(2, 32, 4, k_unroll=2, vector_width=4, static_k=3200),
     },
+    # Llama-3.2-3B / Phi-4-mini TP1 o.
+    (3072, 3072): {
+        1: SkinnyGemmConfig(1, 128, 3, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 128, 3, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 4, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 4, static_k=3072),
+    },
+    # Llama-3.2-3B / Phi-4-mini TP1 qkv.
+    (5120, 3072): {
+        1: SkinnyGemmConfig(1, 128, 2, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 128, 2, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 32, 4, static_k=3072),
+    },
+    # Llama-3.2-3B / Phi-4-mini TP1 gate_up.
+    (16384, 3072): {
+        1: SkinnyGemmConfig(1, 64, 2, vector_width=2, static_k=3072),
+        2: SkinnyGemmConfig(2, 128, 2, vector_width=4, static_k=3072),
+    },
     # 8B TP2 qkv.
     (3072, 4096): {
         1: SkinnyGemmConfig(1, 128, 2, k_unroll=2, vector_width=4, static_k=4096),
@@ -292,6 +313,13 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         2: SkinnyGemmConfig(2, 128, 2, vector_width=4, static_k=5120),
         4: SkinnyGemmConfig(4, 32, 4, static_k=5120),
     },
+    # Mistral-Small-24B / Mistral-Nemo-12B TP1 qkv.
+    (6144, 5120): {
+        1: SkinnyGemmConfig(1, 64, 1, vector_width=4, static_k=5120),
+        2: SkinnyGemmConfig(2, 128, 2, vector_width=4, static_k=5120),
+        3: SkinnyGemmConfig(3, 32, 4, static_k=5120),
+        4: SkinnyGemmConfig(4, 32, 4, static_k=5120),
+    },
     # 32B TP8 gate_up.
     (6400, 5120): {
         1: SkinnyGemmConfig(1, 64, 2, vector_width=4, static_k=5120),
@@ -330,6 +358,11 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     (25600, 5120): {
         1: SkinnyGemmConfig(1, 32, 1, vector_width=4, static_k=5120),
     },
+    # Mistral-Nemo-12B TP1 gate_up.
+    (28672, 5120): {
+        1: SkinnyGemmConfig(1, 64, 1, vector_width=2, static_k=5120),
+        2: SkinnyGemmConfig(2, 128, 2, vector_width=4, static_k=5120),
+    },
     # 14B TP1 gate_up.
     (34816, 5120): {
         1: SkinnyGemmConfig(1, 32, 2, k_unroll=4, vector_width=4, static_k=5120),
@@ -345,6 +378,11 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=4, static_k=5120),
         2: SkinnyGemmConfig(2, 64, 4, k_unroll=2, static_k=5120),
         3: SkinnyGemmConfig(3, 32, 4, vector_width=4, static_k=5120),
+    },
+    # Mistral-Small-24B TP1 gate_up.
+    (65536, 5120): {
+        1: SkinnyGemmConfig(1, 32, 1, vector_width=4, static_k=5120),
+        2: SkinnyGemmConfig(2, 32, 4, vector_width=4, static_k=5120),
     },
     # 14B TP2 lm_head, 32B TP2 lm_head.
     (75968, 5120): {
@@ -372,6 +410,13 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     (4096, 7168): {
         1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4, static_k=7168),
         2: SkinnyGemmConfig(2, 128, 2, vector_width=4, static_k=7168),
+    },
+    # Llama-3.2-3B / Phi-4-mini TP1 down.
+    (3072, 8192): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=4, static_k=8192),
+        2: SkinnyGemmConfig(2, 64, 4, static_k=8192),
+        3: SkinnyGemmConfig(3, 64, 4, static_k=8192),
+        4: SkinnyGemmConfig(4, 64, 3, vector_width=4, static_k=8192),
     },
     # 32B TP1 o.
     (5120, 8192): {
@@ -401,6 +446,11 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=2, static_k=14336),
         2: SkinnyGemmConfig(2, 256, 2, k_unroll=2, vector_width=4, static_k=14336),
     },
+    # Mistral-Nemo-12B TP1 down.
+    (5120, 14336): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=4, static_k=14336),
+        2: SkinnyGemmConfig(2, 256, 2, vector_width=4, static_k=14336),
+    },
     # 14B TP1 down.
     (5120, 17408): {
         1: SkinnyGemmConfig(1, 128, 2, k_unroll=4, vector_width=4, static_k=17408),
@@ -410,6 +460,11 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     (5120, 25600): {
         1: SkinnyGemmConfig(1, 160, 1, k_unroll=4, vector_width=4, static_k=25600),
         2: SkinnyGemmConfig(2, 128, 4, k_unroll=4, static_k=25600),
+    },
+    # Mistral-Small-24B TP1 down.
+    (5120, 32768): {
+        1: SkinnyGemmConfig(1, 128, 1, static_k=32768),
+        2: SkinnyGemmConfig(2, 128, 1, static_k=32768),
     },
     # Qwen3 MoE (Qwen3-30B-A3B TP=1/2/4, Qwen3-235B-A22B TP=4/8): attention, router and
     # LM head. Routed experts run in FusedMoE and are not affected.
