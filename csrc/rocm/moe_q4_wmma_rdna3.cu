@@ -16,12 +16,15 @@
 
 #include <cstdint>
 
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+
+#include "torch_utils.h"
 
 #if defined(__HIPCC__) && defined(__gfx1100__)
   #define __HIP__RDNA3__
@@ -306,49 +309,54 @@ __global__ void gemm_kernel(const half*, half*, const uint32_t*, const half*,
 //   sorted_token_ids, expert_ids, num_tokens_post_padded:
 //                moe_align_block_size with block_size_m (32 or 64)
 //   a_div        A row of token id t is t / a_div
-void moe_q4_wmma_gemm_rdna3(torch::Tensor a, torch::Tensor c, torch::Tensor w,
-                            torch::Tensor scales, torch::Tensor qzeros,
-                            torch::Tensor topk_weights,
-                            torch::Tensor sorted_token_ids,
-                            torch::Tensor expert_ids,
-                            torch::Tensor num_tokens_post_padded, int64_t a_div,
-                            int64_t output_topk, int64_t block_size_m,
-                            bool use_v2_format) {
-  TORCH_CHECK(a.scalar_type() == torch::kHalf &&
-                  c.scalar_type() == torch::kHalf &&
-                  scales.scalar_type() == torch::kHalf,
-              "W4A16 WMMA MoE runs in float16");
-  TORCH_CHECK(
+void moe_q4_wmma_gemm_rdna3(
+    torch::stable::Tensor a, torch::stable::Tensor c, torch::stable::Tensor w,
+    torch::stable::Tensor scales, torch::stable::Tensor qzeros,
+    torch::stable::Tensor topk_weights, torch::stable::Tensor sorted_token_ids,
+    torch::stable::Tensor expert_ids,
+    torch::stable::Tensor num_tokens_post_padded, int64_t a_div,
+    int64_t output_topk, int64_t block_size_m, bool use_v2_format) {
+  STD_TORCH_CHECK(
+      a.scalar_type() == torch::headeronly::ScalarType::Half &&
+          c.scalar_type() == torch::headeronly::ScalarType::Half &&
+          scales.scalar_type() == torch::headeronly::ScalarType::Half,
+      "W4A16 WMMA MoE runs in float16");
+  STD_TORCH_CHECK(
       a.dim() == 2 && a.stride(1) == 1 && c.dim() == 2 && c.is_contiguous(),
       "a must have unit column stride, c must be contiguous 2D");
-  TORCH_CHECK(w.dim() == 3 && scales.dim() == 3 && qzeros.dim() == 3,
-              "w [E, K/8, N], scales [E, K/32, N], qzeros [E, K/32, N/8]");
+  STD_TORCH_CHECK(w.dim() == 3 && scales.dim() == 3 && qzeros.dim() == 3,
+                  "w [E, K/8, N], scales [E, K/32, N], qzeros [E, K/32, N/8]");
   const int size_k = (int)w.size(1) * 8;
   const int size_n = (int)w.size(2);
-  TORCH_CHECK(scales.size(1) * 32 == size_k, "group size must be 32");
+  STD_TORCH_CHECK(scales.size(1) * 32 == size_k, "group size must be 32");
   const bool silu = a.size(1) == 2 * size_k;
-  TORCH_CHECK(a.size(1) == size_k || silu, "a must have K or 2K columns");
-  TORCH_CHECK(a.stride(0) % 8 == 0 && size_k % 32 == 0,
-              "a row stride must be a multiple of 8, K of 32");
-  TORCH_CHECK(c.size(1) == size_n && size_n % 8 == 0,
-              "c must have N columns, N a multiple of 8");
+  STD_TORCH_CHECK(a.size(1) == size_k || silu, "a must have K or 2K columns");
+  STD_TORCH_CHECK(a.stride(0) % 8 == 0 && size_k % 32 == 0,
+                  "a row stride must be a multiple of 8, K of 32");
+  STD_TORCH_CHECK(c.size(1) == size_n && size_n % 8 == 0,
+                  "c must have N columns, N a multiple of 8");
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
-  auto stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      a.get_device_index());
+  auto stream = get_current_cuda_stream(a.get_device_index());
   const int num_valid = (int)(a.size(0) * a_div);
   const int num_m_tiles = (int)(sorted_token_ids.size(0) / block_size_m);
   const float* tw =
-      topk_weights.numel() > 0 ? topk_weights.data_ptr<float>() : nullptr;
+      topk_weights.numel() > 0 ? topk_weights.const_data_ptr<float>() : nullptr;
 
-#define Q4_WMMA_LAUNCH(BM, BN, WM, WN)                                        \
-  vllm::moe_q4_wmma_rdna3::gemm_kernel<BM, BN, WM, WN><<<                     \
-      dim3((size_n + BN - 1) / BN, num_m_tiles), WM * WN * 32, 0, stream>>>(  \
-      (const half*)a.data_ptr(), (half*)c.data_ptr(),                         \
-      (const uint32_t*)w.data_ptr<int32_t>(), (const half*)scales.data_ptr(), \
-      (const uint32_t*)qzeros.data_ptr<int32_t>(), use_v2_format ? 0 : 1, tw, \
-      sorted_token_ids.data_ptr<int32_t>(), expert_ids.data_ptr<int32_t>(),   \
-      num_tokens_post_padded.data_ptr<int32_t>(), num_valid, size_n, size_k,  \
-      (int)a.stride(0), (int)a_div, silu, (int)output_topk)
+#define Q4_WMMA_LAUNCH(BM, BN, WM, WN)                                         \
+  vllm::moe_q4_wmma_rdna3::gemm_kernel<BM, BN, WM, WN>                         \
+      <<<dim3((size_n + BN - 1) / BN, num_m_tiles), WM * WN * 32, 0,           \
+         stream>>>(                                                            \
+          (const half*)a.const_data_ptr(), (half*)c.mutable_data_ptr(),        \
+          (const uint32_t*)w.const_data_ptr<int32_t>(),                        \
+          (const half*)scales.const_data_ptr(),                                \
+          (const uint32_t*)qzeros.const_data_ptr<int32_t>(),                   \
+          use_v2_format ? 0 : 1, tw,                                           \
+          sorted_token_ids.const_data_ptr<int32_t>(),                          \
+          expert_ids.const_data_ptr<int32_t>(),                                \
+          num_tokens_post_padded.const_data_ptr<int32_t>(), num_valid, size_n, \
+          size_k, (int)a.stride(0), (int)a_div, silu, (int)output_topk)
 
   switch (block_size_m) {
     case 32:
@@ -358,7 +366,8 @@ void moe_q4_wmma_gemm_rdna3(torch::Tensor a, torch::Tensor c, torch::Tensor w,
       Q4_WMMA_LAUNCH(64, 64, 2, 2);
       break;
     default:
-      TORCH_CHECK(false, "block_size_m must be 32 or 64, got ", block_size_m);
+      STD_TORCH_CHECK(false, "block_size_m must be 32 or 64, got ",
+                      block_size_m);
   }
 #undef Q4_WMMA_LAUNCH
 }

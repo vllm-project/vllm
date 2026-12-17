@@ -12,6 +12,7 @@ import torch.distributed
 import vllm.envs as envs
 from tests.utils import ensure_current_vllm_config
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  # noqa
+from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.device_communicators.pynccl_wrapper import NCCLLibrary
 from vllm.distributed.parallel_state import (
@@ -20,6 +21,7 @@ from vllm.distributed.parallel_state import (
     get_world_group,
     graph_capture,
     init_distributed_environment,
+    init_model_parallel_group,
 )
 from vllm.utils.system_utils import update_environment_variables
 
@@ -79,6 +81,159 @@ def worker_fn():
 )
 def test_pynccl():
     distributed_run(worker_fn, 2)
+
+
+def test_retired_communicator_preserves_checkpoint_and_sleep_hooks():
+    group = torch.distributed.ProcessGroup(0, 1)
+    original = CudaCommunicator(
+        group,
+        device=torch.device("cpu"),
+        device_group=group,
+        unique_name="dp:test",
+        global_ranks=[0],
+        global_world_size=1,
+    )
+    communicator = original.retire_device_collectives()
+    try:
+        communicator.checkpoint_prepare()
+        communicator.checkpoint_restore()
+        communicator.suspend()
+        communicator.resume()
+
+        with pytest.raises(RuntimeError, match="Device collectives.*retired"):
+            communicator.all_reduce(torch.ones(1))
+    finally:
+        communicator.destroy()
+        original.destroy()
+
+
+@worker_fn_wrapper
+def retire_faulted_nccl_worker_fn():
+    world = get_world_group()
+    group = init_model_parallel_group(
+        [world.ranks], world.local_rank, "nccl", group_name="dp"
+    )
+    try:
+        original_device_group = group.device_group
+        assert (
+            torch.distributed.get_group_rank(original_device_group, world.rank)
+            == group.rank_in_group
+        )
+        tensor = torch.ones(1, device=world.device)
+        torch.distributed.all_reduce(tensor, group=original_device_group)
+        torch.accelerator.synchronize()
+        torch.distributed.barrier(group=group.cpu_group)
+        cleanup = group.retire_device_collectives()
+        assert cleanup is not None
+        with pytest.raises(RuntimeError, match="Device collectives.*retired"):
+            group.all_reduce(tensor)
+        with pytest.raises(RuntimeError, match="Device collectives.*retired"):
+            group.broadcast(tensor)
+        assert group.retire_device_collectives() is None
+        cleanup()
+        with pytest.raises(ValueError, match="is not registered"):
+            torch.distributed.get_group_rank(original_device_group, world.rank)
+        torch.distributed.barrier(group=group.cpu_group)
+        tensor = torch.ones(1, device="cpu")
+        group.cpu_all_reduce_(tensor)
+        assert tensor.item() == world.world_size
+    finally:
+        group.destroy()
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs to run the test."
+)
+def test_retire_faulted_nccl_rejects_device_collectives_and_preserves_cpu_group():
+    """Release the original NCCL group while preserving CPU collectives."""
+    distributed_run(retire_faulted_nccl_worker_fn, 2)
+
+
+@worker_fn_wrapper
+def stream_wrappers_worker_fn():
+    world_group = get_world_group()
+    device = world_group.device
+    comm = PyNcclCommunicator(world_group.cpu_group, device=device)
+    try:
+        for bind_generic, stream in (
+            (False, torch.cuda.default_stream(device)),
+            (True, torch.cuda.Stream(device=device)),
+        ):
+            with torch.cuda.stream(stream):
+                cuda_stream = torch.cuda.current_stream()
+                generic_stream = torch.accelerator.current_stream(device)
+                cuda_handle = comm._stream_handle(cuda_stream)
+                generic_handle = comm._stream_handle(generic_stream)
+                assert cuda_handle == cuda_stream.cuda_stream
+                assert generic_handle == generic_stream.native_handle
+                assert cuda_handle == generic_handle
+
+                first, second = (
+                    (generic_stream, cuda_stream)
+                    if bind_generic
+                    else (cuda_stream, generic_stream)
+                )
+                assert comm._resolve_stream(first)[0] is comm.comm
+                comm.bind_stream(first)
+                bound_comm, bound_stream = comm._resolve_stream(second)
+                assert bound_comm is not comm.comm
+                assert (bound_stream.value or 0) == cuda_handle
+                comm.bind_stream(second)
+                assert comm._resolve_stream(first)[0] is bound_comm
+                assert comm._resolve_stream(second)[0] is bound_comm
+
+                tensor = torch.full((4,), comm.rank + 1, device=device)
+                for wrapper in (cuda_stream, generic_stream):
+                    result = comm.all_reduce(tensor, stream=wrapper)
+                    torch.testing.assert_close(result, torch.full_like(tensor, 3))
+
+        standalone_stream = torch.Stream(device=device)
+        assert comm._resolve_stream(standalone_stream)[0] is comm.comm
+        comm.bind_stream(standalone_stream)
+        assert comm._resolve_stream(standalone_stream)[0] is not comm.comm
+        tensor = torch.full((4,), comm.rank + 1, device=device)
+        standalone_stream.wait_stream(torch.accelerator.current_stream(device))
+        result = comm.all_reduce(tensor, stream=standalone_stream)
+        standalone_stream.synchronize()
+        torch.testing.assert_close(result, torch.full_like(tensor, 3))
+
+        with pytest.raises(TypeError, match="Unsupported stream type"):
+            comm.bind_stream(object())
+
+        other_device = torch.device("cuda", 1 - comm.rank)
+        for other_stream in (
+            torch.cuda.default_stream(other_device),
+            torch.accelerator.current_stream(other_device),
+            torch.Stream(device="cpu"),
+        ):
+            with pytest.raises(ValueError, match="does not match communicator device"):
+                comm.bind_stream(other_stream)
+
+        peer = 1 - comm.rank
+        sent = torch.full((4,), comm.rank + 1, device=device)
+        received = torch.zeros_like(sent)
+        ops = [
+            torch.distributed.P2POp(torch.distributed.isend, sent, peer),
+            torch.distributed.P2POp(torch.distributed.irecv, received, peer),
+        ]
+        with pytest.raises(TypeError, match="Unsupported stream type"):
+            comm.batch_isend_irecv(ops, stream=object())
+
+        # A leaked group would defer this batch and leave the receive buffer unchanged.
+        accel_stream = torch.accelerator.current_stream(device)
+        comm.batch_isend_irecv(ops, stream=accel_stream)
+        accel_stream.synchronize()
+        torch.testing.assert_close(received, torch.full_like(received, peer + 1))
+    finally:
+        comm.destroy()
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2,
+    reason="Need at least 2 CUDA GPUs to run the test.",
+)
+def test_pynccl_stream_wrappers():
+    distributed_run(stream_wrappers_worker_fn, 2)
 
 
 @worker_fn_wrapper

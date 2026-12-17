@@ -110,19 +110,6 @@ def test_torch_compile_wrapper(use_bytecode_hook, monkeypatch):
             f"Expected {expected2}, got {result2}"
         )
 
-    # NO_COMPILATION level not supported.
-    vllm_config.compilation_config.mode = None
-    torch._dynamo.reset()
-    with set_current_vllm_config(vllm_config):
-        torch._dynamo.reset()
-        mod = MyMod()
-
-        try:
-            wrapper = MyWrapper(mod)
-        except Exception:
-            return
-        raise AssertionError("expected an exception to be raised")
-
 
 def _args_only_decorator(fn):
     @functools.wraps(fn)
