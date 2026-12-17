@@ -15,7 +15,7 @@ from vllm.model_executor.models.interfaces import (
 from vllm.tasks import GenerationTask
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -141,6 +141,12 @@ class ModelState(ABC):
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
         """Hook run after the KV cache tensors are allocated and bound."""
+        return None
+
+    def register_block_import_handlers(
+        self, kv_cache_config: KVCacheConfig, kv_caches: KVCacheViews
+    ) -> None:
+        """Bind any model-local state initialization needed for remote reads."""
         return None
 
     def capture_inner_cudagraphs(

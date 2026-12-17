@@ -49,10 +49,7 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         )
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
-        spec = super().get_kv_cache_spec(vllm_config)
-        if len(spec.shapes) != 2:
-            return spec
-        return create_gdn_state_spec(spec)
+        return create_gdn_state_spec(super().get_kv_cache_spec(vllm_config))
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:

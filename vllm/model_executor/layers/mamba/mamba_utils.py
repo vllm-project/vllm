@@ -451,7 +451,18 @@ def create_conv_temporal_state_spec(
 
 
 def create_gdn_state_spec(spec: MambaSpec) -> MambaSpec:
-    """Describe the materialized GDN state at the start of a page."""
+    """Shard the materialized Conv and SSM, keeping replay history page-local."""
+    if len(spec.shapes) != len(spec.dtypes) or len(spec.shapes) not in (2, 6):
+        raise ValueError("Expected a materialized or ReplaySSM GDN state")
+    if len(spec.shapes) == 6:
+        if (
+            spec.tp_replicated
+            or spec.shapes[-1] != (2,)
+            or spec.dtypes[-1] != torch.int32
+        ):
+            raise ValueError("Invalid GDN ReplaySSM page or tracker")
+        checkpoint = replace(spec, shapes=spec.shapes[:2], dtypes=spec.dtypes[:2])
+        return replace(spec, checkpoint_spec=create_gdn_state_spec(checkpoint))
     conv, temporal = spec.shapes
     # Conv stores Q | K | V with equally sized Q and K partitions.
     value = temporal[0] * temporal[1]

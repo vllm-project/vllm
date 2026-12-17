@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Container, Mapping, Sequence
+from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
@@ -686,6 +686,9 @@ class MambaSpec(MultiComponentSpec):
     # False: the state is sharded across TP ranks (e.g. GDN). True: every TP
     # rank holds the full state (e.g. the replicated PLE conv state).
     tp_replicated: bool = False
+    checkpoint_spec: MambaSpec | None = field(default=None, kw_only=True)
+    """When set, receive only this materialized prefix of the page. The live
+    page cannot itself be exported as a materialized checkpoint."""
 
     @property
     def components(self) -> dict[str, KVCacheSpec]:
@@ -1310,9 +1313,13 @@ class KVCacheViews(dict[str, torch.Tensor]):
         self.kernel_block_sizes = kernel_block_sizes
         """Tokens per kernel block of each cache group: a page of the group
         splits into `block_size // kernel_block_size` equal kernel pages."""
+        self.block_import_handlers: dict[int, Callable[[set[int]], None]] = {}
+        """Model-stream initializers keyed by local KV cache group ID. Each
+        receives the physical slots written by a successfully submitted pull."""
 
     def clear(self) -> None:
         """Drop this mapping's references to the views and to the memory's
         tensors; references held elsewhere keep them alive."""
         super().clear()
+        self.block_import_handlers.clear()
         self.memory = replace(self.memory, base_tensors=(), registration_tensors=())

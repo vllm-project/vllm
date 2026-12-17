@@ -17,6 +17,7 @@ from vllm.config.mamba import MambaConfig
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncsByType,
+    create_gdn_state_spec,
     get_conv_copy_spec,
     get_temporal_copy_spec,
     is_conv_state_dim_first,
@@ -639,18 +640,21 @@ def test_flashinfer_replayssm_rejects_misaligned_page_layout():
         "computed",
         "scheduled",
         "destination_column",
+        "imported",
     ),
     [
-        (KVCacheLayout.LBNHC, 0, 15, 4, 1),
-        (KVCacheLayout.BLHNC, 1, 14, 1, 0),
-        (KVCacheLayout.BLHNC, 0, 11, 4, 0),
-        (KVCacheLayout.LBNHC, -1, 0, 4, 0),
+        (KVCacheLayout.LBNHC, 0, 15, 4, 1, False),
+        (KVCacheLayout.BLHNC, 1, 14, 1, 0, False),
+        (KVCacheLayout.BLHNC, 0, 11, 4, 0, False),
+        (KVCacheLayout.LBNHC, -1, 0, 4, 0, False),
+        (KVCacheLayout.BLHNC, 0, 15, 4, 1, True),
     ],
     ids=[
         "forward_after_rejection",
         "backward_after_fewer_drafts",
         "same_column",
         "fresh_slot",
+        "imported_checkpoint",
     ],
 )
 def test_replayssm_precopy_moves_packed_state_and_trackers(
@@ -659,6 +663,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
     computed,
     scheduled,
     destination_column,
+    imported,
 ):
     device = torch.device("cuda")
     conv_shape = (8, 6) if is_conv_state_dim_first() else (6, 8)
@@ -690,7 +695,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
                 layer_names, spec, MambaManager.config(enable_prefix_caching=True)
             )
         ],
-        num_blocks=5,
+        num_blocks=12,
     )
     pages = allocate_kv_cache(kv_config, device, layout)
 
@@ -708,7 +713,9 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
         mixer.A = -torch.ones(1, device=device)
         forward_context[name] = mixer
     bind_kv_cache_to_layers(pages, forward_context)
-    source_slot, destination_slot = previous_column + 1, destination_column + 1
+    slots = [10, 2]
+    source_slot = slots[previous_column] if previous_column >= 0 else 0
+    destination_slot = slots[destination_column]
     original = {}
     for name, mixer in forward_context.items():
         for state_index, tensor in enumerate(mixer.kv_cache):
@@ -719,10 +726,16 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
                 .add_(100 * state_index)
             )
         original[name] = [tensor.clone() for tensor in mixer.kv_cache]
+    if imported:
+        ReplaySSMModelContext.reset_imported_slots(
+            list(forward_context.values()), {source_slot}
+        )
+        for states in original.values():
+            states[TRACKERS_IDX][source_slot].zero_()
     cfg = _TestConfig(num_layers=2, max_num_reqs=2)
     ctx = _make_gpu_ctx(cfg, kv_config, device, forward_context)
-    batch_table = torch.tensor([[1, 2]], dtype=torch.int32, device=device)
-    persistent_table = torch.tensor([[0, 0], [1, 2]], dtype=torch.int32, device=device)
+    batch_table = torch.tensor([slots], dtype=torch.int32, device=device)
+    persistent_table = torch.tensor([[0, 0], slots], dtype=torch.int32, device=device)
     ctx.initialize_from_forward_context(
         kv_config,
         forward_context,
@@ -730,7 +743,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
         [persistent_table],
         [batch_table],
     )
-    initial_accepted = 1 if previous_column < 0 else 3
+    initial_accepted = 1 if previous_column < 0 or imported else 3
     accepted = torch.tensor([1, initial_accepted], dtype=torch.int32, device=device)
     computed_gpu = torch.tensor([0, computed], dtype=torch.int32, device=device)
     query_start = torch.tensor([0, scheduled], dtype=torch.int32, device=device)
@@ -766,7 +779,9 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
             assert mixer.kv_cache[idx][destination_slot].tolist() == expected_trackers
             continue
         conv = mixer.kv_cache[0][destination_slot]
-        if is_conv_state_dim_first():
+        if imported:
+            torch.testing.assert_close(conv, source[0][source_slot], rtol=0, atol=0)
+        elif is_conv_state_dim_first():
             torch.testing.assert_close(
                 conv[:, :4], source[0][source_slot, :, 2:], rtol=0, atol=0
             )
@@ -784,6 +799,51 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
                 torch.testing.assert_close(
                     tensor[destination_slot], source[index][source_slot], rtol=0, atol=0
                 )
+
+
+@pytest.mark.cpu_test
+def test_replayssm_import_uses_each_groups_bound_slots():
+    from tests.v1.attention.utils import create_vllm_config, register_mamba_layers
+    from vllm.config import KVTransferConfig
+
+    config = create_vllm_config(model_name="Qwen/Qwen3-Next-80B-A3B-Instruct")
+    config.cache_config.use_replayssm = True
+    config.cache_config.enable_prefix_caching = False
+    config.cache_config.kv_cache_layout = "LBNHC"
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlPullConnector", kv_role="kv_consumer"
+    )
+    conv = (12, 4) if is_conv_state_dim_first() else (4, 12)
+    physical = MambaSpec(
+        block_size=16,
+        shapes=(conv, (1, 4, 4), (1, 8, 4), (1, 8, 4), (1, 8), (2,)),
+        dtypes=(torch.float32,) * 5 + (torch.int32,),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        page_size_padded=1024,
+    )
+    spec = create_gdn_state_spec(physical)
+    assert spec.page_size_bytes == physical.page_size_bytes
+    assert spec.components == physical.components
+    groups = [new_kv_cache_group(names, spec) for names in (["a", "b"], ["c"])]
+    kv_config = get_kv_cache_config_from_groups(config, groups, num_blocks=12)
+    device = torch.device("cpu")
+    caches = allocate_kv_cache(kv_config, device, KVCacheLayout.LBNHC)
+    # The groups overlay pages. Compare the backing allocation, padding included.
+    expected = allocate_kv_cache(kv_config, device, KVCacheLayout.LBNHC)
+    for views in (caches, expected):
+        for pool in views.memory.base_tensors:
+            pool.fill_(37)
+    register_mamba_layers(config, ["a", "b", "c"], checkpoint_alignment=1)
+    layers = config.compilation_config.static_forward_context
+    for name, page in caches.items():
+        layers[name].kv_cache = physical.split_states(page)
+        tracker = physical.split_states(expected[name])[-1]
+        tracker[[7] if name == "c" else [10, 8]] = 0
+    state = MambaHybridModelState(config, torch.nn.Module(), None, device)
+    state.register_block_import_handlers(kv_config, caches)
+    caches.block_import_handlers[0]({10, 8})
+    caches.block_import_handlers[1]({7})
+    torch.testing.assert_close(caches.memory.base_tensors, expected.memory.base_tensors)
 
 
 def test_mamba_groups_support_different_state_specs():

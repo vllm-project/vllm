@@ -411,10 +411,24 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 ):
                     return
 
-        if self._gdn_replay is not None and local_block_ids:
-            # READs never touch the trackers. Queue their reset on the model
-            # stream before completion can release the request for pre-copy.
-            self._gdn_replay.reset_trackers(reads)
+        if local_block_ids and self._block_import_handlers:
+            # Queue initialization of bytes outside the READ on the model
+            # stream, before completion can release the request for pre-copy.
+            for group, gid in enumerate(self.kv_cache_config.transfer_group_ids):
+                handler = self._block_import_handlers.get(gid)
+                if handler is None:
+                    continue
+                slots = {
+                    slot
+                    for rank, (local, _) in reads.items()
+                    if local
+                    and any(
+                        group in stage.desc_starts[rank] for stage in stages.values()
+                    )
+                    for slot in local[group]
+                }
+                if slots:
+                    handler(slots)
 
         # Remote ranks we handshook with but read nothing from (e.g. replicas of
         # replicated KV) still need to hear that we have the blocks we need, so
