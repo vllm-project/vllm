@@ -320,6 +320,10 @@ class P2PSession:
         """
         self._client.flush_pending_lookups(send_ready=self._send_ready)
 
+    def take_resolved_lookups(self) -> list[str]:
+        """Drain kv_request_ids whose outbound probes just resolved."""
+        return self._client.take_resolved_lookups()
+
     def serve_external_requests(self, parent: ParentManager) -> None:
         """Resolve inbound peer lookups against the tiering manager.
 
