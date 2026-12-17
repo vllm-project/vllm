@@ -259,6 +259,9 @@ def _check_local_experts(model, *, use_mxfp8: bool):
         torch.testing.assert_close(actual, run(weights.bfloat16()), rtol=0, atol=0)
         return
 
+    with pytest.raises(RuntimeError, match=r"moe\.activation=mxfp8"):
+        moe.validate_weight_reload()
+
     rank = get_ep_group().rank_in_group
     local = [w.chunk(2)[rank].cuda() for w in _packed_experts().values()]
     expected = reference.experts_reference(

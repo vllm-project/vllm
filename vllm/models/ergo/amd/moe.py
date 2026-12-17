@@ -3,7 +3,6 @@
 """Ergo feed-forward layers: the dense ReLU² MLP and the MoE with a per-expert
 output RMSNorm before the top-k sum, plus a shared expert."""
 
-import copy
 from collections.abc import Iterable
 from dataclasses import replace
 
@@ -27,9 +26,6 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedScaleMode,
 )
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.fused_moe.config import (
-    mxfp4_w4a16_moe_quant_config,
-)
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
@@ -44,7 +40,6 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
-from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
@@ -55,7 +50,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
-from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -77,14 +72,6 @@ from .ops.moe import (
 )
 
 logger = init_logger(__name__)
-
-
-class _ErgoMxfp4MoEMethod(Mxfp4MoEMethod):
-    def get_fused_moe_quant_config(self, layer: RoutedExperts):
-        # The kernel takes BF16 inputs and quantizes them to MXFP8 internally.
-        return mxfp4_w4a16_moe_quant_config(
-            w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale
-        )
 
 
 def non_expert_linear_quant_config(
@@ -320,22 +307,17 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 "quantization_config.moe.activation must be null or mxfp8."
             )
         quant_config = vllm_config.quant_config
-        self.require_mxfp8 = False
-        if (
+        self.require_mxfp8 = (
             activation == kMxfp8Dynamic
             and isinstance(quant_config, Mxfp4Config)
             and not vllm_config.kernel_config.monokernel
+        )
+        if self.require_mxfp8 and (
+            not parallel_config.enable_expert_parallel or get_ep_group().world_size == 1
         ):
-            self.require_mxfp8 = True
-            if (
-                not parallel_config.enable_expert_parallel
-                or get_ep_group().world_size == 1
-            ):
-                raise ValueError(
-                    "Ergo MXFP8 requires expert parallelism across multiple ranks."
-                )
-            quant_config = copy.copy(quant_config)
-            quant_config._make_moe_method = _ErgoMxfp4MoEMethod
+            raise ValueError(
+                "Ergo MXFP8 requires expert parallelism across multiple ranks."
+            )
         is_prequant_experts = isinstance(
             quant_config, (Mxfp4Config, ModelOptMxFp8Config)
         )
@@ -487,8 +469,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             or self.akr_shared is not None
         ):
             raise RuntimeError(
-                "Weight reload is unsupported with the Ergo amd_kernels MoE routes; "
-                'disable them with {"amd_kernels": {"enabled": false}}'
+                "Weight reload is unsupported with the Ergo amd_kernels MoE routes. "
+                "Remove any explicit moe.activation=mxfp8 override and disable "
+                'the routes with {"amd_kernels": {"enabled": false}}.'
             )
 
     def process_weights_after_loading(self) -> None:
