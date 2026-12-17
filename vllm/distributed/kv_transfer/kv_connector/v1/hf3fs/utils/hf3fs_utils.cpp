@@ -9,10 +9,11 @@ void read_shm(const torch::Tensor& shm, const torch::Tensor& pin,
 
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
 
-  // Copy from shared memory to pinned memory
   char* shm_ptr = static_cast<char*>(shm.data_ptr());
   char* src_ptr = static_cast<char*>(pin.data_ptr());
-  std::memcpy(src_ptr, shm_ptr, shm.numel() * shm.element_size());
+  if (src_ptr != shm_ptr) {
+    std::memcpy(src_ptr, shm_ptr, shm.numel() * shm.element_size());
+  }
 
   // Copy from pinned memory to GPU tensors
   size_t current = 0;
@@ -46,9 +47,10 @@ void write_shm(const std::vector<torch::Tensor> src, torch::Tensor& shm,
   }
   cudaStreamSynchronize(stream);
 
-  // Copy from pinned memory to shared memory
   char* shm_ptr = static_cast<char*>(shm.data_ptr());
-  std::memcpy(shm_ptr, dst_ptr, shm.numel() * shm.element_size());
+  if (dst_ptr != shm_ptr) {
+    std::memcpy(shm_ptr, dst_ptr, shm.numel() * shm.element_size());
+  }
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
