@@ -19,6 +19,8 @@ if not current_platform.is_rocm():
 
 from tests.v1.attention.utils import create_vllm_config
 from vllm.config import SpeculativeConfig
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.utils import jit_monitor
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla import rocm_paged_mxfp4_indexer
 from vllm.v1.attention.backends.mla.indexer import (
@@ -37,8 +39,10 @@ from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
     split_prefill_chunks,
 )
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
+    _ROCM_MXFP4_TOPK_KERNEL,
     RocmPagedMxfp4CacheLayout,
     _fill_topk_rows,
+    _topk,
     rocm_mxfp4_consumer_rows,
 )
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -455,6 +459,75 @@ def test_decode_metadata_matches_torch_path(monkeypatch, cls, ratio, adaptive):
             assert torch.equal(a, b) and a.data_ptr() == buf.data_ptr()
         assert out.decode.block_table.shape == ref.decode.block_table.shape
         assert out.decode.requires_padding == ref.decode.requires_padding
+
+
+@pytest.mark.parametrize(
+    "cls,ratio,candidate",
+    [
+        (DeepseekV41RocmMxfp4IndexerMetadataBuilder, 2, True),
+        (RocmMxfp4IndexerMetadataBuilder, 4, False),
+    ],
+    ids=["v41-r2", "v4-r4"],
+)
+def test_topk_warmup_compiles_the_prefill_shapes(monkeypatch, cls, ratio, candidate):
+    """The builder registers aiter's top-k for the indexer (and V4.1's candidate
+    blocks), and after the startup warmup a prefill chunk at any warmed shape
+    compiles nothing."""
+    pytest.importorskip("aiter.ops.topk")
+    module = rocm_paged_mxfp4_indexer
+    monkeypatch.setattr(
+        module,
+        "rocm_paged_mxfp4_cache_layout",
+        lambda *a: RocmPagedMxfp4CacheLayout(16, 16, 4),
+    )
+    monkeypatch.setattr(module, "rocm_mxfp4_decode_schedule_words", lambda *a: 4)
+    config = create_vllm_config(
+        model_name="vllm/tiny-random-LlamaForCausalLM",
+        max_model_len=4096,
+        max_num_seqs=64,
+        max_num_batched_tokens=256,
+        hf_config_override=dict(
+            index_n_heads=32,
+            index_head_dim=128,
+            index_topk=512,
+            candidate_block_size=8,
+            candidate_topk_blocks=32,
+        ),
+    )
+    spec = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.uint8,
+        tokens_per_state=ratio,
+    )
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    registry = JitWarmupRegistry(config)
+    with registry.activate():
+        cls(spec, ["indexer"], config, device, block_table_width=1000)
+
+    width = 4096 // ratio
+    expected = [((), dict(k=512, max_width=width, max_rows=256))]
+    if candidate:
+        expected.append(((), dict(k=32, max_width=width // 8, max_rows=256)))
+    assert registry._registrations[_ROCM_MXFP4_TOPK_KERNEL] == expected
+    registry.warmup()
+
+    compiled: list[str] = []
+    monkeypatch.setattr(
+        jit_monitor,
+        "_handle_jit_event",
+        lambda *, backend, event, fn_name, detail=None: compiled.append(fn_name),
+    )
+    jit_monitor.activate()
+    for _, kwargs in expected:
+        for key in _ROCM_MXFP4_TOPK_KERNEL.get_warmup_keys(**kwargs):
+            logits = torch.randn(key.rows, key.width, device=device)
+            lengths = torch.full((key.rows,), key.width, dtype=torch.int32)
+            out = torch.empty(key.rows, key.k, dtype=torch.int32, device=device)
+            _topk(logits, lengths.to(device), out, key.k)
+    torch.accelerator.synchronize()
+    assert not compiled, compiled
 
 
 def test_prefill_plans_on_shardq_query_ranges(monkeypatch):
