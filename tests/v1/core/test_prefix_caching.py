@@ -807,6 +807,9 @@ def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
         prefix_replay_group_ids=(),
     )
     scheduler._kv_loader = MethodType(Scheduler._kv_loader, scheduler)
+    scheduler._loaded_kv_cache_group_ids_for_prefix = MethodType(
+        Scheduler._loaded_kv_cache_group_ids_for_prefix, scheduler
+    )
     scheduler._mark_prefix_replay = MethodType(Scheduler._mark_prefix_replay, scheduler)
     scheduler._load_restores_replay_window = MethodType(
         Scheduler._load_restores_replay_window, scheduler
@@ -8061,15 +8064,6 @@ def test_sparse_swa_load_backs_the_rows_before_its_hit():
 
 
 def test_kv_cache_manager_encapsulation_helpers():
-    null_blk = KVCacheBlock(block_id=0, is_null=True)
-    hashed_0 = KVCacheBlock(block_id=1)
-    hashed_0.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h0"), 0))
-    unhashed_1 = KVCacheBlock(block_id=2)
-    hashed_2 = KVCacheBlock(block_id=3)
-    hashed_2.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h2"), 1))
-    blocks = KVCacheBlocks(blocks=([null_blk, hashed_0, unhashed_1], [hashed_2]))
-    assert blocks.get_num_hashed_blocks_per_group() == (1, 1)
-
     block_size = 16
     kv_cache_config = KVCacheConfig(
         num_blocks=32,

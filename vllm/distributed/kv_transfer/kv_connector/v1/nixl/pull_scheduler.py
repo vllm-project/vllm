@@ -88,15 +88,14 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         is_p_node = bool(params.get("do_remote_decode"))
         if not is_p_node and not self.is_bidirectional_kv_xfer_enabled:
             return None
-        block_ids = tuple(group.block_ids for group in blocks)
         blocks_expiry_time = None
-        if any(block_ids):
+        if any(blocks.block_ids):
             # P blocks: the initial lease, extended by heartbeats. For blocks
             # pinned on D, use a simpler timeout for now instead of a lease
             # mechanism as turn2 request is client-driven.
             ttl = self._kv_lease_duration if is_p_node else self.decoder_kv_blocks_ttl
             logger.debug(
-                "NIXLConnector request_finished(%s) waiting for %d seconds "
+                "NIXLConnector outgoing(%s) waiting for %d seconds "
                 "before releasing blocks",
                 request.request_id,
                 ttl,
@@ -104,26 +103,16 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # Lets the consumer decline reads of recycled blocks.
             blocks_expiry_time = time.perf_counter() + ttl
             self._reqs_need_send[request.request_id] = blocks_expiry_time
-        return OutgoingTransfer(
-            dict(
-                do_remote_prefill=is_p_node,
-                do_remote_decode=not is_p_node,
-                remote_block_ids=block_ids,
-                remote_first_blocks=tuple(group.first_block for group in blocks),
-                remote_engine_id=self.engine_id,
-                remote_request_id=request.request_id,
-                remote_host=self.side_channel_host,
-                remote_port=self.side_channel_port,
-                tp_size=self.transfer_tp_size,
-                dcp_size=self.vllm_config.parallel_config.decode_context_parallel_size,
-                pp_size=self.vllm_config.parallel_config.pipeline_parallel_size,
-                remote_num_tokens=num_tokens,
-                remote_blocks_expiry_time=blocks_expiry_time,
-                # Heartbeat renewal amount; turn-2 D blocks have a fixed TTL.
-                remote_lease_extension=(
-                    kv_lease_extension(self._kv_lease_duration) if is_p_node else None
-                ),
-                remote_registration_generation=self._registration_generation,
-                transfer_mode=self._TRANSFER_MODE,
-            )
+        return self._outgoing_transfer(
+            request,
+            num_tokens,
+            blocks,
+            is_p_node,
+            remote_first_blocks=blocks.first_blocks,
+            remote_blocks_expiry_time=blocks_expiry_time,
+            # Heartbeat renewal amount; turn-2 D blocks have a fixed TTL.
+            remote_lease_extension=(
+                kv_lease_extension(self._kv_lease_duration) if is_p_node else None
+            ),
+            remote_registration_generation=self._registration_generation,
         )

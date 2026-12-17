@@ -31,27 +31,23 @@ BLOCK_SIZE = 16
 
 
 class _Connector(HandoffBackend):
-    """Offers `offer` for every request and records what core asks."""
+    """Offers `offer` for every request and records what core asks, in
+    order."""
 
     def __init__(self, offer: IncomingTransfer | None = None):
         self.offer = offer
-        self.loads: list[tuple[str, int, GPUBlocks]] = []
-        self.outgoing_calls: list[tuple[str, int, GPUBlocks]] = []
-        # Loads, offers and events, in order.
-        self.calls: list[tuple[str, str] | KVEvent] = []
+        self.calls: list[tuple[str, str, int, GPUBlocks] | KVEvent] = []
 
     def incoming(self, request: RequestInfo) -> IncomingTransfer | None:
         return self.offer
 
     def load(self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks) -> None:
-        self.loads.append((request.request_id, num_tokens, blocks))
-        self.calls.append(("load", request.request_id))
+        self.calls.append(("load", request.request_id, num_tokens, blocks))
 
     def outgoing(
         self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks
     ) -> OutgoingTransfer | None:
-        self.outgoing_calls.append((request.request_id, num_tokens, blocks))
-        self.calls.append(("outgoing", request.request_id))
+        self.calls.append(("outgoing", request.request_id, num_tokens, blocks))
         return OutgoingTransfer({"remote_num_tokens": num_tokens})
 
     def on_events(self, events: Sequence[KVEvent]) -> None:
@@ -85,7 +81,7 @@ def test_transfer_blocks_are_the_blocks_a_peer_reads():
     # the state block and 2 speculative slots.
     assert planner.transfer_blocks(
         ([1, 2, 3, 4], [11, 12, 13, 14, 15], [0, 0, 7, 8, 9])
-    ) == (
+    ).groups == (
         GroupBlocks(0, 0, [1, 2, 3, 4]),
         GroupBlocks(1, 2, [13, 14, 15]),
         GroupBlocks(2, 2, [7]),
@@ -93,18 +89,21 @@ def test_transfer_blocks_are_the_blocks_a_peer_reads():
     # Lists that start past the request's first block keep their offsets.
     assert planner.transfer_blocks(
         ([4], [14, 15], [7, 8, 9]), first_blocks=[3, 3, 0]
-    ) == (GroupBlocks(0, 3, [4]), GroupBlocks(1, 3, [14, 15]), GroupBlocks(2, 0, [7]))
-    # Still holding the previous step's state block, freed a step later.
-    assert planner.transfer_blocks(([1], [11], [0, 6, 7, 8, 9]))[2] == GroupBlocks(
-        2, 2, [7]
+    ).groups == (
+        GroupBlocks(0, 3, [4]),
+        GroupBlocks(1, 3, [14, 15]),
+        GroupBlocks(2, 0, [7]),
     )
+    # Still holding the previous step's state block, freed a step later.
+    blocks = planner.transfer_blocks(([1], [11], [0, 6, 7, 8, 9]))
+    assert blocks.groups[2] == GroupBlocks(2, 2, [7])
     # Scratch slots not allocated yet: the state slot survives.
-    assert planner.transfer_blocks(([1], [11], [5]))[2] == GroupBlocks(2, 0, [5])
+    blocks = planner.transfer_blocks(([1], [11], [5]))
+    assert blocks.groups[2] == GroupBlocks(2, 0, [5])
     # Per-step lists of new blocks are not state + scratch slots.
-    assert planner.transfer_blocks(([1], [11], [7, 8]), clip_state=False)[
-        2
-    ] == GroupBlocks(2, 0, [7, 8])
-    assert planner.transfer_blocks(()) == ()
+    blocks = planner.transfer_blocks(([1], [11], [7, 8]), clip_state=False)
+    assert blocks.groups[2] == GroupBlocks(2, 0, [7, 8])
+    assert planner.transfer_blocks(()) == GPUBlocks()
 
 
 def test_transfer_blocks_without_the_hybrid_manager_keep_every_block():
@@ -112,7 +111,7 @@ def test_transfer_blocks_without_the_hybrid_manager_keep_every_block():
     as full attention, so every block is transferred."""
     planner = _planner(hybrid=False, swa_enabled=True, sw_size=32)
 
-    assert planner.transfer_blocks(([1, 2], [11, 12, 13, 14, 15])) == (
+    assert planner.transfer_blocks(([1, 2], [11, 12, 13, 14, 15])).groups == (
         GroupBlocks(0, 0, [1, 2]),
         GroupBlocks(1, 0, [11, 12, 13, 14, 15]),
     )
@@ -139,9 +138,8 @@ def test_a_prefilled_request_loads_past_its_local_hit_once():
     )
     assert planner.update_state_after_alloc(request, blocks, 3 * BLOCK_SIZE)
 
-    assert connector.loads == [
-        (request.request_id, 3 * BLOCK_SIZE, (GroupBlocks(0, 1, [1, 2, 3]),))
-    ]
+    loaded = GPUBlocks((GroupBlocks(0, 1, [1, 2, 3]),))
+    assert connector.calls == [("load", request.request_id, 3 * BLOCK_SIZE, loaded)]
     assert not planner.has_offer(request)
     assert planner.get_num_new_matched_tokens(request, 0) == (0, False)
 
@@ -169,7 +167,7 @@ def test_tokens_another_source_loads_release_the_peer():
 
     blocks = KVCacheBlocks(([KVCacheBlock(i) for i in range(4)],))
     assert not planner.update_state_after_alloc(request, blocks, 48)
-    assert connector.loads == [(request.request_id, 0, ())]
+    assert connector.calls == [("load", request.request_id, 0, GPUBlocks())]
 
 
 def test_a_load_needs_min_tokens_past_the_local_hit():
@@ -195,8 +193,10 @@ def test_a_request_finished_before_its_load_releases_the_peer():
     request.status = RequestStatus.FINISHED_ABORTED
 
     assert planner.request_finished(request, ([],)) == (False, None)
-    assert connector.loads == [(request.request_id, 0, ())]
-    assert connector.outgoing_calls == []
+    assert connector.calls == [
+        ("load", request.request_id, 0, GPUBlocks()),
+        RequestFinished(request.request_id),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -221,10 +221,9 @@ def test_a_finished_request_ends_with_request_finished(role, status, last_call):
 
     planner.request_finished(request, ([1, 2],))
 
+    calls = [c if isinstance(c, RequestFinished) else c[0] for c in connector.calls]
     finished = RequestFinished(request.request_id)
-    assert connector.calls == (
-        [(last_call, request.request_id), finished] if last_call else [finished]
-    )
+    assert calls == ([last_call, finished] if last_call else [finished])
 
 
 @pytest.mark.parametrize(
@@ -247,15 +246,16 @@ def test_a_finished_prefill_offers_the_blocks_a_peer_reads(status, offered):
 
     result = planner.request_finished(request, ([1, 2, 3, 4], [11, 12, 13, 14]))
 
+    finished = RequestFinished(request.request_id)
     if not offered:
         assert result == (False, None)
-        assert connector.outgoing_calls == []
+        assert connector.calls == [finished]
         return
     assert result == (True, {"remote_num_tokens": 64})
-    assert connector.outgoing_calls == [
-        (
-            request.request_id,
-            64,
-            (GroupBlocks(0, 0, [1, 2, 3, 4]), GroupBlocks(1, 1, [12, 13, 14])),
-        )
+    offered_blocks = GPUBlocks(
+        (GroupBlocks(0, 0, [1, 2, 3, 4]), GroupBlocks(1, 1, [12, 13, 14]))
+    )
+    assert connector.calls == [
+        ("outgoing", request.request_id, 64, offered_blocks),
+        finished,
     ]

@@ -32,8 +32,20 @@ class GroupBlocks:
     block_ids: list[int]
 
 
-GPUBlocks = tuple[GroupBlocks, ...]
-"""One entry per transfer group (`KVCacheConfig.transfer_group_ids`)."""
+@dataclass(frozen=True, slots=True)
+class GPUBlocks:
+    """A request's blocks, one entry per transfer group
+    (`KVCacheConfig.transfer_group_ids`), or none."""
+
+    groups: tuple[GroupBlocks, ...] = ()
+
+    @property
+    def block_ids(self) -> tuple[list[int], ...]:
+        return tuple(group.block_ids for group in self.groups)
+
+    @property
+    def first_blocks(self) -> tuple[int, ...]:
+        return tuple(group.first_block for group in self.groups)
 
 
 @dataclass(frozen=True, slots=True)
