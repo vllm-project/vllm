@@ -86,6 +86,22 @@ If other strategies don't solve the problem, it's likely that the vLLM instance 
 
 The DP coordinator's `Received stats for out-of-order step` diagnostic is logged at DEBUG level. Statistics from different engines can arrive in a different step order; this message alone does not indicate a failed request. Set `VLLM_LOGGING_LEVEL=DEBUG` to inspect these reports.
 
+## KV cache block errors
+
+If outputs contain text from other requests, or change when prefix caching, KV
+offloading or disaggregated prefill is enabled, set `VLLM_KV_BLOCK_CHECK=error`
+before starting vLLM. Each step, the scheduler then checks that no KV cache block
+is reused while a request holds it, and that the KV a request reads was written
+for its prefix. It stops with an error that names the block, such as:
+
+```text
+RuntimeError: KV block check: request cmpl-0 reads 16 tokens of block 25 (group 1, position 3), but only 0 were written since the block was allocated.
+```
+
+Use `VLLM_KV_BLOCK_CHECK=warn` to log these errors and keep running. The check does
+not look at KV contents. It covers full and sliding-window attention, but not
+Mamba states or HiSparse.
+
 ## GPU-CPU synchronization errors
 
 Set `VLLM_GPU_SYNC_CHECK=error` before starting vLLM to check for unexpected

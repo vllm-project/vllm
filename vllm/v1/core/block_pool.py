@@ -754,6 +754,13 @@ class BlockPool:
             if watcher is not None:
                 watcher(block)
 
+    def watch_reuse(
+        self, block_id: int, on_reuse: Callable[[KVCacheBlock], None]
+    ) -> None:
+        """Have `on_reuse` called once when `get_new_blocks` next hands the block
+        out (or the cache is reset)."""
+        self._reuse_watchers[block_id] = on_reuse
+
     def unpin_blocks(
         self,
         blocks: Iterable[KVCacheBlock],
