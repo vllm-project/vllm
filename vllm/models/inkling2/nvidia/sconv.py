@@ -16,6 +16,7 @@ from torch import nn
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.inkling.nvidia.ops.sconv import sconv_commit_tail
 from vllm.models.inkling.nvidia.sconv_swa_attn import (
     InklingConvState,
     InklingSconvMetadata,
@@ -132,7 +133,7 @@ class Inkling2ShortConv(nn.Module):
                 x = (acc + x.to(addend.dtype).float()).to(addend.dtype)
             return x if out is None else out.copy_(x)
         offset, width = owner.stream_ranges[self.stream]
-        return short_conv(
+        res = short_conv(
             x,
             self.conv_weight,
             owner.kv_cache,
@@ -147,6 +148,19 @@ class Inkling2ShortConv(nn.Module):
             residual,
             out,
         )
+        if not m.inline_write:
+            assert m.query_start_loc is not None
+            sconv_commit_tail(
+                x,
+                positions,
+                m.query_start_loc,
+                m.block_table,
+                owner.kv_cache,
+                m.max_reqs_bound,
+                offset,
+                width,
+            )
+        return res
 
     def conv_mix(
         self,
@@ -179,7 +193,7 @@ class Inkling2ShortConv(nn.Module):
             m, cache, align = self._profile_metadata(positions)
             prefix_align = align if sp is not None else 0
         offset, width = owner.stream_ranges[self.stream]
-        return fused_conv_mix(
+        res = fused_conv_mix(
             x,
             self.conv_weight,
             cache,
@@ -202,6 +216,19 @@ class Inkling2ShortConv(nn.Module):
             halo=halo,
             prefix_align=prefix_align,
         )
+        if not m.inline_write:
+            assert m.query_start_loc is not None
+            sconv_commit_tail(
+                x,
+                positions,
+                m.query_start_loc,
+                m.block_table,
+                cache,
+                m.max_reqs_bound,
+                offset,
+                width,
+            )
+        return res
 
     def all_reduce_mix(
         self,
