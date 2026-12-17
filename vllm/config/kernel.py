@@ -397,7 +397,9 @@ class AmdKernelsConfig:
     activations to MXFP8 (~8.1 GiB vs ~15.8 GiB per GPU at TP8 for BF16). Off
     by default: on real checkpoint layers MXFP8 adds about 2-4% relative error
     on the shared expert's output against BF16's 0.2-0.3%. Falls back to BF16
-    when MXFP8 is unavailable."""
+    when MXFP8 is unavailable. A shared expert quantized to MXFP8 online
+    (`--quantization-config` targets) always gets an MXFP8 replica of its own
+    weights; this field only affects BF16 ones."""
 
     ergo_prefill_fp8kv_max_query_len: int = Field(default=4096, gt=0)
     """Ergo `attn_prefill_fp8kv` route: largest `max_seqlen_q` routed to

@@ -538,7 +538,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
             )
             if self.replicated_shared is None:
-                reason = "no replicated copy of the shared expert's weights"
+                reason = (
+                    "the shared expert is neither BF16 nor online MXFP8 with "
+                    "MXFP8 GEMMs available"
+                )
         if reason is not None:
             self.release_fused_ep()
             self.plan.decline_fused_ep(reason)
