@@ -4326,8 +4326,8 @@ def test_refresh_request_resolves_deferred_lookup(request_runner):
         async_scheduling=False,
     )
     runner.manager.lookup.return_value = LookupResult.RETRY
-    runner.manager.commit_hits.side_effect = lambda keys, req_context: dict.fromkeys(
-        keys, CacheHitSource.HOST
+    runner.manager.commit_hits.side_effect = lambda keys, req_context: CommittedHits(
+        dict.fromkeys(keys, CacheHitSource.HOST), readable=True
     )
 
     runner.new_request(token_ids=[1] * 8)
