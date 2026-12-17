@@ -49,8 +49,8 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import (
-    ModelOptMixedPrecisionConfig,
     ModelOptMxFp8Config,
+    ModelOptNvFp4FusedMoE,
 )
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
@@ -211,11 +211,6 @@ class ErgoMoE(nn.Module):
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
         quant = vllm_config.quant_config
         mx_experts = isinstance(quant, (Mxfp4Config, ModelOptMxFp8Config))
-        self.nvfp4_experts = (
-            isinstance(quant, ModelOptMixedPrecisionConfig)
-            and not quant.is_layer_excluded(f"{prefix}.experts")
-            and quant._resolve_quant_algo(f"{prefix}.experts") == "NVFP4"
-        )
 
         self.gate = GateLinear(
             hidden_size,
@@ -248,10 +243,14 @@ class ErgoMoE(nn.Module):
             # The reference runs its MXFP8 and MXFP4 experts on MXFP8
             # activations.
             qat_activation_key=kMxfp8Dynamic if mx_experts else None,
-            # Pre-quantized experts are stored `[E, out, in]`, others `[E, in, out]`.
-            is_fused_checkpoint_transposed=not (mx_experts or self.nvfp4_experts),
+            # Stacked MX experts are stored `[E, out, in]`, others `[E, in, out]`;
+            # NVFP4 slabs load per expert.
+            is_fused_checkpoint_transposed=not mx_experts,
         )
         routed_experts = self.experts.routed_experts
+        self.nvfp4_experts = isinstance(
+            routed_experts.quant_method, ModelOptNvFp4FusedMoE
+        )
         moe_parallel = routed_experts.moe_config.moe_parallel_config
         # Without EP the experts are TP-sharded and their rows partial: the
         # hook all-reduces them with the shared expert's before the norm.
