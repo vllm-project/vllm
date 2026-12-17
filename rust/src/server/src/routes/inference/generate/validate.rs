@@ -111,6 +111,13 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> 
         );
     }
 
+    if request.sampling_params.inner.return_activation_scores {
+        bail_invalid_request!(
+            param = "return_activation_scores",
+            "`return_activation_scores` is not supported on the generate and render APIs."
+        );
+    }
+
     Ok(())
 }
 

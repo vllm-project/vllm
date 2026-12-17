@@ -325,6 +325,10 @@ impl EngineCoreLlm {
     ) -> Result<Vec<GenerateOutputStream>> {
         self.check_prompt_logprobs_supported(&req.sampling_params)?;
         self.check_mm_embeds_fit(req.mm_features.as_ref())?;
+        if req.sampling_params.return_activation_scores && !self.client.supports_activation_scores()
+        {
+            return Err(Error::ActivationMonitorMissing);
+        }
 
         // Clamp the request's stream interval to the frontend-level one, like
         // Python. Engine-core ignores it; the client batches deliveries by it.

@@ -162,6 +162,8 @@ pub struct EngineCoreSamplingParams {
     /// Number of prompt tokens to skip from returned routed-expert data.
     /// A value of zero returns routing data for the entire prompt.
     pub routed_experts_prompt_start: u32,
+    /// Whether to return activation monitor scores for each generated token.
+    pub return_activation_scores: bool,
     /// Number of newly generated tokens to batch into each streamed output.
     /// The first and final outputs are always emitted immediately. Engine-core
     /// ignores it; [`EngineCoreClient::call`](crate::EngineCoreClient::call)
@@ -215,6 +217,7 @@ impl EngineCoreSamplingParams {
             skip_reading_prefix_cache: None,
             extra_args: None,
             routed_experts_prompt_start: 0,
+            return_activation_scores: false,
             stream_interval: None,
         }
     }

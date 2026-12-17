@@ -24,17 +24,25 @@ def set_eagle3_aux_hidden_state_layers(
         raise RuntimeError("Expected model instance for EAGLE3 configuration")
     eagle3_model = cast(SupportsEagle3, model)
 
-    aux_layers = get_eagle3_aux_layers_from_config(spec_config)
-    if aux_layers:
-        logger.info("Using Eagle3 auxiliary layers from config: %s", aux_layers)
-    else:
-        aux_layers = eagle3_model.get_eagle3_default_aux_hidden_state_layers()
-        logger.info("Using Eagle3 auxiliary layers from model: %s", aux_layers)
-    eagle3_model.set_aux_hidden_state_layers(aux_layers)
+    eagle3_model.set_aux_hidden_state_layers(
+        resolve_eagle3_aux_layers(eagle3_model, spec_config)
+    )
 
     if use_pp:
         assert spec_config.method is not None
         verify_supports_aux_hidden_states_over_pp(model, spec_config.method)
+
+
+def resolve_eagle3_aux_layers(
+    model: SupportsEagle3, spec_config: SpeculativeConfig
+) -> tuple[int, ...]:
+    aux_layers = get_eagle3_aux_layers_from_config(spec_config)
+    if aux_layers:
+        logger.info("Using Eagle3 auxiliary layers from config: %s", aux_layers)
+        return aux_layers
+    aux_layers = model.get_eagle3_default_aux_hidden_state_layers()
+    logger.info("Using Eagle3 auxiliary layers from model: %s", aux_layers)
+    return aux_layers
 
 
 def verify_supports_aux_hidden_states_over_pp(model: nn.Module, method: str) -> None:

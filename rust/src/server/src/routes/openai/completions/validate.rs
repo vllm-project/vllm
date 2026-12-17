@@ -52,6 +52,14 @@ pub(super) fn validate_request(request: &CompletionRequest) -> Result<(), ApiErr
         }
     }
 
+    if request.return_activation_scores && request.echo && request.max_tokens == Some(0) {
+        bail_invalid_request!(
+            param = "return_activation_scores",
+            "`return_activation_scores` is not supported when `echo=True` and \
+             `max_tokens=0`."
+        );
+    }
+
     reject_unsupported_fields(request)?;
 
     Ok(())
@@ -283,12 +291,15 @@ mod tests {
 
     #[test]
     fn validate_request_rejects_prompt_only_without_echo() {
-        let request = CompletionRequest {
+        let mut request = CompletionRequest {
             stream: false,
             echo: false,
             max_tokens: Some(0),
             ..base_request()
         };
+        assert!(validate_request(&request).is_err());
+        request.echo = true;
+        request.return_activation_scores = true;
         assert!(validate_request(&request).is_err());
     }
 }

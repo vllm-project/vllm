@@ -173,6 +173,7 @@ fn sample_request_with_id(request_id: &str) -> EngineCoreRequest {
             eos_token_id: Some(151645),
             all_stop_token_ids: BTreeSet::from([151643, 151645]),
             routed_experts_prompt_start: 1,
+            return_activation_scores: true,
             ..EngineCoreSamplingParams::for_test()
         }),
         arrival_time: 42.5,
@@ -4142,6 +4143,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             skip_reading_prefix_cache: None,
             extra_args: None,
             routed_experts_prompt_start: 0,
+            return_activation_scores: false,
             stream_interval: None,
         },
     );
@@ -4253,6 +4255,21 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                                     end: 16,
                                 },
                             ],
+                        ),
+                        new_activation_scores: Some(
+                            WireArray {
+                                dtype: NumpyDtype {
+                                    scalar: F32,
+                                    endianness: Little,
+                                },
+                                shape: [
+                                    2,
+                                    2,
+                                ],
+                                data: RawView(
+                                    b"\0\0\x80>\x9a\x99\x99>\0\0\xc0\xbf\0\0\0@",
+                                ),
+                            },
                         ),
                     },
                 ],
@@ -4574,6 +4591,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let mut legacy_ready = serde_json::to_value(&ready_response).unwrap();
     legacy_ready.as_object_mut().unwrap().remove("effective_attention_block_size");
     legacy_ready.as_object_mut().unwrap().remove("supports_prompt_logprobs");
+    legacy_ready.as_object_mut().unwrap().remove("supports_activation_scores");
     legacy_ready.as_object_mut().unwrap().remove("allow_missing_mm_embeddings");
     legacy_ready.as_object_mut().unwrap().remove("is_kv_consumer");
     legacy_ready.as_object_mut().unwrap().remove("writes_aux_objects");
@@ -4585,6 +4603,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
     assert!(legacy_ready.supports_prompt_logprobs);
+    assert!(!legacy_ready.supports_activation_scores);
     assert!(!legacy_ready.allow_missing_mm_embeddings);
     assert!(!legacy_ready.is_kv_consumer);
     assert!(!legacy_ready.writes_aux_objects);
@@ -4605,6 +4624,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert_eq!(ready_response.config_hash.as_deref(), Some("0123456789"));
     assert!(ready_response.enable_expert_parallel);
     assert!(!ready_response.supports_prompt_logprobs);
+    assert!(ready_response.supports_activation_scores);
     assert!(ready_response.allow_missing_mm_embeddings);
     assert!(ready_response.is_kv_consumer);
     assert!(ready_response.writes_aux_objects);

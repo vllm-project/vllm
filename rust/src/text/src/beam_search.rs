@@ -406,6 +406,7 @@ pub fn validate_beam_search_request(
         logprob_token_ids,
         structured_outputs,
         routed_experts_prompt_start,
+        return_activation_scores,
         vllm_xargs,
     } = sampling_params;
 
@@ -466,6 +467,7 @@ pub fn validate_beam_search_request(
             "routed_experts_prompt_start",
             routed_experts_prompt_start.is_some(),
         ),
+        ("return_activation_scores", *return_activation_scores),
         (
             "vllm_xargs",
             vllm_xargs.as_ref().is_some_and(|args| !args.is_empty()),
@@ -727,6 +729,7 @@ impl TextLlm {
             weight_versions: Default::default(),
             routed_experts: Default::default(),
             aux_objects: None,
+            activation_scores: Default::default(),
             timestamps: Default::default(),
         };
         let decode_options = TextDecodeOptions {

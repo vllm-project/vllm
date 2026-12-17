@@ -616,6 +616,7 @@ async fn collect_output_rejects_partial_sampling_mask() {
         weight_versions: WeightVersions::new(None, 2),
         routed_experts: Default::default(),
         aux_objects: None,
+        activation_scores: Default::default(),
         timestamps: Default::default(),
     };
 

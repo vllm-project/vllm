@@ -322,6 +322,28 @@ impl WireNdArray {
         let bytes = self.data.as_raw_view()?;
         Some(bytes.chunks_exact(4).map(|c| decode(c.try_into().unwrap())).collect())
     }
+
+    pub fn f32_rows(&self) -> Option<Vec<Vec<f32>>> {
+        let [rows, cols] = self.shape[..] else {
+            return None;
+        };
+        let bytes = self.data.as_raw_view()?;
+        if self.dtype.scalar != TensorDtype::F32
+            || cols == 0
+            || rows.checked_mul(cols)?.checked_mul(4) != Some(bytes.len())
+        {
+            return None;
+        }
+        let decode = match self.dtype.endianness {
+            Endianness::Little => f32::from_le_bytes,
+            Endianness::Big => f32::from_be_bytes,
+            Endianness::Native => f32::from_ne_bytes,
+        };
+        let vals: Vec<f32> = bytes.chunks_exact(4).map(|c| decode(c.try_into().unwrap())).collect();
+        vals.iter()
+            .all(|v| v.is_finite())
+            .then(|| vals.chunks_exact(cols).map(<[f32]>::to_vec).collect())
+    }
 }
 
 /// Python array/tensor payload reference inside [`WireNdArray`].
@@ -483,6 +505,24 @@ mod tests {
         let mut unresolved = rows(&[1]);
         unresolved.data = WireArrayData::AuxIndex(1);
         assert!(WireNdArray::concat_rows([unresolved]).is_err());
+    }
+
+    #[test]
+    fn f32_rows_decode_whole_float32_rows() {
+        let f32_le = NumpyDtype::little(TensorDtype::F32);
+        let le = [0.25_f32, 0.3, -1.5, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(
+            WireNdArray::from_raw(f32_le, vec![2, 2], le).f32_rows(),
+            Some(vec![vec![0.25, 0.3], vec![-1.5, 2.0]])
+        );
+        assert_eq!(
+            WireNdArray::from_raw(f32_le, vec![2, 2], vec![0; 12]).f32_rows(),
+            None
+        );
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let bad = WireNdArray::from_raw(f32_le, vec![1, 1], v.to_le_bytes().to_vec());
+            assert_eq!(bad.f32_rows(), None);
+        }
     }
 
     #[test]

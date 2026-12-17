@@ -245,6 +245,7 @@ class RequestState:
         self.routed_experts_chunks: list[np.ndarray] = []
         self.aux_objects: list[tuple[str, int, int]] | None = None
         self.sampling_mask_chunks: list[SamplingMaskLists] = []
+        self.activation_score_chunks: list[np.ndarray] = []
         # (weight version, first output-token index) for each span.
         self.weight_version_starts: list[tuple[str, int]] = []
 
@@ -546,6 +547,16 @@ class RequestState:
             if delta:
                 self.sampling_mask_chunks.clear()
 
+        activation_scores = None
+        if self.activation_score_chunks:
+            activation_scores = np.concatenate(self.activation_score_chunks)
+            if self.output_kind == RequestOutputKind.CUMULATIVE:
+                activation_scores.flags.writeable = False
+                self.activation_score_chunks = [activation_scores]
+                token_ids = list(token_ids)
+            else:
+                self.activation_score_chunks.clear()
+
         # Concatenate routed experts on finish
         routed_experts = None
         if finished and self.routed_experts_chunks:
@@ -558,6 +569,7 @@ class RequestState:
             routed_experts=routed_experts,
             aux_objects=self.aux_objects,
             sampling_mask=sampling_mask,
+            activation_scores=activation_scores,
             logprobs=logprobs,
             cumulative_logprob=self.logprobs_processor.cumulative_logprob,
             finish_reason=str(finish_reason) if finished else None,
@@ -872,6 +884,8 @@ class OutputProcessor:
                     req_state.sampling_mask_chunks.append(
                         engine_core_output.new_sampling_mask
                     )
+                if (scores := engine_core_output.new_activation_scores) is not None:
+                    req_state.activation_score_chunks.append(scores.copy())
 
                 # 3) Compute sample and prompt logprobs for request,
                 # if required.
@@ -947,6 +961,8 @@ class OutputProcessor:
             output.new_sampling_mask = output.new_sampling_mask.slice_request(
                 0, num_kept
             )
+        if (scores := output.new_activation_scores) is not None:
+            output.new_activation_scores = scores[:num_kept] if num_kept else None
         if output.routed_experts is not None:
             req_state.routed_experts_chunks[-1] = output.routed_experts[:-num_dropped]
 

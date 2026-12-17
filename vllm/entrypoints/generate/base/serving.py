@@ -170,6 +170,19 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
             raise self.engine_client.dead_error
         self.engine_client.check_admission(n)
 
+    def _check_activation_monitor(
+        self, request: ChatCompletionRequest | CompletionRequest
+    ) -> ErrorResponse | None:
+        if not request.return_activation_scores:
+            return None
+        cfg = getattr(self.engine_client, "vllm_config", None)
+        if cfg is None or cfg.activation_monitor_config is not None:
+            return None
+        msg = "return_activation_scores requires --activation-monitor-config"
+        return self.create_error_response(
+            VLLMValidationError(msg, parameter="return_activation_scores")
+        )
+
     def create_streaming_error_response(
         self,
         message: str | Exception,

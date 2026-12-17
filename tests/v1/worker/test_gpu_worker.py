@@ -1376,7 +1376,9 @@ def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
 
     runner = object.__new__(mrv2.GPUModelRunner)
     runner.vllm_config = SimpleNamespace(
-        load_config=SimpleNamespace(), model_config=None
+        load_config=SimpleNamespace(),
+        model_config=None,
+        activation_monitor_config=None,
     )
     runner.load_config = runner.vllm_config.load_config
     runner.lora_config = None

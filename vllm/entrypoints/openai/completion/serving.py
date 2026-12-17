@@ -531,6 +531,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
             return error_check_ret
 
         self._preflight(request.n or 1)
+        if (err := self._check_activation_monitor(request)) is not None:
+            return err
 
         if request.stop and self.renderer.tokenizer is None:
             # Reject before a streaming response can send its HTTP status.
@@ -810,6 +812,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 and request.logprobs is None
                 and not request.return_token_ids
                 and not request.return_weight_versions
+                and not request.return_activation_scores
                 and not include_continuous_usage
             ):
                 delta_template = _delta_frame_template(
@@ -1037,6 +1040,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
                             else None
                         ),
                     )
+                    if (scores := output.activation_scores) is not None:
+                        chunk.choices[0].activation_scores = scores.tolist()
                     # Stamp on terminal chunk only when no trailing usage chunk
                     # will follow (that one is the true final message).
                     if (
@@ -1261,6 +1266,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
                         else None
                     ),
                 )
+                if output.activation_scores is not None:
+                    choice_data.activation_scores = output.activation_scores.tolist()
                 choices.append(choice_data)
 
                 if not echo_only:

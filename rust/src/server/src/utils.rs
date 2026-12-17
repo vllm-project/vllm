@@ -21,8 +21,9 @@ use thiserror_ext::AsReport;
 use tracing::trace;
 use uuid::Uuid;
 use vllm_chat::{ChatContent, ChatContentPart};
+use vllm_engine_core_client::protocol::tensor::WireNdArray;
 
-use crate::error::{ApiError, bail_invalid_request};
+use crate::error::{ApiError, bail_invalid_request, server_error};
 
 mod instrument;
 pub(crate) mod json;
@@ -30,6 +31,14 @@ mod npy;
 pub(crate) use instrument::InstrumentStreamExt;
 pub(crate) use json::Json;
 pub(crate) use npy::npy_base64;
+
+pub(crate) fn activation_scores_json(
+    scores: Option<&WireNdArray>,
+) -> Result<Option<Vec<Vec<f32>>>, ApiError> {
+    scores
+        .map(|s| s.f32_rows().ok_or_else(|| server_error!("invalid activation scores")))
+        .transpose()
+}
 
 /// The header line Claude Code puts at the start of system text.
 const BILLING_HEADER: &str = "x-anthropic-billing-header:";
