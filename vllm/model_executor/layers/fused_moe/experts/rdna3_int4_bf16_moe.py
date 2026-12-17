@@ -13,6 +13,10 @@ The kernel is tuned and tested on gfx1151 only. The WNA16 oracle selects these
 experts there for the layers the kernel can run (see
 `_rdna3_int4_bf16_incompatibility_reason` in `oracle/int_wna16.py`) that
 `rdna_hybrid` does not take; `--moe-backend rdna3_int4_bf16` forces them.
+
+The oracle decides before the weights exist. On a layer's first forward the
+loaded tensors are checked once more; a layer the kernel cannot run after all
+keeps the Triton kernels for every batch size, and a warning says so.
 """
 
 import functools
@@ -21,6 +25,7 @@ import torch
 
 import vllm._custom_ops as ops
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
     TritonWNA16Experts,
@@ -37,6 +42,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4StaticAsym,
 )
 from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
 
 # moe_align_block_size block size the kernel consumes.
 RDNA3_INT4_BF16_BLOCK_M = 64
@@ -82,19 +89,65 @@ class Rdna3Int4Bf16Experts(TritonWNA16Experts):
             kInt4Static32Asym,
         )
 
-    def _use_wmma_kernel(self, hidden_states: torch.Tensor) -> bool:
-        """The per-call conditions; the layer's shapes, group size and
-        activation dtype are checked once, when the oracle selects the
-        backend."""
+    # Why the kernel cannot run this layer ("" when it can); None until the
+    # layer's first forward.
+    _wmma_fallback_reason: str | None = None
+
+    def _layer_fallback_reason(
+        self, hidden_states: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+    ) -> str:
+        """Why `moe_w4a16_prefill_rdna3` cannot run the layer's tensors, or "".
+
+        Covers what the oracle cannot see when it selects the backend: the
+        scales are created in the parameter dtype, and the loader fits the
+        group size to the layer sizes after selection.
+        """
+        for w, scale in ((w1, self.w1_scale), (w2, self.w2_scale)):
+            if scale is None:
+                return "it has no weight scales"
+            # The kernel reads x and the scales in one dtype.
+            if scale.dtype != hidden_states.dtype:
+                return (
+                    f"its weight scales are {scale.dtype} and its activations "
+                    f"{hidden_states.dtype}"
+                )
+            # w is [E, N, K / 2], two codes per byte; scale is [E, N, K / group].
+            if scale.dim() != 3 or scale.shape[:2] != w.shape[:2]:
+                return "its weight scales are not [E, N, K / group]"
+            n, k, groups = w.size(1), 2 * w.size(2), scale.size(-1)
+            group_size = k // groups if groups and k % groups == 0 else 0
+            if group_size < 32 or group_size & (group_size - 1):
+                return (
+                    f"its weight scales have {groups} groups for {k} input "
+                    "channels, and the group size must be a power of two of at "
+                    "least 32"
+                )
+            if n % 64:
+                return f"its GEMM output size {n} is not a multiple of 64"
+        return ""
+
+    def _use_wmma_kernel(
+        self, hidden_states: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+    ) -> bool:
+        """Whether this call runs the WMMA kernel. The layer is decided once,
+        on its first forward; the batch conditions on every call."""
+        if self._wmma_fallback_reason is None:
+            self._wmma_fallback_reason = self._layer_fallback_reason(
+                hidden_states, w1, w2
+            )
+            if self._wmma_fallback_reason:
+                logger.warning_once(
+                    "The rdna3_int4_bf16 MoE backend is selected, but its WMMA "
+                    "kernel cannot run a layer: %s. The layer runs the Triton "
+                    "WNA16 kernels for every batch size.",
+                    self._wmma_fallback_reason,
+                )
+        if self._wmma_fallback_reason:
+            return False
         num_tokens = hidden_states.size(0)
         if num_tokens < RDNA3_INT4_BF16_MIN_TOKENS:
             return False
-        if self._lora_context is not None or self._uses_post_gemm2_hook(num_tokens):
-            return False
-        # The kernel reads x and the scales in one dtype. The scales are
-        # created in the parameter dtype, which the oracle does not see.
-        scales = (self.w1_scale, self.w2_scale)
-        return all(s is not None and s.dtype == hidden_states.dtype for s in scales)
+        return self._lora_context is None and not self._uses_post_gemm2_hook(num_tokens)
 
     def apply(
         self,
@@ -114,7 +167,7 @@ class Rdna3Int4Bf16Experts(TritonWNA16Experts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
-        if not self._use_wmma_kernel(hidden_states):
+        if not self._use_wmma_kernel(hidden_states, w1, w2):
             super().apply(
                 output,
                 hidden_states,

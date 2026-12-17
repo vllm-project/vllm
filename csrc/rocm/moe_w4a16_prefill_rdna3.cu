@@ -541,8 +541,9 @@ __global__ void __launch_bounds__(NUM_THREADS* MB) moe_w4a16_gemm_kernel(
     aload((s + 1) * BK);
     __builtin_amdgcn_s_setprio(0);
     if (w_active) {
-      // Skip the all-padding upper 16-row sub-tile (MB = 3 would exceed 168
-      // VGPRs with the extra code path).
+      // Skip the all-padding upper 16-row sub-tile. Not with MB = 3: the extra
+      // code path would take it past 168 VGPRs, which costs it a wave per SIMD
+      // (9 to 8). The register limit is 256.
       if (MB <= 2 && !w_full) {
         compute(std::integral_constant<int, 1>{});
       } else {

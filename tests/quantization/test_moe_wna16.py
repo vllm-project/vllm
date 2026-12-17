@@ -667,6 +667,57 @@ def test_moe_wna16_w13_qzeros_shard_split_int8_asym_gptq(monkeypatch):
     assert torch.equal(layer.w13_qzeros[0, intermediate:].cpu(), expected_w3)
 
 
+def test_moe_wna16_creates_scales_with_the_group_size_the_oracle_sees(monkeypatch):
+    """A group size of 128 does not divide an intermediate size of 96: the
+    loader creates the scales with 32 and repeats every loaded group 4 times,
+    and the oracle selects the backend for 32 as well."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
+        _wna16_group_size,
+    )
+
+    monkeypatch.setattr(
+        moe_wna16, "get_tp_group", lambda: SimpleNamespace(device="cpu")
+    )
+    monkeypatch.setattr(moe_wna16, "get_tensor_model_parallel_rank", lambda: 0)
+
+    num_experts, hidden, intermediate = 2, 256, 96
+    moe_config = make_dummy_moe_config(
+        num_experts=num_experts,
+        hidden_dim=hidden,
+        intermediate_size=intermediate,
+    )
+    quant_config = MoeWNA16Config(
+        linear_quant_method="gptq",
+        weight_bits=4,
+        group_size=128,
+        has_zp=False,
+        lm_head_quantized=False,
+        modules_to_not_convert=[],
+        full_config={},
+    )
+    method = object.__new__(MoeWNA16Method)
+    method.quant_config = quant_config
+    method.moe = moe_config
+
+    layer = torch.nn.Module()
+    layer.intermediate_size_per_partition = intermediate
+    layer.moe_config = moe_config
+    method.create_weights(
+        layer,
+        num_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size_per_partition=intermediate,
+        params_dtype=torch.float16,
+        weight_loader=lambda *a, **k: True,
+    )
+
+    assert (layer.group_size, layer.group_size_div_factor) == (32, 4)
+    assert layer.w13_scales.shape[-1] == hidden // 32
+    assert layer.w2_scales.shape[-1] == intermediate // 32
+    assert _wna16_group_size(moe_config, quant_config, None) == layer.group_size
+
+
 def _routed_experts_layer() -> RoutedExperts:
     layer = object.__new__(RoutedExperts)
     layer.moe_config = FusedMoEConfig(

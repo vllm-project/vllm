@@ -19,6 +19,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16MoEBackend,
     convert_to_wna16_moe_kernel_format,
+    fit_wna16_group_size,
     make_wna16_moe_kernel,
     make_wna16_moe_quant_config,
     select_wna16_moe_backend,
@@ -284,16 +285,14 @@ class MoeWNA16Method(FusedMoEMethodBase):
     ):
         layer.quant_config = self.quant_config
         bit8_pack_factor = self.quant_config.bit8_pack_factor
-        group_size = self.quant_config.group_size
-        group_size_div_factor = 1
 
         # make intermediate_size and hidden_size divisible by group_size
         # we reduce the group size to ensure that
         # and we would repeat the loaded_weight later
-        while intermediate_size_per_partition % group_size or hidden_size % group_size:
-            group_size = group_size // 2
-            group_size_div_factor *= 2
-            assert group_size >= 32
+        group_size, group_size_div_factor = fit_wna16_group_size(
+            self.quant_config.group_size, hidden_size, intermediate_size_per_partition
+        )
+        assert group_size_div_factor == 1 or group_size >= 32
         layer.group_size = group_size
         layer.group_size_div_factor = group_size_div_factor
 

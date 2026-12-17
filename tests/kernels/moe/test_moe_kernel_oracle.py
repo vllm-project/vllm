@@ -28,6 +28,7 @@ from vllm.config import KernelConfig, VllmConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts import rdna3_int4_bf16_moe
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
 )
@@ -42,6 +43,7 @@ from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
     Nvfp4QuantizationEmulationTritonExperts,
 )
 from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_bf16_moe import (
+    RDNA3_INT4_BF16_MIN_TOKENS,
     Rdna3Int4Bf16Experts,
 )
 from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
@@ -1270,6 +1272,88 @@ def test_wna16_rdna3_int4_bf16_takes_a_declared_group_size(monkeypatch):
     assert select(128) is WNA16MoEBackend.RDNA3_INT4_BF16
     assert select(16) is WNA16MoEBackend.TRITON
     assert select(None) is WNA16MoEBackend.TRITON
+
+
+@pytest.mark.parametrize(
+    ("group", "hidden", "intermediate", "expected"),
+    [
+        pytest.param(128, 256, 256, (128, 1), id="fits"),
+        pytest.param(128, 256, 96, (32, 4), id="halved-twice"),
+        pytest.param(64, 256, 96, (32, 2), id="halved-once"),
+        pytest.param(128, 100, 100, (4, 32), id="below-32"),
+        pytest.param(-1, 256, 256, (-1, 1), id="channelwise"),
+    ],
+)
+def test_wna16_group_size_is_fitted_in_one_place(group, hidden, intermediate, expected):
+    """MoeWNA16 and Quark create their scales with the group size the oracle
+    selects a backend for: all three take it from `fit_wna16_group_size`."""
+    from vllm.model_executor.layers.quantization import moe_wna16
+    from vllm.model_executor.layers.quantization.quark import quark_moe
+
+    fit = int_wna16_oracle.fit_wna16_group_size
+    assert moe_wna16.fit_wna16_group_size is fit
+    assert quark_moe.fit_wna16_group_size is fit
+    assert fit(group, hidden, intermediate) == expected
+
+    config = make_dummy_moe_config(hidden_dim=hidden, intermediate_size=intermediate)
+    seen = int_wna16_oracle._wna16_group_size(config, object(), group)
+    assert seen == (expected[0] if group > 0 else None)
+
+
+def _rdna3_int4_bf16_layer(
+    group=64, scale_dtype=torch.bfloat16, hidden=256, intermediate=128
+):
+    """`Rdna3Int4Bf16Experts` over the scales of a 2-expert layer, and the
+    layer's w13 and w2."""
+    w13 = torch.zeros(2, 2 * intermediate, hidden // 2, dtype=torch.uint8)
+    w2 = torch.zeros(2, hidden, intermediate // 2, dtype=torch.uint8)
+    experts = object.__new__(Rdna3Int4Bf16Experts)
+    experts.quant_config = SimpleNamespace(
+        w1_scale=torch.ones(2, 2 * intermediate, hidden // group, dtype=scale_dtype),
+        w2_scale=torch.ones(2, hidden, intermediate // group, dtype=scale_dtype),
+    )
+    return experts, w13, w2
+
+
+@pytest.mark.parametrize(
+    ("layer", "why"),
+    [
+        pytest.param({}, "", id="runs"),
+        pytest.param({"intermediate": 96, "group": 32}, "", id="runs-group-32"),
+        pytest.param(
+            {"scale_dtype": torch.float16}, "are torch.float16", id="scale-dtype"
+        ),
+        pytest.param({"group": 16}, "group size", id="group-16"),
+        pytest.param({"hidden": 288, "group": 32}, "multiple of 64", id="hidden-288"),
+    ],
+)
+def test_rdna3_int4_bf16_checks_the_loaded_layer(layer, why):
+    """The scale dtype and the fitted group size are only known once the
+    weights are created, after the oracle selected the backend."""
+    experts, w13, w2 = _rdna3_int4_bf16_layer(**layer)
+    x = torch.zeros(RDNA3_INT4_BF16_MIN_TOKENS, w13.size(2) * 2, dtype=torch.bfloat16)
+    reason = experts._layer_fallback_reason(x, w13, w2)
+    assert why in reason and bool(reason) == bool(why)
+
+
+def test_rdna3_int4_bf16_decides_a_layer_once(monkeypatch):
+    """A layer the WMMA kernel cannot run is decided on its first forward and
+    reported once, not re-checked and dropped silently on every call."""
+    warning_once = Mock()
+    monkeypatch.setattr(rdna3_int4_bf16_moe.logger, "warning_once", warning_once)
+    x = torch.zeros(RDNA3_INT4_BF16_MIN_TOKENS, 256, dtype=torch.bfloat16)
+
+    experts, w13, w2 = _rdna3_int4_bf16_layer(scale_dtype=torch.float16)
+    assert not experts._use_wmma_kernel(x[:1], w13, w2)
+    assert not experts._use_wmma_kernel(x, w13, w2)
+    warning_once.assert_called_once()
+    assert "are torch.float16" in warning_once.call_args.args[1]
+
+    experts, w13, w2 = _rdna3_int4_bf16_layer()
+    assert experts._use_wmma_kernel(x, w13, w2)
+    assert not experts._use_wmma_kernel(x[:-1], w13, w2)
+    assert experts._wmma_fallback_reason == ""
+    warning_once.assert_called_once()
 
 
 def test_humming_moe_executed_activation_follows_conversion(monkeypatch):

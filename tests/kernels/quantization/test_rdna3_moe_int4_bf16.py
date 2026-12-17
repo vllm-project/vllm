@@ -454,9 +454,22 @@ def test_apply_router_weight_on_input(vllm_config):
 
 def test_apply_mismatched_scale_dtype_runs_triton(vllm_config):
     """The kernel reads x and the scales in one dtype; fp16 scales under bf16
-    activations keep the Triton kernel, which converts them."""
+    activations keep the Triton kernel, which converts them. The layer is
+    decided on its first forward."""
     E, K, N, top_k, group = 16, 512, 256, 4, 64
     x, ids, wts, w = _setup(E, K, N, top_k, group, 128, scale_dtype=torch.float16)
-    out = _apply(_experts(Rdna3Int4Bf16Experts, E, K, N, top_k, w), x, w, ids, wts)
+    experts = _experts(Rdna3Int4Bf16Experts, E, K, N, top_k, w)
     ref = _apply(_experts(TritonWNA16Experts, E, K, N, top_k, w), x, w, ids, wts)
-    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    for _ in range(2):
+        out = _apply(experts, x, w, ids, wts)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+        assert "are torch.float16" in experts._wmma_fallback_reason
+
+
+def test_apply_decides_a_runnable_layer_once(vllm_config):
+    E, K, N, top_k, group = 16, 512, 256, 4, 64
+    x, ids, wts, w = _setup(E, K, N, top_k, group, 128)
+    experts = _experts(Rdna3Int4Bf16Experts, E, K, N, top_k, w)
+    assert experts._wmma_fallback_reason is None
+    _apply(experts, x[:1], w, ids[:1], wts[:1])
+    assert experts._wmma_fallback_reason == ""

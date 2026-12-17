@@ -248,6 +248,25 @@ def _aiter_intermediate_pad(moe_config: FusedMoEConfig) -> int:
     )
 
 
+def fit_wna16_group_size(
+    group_size: int, hidden_size: int, intermediate_size_per_partition: int
+) -> tuple[int, int]:
+    """Halve `group_size` until it divides the hidden and intermediate sizes.
+
+    Returns the fitted group size and the factor it was divided by. MoeWNA16
+    and Quark create their scales and zero points with the fitted size and
+    repeat every loaded group `factor` times; the oracle selects a backend for
+    the fitted size. Both use this function, so they cannot disagree on it.
+    """
+    factor = 1
+    while group_size > 1 and (
+        hidden_size % group_size or intermediate_size_per_partition % group_size
+    ):
+        group_size //= 2
+        factor *= 2
+    return group_size, factor
+
+
 def _wna16_group_size(
     moe_config: FusedMoEConfig,
     quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat,
@@ -257,19 +276,18 @@ def _wna16_group_size(
     weights are not group-quantized or the size is not known at selection.
 
     `group_size` is the declared size for formats whose `quant_config` does
-    not carry one (Quark). MoeWNA16 and Quark halve the declared size until it
-    divides the hidden and intermediate sizes; the other formats require that
-    it divides them, so halving is a no-op for the layers they can load.
+    not carry one (Quark). MoeWNA16 and Quark fit the declared size to the
+    layer with `fit_wna16_group_size`; the other formats require that it
+    divides the layer sizes, so fitting is a no-op for the layers they can
+    load.
     """
     if group_size is None:
         group_size = getattr(quant_config, "group_size", None)
     if not isinstance(group_size, int) or group_size <= 0:
         return None
-    hidden = moe_config.hidden_dim
-    intermediate = moe_config.intermediate_size_per_partition
-    while group_size > 1 and (hidden % group_size or intermediate % group_size):
-        group_size //= 2
-    return group_size
+    return fit_wna16_group_size(
+        group_size, moe_config.hidden_dim, moe_config.intermediate_size_per_partition
+    )[0]
 
 
 def _rdna3_int4_bf16_incompatibility_reason(
