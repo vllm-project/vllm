@@ -73,7 +73,7 @@ def _builder(
     num_spec: int = 0,
 ) -> KimiK3ROCmKDAMetadataBuilder:
     vllm_config = create_vllm_config(
-        model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
+        model_name="vllm/Kimi-K3-8L-dummy", block_size=block_size
     )
     vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     vllm_config.cache_config.prefix_match_unit = prefix_match_unit
