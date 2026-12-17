@@ -28,6 +28,7 @@ from vllm.forward_context import create_forward_context
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
+from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import cp_utils as gpu_cp_utils
@@ -383,6 +384,31 @@ def test_slice_model_inputs_handles_mrope_positions():
     torch.testing.assert_close(sliced["positions"], torch.arange(24).view(3, 8)[:, 4:8])
     assert sliced["inputs_embeds"] is None
     assert sliced["intermediate_tensors"] is None
+
+
+def test_pipeline_stage_microbatches_round_trip_intermediate_tensors():
+    # A non-first pipeline stage slices the received batch per microbatch, and
+    # a non-last stage sends the merged microbatch outputs on as one batch.
+    received = IntermediateTensors(
+        {"hidden_states": torch.arange(16.0).view(8, 2), "residual": torch.ones(8, 2)}
+    )
+    model_inputs = {
+        "input_ids": None,
+        "positions": torch.arange(8),
+        "inputs_embeds": None,
+        "intermediate_tensors": received,
+    }
+    outputs = []
+    for token_slice in (slice(0, 5), slice(5, 8)):
+        sliced = slice_model_inputs(model_inputs, token_slice)["intermediate_tensors"]
+        for key, value in received.tensors.items():
+            torch.testing.assert_close(sliced[key], value[token_slice])
+        outputs.append(IntermediateTensors({k: v + 1 for k, v in sliced.items()}))
+
+    merged = merge_ubatch_outputs(outputs)
+    assert isinstance(merged, IntermediateTensors)
+    for key, value in received.tensors.items():
+        torch.testing.assert_close(merged[key], value + 1)
 
 
 def _make_dbo_config() -> VllmConfig:
