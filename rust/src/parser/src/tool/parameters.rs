@@ -311,7 +311,7 @@ fn try_convert_text_value(param_type: &JsonParamType<'_>, value: &str) -> Option
     match param_type {
         JsonParamType::String => Some(Value::String(value.to_string())),
         JsonParamType::Integer if value.contains(['.', 'e', 'E']) => {
-            convert_whole_number_text(value)
+            convert_integral_float_text(value)
         }
         JsonParamType::Integer => convert_integer_text(value),
         JsonParamType::Number => convert_number_text(value),
@@ -420,9 +420,9 @@ pub(crate) fn convert_integer_text(value: &str) -> Option<Value> {
         .map(Value::Number)
 }
 
-/// Convert a whole number written as a float (`3.0`) to a JSON integer, since JSON Schema
+/// Convert a float spelling with an integral value (`3.0`) to a JSON integer, since JSON Schema
 /// counts any number with a zero fractional part as an `integer`.
-fn convert_whole_number_text(value: &str) -> Option<Value> {
+fn convert_integral_float_text(value: &str) -> Option<Value> {
     let number = without_digit_separators(value.trim())?.parse::<f64>().ok()?;
     let in_range = number >= i64::MIN as f64 && number < i64::MAX as f64;
     (number.fract() == 0.0 && in_range).then(|| Value::Number(Number::from(number as i64)))
@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn integers_accept_whole_number_floats() {
+    fn integers_accept_integral_floats() {
         let params = ToolSchema::from_schema(json!({
             "type": "object",
             "properties": {
