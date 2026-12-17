@@ -24,8 +24,7 @@ model:
     nvidia: "vllm/vllm-openai:nightly"
   install:
     docker: {}
-    pip:
-      note: "Use uv 0.12 or newer, or pip. Older uv versions skip the mistral_common prerelease this model needs and install an older vLLM instead, without an error."
+    pip: {}
   architecture: moe
   parameter_count: "95.2B"
   active_parameters: "6.7B"
