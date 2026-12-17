@@ -207,6 +207,14 @@ fn iteration_log_line(
         )
         .unwrap();
     }
+    if let Some(graph) = &details.cudagraph_stats {
+        write!(
+            line,
+            ", CUDA graph mode: {}, graph tokens (unpadded/padded): {}/{}",
+            graph.runtime_mode, graph.num_unpadded_tokens, graph.num_padded_tokens
+        )
+        .unwrap();
+    }
     line
 }
 
@@ -310,6 +318,12 @@ mod tests {
                 SchedulerIterationDetails {
                     num_encoder_inputs: 2,
                     num_encoder_output_tokens: 128,
+                    cudagraph_stats: Some(vllm_metrics::CudagraphStats {
+                        num_unpadded_tokens: 3,
+                        num_padded_tokens: 4,
+                        num_paddings: 1,
+                        runtime_mode: "FULL".to_string(),
+                    }),
                     ..record(4, (2, 300), (1, 1))
                 },
             ],
@@ -343,6 +357,6 @@ mod tests {
             INFO Engine 003: Iteration(1): 0 context requests, 0 context tokens, 2 generation requests, 2 generation tokens, GPU KV cache usage: 12.5%
             INFO Engine 003: Iteration(2): 0 context requests, 0 context tokens, 0 generation requests, 0 generation tokens (dummy), GPU KV cache usage: 12.5%
             INFO Engine 003: Iteration(3): 0 context requests, 0 context tokens, 0 generation requests, 0 generation tokens, iteration elapsed time: 0.00 ms (dummy), GPU KV cache usage: 12.5%
-            INFO Engine 003: Iteration(4): 2 context requests, 300 context tokens, 1 generation requests, 1 generation tokens, GPU KV cache usage: 12.5%, encoder inputs: 2, encoder output embeddings: 128"#]].assert_eq(&logs);
+            INFO Engine 003: Iteration(4): 2 context requests, 300 context tokens, 1 generation requests, 1 generation tokens, GPU KV cache usage: 12.5%, encoder inputs: 2, encoder output embeddings: 128, CUDA graph mode: FULL, graph tokens (unpadded/padded): 3/4"#]].assert_eq(&logs);
     }
 }

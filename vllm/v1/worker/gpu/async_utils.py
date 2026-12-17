@@ -22,6 +22,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.utils import raise_if_nan_logits
 
 if TYPE_CHECKING:
+    from vllm.compilation.cuda_graph import CUDAGraphStat
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
     from vllm.distributed.kv_transfer.kv_checksum.worker import PendingKVChecksums
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -263,6 +264,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         """Get the KV connector output for this async output."""
         return self.model_runner_output.kv_connector_output
 
+    def get_cudagraph_stats(self) -> "CUDAGraphStat | None":
+        return self.model_runner_output.cudagraph_stats
+
 
 class AsyncPoolingOutput(AsyncModelRunnerOutput):
     def __init__(
@@ -353,6 +357,11 @@ class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
 
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         return self.output.get_kv_connector_output()
+
+    def get_cudagraph_stats(self) -> "CUDAGraphStat | None":
+        if isinstance(self.output, AsyncModelRunnerOutput):
+            return self.output.get_cudagraph_stats()
+        return self.output.cudagraph_stats
 
 
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:
