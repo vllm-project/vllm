@@ -111,6 +111,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     """Triton-based fused MoE expert implementation."""
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def is_supported_config(
         cls: type[mk.FusedMoEExperts],
         moe_config: FusedMoEConfig,
@@ -419,8 +423,8 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         # time instead of launching `off_experts == -1` GEMM blocks that only
         # write zeros; the pad-aware `moe_sum` below skips the same slots.
         # Their rows in the workspace caches are then never written, so every
-        # consumer of those caches must be row-local: LoRA aligns the full
-        # `topk_ids` itself, and a dynamic per-tensor scale is masked to the
+        # consumer of those caches must be row-local: LoRA aligns with the same
+        # `expert_map`, and a dynamic per-tensor scale is masked to the
         # routed rows below. Keeping every slot in the alignment is what makes
         # the `off_experts == -1` blocks zero-fill the cache rows they own.
         a2_scale_is_global = (
@@ -429,11 +433,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             and self.block_shape is None
             and (not self.per_act_token_quant or self.quantization_emulation)
         )
-        skip_invalid = (
-            expert_map is not None
-            and self._lora_context is None
-            and not a2_scale_is_global
-        )
+        skip_invalid = expert_map is not None and not a2_scale_is_global
 
         # Include fused shared-expert rows while preserving EP remapping.
         num_align_experts = w1.shape[0] if expert_map is None else global_num_experts
@@ -520,6 +520,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         num_tokens_post_padded_lora = None
         token_lora_mapping = None
         lora_context = self._lora_context
+        aux_stream = lora_context and lora_context.aux_stream_for(num_tokens)
         if lora_unquantized_hidden_states is not None:
             lora_x = lora_unquantized_hidden_states
         elif (
@@ -574,7 +575,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 C_is_sorted=use_sorted_a,
             )
 
-        if lora_context is not None and lora_context.aux_stream is not None:
+        if lora_context is not None and aux_stream is not None:
             # add_inputs=False: kernel overwrites lora_delta_w13. zeros (not
             # empty) so untouched rows -- e.g. blocks where every program
             # early-exits because lora_id<0 -- stay at zero and the trailing
@@ -602,7 +603,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 _lora_w13_fn,
                 lora_context.events[0],
                 lora_context.events[1],
-                lora_context.aux_stream,
+                aux_stream,
             )
             (
                 sorted_token_ids_lora,
@@ -762,7 +763,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 A_is_sorted=use_sorted_a,
             )
 
-        if lora_context is not None and lora_context.aux_stream is not None:
+        if lora_context is not None and aux_stream is not None:
             lora_delta_w2 = torch.zeros_like(intermediate_cache3)
 
             def _lora_w2_fn():
@@ -788,7 +789,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 _lora_w2_fn,
                 lora_context.events[2],
                 lora_context.events[3],
-                lora_context.aux_stream,
+                aux_stream,
             )
             intermediate_cache3.add_(lora_delta_w2)
         else:
@@ -838,6 +839,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
 
 class TritonWNA16Experts(TritonExperts):
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return False
+
     @staticmethod
     def _supports_current_device() -> bool:
         return current_platform.is_cuda_alike() or current_platform.is_xpu()
