@@ -309,7 +309,7 @@ See [vllm run-batch](./run-batch.md) for the full reference of all available arg
 
 Launch weight cache daemons, one per GPU, that hold the post-quantized,
 TP-sharded weights in GPU memory and share them with vLLM engines over a Unix
-domain socket. A restarting engine maps the weights instead of loading them
+domain socket. A restarting engine maps the weights and skips loading them
 from disk.
 
 ```bash
@@ -334,8 +334,8 @@ engine's, plus:
   `/health` readiness endpoint for Docker health checks and Kubernetes probes.
 - `--weight-cache-master-port` and `--weight-cache-draft-master-port` set the
   daemons' own rendezvous ports in multi-node setups.
-- `--weight-cache-seed` fills the daemons from an already loaded replica
-  instead of the checkpoint.
+- `--weight-cache-seed` fills the daemons from an already loaded replica,
+  without reading the checkpoint.
 - `--seed-listen-host` and `--seed-listen-port` serve this replica's warmup
   caches and weights to other daemons over an authenticated TCP channel,
   `--seed-source-host` and `--seed-source-port` fetch the warmup caches from

@@ -13,10 +13,10 @@ Engines then load from the daemons with:
 
     vllm serve /path/to/model --tensor-parallel-size 4 --load-format ipc_cache
 
-`--weight-cache-backend vmm_ipc` shares CUDA/HIP VMM allocations instead, on
-Linux. Tensor, pipeline, expert and data parallelism are supported, including
-across nodes; see vllm/preload/daemon.py for the rank layout and rendezvous
-details.
+On Linux, `--weight-cache-backend vmm_ipc` shares the weights as CUDA/HIP VMM
+allocations. Tensor, pipeline, expert and data parallelism are supported,
+including across nodes; see vllm/preload/daemon.py for the rank layout and
+rendezvous details.
 
 A second replica's daemons can instead pull their weights from a loaded
 replica (`--weight-cache-seed`); see `docs/features/preload.md`.
