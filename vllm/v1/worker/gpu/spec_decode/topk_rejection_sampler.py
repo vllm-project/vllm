@@ -38,7 +38,7 @@ MAX_TOPK = 128
 _MIN_K_PAD = 16
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _num_sms(device: torch.device) -> int:
     if device.type == "cuda":
         return int(torch.cuda.get_device_properties(device).multi_processor_count)
@@ -102,9 +102,7 @@ def _topk_levels_kernel(
     SG_ELEMS: tl.constexpr = GROUP * GROUPS_PER_SG
     SG_STEP: tl.constexpr = BLOCK // SG_ELEMS
     G_STEP: tl.constexpr = BLOCK // GROUP
-    sgs_per_sp = (
-        ((supergroups + n_sp - 1) // n_sp + SG_STEP - 1) // SG_STEP * SG_STEP
-    )
+    sgs_per_sp = ((supergroups + n_sp - 1) // n_sp + SG_STEP - 1) // SG_STEP * SG_STEP
     sg_start = sp * sgs_per_sp
     sg_end = tl.minimum(sg_start + sgs_per_sp, supergroups)
     for sg in range(sg_start, sg_end, SG_STEP):
@@ -180,9 +178,9 @@ def _select_topk_topp_kernel(
         ).to(tl.float32)
         t_vals = tl.where(t_vals == t_vals, t_vals, float("-inf"))
         m, best_t_local = tl.max(t_vals, axis=0, return_indices=True)
-        argmax_id = tl.where(
-            m > float("-inf"), best_g * GROUP + best_t_local, 0
-        ).to(tl.int64)
+        argmax_id = tl.where(m > float("-inf"), best_g * GROUP + best_t_local, 0).to(
+            tl.int64
+        )
         tl.store(argmax_id_ptr + row, argmax_id)
         tl.store(kept_lse_ptr + row, 0.0)
         return
@@ -216,13 +214,9 @@ def _select_topk_topp_kernel(
     ).to(tl.float32)
     if temp != 1.0:
         raw_vals = raw_vals / temp
-    top_keys = tl.sort(
-        tl.topk(_pack_key(raw_vals, tok_ids), K_PAD), descending=True
-    )
+    top_keys = tl.sort(tl.topk(_pack_key(raw_vals, tok_ids), K_PAD), descending=True)
     sel_v = _unpack_val(top_keys)
-    sel_i = tl.where(
-        sel_v > float("-inf"), _unpack_idx(top_keys).to(tl.int64), 0
-    )
+    sel_i = tl.where(sel_v > float("-inf"), _unpack_idx(top_keys).to(tl.int64), 0)
 
     kp = tl.arange(0, K_PAD)
     argmax_id = tl.sum(tl.where(kp == 0, sel_i, 0), axis=0)
@@ -298,16 +292,12 @@ def _reject_and_resample_topk_kernel(
                 row_vals = tl.load(kept_vals_ptr + logit_idx * K_PAD + kp)
                 row_ids = tl.load(kept_ids_ptr + logit_idx * K_PAD + kp)
                 match = (row_ids == draft_tok_safe) & (row_vals > float("-inf"))
-                target_logit = tl.max(
-                    tl.where(match, row_vals, float("-inf")), axis=0
-                )
+                target_logit = tl.max(tl.where(match, row_vals, float("-inf")), axis=0)
                 target_lse = tl.load(kept_lse_ptr + logit_idx)
                 accepted = (target_logit - target_lse) > tl.log(u)
                 verifying = accepted
                 accepted_length += accepted
-                tl.store(
-                    sampled_ptr + req_idx * sampled_stride + i, draft_tok_safe
-                )
+                tl.store(sampled_ptr + req_idx * sampled_stride + i, draft_tok_safe)
 
     tl.store(num_sampled_ptr + req_idx, (accepted_length + 1).to(tl.int32))
 
@@ -349,9 +339,7 @@ def _reject_and_resample_topk_kernel(
     )
     resampled = tl.sum(tl.where(kp == win_lane, row_ids, 0), axis=0)
     resampled = tl.where(has_remaining, resampled, 0)
-    tl.store(
-        sampled_ptr + req_idx * sampled_stride + accepted_length, resampled
-    )
+    tl.store(sampled_ptr + req_idx * sampled_stride + accepted_length, resampled)
 
 
 def get_topk_first_n_keep(
