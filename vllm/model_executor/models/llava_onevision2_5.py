@@ -14,6 +14,7 @@ import hashlib
 import math
 import os
 import stat
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from functools import cached_property, lru_cache
@@ -24,7 +25,6 @@ from typing import Any, cast
 
 import numpy as np
 import torch
-import torch.nn as nn
 from torchvision.transforms import InterpolationMode
 from torchvision.transforms.functional import resize
 from transformers import BatchFeature, Qwen2VLImageProcessor
@@ -33,7 +33,7 @@ from transformers.dynamic_module_utils import (
     resolve_trust_remote_code,
 )
 
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig
 from vllm.config.multimodal import VideoDummyOptions
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.interfaces import (
@@ -42,15 +42,14 @@ from vllm.model_executor.models.interfaces import (
     SupportsMRoPE,
 )
 from vllm.model_executor.models.llava_onevision2 import (
+    _CODEC_VIDEO_MARKER,
     LlavaOnevision2ForConditionalGeneration,
     LlavaOnevision2MultiModalDataParser,
     LlavaOnevision2ProcessingInfo,
-    LlavaOnevision2VisionTower,
     _create_field_factory,
     _validate_video_source,
 )
 from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
-from vllm.model_executor.models.utils import maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -92,17 +91,8 @@ from vllm.transformers_utils.repo_utils import (
 
 _IMAGE = "<|vision_start|><|image_pad|><|vision_end|>"
 _VIDEO = "<|vision_start|><|video_pad|><|vision_end|>"
-# Keep accepting the marker emitted by the original codec input helper.
-_CODEC_PATH = "ov2_codec_video"
 _CODEC_VERSION = "ov25_codec_version"
-
-
 _MAX_FRAMES_PER_VIDEO = 384
-
-
-def prepare_codec_video_input(video_path: str) -> tuple[np.ndarray, dict[str, str]]:
-    """Select codec processing for a local video passed to `LLM.generate`."""
-    return np.zeros((1, 1, 1, 3), dtype=np.uint8), {_CODEC_PATH: str(video_path)}
 
 
 def _codec_file_version(path: str) -> str:
@@ -145,15 +135,15 @@ class LlavaOnevision2_5MultiModalDataParser(LlavaOnevision2MultiModalDataParser)
         self, video: VideoItem
     ) -> tuple[DecodedFrames | MediaWithBytes[DecodedFrames], dict[str, Any] | None]:
         frames, metadata = super()._get_video_with_metadata(video)
-        if metadata is None or _CODEC_PATH not in metadata:
+        if metadata is None or _CODEC_VIDEO_MARKER not in metadata:
             return frames, metadata
 
-        path = _validate_video_source(metadata[_CODEC_PATH], self.model_config)
+        path = _validate_video_source(metadata[_CODEC_VIDEO_MARKER], self.model_config)
         version = _codec_file_version(path)
         if metadata.get(_CODEC_VERSION, version) != version:
             raise ValueError(f"Codec video changed while preparing the request: {path}")
         return frames, {
-            _CODEC_PATH: path,
+            _CODEC_VIDEO_MARKER: path,
             _CODEC_VERSION: version,
         }
 
@@ -201,7 +191,8 @@ def _load_processor(
     min_pixels: int | None,
     max_pixels: int | None,
 ):
-    # The released processor drops trust_remote_code before loading its tokenizer.
+    # Like _load_ov2_processor, avoid dropping trust_remote_code during loading.
+    # OV2.5 reuses the engine tokenizer and resolves auto_map at code_revision.
     resolve_trust_remote_code(
         trust_remote_code, model, has_local_code=False, has_remote_code=True
     )
@@ -325,25 +316,37 @@ class LlavaOnevision2_5ProcessingInfo(LlavaOnevision2ProcessingInfo):
         min_pixels = kwargs.get("min_pixels", video_processor.min_pixels)
         max_pixels = kwargs.get("max_pixels", video_processor.max_pixels)
 
+        image = processor.image_processor
+        unit = image.patch_size * image.merge_size
+        image_min = getattr(image, "min_pixels", image.size["shortest_edge"])
+        image_max = getattr(image, "max_pixels", image.size["longest_edge"])
+
+        def candidate_widths(height: int):
+            start = max(height, math.ceil(min_pixels / (height * factor)) * factor)
+            widths = range(start, min(max_pixels // height, 200 * height) + 1, factor)
+
+            def rounded_area(width: int) -> int:
+                return round(height / unit) * round(width / unit) * unit**2
+
+            # Within the image limits, tokens grow with width. Only the widest
+            # such frame and frames that trigger another resize can win.
+            lo = bisect_left(widths, image_min, key=rounded_area)
+            hi = bisect_right(widths, image_max, key=rounded_area)
+            return chain(widths[:lo], widths[max(lo, hi - 1) :])
+
         def frame_tokens(size: ImageSize) -> tuple[int, int]:
             height, width = _get_video_frame_size(
                 size.height, size.width, video_processor, video_resize, kwargs
             )
             tokens = self.get_num_image_tokens(
-                image_width=width,
-                image_height=height,
-                image_processor=processor.image_processor,
+                image_width=width, image_height=height, image_processor=image
             )
             return tokens, size.height
 
-        # The second resize can round aligned video frames up to a larger patch grid.
         candidates = (
             ImageSize(width=width, height=height)
             for height in range(factor, math.isqrt(max_pixels) + 1, factor)
-            for width in range(
-                height, min(max_pixels // height, 200 * height) + 1, factor
-            )
-            if height * width >= min_pixels
+            for width in candidate_widths(height)
         )
         size = max(chain((image_size,), candidates), key=frame_tokens)
         return size, frame_tokens(size)[0]
@@ -357,29 +360,36 @@ class LlavaOnevision2_5DummyInputsBuilder(
 
     def get_dummy_mm_data(self, seq_len, mm_counts, mm_options=None):
         data = {}
+        mm_options = mm_options or {}
         if count := mm_counts.get("image", 0):
             width, height = self.info.get_image_size_with_most_features()
             data["image"] = self._get_dummy_images(
-                width=width, height=height, num_images=count
-            )
-        if count := mm_counts.get("video", 0):
-            (width, height), _ = self.info.video_profile
-            data["video"] = self._get_dummy_video_items(
                 width=width,
                 height=height,
-                num_frames=self.info.get_num_frames_with_most_features(seq_len, count),
+                num_images=count,
+                overrides=mm_options.get("image"),
+            )
+        if count := mm_counts.get("video", 0):
+            data["video"] = self._get_dummy_video_items(
                 num_videos=count,
-                overrides=(mm_options or {}).get("video"),
+                num_frames=self.info.get_num_frames_with_most_features(seq_len, count),
+                overrides=mm_options.get("video"),
             )
         return data
 
     def _get_dummy_video_items(
-        self, *, num_frames: int, overrides: VideoDummyOptions | None = None, **kwargs
+        self, *, num_videos: int, num_frames: int, overrides: VideoDummyOptions | None
     ):
-        if overrides is not None and overrides.num_frames is not None:
-            num_frames = min(num_frames, overrides.num_frames)
-            overrides = replace(overrides, num_frames=None)
-        videos = self._get_dummy_videos(num_frames=1, overrides=overrides, **kwargs)
+        (width, height), _ = self.info.video_profile
+        if overrides:
+            # A wide profiling frame can be shorter than the requested video.
+            width = overrides.width or width
+            height = overrides.height or height
+            if overrides.num_frames is not None:
+                num_frames = min(num_frames, overrides.num_frames)
+        videos = self._get_dummy_videos(
+            width=width, height=height, num_frames=1, num_videos=num_videos
+        )
         return [
             (
                 torch.from_numpy(video).expand(num_frames, -1, -1, -1),
@@ -432,7 +442,7 @@ class LlavaOnevision2_5MultiModalProcessor(
             timestamps, codec_prompts = [], []
             video_tensor_bytes = 0
             for frames, metadata in videos:
-                if (path := metadata.get(_CODEC_PATH)) is not None:
+                if (path := metadata.get(_CODEC_VIDEO_MARKER)) is not None:
                     version = metadata[_CODEC_VERSION]
                     codec_config = dict(video_kwargs.get("codec_config") or {})
                     cache_root = (
@@ -525,12 +535,15 @@ class LlavaOnevision2_5MultiModalProcessor(
         self, hf_inputs: BatchFeature, hf_processor_mm_kwargs: Mapping[str, object]
     ) -> Mapping[str, MultiModalFieldConfig]:
         merge_size = self.info.get_hf_config().vision_config.spatial_merge_size
-        return {
-            **_create_field_factory(merge_size)(hf_inputs),
-            "codec_prompt_ids": MultiModalFieldConfig.batched(
-                "video", keep_on_cpu=True
-            ),
-        }
+        fields = dict(_create_field_factory(merge_size)(hf_inputs))
+        # M-RoPE still needs patch positions when the prefix cache covers the media.
+        for key in ("patch_positions", "patch_positions_videos"):
+            config = fields[key]
+            fields[key] = replace(config, field=replace(config.field, keep_on_cpu=True))
+        fields["codec_prompt_ids"] = MultiModalFieldConfig.batched(
+            "video", keep_on_cpu=True
+        )
+        return fields
 
     def _get_prompt_updates(
         self,
@@ -547,7 +560,6 @@ class LlavaOnevision2_5MultiModalProcessor(
         merge_area = (
             self.info.get_image_processor(**hf_processor_mm_kwargs).merge_size ** 2
         )
-        decimals = int(hf_processor_mm_kwargs.get("timestamp_decimals", 1))
 
         def get_image_replacement(item_idx: int) -> list[int]:
             grid = cast(
@@ -568,7 +580,7 @@ class LlavaOnevision2_5MultiModalProcessor(
                 for seconds, patch_count in zip(
                     timestamps.tolist(), patch_counts, strict=True
                 ):
-                    tag = f"<{seconds:.{decimals}f} seconds>"
+                    tag = f"<{seconds:.1f} seconds>"
                     tokens.extend(
                         cached_encode(tokenizer, tag, add_special_tokens=False)
                     )
@@ -649,24 +661,15 @@ def get_mrope_positions(
         return torch.arange(len(input_tokens)).expand(3, -1), 0
 
     visual = {}
-    for feature in sorted(features, key=lambda item: item.mm_position.offset):
-        if feature.data is None:
-            raise ValueError("OV2.5 requires patch positions for each visual item")
+    for feature in features:
+        assert feature.data is not None
         key = (
             "patch_positions_videos"
             if feature.modality == "video"
             else "patch_positions"
         )
-        patches = feature.data[key].data
-        if (
-            not isinstance(patches, torch.Tensor)
-            or patches.ndim != 2
-            or patches.shape[1] != 3
-        ):
-            raise ValueError("patch_positions must have shape (patches, 3)")
-        if len(patches) % (merge * merge):
-            raise ValueError("Patch count must be divisible by the spatial merge area")
-        blocks = patches.cpu().long().reshape(-1, merge * merge, 3).clone()
+        patches = cast(torch.Tensor, feature.data[key].data)
+        blocks = patches.long().reshape(-1, merge * merge, 3).clone()
         blocks[:, :, 1:] //= merge
         if not torch.all(blocks == blocks[:, :1]):
             raise ValueError("A merge block must belong to one source spatial cell")
@@ -676,12 +679,7 @@ def get_mrope_positions(
             if location.is_embed is None
             else location.is_embed.nonzero().flatten()
         ) + location.offset
-        if len(indices) != len(blocks):
-            raise ValueError("Visual placeholder count differs from merged patch count")
-        for index, coords in zip(indices.tolist(), blocks[:, 0].tolist()):
-            if index in visual or not 0 <= index < len(input_tokens):
-                raise ValueError("Overlapping or out-of-range visual placeholders")
-            visual[index] = coords
+        visual.update(zip(indices.tolist(), blocks[:, 0].tolist(), strict=True))
     positions = []
     cursor, base, first_time, maximum = 0, None, None, 0
     ranks: dict[int, int] = {}
@@ -712,26 +710,8 @@ def get_mrope_positions(
 class LlavaOnevision2_5ForConditionalGeneration(
     LlavaOnevision2ForConditionalGeneration, HasInnerState, IsHybrid, SupportsMRoPE
 ):
+    language_model_architectures = ["Qwen3_5ForCausalLM"]
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        nn.Module.__init__(self)
-        self.config = config = vllm_config.model_config.hf_config
-        self.multimodal_config = vllm_config.model_config.multimodal_config
-        with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.visual = LlavaOnevision2VisionTower(
-                config.vision_config,
-                text_hidden_size=config.text_config.hidden_size,
-                norm_eps=config.vision_config.layer_norm_eps,
-                prefix=maybe_prefix(prefix, "visual"),
-            )
-        with self._mark_language_model(vllm_config):
-            self.language_model = Qwen3_5ForCausalLM(
-                vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
-            )
-        self.make_empty_intermediate_tensors = (
-            self.language_model.make_empty_intermediate_tensors
-        )
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config):
@@ -751,4 +731,4 @@ class LlavaOnevision2_5ForConditionalGeneration(
         )
 
 
-__all__ = ["LlavaOnevision2_5ForConditionalGeneration", "prepare_codec_video_input"]
+__all__ = ["LlavaOnevision2_5ForConditionalGeneration"]
