@@ -40,13 +40,6 @@ __device__ __forceinline__ float atomicMaxFloat(float* addr, float value) {
   return old;
 }
 
-// Reciprocal scale for scaled_fp8_conversion_vec. A zero scale only comes
-// with all-zero data, which must quantize to zero: 0 * inf is NaN, and the
-// saturating cvt, unlike a clamp, keeps NaN.
-__device__ __forceinline__ float fp8_reciprocal_scale(float const scale) {
-  return scale == 0.0f ? 0.0f : 1.0f / scale;
-}
-
 template <bool is_scale_inverted, typename fp8_type>
 __device__ __forceinline__ fp8_type scaled_fp8_conversion(float const val,
                                                           float const scale) {
@@ -71,7 +64,7 @@ __device__ __forceinline__ fp8_type scaled_fp8_conversion(float const val,
 
 // Quantizes N values, matching N scaled_fp8_conversion calls for non-NaN
 // input. With VLLM_FP8_CVT_X2 each cvt converts two values and saturates, so
-// the clamp is skipped; an inverted scale must come from fp8_reciprocal_scale.
+// the clamp is skipped; an inverted scale must be finite.
 template <bool is_scale_inverted, typename fp8_type, int N>
 __device__ __forceinline__ void scaled_fp8_conversion_vec(fp8_type* dst,
                                                           const float* val,
@@ -94,6 +87,35 @@ __device__ __forceinline__ void scaled_fp8_conversion_vec(fp8_type* dst,
   for (; i < N; ++i) {
     dst[i] = scaled_fp8_conversion<is_scale_inverted, fp8_type>(val[i], scale);
   }
+}
+
+struct Fp8Scale {
+  float value;
+  bool inverted;
+
+  template <typename fp8_type>
+  __device__ __forceinline__ fp8_type convert(float x) const {
+    return inverted ? scaled_fp8_conversion<true, fp8_type>(x, value)
+                    : scaled_fp8_conversion<false, fp8_type>(x, value);
+  }
+
+  template <int N, typename fp8_type>
+  __device__ __forceinline__ void convert_vec(fp8_type* dst,
+                                              const float* x) const {
+    if (inverted) {
+      scaled_fp8_conversion_vec<true, fp8_type, N>(dst, x, value);
+    } else {
+      scaled_fp8_conversion_vec<false, fp8_type, N>(dst, x, value);
+    }
+  }
+};
+
+// A zero scale accompanies all-zero data. For a nonzero scale whose
+// reciprocal overflows, divide directly: 0 * inf is NaN, and clamping
+// the reciprocal would change the result even for x == scale.
+__device__ __forceinline__ Fp8Scale fp8_reciprocal_scale(float scale) {
+  const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
+  return isinf(inv) ? Fp8Scale{scale, false} : Fp8Scale{inv, true};
 }
 
 }  // namespace vllm
