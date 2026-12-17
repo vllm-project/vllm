@@ -1328,6 +1328,17 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
+        request_cache_salt = getattr(
+            self.vllm_config.model_config.hf_config, "request_cache_salt", None
+        )
+        if request_cache_salt is not None:
+            salt = request_cache_salt(
+                params.extra_args if params is not None else None, request.cache_salt
+            )
+            if salt != request.cache_salt:
+                request.cache_salt = salt
+                # Frontends may hash before applying model-specific semantics.
+                request.block_hashes = None
         if self.vllm_config.aux_output_config.object_key_prefix is not None:
             prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)

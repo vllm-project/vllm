@@ -960,6 +960,7 @@ class CompilationConfig:
         "vllm::zaya_ar_decode_attention",
         "vllm::linear_attention",
         "vllm::qwen_gdn_attention_core",
+        "vllm::gated_delta_product_core",
         "vllm::qwen_gdn_attention_core_fused_norm_packed",
         "vllm::qwen_gdn_attention_core_fused_norm_rocm",
         "vllm::gdn_attention_core_xpu",

@@ -280,6 +280,19 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "layer_types": ["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
         },
     ),
+    "Dory2ForCausalLM": _HfExamplesInfo(
+        "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
+        use_original_num_layers=True,
+        max_model_len=128,
+        hf_overrides={
+            "num_hidden_layers": 9,
+            "n_input_layers": 3,
+            "n_recurrent_layers": 3,
+            "n_output_layers": 3,
+            "n_recurrent_loops": 2,
+            "layer_types": ["linear_attention", "full_attention", "mlp"] * 3,
+        },
+    ),
     "ErgoForCausalLM": _HfExamplesInfo(
         "Amazon-FMR/Ergo",
         use_original_num_layers=True,

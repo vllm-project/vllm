@@ -13,11 +13,12 @@ import pytest
 import regex as re
 import torch
 from safetensors.numpy import save
+from transformers import OPTConfig
 
 from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
 from tests.v1.core.test_async_scheduler import PipelinedEngine
 from tests.v1.core.utils import EOS_TOKEN_ID, create_scheduler
-from vllm.config import AuxOutputConfig
+from vllm.config import AuxOutputConfig, ModelConfig
 from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
@@ -782,13 +783,17 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
     ],
 )
 def test_engine_core_checks_and_salts_object_requests(
-    key_prefix, enabled, cache_salt, stop, resumable, error
+    tmp_path, key_prefix, enabled, cache_salt, stop, resumable, error
 ):
     # The engine core folds the salt of every request on an objects engine,
     # including one whose frontend hashed the prompt with the client's salt.
     init_none_hash(sha256)
     core = object.__new__(EngineCore)
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
     core.vllm_config = SimpleNamespace(
+        model_config=ModelConfig(
+            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=128
+        ),
         aux_output_config=AuxOutputConfig(
             enable_return_routed_experts=enabled, object_key_prefix=key_prefix
         ),
