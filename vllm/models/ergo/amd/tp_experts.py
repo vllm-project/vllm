@@ -648,9 +648,12 @@ class HsplitExperts:
 # One fused-launch engine per device, shared by the layers (its IPC pool and
 # control words are collective to create).
 _tp_fused_engine: dict[torch.device, "TensorParallelExperts"] = {}
-# Whether the next poll waits for its copy: the first poll, and the first after
-# a graph capture (whose warm-up calls ran no poll).
+# Whether the next poll reads the state as of now (a wait): the first poll, and
+# the first after a graph capture (whose warm-up calls ran no poll).
 _tp_fused_sync_poll = True
+# Steps back the polls read: async scheduling keeps one step in flight, so the
+# copy started two steps earlier has landed and the read needs no host sync.
+TP_FUSED_POLL_LAG = 2
 
 
 def _tp_fused_kw(moe) -> dict:
@@ -793,20 +796,28 @@ class TpFusedExperts:
 
 
 def poll_tp_fused() -> None:
-    """Fail-stop when any rank's fused launch set its sticky error (a wait for a
-    peer passed its deadline, or the ranks' routing differed): the launch raises
-    a rank's error in every rank's control words, so each rank, the output rank
-    included, reads the group's state. Graph replays never reach Python, so the
-    model state polls this every step on every rank; the read is asynchronous
-    (no host sync), except on the first poll and the first after a graph
-    capture, which wait, so a startup failure stops the server before a step's
-    output."""
+    """Fail-stop when a rank's fused launch set its sticky error (a wait for a
+    peer passed its deadline, or the ranks' routing differed). The launches
+    record it as the group's error on every rank at the same call, and every
+    rank reads that state `TP_FUSED_POLL_LAG` steps back, at the same point of
+    its stream: all ranks stop at the same step, so none is left in a
+    collective a stopped rank never joins. Graph replays never reach Python, so
+    the model state polls this every step on every rank; the first poll and the
+    first after a graph capture read the state as of now (a wait), so a startup
+    failure stops the server before a step's output."""
     global _tp_fused_sync_poll
     if torch.cuda.is_current_stream_capturing():
         return
     wait, _tp_fused_sync_poll = _tp_fused_sync_poll, False
     for engine in _tp_fused_engine.values():
-        if err := engine.poll_errors(wait=wait):
+        err = engine.poll_errors(lag=0 if wait else TP_FUSED_POLL_LAG)
+        if engine.poll_stalls:
+            logger.warning_once(
+                "Ergo TP fused experts: the error poll waited for the GPU; the "
+                "host runs more than %d steps ahead",
+                TP_FUSED_POLL_LAG,
+            )
+        if err & engine.PEER_ERROR:
             raise RuntimeError(
                 f"Ergo TP fused experts: rank {engine.rank} error word {err} "
                 "(a wait for a peer rank timed out, or the ranks' routing differed)"

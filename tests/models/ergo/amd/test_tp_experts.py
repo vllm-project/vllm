@@ -21,7 +21,7 @@ them.
   whose one cross-rank launch serves the steps its entry takes (around its row
   bounds) from the MXFP8 hidden rows with an MXFP8 intermediate and adds the
   shared expert's normed rows itself; an error set on one rank stops every
-  rank's poll. At row counts on and around each
+  rank's poll at the same step. At row counts on and around each
   branch's threshold: a bf16 or an MXFP8 intermediate, gathered by RCCL or on
   the copy engines in one chunk or in even and uneven token chunks (one
   exchange after another), and a last-dim or a dim-0 gather of the routed
@@ -264,9 +264,10 @@ def _check_layer(tp: int, rank: int, device, routes: tuple[str, ...] = ()) -> No
 
 
 def _check_fail_stop(vc, moe, tp: int, rank: int, device) -> None:
-    """An error set on the last rank only stops every rank's poll after the
-    next fused step, the output rank included (a waiting poll, as the first
-    one after start-up or capture); after clearing it, the poll passes."""
+    """An error set on the last rank between steps stops every rank's poll at
+    the same step, the output rank included: not after the step that raises
+    it (a poll as of now), then `TP_FUSED_POLL_LAG` polls after the next step
+    (polls read that many steps back); after clearing it, the poll passes."""
     from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8.kernel import (
         LOC_ERR,
     )
@@ -282,7 +283,11 @@ def _check_fail_stop(vc, moe, tp: int, rank: int, device) -> None:
     x = torch.randn(21, L.HIDDEN, generator=g, device=device).to(M.BF16)
     with set_current_vllm_config(vc), set_forward_context(None, vc):
         moe(x)
-    tp_experts._tp_fused_sync_poll = True
+        tp_experts._tp_fused_sync_poll = True
+        tp_experts.poll_tp_fused()
+        moe(x)
+    for _ in range(tp_experts.TP_FUSED_POLL_LAG):
+        tp_experts.poll_tp_fused()
     with pytest.raises(RuntimeError, match="error word"):
         tp_experts.poll_tp_fused()
     engine.clear_errors()
