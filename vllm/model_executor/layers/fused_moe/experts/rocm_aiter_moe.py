@@ -556,7 +556,6 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         return w13, w2, w13_scale, w2_scale
 
     _AITER_QUANT_TYPE: AiterQuantType
-    _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = True
 
     def _extra_fused_moe_kwargs(self) -> dict:
         """Leaf-specific extra kwargs for `rocm_aiter_fused_experts`."""
@@ -679,7 +678,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         # TODO(rob): rocm_aiter_fused_experts uses self.quant_config's
         # a_scales for static quantization. Update this to fit better
         # with the interface once all quant integrations are complete.
-        assert self._SUPPORTS_ROUTER_WEIGHT_ON_INPUT or not (
+        assert self._supports_router_weight_on_input() or not (
             apply_router_weight_on_input
         ), f"{type(self).__name__} does not support apply_router_weight_on_input"
 
@@ -743,7 +742,10 @@ class AiterFp8BlockExperts(AiterExperts):
     activation scale."""
 
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_128x128
-    _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = False
+
+    @staticmethod
+    def _supports_router_weight_on_input() -> bool:
+        return False
 
     @staticmethod
     def _supports_quant_scheme(
@@ -1102,9 +1104,12 @@ class AiterInt4Experts(AiterExperts):
     in the layout of `int_wna16._process_weights_aiter`."""
 
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
-    # The a16wi4 stage 1 ignores doweight_stage1, and stage 2 then scales by
-    # an uninitialized weight buffer.
-    _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = False
+
+    @staticmethod
+    def _supports_router_weight_on_input() -> bool:
+        # The a16wi4 stage 1 ignores doweight_stage1, and stage 2 then scales
+        # by an uninitialized weight buffer.
+        return False
 
     @staticmethod
     def _supports_current_device() -> bool:

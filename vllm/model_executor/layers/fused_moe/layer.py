@@ -407,6 +407,7 @@ def FusedMoEFactory(
         device=vllm_config.device_config.device,
         routing_method=router.kernel_routing_method_type,
         has_hash_routing=hash_indices_table is not None,
+        apply_router_weight_on_input=apply_router_weight_on_input,
         require_decomposed_backend=(
             not router.supports_monolithic_kernels
             or (

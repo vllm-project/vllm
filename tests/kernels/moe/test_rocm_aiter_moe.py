@@ -1222,6 +1222,47 @@ def test_aiter_int4_experts_reject_router_weight_on_input():
 
 
 @pytest.mark.parametrize(
+    ("experts_name", "weight_key", "activation_key"),
+    [
+        ("AiterInt4Experts", "kInt4Static32", None),
+        ("AiterFp8BlockExperts", "kFp8Static128BlockSym", "kFp8Dynamic128Sym"),
+    ],
+)
+def test_aiter_experts_decline_router_weight_on_input(
+    monkeypatch: pytest.MonkeyPatch,
+    experts_name: str,
+    weight_key: str,
+    activation_key: str | None,
+):
+    """Experts that cannot apply the router weight to the input (Llama-4) must
+    be rejected by the oracle, so it falls back instead of asserting."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe import modular_kernel as mk
+    from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
+    from vllm.model_executor.layers.quantization.utils import quant_utils
+
+    _fake_rocm_arch(monkeypatch, "gfx942")
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    monkeypatch.setattr(rocm_aiter_ops, "_FMOE_ENABLED", True)
+    experts = getattr(rocm_aiter_moe, experts_name)
+    keys = [
+        getattr(quant_utils, k) if k else None for k in (weight_key, activation_key)
+    ]
+    moe_config = make_dummy_moe_config(num_experts=16, hidden_dim=5120)
+
+    def is_supported() -> tuple[bool, str | None]:
+        return experts.is_supported_config(
+            experts, moe_config, *keys, mk.FusedMoEActivationFormat.Standard
+        )
+
+    assert is_supported() == (True, None)
+    moe_config.apply_router_weight_on_input = True
+    reason = "kernel does not support apply_router_weight_on_input"
+    assert is_supported() == (False, reason)
+
+
+@pytest.mark.parametrize(
     ("backend", "arch", "activation"),
     [
         ("AITER_MXFP4_BF16", "gfx950", "SWIGLUOAI"),
