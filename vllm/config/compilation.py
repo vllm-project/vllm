@@ -775,9 +775,6 @@ class CompilationConfig:
     back to envs.VLLM_USE_BREAKABLE_CUDAGRAPH so standalone CompilationConfig
     users keep working. Stored per-config (and pickled to workers) rather than
     written back to os.environ."""
-    _use_breakable_cudagraph_requested: bool | None = Field(default=None, repr=False)
-    """The value set at construction, kept through the resolutions of the
-    configs derived from this one."""
     cudagraph_num_of_warmups: int = 0
     """Number of warmup runs for cudagraph.
     It means the first several runs will be treated as warmup runs.
@@ -998,8 +995,6 @@ class CompilationConfig:
             "disabled_custom_ops",
             "static_forward_context",
             "cudagraph_copy_inputs",
-            # use_breakable_cudagraph itself is hashed.
-            "_use_breakable_cudagraph_requested",
         }
 
         if self.mode == CompilationMode.NONE and not self.compile_mm_encoder:
@@ -1099,7 +1094,6 @@ class CompilationConfig:
         return handler(value)
 
     def __post_init__(self) -> None:
-        self._use_breakable_cudagraph_requested = self.use_breakable_cudagraph
         if self.cudagraph_copy_inputs:
             logger.warning_once(
                 "`cudagraph_copy_inputs` is deprecated, has no effect and will be "
