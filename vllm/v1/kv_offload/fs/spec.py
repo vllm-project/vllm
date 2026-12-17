@@ -9,7 +9,9 @@ from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    KVCacheAccess,
     OffloadingManager,
+    OffloadingParent,
     OffloadingSpec,
     OffloadingWorker,
 )
@@ -35,6 +37,11 @@ class FSOffloadingSpec(OffloadingSpec):
             | worker_cls.extra_config_keys
         )
 
+    @classmethod
+    @override
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        return FSWorkerFactory.kv_cache_access(extra_config)
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         # Fail at startup, on the scheduler too, if the backend is unknown.
@@ -59,7 +66,9 @@ class FSOffloadingSpec(OffloadingSpec):
         self._worker: OffloadingWorker | None = None
 
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         if self._manager is None:
             self._manager = FSOffloadingManager(
                 file_mapper=self.file_mapper,

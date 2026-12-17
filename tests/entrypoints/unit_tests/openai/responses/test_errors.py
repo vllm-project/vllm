@@ -6,9 +6,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import vllm.envs as envs
 from vllm.entrypoints.generate.base.serving import GenerateBaseServing
-from vllm.envs import disable_envs_cache
+from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.openai.models.serving import (
+    OpenAIModelRegistry,
+    OpenAIServingModels,
+)
 from vllm.exceptions import GenerationError
 
 
@@ -65,33 +68,26 @@ async def test_convert_generation_error_to_streaming_response():
     assert "InternalServerError" in error_json
 
 
-def test_is_model_supported_skip_name_validation_env(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When VLLM_SKIP_MODEL_NAME_VALIDATION is set, accept any model id."""
-    disable_envs_cache()
-    monkeypatch.delenv("VLLM_SKIP_MODEL_NAME_VALIDATION", raising=False)
-
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize(
+    "models_cls", [OpenAIServingModels, OpenAIModelRegistry], ids=["serve", "render"]
+)
+def test_is_model_supported_skip_model_name_validation(models_cls, skip: bool) -> None:
+    """With --skip-model-name-validation, accept any model id."""
     mock_engine = MagicMock()
     mock_engine.model_config = MagicMock()
     mock_engine.model_config.max_model_len = 100
-    mock_models = MagicMock()
-    mock_models.is_base_model.return_value = False
+    models = models_cls(
+        mock_engine if models_cls is OpenAIServingModels else mock_engine.model_config,
+        [BaseModelPath(name="served", model_path="served")],
+        skip_model_name_validation=skip,
+    )
 
     serving = GenerateBaseServing(
         engine_client=mock_engine,
-        models=mock_models,
+        models=models,
         request_logger=None,
     )
 
-    assert serving._is_model_supported("not-a-registered-model") is False
-
-    monkeypatch.setenv("VLLM_SKIP_MODEL_NAME_VALIDATION", "1")
-    disable_envs_cache()
-    assert envs.VLLM_SKIP_MODEL_NAME_VALIDATION is True
-    assert serving._is_model_supported("not-a-registered-model") is True
-
-    monkeypatch.setenv("VLLM_SKIP_MODEL_NAME_VALIDATION", "true")
-    disable_envs_cache()
-    assert envs.VLLM_SKIP_MODEL_NAME_VALIDATION is True
-    assert serving._is_model_supported("another-alias") is True
+    assert serving._is_model_supported("served") is True
+    assert serving._is_model_supported("not-a-registered-model") is skip
