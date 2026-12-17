@@ -952,24 +952,55 @@ class PPMissingLayer(torch.nn.Identity):
         super().__init__()
 
     def forward(self, *args, **kwargs):
-        """Return the first arg from args or the first value from kwargs."""
-        return args[0] if args else next(iter(kwargs.values()))
+        """Return the first input that is not `None`."""
+        return next((x for x in (*args, *kwargs.values()) if x is not None), None)
 
 
 def spec_decode_needs_target_embed(vllm_config: VllmConfig) -> bool:
     """Whether the last PP rank needs the target input embedding, for a
     hidden-state drafter that may reuse it (see `maybe_share_target_embed`)."""
     from vllm.distributed.parallel_state import get_pp_group
+    from vllm.model_executor.model_loader.utils import get_model_cls
 
     speculative_config = vllm_config.speculative_config
-    if (
-        speculative_config is None
-        or not speculative_config.uses_target_hidden_states
-        or not speculative_config.draft_model_config.may_use_target_embed
-    ):
+    if speculative_config is None or not speculative_config.uses_target_hidden_states:
         return False
     pp = get_pp_group()
-    return pp.world_size > 1 and pp.is_last_rank
+    if pp.world_size == 1 or not pp.is_last_rank:
+        return False
+    draft_cls = get_model_cls(speculative_config.draft_model_config)
+    return not getattr(draft_cls, "has_own_embed_tokens", False)
+
+
+def build_target_embed_for_drafter(
+    model: nn.Module, vllm_config: VllmConfig, prefix: str = ""
+) -> None:
+    """Build the input embedding a model left out on this PP stage, if the
+    drafter on it may reuse it (see `spec_decode_needs_target_embed`).
+
+    Runs before weight loading, so the model's `load_weights` fills it.
+    """
+    if not spec_decode_needs_target_embed(vllm_config):
+        return
+    language_model = (
+        model.get_language_model() if hasattr(model, "get_language_model") else model
+    )
+    inner = getattr(language_model, "model", None)
+    missing = getattr(inner, "embed_tokens", None) or getattr(inner, "embedding", None)
+    if not isinstance(missing, PPMissingLayer):
+        return
+    path = next(name for name, module in model.named_modules() if module is missing)
+    parent, _, name = path.rpartition(".")
+    model_config = vllm_config.model_config
+    model.get_submodule(parent).register_module(
+        name,
+        VocabParallelEmbedding(
+            model_config.get_vocab_size(),
+            model_config.get_hidden_size(),
+            quant_config=vllm_config.quant_config,
+            prefix=maybe_prefix(prefix, path),
+        ),
+    )
 
 
 def make_layers(
@@ -1124,8 +1155,12 @@ def make_empty_intermediate_tensors_factory(
     keys: list[str],
     hidden_size: int,
     buffers: Mapping[str, torch.Tensor] | None = None,
+    sequence_parallel: bool = False,
 ):
-    """`buffers` are token-major cross-layer state sent along with `keys`."""
+    """`buffers` are token-major cross-layer state sent along with `keys`.
+    `sequence_parallel` shards `keys` across tensor-parallel ranks, each holding
+    `cdiv(batch_size, tp_size)` rows; `PPHandler` reads the layout from the row
+    counts."""
     buffers = buffers or {}
 
     def make_empty_intermediate_tensors(
@@ -1133,9 +1168,12 @@ def make_empty_intermediate_tensors_factory(
         dtype: torch.dtype,
         device: torch.device,
     ) -> IntermediateTensors:
+        rows = batch_size
+        if sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         return IntermediateTensors(
             {
-                key: torch.zeros((batch_size, hidden_size), dtype=dtype, device=device)
+                key: torch.zeros((rows, hidden_size), dtype=dtype, device=device)
                 for key in keys
             }
             | {
