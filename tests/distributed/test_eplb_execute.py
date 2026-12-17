@@ -525,6 +525,7 @@ def _test_async_transfer_layer_without_mtp_worker(
     vllm_config = VllmConfig()
     vllm_config.parallel_config.tensor_parallel_size = world_size
     vllm_config.parallel_config.enable_eplb = True
+    vllm_config.parallel_config.eplb_config.communicator = eplb_communicator
 
     with (
         set_current_vllm_config(vllm_config),
