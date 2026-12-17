@@ -29,6 +29,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQABackend,
 )
 from vllm.models.mistral.mistral_large5.quant_config import MistralLarge5QuantConfig
+from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.mistral import (
     adapt_config_dict,
     get_mistral_large_5_mtp_config,
@@ -614,7 +615,7 @@ def test_ml5_cake_gdp_gating_on_decay_lower_bound(
     monkeypatch.setattr(gdp, "_HAS_CAKE_GDP", True)
     monkeypatch.setattr(gdp, "_CAKE_HAS_DECAY_LOWER_BOUND", cake_has_lower_bound)
     monkeypatch.setattr(gdp, "current_platform", SimpleNamespace(is_cuda=lambda: True))
-    monkeypatch.setattr(gdp, "is_cake_gdp_supported", lambda *args: True)
+    monkeypatch.setattr(gdp, "is_cake_gdp_supported", lambda *args: True, raising=False)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     layer = SimpleNamespace(
         get_state_dtype=lambda: (torch.bfloat16, torch.float32),
@@ -1053,7 +1054,7 @@ def test_prepare_ml5_weights_pairs_weights_with_scales():
         dict(prepare_ml5_weights(root, packed, stream[:1], lambda n: n))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
 @pytest.mark.parametrize(
     ("capability", "backend"),
     [((9, 0), "HUMMING"), ((10, 3), "FLASHINFER_CUTEDSL_MXFP4_MXFP8")],
@@ -1066,7 +1067,6 @@ def test_ml5_mxfp4_experts_backend(
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         select_deepseek_v4_mxfp4_moe_backend,
     )
-    from vllm.platforms import current_platform
     from vllm.platforms.interface import DeviceCapability
 
     monkeypatch.setattr(

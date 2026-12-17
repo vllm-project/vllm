@@ -48,7 +48,6 @@ def _conv(
     BLOCK_C: tl.constexpr,
     IS_SPEC: tl.constexpr,
     LAUNCH_PDL: tl.constexpr,
-    CAST_W_BEFORE_WAIT: tl.constexpr,
 ) -> None:
     c = block * BLOCK_C + tl.arange(0, BLOCK_C)
     m = c < DIM
@@ -56,11 +55,6 @@ def _conv(
     wt = tl.load(
         conv_weight_ptr + c[:, None] * 4 + tl.arange(0, 4)[None, :], m[:, None], 0.0
     )
-    # FP32 products: the GEMV kernel casts the filter here, before `gdc_wait`, off the
-    # critical path. This measured slower in the GEMM kernel, whose registers are
-    # capped (`_GEMM_MAX_REGISTERS`): it casts at the multiply instead.
-    if CAST_W_BEFORE_WAIT:
-        wt = wt.to(tl.float32)
     w02, w13 = tl.split(tl.reshape(wt, (BLOCK_C, 2, 2)))
     w0, w2 = tl.split(w02)
     w1, w3 = tl.split(w13)
@@ -87,13 +81,13 @@ def _conv(
             xp = x_ptr + (q_start + t) * stride_x_tok + c
             xv = tl.load(xp, m, 0.0)
             tl.store(base + (2 + t) * stride_cs_tok, xv, m)
-            # FP32 products and accumulation order match
-            # `_causal_conv1d_update_kernel` bitwise.
+            # Products and accumulation order match `_causal_conv1d_update_kernel`
+            # bitwise.
             acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-            acc += s0.to(tl.float32) * w0.to(tl.float32)
-            acc += s1.to(tl.float32) * w1.to(tl.float32)
-            acc += s2.to(tl.float32) * w2.to(tl.float32)
-            acc += xv.to(tl.float32) * w3.to(tl.float32)
+            acc += s0 * w0
+            acc += s1 * w1
+            acc += s2 * w2
+            acc += xv * w3
             acc = acc / (1 + tl.exp(-acc))
             tl.store(xp, acc, m)
             s0, s1, s2 = s1, s2, xv.to(s0.dtype)
@@ -160,7 +154,6 @@ def _gdn_decode_prep_gemv_kernel(
             BLOCK_C,
             IS_SPEC,
             LAUNCH_PDL,
-            CAST_W_BEFORE_WAIT=True,
         )
         return
     # `hidden_states` feeds `wqkv_gate`, which waits on the preceding norm via
@@ -246,7 +239,6 @@ def _gdn_decode_prep_gemm_kernel(
             BLOCK_C,
             IS_SPEC,
             LAUNCH_PDL,
-            CAST_W_BEFORE_WAIT=False,
         )
         return
     num_rows: tl.constexpr = HEADS * (1 + UPDATES)
