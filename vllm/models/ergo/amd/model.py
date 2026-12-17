@@ -40,7 +40,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset, dbo_enable
 
 from ..configs import ErgoConfig
 from .akr_glue import (
-    MAX_ROWS,
+    BOUNDARY_MAX_ROWS,
     ROUTES,
     check_package,
     prepared,
@@ -51,6 +51,7 @@ from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
+from .ops.moe import ROUTES as moe_routes
 from .ops.norm import AllReduceBoundary, residual_norm
 
 logger = init_logger(__name__)
@@ -77,6 +78,8 @@ def sequence_parallel_supported(vllm_config: VllmConfig) -> bool:
         and pc.prefill_context_parallel_size == 1
         and pc.decode_context_parallel_size == 1
         and not pc.use_sequence_parallel_moe
+        # QuickReduce only implements all-reduce.
+        and envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION == "NONE"
     )
 
 
@@ -102,12 +105,10 @@ def ulysses_prefill_enabled(vllm_config: VllmConfig) -> bool:
 
 class StepSharding(NamedTuple):
     """How one step runs: `sharded` splits the residual stream by token across
-    the TP ranks; `fused_ep` and `ulysses` pick a sharded step's MoE and
-    attention paths."""
+    the TP ranks; `fused_ep` runs a sharded step's MoE as fused EP."""
 
     sharded: bool = False
     fused_ep: bool = False
-    ulysses: bool = False
 
 
 NOT_SHARDED = StepSharding()
@@ -118,9 +119,9 @@ class ErgoShardingPlan:
     features serve them.
 
     A step shards when a feature serves it (fused-EP MoE from `fused_ep_min`
-    tokens, Ulysses attention from `ulysses_min`) or, when none does, from
-    `sp_alone_min` tokens. `VLLM_RESIDUAL_SP_MIN_TOKENS`, when set, is a floor
-    for every minimum and replaces `sp_alone_min`; 0 never shards.
+    tokens) or, when none does, from `sp_alone_min` tokens: above the rows the
+    fused all-reduce boundaries serve. A set `VLLM_RESIDUAL_SP_MIN_TOKENS`
+    replaces `sp_alone_min` and floors the feature minimums; 0 never shards.
     """
 
     def __init__(self, vllm_config: VllmConfig) -> None:
@@ -132,10 +133,6 @@ class ErgoShardingPlan:
             else None
         )
         self.fused_ep_min = self._fused_ep_min(vllm_config)
-        # A sharded attention feature sets this before the model is loaded and
-        # branches on `StepSharding.ulysses`; unset, it would only run on steps
-        # that shard for other reasons.
-        self.ulysses_min: int | None = None
         self.sp_alone_min = SP_ALONE_MIN_TOKENS
 
     def _fused_ep_min(self, vllm_config: VllmConfig) -> int | None:
@@ -145,12 +142,12 @@ class ErgoShardingPlan:
         if not self.supported:
             reason = (
                 "it needs the token-sharded stream (TP > 1 with expert "
-                "parallelism, VLLM_RESIDUAL_SP_MIN_TOKENS != 0, DP / PP / "
-                "context parallel 1)"
+                "parallelism, VLLM_RESIDUAL_SP_MIN_TOKENS > 0, no QuickReduce "
+                "quantization, DP / PP / context parallel 1)"
             )
         elif vllm_config.parallel_config.enable_eplb:
             reason = "unsupported with EPLB"
-        elif not ROUTES.on("moe_fused_ep"):
+        elif not moe_routes.on("moe_fused_ep"):
             reason = "the moe_fused_ep route is disabled"
         else:
             return FUSED_EP_MIN_TOKENS
@@ -166,7 +163,7 @@ class ErgoShardingPlan:
         if self.supported:
             logger.warning("Ergo sequence parallelism disabled: %s.", reason)
         self.supported = False
-        self.fused_ep_min = self.ulysses_min = None
+        self.fused_ep_min = None
 
     def for_step(self, num_tokens: int) -> StepSharding:
         if not self.supported:
@@ -176,9 +173,9 @@ class ErgoShardingPlan:
         def runs(minimum: int | None) -> bool:
             return minimum is not None and num_tokens >= max(minimum, floor)
 
-        fused_ep, ulysses = runs(self.fused_ep_min), runs(self.ulysses_min)
+        fused_ep = runs(self.fused_ep_min)
         alone = self.sp_alone_min if self.floor is None else self.floor
-        return StepSharding(fused_ep or ulysses or runs(alone), fused_ep, ulysses)
+        return StepSharding(fused_ep or runs(alone), fused_ep)
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -428,8 +425,11 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             for boundary in (layer.attn_boundary, layer.ffn_boundary):
                 if boundary is not None and ROUTES.on(boundary.route):
                     boundary.comms = comms
-        # Steps the boundaries serve stay unsharded unless a feature serves them.
-        self.plan.sp_alone_min = MAX_ROWS + 1
+        # The steps the boundaries serve stay unsharded unless a feature serves
+        # them.
+        self.plan.sp_alone_min = max(
+            SP_ALONE_MIN_TOKENS, BOUNDARY_MAX_ROWS.get(self.plan.tp, 0) + 1
+        )
         self._warm_up_boundaries(layers[-1])
 
     @torch.inference_mode()
