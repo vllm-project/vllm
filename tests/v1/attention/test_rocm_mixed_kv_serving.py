@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from typing import cast
 
 import torch
 
@@ -21,17 +22,13 @@ def _new_request_step(
     req_id: str, blocks: list[int], allocated: list[int], start: int, count: int
 ) -> SchedulerOutput:
     output = SchedulerOutput.make_empty()
+    # Exercise the worker's block-ID view independently of its wire encoding.
     output.scheduled_new_reqs.append(
-        NewRequestData(
-            req_id=req_id,
-            prompt_token_ids=None,
-            mm_features=[],
-            sampling_params=None,
-            pooling_params=None,
-            block_ids=([6], blocks),
-            num_computed_tokens=start,
-            lora_request=None,
-            prefill_token_ids=[],
+        cast(
+            NewRequestData,
+            SimpleNamespace(
+                req_id=req_id, block_ids=([6], blocks), num_computed_tokens=start
+            ),
         )
     )
     output.num_scheduled_tokens[req_id] = count
@@ -41,7 +38,7 @@ def _new_request_step(
 
 
 def test_worker_reuses_native_slot_only_for_eligible_generation():
-    """Follow the actual scheduler output across prefix hits and COW pages."""
+    """Follow native-slot ownership across prefix hits and COW pages."""
     attention = AttentionConfig(rocm_mixed_kv={"native_slots": 1, "recent_tokens": 16})
     config = SimpleNamespace(attention_config=attention)
     packed = AttentionSpec(
