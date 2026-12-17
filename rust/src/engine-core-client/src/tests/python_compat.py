@@ -545,6 +545,20 @@ class PrefixHashConfig:
     num_lookahead_tokens: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class KVConnectorInfo:
+    name: str
+    self_describing_kv_events: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class KVHintSource:
+    source_control_endpoint: str
+    capabilities: list[str] = field(default_factory=list)
+    capacity_tokens: int | None = None
+    process_local_inventory: bool | None = None
+
+
 @dataclass(slots=True)
 class EngineCoreReadyResponse:
     max_model_len: int
@@ -584,6 +598,8 @@ class EngineCoreReadyResponse:
     device_type: str | None = None
     kv_connectors: list[str] = field(default_factory=list)
     kv_cache_metrics: bool = False
+    kv_connector_info: list[KVConnectorInfo] = field(default_factory=list)
+    kv_hint_sources: list[KVHintSource] = field(default_factory=list)
 
 
 ready_response = EngineCoreReadyResponse(
@@ -641,6 +657,18 @@ ready_response = EngineCoreReadyResponse(
     device_type="cpu",
     kv_connectors=["NixlConnector", "OffloadingConnector"],
     kv_cache_metrics=True,
+    kv_connector_info=[
+        KVConnectorInfo("NixlConnector"),
+        KVConnectorInfo("OffloadingConnector", self_describing_kv_events=True),
+    ],
+    kv_hint_sources=[
+        KVHintSource(
+            "tcp://worker-0:7001",
+            ["router_hint"],
+            capacity_tokens=4096,
+            process_local_inventory=False,
+        )
+    ],
 )
 
 nixl_stats = {

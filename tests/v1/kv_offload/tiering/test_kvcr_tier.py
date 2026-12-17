@@ -28,6 +28,7 @@ from kvcr.types import (
     QueryStatus,
 )
 
+from vllm.config.kv_transfer import KVHintSource
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
@@ -224,6 +225,8 @@ def _make_tier(
     control_ports: list[int] | None = None,
     data_parallel_rank_local: int | None = None,
     backpressure: dict[str, Any] | None = None,
+    tokens_per_block: tuple[int, ...] = (16,),
+    blocks_per_chunk: int = 1,
 ) -> KVCRSecondaryTierManager:
     def make_control(_bind_host, bind_port, advertise_host):
         return _StubControlChannel(f"tcp://{advertise_host}:{int(bind_port)}")
@@ -271,6 +274,8 @@ def _make_tier(
                 enable_kv_cache_events=enable_kv_cache_events,
                 self_describing_kv_events=self_describing_kv_events,
             ),
+            tokens_per_block=tokens_per_block,
+            blocks_per_chunk=blocks_per_chunk,
         ),
         parent_ctx=_parent_ctx(
             primary_kv_view
@@ -342,6 +347,14 @@ def test_kvcr_tier_configures_service_for_local_dp_rank(monkeypatch):
 
     assert kvcr.framework_control is not None
     assert kvcr.framework_control.endpoint == "tcp://127.0.0.1:7002"
+    assert tier.kv_hint_sources() == [
+        KVHintSource(
+            "tcp://127.0.0.1:7002",
+            ["router_hint"],
+            capacity_tokens=None,
+            process_local_inventory=False,
+        )
+    ]
     assert kvcr.guard_config == KVCRGuardConfig(
         kvcr_service_socket_path="/tmp/kvcr.sock",
         guard_index=1,
@@ -354,6 +367,40 @@ def test_kvcr_tier_configures_service_for_local_dp_rank(monkeypatch):
     assert (region.size, region.stride or region.size, region.count) == (16, 16, 4)
     assert (region.label, region.mem_type, region.device_Id) == ("", "DRAM", 0)
     assert kvcr.backend_configs.local_dram is None
+
+
+@pytest.mark.parametrize(
+    ("secondary_g2_slots", "tokens_per_block", "capacity_tokens"),
+    [
+        # 3 slots of 2-block chunks of 16 tokens.
+        (3, (16,), 3 * 2 * 16),
+        (3, (16, 16), 3 * 2 * 16),
+        # No local pool.
+        (0, (16,), None),
+        # Groups disagree on tokens per chunk.
+        (3, (16, 32), None),
+    ],
+)
+def test_kvcr_tier_reports_its_process_local_capacity(
+    monkeypatch, secondary_g2_slots, tokens_per_block, capacity_tokens
+):
+    """Report the local pool's capacity in tokens, owned by the engine."""
+    tier = _make_tier(
+        monkeypatch,
+        RecordingKVCR(),
+        secondary_g2_slots=secondary_g2_slots,
+        tokens_per_block=tokens_per_block,
+        blocks_per_chunk=2,
+    )
+
+    assert tier.kv_hint_sources() == [
+        KVHintSource(
+            "tcp://127.0.0.1:7777",
+            ["router_hint"],
+            capacity_tokens=capacity_tokens,
+            process_local_inventory=True,
+        )
+    ]
 
 
 def test_kvcr_tier_converts_g3_paths(monkeypatch, tmp_path):

@@ -70,6 +70,29 @@ message ServerInfo {
   optional uint64 effective_attention_block_size = 14;
   // Tokens after each block that its hash also covers; absent if engines don't hash or disagree.
   optional uint32 num_hash_lookahead_tokens = 15;
+  // KV connectors; a MultiConnector's children in its place.
+  repeated KvConnectorInfo kv_connectors = 16;
+  // Control endpoints on which KV connectors accept KV-aware router requests.
+  repeated KvHintSource kv_hint_sources = 17;
+}
+
+message KvConnectorInfo {
+  // Connector class name, e.g. "OffloadingConnector".
+  string name = 1;
+  // The connector's self_describing_kv_events setting while KV events are enabled; absent if it has none.
+  optional bool self_describing_kv_events = 2;
+}
+
+message KvHintSource {
+  uint32 data_parallel_rank = 1;
+  // tcp://host:port that peers and routers use to reach this source.
+  string source_control_endpoint = 2;
+  // Requests the endpoint accepts, e.g. "router_hint".
+  repeated string capabilities = 3;
+  // Tokens the source's tier can hold for this rank; absent when unknown.
+  optional uint64 capacity_tokens = 4;
+  // Whether the source's blocks die with the engine process; absent when unknown.
+  optional bool process_local_inventory = 5;
 }
 
 message RlCapabilities {

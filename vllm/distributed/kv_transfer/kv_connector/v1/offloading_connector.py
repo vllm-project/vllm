@@ -7,6 +7,7 @@ from typing import Any
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.kv_transfer import KVConnectorInfo, KVHintSource
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorBase_V1,
@@ -88,6 +89,22 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         # Loads wait for the compute stream before writing to the device.
         return False
 
+    def kv_connector_info(self) -> list[KVConnectorInfo]:
+        events = self._kv_events_config
+        return [
+            KVConnectorInfo(
+                type(self).__name__,
+                events.self_describing_kv_events
+                if events.enable_kv_cache_events
+                else None,
+            )
+        ]
+
+    def kv_hint_sources(self) -> list[KVHintSource]:
+        if self.connector_scheduler is None:
+            return []
+        return self.connector_scheduler.manager.kv_hint_sources()
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -100,6 +117,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         self._canonical_layout = offloading_config.canonical_layout
         validate_extra_config(offloading_config)
         spec = OffloadingSpecFactory.create_spec(offloading_config)
+        self._kv_events_config = spec.kv_events_config
 
         self.connector_scheduler: OffloadingConnectorScheduler | None = None
         self.connector_worker: OffloadingConnectorWorker | None = None

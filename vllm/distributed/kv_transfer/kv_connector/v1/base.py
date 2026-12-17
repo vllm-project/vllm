@@ -48,7 +48,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
-from vllm.config.kv_transfer import KVCacheAccess
+from vllm.config.kv_transfer import KVCacheAccess, KVConnectorInfo, KVHintSource
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -247,6 +247,15 @@ class KVConnectorBase_V1(ABC):
         be backed by a single physical allocation. Defaults to `IN_PROCESS`.
         """
         return KVCacheAccess.IN_PROCESS
+
+    def kv_connector_info(self) -> list[KVConnectorInfo]:
+        """This connector as reported to frontends without a VllmConfig."""
+        return [KVConnectorInfo(type(self).__name__)]
+
+    def kv_hint_sources(self) -> list[KVHintSource]:
+        """Control endpoints on which the scheduler-side connector accepts
+        requests from a KV-aware router."""
+        return []
 
     @property
     def requires_kv_delivery(self) -> bool:

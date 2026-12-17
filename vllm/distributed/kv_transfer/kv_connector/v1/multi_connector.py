@@ -10,7 +10,12 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
+from vllm.config.kv_transfer import (
+    KVCacheAccess,
+    KVConnectorInfo,
+    KVHintSource,
+    KVTransferConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -323,6 +328,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def requires_kv_delivery(self) -> bool:
         return any(c.requires_kv_delivery for c in self._connectors)
+
+    def kv_connector_info(self) -> list[KVConnectorInfo]:
+        return [info for c in self._connectors for info in c.kv_connector_info()]
+
+    def kv_hint_sources(self) -> list[KVHintSource]:
+        return [source for c in self._connectors for source in c.kv_hint_sources()]
 
     @property
     def has_unordered_loads(self) -> bool:

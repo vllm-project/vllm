@@ -21,6 +21,8 @@ from tests.v1.kv_connector.unit.utils import (
     make_stage_configs,
 )
 from vllm.config import AuxOutputConfig, KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config.kv_events import KVEventsConfig
+from vllm.config.kv_transfer import KVConnectorInfo
 from vllm.distributed.aux_output_connector.connector import retained_objects
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
@@ -1462,6 +1464,36 @@ def _create_connector_spec(**extra_config: Any) -> OffloadingSpec:
     )
     assert connector.connector_worker is not None
     return connector.connector_worker.spec
+
+
+@pytest.mark.parametrize(
+    ("enable_events", "self_describing", "reported"),
+    [
+        (False, True, None),
+        (True, False, False),
+        (True, True, True),
+    ],
+)
+def test_connector_info_reports_self_describing_kv_events(
+    enable_events: bool, self_describing: bool, reported: bool | None
+):
+    config = create_vllm_config(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "self_describing_kv_events": self_describing,
+        },
+    )
+    config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=enable_events, publisher="null"
+    )
+    connector = OffloadingConnector(
+        config, KVConnectorRole.WORKER, _make_kv_cache_config()
+    )
+    assert connector.kv_connector_info() == [
+        KVConnectorInfo("OffloadingConnector", self_describing_kv_events=reported)
+    ]
 
 
 @pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])

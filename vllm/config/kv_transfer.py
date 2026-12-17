@@ -3,7 +3,7 @@
 
 import enum
 import uuid
-from dataclasses import field
+from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
 from vllm.config.utils import CompileFactors, config
@@ -73,6 +73,35 @@ class KVCacheAccess(enum.IntFlag):
         """Whether each segment must be backed by one physical allocation."""
         exports = KVCacheAccess.EXPORTS_FD | KVCacheAccess.EXPORTS_FABRIC
         return bool(self & (KVCacheAccess.REGISTERS | exports))
+
+
+@dataclass(frozen=True, slots=True)
+class KVConnectorInfo:
+    """A KV connector as reported to frontends without a VllmConfig (the Rust
+    frontend); a MultiConnector reports each child in its place."""
+
+    name: str
+    self_describing_kv_events: bool | None = None
+    """The connector's `self_describing_kv_events` setting while KV cache events
+    are enabled: whether its stored blocks carry token ids and block size, which
+    consumers that index blocks by token content need. None when the connector
+    has no such setting or publishes no events."""
+
+
+@dataclass(frozen=True, slots=True)
+class KVHintSource:
+    """A control endpoint on which a KV connector accepts requests from a
+    KV-aware router, reported to frontends without a VllmConfig."""
+
+    source_control_endpoint: str
+    """`tcp://host:port` that peers and routers use to reach this source."""
+    capabilities: list[str] = field(default_factory=list)
+    """Requests the endpoint accepts, e.g. `"router_hint"`."""
+    capacity_tokens: int | None = None
+    """Tokens the source's tier can hold, or None when unknown."""
+    process_local_inventory: bool | None = None
+    """Whether the blocks the source serves die with the engine process, or None
+    when unknown."""
 
 
 def kv_buffer_device_default_factory() -> str:
