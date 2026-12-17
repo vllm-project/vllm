@@ -1280,36 +1280,51 @@ def _stable_topk_ids(scores: torch.Tensor, topk: int) -> torch.Tensor:
 
 
 def _merge_rocm_dcp_topk(
-    monkeypatch, local_logits, local_topks, row_starts, world, il, topk
+    monkeypatch, local_logits, local_topks, row_starts, world, il, topk, local_lens=None
 ):
-    """Run every rank's ROCm `_merge_dcp_topk_global` against one all-gather.
-    A first pass records what each rank sends."""
+    """Run every rank's ROCm `_merge_dcp_topk_global`, or with `local_lens` the
+    decode merge `_merge_dcp_decode_topk`, against one all-gather. A first pass
+    records what each rank sends."""
     import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as rocm_ops
+
+    gather_dim = 1 if local_lens is None else 0
 
     sent: list[torch.Tensor] = []
     gathered: list[torch.Tensor] = []
 
     class _Group:
         def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
-            assert dim == 1
+            assert dim == gather_dim
             if gathered:
                 return gathered[0].clone()
             sent.append(input_.clone())
-            return input_.repeat(1, world)
+            return torch.cat([input_] * world, dim=dim)
 
     def run() -> list[torch.Tensor]:
         monkeypatch.setattr(sparse_indexer, "get_dcp_group", _Group)
+        monkeypatch.setattr(rocm_ops, "get_dcp_group", _Group)
         merged = []
         for rank in range(world):
             indices = local_topks[rank].clone()
-            sparse_indexer._merge_dcp_topk_global(
-                local_logits[rank], indices, topk, rank, world, il, row_starts[rank]
-            )
+            if local_lens is None:
+                sparse_indexer._merge_dcp_topk_global(
+                    local_logits[rank], indices, topk, rank, world, il, row_starts[rank]
+                )
+            else:
+                rocm_ops._merge_dcp_decode_topk(
+                    local_logits[rank],
+                    local_lens[rank],
+                    indices,
+                    indices.shape[1],
+                    world,
+                    il,
+                )
             merged.append(indices)
         return merged
 
     run()
-    gathered.append(torch.cat(sent, dim=1))
+    gathered.append(torch.cat(sent, dim=gather_dim))
     return run()
 
 
@@ -1366,10 +1381,52 @@ def test_rocm_dcp_topk_merge_matches_global_topk(
             assert int((got >= 0).sum()) == len(expected)
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm indexer merge")
+@pytest.mark.parametrize("interleave", [1, 64])
+def test_rocm_dcp_decode_topk_merge_matches_global_topk(monkeypatch, interleave):
+    """3000 tokens exceed k only across the ranks, 9000 on every rank."""
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("AITER's indexer top-k runs on gfx950 only")
+    set_random_seed(0)
+    world, topk = 4, 2048
+    seq_lens = [3, 3000, 9000]
+    num_rows = len(seq_lens)
+    logits = torch.randint(-20, 20, (num_rows, max(seq_lens)), device="cuda").float()
+
+    local_logits, local_lens = [], []
+    for rank in range(world):
+        owned = [
+            [t for t in range(n) if (t // interleave) % world == rank] for n in seq_lens
+        ]
+        rank_logits = torch.full((num_rows, max(seq_lens)), 99.0, device="cuda")
+        for row, tokens in enumerate(owned):
+            rank_logits[row, : len(tokens)] = logits[row, tokens]
+        local_logits.append(rank_logits)
+        local_lens.append(
+            torch.tensor([len(o) for o in owned], dtype=torch.int32, device="cuda")
+        )
+    outputs = [
+        torch.empty(num_rows, topk, dtype=torch.int32, device="cuda")
+        for _ in range(world)
+    ]
+
+    merged = _merge_rocm_dcp_topk(
+        monkeypatch, local_logits, outputs, None, world, interleave, topk, local_lens
+    )
+    for row, n in enumerate(seq_lens):
+        expected = set(_stable_topk_ids(logits[row, :n], topk).tolist())
+        for rank_merged in merged:
+            got = rank_merged[row]
+            assert set(got[got >= 0].tolist()) == expected
+            assert int((got >= 0).sum()) == len(expected)
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")
 @pytest.mark.parametrize(
     "kv_dtype,num_heads",
-    [("bf16", 16), ("bf16", 64), ("bf16", 128), ("fp8", 128)],
+    [("bf16", 16), ("bf16", 64), ("bf16", 128), ("fp8", 64), ("fp8", 128)],
 )
 @pytest.mark.parametrize(("world", "interleave"), [(2, 16), (4, 1)])
 @torch.inference_mode()
@@ -1435,6 +1492,8 @@ def test_rocm_sparse_mla_dcp_shards_merge_to_full_attention(
     impl.topk_indices_buffer = topk_buf
     impl.dcp_world_size = world
     impl.pcp_dcp_kv_gather = False
+    impl.owns_indexer = True
+    impl.index_epoch = 1
 
     outs, lses = [], []
     for rank in range(world):
@@ -1537,6 +1596,77 @@ def test_rocm_sparse_mla_dcp_bf16_head_bucket(
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")
+@torch.inference_mode()
+def test_rocm_sparse_mla_dcp_fp8_64_heads_attend_in_row_groups(monkeypatch):
+    from vllm.platforms.rocm import on_gfx950
+    from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as backend
+
+    if not on_gfx950():
+        pytest.skip("64-head FP8 MLA kernels are gfx950-only")
+    calls = []
+    real_mla_decode_fwd_lse = backend.rocm_aiter_ops.mla_decode_fwd_lse
+
+    def mla_decode_fwd_lse(q, *args, **kwargs):
+        calls.append(tuple(q.shape[:2]))
+        return real_mla_decode_fwd_lse(q, *args, **kwargs)
+
+    monkeypatch.setattr(
+        backend.rocm_aiter_ops, "mla_decode_fwd_lse", mla_decode_fwd_lse
+    )
+
+    set_random_seed(0)
+    group = backend._QH64_LSE_ROWS_PER_CALL
+    n, heads, nope, d, slots = group + 3, 64, 512, 576, 4096
+    fp8 = current_platform.fp8_dtype()
+    kv = (torch.randn(slots, 1, d, device="cuda") * 0.5).to(fp8)
+    q = (torch.randn(n, heads, d, device="cuda") * 0.5).to(fp8)
+    kv_indptr = torch.zeros(n + 1, dtype=torch.int32, device="cuda")
+    torch.cumsum(torch.randint(1, 129, (n,), device="cuda"), 0, out=kv_indptr[1:])
+    kv_indices = torch.randint(
+        0, slots, (int(kv_indptr[-1]),), dtype=torch.int32, device="cuda"
+    )
+    impl = object.__new__(backend.ROCMAiterMLASparseImpl)
+    impl.num_heads = heads
+    impl.kv_lora_rank = nope
+    impl.kv_cache_dtype = "fp8"
+    impl.scale = d**-0.5
+    impl.sinks = None
+    metadata = SimpleNamespace(
+        attn_out_dtype=torch.bfloat16,
+        num_prefills=0,
+        num_decodes=n,
+        num_decode_tokens=n,
+        max_query_len=1,
+        qo_indptr=torch.arange(n + 1, dtype=torch.int32, device="cuda"),
+        paged_kv_last_page_len=torch.ones(n, dtype=torch.int32, device="cuda"),
+    )
+    one = torch.ones((), device="cuda")
+    out, lse = impl._forward_mla(
+        SimpleNamespace(_q_scale=one, _k_scale=one),
+        q,
+        kv,
+        metadata,
+        kv_indptr=kv_indptr,
+        kv_indices=kv_indices,
+        num_heads=heads,
+        need_lse=True,
+    )
+
+    assert calls == [(group, heads), (n - group, heads)]
+    assert lse is not None
+    for row in (0, group - 1, group, n - 1):
+        keys = kv[kv_indices[kv_indptr[row] : kv_indptr[row + 1]].long(), 0].float()
+        scores = q[row].float() @ keys.T * impl.scale
+        torch.testing.assert_close(lse[row], scores.logsumexp(-1), atol=2e-2, rtol=0)
+        torch.testing.assert_close(
+            out[row].float(),
+            scores.softmax(-1) @ keys[:, :nope],
+            atol=5e-2,
+            rtol=5e-2,
+        )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")
 @pytest.mark.parametrize(("world", "interleave"), [(2, 16), (4, 1)])
 @torch.inference_mode()
 def test_rocm_sparse_mla_pcp_dcp_mixed_batch_matches_full_attention(
@@ -1615,6 +1745,8 @@ def test_rocm_sparse_mla_pcp_dcp_mixed_batch_matches_full_attention(
     impl.topk_indices_buffer = topk_buf
     impl.dcp_world_size = world
     impl.pcp_dcp_kv_gather = True
+    impl.owns_indexer = True
+    impl.index_epoch = 1
     impl.pcp_dcp_workspace_specs = (
         ((chunk.shard_rows, d), torch.uint8),
         ((world * chunk.shard_rows, d), torch.uint8),

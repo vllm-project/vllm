@@ -23,11 +23,12 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 
 
-def _make_indexer_config(*, architecture: str, adaptive: bool):
+def _make_indexer_config(*, architecture: str, adaptive: bool, dcp: int = 1):
     return SimpleNamespace(
         model_config=SimpleNamespace(architectures=[architecture]),
         num_speculative_tokens=1,
         speculative_config=SimpleNamespace(enable_adaptive_verification=adaptive),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
     )
 
 
@@ -164,6 +165,17 @@ def test_rocm_adaptive_indexer_flattening_rejects_other_architectures(
         )
         == AttentionCGSupport.UNIFORM_BATCH
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("dcp", [1, 4])
+def test_rocm_mtp_indexer_flattens_under_dcp(monkeypatch: pytest.MonkeyPatch, dcp):
+    _mock_rocm_platform(monkeypatch)
+    config = _make_indexer_config(
+        architecture="GlmMoeDsaForCausalLM", adaptive=False, dcp=dcp
+    )
+
+    assert indexer._use_flattening(config) == (dcp > 1)
 
 
 @pytest.mark.cpu_test
