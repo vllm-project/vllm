@@ -1,21 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""NCCL-EP Groups and per-layer routing Handles for PyTorch tensors."""
+"""NCCL-EP Groups and shared routing Handles for PyTorch tensors."""
 
 from __future__ import annotations
 
 import ctypes
 import os
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import torch
 import torch.distributed as dist
 
 from vllm.distributed.utils import all_reduce_int
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
-    import torch
     from nccl.core import Communicator  # type: ignore[import-not-found]
     from nccl.ep import Group as NativeGroup  # type: ignore[import-not-found]
     from nccl.ep import Handle as NativeHandle  # type: ignore[import-not-found]
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
     from .pynccl import PyNcclCommunicator
 
 logger = init_logger(__name__)
+
+_GroupKey = tuple[str, str, int, int, int, int]
+_HandleKey = tuple[_GroupKey, int, int]
 
 
 @dataclass(frozen=True)
@@ -57,9 +61,9 @@ class NcclEPGroup:
 
 
 @dataclass(frozen=True)
-class NcclEPGroups:
-    prefill: NcclEPGroup
-    decode: NcclEPGroup | None = None
+class NcclEPHandles:
+    prefill: tuple[NcclEPHandle, ...]
+    decode: tuple[NcclEPHandle, ...] = ()
 
 
 class NcclEPHandle:
@@ -68,6 +72,7 @@ class NcclEPHandle:
     def __init__(self, group: NcclEPGroup, handle: NativeHandle) -> None:
         self.group = group
         self._handle = handle
+        self._device: torch.device | None = None
         self._routing: torch.Tensor | None = None  # unref: ignore[unused-attribute]
         # Keep the LL dispatch or combine descriptors alive until complete()
         # launches the receive phase.
@@ -75,6 +80,17 @@ class NcclEPHandle:
             object, ...
         ] = ()
         self._pending_stream: torch.cuda.Stream | None = None
+        self._done: torch.cuda.Event | None = None
+        self._done_stream: torch.cuda.Stream | None = None
+        self._in_flight = False
+
+    @property
+    def device(self) -> torch.device | None:
+        return self._device
+
+    @property
+    def in_flight(self) -> bool:
+        return self._in_flight
 
     def dispatch(
         self,
@@ -94,8 +110,14 @@ class NcclEPHandle:
         round_scales: bool,
         staged: bool,
         stream: torch.cuda.Stream,
+        capturing: bool = False,
     ) -> None:
         from nccl import ep as nccl_ep  # type: ignore[import-not-found]
+
+        if self._in_flight:
+            raise RuntimeError("NCCL EP dispatch has an unfinished invocation.")
+        if not capturing and self._done is not None and stream != self._done_stream:
+            stream.wait_event(self._done)
 
         tensor = nccl_ep.Tensor
         combine_applies_router_weights = self.group.combine_applies_router_weights
@@ -134,6 +156,7 @@ class NcclEPHandle:
             recipe = nccl_ep.DispatchQuantizationRecipe.FWD
         else:
             recipe = nccl_ep.DispatchQuantizationRecipe.NONE
+        self._device = tokens.device
         self._handle.update(
             tensor(routing), layout_info=handle_layout, stream=stream.cuda_stream
         )
@@ -150,6 +173,7 @@ class NcclEPHandle:
             ),
             stream=stream.cuda_stream,
         )
+        self._in_flight = True
         if staged:
             self._pending_descriptors = (inputs, outputs, dispatch_layout)
             self._pending_stream = stream
@@ -186,13 +210,26 @@ class NcclEPHandle:
             self._pending_stream = None
             self._pending_descriptors = ()
 
+    def complete_combine(self, stream: torch.cuda.Stream, *, capturing: bool) -> None:
+        self.complete()
+        if not capturing:
+            if self._done is None:
+                self._done = torch.cuda.Event()
+            self._done.record(stream)
+            self._done_stream = stream
+        self._in_flight = False
+
     def destroy(self) -> None:
         self._handle.destroy()
         self._routing = None
+        self._device = None
+        self._done = None
+        self._done_stream = None
+        self._in_flight = False
 
 
 class NcclEPGroupCache:
-    """Own the native Groups for one EP process group and their communicator."""
+    """Own the native Groups and routing Handles for one EP process group."""
 
     def __init__(
         self,
@@ -207,7 +244,8 @@ class NcclEPGroupCache:
         self._pynccl_comm = pynccl_comm
         self._comm: Communicator | None = None
         self._owns_comm = True
-        self._groups: dict[tuple[str, str, int, int, int, int], NcclEPGroup] = {}
+        self._groups: dict[_GroupKey, NcclEPGroup] = {}
+        self._handles: dict[_HandleKey, NcclEPHandle] = {}
 
     def _get_pynccl_comm_ptr(self) -> int | None:
         from nccl import core as nccl_core  # type: ignore[import-not-found]
@@ -262,7 +300,7 @@ class NcclEPGroupCache:
         num_experts: int,
         num_topk: int,
         token_bytes: int,
-    ) -> NcclEPGroup:
+    ) -> tuple[_GroupKey, NcclEPGroup]:
         """Look up one phase Group while the manager lock is held."""
         from nccl import ep as nccl_ep  # type: ignore[import-not-found]
 
@@ -307,7 +345,7 @@ class NcclEPGroupCache:
                 max_tokens_per_rank=max_tokens_per_rank,
                 recv_capacity=recv_capacity,
             )
-        return self._groups[key]
+        return key, self._groups[key]
 
     def get_or_create(
         self,
@@ -317,26 +355,78 @@ class NcclEPGroupCache:
         num_experts: int,
         num_topk: int,
         token_bytes: int,
-    ) -> NcclEPGroups:
-        """Look up both phase Groups in collective creation order."""
+        num_ubatches: int = 1,
+    ) -> NcclEPHandles:
+        """Look up shared phase Groups and Handles in collective order."""
         if num_experts <= 0 or num_experts % self._world_size:
             raise ValueError(
                 f"NCCL-EP requires a positive number of experts split evenly over "
                 f"{self._world_size} EP ranks, got {num_experts}."
             )
+        if num_topk <= 0:
+            raise ValueError("NCCL-EP requires a positive top-k count.")
         if token_bytes <= 0 or token_bytes % 16:
             raise ValueError("NCCL-EP requires token bytes to be a multiple of 16.")
+        if num_ubatches <= 0:
+            raise ValueError("NCCL-EP requires a positive microbatch count.")
+        if decode is not None:
+            prefill_cap = prefill.max_tokens_per_rank
+            decode_cap = decode.max_tokens_per_rank
+            assert isinstance(prefill_cap, int) and isinstance(decode_cap, int)
+            if not (0 < decode_cap < prefill_cap):
+                raise ValueError(
+                    "NCCL-EP decode Group requires a positive per-rank capacity "
+                    "smaller than the prefill capacity."
+                )
 
-        return NcclEPGroups(
-            prefill=self._get_or_create_group(
-                prefill, num_experts, num_topk, token_bytes
-            ),
-            decode=self._get_or_create_group(decode, num_experts, num_topk, token_bytes)
+        prefill_entry = self._get_or_create_group(
+            prefill, num_experts, num_topk, token_bytes
+        )
+        decode_entry = (
+            self._get_or_create_group(decode, num_experts, num_topk, token_bytes)
             if decode is not None
-            else None,
+            else None
         )
 
+        # Handle creation may grow group buffers referenced by CUDA graphs.
+        # Reuse handles per (Group, num_topk, ubatch) across layers and reloads.
+        created: dict[_HandleKey, NcclEPHandle] = {}
+        with ExitStack() as cleanup:
+
+            def get_phase_handles(
+                group_key: _GroupKey, group: NcclEPGroup
+            ) -> tuple[NcclEPHandle, ...]:
+                handles = []
+                for ubatch_id in range(num_ubatches):
+                    handle_key = (group_key, num_topk, ubatch_id)
+                    handle = self._handles.get(handle_key) or created.get(handle_key)
+                    if handle is None:
+                        handle = group.init_handle(num_topk)
+                        cleanup.callback(handle.destroy)
+                        created[handle_key] = handle
+                    handles.append(handle)
+                return tuple(handles)
+
+            prefill_handles = get_phase_handles(*prefill_entry)
+            decode_handles = (
+                get_phase_handles(*decode_entry) if decode_entry is not None else ()
+            )
+            self._handles.update(created)
+            cleanup.pop_all()
+
+        return NcclEPHandles(prefill=prefill_handles, decode=decode_handles)
+
     def destroy(self) -> None:
+        handles = tuple(self._handles.values())
+        for handle in reversed(handles):
+            handle.complete()
+        devices = {handle.device for handle in handles if handle.device is not None}
+        for device in devices:
+            # Graph replay can enqueue work without entering the adapter.
+            torch.accelerator.synchronize(device)
+        for handle in reversed(handles):
+            handle.destroy()
+        self._handles.clear()
         for group in reversed(self._groups.values()):
             group.native_group.destroy()
         self._groups.clear()

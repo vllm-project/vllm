@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
 import threading
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from flashinfer.fused_moe import QuantFormat
     from flashinfer.moe_ep import NVLinkOneSidedAlltoAll, NVLinkTwoSidedAlltoAll
 
-    from .nccl_ep import NcclEPGroups
+    from .nccl_ep import NcclEPHandles
     from .pynccl import PyNcclCommunicator
 
 
@@ -1325,7 +1325,7 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
 
 
 class NcclEPAll2AllManager(All2AllManagerBase):
-    """Share native NCCL-EP groups across MoE layers."""
+    """Share native NCCL-EP groups and routing handles across MoE layers."""
 
     def __init__(
         self,
@@ -1342,12 +1342,11 @@ class NcclEPAll2AllManager(All2AllManagerBase):
         self._group_cache = NcclEPGroupCache(
             cpu_group, tcp_store_group, pynccl_comm=pynccl_comm
         )
-        self._cleanup_callbacks: list[Callable[[], None]] = []
         self._closing = False
         self._lock = threading.Lock()
 
-    def get_handle(self, kwargs: dict[str, Any]) -> "NcclEPGroups":
-        """Return the shared Group resources for this MoE layer.
+    def get_handle(self, kwargs: dict[str, Any]) -> "NcclEPHandles":
+        """Return shared routing Handles backed by shared Groups.
 
         All EP ranks must request new Group configurations in the same order.
 
@@ -1363,6 +1362,8 @@ class NcclEPAll2AllManager(All2AllManagerBase):
                 - `num_topk` (`int`) is the number of experts selected per token.
                 - `token_bytes` (`int`) is the maximum bytes per token,
                   including any transported scales.
+                - `num_ubatches` (`int`, optional) is the number of microbatch
+                  handle slots per phase Group.
 
         Raises:
             KeyError: A required field is missing.
@@ -1377,14 +1378,8 @@ class NcclEPAll2AllManager(All2AllManagerBase):
                 num_experts=kwargs["num_experts"],
                 num_topk=kwargs["num_topk"],
                 token_bytes=kwargs["token_bytes"],
+                num_ubatches=kwargs.get("num_ubatches", 1),
             )
-
-    def register_cleanup(self, callback: Callable[[], None]) -> None:
-        """Register handle cleanup to run before releasing any group."""
-        with self._lock:
-            if self._closing:
-                raise RuntimeError("NCCL-EP manager is shutting down.")
-            self._cleanup_callbacks.append(callback)
 
     def destroy(self) -> None:
         """Tear down the manager once and propagate any cleanup failure."""
@@ -1392,10 +1387,6 @@ class NcclEPAll2AllManager(All2AllManagerBase):
             if self._closing:
                 raise RuntimeError("NCCL-EP manager teardown has already started.")
             self._closing = True
-            callbacks, self._cleanup_callbacks = self._cleanup_callbacks, []
-
-        for callback in reversed(callbacks):
-            callback()
         self._group_cache.destroy()
 
 

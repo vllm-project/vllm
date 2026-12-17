@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
-from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -39,9 +38,8 @@ from vllm.v1.worker.ubatching import (
 
 if TYPE_CHECKING:
     from vllm.distributed.device_communicators.nccl_ep import (
-        NcclEPGroup,
-        NcclEPGroups,
         NcclEPHandle,
+        NcclEPHandles,
     )
 
 logger = init_logger(__name__)
@@ -60,8 +58,6 @@ class _Invocation:
 class _HandleState:
     handle: "NcclEPHandle"
     invocation: _Invocation | None = None
-    stream: torch.cuda.Stream | None = None
-    done: torch.cuda.Event | None = None
 
 
 def _fp8_scale_count(quant_config: FusedMoEQuantConfig, hidden_size: int) -> int:
@@ -218,30 +214,42 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def __init__(
         self,
-        groups: "NcclEPGroups",
+        handles: "NcclEPHandles",
         *,
         activation_format: mk.FusedMoEActivationFormat,
         num_dispatchers: int,
         num_local_experts: int,
         num_topk: int,
-        num_ubatches: int = 1,
         enable_dbo: bool = False,
         data_parallel_size: int,
         sequence_parallel_size: int = 1,
         routing_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ):
         super().__init__()
+        if not handles.prefill:
+            raise ValueError("NCCL-EP requires at least one prefill Handle.")
+        if handles.decode and len(handles.decode) != len(handles.prefill):
+            raise ValueError("NCCL-EP prefill and decode Handle counts must match.")
+        prefill = handles.prefill[0].group
+        decode = handles.decode[0].group if handles.decode else None
+        if decode is not None and not (
+            0 < decode.max_tokens_per_rank < prefill.max_tokens_per_rank
+        ):
+            raise ValueError(
+                "NCCL-EP decode Group requires a positive per-rank capacity "
+                "smaller than the prefill capacity."
+            )
+
         self._num_dispatchers = num_dispatchers
         self._num_local_experts = num_local_experts
         self._num_topk = num_topk
         self._async_enabled = enable_dbo or all(
             (group.algorithm, group.layout) == ("ht", "flat")
-            for group in (groups.prefill, groups.decode)
+            for group in (prefill, decode)
             if group is not None
         )
         self._data_parallel_size = data_parallel_size
         self._sequence_parallel_size = sequence_parallel_size
-        self._device: torch.device | None = None
         self._activation_format = activation_format
         self._global_to_physical = None
         if routing_tables is not None:
@@ -258,32 +266,12 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 )
                 self.dispatched_expert_map = physical_to_local
 
-        prefill = groups.prefill
-        decode = groups.decode
-        if decode is not None and not (
-            0 < decode.max_tokens_per_rank < prefill.max_tokens_per_rank
-        ):
-            raise ValueError(
-                "NCCL-EP decode Group requires a positive per-rank capacity "
-                "smaller than the prefill capacity."
-            )
-
-        # Handle creation may grow group buffers referenced by CUDA graphs.
-        with ExitStack() as cleanup:
-
-            def init_handle_states(group: "NcclEPGroup") -> tuple[_HandleState, ...]:
-                states = []
-                for _ in range(num_ubatches):
-                    handle = group.init_handle(num_topk)
-                    cleanup.callback(handle.destroy)
-                    states.append(_HandleState(handle))
-                return tuple(states)
-
-            self._prefill_handle_states = init_handle_states(prefill)
-            self._decode_handle_states = (
-                init_handle_states(decode) if decode is not None else ()
-            )
-            cleanup.pop_all()
+        self._prefill_handle_states = tuple(
+            _HandleState(handle) for handle in handles.prefill
+        )
+        self._decode_handle_states = tuple(
+            _HandleState(handle) for handle in handles.decode
+        )
         if decode is not None:
             logger.info_once(
                 "NCCL-EP prefill and decode Group capacities are %d and %d "
@@ -368,9 +356,16 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         asynchronous: bool,
     ) -> tuple[Callable[[], None] | None, mk.ReceiverType]:
         handle_state, decode_handle_state = self._get_ubatch_handle_states()
-        if handle_state.invocation is not None or (
-            decode_handle_state is not None
-            and decode_handle_state.invocation is not None
+        if (
+            handle_state.invocation is not None
+            or handle_state.handle.in_flight
+            or (
+                decode_handle_state is not None
+                and (
+                    decode_handle_state.invocation is not None
+                    or decode_handle_state.handle.in_flight
+                )
+            )
         ):
             raise RuntimeError("NCCL EP dispatch has an unfinished invocation.")
 
@@ -411,7 +406,6 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 raise ValueError("NCCL EP input weighting requires top-k=1.")
             a1 = a1 * topk_weights.to(a1.dtype)
 
-        self._device = a1.device
         routing = topk_ids.contiguous()
         if self._global_to_physical is not None:
             routing = torch.where(routing >= 0, self._global_to_physical[routing], -1)
@@ -527,13 +521,6 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         if overlap:
             dbo_switch_to_comm_sync("dispatch-combine-overlap")
         stream = torch.cuda.current_stream(a1.device)
-        if (
-            not capturing
-            and handle_state.done is not None
-            and stream != handle_state.stream
-        ):
-            stream.wait_event(handle_state.done)
-        handle_state.stream = stream
 
         if stream != compute_stream:
             for tensor in (
@@ -552,7 +539,6 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if tensor is not None:
                     tensor.record_stream(stream)
 
-        handle_state.invocation = _Invocation(recv_shape, weights, padding)
         handle_state.handle.dispatch(
             routing,
             tokens,
@@ -569,7 +555,9 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             round_scales=use_native_fp8 and is_deep_gemm_e8m0_used(),
             staged=overlap and not is_ht,
             stream=stream,
+            capturing=capturing,
         )
+        handle_state.invocation = _Invocation(recv_shape, weights, padding)
         if overlap:
             dbo_switch_to_compute()
 
@@ -736,7 +724,6 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 stream = compute_stream
             elif stream != compute_stream:
                 stream.wait_stream(compute_stream)
-        handle_state.stream = stream
 
         if stream != compute_stream:
             expert_output.record_stream(stream)
@@ -754,11 +741,7 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             dbo_switch_to_compute()
 
         def receive() -> None:
-            handle_state.handle.complete()
-            if not capturing:
-                if handle_state.done is None:
-                    handle_state.done = torch.cuda.Event()
-                handle_state.done.record(stream)
+            handle_state.handle.complete_combine(stream, capturing=capturing)
             consumer = torch.cuda.current_stream(output.device)
             if stream != consumer:
                 consumer.wait_stream(stream)
@@ -807,18 +790,6 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             asynchronous=True,
         )
         return (hook, receive) if hook is not None else receive
-
-    def destroy(self) -> None:
-        handle_states = self._prefill_handle_states + self._decode_handle_states
-        for handle_state in handle_states:
-            handle_state.handle.complete()
-        if self._device is not None:
-            # Graph replay can enqueue work without entering the adapter.
-            torch.accelerator.synchronize(self._device)
-        for handle_state in handle_states:
-            handle_state.handle.destroy()
-        self._prefill_handle_states = ()
-        self._decode_handle_states = ()
 
 
 def resolve_nccl_ep_layer(

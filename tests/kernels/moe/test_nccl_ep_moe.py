@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gc
+import weakref
 from dataclasses import replace
 from functools import partial
 
@@ -75,6 +77,7 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.nccl_ep import (
     NcclEPPrepareAndFinalize,
     _make_ht_expert_major_ids,
     _mask_ht_flat_padding,
+    resolve_nccl_ep_layer,
 )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
@@ -286,9 +289,7 @@ def _run_dispatch_combine(
                     moe_config, quant_config, capacity, pgi.world_size
                 )
                 if small_capacity is not None:
-                    with pytest.raises(
-                        ValueError, match="Use a single NCCL-EP Group"
-                    ):
+                    with pytest.raises(ValueError, match="Use a single NCCL-EP Group"):
                         adapter.post_init_setup(experts)
                     return
                 adapter.post_init_setup(experts)
@@ -1026,9 +1027,7 @@ def test_nccl_ep_ll_capacity_buckets(layout):
 
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.skipif(
-    not current_platform.is_cuda()
-    or not has_nccl_ep()
-    or not is_deep_gemm_supported(),
+    not current_platform.is_cuda() or not has_nccl_ep() or not is_deep_gemm_supported(),
     reason="Requires NCCL-EP and masked DeepGEMM on CUDA",
 )
 @pytest.mark.parametrize(
@@ -1084,6 +1083,286 @@ def test_nccl_ep_ht_prefill_decode_groups(layout: Layout):
     """Switch HT receive capacity and replay with changed routes and a padded rank."""
     mode = NcclEPAlgorithmLayout(algorithm="ht", layout=layout)
     parallel_launch(2, _run_dispatch_combine, mode, None, False, False, 4)
+
+
+def _run_weight_reload_handle_reuse(pgi: ProcessGroupInfo):
+    num_experts = 8
+    num_local_experts = num_experts // pgi.world_size
+    first_local_expert = pgi.rank * num_local_experts
+    capacity = 64
+    small_capacity = 4
+    hidden = 1024
+    nccl_ep_config: dict[str, object] = {
+        "prefill": {
+            "algorithm": "ll",
+            "layout": "rank_major",
+            "max_tokens_per_rank": "auto",
+        },
+        "decode": {
+            "algorithm": "ll",
+            "layout": "rank_major",
+            "max_tokens_per_rank": small_capacity,
+        },
+    }
+    parallel_config = ParallelConfig(
+        data_parallel_size=pgi.world_size,
+        data_parallel_size_local=pgi.world_size,
+        data_parallel_rank=pgi.rank,
+        enable_expert_parallel=True,
+        enable_dbo=True,
+        all2all_backend="nccl_ep",
+        nccl_ep_config=nccl_ep_config,
+        distributed_executor_backend="mp",
+    )
+    vllm_config = VllmConfig(
+        parallel_config=parallel_config,
+        scheduler_config=SchedulerConfig(
+            max_model_len=capacity,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=capacity,
+            max_num_seqs=capacity,
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        init_distributed_environment(world_size=1, rank=0, local_rank=pgi.local_rank)
+        initialize_model_parallel()
+        try:
+            moe_parallel_config = FusedMoEParallelConfig.make(
+                1, 1, pgi.world_size, 1, parallel_config
+            )
+
+            def make_layer_config():
+                cfg = make_dummy_moe_config(
+                    num_experts=num_experts,
+                    num_local_experts=num_local_experts,
+                    hidden_dim=hidden,
+                    in_dtype=torch.bfloat16,
+                    experts_per_token=2,
+                    max_num_tokens=capacity,
+                )
+                return replace(cfg, moe_parallel_config=moe_parallel_config)
+
+            layer_0 = make_layer_config()
+            layer_1 = make_layer_config()
+            quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
+
+            communicator = get_ep_group().device_communicator
+            assert communicator is not None and communicator.all2all_manager is not None
+            manager = communicator.all2all_manager
+
+            mode = moe_parallel_config.nccl_ep_config
+            assert mode is not None
+            prefill, decode, token_bytes = resolve_nccl_ep_layer(
+                mode=mode,
+                max_num_tokens=capacity,
+                hidden_size=hidden,
+                input_dtype=torch.bfloat16,
+                num_topk=2,
+            )
+
+            def get_handles():
+                return manager.get_handle(
+                    dict(
+                        prefill=prefill,
+                        decode=decode,
+                        num_experts=num_experts,
+                        num_topk=2,
+                        token_bytes=token_bytes,
+                        num_ubatches=parallel_config.num_ubatches or 1,
+                    )
+                )
+
+            adapter_0 = maybe_make_prepare_finalize(
+                layer_0, quant_config, allow_new_interface=True
+            )
+            adapter_1 = maybe_make_prepare_finalize(
+                layer_1, quant_config, allow_new_interface=True
+            )
+            assert isinstance(adapter_0, NcclEPPrepareAndFinalize)
+            assert isinstance(adapter_1, NcclEPPrepareAndFinalize)
+
+            handles = get_handles()
+            assert len(handles.prefill) == 2 and len(handles.decode) == 2
+            assert len(set(handles.prefill + handles.decode)) == 4
+            assert {h.group for h in handles.prefill} == {handles.prefill[0].group}
+            assert {h.group for h in handles.decode} == {handles.decode[0].group}
+            assert handles.prefill[0].group is not handles.decode[0].group
+
+            expert_ids = (
+                torch.arange(num_experts, dtype=torch.int32, device=pgi.device)
+                - first_local_expert
+            )
+            expert_map = torch.where(
+                (expert_ids >= 0) & (expert_ids < num_local_experts), expert_ids, -1
+            )
+
+            def make_inputs(routes):
+                ids = torch.tensor(routes, device=pgi.device, dtype=torch.int64)
+                ids = ids.reshape(-1, 2)
+                weights = torch.tensor([0.25, 0.75], device=pgi.device)
+                weights = weights.expand_as(ids).contiguous()
+                tokens = torch.arange(ids.shape[0], device=pgi.device) % 4
+                tokens = tokens + 1 + 4 * pgi.rank
+                features = torch.arange(hidden, device=pgi.device)
+                acts = (tokens[:, None] + features % 2).to(torch.bfloat16)
+                return acts, weights, ids
+
+            def check(acts, weights, ids, output):
+                scale = ((ids + 1) * weights).sum(dim=1, keepdim=True)
+                expected = (acts * scale).to(acts.dtype)
+                torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+            def forward_context(num_tokens):
+                counts = torch.zeros(pgi.world_size, dtype=torch.int32)
+                counts[pgi.rank] = num_tokens
+                torch.distributed.all_reduce(counts, group=get_dp_group().cpu_group)
+                return set_forward_context(
+                    None,
+                    vllm_config,
+                    num_tokens=num_tokens,
+                    num_tokens_across_dp=counts,
+                )
+
+            routes_0a = (((0, 4), (1, 0)), ((7, 3),))
+            routes_1a = (((3, 6), (5, 2)), ((1, 4),))
+            routes_0b = (((7, 6), (2, 3)), ((4, 1),))
+            routes_1b = (((2, 0), (4, 7)), ((6, 5),))
+            prefill_routes = (((1, 5),), ((6, 2),) * (small_capacity + 1))
+            graph = torch.cuda.CUDAGraph()
+            stream = torch.cuda.Stream(device=pgi.device)
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                acts_0, weights_0, ids_0 = make_inputs(routes_0a[pgi.rank])
+                out_0 = torch.empty_like(acts_0)
+                acts_1, weights_1, ids_1 = make_inputs(routes_1a[pgi.rank])
+                out_1 = torch.empty_like(acts_1)
+                with forward_context(acts_0.size(0)):
+                    _execute(
+                        adapter_0,
+                        acts_0,
+                        weights_0,
+                        ids_0,
+                        out_0,
+                        expert_map,
+                        first_local_expert,
+                    )
+                    _execute(
+                        adapter_1,
+                        acts_1,
+                        weights_1,
+                        ids_1,
+                        out_1,
+                        expert_map,
+                        first_local_expert,
+                    )
+                    stream.synchronize()
+                    # Capture two layers sharing the same cached handle in one graph.
+                    with torch.cuda.graph(graph, stream=stream):
+                        _execute(
+                            adapter_0,
+                            acts_0,
+                            weights_0,
+                            ids_0,
+                            out_0,
+                            expert_map,
+                            first_local_expert,
+                        )
+                        _execute(
+                            adapter_1,
+                            acts_1,
+                            weights_1,
+                            ids_1,
+                            out_1,
+                            expert_map,
+                            first_local_expert,
+                        )
+                    graph.replay()
+                    check(acts_0, weights_0, ids_0, out_0)
+                    check(acts_1, weights_1, ids_1, out_1)
+
+            # Drop initial adapters to confirm the manager does not pin them.
+            old_refs = (weakref.ref(adapter_0), weakref.ref(adapter_1))
+            del adapter_0, adapter_1
+            gc.collect()
+            assert all(ref() is None for ref in old_refs)
+
+            # Repeated weight reloads rebuild adapters while reusing cached handles.
+            for _ in range(4):
+                adapter_0 = maybe_make_prepare_finalize(
+                    layer_0, quant_config, allow_new_interface=True
+                )
+                adapter_1 = maybe_make_prepare_finalize(
+                    layer_1, quant_config, allow_new_interface=True
+                )
+                assert isinstance(adapter_0, NcclEPPrepareAndFinalize)
+                assert isinstance(adapter_1, NcclEPPrepareAndFinalize)
+                reloaded = get_handles()
+                assert all(
+                    a is b
+                    for a, b in zip(
+                        reloaded.prefill + reloaded.decode,
+                        handles.prefill + handles.decode,
+                        strict=True,
+                    )
+                )
+
+            with torch.cuda.stream(stream):
+                with forward_context(acts_0.size(0)):
+                    ids_0.copy_(
+                        torch.tensor(
+                            routes_0b[pgi.rank],
+                            dtype=ids_0.dtype,
+                            device=ids_0.device,
+                        )
+                    )
+                    ids_1.copy_(
+                        torch.tensor(
+                            routes_1b[pgi.rank],
+                            dtype=ids_1.dtype,
+                            device=ids_1.device,
+                        )
+                    )
+                    graph.replay()
+                    check(acts_0, weights_0, ids_0, out_0)
+                    check(acts_1, weights_1, ids_1, out_1)
+
+                # Exercise rebuilt adapters on both the reused decode and prefill
+                # handles, then verify the pre-reload CUDA graph still replays.
+                for routes in (routes_0a, prefill_routes):
+                    e_acts, e_weights, e_ids = make_inputs(routes[pgi.rank])
+                    e_out = torch.empty_like(e_acts)
+                    with forward_context(e_acts.size(0)):
+                        for adapter in (adapter_0, adapter_1):
+                            _execute(
+                                adapter,
+                                e_acts,
+                                e_weights,
+                                e_ids,
+                                e_out,
+                                expert_map,
+                                first_local_expert,
+                            )
+                            check(e_acts, e_weights, e_ids, e_out)
+
+                with forward_context(acts_0.size(0)):
+                    graph.replay()
+                    check(acts_0, weights_0, ids_0, out_0)
+                    check(acts_1, weights_1, ids_1, out_1)
+
+            torch.accelerator.synchronize(pgi.device)
+            graph.reset()
+        finally:
+            destroy_model_parallel()
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_nccl_ep(),
+    reason="Requires NCCL-EP on CUDA",
+)
+def test_nccl_ep_reuses_handles_across_weight_reloads():
+    """Repeated adapter rebuilds reuse shared handles per Group and microbatch."""
+    parallel_launch(2, _run_weight_reload_handle_reuse)
 
 
 @multi_gpu_test(num_gpus=2)

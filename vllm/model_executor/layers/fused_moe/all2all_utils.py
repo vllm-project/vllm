@@ -361,21 +361,20 @@ def maybe_make_prepare_finalize(
             num_experts=moe.num_experts,
             num_topk=moe.experts_per_token,
             token_bytes=token_bytes,
+            num_ubatches=parallel_config.num_ubatches or 1,
         )
-        groups = all2all_manager.get_handle(all_to_all_args)
+        handles = all2all_manager.get_handle(all_to_all_args)
         prepare_finalize = NcclEPPrepareAndFinalize(
-            groups,
+            handles,
             activation_format=moe.activation_format,
             num_dispatchers=num_dispatchers,
             num_local_experts=moe.num_local_experts,
             num_topk=moe.experts_per_token,
-            num_ubatches=parallel_config.num_ubatches or 1,
             enable_dbo=parallel_config.enable_dbo,
             data_parallel_size=moe.dp_size,
             sequence_parallel_size=sp_size,
             routing_tables=routing_tables,
         )
-        all2all_manager.register_cleanup(prepare_finalize.destroy)
 
     elif moe.use_moonep_kernels:
         all_to_all_args = dict(
