@@ -426,12 +426,24 @@ def test_split_kv_fp8_cache_matches_reference(causal, window, page_size):
     torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
 
 
-def test_impl_rejects_non_draft_use():
+@pytest.mark.parametrize("with_beam_drafter", [False, True])
+def test_impl_rejects_non_draft_use(monkeypatch, with_beam_drafter):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.models.beam.amd.dflash2_attention import BeamDFlash2AttentionImpl
 
+    config = VllmConfig()
+    if with_beam_drafter:
+        monkeypatch.setattr(
+            config,
+            "speculative_config",
+            SimpleNamespace(
+                draft_model_config=SimpleNamespace(
+                    architectures=["DFlash2BeamDraftModel"]
+                ),
+            ),
+        )
     with (
-        set_current_vllm_config(VllmConfig()),
+        set_current_vllm_config(config),
         pytest.raises(ValueError, match="requires a Beam DFlash2 draft layer"),
     ):
         BeamDFlash2AttentionImpl(num_heads=5, head_size=128, scale=128**-0.5)
@@ -485,12 +497,15 @@ def test_impl_fp8_cache_update_and_forward_matches_reference(monkeypatch):
         )
     )
     monkeypatch.setattr(
-        config, "model_config", SimpleNamespace(architectures=["DFlash2BeamDraftModel"])
+        config, "model_config", SimpleNamespace(architectures=["BeamForCausalLM"])
     )
     monkeypatch.setattr(
         config,
         "speculative_config",
-        SimpleNamespace(speculator_config=SimpleNamespace(num_lookahead_tokens=6)),
+        SimpleNamespace(
+            draft_model_config=SimpleNamespace(architectures=["DFlash2BeamDraftModel"]),
+            speculator_config=SimpleNamespace(num_lookahead_tokens=6),
+        ),
     )
     with set_current_vllm_config(config), set_model_tag("dflash_head"):
         impl = BeamDFlash2AttentionImpl(

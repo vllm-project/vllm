@@ -192,13 +192,13 @@ class BeamDFlash2AttentionImpl(AttentionImpl[BeamDFlash2AttentionMetadata]):
         from vllm.compilation.backends import model_tag
 
         vllm_config = get_current_vllm_config()
-        model_config = vllm_config.model_config
+        spec_config = vllm_config.speculative_config
+        draft_config = spec_config.draft_model_config if spec_config else None
         # A registered backend can be selected explicitly, even for target layers.
         if (
             model_tag != "dflash_head"
-            or vllm_config.speculative_config is None
-            or model_config is None
-            or "DFlash2BeamDraftModel" not in model_config.architectures
+            or draft_config is None
+            or "DFlash2BeamDraftModel" not in draft_config.architectures
         ):
             raise ValueError(
                 "BEAM_DFLASH2_SPLIT_KV requires a Beam DFlash2 draft layer."
