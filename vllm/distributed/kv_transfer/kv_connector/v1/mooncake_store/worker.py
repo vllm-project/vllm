@@ -2428,6 +2428,7 @@ class MooncakeStoreWorker:
         assert self.store is not None
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
+        registered_regions: list[tuple[int, int]] = []
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
             layer_names = group.layer_names
             group_tensors = [kv_caches[name] for name in layer_names]
@@ -2444,12 +2445,14 @@ class MooncakeStoreWorker:
                         f"Mooncake register_buffer failed for {addr:#x} "
                         f"len {length}: {ret}"
                     )
+                registered_regions.append((addr, length))
                 if not group.host_resident:
                     self._device_regions[addr] = length
             num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
             db.store_layout.register_kv_caches(
                 group_tensors, num_blocks, layer_names=layer_names
             )
+        self.store_service.set_registered_regions(registered_regions)
         logger.info(
             "Registered KV caches: num_groups=%d, num_regions=%d (host=%d)",
             len(self.token_dbs),

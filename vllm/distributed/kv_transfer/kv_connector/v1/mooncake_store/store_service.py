@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import queue
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
@@ -27,6 +28,21 @@ class MooncakeStoreService:
         self.load_queue: queue.Queue[ReqMeta] = queue.Queue()
         self.pieces: dict[int, Piece] = {}
         self.write_id_prefix = ""
+        # Sorted non-overlapping (base, end) ranges of Store-registered buffers.
+        self._region_bases: list[int] = []
+        self._region_ends: list[int] = []
+
+    def set_registered_regions(self, regions: Sequence[tuple[int, int]]) -> None:
+        """Record (base, length) of Store-registered KV buffers for range reads."""
+        by_base: dict[int, int] = {}
+        for base, length in regions:
+            if length > 0:
+                end = base + length
+                if end > by_base.get(base, 0):
+                    by_base[base] = end
+        ordered = sorted(by_base.items())
+        self._region_bases = [base for base, _ in ordered]
+        self._region_ends = [end for _, end in ordered]
 
     @staticmethod
     def _validate_results(results: list[int], count: int) -> bool:
@@ -147,20 +163,76 @@ class MooncakeStoreService:
         if not pieces:
             return results
 
-        # Mooncake accepts interior pointers into registered buffers. Each
-        # slice has one source range and writes at offset zero in its view.
+        # Group slices by their registered base buffer so Mooncake resolves each
+        # region once per batch instead of once per slice. Unregistered slices
+        # fall back to interior pointers with zero destination offset.
         buffers: list[int] = []
+        buffer_slots: dict[int, int] = {}
         range_keys: list[list[str]] = []
-        offsets: list[list[list[int]]] = []
+        dst_offsets: list[list[list[int]]] = []
+        src_offsets: list[list[list[int]]] = []
         lengths_by_buffer: list[list[list[int]]] = []
+        entry_pieces: list[list[int]] = []
+
+        bases = self._region_bases
+        ends = self._region_ends
+        slice_hint: dict[tuple[int, int], tuple[int, int, int]] = {}
+
         for i in pieces:
-            offset = self.pieces[groups[i]].piece_index * sum(sizes[i])
-            for addr, size in zip(addrs[i], sizes[i], strict=True):
-                buffers.append(addr)
-                range_keys.append([keys[i]])
-                offsets.append([[offset]])
-                lengths_by_buffer.append([[size]])
+            group = groups[i]
+            key = keys[i]
+            offset = self.pieces[group].piece_index * sum(sizes[i])
+            block_entries: dict[int, int] = {}
+            for s_idx, (addr, size) in enumerate(zip(addrs[i], sizes[i], strict=True)):
+                hint = slice_hint.get((group, s_idx))
+                if hint is not None and hint[0] <= addr and addr + size <= hint[1]:
+                    base, _, slot = hint
+                else:
+                    reg_idx = bisect_right(bases, addr) - 1 if bases else -1
+                    if reg_idx >= 0 and addr + size <= ends[reg_idx]:
+                        base = bases[reg_idx]
+                        end = ends[reg_idx]
+                        slot = buffer_slots.get(base, -1)
+                        if slot < 0:
+                            slot = len(buffers)
+                            buffer_slots[base] = slot
+                            buffers.append(base)
+                            range_keys.append([])
+                            dst_offsets.append([])
+                            src_offsets.append([])
+                            lengths_by_buffer.append([])
+                            entry_pieces.append([])
+                        slice_hint[(group, s_idx)] = (base, end, slot)
+                    else:
+                        base = addr
+                        slot = len(buffers)
+                        buffers.append(addr)
+                        range_keys.append([])
+                        dst_offsets.append([])
+                        src_offsets.append([])
+                        lengths_by_buffer.append([])
+                        entry_pieces.append([])
+
+                dst_off = addr - base
+                entry_idx = block_entries.get(slot)
+                if entry_idx is None:
+                    entry_idx = len(range_keys[slot])
+                    block_entries[slot] = entry_idx
+                    range_keys[slot].append(key)
+                    dst_offsets[slot].append([dst_off])
+                    src_offsets[slot].append([offset])
+                    lengths_by_buffer[slot].append([size])
+                    entry_pieces[slot].append(i)
+                else:
+                    dst_offsets[slot][entry_idx].append(dst_off)
+                    src_offsets[slot][entry_idx].append(offset)
+                    lengths_by_buffer[slot][entry_idx].append(size)
                 offset += size
+
+        if not buffers:
+            for i in pieces:
+                results[i] = 0
+            return results
 
         snapshot = self.store.prepare_get_into_ranges_snapshot(
             list(dict.fromkeys(keys[i] for i in pieces))
@@ -169,27 +241,36 @@ class MooncakeStoreService:
             snapshot,
             buffers,
             range_keys,
-            [[[0]]] * len(buffers),
-            offsets,
+            dst_offsets,
+            src_offsets,
             lengths_by_buffer,
         )
         if len(reads) != len(buffers):
             return results
-        pos = 0
-        for i in pieces:
-            total = 0
-            for size in sizes[i]:
-                row = reads[pos]
-                pos += 1
-                if total < 0:
+        totals = {i: 0 for i in pieces}
+        for buf_rows, buf_pieces, buf_sizes in zip(
+            reads, entry_pieces, lengths_by_buffer, strict=True
+        ):
+            if len(buf_rows) != len(buf_pieces):
+                for i in buf_pieces:
+                    if totals[i] >= 0:
+                        totals[i] = -1
+                continue
+            for row, i, expected_sizes in zip(
+                buf_rows, buf_pieces, buf_sizes, strict=True
+            ):
+                if totals[i] < 0:
                     continue
-                if len(row) != 1 or len(row[0]) != 1:
-                    total = -1
-                elif (actual := row[0][0]) != size:
-                    total = actual if actual < 0 else -1
-                else:
-                    total += size
-            results[i] = total
+                if len(row) != len(expected_sizes):
+                    totals[i] = -1
+                    continue
+                for actual, expected in zip(row, expected_sizes, strict=True):
+                    if actual != expected:
+                        totals[i] = actual if actual < 0 else -1
+                        break
+                    totals[i] += expected
+        for i in pieces:
+            results[i] = totals[i]
         return results
 
     def lookup_exists(

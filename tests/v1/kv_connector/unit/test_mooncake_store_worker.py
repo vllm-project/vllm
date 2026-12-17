@@ -5418,6 +5418,62 @@ def test_piece_get_short_read_reports_rotated_block_ids(piece_store, reads, fail
     assert thread.get_and_clear_block_ids_with_load_errors() == failed
 
 
+def test_piece_get_groups_slices_by_registered_base_regions(piece_store):
+    service = worker.MooncakeStoreService(piece_store)
+    service.pieces = {0: Piece(1, 2)}
+    service.set_registered_regions([(1000, 200), (2000, 200)])
+    # Block 0 ("a") succeeds across both regions; block 1 ("b") fails in region 2;
+    # block 2 ("a", duplicate key) has a short read in region 1.
+    piece_store.get_into_ranges_from_snapshot.return_value = [
+        [[4, 6], [4, 6], [3, 6]],
+        [[8], [-42], [8]],
+    ]
+    assert service.get(
+        ["a", "b", "a"],
+        [
+            [1010, 1050, 2010],
+            [1020, 1060, 2020],
+            [1030, 1070, 2030],
+        ],
+        [[4, 6, 8], [4, 6, 8], [4, 6, 8]],
+        groups=[0, 0, 0],
+    ) == [18, -42, -1]
+    piece_store.prepare_get_into_ranges_snapshot.assert_called_once_with(["a", "b"])
+    piece_store.get_into_ranges_from_snapshot.assert_called_once_with(
+        piece_store.prepare_get_into_ranges_snapshot.return_value,
+        [1000, 2000],
+        [["a", "b", "a"], ["a", "b", "a"]],
+        [[[10, 50], [20, 60], [30, 70]], [[10], [20], [30]]],
+        [[[18, 22], [18, 22], [18, 22]], [[28], [28], [28]]],
+        [[[4, 6], [4, 6], [4, 6]], [[8], [8], [8]]],
+    )
+
+
+def test_register_kv_caches_records_registered_regions_on_store_service(piece_store):
+    piece_store.register_buffer.return_value = 0
+    w = _make_bare_worker()
+    w.store = piece_store
+    w.store_service = worker.MooncakeStoreService(piece_store)
+    w.can_put = False
+    w.num_recv_threads = 0
+    w.enable_kv_events = False
+    w.disk_offload_buffer_budget_bytes = None
+    w._is_hma_required = False
+    w._kv_cache_config = SimpleNamespace(pool_num_blocks=lambda _pool: 2)
+    cache = torch.zeros((2, 2, 16, 1, 8), dtype=torch.bfloat16)
+    storage = cache.untyped_storage()
+    w._kv_cache_groups = [
+        SimpleNamespace(
+            layer_names=["layer0"], host_resident=False, prefix_cacheable=True
+        )
+    ]
+    layout = MagicMock()
+    w.token_dbs = [SimpleNamespace(store_layout=layout)]
+    w.register_kv_caches({"layer0": cache})
+    assert w.store_service._region_bases == [storage.data_ptr()]
+    assert w.store_service._region_ends == [storage.data_ptr() + storage.nbytes()]
+
+
 def test_group_tp_replication_factors_mixed_mla_gqa_mamba():
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
