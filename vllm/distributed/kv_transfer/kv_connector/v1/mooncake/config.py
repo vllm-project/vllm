@@ -82,6 +82,7 @@ class MooncakeWorkerConfig(_Snapshot):
     bootstrap_port: int | None
     connector_timeout: float
     abort_request_timeout: int
+    orphan_transfer_timeout: int
     transfer_timeout_s: float | None
     config_report_dir: str | None
 
@@ -340,6 +341,9 @@ def resolve_worker_config(
         connector_timeout=env("connector_timeout", "VLLM_MOONCAKE_CONNECTOR_TIMEOUT"),
         abort_request_timeout=env(
             "abort_request_timeout", "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT"
+        ),
+        orphan_transfer_timeout=env(
+            "orphan_transfer_timeout", "VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT"
         ),
         transfer_timeout_s=timeout,
         config_report_dir=report_dir,

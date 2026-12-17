@@ -43,7 +43,7 @@ class PullReqMeta:
 
 @dataclass(slots=True)
 class SendBlockMeta:
-    p_req_id: ReqId
+    p_req_id: ReqId | None
     transfer_id: TransferId
     local_block_ids: list[list[int]]
     ready: asyncio.Event
