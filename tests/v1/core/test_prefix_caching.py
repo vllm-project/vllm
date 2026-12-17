@@ -8565,6 +8565,49 @@ def test_mamba_identical_requests_share_retained_checkpoint(detached):
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
+def test_mamba_decode_checkpoint_outlives_retained_prompt_checkpoint():
+    """After decode has retired (nulled) the leading table slots, the latest
+    state is still evicted after the earlier retained prompt checkpoint."""
+    manager = _make_checkpoint_manager(detached=False)
+    prompt = [i for i in range(3) for _ in range(_CKPT_BLOCK)] + [3] * 4  # 52
+    req = make_request("0", prompt, _CKPT_BLOCK, sha256)
+    for end in (48, 52):
+        _ckpt_step(manager, req, end)
+    _ckpt_decode(manager, req, 20)  # past the block end at 64
+    prompt_ckpt = _checkpoint_blocks(manager, req, 48)
+    assert _retained(manager, "0") == prompt_ckpt
+    held = [manager.get_blocks("0").blocks[gid] for gid in _RECURRENT_GROUPS]
+    assert all(table[0].is_null for table in held)
+
+    req.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req)
+    decode_ckpt = _checkpoint_blocks(manager, req, 64)
+    queue = manager.block_pool.free_block_queue.get_all_free_blocks()
+    for old, new in zip(prompt_ckpt, decode_ckpt):
+        assert queue.index(old) < queue.index(new)
+
+
+def test_mamba_retained_checkpoint_not_shared_inside_a_block():
+    """A state inside a block is never shared: the cached copy may be a running
+    table block's partial tail, which is overwritten after a CoW."""
+    manager = _make_checkpoint_manager(detached=False)
+    mgr = manager.coordinator.single_type_managers[_RECURRENT_GROUPS[0]]
+    assert isinstance(mgr, MambaManager)
+    pool = manager.block_pool
+    own, other = pool.get_new_blocks(2)
+    key = make_block_hash_with_group_id(BlockHash(b"state"), _RECURRENT_GROUPS[0])
+    for block, num_tokens in ((other, 8), (own, 8)):
+        block.block_hash = key
+        block.block_hash_num_tokens = num_tokens
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.new_step_starts()
+    assert mgr._shared_checkpoint_copy(own) is own
+    # At a block end the materialized cached copy is shared.
+    for block in (own, other):
+        block.block_hash_num_tokens = _CKPT_BLOCK
+    assert mgr._shared_checkpoint_copy(own) is other
+
+
 def test_mamba_checkpoint_retention_records_no_cache_access():
     """The retained reference is not a cache access: a checkpoint hit by two
     later requests has exactly the one reuse gap between those hits."""

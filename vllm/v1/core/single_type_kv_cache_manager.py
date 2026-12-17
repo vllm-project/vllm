@@ -2847,11 +2847,15 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
+        num_table_slots = len(self.req_to_blocks.get(request_id, ()))
         blocks = super().pop_blocks_for_free(request_id)
         if not self.prefix_caching:
             return blocks
-        # (table index, block); a block's state covers its index's tokens.
-        entries = list(enumerate(blocks))
+        # (table index, block); a block's state covers its index's tokens. The
+        # base class drops the leading null slots, so offset the indices back
+        # to absolute table positions, in which the retained one is given.
+        num_trimmed = num_table_slots - len(blocks)
+        entries = [(num_trimmed + i, block) for i, block in enumerate(blocks)]
         if retained is not None:
             # The retained checkpoint's extra reference goes back with the
             # request's blocks, under the same fence, at the position of its
@@ -2884,7 +2888,8 @@ class MambaManager(SingleTypeKVCacheManager):
 
         Requests that compute the same state concurrently each cache their own
         copy under one hash; retaining that one copy instead of each request's
-        own keeps a single pinned copy, and the others stay evictable."""
+        own keeps a single pinned copy, and the others stay evictable. Only
+        states at a block end are shared."""
         key = block.block_hash
         if key is None:
             return block
@@ -2893,6 +2898,10 @@ class MambaManager(SingleTypeKVCacheManager):
             shared is None
             or shared is block
             or shared.block_hash_num_tokens != block.block_hash_num_tokens
+            # A state inside a block may be a running table block's partial
+            # tail, which its next step overwrites after a CoW moves the hash
+            # to a copy; only a state at a block end is never rewritten.
+            or block.block_hash_num_tokens % self.block_size != 0
             or self.block_pool.is_block_unmaterialized(shared)
         ):
             return block
