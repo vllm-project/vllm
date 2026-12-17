@@ -129,3 +129,29 @@ def test_second_build_with_more_rows():
     got = block(x, topk, tw).clone()
     want = R.routed_fp64(x, w13, w13_s, w2, w2_s, topk, tw, inter)
     assert _rel(got, want) < BLOCK_RTOL
+
+
+def test_folded_w13_codes_refuse_the_prefill_hook(monkeypatch):
+    """A fold-encoded w13 mono copy (vllm#74922's TP8 fast build adds FOLD_TAIL
+    code columns) is refused: `plain_w13_codes` is False and `build_hook`
+    returns None so vLLM's MoE runs instead of this kernel reading folded
+    weights. The check is the code width only, so it holds whichever of the
+    two PRs lands first."""
+    from types import SimpleNamespace
+
+    from vllm.models.deepseek_v41.amd.largestep import prefill_ws
+
+    w13 = torch.zeros(1, 2 * 576, HID // 2, dtype=torch.uint8)
+    plain = torch.zeros(1, 2 * 576, HID // 32, dtype=torch.uint8)
+    folded = torch.zeros(1, 2 * 576, HID // 32 + 4, dtype=torch.uint8)
+    assert prefill_ws.plain_w13_codes(w13, plain)
+    assert not prefill_ws.plain_w13_codes(w13, folded)
+
+    monkeypatch.setattr(prefill_ws, "enabled", lambda: True)
+
+    def layer_with(codes):
+        experts = SimpleNamespace(mono942=(w13, codes))
+        ffn = SimpleNamespace(experts=SimpleNamespace(routed_experts=experts))
+        return SimpleNamespace(ffn=ffn)
+
+    assert prefill_ws.build_hook(layer_with(folded), 4, torch.device("cpu")) is None
