@@ -172,7 +172,7 @@ pub async fn connect_handshake(
     local_output_address: Option<&str>,
     enable_inproc_coordinator: bool,
     assign_kv_event_addresses: bool,
-    ready_timeout: Duration,
+    ready_timeout: Option<Duration>,
 ) -> Result<ConnectedTransport> {
     if engine_count == 0 {
         bail_unexpected_handshake_message!("expected engine_count >= 1");
@@ -238,12 +238,13 @@ pub async fn connect_handshake(
             waiting_for = handshake_count,
             "waiting for engine HELLO"
         );
-        let message = timeout(ready_timeout, handshake_socket.recv()).await.map_err(|_| {
+        let message = within_ready_timeout(ready_timeout, handshake_socket.recv(), |timeout| {
             Error::HandshakeTimeout {
                 stage: "HELLO",
-                timeout: ready_timeout,
+                timeout,
             }
-        })??;
+        })
+        .await??;
         let (engine_id, handshake_message) = decode_handshake_message(message, None)?;
         match handshake_message.status.as_deref() {
             Some("HELLO") => {
@@ -321,12 +322,13 @@ pub async fn connect_handshake(
             waiting_for = handshake_count,
             "waiting for engine READY"
         );
-        let message = timeout(ready_timeout, handshake_socket.recv()).await.map_err(|_| {
+        let message = within_ready_timeout(ready_timeout, handshake_socket.recv(), |timeout| {
             Error::HandshakeTimeout {
                 stage: "READY",
-                timeout: ready_timeout,
+                timeout,
             }
-        })??;
+        })
+        .await??;
         let (engine_id, handshake_message) = decode_handshake_message(message, None)?;
         match handshake_message.status.as_deref() {
             Some("READY") => {
@@ -417,7 +419,7 @@ pub async fn connect_bootstrapped(
     output_listener_fd: RawFd,
     engine_start_index: u32,
     engine_count: usize,
-    ready_timeout: Duration,
+    ready_timeout: Option<Duration>,
 ) -> Result<ConnectedTransport> {
     if engine_count == 0 {
         bail_unexpected_handshake_message!("expected engine_count >= 1");
@@ -508,6 +510,19 @@ fn adopt_listener(fd: RawFd) -> Result<zeromq::Listener> {
     Err(Error::InvalidClientConfig {
         message: format!("unsupported inherited listener domain {domain:?}"),
     })
+}
+
+/// Await one startup stage, failing with the error `on_timeout` builds if
+/// `ready_timeout` is set and elapses first.
+pub(crate) async fn within_ready_timeout<T>(
+    ready_timeout: Option<Duration>,
+    future: impl Future<Output = T>,
+    on_timeout: impl FnOnce(Duration) -> Error,
+) -> Result<T> {
+    let Some(ready_timeout) = ready_timeout else {
+        return Ok(future.await);
+    };
+    timeout(ready_timeout, future).await.map_err(|_| on_timeout(ready_timeout))
 }
 
 /// Bind new input and output sockets.
@@ -650,18 +665,17 @@ async fn send_init_message(
 async fn wait_for_input_registrations(
     input_socket: &mut RouterSocket,
     expected_engines: impl IntoIterator<Item = EngineId>,
-    ready_timeout: Duration,
+    ready_timeout: Option<Duration>,
 ) -> Result<Vec<ConnectedEngine>> {
     let expected_engines = expected_engines.into_iter().collect::<Vec<_>>();
     let mut pending = expected_engines.iter().cloned().collect::<BTreeSet<_>>();
     let mut ready_responses = BTreeMap::new();
 
     while !pending.is_empty() {
-        let registration = timeout(ready_timeout, input_socket.recv()).await.map_err(|_| {
-            Error::InputRegistrationTimeout {
-                timeout: ready_timeout,
-            }
-        })??;
+        let registration = within_ready_timeout(ready_timeout, input_socket.recv(), |timeout| {
+            Error::InputRegistrationTimeout { timeout }
+        })
+        .await??;
 
         if registration.len() != 2 {
             bail_unexpected_handshake_message!(

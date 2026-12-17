@@ -283,7 +283,7 @@ async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
             engine_start_index: 3,
             engine_count: 1,
             data_parallel_size: 4,
-            ready_timeout: Duration::from_secs(10),
+            ready_timeout: Some(Duration::from_secs(10)),
             local_input_address: Some(ipc.input_endpoint()),
             local_output_address: Some(ipc.output_endpoint()),
         },
