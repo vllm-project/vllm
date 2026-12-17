@@ -167,6 +167,7 @@ from vllm.v1.worker.gpu.lora_utils import (
     create_lora_capture_hook,
     get_lora_capture_cases,
     get_num_active_loras_for_dispatch,
+    set_lora_variant_for_dispatch,
 )
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
@@ -2023,6 +2024,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras = get_num_active_loras_for_dispatch(
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
+            set_lora_variant_for_dispatch(self, req_ids, dummy_run)
 
         skip_compiled = False
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
@@ -2309,6 +2311,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,
                 num_active_loras=batch_desc.num_active_loras,
+                lora_variant=batch_desc.lora_variant,
             )
 
             with set_forward_context(

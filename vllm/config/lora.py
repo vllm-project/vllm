@@ -91,6 +91,13 @@ class LoRAConfig:
     for variable LoRA usage patterns at the cost of increased startup time and
     memory usage. Only takes effect when cudagraph_specialize_lora is True.
     """
+    lora_variants: str | None = None
+    """Module sets to capture separate CUDA graphs for, `;`-separated, e.g.
+    `"o_proj;q_proj,k_proj,v_proj"`. Each graph runs LoRA only on its modules;
+    a batch uses the smallest set covering its adapters, else the default
+    graph. CUDA only; not with `--fully-sharded-loras` or
+    expert-parallel MoE LoRA. Each set adds startup time and graph memory.
+    None (default) captures only the default graph."""
     enable_mixed_moe_lora_format: bool = False
     """If True, force the engine to use the universal 2D MoE LoRA wrapper
     (`FusedMoEWithLoRA`) regardless of the model's `is_3d_moe_weight` flag, so
@@ -137,6 +144,7 @@ class LoRAConfig:
             "max_cpu_loras",
             "default_mm_loras",
             "specialize_active_lora",
+            "lora_variants",
         }
         if self.max_expert_lora_rank in (None, self.max_lora_rank):
             ignored_factors.add("max_expert_lora_rank")
@@ -144,6 +152,9 @@ class LoRAConfig:
         if self.target_modules is not None:
             # Order is not semantic
             factors["target_modules"] = sorted(self.target_modules)
+        if self.lora_variants:
+            # Only whether variants exist changes the traced graph.
+            factors["lora_variants"] = True
         return factors
 
     @model_validator(mode="after")
@@ -163,6 +174,11 @@ class LoRAConfig:
                 f"max_cpu_loras ({self.max_cpu_loras}) must be >= "
                 f"max_loras ({self.max_loras})."
             )
+        spec = self.lora_variants
+        if spec is not None and not spec.replace(",", " ").replace(";", " ").split():
+            raise ValueError("lora_variants names no modules.")
+        if self.lora_variants and self.fully_sharded_loras:
+            raise ValueError("lora_variants is not supported with fully_sharded_loras.")
         if self.max_expert_lora_rank is not None:
             logger.warning_once(
                 "max_expert_lora_rank=%d limits routed MoE expert slots. "

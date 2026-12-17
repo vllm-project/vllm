@@ -372,6 +372,14 @@ def test_expert_lora_slot_rank_affects_compile_factors():
     assert compact.max_lora_rank == 16
 
 
+def test_lora_variants_affect_compile_factors():
+    """The traced graph reads the variant flags only when variants are set;
+    which variants does not change it."""
+    with_variants = LoRAConfig(lora_variants="o_proj").compile_factors()
+    assert with_variants != LoRAConfig().compile_factors()
+    assert with_variants == LoRAConfig(lora_variants="q_proj,v_proj").compile_factors()
+
+
 @pytest.mark.parametrize("rank", [0, 17])
 def test_expert_lora_slot_rank_must_fit_global_rank(rank):
     with pytest.raises(ValueError, match="max_expert_lora_rank"):

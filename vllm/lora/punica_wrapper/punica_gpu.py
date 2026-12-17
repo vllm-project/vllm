@@ -95,12 +95,28 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
             self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
 
+    def _meta_args(
+        self, num_tokens: int, skip_cpu: torch.Tensor | None
+    ) -> tuple[torch.Tensor, ...]:
+        args = self.token_mapping_meta.meta_args(
+            num_tokens, self.lora_config.specialize_active_lora
+        )
+        # Outside a traced graph, skip the CPU op when the flag is clear.
+        if skip_cpu is None or (not torch.compiler.is_compiling() and not skip_cpu):
+            return args
+        # The ops skip on their CPU no-LoRA flag, in a body torch.compile does
+        # not trace, so a graph captured with `skip_cpu` set has no LoRA ops.
+        *head, no_lora_flag_cpu, num_active_loras = args
+        return (*head, no_lora_flag_cpu | skip_cpu, num_active_loras)
+
     def add_shrink(
         self,
         y: torch.Tensor,
         x: torch.Tensor,
         lora_a_stacked: tuple[torch.Tensor, ...],
         scale: float,
+        *,
+        skip_cpu: torch.Tensor | None = None,
         **kwargs: Any,
     ):
         """Performs GEMM  for multiple slices of lora_a.
@@ -114,6 +130,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             x (torch.Tensor): Input tensor
             lora_a_stacked (tuple[torch.Tensor, ...]): lora_a's weights
             scale (float): Scaling factor for the operation
+            skip_cpu (torch.Tensor | None): CPU bool [1]; True skips the op.
             **kwargs: Unused; accepted for compatibility with the base class signature.
 
         """
@@ -122,9 +139,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             x,
             lora_a_stacked,
             y,
-            *self.token_mapping_meta.meta_args(
-                x.size(0), self.lora_config.specialize_active_lora
-            ),
+            *self._meta_args(x.size(0), skip_cpu),
             scale,
             split_k_reduction=self.lora_config.split_k_reduction,
         )
@@ -137,6 +152,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         output_slices: tuple[int, ...],
         offset_start: int = 0,
         add_inputs=True,
+        *,
+        skip_cpu: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> None:
         """Performs GEMM for multiple slices of lora_b.
@@ -156,6 +173,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             add_inputs (bool): If True, add LoRA output to y; if False, write
                 LoRA-only output to y (used for dual-stream when base and LoRA
                 run on different CUDA streams). Defaults to True.
+            skip_cpu (torch.Tensor | None): CPU bool [1]; True skips the op.
             **kwargs: Unused; accepted for compatibility with the base class signature.
 
         """
@@ -170,9 +188,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             x,
             lora_b_stacked,
             y,
-            *self.token_mapping_meta.meta_args(
-                num_tokens, self.lora_config.specialize_active_lora
-            ),
+            *self._meta_args(num_tokens, skip_cpu),
             offset_start=offset_start,
             add_inputs=add_inputs,
         )
@@ -242,8 +258,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             scale (float): Scaling factor.
             output_slices (tuple[int, ...]): Every slice's size.
             buffer (Optional[torch.Tensor]): Defaults to None.
-            **kwargs: Accepts `add_inputs` (bool, defaults to True); any other
-                keys are ignored.
+            **kwargs: Accepts `add_inputs` (bool, defaults to True) and
+                `skip_cpu` (see `add_shrink`); any other keys are ignored.
 
         """
         assert len(lora_a_stacked) == len(lora_b_stacked) == len(output_slices)

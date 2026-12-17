@@ -607,3 +607,24 @@ and in-place replacement are not supported.
 ### EPLB Compatibility
 
 LoRA is not supported with EPLB because LoRA adapter weights are not migrated with the experts.
+
+### Per-Variant CUDA Graphs
+
+!!! note "Experimental"
+    This feature is experimental and may change in future releases.
+
+vLLM wraps every supported module with a LoRA layer, and its CUDA graphs launch LoRA kernels on all of them, even on modules that no adapter in the batch targets. `--lora-target-modules` removes the unused layers, but one instance then serves only adapters within that module set. `--lora-variants` (off by default) keeps one instance and captures an extra set of graphs for each listed module set, with LoRA kernels only on those modules:
+
+```bash
+vllm serve Qwen/Qwen3-8B \
+    --enable-lora --max-loras 4 \
+    --lora-modules attn=/path/to/qv-adapter mlp=/path/to/mlp-adapter \
+    --lora-variants "q_proj,v_proj;gate_proj,up_proj,down_proj"
+```
+
+Each batch uses the smallest variant that contains every module its adapters target (from the adapter checkpoint), and the default graphs otherwise, so an adapter outside every variant is still served correctly. A batch that mixes adapters uses the union of their modules: the gain needs the adapters that are served together to leave the same modules untargeted.
+
+- Module sets are separated by `;`, and module names by `,`. Names are checkpoint module names such as `q_proj`, not packed names such as `qkv_proj`; unknown names are rejected at startup (only warned about with pipeline parallelism, where a stage may lack them).
+- Each variant adds startup time and CUDA graph memory, roughly one more copy of the LoRA graphs per variant. Keep the list short.
+- Only dense linear LoRA layers are skipped; MoE, embedding and `lm_head` LoRA, and layers with their own LoRA kernels (grouped or MLA-absorbed projections), run in every variant. An adapter's MoE, embedding and `lm_head` modules do not limit its variant, unless they share a name with a dense layer (e.g. expert `gate_proj` in models with a dense or shared-expert MLP).
+- CUDA only. Not supported with `--fully-sharded-loras` or with expert-parallel MoE LoRA.

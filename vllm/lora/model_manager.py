@@ -39,6 +39,7 @@ from vllm.lora.utils import (
     process_packed_modules_mapping,
     replace_submodule,
 )
+from vllm.lora.variant_graph_capture import LoRAVariants, install_variants
 from vllm.model_executor.layers.fused_moe import MoERunner
 from vllm.model_executor.layers.pooler.tokwise import TokenPooler
 from vllm.model_executor.models import (
@@ -75,6 +76,8 @@ class AdapterLRUCache(LRUCache[int, T]):
 
 class LoRAModelManager:
     """A manager that manages multiple LoRA-fine-tuned models."""
+
+    lora_variants: LoRAVariants | None = None
 
     def __init__(
         self,
@@ -1580,4 +1583,5 @@ def create_lora_manager(
         device=device,
         **kwargs,
     )
+    install_variants(lora_manager, lora_config)
     return lora_manager

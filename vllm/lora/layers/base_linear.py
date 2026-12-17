@@ -75,6 +75,8 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
     # The adapter branch consumes the original activation, independently of
     # whether the wrapped base layer can consume a pre-quantized activation.
     requires_unquantized_input = True
+    # With --lora-variants: True while the active variant leaves this layer out.
+    variant_skip_cpu: torch.Tensor | None = None
 
     def __init__(self, base_layer: LinearBase):
         super().__init__()
@@ -236,7 +238,13 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             x = x.flatten(0, 1)
 
         lora_output: torch.Tensor | None = self.punica_wrapper.add_lora_linear(
-            output, x, self.lora_a_stacked, self.lora_b_stacked, 1.0, self.output_slices
+            output,
+            x,
+            self.lora_a_stacked,
+            self.lora_b_stacked,
+            1.0,
+            self.output_slices,
+            skip_cpu=self.variant_skip_cpu,
         )
         if not current_platform.can_update_inplace():
             output = lora_output
@@ -257,14 +265,18 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         """
         assert x.ndim in (2, 3)
         num_tokens = x.size(0) if x.ndim == 2 else x.size(1)
-        if num_tokens > LORA_DUAL_STREAM_MAX_TOKENS:
-            return self._apply_sync(x, bias)
-        output_size = sum(self.output_slices)
 
         def base_fn() -> torch.Tensor:
             quant_method = self._get_quant_method()
             apply = partial(quant_method.apply, self.base_layer, bias=bias)
             return apply_flattened(apply, x)
+
+        skip = self.variant_skip_cpu
+        if skip is not None and skip:
+            return base_fn()
+        if num_tokens > LORA_DUAL_STREAM_MAX_TOKENS:
+            return self._apply_sync(x, bias)
+        output_size = sum(self.output_slices)
 
         def lora_fn() -> torch.Tensor:
             # Must be zeros, not empty: _lora_expand_kernel exits early (without
