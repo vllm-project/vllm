@@ -171,20 +171,43 @@ inline __m512bh CVT_FP8_TO_BF16(__m256i a) {
 // we mapped cuda implementation from below link and vectorized with avx512:
 // https://github.com/thu-pacman/chitu/blob/1ed2078ec26581ebdca05b7306d4385f86edaa7c/csrc/cuda/marlin/marlin_gemm/dequant.h#L387
 //
-inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16_EXT(__m256i a) {
-  const __m512i mask0 = _mm512_set1_epi16(0x80);  // sign bit
-  const __m512i mask1 = _mm512_set1_epi16(0x7F);  // exponent and mantissa
-  const __m512i mask2 = _mm512_set1_epi16(0x4000);
-
+// The previous shift-and-bias mapping was exact for normals, but it mapped
+// exponent-field-0 lanes to (1 + m/8) * 2^-7 (after the kFP8_BIAS multiply),
+// so +/-0 decoded as +/-2^-7 and subnormals decoded as (1 + m/8) * 2^-7
+// instead of m * 2^-9. Decode through fp16 instead: the E4M3 bias (7) and
+// the fp16 bias (15) differ by 8, so the fp16 value is the exact E4M3 value
+// scaled by 2^-8, and the 3 E4M3 mantissa bits become the top 3 of fp16's
+// 10 mantissa bits. E4M3 subnormals become fp16 subnormals, which
+// `vcvtph2ps` converts exactly (it does not flush fp16 denormals), so
+// +/-0 and subnormals decode exactly. NaN (0x7F/0xFF) still decodes as
+// +/-480, as before; that predates this fix.
+inline __attribute__((always_inline)) __m512i cvt_e4m3_to_fp16_bits(
+    __m256i a) {
   __m512i x = _mm512_cvtepu8_epi16(a);
-  __m512i vsign = _mm512_and_si512(x, mask0);
-  vsign = _mm512_slli_epi16(vsign, 8);
+  __m512i low = _mm512_slli_epi16(
+      _mm512_and_si512(x, _mm512_set1_epi16(0x7F)), 7);
+  __m512i sign = _mm512_slli_epi16(
+      _mm512_and_si512(x, _mm512_set1_epi16(0x80)), 8);
+  return _mm512_or_si512(low, sign);
+}
 
-  __m512i vexp_and_mant = _mm512_and_si512(x, mask1);
-  vexp_and_mant = _mm512_slli_epi16(vexp_and_mant, 4);
+// Decode 32 E4M3 values to fp32. The results are the exact E4M3 values
+// scaled by 2^-8; callers multiply by `scale * 256.0f`.
+inline __attribute__((always_inline)) void CVT_FP8_TO_FP32(__m256i a,
+                                                            __m512& f_lo,
+                                                            __m512& f_hi) {
+  __m512i fp16 = cvt_e4m3_to_fp16_bits(a);
+  f_lo = _mm512_cvtph_ps(_mm512_castsi512_si256(fp16));
+  f_hi = _mm512_cvtph_ps(_mm512_extracti32x8_epi32(fp16, 1));
+}
 
-  // _MM_TERNLOG_A | _MM_TERNLOG_B | _MM_TERNLOG_C: 0b11111110
-  return (__m512bh)(_mm512_ternarylogic_epi32(vsign, mask2, vexp_and_mant, 0b11111110));
+inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16_EXT(__m256i a) {
+  // The returned bf16 is the exact E4M3 value scaled by 2^-8, so callers
+  // multiply by 256.0f (2^8). Every E4M3 value scaled by 2^-8 is exactly
+  // representable in bf16, so the fp32 -> bf16 round-trip here is exact.
+  __m512 f_lo, f_hi;
+  CVT_FP8_TO_FP32(a, f_lo, f_hi);
+  return _mm512_cvtne2ps_pbh(f_hi, f_lo);
 }
 
 // bias for conversion of fp8 to bf16 1/256 in float32

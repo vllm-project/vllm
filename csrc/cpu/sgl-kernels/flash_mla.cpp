@@ -90,10 +90,13 @@ inline bool is_valid_sparse_index(index_t idx, int64_t pos, int64_t topk_limit, 
 
 #if defined(CPU_CAPABILITY_AVX512)
 inline __attribute__((always_inline)) __m512i cvt_fp8_32_to_scaled_bf16(__m256i fp8, float scale) {
-  const __m512bh bf16_ext = CVT_FP8_TO_BF16_EXT(fp8);
-  const __m512 scale_vec = _mm512_mul_ps(_mm512_set1_ps(scale), _mm512_castsi512_ps(_mm512_set1_epi32(kFP8_BIAS)));
-  const __m512 f0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16_ext, 0)), scale_vec);
-  const __m512 f1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16_ext, 1)), scale_vec);
+  // CVT_FP8_TO_FP32 returns the exact E4M3 values scaled by 2^-8, so the
+  // scale vector carries 2^8 instead of the kFP8_BIAS (2^-8) used before.
+  __m512 f0, f1;
+  CVT_FP8_TO_FP32(fp8, f0, f1);
+  const __m512 scale_vec = _mm512_mul_ps(_mm512_set1_ps(scale), _mm512_set1_ps(256.0f));
+  f0 = _mm512_mul_ps(f0, scale_vec);
+  f1 = _mm512_mul_ps(f1, scale_vec);
   return (__m512i)_mm512_cvtne2ps_pbh(f1, f0);
 }
 
