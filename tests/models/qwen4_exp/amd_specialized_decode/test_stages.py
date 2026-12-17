@@ -79,9 +79,20 @@ def tp_cases(tp2, tp1):
     return params
 
 
-def rel(a, b):
-    a, b = a.double().cpu(), b.double().cpu()
-    return ((a - b).abs().max() / b.abs().max()).item()
+def row_rel_l2(a: torch.Tensor, b: torch.Tensor, floor: float = 1e-12) -> torch.Tensor:
+    """Per-row relative L2 error `||a_r - b_r||_2 / max(||b_r||_2, floor)`."""
+    a2 = a.double().cpu().reshape(a.shape[0], -1)
+    b2 = b.double().cpu().reshape(b.shape[0], -1)
+    return (a2 - b2).norm(dim=1) / b2.norm(dim=1).clamp(min=floor)
+
+
+def rel(a: torch.Tensor, b: torch.Tensor) -> float:
+    """Worst-row relative L2 error for >=2D tensors, or whole-tensor relative
+    L2 for 1D tensors (with safe floor for near-zero rows)."""
+    if a.ndim <= 1:
+        a1, b1 = a.double().cpu().flatten(), b.double().cpu().flatten()
+        return ((a1 - b1).norm() / b1.norm().clamp(min=1e-12)).item()
+    return row_rel_l2(a, b).max().item()
 
 
 class Harness:
@@ -1182,8 +1193,10 @@ def _gdn_step(harness, rows, w, x, st_idx, conv_state, ssm):
         max(gdn.proj_plan().partial_words(rows), gdn.out_plan().partial_words(rows)),
         device="cuda",
     )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
+
     harness.mbox_t.zero_()
-    _gdn_kernel(rows, False, conv_state.stride(0), ssm.stride(0))(
+    _gdn_kernel(shard(2), rows, False, conv_state.stride(0), ssm.stride(0))(
         x.data_ptr(),
         *[
             w[n].data_ptr()
@@ -1457,6 +1470,31 @@ def _moe_kernel(sh, rows, codec="bf16"):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     return launch
+
+
+def _expert_weights(gen, experts, rows, k, rows_real, k_real):
+    """MXFP4 experts [experts, rows, k] in AITER's shuffled layouts, zero past
+    `rows_real` rows of each half (`rows` covers two) and past `k_real`:
+    (data, scales [experts, rows, pad8(k / 32)], dequantized f32)."""
+    codes = torch.randint(0, 16, (experts, rows, k), generator=gen, dtype=torch.uint8)
+    codes[:, :, k_real:] = 0
+    cols = (k // 32 + 7) // 8 * 8
+    sc = torch.full((experts, rows, cols), 127, dtype=torch.uint8)
+    sc[:, :, : k // 32] = torch.randint(
+        115, 128, (experts, rows, k // 32), generator=gen, dtype=torch.uint8
+    )
+    half = rows // 2 if rows_real < rows else rows
+    for h in range(rows // half):
+        codes[:, h * half + rows_real : (h + 1) * half] = 0
+    deq = ref.E2M1[codes.long()] * torch.pow(
+        2.0, sc[:, :, : k // 32].float() - 127
+    ).repeat_interleave(32, -1)
+    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)
+    return (
+        shuffle_data(packed),
+        shuffle_scale(sc.view(experts * rows, cols)).view(experts, rows, cols),
+        deq,
+    )
 
 
 def _routed_inputs(gen, rows, picks):
@@ -1918,28 +1956,170 @@ def test_unsupported_tp_is_refused_with_every_reason():
 
 
 @pytest.mark.parametrize(
-    "tp, level, codec",
+    "tp, level, min_mb, min_kb, rows, codec",
     tp_cases(
         [
-            ("INT4", "int4"),
-            ("INT3", "int4"),
-            ("INT6", "bf16"),
-            ("FP", "bf16"),
-            ("NONE", "bf16"),
+            ("NONE", 0, 0, 192, "bf16"),
+            ("INT3", 0, 0, 192, "bf16"),
+            ("FP", 0, 0, 192, "bf16"),
+            ("INT4", 2, 0, 1, "bf16"),
+            ("INT4", 2, 0, 192, "bf16"),
+            ("INT4", 0, 0, 1, "int4"),
+            ("INT4", 0, 0, 192, "int4"),
+            ("INT4", 0, 256, 51, "bf16"),
+            ("INT4", 0, 256, 52, "int4"),
         ],
-        [("INT4", "bf16")],
+        [("INT4", 0, 0, 192, "bf16")],
     ),
 )
-def test_allreduce_codec_follows_quickreduce(monkeypatch, tp, level, codec):
-    """The TP exchange quantizes as the deployment's QuickReduce setting asks
-    (INT4 lines for INT4 and INT3), and is exact otherwise; at TP1 nothing is
-    reduced, so it is exact whatever the setting."""
+def test_allreduce_codec_follows_quickreduce(
+    monkeypatch, tp, level, min_mb, min_kb, rows, codec
+):
+    """The TP exchange quantizes to INT4 only when QuickReduce is set to INT4
+    and the bf16 payload exceeds QuickReduce's TP2 byte thresholds; at TP1
+    nothing is reduced, so it is exact whatever the setting."""
     from vllm.models.qwen4_exp.amd.specialized_decode.runtime.layers import (
         allreduce_codec,
     )
 
     monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", level)
-    assert allreduce_codec(tp) == codec
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", str(min_mb))
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", str(min_kb))
+    assert allreduce_codec(tp, rows) == codec
+
+
+def test_unsupported_rejects_batch_invariant(monkeypatch):
+    """`unsupported()` refuses `VLLM_BATCH_INVARIANT=1`."""
+    from types import SimpleNamespace
+
+    from vllm.config import CompilationMode
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import unsupported
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
+    text_cfg = SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES)))
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            enable_sleep_mode=False,
+            hf_text_config=text_cfg,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=L.TP,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            use_ubatching=False,
+            use_sequence_parallel_moe=False,
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=False,
+            use_replayssm=False,
+            mamba_cache_dtype="auto",
+            mamba_ssm_cache_dtype="auto",
+        ),
+        offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_gb=0),
+            prefetch=SimpleNamespace(offload_group_size=0),
+        ),
+        lora_config=None,
+        kv_transfer_config=None,
+        aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
+        weight_transfer_config=None,
+        speculative_config=None,
+        compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE),
+    )
+    reasons = unsupported(cfg)
+    assert any("VLLM_BATCH_INVARIANT" in r for r in reasons), reasons
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_unsupported_allows_gdn_prefix_caching(monkeypatch, prefix_caching):
+    """`unsupported()` gives the same reasons with and without GDN prefix caching:
+    the kernels update the slot of the current block in place, which is what
+    vLLM prepares with prefix caching on."""
+    from types import SimpleNamespace
+
+    from vllm.config import CompilationMode
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import unsupported
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
+    text_cfg = SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES)))
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            enable_sleep_mode=False,
+            hf_text_config=text_cfg,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=L.TP,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            use_ubatching=False,
+            use_sequence_parallel_moe=False,
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=prefix_caching,
+            use_replayssm=False,
+            mamba_cache_dtype="auto",
+            mamba_ssm_cache_dtype="auto",
+        ),
+        offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_gb=0),
+            prefetch=SimpleNamespace(offload_group_size=0),
+        ),
+        lora_config=None,
+        kv_transfer_config=None,
+        aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
+        weight_transfer_config=None,
+        speculative_config=None,
+        compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE),
+    )
+    reasons = unsupported(cfg)
+    assert not any("prefix caching" in r for r in reasons), reasons
+
+
+def test_qsa_invalid_inputs_raise_value_error():
+    """`indexer.score` and `attention.sparse_attention` raise `ValueError` on
+    invalid shapes or dtypes."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import attention, indexer
+
+    q_bad = torch.zeros(2, 4, 64, dtype=torch.bfloat16)
+    kc = torch.zeros(2, 64, 1, 128, dtype=torch.bfloat16)
+    tbl = torch.zeros(2, 1, dtype=torch.int32)
+    t2r = torch.zeros(2, dtype=torch.int32)
+    pos = torch.zeros(2, dtype=torch.int32)
+    seq = torch.zeros(2, dtype=torch.int32)
+    logits = torch.zeros(2, 64, dtype=torch.float32)
+    vis = torch.zeros(2, dtype=torch.int32)
+    with pytest.raises(ValueError):
+        indexer.score(q_bad, kc, tbl, t2r, pos, seq, 4, logits, vis)
+
+    q_f32 = torch.zeros(2, 4, 128, dtype=torch.float32)
+    with pytest.raises(ValueError):
+        indexer.score(q_f32, kc, tbl, t2r, pos, seq, 4, logits, vis)
+
+    aq_bad = torch.zeros(2, 12, 128, dtype=torch.bfloat16)
+    kv = torch.zeros(2, 1, 64, 512, dtype=torch.bfloat16)
+    sel = torch.zeros(2, 512, dtype=torch.int32)
+    attn_out = torch.zeros(2, 12, 128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        attention.sparse_attention(aq_bad, kv, sel, tbl, t2r, seq, 4, attn_out)
+
+    aq_f32 = torch.zeros(2, 12, 256, dtype=torch.float32)
+    attn_out_f32 = torch.zeros(2, 12, 256, dtype=torch.float32)
+    with pytest.raises(ValueError):
+        attention.sparse_attention(aq_f32, kv, sel, tbl, t2r, seq, 4, attn_out_f32)
 
 
 @pytest.mark.parametrize("rows", WIDTHS)
@@ -2668,8 +2848,10 @@ def _two_sided_gdn(harness) -> dict:
         max(gdn.proj_plan().partial_words(rows), gdn.out_plan().partial_words(rows)),
         device="cuda",
     )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
+
     harness.mbox_t.zero_()
-    _gdn_kernel(rows, True)(
+    _gdn_kernel(shard(2), rows, True)(
         *[
             d[n].data_ptr()
             for n in (
