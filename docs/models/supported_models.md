@@ -526,6 +526,21 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 !!! note
     LoRA on `BeamForCausalLM` has been validated with BF16 checkpoints only.
 
+!!! note
+    On ROCm with tensor and expert parallelism, `ErgoForCausalLM` steps of at least
+    `VLLM_RESIDUAL_SP_MIN_TOKENS` tokens shard the residual stream by token. On those
+    steps, `--kernel-config '{"amd_kernels": {"ergo_fused_ep_prefill": true}}'` runs the
+    MoE as `amd_kernels` fused expert parallelism (BF16 combine) with the shared expert
+    replicated on every rank, so the MoE block needs no TP collective. Per-GPU memory
+    at TP8: about 0.5 GiB for the fused-EP pool, plus about 15.8 GiB for the BF16
+    shared-expert copy, or about 8.1 GiB with `"ergo_fused_ep_shared_mxfp8": true`
+    (preshuffled MXFP8 weights and activations, CDNA4+ only, off by default).
+    A step replayed from a CUDA graph takes the path chosen for the graph's captured
+    size: a step below `VLLM_RESIDUAL_SP_MIN_TOKENS` that is padded up to a captured
+    size at or above it runs sharded.
+    `kernel_config.amd_kernels.ergo_prefill_fp8kv_max_query_len` sets the largest
+    `max_seqlen_q` served by `attn_prefill_fp8kv` (default `4096`).
+
 ## List of Multimodal Language Models
 
 The following modalities are supported depending on the model:
