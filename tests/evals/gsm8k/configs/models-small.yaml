@@ -10,6 +10,8 @@ common:
 - DeepSeek-V2-Lite-Instruct-FP8.yaml
 - Qwen3-30B-A3B-MXFP4A16.yaml
 - gemma-4-E4B-it-qat-mobile-ct.yaml
+cdna3:
+- Qwen3-30B-A3B-FP8-block.yaml
 cdna4:
 - Qwen3-1.7B-MXFP4.yaml
 - Qwen3-30B-A3B-NVFP4.yaml

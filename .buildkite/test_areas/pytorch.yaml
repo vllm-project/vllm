@@ -45,6 +45,8 @@ steps:
       dind: false
       device: mi300_dpx
       timeout_in_minutes: 45
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -231,6 +233,7 @@ steps:
       # Avoid overlapping LLVM codegen/LLD by disabling background precompilation.
       env:
         TORCHINDUCTOR_PRECOMPILATION_TIMEOUT_SECONDS: "0"
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
 

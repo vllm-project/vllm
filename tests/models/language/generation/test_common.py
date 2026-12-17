@@ -178,9 +178,8 @@ def test_models(
     model_info.check_available_online(on_fail="skip")
     model_info.check_transformers_version(on_fail="skip")
 
-    if use_rocm_aiter and (model in AITER_MODEL_LIST):
-        monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
-    elif use_rocm_aiter and model not in AITER_MODEL_LIST:
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", str(int(use_rocm_aiter)))
+    if use_rocm_aiter and model not in AITER_MODEL_LIST:
         # Skip model that are not using AITER tests.
         # When more AITER kernels are added, this list will not be
         # needed as all the models will be calling AITER kernels

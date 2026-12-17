@@ -138,6 +138,8 @@ steps:
       automatic_shard: true
       device: mi355_dpx
       timeout_in_minutes: 60
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
 
@@ -205,6 +207,8 @@ steps:
       dind: false
       device: mi355_dpx
       timeout_in_minutes: 60
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
 
@@ -499,6 +503,7 @@ steps:
       - tests/v1/kv_connector/extract_hidden_states_integration
       - vllm/platforms/rocm.py
       env:
+        VLLM_ROCM_USE_AITER: "0"
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
       - pytest -v -s -m 'not distributed' tests/v1/kv_connector/extract_hidden_states_integration
@@ -525,6 +530,8 @@ steps:
       dind: false
       device: mi355_2
       timeout_in_minutes: 30
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -608,6 +615,8 @@ steps:
       - examples/
       - tests/examples/
       - vllm/platforms/rocm.py
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
 
@@ -1070,7 +1079,7 @@ steps:
       - pytest -v -s tests/v1/determinism/test_cutlass_batch_invariance.py
       - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
       - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k aiter
-      - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
+      - VLLM_ROCM_USE_AITER=0 VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
       - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_ATTN
 
 - label: ":nvidia: (B200) Batch Invariance"
@@ -1106,6 +1115,8 @@ steps:
       automatic_shard: true
       device: mi355_1
       timeout_in_minutes: 60
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       source_file_dependencies:

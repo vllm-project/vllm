@@ -1406,8 +1406,7 @@ def test_reload_weights(
         pytest.skip(reason="Requires FP8 support")
 
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-    if use_aiter:
-        monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", str(int(use_aiter)))
 
     with vllm_runner(
         model_name=base_model,
