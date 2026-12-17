@@ -2832,6 +2832,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 self.current_wave = request_wave
             if (
                 not self.engines_running
+                and not request.abort_immediately  # needs no model execution
                 and self.scheduler.pause_state == PauseState.UNPAUSED
             ):
                 # Engines alone start waves: have the coordinator wake the others.

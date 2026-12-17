@@ -860,20 +860,22 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
 
 
 @pytest.mark.parametrize(
-    "request_wave,engines_running,pause_state,announces",
+    "request_wave,engines_running,pause_state,cleanup,announces",
     [
-        pytest.param(3, False, PauseState.UNPAUSED, True, id="current-wave"),
-        pytest.param(2, False, PauseState.UNPAUSED, True, id="stale-wave"),
-        pytest.param(4, False, PauseState.UNPAUSED, True, id="newer-wave"),
-        pytest.param(3, True, PauseState.UNPAUSED, False, id="running"),
-        pytest.param(3, False, PauseState.PAUSED_ALL, False, id="paused"),
+        pytest.param(3, False, PauseState.UNPAUSED, False, True, id="current-wave"),
+        pytest.param(2, False, PauseState.UNPAUSED, False, True, id="stale-wave"),
+        pytest.param(4, False, PauseState.UNPAUSED, False, True, id="newer-wave"),
+        pytest.param(3, True, PauseState.UNPAUSED, False, False, id="running"),
+        pytest.param(3, False, PauseState.PAUSED_ALL, False, False, id="paused"),
+        pytest.param(3, False, PauseState.UNPAUSED, True, False, id="kv-cleanup"),
     ],
 )
 def test_idle_dp_rank_announces_wave_for_new_work(
-    request_wave, engines_running, pause_state, announces
+    request_wave, engines_running, pause_state, cleanup, announces
 ):
     """An idle rank handed work announces the wave itself, since only engines
-    start waves; a paused rank waits for resume."""
+    start waves; a paused rank waits for resume, and a KV cleanup marker needs
+    no wave."""
     core = object.__new__(DPEngineCoreProc)
     core.has_coordinator = True
     core.current_wave = 3
@@ -882,10 +884,10 @@ def test_idle_dp_rank_announces_wave_for_new_work(
     core.output_queue = MagicMock()
 
     with patch.object(EngineCore, "add_request"):
-        core.add_request(MagicMock(), request_wave)
+        core.add_request(MagicMock(abort_immediately=cleanup), request_wave)
 
+    assert core.engines_running == (engines_running or announces)
     if announces:
-        assert core.engines_running
         _, outputs = core.output_queue.put_nowait.call_args.args[0]
         assert outputs.start_wave == max(request_wave, 3)
     else:
