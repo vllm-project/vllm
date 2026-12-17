@@ -252,16 +252,12 @@ class StoreLoadPlanner:
             resolve_dcp_kv_block_size(group, dcp_size) for group in groups
         )
         # Stores hold the transferable groups; the others are rebuilt from them
-        # after a load. An external hit must cover every block its allocation
-        # restores.
+        # after a load.
         self._store_group_ids = kv_cache_config.prefix_cacheable_group_ids
         store_group_ids = set(self._store_group_ids)
         self._lookup_groups = [
             group._replace(
-                manager_config=group.manager_cls.external_hit_config(
-                    group.manager_config
-                ),
-                group_ids=[i for i in group.group_ids if i in store_group_ids],
+                group_ids=[i for i in group.group_ids if i in store_group_ids]
             )
             for group in ordered_prefix_lookup_groups(groups)
             if not store_group_ids.isdisjoint(group.group_ids)

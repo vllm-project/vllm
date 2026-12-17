@@ -136,7 +136,7 @@ class MooncakeStoreCoordinator:
                 end_block=end_block,
                 alignment_tokens=self.lcm_block_size,
                 block_size=g.block_size,
-                manager_config=g.manager_cls.external_hit_config(g.manager_config),
+                manager_config=g.manager_config,
                 retention_interval=self.retention_interval,
                 reachable_boundaries=reachable_boundaries,
                 # Worker initialization has already resolved DCP in this block size.

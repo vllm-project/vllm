@@ -311,15 +311,26 @@ def _reachable_store_block_mask(
 ) -> list[bool] | None:
     """Build the block mask for a range of candidate offload chunks."""
     blocks_per_chunk = config.blocks_per_chunk
-    manager_cls = group_config.manager_cls
-    return manager_cls.reachable_block_mask(
+    manager_config = group_config.manager_config
+    if (
+        isinstance(manager_config.params, SlidingWindowManager.Params)
+        and manager_config.params.extra_retained_tokens
+    ):
+        # Offload restores all allocated history, including MTP re-prefill
+        # tokens. Widen only the store mask, not the model's attention window.
+        manager_config = manager_config.replace_params(
+            sliding_window=(
+                manager_config.params.sliding_window
+                + manager_config.params.extra_retained_tokens
+            ),
+            extra_retained_tokens=0,
+        )
+    return group_config.manager_cls.reachable_block_mask(
         start_block=start_chunk_idx * blocks_per_chunk,
         end_block=end_chunk_idx * blocks_per_chunk,
         alignment_tokens=config.alignment_tokens,
         block_size=group_config.block_size,
-        # Offload restores all allocated history, including MTP re-prefill
-        # tokens: widen only the store mask, not the attention window.
-        manager_config=manager_cls.external_hit_config(group_config.manager_config),
+        manager_config=manager_config,
         retention_interval=config.retention_interval,
         reachable_boundaries=reachable_boundaries,
         dcp_world_size=config.dcp_world_size,

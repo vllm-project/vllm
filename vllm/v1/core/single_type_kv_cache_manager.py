@@ -75,11 +75,6 @@ class SingleTypeKVCacheManager(ABC):
         return ManagerConfig(cls, cls.Params(**params))
 
     @classmethod
-    def external_hit_config(cls, config: ManagerConfig) -> ManagerConfig:
-        """The policy whose hit covers every block an external hit restores."""
-        return config
-
-    @classmethod
     def layer_config(cls, spec: KVCacheSpec, **params: Any) -> KVCacheLayerConfig:
         """A layer whose KV cache this manager allocates with `Params(**params)`."""
         return KVCacheLayerConfig(cls.config(**params), spec)
@@ -1110,19 +1105,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
         return not (params.bounded_replay or params.rebuilt_by_replay)
-
-    @classmethod
-    def external_hit_config(cls, config: ManagerConfig) -> ManagerConfig:
-        """An external hit allocates the re-prefill tail (`extra_retained_tokens`)
-        below the window, so its hit must cover those blocks too."""
-        params = config.params
-        assert isinstance(params, SlidingWindowManager.Params)
-        if not params.extra_retained_tokens:
-            return config
-        return config.replace_params(
-            sliding_window=params.sliding_window + params.extra_retained_tokens,
-            extra_retained_tokens=0,
-        )
 
     @classmethod
     def prefix_replay_tokens(cls, config: ManagerConfig) -> int:
