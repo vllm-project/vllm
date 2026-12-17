@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import msgspec
 import pydantic
+import regex as re
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 

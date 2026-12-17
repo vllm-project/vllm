@@ -20,17 +20,20 @@ from vllm.v1.worker.gpu.activation_monitor import (
 
 
 class _DummyEagle3Model(EagleModelMixin, nn.Module, SupportsEagle3):
-    def __init__(self, drafter_layers: tuple[int, ...], supports_pp: bool = False):
+    def __init__(self, drafter_layers: tuple[int, ...]):
         super().__init__()
         self.drafter_layers = drafter_layers
         self.configured_layers: tuple[int, ...] = ()
-        self.supports_aux_hidden_states_over_pp = supports_pp
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.configured_layers = layers
 
     def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
         return self.drafter_layers
+
+
+class _DummyPPEagle3Model(_DummyEagle3Model):
+    supports_aux_hidden_states_over_pp = True
 
 
 def _write_probe(tmp_path, tap_ids, tensors=None) -> ActivationMonitorConfig:
@@ -109,6 +112,6 @@ def test_shared_aux_hidden_states_with_drafter_and_pp(tmp_path):
     vllm_cfg.parallel_config.pipeline_parallel_size = 2
     with pytest.raises(ValueError, match="pipeline parallelism"):
         set_activation_monitor_aux_layers(model, vllm_cfg)
-    pp_model = _DummyEagle3Model((6, 4, 2), supports_pp=True)
+    pp_model = _DummyPPEagle3Model((6, 4, 2))
     set_activation_monitor_aux_layers(pp_model, vllm_cfg)
     assert pp_model.configured_layers == (1, 4)
