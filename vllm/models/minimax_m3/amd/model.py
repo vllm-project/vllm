@@ -874,12 +874,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             num_kv_heads=self.num_kv_heads,
             emits_sparse_block_table=self.indexer_emits_table,
         )
+        impl_kwargs: dict[str, Any] = {}
         if self.nvfp4_kv_aiter:
             from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
                 MiniMaxM3SparseRocmNvfp4AiterImpl,
             )
 
             main_impl_cls = MiniMaxM3SparseRocmNvfp4AiterImpl
+            impl_kwargs = {"local_blocks": config.index_local_blocks}
         # impl is AttentionImplBase (broader than AttentionLayerBase's annotation).
         self.impl: MiniMaxM3SparseImpl = main_impl_cls(  # type: ignore[assignment]
             self.num_heads,
@@ -889,6 +891,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             kv_cache_dtype=self.kv_cache_dtype,
             topk_blocks=config.index_topk_blocks,
             sparse_block_size=config.index_block_size,
+            **impl_kwargs,
         )
         self.use_aiter_sparse_pa = not self.use_nvfp4_kv and (
             minimax_m3_use_aiter_sparse_pa(

@@ -60,9 +60,22 @@ def _nvfp4_kv_cache(num_blocks: int, num_kv_heads: int):
     return cache, *deq
 
 
-def _batch(num_kv_heads: int):
-    """Metadata, block table and top-k selection of the mixed batch, with each
-    row's request and absolute position."""
+def _topk(row_pos: torch.Tensor, num_kv_heads: int) -> torch.Tensor:
+    """Random visible blocks; the row's own block is always among them."""
+    own = (row_pos // BLK).tolist()
+    topk = torch.full((num_kv_heads, len(own), TOPK), -1, dtype=torch.int32)
+    for h in range(num_kv_heads):
+        for r, last in enumerate(own):
+            picked = torch.randperm(last)[: TOPK - 1].tolist() + [last]
+            topk[h, r, : len(picked)] = torch.tensor(picked)[
+                torch.randperm(len(picked))
+            ]
+    return topk.to(DEV)
+
+
+def _batch():
+    """Metadata and block table of the mixed batch, with each row's request and
+    absolute position."""
     seq_lens = torch.tensor(DECODE_LENS + [s for s, _ in PREFILLS], dtype=torch.int32)
     q_lens = torch.tensor([q for _, q in PREFILLS], dtype=torch.int32)
     num_blocks = int(seq_lens.max()) // BLK + 1
@@ -77,15 +90,6 @@ def _batch(num_kv_heads: int):
     row = torch.arange(nd, device=DEV)
     row_req = torch.cat([row // QLEN, req_id + nd_reqs])
     row_pos = torch.cat([seq_lens[row // QLEN] - QLEN + row % QLEN, abs_pos])
-    # Random visible blocks; the row's own block is always among them.
-    own = (row_pos // BLK).tolist()
-    topk = torch.full((num_kv_heads, len(own), TOPK), -1, dtype=torch.int32)
-    for h in range(num_kv_heads):
-        for r, last in enumerate(own):
-            picked = torch.randperm(last)[: TOPK - 1].tolist() + [last]
-            topk[h, r, : len(picked)] = torch.tensor(picked)[
-                torch.randperm(len(picked))
-            ]
     metadata = MiniMaxM3SparseMetadata(
         seq_lens=seq_lens,
         max_seq_len=int(seq_lens.max()),
@@ -115,7 +119,7 @@ def _batch(num_kv_heads: int):
             decode_query_len=QLEN,
         ),
     )
-    return metadata, block_table, topk.to(DEV), row_req, row_pos
+    return metadata, block_table, row_req, row_pos
 
 
 def _reference(q, k, v, topk, block_table, row_req, row_pos, scale):
@@ -134,29 +138,48 @@ def _reference(q, k, v, topk, block_table, row_req, row_pos, scale):
     return out
 
 
+@pytest.mark.parametrize("local_blocks", [0, 1])
 @pytest.mark.parametrize("num_kv_heads", [1, 2])
-def test_attend_matches_dequantized_cache(num_kv_heads):
-    """A mixed decode + prefill batch through the impl: every KV head's rows
-    attend their own selected blocks, causally, as on the dequantized cache."""
+def test_attend_matches_dequantized_cache(num_kv_heads, local_blocks):
+    """A mixed decode + prefill batch through two layers of one step, each with
+    its own selection: every KV head's rows attend their own selected blocks,
+    causally, as on the dequantized cache, also when the layers share the
+    step's decode plan (local_blocks=1)."""
     torch.manual_seed(0)
-    metadata, block_table, topk, row_req, row_pos = _batch(num_kv_heads)
+    metadata, block_table, row_req, row_pos = _batch()
     kv_cache, k, v = _nvfp4_kv_cache(int(block_table.max()) + 1, num_kv_heads)
     heads, scale = num_kv_heads * GROUP, D**-0.5
     query = torch.randn(metadata.num_actual_tokens, heads * D, device=DEV).bfloat16()
-    impl = MiniMaxM3SparseRocmNvfp4AiterImpl(
-        heads, D, scale, num_kv_heads, "nvfp4", topk_blocks=TOPK, sparse_block_size=BLK
-    )
-    layer = SimpleNamespace(layer_name=LAYER, topk_indices_buffer=topk)
+    q = query.view(-1, num_kv_heads, GROUP, D)
     context = ForwardContext(
         no_compile_layers={}, attn_metadata={LAYER: metadata}, slot_mapping={}
     )
     with override_forward_context(context):
-        output = impl.forward(layer, query, kv_cache, torch.empty_like(query))
-    output = output.float().view(-1, num_kv_heads, GROUP, D)
-    q = query.view(-1, num_kv_heads, GROUP, D)
-    for h in range(num_kv_heads):
-        expected = _reference(
-            q[:, h], k[:, h], v[:, h], topk[h], block_table, row_req, row_pos, scale
-        )
-        # BF16 output: half an ulp is 1.6e-2 for values in [4, 8).
-        torch.testing.assert_close(output[:, h], expected, rtol=0, atol=2e-2)
+        for _ in range(2):
+            topk = _topk(row_pos, num_kv_heads)
+            impl = MiniMaxM3SparseRocmNvfp4AiterImpl(
+                heads,
+                D,
+                scale,
+                num_kv_heads,
+                "nvfp4",
+                topk_blocks=TOPK,
+                sparse_block_size=BLK,
+                local_blocks=local_blocks,
+            )
+            layer = SimpleNamespace(layer_name=LAYER, topk_indices_buffer=topk)
+            output = impl.forward(layer, query, kv_cache, torch.empty_like(query))
+            output = output.float().view(-1, num_kv_heads, GROUP, D)
+            for h in range(num_kv_heads):
+                expected = _reference(
+                    q[:, h],
+                    k[:, h],
+                    v[:, h],
+                    topk[h],
+                    block_table,
+                    row_req,
+                    row_pos,
+                    scale,
+                )
+                # BF16 output: half an ulp is 1.6e-2 for values in [4, 8).
+                torch.testing.assert_close(output[:, h], expected, rtol=0, atol=2e-2)

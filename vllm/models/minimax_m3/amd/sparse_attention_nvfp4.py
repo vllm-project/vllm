@@ -6,6 +6,7 @@ The cache spec is NVIDIA's, but the bytes inside a page are laid out for the
 FlyDSL kernels, so pages are not interchangeable with NVIDIA's.
 """
 
+import weakref
 from dataclasses import replace
 from typing import Any, ClassVar
 
@@ -237,6 +238,42 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
         )
 
 
+class _WorkPlans:
+    """AITER pa_decode work plans, refreshed in place. With `per_step`, a plan
+    is refreshed by the first call of a forward step (or of a CUDA graph
+    capture) only and reused by the later layers of that step."""
+
+    def __init__(self, per_step: bool = False) -> None:
+        self.per_step = per_step
+        self.plans: dict[tuple[int, int, int], Any] = {}
+        self.fresh: set[tuple[int, int, int]] = set()
+        self.step: tuple[weakref.ref | None, bool] = (None, False)
+
+    def get(
+        self, lens: torch.Tensor, key: tuple[int, int, int], max_partitions: int | None
+    ) -> Any:
+        from aiter.ops.flydsl.pa_decode import plan_pa_decode
+
+        if self.per_step:
+            ctx = get_forward_context()
+            capturing = torch.cuda.is_current_stream_capturing()
+            ref, was_capturing = self.step
+            if ref is None or ref() is not ctx or was_capturing != capturing:
+                self.step = (weakref.ref(ctx), capturing)
+                self.fresh.clear()
+            if key in self.fresh:
+                return self.plans[key]
+            self.fresh.add(key)
+        plan = self.plans[key] = plan_pa_decode(
+            lens, 1, max_partitions=max_partitions, plan=self.plans.get(key)
+        )
+        return plan
+
+
+# Decode plans of the layers whose rows always select their own block.
+_STEP_PLANS = _WorkPlans(per_step=True)
+
+
 class MiniMaxM3SparseRocmNvfp4AiterImpl(MiniMaxM3SparseImpl):
     """AITER FlyDSL paged attention (gfx1250): every query row attends its
     selected pages as a sequence of its own. A side of a block holds its packed
@@ -245,16 +282,17 @@ class MiniMaxM3SparseRocmNvfp4AiterImpl(MiniMaxM3SparseImpl):
     # Rows of one AITER work plan.
     MAX_ROWS = 4096
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, local_blocks: int = 0, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         if (self.head_size, self.block_size) != (128, 128):
             raise ValueError(
                 "MiniMax M3 NVFP4 KV cache on gfx1250 needs head_dim 128 and "
                 f"128-token blocks (got {self.head_size}, {self.block_size})"
             )
-        # AITER decode work plans by row count, allocated by the first call
-        # (the attend is never captured) and refreshed in place.
-        self._decode_plans: dict[int, Any] = {}
+        # When the indexer always selects the row's own (last) block, a decode
+        # row's sparse context length depends on its position only, the same
+        # in every layer, so all layers share one plan per step.
+        self._decode_plans = _STEP_PLANS if local_blocks >= 1 else _WorkPlans()
 
     def _attend(
         self,
@@ -262,10 +300,10 @@ class MiniMaxM3SparseRocmNvfp4AiterImpl(MiniMaxM3SparseImpl):
         kv_cache: torch.Tensor,
         sparse_tables: list[tuple[torch.Tensor, torch.Tensor]],  # per KV head
         out: torch.Tensor,
-        plans: dict[int, Any],  # by row count
+        plans: _WorkPlans,
         max_partitions: int | None = None,
     ) -> None:
-        from aiter.ops.flydsl.pa_decode import pa_decode, plan_pa_decode
+        from aiter.ops.flydsl.pa_decode import pa_decode
 
         group = self.num_heads // self.num_kv_heads
         (k, k_scale), (v, v_scale) = (
@@ -278,12 +316,7 @@ class MiniMaxM3SparseRocmNvfp4AiterImpl(MiniMaxM3SparseImpl):
             for start in range(0, q.shape[0], self.MAX_ROWS):
                 rows = slice(start, start + self.MAX_ROWS)
                 num_rows = lens[rows].shape[0]
-                plan = plans[num_rows] = plan_pa_decode(
-                    lens[rows],
-                    1,
-                    max_partitions=max_partitions,
-                    plan=plans.get(num_rows),
-                )
+                plan = plans.get(lens[rows], (num_rows, start, h), max_partitions)
                 pa_decode(
                     out[rows, heads],
                     q[rows, heads],
@@ -356,5 +389,7 @@ class MiniMaxM3SparseRocmNvfp4AiterImpl(MiniMaxM3SparseImpl):
             ]
             # One partition a row: a prefill batch has more rows than the
             # device runs partitions.
-            self._attend(q[nd:], kv_cache, tables, out[nd:], {}, max_partitions=1)
+            self._attend(
+                q[nd:], kv_cache, tables, out[nd:], _WorkPlans(), max_partitions=1
+            )
         return output
