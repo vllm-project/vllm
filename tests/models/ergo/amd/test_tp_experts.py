@@ -6,22 +6,22 @@ CDNA4: each rank holds every expert's w1 rows `r I / tp ..` and w2 rows
 `r H / tp ..` with the whole intermediate, and the stock MoE layer runs on
 them.
 
-- The loader puts each expert's checkpoint rows where the rank's slices say.
-- The MoE layer's routed output against a float64 reference of the same
-  experts that rounds where the layer stores: stage 1's bf16 ReLU² rows, the
-  intermediate in MXFP8 where the layer gathers it so, each route's bf16 row,
-  each pick's bf16 normed row. At row counts on and around each branch's
-  threshold: a bf16 or an MXFP8 intermediate, gathered by RCCL or on the copy
-  engines in even and uneven token chunks (one exchange after another), and a
-  last-dim or a dim-0 gather of the routed rows. Also replayed from a CUDA
-  graph of a decode-sized step past the launch's widths, whose last rows are
-  graph padding (expert ids -1), on new rows. A row
-  whose top-8 sits at a near tie in the reference may route differently; at
-  most a quarter of a step's rows (one at fewer) may be set aside for that.
-- The shared expert's output against a float64 reference of the all-reduced
-  TP shards: beside the routed chain (all-reduced at its end, or on the aux
-  stream from `AUX_SHARED_MIN_ROWS` rows), and with the `shared_ffn` route on
-  its packed weights at the rows it serves and past them.
+- The loader puts each expert's checkpoint rows where the rank's slices say,
+  and the shared down projection's rows `r H / tp ..` whole along its K.
+- The MoE layer's output against a float64 reference of the same experts that
+  rounds where the layer stores: stage 1's bf16 ReLU² rows, the intermediate
+  in MXFP8 where the layer gathers it so, each route's bf16 row, each pick's
+  bf16 normed row; plus the shared expert, its ReLU² rows gathered as the
+  routed intermediate is, its down projection whole along K rounded once,
+  normed with its scale and added as the FFN boundary would. At row counts on
+  and around each branch's threshold: a bf16 or an MXFP8 intermediate,
+  gathered by RCCL or on the copy engines in even and uneven token chunks (one
+  exchange after another), and a last-dim or a dim-0 gather of the routed
+  rows. Also replayed from a CUDA graph of a decode-sized step past the
+  launch's widths, whose last rows are graph padding (expert ids -1), on new
+  rows. A row whose top-8 sits at a near tie in the reference may route
+  differently; at most a quarter of a step's rows (one at fewer) may be set
+  aside for that.
 """
 
 import pytest
@@ -32,9 +32,7 @@ from tests.models.common.specialized_decode.reference import bf16_rne, dequant_m
 from tests.models.ergo.amd import mono_reference as M
 from tests.utils import multi_process_parallel
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.ops.moe import RELU2_MLP_MAX_ROWS
 from vllm.models.ergo.amd.tp_experts import (
-    AUX_SHARED_MIN_ROWS,
     CE_MIN_TOKENS,
     GATHER_DIM0_MIN_TOKENS,
     MXFP8_MIN_ROUTES,
@@ -42,15 +40,11 @@ from vllm.models.ergo.amd.tp_experts import (
 
 F64 = torch.float64
 # a decode step, a verify step, the fewest rows of an MXFP8 intermediate, and
-# around the fewest of a dim-0 gather of the routed rows, of an aux-stream
-# shared all-reduce and of the copy-engine gathers, and uneven chunks past them
+# around the fewest of a dim-0 gather of the routed rows and of the copy-engine
+# gathers, and uneven chunks past them
 ROWS = sorted(
     {1, 7, MXFP8_MIN_ROUTES // L.TOPK, 3 * CE_MIN_TOKENS // 2 + 1}
-    | {
-        n + d
-        for n in (GATHER_DIM0_MIN_TOKENS, AUX_SHARED_MIN_ROWS, CE_MIN_TOKENS)
-        for d in (-1, 0, 1)
-    }
+    | {n + d for n in (GATHER_DIM0_MIN_TOKENS, CE_MIN_TOKENS) for d in (-1, 0, 1)}
 )
 # a graph-captured step past the launch's widths, and its rows of padding
 GRAPH_ROWS, PADDING = 24, 5
@@ -103,27 +97,28 @@ def _reference(x, moe, experts, tp: int, rank: int, mxfp8: bool):
     return _gather_last(mine).to(torch.bfloat16), clear
 
 
-def _shared_reference(x, moe, tp: int) -> torch.Tensor:
-    """The shared expert's output (before its norm): every rank's bf16 partial
-    of its TP shard, summed and rounded to bf16 as the all-reduce stores it."""
-    from vllm.distributed import get_tp_group
-
+def _folded_reference(routed, x, moe, mxfp8: bool) -> torch.Tensor:
+    """The routed rows `routed` (bf16 `[S, H]`) plus the shared expert: every
+    rank's ReLU² rows of its up projection (in MXFP8 where the layer gathers
+    them so), the down projection on all of them whole along K, rounded once,
+    normed with its scale and added and rounded as the FFN boundary does."""
     up, down = (
         lin.weight.to(F64) for lin in (moe.shared_up_proj, moe.shared_down_proj)
     )
     act = bf16_rne(torch.relu(bf16_rne(x.to(F64) @ up.T)).square())
-    part = bf16_rne(act @ down.T)
-    parts = part.new_empty(tp, *part.shape)
-    torch.distributed.all_gather_into_tensor(
-        parts, part, group=get_tp_group().device_group
-    )
-    return parts.sum(0).to(M.BF16)
+    if mxfp8:
+        act = M.dequant_mxfp8(*M.mxfp8(act.float())).to(F64)
+    shared = _gather_last(bf16_rne(_gather_last(act) @ down.T))
+    rms = (shared.square().mean(-1, keepdim=True) + moe.eps).sqrt()
+    scale = moe.shared_expert_output_norm.scale.to(F64)
+    return bf16_rne(routed.to(F64) + bf16_rne(shared / rms * scale)).to(M.BF16)
 
 
 def _check_loader(tp: int, rank: int, device) -> None:
     """The checkpoint rows of two experts through the routed experts' own
     weight loader: w13 rows `r I / tp ..`, w2 rows `r H / tp ..`, every column,
-    weights and block scales alike."""
+    weights and block scales alike; and the shared down projection's rows
+    `r H / tp ..`, every column."""
     from vllm.config import set_current_vllm_config
     from vllm.models.ergo.amd.moe import ErgoMoE
     from vllm.utils.torch_utils import set_default_torch_dtype
@@ -152,6 +147,10 @@ def _check_loader(tp: int, rank: int, device) -> None:
             n = shape[0] // tp
             got = param.data[e].view(torch.uint8)
             assert torch.equal(got, full[rank * n : (rank + 1) * n]), (name, e)
+    down = moe.shared_down_proj.weight
+    full = torch.randn(h, L.SHARED_INTER, generator=g, device=device).to(M.BF16)
+    down.weight_loader(down, full)
+    assert torch.equal(down.data, full[rank * h // tp : (rank + 1) * h // tp])
 
 
 def _check_layer(tp: int, rank: int, device) -> None:
@@ -174,17 +173,15 @@ def _check_layer(tp: int, rank: int, device) -> None:
         g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
         x = torch.randn(s, L.HIDDEN, generator=g, device=device).to(M.BF16)
         with set_current_vllm_config(vc), set_forward_context(None, vc):
-            routed, shared = moe(x)
+            out, shared = moe(x)
+        assert shared is None
         mxfp8 = moe.mxfp8_activations and s * L.TOPK >= MXFP8_MIN_ROUTES
         want, clear = _reference(x, moe, experts[i], tp, rank, mxfp8)
-        assert M.same_on_every_rank(routed), s
-        c, r = M.cos(routed[clear], want[clear]), M.rel(routed[clear], want[clear])
+        want = _folded_reference(want, x, moe, mxfp8)
+        assert M.same_on_every_rank(out), s
+        c, r = M.cos(out[clear], want[clear]), M.rel(out[clear], want[clear])
         if int((~clear).sum()) > max(1, s // 4) or not (c >= BOUND[0] and r < BOUND[1]):
             failures.append((s, int((~clear).sum()), c, r))
-        want = _shared_reference(x, moe, tp)
-        c, r = M.cos(shared, want), M.rel(shared, want)
-        if not (M.same_on_every_rank(shared) and c >= BOUND[0] and r < BOUND[1]):
-            failures.append((s, "shared", c, r))
     assert not failures, failures
     assert moe.ce_gathers[0].exchanges - exchanges == sum(
         s >= CE_MIN_TOKENS for s in ROWS
@@ -209,53 +206,18 @@ def _check_graph(vc, moe, experts, tp: int, rank: int, device) -> None:
     ):
         moe(x_in)
         with graph_capture(device) as ctx, torch.cuda.graph(graph, stream=ctx.stream):
-            routed, shared = moe(x_in)
+            out, _ = moe(x_in)
     g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
     x = torch.randn(n, L.HIDDEN, generator=g, device=device).to(M.BF16)
     x_in[:n] = x
     graph.replay()
     want, clear = _reference(x, moe, experts, tp, rank, mxfp8=False)
-    got = routed[:n]
-    assert M.same_on_every_rank(got) and M.same_on_every_rank(shared[:n])
+    want = _folded_reference(want, x, moe, mxfp8=False)
+    got = out[:n]
+    assert M.same_on_every_rank(got)
     assert int((~clear).sum()) <= 1
     c, r = M.cos(got[clear], want[clear]), M.rel(got[clear], want[clear])
     assert c >= BOUND[0] and r < BOUND[1], (c, r)
-    want = _shared_reference(x, moe, tp)
-    c, r = M.cos(shared[:n], want), M.rel(shared[:n], want)
-    assert c >= BOUND[0] and r < BOUND[1], ("shared", c, r)
-
-
-def _check_shared_ffn(tp: int, rank: int, device) -> None:
-    from vllm.config import set_current_vllm_config
-    from vllm.forward_context import set_forward_context
-    from vllm.model_executor.model_loader.utils import process_weights_after_loading
-    from vllm.models.ergo.amd.moe import ErgoMoE
-    from vllm.utils.torch_utils import set_default_torch_dtype
-
-    vc = M.engine_config(tp, ep=False)
-    vc.kernel_config.amd_kernels.enabled = True
-    vc.kernel_config.amd_kernels.ergo_ffn_packed_weights = True
-    prefix = "model.layers.1.feed_forward"
-    with set_current_vllm_config(vc), set_default_torch_dtype(M.BF16), device:
-        moe = ErgoMoE(vc, vc.model_config.hf_config, prefix=prefix)
-    for name, p in moe.named_parameters():
-        M._fill(f"{prefix}.{name}", p.data, rank, ep=False)
-    with set_current_vllm_config(vc):
-        process_weights_after_loading(moe, vc.model_config, device)
-    assert moe.akr_shared is not None
-    max_rows = RELU2_MLP_MAX_ROWS[L.si(tp)]
-    failures = []
-    for s in (1, 7, max_rows, max_rows + 1):
-        g = torch.Generator(device=device).manual_seed(s)  # alike on every rank
-        x = torch.randn(s, L.HIDDEN, generator=g, device=device).to(M.BF16)
-        with set_current_vllm_config(vc), set_forward_context(None, vc):
-            _, shared = moe(x)
-        want = _shared_reference(x, moe, tp)
-        assert M.same_on_every_rank(shared), s
-        c, r = M.cos(shared, want), M.rel(shared, want)
-        if not (c >= BOUND[0] and r < BOUND[1]):
-            failures.append((s, c, r))
-    assert not failures, failures
 
 
 def _remote(tp: int, *checks):
@@ -275,16 +237,3 @@ def test_tp_experts_match_the_reference(monkeypatch: pytest.MonkeyPatch, tp: int
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     multi_process_parallel(monkeypatch, tp, 1, _remote(tp, _check_loader, _check_layer))
-
-
-@pytest.mark.skipif(not M.on_gfx950(), reason="the route's kernel targets gfx950")
-@pytest.mark.parametrize(
-    # the TP sizes whose shared-expert shard the route has a kernel for
-    "tp",
-    [tp for tp in L.SUPPORTED_TPS if L.si(tp) in RELU2_MLP_MAX_ROWS],
-)
-def test_tp_shared_ffn_matches_the_reference(monkeypatch: pytest.MonkeyPatch, tp: int):
-    if torch.accelerator.device_count() < tp:
-        pytest.skip(f"needs {tp} GPUs")
-    pytest.importorskip("amd_kernels")
-    multi_process_parallel(monkeypatch, tp, 1, _remote(tp, _check_shared_ffn))

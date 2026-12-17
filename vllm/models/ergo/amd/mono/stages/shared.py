@@ -3,7 +3,9 @@
 """The TP-sharded shared expert: `up` (this rank's 1024 rows, K 8192 in two
 halves) -> bf16, relu2 in fp32 -> bf16 HS, then `down` (8192 rows, K 1024)
 -> bf16 partial -> every rank's AR2. Its output norm runs after the
-all-reduce (`boundary.stage_ffn_boundary`)."""
+all-reduce (`boundary.stage_ffn_boundary`). With TP-sharded routed experts
+(TPX) the HS columns go to every rank's HSX instead, and the down projection
+runs on this rank's hidden rows (`tpx.stage_shared_down`)."""
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -15,6 +17,7 @@ from vllm.models.ergo.amd.mono.base import WAVES, row_sum
 from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
+    CM_SYS,
     bf16_pair,
     bf16_round,
     mfma_bf16,
@@ -81,14 +84,10 @@ def stage_up(c, cta_idx, ops):
                     v = bf16_round(row_sum(red, 2 * rp + d, ti))
                     v = fx.max(v, fx.Float32(0.0))
                     vs.append(v * v)
-                bo.buffer_store(
-                    bf16_pair(vs[0], vs[1]).bitcast(fx.Int32),
-                    rsrc(c["hs"]),
-                    (t * si + rg * ROWS + 2 * rp) // 2,
-                    cache_modifier=CM_DEV,
-                )
+                _store_hs(c, t, rg * ROWS + 2 * rp, vs)
             gpu.barrier()
-        CP.publish(c, "hsf", rg)
+        if const_expr(not c["tpx"]):
+            CP.publish(c, "hsf", rg)
         gpu.barrier()
         return
     rg, h = cta_idx // UP_PARTS, cta_idx % UP_PARTS
@@ -120,16 +119,32 @@ def stage_up(c, cta_idx, ops):
                     )
                     v = fx.max(v, fx.Float32(0.0))
                     vs.append(v * v)
-                bo.buffer_store(
-                    bf16_pair(vs[0], vs[1]).bitcast(fx.Int32),
-                    rsrc(c["hs"]),
-                    (t * si + rg * ROWS + 2 * rp) // 2,
-                    cache_modifier=CM_DEV,
-                )
+                _store_hs(c, t, rg * ROWS + 2 * rp, vs)
         gpu.barrier()
-    if h == 0:
-        CP.publish(c, "hsf", rg)
+    if const_expr(not c["tpx"]):  # noqa: SIM102
+        if h == 0:
+            CP.publish(c, "hsf", rg)
     gpu.barrier()
+
+
+def _store_hs(c, t, col, vs):
+    """HS columns col, col + 1 of token t: this rank's HS, or (TPX) every
+    rank's HSX at this rank's columns, the pair's sign bits clear (ReLU² >= 0;
+    a NaN's cleared) so a written word never reads as pending."""
+    word = bf16_pair(vs[0], vs[1]).bitcast(fx.Int32)
+    if const_expr(not c["tpx"]):
+        bo.buffer_store(
+            word, rsrc(c["hs"]), (t * c["si"] + col) // 2, cache_modifier=CM_DEV
+        )
+        return
+    from vllm.models.ergo.amd.mono.stages import tpx as TX
+
+    word = word & fx.Int32(0x7FFF7FFF)
+    at = (t * L.SHARED_INTER + c["rank"] * c["si"] + col) // 2
+    for r in TX._treg(c, "tshs"):
+        bo.buffer_store(
+            word, rsrc(r, c["S"] * L.SHARED_INTER * 2), at, cache_modifier=CM_SYS
+        )
 
 
 def pack_mxfp8(w):

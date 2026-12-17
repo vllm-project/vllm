@@ -155,9 +155,12 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
             "rpart": R.R_TASKS * s * L.ROWS,
             "rlog": s * L.EXPERTS,
             "spart": up_groups * s * L.ROWS,
-            "ssqe": picks * BLOCKS,
-            "rstd": picks,
+            # TPX: the shared rows are picks S TOPK + t, and the shared down's
+            # fp32 partials (K chunk, token, this rank's hidden column)
+            "ssqe": (picks + s) * BLOCKS,
+            "rstd": picks + s,
             "fpart": s * qr * F.PARTS,
+            "spart2": s * H,
         }.items()
     )
     for name, nbytes in (
@@ -178,7 +181,7 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
 
 
 MAILBOXES = (
-    "stat1", "stat2", "rpart", "rlog", "spart", "ssqe", "rstd", "fpart",
+    "stat1", "stat2", "rpart", "rlog", "spart", "ssqe", "rstd", "fpart", "spart2",
 )  # fmt: skip
 BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
 
@@ -188,8 +191,9 @@ def scratch_bytes(layout: dict) -> int:
 
 
 PEER_REGIONS = ("ar1", "ar2", "ar3", "st1", "st2")
-# TPX: the SSQE mailbox, INTER / INTERS every rank pushes its part of
-TPX_REGIONS = ("tssqe", "tinter", "tinters")
+# TPX: the SSQE mailbox, INTER / INTERS and the shared HS (HSX) every rank
+# pushes its part of
+TPX_REGIONS = ("tssqe", "tinter", "tinters", "tshs")
 
 
 def peer_layout(tp: int = L.TP):
@@ -202,9 +206,10 @@ def peer_layout(tp: int = L.TP):
     return pair_layout(
         [("ar1", ar), ("ar2", ar), ("ar3", ar), ("st1", st), ("st2", st)]
         + [
-            ("tssqe", picks * BLOCKS),
+            ("tssqe", (picks + S_MAX) * BLOCKS),
             ("tinter", picks * L.INTER // 8),
             ("tinters", picks * E.INTERS_WORDS * 4 // 8),
+            ("tshs", S_MAX * L.SHARED_INTER * 2 // 8),
         ],
         start=guard.FLAG_BYTES,
     )
@@ -308,7 +313,9 @@ def build_layer(key: LayerBuild):
             kof: fx.Array[fx.Int8, nslot * sp, 16]
             scan: fx.Array[fx.Int32, WAVES, 16]
             ssq: fx.Array[fx.Float32, ylocal * sp, 16]
-            rstd: fx.Array[fx.Float32, sp * L.TOPK, 16]
+            rstd: fx.Array[fx.Float32, sp * (L.TOPK + 1), 16]
+            # TPX: the summed shared rows, `tpx.stage_shared_reduce` to combine
+            shv: fx.Array[fx.Int32, sp * L.ROWS if tpx else 1, 16]
             stats: fx.Array[fx.Float32, sp * B.STAT_SLOTS, 16]
             dnc: fx.Array[fx.Int32, 4, 16]  # `E.down_slot`'s counts by `red` pair
 
@@ -423,6 +430,8 @@ def build_layer(key: LayerBuild):
                 "y_lds": st_lds.y.peek().y.ptr,
                 "ssq_lds": lds.ssq.ptr,
                 "rstd_lds": lds.rstd.ptr,
+                "shv_lds": lds.shv.ptr,
+                "tpx": tpx,
                 "stats": lds.stats.ptr,
                 "rt": {
                     "route": lds.route.ptr,
@@ -487,6 +496,7 @@ def build_layer(key: LayerBuild):
                     "ssqe": pr["tssqe_own"],
                     "inter": pr["tinter_own"].value,
                     "inters": pr["tinters_own"].value,
+                    "hsx": pr["tshs_own"].value,
                     "peers_tab": peers,
                     "par_half": pr["par_half"],
                     "tpx_offs": pr["offs"],
@@ -523,22 +533,26 @@ def build_layer(key: LayerBuild):
             nu = R.load_union(c, tpx)
             X = TX if tpx else E
             w0 = X.run_ug(c, nu)
-            # the shared down's weights (EP: in flight under the last
-            # slot; TPX: after the SSQE pushes)
-            dops = X.run_down(
-                c,
-                nu,
-                w0,
-                lambda: [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)],
-            )
-            # TPX: the enorm on the CTAs that finish down first, after
-            # their shared down
-            if const_expr(not tpx):
-                X.stage_enorm(c)
-            SH.wait_hs(c)
-            SH.stage_down_pair(c, bid, bid + BLOCKS, dops)
             if const_expr(tpx):
+                # the shared down while the ranks' INTER lands (its HS was
+                # pushed in the AR1 window); its rows' sums of squares join
+                # the picks' before the enorm
+                TX.stage_shared_down(c, TX.shared_down_loads(c))
+                TX.run_down(c, nu, w0, lambda: None)
+                if bid < TX.pairs(tp):
+                    TX.stage_shared_reduce(c)
+                TX.stage_enorm(c)
+            else:
+                # the shared down's weights in flight under the last slot
+                dops = X.run_down(
+                    c,
+                    nu,
+                    w0,
+                    lambda: [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)],
+                )
                 X.stage_enorm(c)
+                SH.wait_hs(c)
+                SH.stage_down_pair(c, bid, bid + BLOCKS, dops)
             X.stage_combine(c)
             if bid < NRED:
                 B.stage_ffn_boundary(c, bid)

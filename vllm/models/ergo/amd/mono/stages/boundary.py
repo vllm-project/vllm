@@ -422,7 +422,8 @@ def wait_x(c):
 # ---------------------------------------------------------------- after the FFN
 @traced
 def stage_ffn_boundary(c, j):
-    """Columns 128 j .. (module docstring): AR2 -> shared S, AR3 -> routed R;
+    """Columns 128 j .. (module docstring): AR2 -> shared S (TPX: 0, the
+    shared row being in R), AR3 -> routed R;
     one hand-off of the row sums that give all three norms. With Sn = S
     shared_scale, the branch is R + r3 Sn, P = bc2 pw2, Q = rc2 RES1 and the
     residual z = r4 P (R + r3 Sn) + Q, so sum S^2, the branch's and z's sums
@@ -439,12 +440,17 @@ def stage_ffn_boundary(c, j):
     rc0, rc1 = _f2(a["ffn_rc"], col)
     p0, p1 = bc0 * pw0, bc1 * pw1
     vals = []
-    got = _reduce_passes(c, ("ar2", "ar3"), col)
+    # TPX: the shared row is in AR3 already, normed (`tpx.stage_combine`)
+    tpx = c["tpx"]
+    got = _reduce_passes(c, ("ar3",) if tpx else ("ar2", "ar3"), col)
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
         x0, x1 = _f2(c["res1"], t * H + col)
-        (s0, s1), (g0, g1) = got[p]
+        if const_expr(tpx):
+            (s0, s1), (g0, g1) = (fx.Float32(0.0), fx.Float32(0.0)), got[p][0]
+        else:
+            (s0, s1), (g0, g1) = got[p]
         s0, s1, g0, g1 = bf16_round(s0), bf16_round(s1), bf16_round(g0), bf16_round(g1)
         n0, n1 = s0 * ss0, s1 * ss1
         q0, q1 = rc0 * x0, rc1 * x1

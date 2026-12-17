@@ -9,9 +9,11 @@ intermediate (MXFP8 where the experts' activations resolve to MXFP8), then
 runs stage 2 at full depth on its hidden rows. The per-expert norm needs each
 route's sum of squares over the whole hidden dim: the ranks all-reduce their
 fp32 partial sums, normalize and weight their own columns, and all-gather the
-routed rows. No routed partial sum crosses ranks. The shared expert's partial
-is all-reduced beside the chain. The monokernel reads the same tensors
-(`mono.stages.tpx`).
+routed rows. No routed partial sum crosses ranks. The shared expert takes
+the same split: its intermediate is gathered with the routed one, its down
+projection runs on this rank's hidden rows whole along K, its sum of squares
+joins the routed ones and its normed rows are added to the routed rows before
+their gather. The monokernel reads the same tensors (`mono.stages.tpx`).
 """
 
 import itertools
@@ -51,29 +53,35 @@ GATHER_DIM0_MIN_TOKENS = 512
 # engines (`SdmaAllGather`), pipelined with the experts in token chunks.
 CE_MIN_TOKENS = 2048
 CE_CHUNKS = 2
-# Fewest rows whose shared all-reduce runs on the aux stream beside the chain;
-# fewer are reduced at the chain's end.
-AUX_SHARED_MIN_ROWS = CE_MIN_TOKENS
 # columns a program of the route-sum and finalize kernels
 COLS = 1024
 
 
 @triton.jit
-def _route_ssq_kernel(rows_ptr, out_ptr, H, BLOCK: tl.constexpr):
+def _route_ssq_kernel(rows_ptr, shared_ptr, n_rows, out_ptr, H, BLOCK: tl.constexpr):
+    """Sums of squares of the `n_rows` rows of `rows`, then of the rows of
+    `shared`, into `out` in that order."""
     row = tl.program_id(0).to(tl.int64)
+    first = row < n_rows
     acc = tl.zeros([BLOCK], dtype=tl.float32)
     for c in range(0, H, BLOCK):
         offs = c + tl.arange(0, BLOCK)
-        x = tl.load(rows_ptr + row * H + offs, mask=offs < H, other=0.0)
-        acc += x.to(tl.float32) * x.to(tl.float32)
+        m = offs < H
+        x = tl.load(rows_ptr + row * H + offs, mask=m & first, other=0.0)
+        y = tl.load(shared_ptr + (row - n_rows) * H + offs, mask=m & ~first, other=0.0)
+        x = x.to(tl.float32) + y.to(tl.float32)
+        acc += x * x
     tl.store(out_ptr + row, tl.sum(acc, 0))
 
 
 @triton.jit
 def _finalize_slice_kernel(
     rows_ptr,
+    shared_ptr,
     ssq_ptr,
+    shared_ssq_ptr,
     scale_ptr,
+    shared_scale_ptr,
     tw_ptr,
     ids_ptr,
     out_ptr,
@@ -85,11 +93,14 @@ def _finalize_slice_kernel(
     BLOCK: tl.constexpr,
 ):
     """`fused_post_expert_finalize` (each route normed with its expert's
-    scale, rounded, weighted, summed over the top-k) on columns
-    `col0 .. col0 + Hs` from the whole-row sums of squares."""
+    scale, rounded, weighted, summed over the top-k), rounded, plus the
+    shared expert's row normed with its scale and rounded (the FFN boundary's
+    shared term, `residual_norm`), on columns `col0 .. col0 + Hs` from the
+    whole-row sums of squares."""
     t = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < Hs
+    dt = out_ptr.dtype.element_ty
     acc = tl.zeros([BLOCK], dtype=tl.float32)
     for k in tl.static_range(K):
         r = t * K + k
@@ -98,9 +109,13 @@ def _finalize_slice_kernel(
         x = tl.load(rows_ptr + r * Hs + cols, mask=live, other=0.0).to(tl.float32)
         w = tl.load(scale_ptr + expert * H + col0 + cols, mask=live, other=0.0)
         y = x * tl.rsqrt(tl.load(ssq_ptr + r) / H + eps) * w
-        y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
-        acc += y * tl.load(tw_ptr + r).to(tl.float32)
-    tl.store(out_ptr + t * Hs + cols, acc.to(out_ptr.dtype.element_ty), mask=mask)
+        acc += y.to(dt).to(tl.float32) * tl.load(tw_ptr + r).to(tl.float32)
+    rms = tl.sqrt(tl.load(shared_ssq_ptr + t) / H + eps)
+    sh = tl.load(shared_ptr + t * Hs + cols, mask=mask, other=0.0).to(tl.float32)
+    sw = tl.load(shared_scale_ptr + col0 + cols, mask=mask, other=0.0)
+    term = (sh / rms * sw).to(dt).to(tl.float32)
+    out = acc.to(dt).to(tl.float32) + term
+    tl.store(out_ptr + t * Hs + cols, out.to(dt), mask=mask)
 
 
 @triton.jit
@@ -122,6 +137,17 @@ def _interleave_kernel(
     x = tl.load(src_ptr + (s * T + t[:, None]).to(tl.int64) * D + cols[None, :], mask=m)
     dst = dst_ptr + t[:, None].to(tl.int64) * dst_stride + s * D + cols[None, :]
     tl.store(dst, x, mask=m)
+
+
+@triton.jit
+def _mxfp8_dequant_kernel(codes_ptr, scales_ptr, out_ptr, K, BLOCK: tl.constexpr):
+    """`out[r] = codes[r] * 2^(scales[r] - 127)`: e4m3 codes in 32-wide e8m0
+    blocks, exactly in bf16."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    q = tl.load(codes_ptr + row * K + cols).to(tl.float8e4nv, bitcast=True)
+    e = tl.load(scales_ptr + row * (K // 32) + cols // 32).to(tl.float32) - 127.0
+    tl.store(out_ptr + row * K + cols, (q.to(tl.float32) * tl.exp2(e)).to(tl.bfloat16))
 
 
 class HsplitMxfp4MoEMethod(Mxfp4MoEMethod):
@@ -236,18 +262,18 @@ def copy_engine_gathers(
 
 
 class HsplitExperts:
-    """One layer's routed experts on the output-sharded w2: writes the
-    finalized routed rows (each route normed with its expert's scale and
-    weighted, summed over the top-k) into `output`, and all-reduces the
-    layer's shared expert partial (`moe._tp_shared`)."""
+    """One layer's routed experts on the output-sharded w2, and its shared
+    expert on its down projection's hidden rows (`moe.shared_down_proj`):
+    writes into `output` the finalized routed rows (each route normed with its
+    expert's scale and weighted, summed over the top-k) plus the shared
+    expert's normed row, from the shared intermediate `shared_act` this
+    rank's shared up projection left for the step."""
 
     def __init__(self, moe, experts, mxfp8: bool):
         self.moe, self.experts, self.mxfp8 = moe, experts, mxfp8
         self.routed: RoutedExperts = moe.experts.routed_experts
         routed, self.eps = self.routed, moe.eps
-        # the aux stream of the shared all-reduce, from its fork to its join
-        self._aux: torch.cuda.Stream | None = None
-        self._forked = False
+        self.shared_act: torch.Tensor | None = None
         tp = get_tp_group()
         self.tp_size, self.tp_rank = tp.world_size, tp.rank_in_group
         num_experts, hidden_slice, _ = routed.w2_weight.shape
@@ -259,36 +285,6 @@ class HsplitExperts:
         inter_slice = routed.w13_weight.shape[1]
         self._w2_like = like.expand(num_experts, self.hidden, inter_slice // 2)
         self._w1_like = like.expand(num_experts, 1, hidden_slice // 2)
-
-    def fork_shared_all_reduce(self, shared: torch.Tensor) -> None:
-        """Start the all-reduce of the shared partial `shared`, in place, on
-        the aux stream for an eager step of at least `AUX_SHARED_MIN_ROWS`
-        rows (an output allocated there would stay in that stream's pool).
-        The chain joins it before its first collective, so no two collectives
-        run at once; otherwise the chain reduces it at its end."""
-        from vllm.utils.torch_utils import aux_stream
-        from vllm.v1.worker.ubatching import dbo_enabled
-
-        pynccl = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
-        stream = aux_stream()
-        if (
-            shared.shape[0] < AUX_SHARED_MIN_ROWS
-            or stream is None
-            or pynccl is None
-            or pynccl.disabled
-            or dbo_enabled()
-            or torch.cuda.is_current_stream_capturing()
-        ):
-            return
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            pynccl.all_reduce(shared, out_tensor=shared)
-        self._aux, self._forked = stream, True
-
-    def _join_shared(self) -> None:
-        if self._aux is not None:
-            torch.cuda.current_stream().wait_stream(self._aux)
-            self._aux = None
 
     def __call__(
         self,
@@ -302,17 +298,18 @@ class HsplitExperts:
         topk_ids = topk_ids.to(torch.int32)
         ones = torch.ones(num_tokens, top_k, dtype=torch.float32, device=x.device)
         mxfp8 = self.mxfp8 and num_routes >= MXFP8_MIN_ROUTES
+        act, self.shared_act = self.shared_act, None
+        assert act is not None
         gathers = self._copy_engine_gathers(num_tokens) if mxfp8 else None
         if gathers is None:
-            routes = self._experts(x, topk_ids, ones, mxfp8)
-            mine = self._finalize(routes, topk_weights, topk_ids)
+            routes, shared = self._experts(x, topk_ids, ones, mxfp8, act)
+            mine = self._finalize(routes, topk_weights, topk_ids, shared)
             self._all_gather(mine, output)
         else:
-            self._experts_pipelined(output, x, topk_weights, topk_ids, ones, *gathers)
-        if self._forked:
-            self._forked = False
-        else:
-            self.moe._tp_shared = get_tp_group().all_reduce(self.moe._tp_shared)
+            shared = self._shared_rows(*self._gather_shared(act))
+            self._experts_pipelined(
+                output, x, topk_weights, topk_ids, ones, shared, *gathers
+            )
 
     def _copy_engine_gathers(self, num_tokens: int) -> CeGathers | None:
         """The SDMA all-gathers for an eager step of `CE_MIN_TOKENS` tokens up
@@ -355,36 +352,68 @@ class HsplitExperts:
         )
         return codes.view(torch.uint8), scales.view(torch.uint8)
 
-    def _experts(self, x, topk_ids, ones, mxfp8: bool) -> torch.Tensor:
-        """`[routes, H / tp]`: stage 1, an RCCL all-gather of the intermediate
-        (MXFP8 or bf16), stage 2."""
-        tp = get_tp_group()
+    def _experts(self, x, topk_ids, ones, mxfp8: bool, shared_act):
+        """(`[routes, H / tp]`, the shared expert's `[tokens, H / tp]`): stage 1,
+        RCCL all-gathers of the routed and shared intermediates (MXFP8: one, the
+        shared rows split to the routed width; bf16: one each, written where
+        stage 2 and the shared down read them), stage 2, the shared down
+        projection."""
         act = self._stage1(x, topk_ids, ones)
-        act_scale = None
-        self._join_shared()
         if mxfp8:
-            codes, scales = self._quant(act)
-            act_scale = tp.all_gather(scales, dim=-1)
-            act = tp.all_gather(codes, dim=-1)
-            block_m = MXFP8_BLOCK_M
+            (codes, sh_codes), (scales, sh_scales) = (
+                self._gather_rows(a, b)
+                for a, b in zip(self._quant(act), self._quant(shared_act))
+            )
+            act, act_scale, block_m = codes, scales, MXFP8_BLOCK_M
+            shared = self._shared_rows(sh_codes, sh_scales)
         else:
-            act = tp.all_gather(act, dim=-1)
-            block_m = None
+            tp = get_tp_group()
+            act, act_scale, block_m = tp.all_gather(act, dim=-1), None, None
+            shared = self._shared_rows(tp.all_gather(shared_act, dim=-1))
         srt = relu2_route_sort(
             topk_ids, ones, self.routed.w2_weight, x.dtype, None, block_m
         )
-        return self._stage2(act, act_scale, srt, block_m)
+        return self._stage2(act, act_scale, srt, block_m), shared
+
+    def _gather_rows(self, a, b):
+        """(`a`, `b`) of every rank side by side along the last dim (rank
+        order), from one all-gather of `a` with `b`'s rows split to its width
+        appended."""
+        w, rows, tokens = a.shape[1], a.shape[0], b.shape[0]
+        g = get_tp_group().all_gather(torch.cat([a, b.reshape(-1, w)]), dim=-1)
+        split = g[rows:].view(tokens, b.shape[1] // w, self.tp_size, w)
+        return g[:rows], split.transpose(1, 2).reshape(tokens, -1)
+
+    def _gather_shared(self, act):
+        """Every rank's shared intermediate `act` (`[tokens, I_shared / tp]`)
+        in MXFP8, gathered over RCCL: (codes, scales) of the whole
+        intermediate."""
+        tp = get_tp_group()
+        return tuple(tp.all_gather(t, dim=-1) for t in self._quant(act))
+
+    def _shared_rows(self, act, scales=None) -> torch.Tensor:
+        """`[tokens, H / tp]`: the shared expert's down projection on this
+        rank's hidden rows of the whole intermediate `act` (bf16, or MXFP8
+        codes with their e8m0 `scales`)."""
+        if scales is not None:
+            codes, (tokens, k) = act, act.shape
+            act = codes.new_empty(tokens, k, dtype=torch.bfloat16)
+            _mxfp8_dequant_kernel[(tokens, k // COLS)](
+                codes, scales, act, k, BLOCK=COLS, num_warps=4
+            )
+        return self.moe.shared_down_proj(act)[0]
 
     def _experts_pipelined(
-        self, output, x, topk_weights, topk_ids, ones, inter_gather, out_gather
+        self, output, x, topk_weights, topk_ids, ones, shared, inter_gather, out_gather
     ) -> None:
         """The routed rows into `output` with the MXFP8 intermediate and the
         routed rows gathered on the copy engines. Stage 1 by token chunk, each
         chunk's intermediate pushed as it lands, so its copies run under the
         next chunk's stage 1 and the previous chunk's stage 2; then per chunk
         the sort (routing only, while the copies are in flight), the gather,
-        stage 2, and the finalize of this rank's columns, pushed in turn; last
-        every chunk's rows gathered into `output`. Each push follows an
+        stage 2, and the finalize of this rank's columns with the shared rows
+        `shared`, pushed in turn; last every chunk's rows gathered into
+        `output`. Each push follows an
         all-reduce of the sums that every rank enters after its previous
         gathers from the same buffer."""
         num_tokens, top_k = topk_ids.shape
@@ -402,30 +431,34 @@ class HsplitExperts:
             )
             codes, scales = inter_gather.gather(c, t0 * top_k, (t1 - t0) * top_k)
             routes = self._stage2(codes, scales, srt, MXFP8_BLOCK_M)
-            mine = self._finalize(routes, topk_weights[t0:t1], topk_ids[t0:t1])
+            mine = self._finalize(
+                routes, topk_weights[t0:t1], topk_ids[t0:t1], shared[t0:t1]
+            )
             out_gather.push(c, t0, [mine])
         rows = output.view(torch.uint8)
         for c, (t0, t1) in enumerate(chunks):
             out_gather.gather(c, t0, t1 - t0, [rows[t0:t1]])
 
-    def _finalize(self, routes, topk_weights, topk_ids) -> torch.Tensor:
-        """`[tokens, H / tp]`: this rank's columns of the finalized routed
-        rows, from each route's sum of squares over the whole hidden dim. The
-        sums' all-reduce is the chain's first collective after the shared
-        all-reduce's join."""
+    def _finalize(self, routes, topk_weights, topk_ids, shared) -> torch.Tensor:
+        """`[tokens, H / tp]`: this rank's columns of the finalized routed rows
+        plus the shared expert's normed rows `shared` (its columns, as the FFN
+        boundary adds them), from each route's and each shared row's sum of
+        squares over the whole hidden dim: one all-reduce of the sums."""
         num_tokens, top_k = topk_ids.shape
         num_routes, hidden_slice = routes.shape
-        ssq = torch.empty(num_routes, dtype=torch.float32, device=routes.device)
-        _route_ssq_kernel[(num_routes,)](
-            routes, ssq, hidden_slice, BLOCK=COLS, num_warps=4
+        n = num_routes + num_tokens
+        # padded to whole 16-byte granules, which the custom all-reduce takes
+        ssq = routes.new_empty(-(-n // 4) * 4, dtype=torch.float32)
+        _route_ssq_kernel[(n,)](
+            routes, shared, num_routes, ssq, hidden_slice, BLOCK=COLS, num_warps=4
         )
-        self._join_shared()
         ssq = get_tp_group().all_reduce(ssq)
         mine = routes.new_empty(num_tokens, hidden_slice)
         _finalize_slice_kernel[(num_tokens, triton.cdiv(hidden_slice, COLS))](
-            routes, ssq, self.routed.expert_output_norm_scale,
-            topk_weights.contiguous(), topk_ids, mine, hidden_slice, self.hidden,
-            self.tp_rank * hidden_slice, self.eps, K=top_k, BLOCK=COLS, num_warps=4,
+            routes, shared, ssq, ssq[num_routes:], self.routed.expert_output_norm_scale,
+            self.moe.shared_expert_output_norm.scale, topk_weights.contiguous(),
+            topk_ids, mine, hidden_slice, self.hidden, self.tp_rank * hidden_slice,
+            self.eps, K=top_k, BLOCK=COLS, num_warps=4,
         )  # fmt: skip
         return mine
 

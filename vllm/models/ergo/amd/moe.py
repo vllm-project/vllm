@@ -388,11 +388,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if getattr(quant_method, "experts_cls", None) is AiterMxfp4Experts:
             quant_method.experts_cls = ErgoAiterMxfp4Experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
-        # Without EP the experts are TP-sharded and the shared expert's output
-        # partial. With a row-parallel w2 the routes' rows are partial too:
-        # the hook all-reduces them with the shared row before the norm. With
-        # an output-sharded w2 (`hsplit`) the experts write whole rows, and
-        # their chain all-reduces the shared row beside them.
+        # Without EP the experts are TP-sharded. With a row-parallel w2 the
+        # routes' rows and the shared expert's are partial: the hook
+        # all-reduces them together before the norm. With an output-sharded w2
+        # (`hsplit`) the shared down projection is split the same way, and the
+        # experts' chain writes whole rows of both.
         self.tp_experts = moe_parallel.tp_size > 1
         self.hsplit = (
             isinstance(routed_experts, ErgoRoutedExperts)
@@ -442,8 +442,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         routed_experts.register_parameter(
             "expert_output_norm_scale", expert_output_norm_scale
         )
-        # TP-sharded: its output is reduced before the norm, which needs
-        # whole rows, together with the routes' when the experts are too.
+        # TP-sharded. Row-parallel down: its output is reduced before the norm,
+        # which needs whole rows, together with the routes' when the experts
+        # are TP-sharded too. Down by output rows with the output-sharded
+        # experts (`HsplitExperts`).
         linear_quant_config = non_expert_linear_quant_config(vllm_config.quant_config)
         self.shared_up_proj = ColumnParallelLinear(
             hidden_size,
@@ -452,14 +454,24 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             quant_config=linear_quant_config,
             prefix=f"{prefix}.shared_up_proj",
         )
-        self.shared_down_proj = RowParallelLinear(
-            config.shared_intermediate_size,
-            hidden_size,
-            bias=False,
-            reduce_results=not self.tp_experts,
-            quant_config=linear_quant_config,
-            prefix=f"{prefix}.shared_down_proj",
-        )
+        self.shared_down_proj: ColumnParallelLinear | RowParallelLinear
+        if self.hsplit:
+            self.shared_down_proj = ColumnParallelLinear(
+                config.shared_intermediate_size,
+                hidden_size,
+                bias=False,
+                quant_config=linear_quant_config,
+                prefix=f"{prefix}.shared_down_proj",
+            )
+        else:
+            self.shared_down_proj = RowParallelLinear(
+                config.shared_intermediate_size,
+                hidden_size,
+                bias=False,
+                reduce_results=not self.tp_experts,
+                quant_config=linear_quant_config,
+                prefix=f"{prefix}.shared_down_proj",
+            )
         self.shared_act_fn = ReLUSquaredActivation()
         self.shared_expert_output_norm = ErgoNormScale(hidden_size)
         # amd_kernels routes `moe_experts` / `moe_router` and `shared_ffn`,
@@ -712,9 +724,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
 
     def forward(
         self, x: torch.Tensor, sequence_parallel: bool = False
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The routed output and the shared expert's output before its norm,
-        which the block boundary applies. With `sequence_parallel`, `x` and both
+        which the block boundary applies (None when the routed output carries
+        the normed shared rows). With `sequence_parallel`, `x` and both
         outputs hold the current rank's `sp_shard` rows."""
         if sequence_parallel:
             if self.akr_fused_ep is not None and self.akr_fused_ep.serves(x.shape[0]):
@@ -745,12 +758,16 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             return sp_reduce_scatter(routed), sp_reduce_scatter(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
-        shared = self._shared_expert(x)
-        # The hook, or the output-sharded experts' chain, swaps the partial
-        # shared row for the reduced one.
-        self._tp_shared = shared if self.tp_experts else None
         if self.hsplit_experts is not None:
-            self.hsplit_experts.fork_shared_all_reduce(shared)
+            # The shared expert rides the routed chain, which adds its normed
+            # rows to the routed rows.
+            up, _ = self.shared_up_proj(x)
+            self.hsplit_experts.shared_act = self.shared_act_fn(up)
+            shared = None
+        else:
+            shared = self._shared_expert(x)
+        # The hook swaps the partial shared row for the reduced one.
+        self._tp_shared = shared if self.tp_experts else None
         num_tokens = x.shape[0]
         routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
         router_logits, _ = self.gate(routed_input)

@@ -7,7 +7,8 @@
   weights, against a float64 torch reference of the same layer: wo and its
   all-reduce, the attention and FFN boundaries, the router, the shared and
   routed experts (EP, and TP-sharded as the layers load them without EP:
-  `LayerBuild.tpx`), the next layer's
+  `LayerBuild.tpx`, with the shared down projection split by output rows
+  too), the next layer's
   q / k / v and their KV cache insert. The reference rounds where the launch
   stores (bf16 activations, MXFP8 expert inputs, fp8 KV), so the bounds only
   absorb fp32 accumulation order. A row whose top-8 sits at a near tie in the
@@ -205,6 +206,7 @@ BOUNDS = {"res_out": (0.9999, 6e-3), "out": (0.999, 6e-3)}
 CASES = {
     "tp8-ep": (8, "ep", (False, False), (1, 2, 3, 8, 15, 16)),
     "tp8-tp": (8, "tp", (False, False), (1, 2, 7, 14, 16)),
+    "tp8-tp-mxfp8-down": (8, "tp", (False, True), (7,)),
     "tp8-ep-mxfp8": (8, "ep", (True, True), (7,)),
     "tp8-ep-mxfp8-down": (8, "ep", (False, True), (15,)),
     "tp4-ep": (4, "ep", (False, False), (1, 16)),
@@ -233,6 +235,7 @@ class _Rank:
 
         self.L, self.tp, self.rank, self.device = L, tp, rank, device
         self.h, self.local = L.HIDDEN, L.local(tp)
+        self.w_sd_rows: torch.Tensor | None = None
         self.qh, self.kvh = L.qh(tp), L.kvh(tp)
 
     def randn(self, seed, shape, scale=1.0, dtype=torch.float32):
@@ -292,6 +295,7 @@ class _Rank:
         w["w2s"] = shuffle_scale_a16w4(w2s.reshape(-1, inter // 32), local, False)
         w["w13s"], w["w2s"] = w["w13s"].contiguous(), w["w2s"].contiguous()
         self.w_su, self.w_sd = w["w_su"], w["w_sd"]
+        self.w_sd_bf16, self.mxfp8 = w["w_sd"], mxfp8
         for mx, name in zip(mxfp8, ("w_su", "w_sd")):
             if mx:
                 codes, scales = mxfp8_e4m3_quantize(w[name].contiguous())
@@ -303,8 +307,9 @@ class _Rank:
     def tp_experts(self) -> dict:
         """The experts as the TP-sharded layers load them (no EP): this rank's
         rows of every expert's checkpoint tensors (w1 `r I / tp ..`, w2
-        `r H / tp ..`, whole along K) in AITER's shuffle, and every expert's
-        output norm scale."""
+        `r H / tp ..`, whole along K) in AITER's shuffle, every expert's
+        output norm scale, and the shared down projection's rows
+        `r H / tp ..` whole along its K (every rank's `w_sd` columns)."""
         from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
         L, tp, e = self.L, self.tp, self.L.EXPERTS
@@ -318,7 +323,24 @@ class _Rank:
         w1, w1s, w2, w2s = rows
         enorm = [torch.empty_like(self.w["enorm"]) for _ in range(tp)]
         torch.distributed.all_gather(enorm, self.w["enorm"])
+
+        def rows_of(t: torch.Tensor) -> torch.Tensor:
+            send = [c.contiguous() for c in t.chunk(tp, dim=0)]
+            recv = [torch.empty_like(c) for c in send]
+            torch.distributed.all_to_all(recv, send)
+            return torch.cat(recv, dim=1)
+
+        # the values the reference multiplies (MXFP8: dequantized; its 32-wide
+        # blocks lie within one rank's columns, so they match EP's), and the
+        # weight as the layer packs it
+        self.w_sd_rows = rows_of(self.w_sd)
+        w_sd = self.w_sd_rows
+        if self.mxfp8[1]:
+            from vllm.models.ergo.amd.mono.stages.shared import pack_mxfp8
+
+            w_sd = pack_mxfp8(rows_of(self.w_sd_bf16))
         return {
+            "w_sd": w_sd,
             "w13": shuffle_weight_a16w4(w1, 16, False).contiguous(),
             "w13s": shuffle_scale_a16w4(
                 w1s.reshape(-1, self.h // 32), e, False
@@ -329,6 +351,12 @@ class _Rank:
             ).contiguous(),
             "enorm": torch.cat(enorm),
         }
+
+    def gather_last(self, t: torch.Tensor) -> torch.Tensor:
+        """Every rank's `t` side by side along the last dim, in rank order."""
+        parts = [torch.empty_like(t) for _ in range(self.tp)]
+        torch.distributed.all_gather(parts, t.contiguous())
+        return torch.cat(parts, dim=-1)
 
     def gather_sum(self, part: torch.Tensor) -> torch.Tensor:
         """Every rank's `part` as the bf16 partial it pushes, summed over the
@@ -375,7 +403,12 @@ class _Rank:
         weights = weights / weights.sum(-1, keepdim=True) * L.ROUTED_SCALE
         up = bf16_rne(xb @ self.w_su.to(F64).t())
         hs = bf16_rne(torch.relu(up).square())
-        shared = self.gather_sum(hs @ self.w_sd.to(F64).t())
+        if self.w_sd_rows is None:
+            shared = self.gather_sum(hs @ self.w_sd.to(F64).t())
+        else:
+            # whole along K on this rank's rows, rounded once
+            hs = self.gather_last(hs)
+            shared = self.gather_last(bf16_rne(hs @ self.w_sd_rows.to(F64).t()))
         shared = bf16_rne(shared * _rstd(shared) * w["shared_scale"])
         routed = self.gather_sum(self.routed_part(_mxfp8_values(xb), ids, weights))
         branch = bf16_rne(routed + shared)

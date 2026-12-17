@@ -383,17 +383,20 @@ def inter_ready(c, u, ops):
 
 @traced
 def stage_inter_rearm(c, k, n):
-    """This rank's INTER / INTERS of the launch's picks := the sentinel, on CTA
-    k of n, once `out` is complete on this rank (every down on this rank has
-    read its INTER by then); the next writer runs in a later launch (TPX: a
-    peer's, after this rank's next AR1 push)."""
+    """This rank's INTER / INTERS of the launch's picks (TPX: and its HSX)
+    := the sentinel, on CTA k of n, once `out` is complete on this rank (every
+    down on this rank has read them by then); the next writer runs in a later
+    launch (TPX: a peer's, after this rank's next AR1 push)."""
     s, tid = c["S"], c["tid"]
     F.wait_out(c)
     sent = fx.Vector.filled(4, TAG_SENT, fx.Int32)
-    for base, nbytes in (
+    regions = [
         (c["inter"], s * TOPK * I),
         (c["inters"], s * TOPK * INTERS_WORDS * 4),
-    ):
+    ]
+    if const_expr(c["tpx"]):
+        regions.append((c["hsx"], s * L.SHARED_INTER * 2))
+    for base, nbytes in regions:
         n16 = nbytes // 16
         r = rsrc(base, nbytes)
         for q in range_constexpr(-(-n16 // (n * THREADS))):
