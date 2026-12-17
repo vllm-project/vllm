@@ -97,8 +97,21 @@ features:
     args:
       - "--language-model-only"
 
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool sized to serve the full 1,048,576-token context on each GPU."
+    args:
+      - "--max-model-len"
+      - "1048576"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    hardware: { default: unsupported, h200: supported, b200: supported }
+    hardware_overrides:
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 574 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 918 } } }
+
 opt_in_features:
   - text_only
+  - hisparse
 
 # vram_minimum_gb: GPU-resident weights x 1.2. The N-gram table stays in host memory.
 variants:
@@ -291,15 +304,15 @@ troubleshooting:
   - title: "engine input registration timed out after 600s"
     when: { hardware: [dgx_spark_gb10] }
     body: |
-      On DGX Spark, the first start after downloading the checkpoint can take
-      longer than the 600 s ready timeout. Set
-      `VLLM_ENGINE_READY_TIMEOUT_S=1800`, or flush the page cache first as
+      On DGX Spark, the first start after downloading the checkpoint can
+      outlast the ready timeout. Set `VLLM_ENGINE_READY_TIMEOUT_S=1800`, or
+      flush the page cache first as
       NVIDIA's [DGX Spark known issues](https://docs.nvidia.com/dgx/dgx-spark/known-issues.html)
       page describes.
   - title: "engine input registration timed out after 600s on the first pip start"
     when: { hardware: [b200, b300, gb200, gb300] }
     body: |
-      The first start JIT-compiles FlashInfer kernels and can exceed the 600 s
+      The first start JIT-compiles FlashInfer kernels and can outlast the
       ready timeout: on a GB200 it did, and a retry with
       `VLLM_ENGINE_READY_TIMEOUT_S=3600` was ready in 460 s. Set it for the
       first start, optionally after `flashinfer download-kernels`; later starts
