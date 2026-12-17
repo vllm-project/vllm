@@ -926,10 +926,7 @@ class PrefixLookupGroup(NamedTuple):
 def prefix_lookup_groups(
     groups: Sequence[KVCacheGroup],
 ) -> list[PrefixLookupGroup]:
-    """Partition the prefix-cacheable groups into joint cache-hit lookups, full
-    attention first: its left-to-right scan gives the tightest initial bound."""
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-
+    """Partition the prefix-cacheable groups into joint cache-hit lookups."""
     lookups: dict[tuple, PrefixLookupGroup] = {}
     for i, g in enumerate(groups):
         if not g.prefix_cacheable:
@@ -939,10 +936,7 @@ def prefix_lookup_groups(
             key, PrefixLookupGroup(g.manager_config, g.block_size, [])
         )
         lookup.group_ids.append(i)
-    return sorted(
-        lookups.values(),
-        key=lambda lookup: not issubclass(lookup.manager_cls, FullAttentionManager),
-    )
+    return list(lookups.values())
 
 
 @dataclass(frozen=True, slots=True)

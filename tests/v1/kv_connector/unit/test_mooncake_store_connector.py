@@ -1473,9 +1473,9 @@ def test_presence_round_trip_keeps_keys_and_answers():
     keys = KVKeys((1, 0), (16, 16), ([40], [16]), _HASHES, 8)
     assert protocol.decode_keys(protocol.encode_keys(keys), _HASHES, 8) == keys
     answer = protocol.encode_presence([False, True])
-    assert protocol.decode_presence(answer, 2, ("no", "yes")) == ["no", "yes"]
+    assert protocol.decode_presence(answer, 2) == [LookupResult.MISS, LookupResult.HIT]
     with pytest.raises(ValueError):
-        protocol.decode_presence(protocol.RESP_ERR, 2, (False, True))
+        protocol.decode_presence(protocol.RESP_ERR, 2)
 
 
 def test_scheduler_reset_connector_cache_invokes_connector_reset():

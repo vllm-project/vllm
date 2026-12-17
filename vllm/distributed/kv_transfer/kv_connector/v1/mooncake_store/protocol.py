@@ -34,11 +34,13 @@ Mirrors the named-tag convention used by the NIXL connector (see
 """
 
 from collections.abc import Sequence
-from typing import TypeVar
 
 import msgspec
 
-from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKeys
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    KVKeys,
+    LookupResult,
+)
 from vllm.v1.core.kv_cache_utils import BlockHash
 
 # Request message-type tags. Frame 0 of every request.
@@ -59,7 +61,8 @@ RESP_ERR: bytes = b"\x00"
 # Per KV cache group: its id, block size and the tokens its keys end at.
 _KEYS_DECODER = msgspec.msgpack.Decoder(list[tuple[int, int, list[int]]])
 
-_T = TypeVar("_T")
+# Per key, the answer for a key the store lacks and for one it holds.
+_PRESENCE = (LookupResult.MISS, LookupResult.HIT)
 
 
 def encode_keys(keys: KVKeys) -> bytes:
@@ -89,8 +92,8 @@ def encode_presence(present: Sequence[bool]) -> bytes:
     return RESP_OK + bytes(present)
 
 
-def decode_presence(payload: bytes, num_keys: int, answers: tuple[_T, _T]) -> list[_T]:
-    """Per key, `answers[1]` if the store holds it, else `answers[0]`."""
+def decode_presence(payload: bytes, num_keys: int) -> list[LookupResult]:
+    """Per key, whether the store holds it."""
     if len(payload) != 1 + num_keys or payload[:1] != RESP_OK:
         raise ValueError("Invalid Mooncake presence response")
-    return list(map(answers.__getitem__, payload[1:]))
+    return list(map(_PRESENCE.__getitem__, payload[1:]))

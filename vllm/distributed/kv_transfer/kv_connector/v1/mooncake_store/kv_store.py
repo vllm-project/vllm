@@ -56,7 +56,8 @@ class MooncakeKVStore(StoreLoadBackend):
         if self._lookup_mode == LOOKUP_MODE:
             # The lookup already leased the keys.
             return [True] * len(keys)
-        return self._client.lease(request_id, keys, non_block=self._non_block)
+        kept = self._client.lease(request_id, keys, non_block=self._non_block)
+        return None if kept is None else [r is LookupResult.HIT for r in kept]
 
     def load(self, job: StoreLoadJob) -> None:
         self._loads.append(job)

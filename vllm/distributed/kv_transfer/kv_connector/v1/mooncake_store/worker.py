@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
-from typing import Any, Generic, Literal, NamedTuple, TypeVar, cast
+from typing import Any, Literal, NamedTuple, TypeVar, cast
 
 import torch
 import zmq
@@ -535,7 +535,6 @@ class KVTransferThread(threading.Thread):
         self,
         store: Any,
         token_databases: list[ChunkedTokenDatabase],
-        block_size: int,
         tp_rank: int,
         ready_event: threading.Event,
         name: str,
@@ -545,7 +544,6 @@ class KVTransferThread(threading.Thread):
         super().__init__(daemon=True, name=name)
         self.store = store
         self.ready_event = ready_event
-        self.block_size = block_size
         self.tp_rank = tp_rank
         self.token_databases = token_databases
         self._record_operation_cb = record_operation
@@ -626,7 +624,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
         store_service: MooncakeStoreService,
         coord: MooncakeStoreCoordinator,
         token_databases: list[ChunkedTokenDatabase],
-        block_size: int,
         tp_rank: int,
         group_put_steps: Sequence[int],
         kv_role: str,
@@ -641,7 +638,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
         super().__init__(
             store_service.store,
             token_databases,
-            block_size,
             tp_rank,
             ready_event,
             name="KVCacheStoreSendingThread",
@@ -1328,7 +1324,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         store_service: MooncakeStoreService,
         store_group_ids: Mapping[int, int],
         token_databases: list[ChunkedTokenDatabase],
-        block_size: int,
         tp_rank: int,
         ready_event: threading.Event,
         disk_offload_buffer_budget_bytes: int | None = None,
@@ -1338,7 +1333,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         super().__init__(
             store_service.store,
             token_databases,
-            block_size,
             tp_rank,
             ready_event,
             name="KVCacheStoreRecvingThread",
@@ -1404,27 +1398,18 @@ class KVCacheStoreRecvingThread(KVTransferThread):
     def _load_request(self, job: StoreLoadJob):
         req_id = job.request_id
         keys = job.keys
-        # Store group -> (block size, key ends, their GPU blocks).
-        keys_by_group: dict[int, tuple[int, list[int], list[int]]] = {}
-        offset = 0
-        for group_id, key_block_size, ends in zip(
-            keys.group_ids, keys.block_sizes, keys.ends
-        ):
-            keys_by_group[self.store_group_ids[group_id]] = (
-                key_block_size,
-                ends,
-                job.block_ids[offset : offset + len(ends)],
-            )
-            offset += len(ends)
-
         addr_list: list[list[int]] = []
         size_list: list[list[int]] = []
         key_list: list[str] = []
         block_id_list: list[int] = []
-        for g_idx in sorted(keys_by_group):
-            db = self.token_databases[g_idx]
+        offset = 0
+        for group_id, key_block_size, ends in zip(
+            keys.group_ids, keys.block_sizes, keys.ends
+        ):
+            group_block_ids = job.block_ids[offset : offset + len(ends)]
+            offset += len(ends)
+            db = self.token_databases[self.store_group_ids[group_id]]
             layout = db.store_layout
-            key_block_size, ends, group_block_ids = keys_by_group[g_idx]
             block_ids = [NULL_BLOCK_ID] * ((ends[-1] - 1) // layout.block_size + 1)
             # The keys as token ranges, each walked once: a key continues the
             # range of the key before it if that one ends on a chunk boundary
@@ -1629,23 +1614,26 @@ class _GroupChunks(NamedTuple):
         """The chunks of the keys ending at `ends`, in increasing order. A
         block's keys are prefixes of each other, so its full chunks are walked
         once."""
-        chunks = cls(block_size, chunk_size, [], [], [], [])
+        full_ends: list[int] = []
+        tail_ends: list[int] = []
+        key_full: list[int] = []
+        key_tail: list[int] = []
         block_start = walked = full = -1
         for end in ends:
             start = (end - 1) // block_size * block_size
             if start != block_start:
                 block_start, walked, full = start, start, -1
             for chunk_end in range(walked + chunk_size, end + 1, chunk_size):
-                full = len(chunks.full_ends)
-                chunks.full_ends.append(chunk_end)
+                full = len(full_ends)
+                full_ends.append(chunk_end)
                 walked = chunk_end
-            chunks.key_full.append(full)
+            key_full.append(full)
             if end % chunk_size:
-                chunks.key_tail.append(len(chunks.tail_ends))
-                chunks.tail_ends.append(end)
+                key_tail.append(len(tail_ends))
+                tail_ends.append(end)
             else:
-                chunks.key_tail.append(-1)
-        return chunks
+                key_tail.append(-1)
+        return cls(block_size, chunk_size, full_ends, tail_ends, key_full, key_tail)
 
     def presence(self, chunk_held: list[bool]) -> list[bool]:
         """Per key, whether all its chunks are held, given per chunk whether
@@ -2423,7 +2411,6 @@ class MooncakeStoreWorker:
                 self.store_service,
                 self.coord,
                 self.token_dbs,
-                self.block_size,
                 self.tp_rank,
                 self._group_tp_replication_factors,
                 self.kv_role,
@@ -2447,7 +2434,6 @@ class MooncakeStoreWorker:
                 self.store_service,
                 self.store_group_ids,
                 self.token_dbs,
-                self.block_size,
                 self.tp_rank,
                 ready_event_recving,
                 disk_offload_buffer_budget_bytes=self.disk_offload_buffer_budget_bytes,
@@ -2857,26 +2843,21 @@ RESET_TIMEOUT_S = 60.0
 
 
 @dataclasses.dataclass(slots=True)
-class LookupState(Generic[_T]):
-    future: Future[list[_T]]
+class LookupState:
+    future: Future[list[LookupResult]]
     # The keys asked, as `_query` identifies them.
     signature: tuple[int, KVKey | None] | KVKeys
     deadline: float
     # Freshness runs from when the RPC returned, not when it was queued.
     completed_at: float | None = None
     # Repeated reads of a cached outcome must not update the breaker again.
-    result: list[_T] | None = None
+    result: list[LookupResult] | None = None
 
     def __post_init__(self) -> None:
         self.future.add_done_callback(self._mark_completed)
 
     def _mark_completed(self, _: Future) -> None:
         self.completed_at = time.monotonic()
-
-
-# Per key, the answer for a key the store lacks and for one it holds.
-_LOOKUP_ANSWERS = (LookupResult.MISS, LookupResult.HIT)
-_LEASE_ANSWERS = (False, True)
 
 
 def _lookup_signature(keys: KVKeys) -> tuple[int, KVKey | None]:
@@ -2932,8 +2913,8 @@ class LookupKeyClient:
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="MooncakeLookupClient"
         )
-        self._lookups: dict[str, LookupState[LookupResult]] = {}
-        self._leases: dict[str, LookupState[bool]] = {}
+        self._lookups: dict[str, LookupState] = {}
+        self._leases: dict[str, LookupState] = {}
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
@@ -2973,23 +2954,21 @@ class LookupKeyClient:
         self,
         frames: tuple[bytes, ...],
         num_keys: int,
-        answers: tuple[_T, _T],
         deadline: float,
-    ) -> list[_T]:
+    ) -> list[LookupResult]:
         if time.monotonic() >= deadline:
             raise self._LookupExpired("Mooncake lookup expired while queued")
-        return decode_presence(self._request(frames, deadline), num_keys, answers)
+        return decode_presence(self._request(frames, deadline), num_keys)
 
     def _query(
         self,
-        states: dict[str, LookupState[_T]],
+        states: dict[str, LookupState],
         req_id: str,
         keys: KVKeys,
         mode: bytes,
-        answers: tuple[_T, _T],
         non_block: bool,
         deadline: float | None = None,
-    ) -> list[_T] | None:
+    ) -> list[LookupResult] | None:
         now = time.monotonic()
         lease = mode == LEASE_MODE
         # A lease asks for the keys of one planned load; two plans may share
@@ -3012,7 +2991,7 @@ class LookupKeyClient:
         if state is None:
             # Only new lookups are gated; pending ones are bounded by deadline.
             if not (breaker.allow() if lease else self._lookup_allowed()):
-                return [answers[0]] * len(keys)
+                return [LookupResult.MISS] * len(keys)
             if deadline is None:
                 deadline = now + self._lookup_timeout_s
             state = LookupState(
@@ -3020,7 +2999,6 @@ class LookupKeyClient:
                     self._lookup,
                     self._frames(keys, mode),
                     len(keys),
-                    answers,
                     deadline,
                 ),
                 signature=signature,
@@ -3042,7 +3020,7 @@ class LookupKeyClient:
                 else:
                     breaker.record_failure()
                     logger.error("Mooncake lookup failed for %s: %s", req_id, e)
-                state.result = [answers[0]] * len(keys)
+                state.result = [LookupResult.MISS] * len(keys)
         return state.result
 
     def _lookup_allowed(self) -> bool:
@@ -3062,13 +3040,11 @@ class LookupKeyClient:
         every call asks rank 0 again; with it, None until the answer arrives,
         which is then returned again until it expires, the keys change, or
         `discard()`. A failed or expired lookup answers MISS for every key."""
-        return self._query(
-            self._lookups, req_id, keys, mode, _LOOKUP_ANSWERS, non_block
-        )
+        return self._query(self._lookups, req_id, keys, mode, non_block)
 
     def lease(
         self, req_id: str, keys: KVKeys, non_block: bool = False
-    ) -> list[bool] | None:
+    ) -> list[LookupResult] | None:
         """Lease `keys` for a load and answer which the store still holds, as
         `lookup` answers. Without `non_block`, it waits within the deadline of
         the request's lookup, so the two block for `lookup_timeout_s` at most
@@ -3080,7 +3056,6 @@ class LookupKeyClient:
             req_id,
             keys,
             LEASE_MODE,
-            _LEASE_ANSWERS,
             non_block,
             deadline,
         )
@@ -3110,7 +3085,6 @@ class LookupKeyClient:
                 self._lookup,
                 self._frames(lookup_keys, mode),
                 len(lookup_keys),
-                _LOOKUP_ANSWERS,
                 deadline,
             )
         except RuntimeError:  # executor shut down

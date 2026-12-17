@@ -244,18 +244,15 @@ class _WorkerLookupClient:
     def __init__(self, worker):
         self.worker = worker
 
-    def _presence(self, keys, mode, answers):
+    def lookup(self, req_id, keys, mode, non_block=False):
         present = self.worker.key_presence(keys, mode)
         # The client answers a failed lookup as a miss for every key.
         if present is None:
-            return [answers[0]] * len(keys)
-        return [answers[held] for held in present]
-
-    def lookup(self, req_id, keys, mode, non_block=False):
-        return self._presence(keys, mode, (LookupResult.MISS, LookupResult.HIT))
+            return [LookupResult.MISS] * len(keys)
+        return [LookupResult.HIT if held else LookupResult.MISS for held in present]
 
     def lease(self, req_id, keys, non_block=False):
-        return self._presence(keys, LEASE_MODE, (False, True))
+        return self.lookup(req_id, keys, LEASE_MODE)
 
     def discard(self, req_id):
         pass
@@ -290,7 +287,6 @@ def _read_keys(worker, job: StoreLoadJob) -> list[str]:
         store_service=MooncakeStoreService(_CapturingStore()),
         store_group_ids=worker.store_group_ids,
         token_databases=worker.token_dbs,
-        block_size=worker.block_size,
         tp_rank=0,
         ready_event=threading.Event(),
     )
@@ -365,7 +361,6 @@ def test_e2e_swa_plus_full_save_then_lookup_hits():
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
         token_databases=worker.token_dbs,
-        block_size=worker.block_size,
         coord=worker.coord,
         tp_rank=worker.tp_rank,
         group_put_steps=worker._group_tp_replication_factors,
@@ -844,7 +839,6 @@ def test_store_pp_size_lookup_hits_only_with_every_layer_range():
         send_thread = KVCacheStoreSendingThread(
             store_service=MooncakeStoreService(store),
             token_databases=writer.token_dbs,
-            block_size=writer.block_size,
             coord=writer.coord,
             tp_rank=writer.tp_rank,
             group_put_steps=writer._group_tp_replication_factors,
@@ -961,7 +955,6 @@ def test_sub_block_partial_tail_offload_reads_cow_block():
         store_service=MooncakeStoreService(store),
         coord=coord,
         token_databases=token_dbs,
-        block_size=16,
         tp_rank=0,
         group_put_steps=[1, 1],
         kv_role="kv_both",
@@ -1042,7 +1035,6 @@ def test_offload_syncs_event_before_put():
         store_service=MooncakeStoreService(store),
         coord=coord,
         token_databases=token_dbs,
-        block_size=16,
         tp_rank=0,
         group_put_steps=[1, 1],
         kv_role="kv_both",
@@ -1125,7 +1117,6 @@ def test_sub_block_partial_tail_offload_covers_smaller_group_blocks():
         store_service=MooncakeStoreService(store),
         coord=coord,
         token_databases=token_dbs,
-        block_size=16,
         tp_rank=0,
         group_put_steps=[1, 1],
         kv_role="kv_both",
@@ -1217,7 +1208,6 @@ def test_store_hits_sub_block_partial_tail(num_lookahead):
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
         token_databases=worker.token_dbs,
-        block_size=worker.block_size,
         coord=worker.coord,
         tp_rank=0,
         group_put_steps=[1, 1],
@@ -1324,7 +1314,6 @@ def test_worker_setup_tolerates_finer_scratch_group():
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
         token_databases=worker.token_dbs,
-        block_size=worker.block_size,
         coord=worker.coord,
         tp_rank=0,
         group_put_steps=[1, 1],
@@ -1428,7 +1417,6 @@ def test_ring_scratch_group_is_never_stored_and_does_not_block_hits():
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
         token_databases=worker.token_dbs,
-        block_size=worker.block_size,
         coord=worker.coord,
         tp_rank=worker.tp_rank,
         group_put_steps=worker._group_tp_replication_factors,
@@ -1630,7 +1618,6 @@ def test_selective_lease_with_partial_hash_hits(monkeypatch):
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
         token_databases=worker.token_dbs,
-        block_size=worker.block_size,
         coord=worker.coord,
         tp_rank=0,
         group_put_steps=[1, 1],

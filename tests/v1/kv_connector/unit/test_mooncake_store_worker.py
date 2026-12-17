@@ -282,7 +282,6 @@ def _make_store_sending_thread(
     thread = mooncake_store_worker.KVCacheStoreSendingThread(
         store_service=mooncake_store_worker.MooncakeStoreService(store),
         token_databases=token_databases,
-        block_size=block_size,
         coord=coord,
         tp_rank=tp_rank,
         group_put_steps=[put_step] * len(token_databases),
@@ -312,7 +311,6 @@ def _make_store_recving_thread(
         store_service=mooncake_store_worker.MooncakeStoreService(store),
         store_group_ids={0: 0},
         token_databases=[token_database],
-        block_size=16,
         tp_rank=tp_rank,
         ready_event=threading.Event(),
         disk_offload_buffer_budget_bytes=disk_offload_buffer_budget_bytes,
@@ -819,7 +817,6 @@ def test_tp_shared_receiving_reads_each_local_store_shard():
         store_service=mooncake_store_worker.MooncakeStoreService(store),
         store_group_ids={0: 0},
         token_databases=[db],
-        block_size=16,
         tp_rank=0,
         ready_event=threading.Event(),
     )
@@ -2623,7 +2620,6 @@ def test_recv_thread_reads_the_store_chunks_of_each_key():
         store_service=mooncake_store_worker.MooncakeStoreService(store),
         store_group_ids={0: 0},
         token_databases=[db],
-        block_size=16,
         tp_rank=0,
         ready_event=threading.Event(),
     )
