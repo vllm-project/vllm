@@ -2141,17 +2141,11 @@ class TieringOffloadingManager(OffloadingManager):
             else:
                 stats.aggregate(metrics_stats)
 
-        for tier_idx, tier in enumerate(self.secondary_tiers):
+        for tier in self.secondary_tiers:
             tier_stats = tier.get_stats()
             if tier_stats is None or tier_stats.is_empty():
                 continue
-            tier_label = self._metrics.tier_label(tier_idx)
-            _, values = tier_stats.metric_sections()
-            for name, label_values in values.items():
-                values[name] = {
-                    tier_label + labelvalues: value
-                    for labelvalues, value in label_values.items()
-                }
+            self._metrics.add_tier_label(self._tier_index[tier], tier_stats)
             if stats is None:
                 stats = tier_stats
             else:
