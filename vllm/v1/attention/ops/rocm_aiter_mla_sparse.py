@@ -1430,14 +1430,13 @@ class Gfx942FlyDslDecodeTopKKernel(
         width: int,
         max_rows: int,
     ) -> list[CompileKey]:
-        from vllm._aiter_ops import (
-            _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS,
-            rocm_aiter_ops,
-        )
+        from vllm._aiter_ops import rocm_aiter_ops
 
         if not rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled():
             return []
-        max_rows = min(max_rows, _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS)
+        # Batches within these bounds can still run on a wider logits buffer.
+        row_bound, seq_len_bound = rocm_aiter_ops.gfx942_dsa_decode_top_k_max_shape()
+        max_rows = min(max_rows, row_bound)
         return [
             self.CompileKey(topk_tokens, width, num_rows)
             for num_rows in sorted({1, max_rows})
@@ -1445,7 +1444,7 @@ class Gfx942FlyDslDecodeTopKKernel(
                 is_prefill=False,
                 compress_ratio=compress_ratio,
                 num_rows=num_rows,
-                max_valid_seq_len=width,
+                max_valid_seq_len=min(width, seq_len_bound),
                 topk_tokens=topk_tokens,
             )
         ]
