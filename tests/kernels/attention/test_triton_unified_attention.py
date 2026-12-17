@@ -146,7 +146,8 @@ def _spy_reduce_segments(monkeypatch):
         (6, {"num_seqs": 1}, True),
         (8, {}, True),
         (9, {"num_seqs": 1}, False),
-        (5, {"causal": False}, False),
+        (5, {"causal": False}, True),
+        (9, {"num_seqs": 1, "causal": False}, False),
         (5, {"causal": "per_sequence"}, False),
         (5, {"threshold": 1}, False),
         (5, {"batch_invariant": True}, False),
@@ -181,10 +182,11 @@ def test_splitk_admission_preserves_decode_and_bounds_verification(
         (1, {}, True, True),
         (1, {"window_size": (-1, -1)}, True, False),
         (1, {"window_aware_segments": False}, True, False),
-        # Spec-decode verify still runs split-K, but with several queries.
-        (5, {}, True, False),
+        # Spec-decode verify and non-causal drafts: the windows of all queries.
+        (5, {}, True, True),
+        (5, {"causal": False}, True, True),
         (1, {"threshold": 1}, False, False),
-        (1, {"causal": False}, True, False),
+        (1, {"causal": False}, True, True),
         (1, {"causal": "per_sequence"}, True, False),
         (1, {"mm_prefix": True}, True, False),
         (1, {"chunk_lookback": 1}, True, False),
@@ -194,8 +196,8 @@ def test_splitk_admission_preserves_decode_and_bounds_verification(
 def test_window_aware_segments_gate(
     monkeypatch, query_len, options, expect_3d, expect_window_segments
 ):
-    """Only plain causal sliding-window decode splits the window's tiles into
-    the split-K segments, and both kernels get the same segment layout."""
+    """Only plain sliding windows split the windows' tiles into the split-K
+    segments, and both kernels get the same segment layout."""
     num_seqs = 2
     options = {"window_size": (1023, 0), **options}
     if options.get("causal") == "per_sequence":
@@ -213,9 +215,12 @@ def test_window_aware_segments_gate(
     )
     assert kernel["IS_3D"] is expect_3d
     assert kernel["WINDOW_SEGMENTS"] is expect_window_segments
+    segment_query_len = query_len if expect_window_segments else 1
+    assert kernel["SEGMENT_QUERY_LEN"] == segment_query_len
     if expect_3d:
         assert reduce["WINDOW_SEGMENTS"] is expect_window_segments
         assert reduce["SLIDING_WINDOW"] == (1024 if expect_window_segments else 0)
+        assert reduce["SEGMENT_QUERY_LEN"] == segment_query_len
     else:
         assert reduce is None
 
@@ -511,6 +516,98 @@ def test_speculative_splitk_bf16_query_fp8_kv(monkeypatch):
         seq_threshold_3D=16,
     )
     assert len(reduce_grids) == 1
+
+
+@pytest.mark.parametrize("kv_dtype", [None, FP8_DTYPE], ids=["bf16", "fp8"])
+@pytest.mark.parametrize("sliding_window", [None, 64, 1000])
+@pytest.mark.parametrize("window_aware_segments", [True, False])
+@torch.inference_mode()
+def test_non_causal_splitk_matches_reference(
+    monkeypatch, kv_dtype, sliding_window, window_aware_segments
+):
+    """Non-causal multi-query decode (DFlash drafts: every query sees all of its
+    sequence's keys within the window behind it) runs split-K and matches a
+    dense reference, with a BF16 or an FP8 KV cache."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    reduce_grids = _spy_reduce_segments(monkeypatch)
+    # (query_len, kv_len): draft width 8, a shorter query, windows inside a tile.
+    seq_lens = [(8, 8), (8, 129), (8, 2071), (5, 1000), (8, 4104)]
+    num_query_heads, num_kv_heads, head_size, block_size = 8, 1, 128, 16
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = [k for _, k in seq_lens]
+    num_seqs = len(seq_lens)
+    scale = head_size**-0.5
+    window_size = (sliding_window - 1, 0) if sliding_window else (-1, -1)
+
+    query = torch.randn(sum(query_lens), num_query_heads, head_size).bfloat16()
+    max_blocks = -(-max(kv_lens) // block_size)
+    num_blocks = num_seqs * max_blocks
+    key_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_size)
+    value_cache = torch.randn_like(key_cache)
+    block_tables = torch.randperm(num_blocks).view(num_seqs, max_blocks).to(torch.int32)
+    k_descale = v_descale = None
+    kv_quant_mode = KVQuantMode.NONE
+    if kv_dtype is None:
+        key_cache, value_cache = key_cache.bfloat16(), value_cache.bfloat16()
+        ref_k, ref_v = key_cache.float(), value_cache.float()
+    else:
+        k_scale, v_scale = 0.5, 0.25
+        key_cache = (key_cache / k_scale).to(kv_dtype)
+        value_cache = (value_cache / v_scale).to(kv_dtype)
+        ref_k, ref_v = key_cache.float() * k_scale, value_cache.float() * v_scale
+        k_descale = torch.full((num_seqs, num_kv_heads), k_scale)
+        v_descale = torch.full((num_seqs, num_kv_heads), v_scale)
+        kv_quant_mode = KVQuantMode.FP8_PER_TENSOR
+
+    segments = 16
+    rows = sum(query_lens)
+    output = torch.empty_like(query)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        ),
+        max_seqlen_q=max(query_lens),
+        seqused_k=torch.tensor(kv_lens, dtype=torch.int32),
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=scale,
+        causal=False,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        seq_threshold_3D=32,
+        num_par_softmax_segments=segments,
+        softmax_segm_output=torch.empty(rows, num_query_heads, segments, head_size),
+        softmax_segm_max=torch.empty(rows, num_query_heads, segments),
+        softmax_segm_expsum=torch.empty(rows, num_query_heads, segments),
+        kv_quant_mode=kv_quant_mode,
+        window_aware_segments=window_aware_segments,
+    )
+    assert len(reduce_grids) == 1
+
+    start = 0
+    for i, (query_len, kv_len) in enumerate(seq_lens):
+        blocks = block_tables[i, : -(-kv_len // block_size)].long()
+        k = ref_k[blocks].flatten(0, 1)[:kv_len].repeat_interleave(8, dim=1)
+        v = ref_v[blocks].flatten(0, 1)[:kv_len].repeat_interleave(8, dim=1)
+        q = query[start : start + query_len].float()
+        scores = torch.einsum("qhd,khd->hqk", q, k) * scale
+        if sliding_window:
+            q_pos = torch.arange(kv_len - query_len, kv_len)[:, None]
+            visible = q_pos - torch.arange(kv_len)[None, :] < sliding_window
+            scores.masked_fill_(~visible, float("-inf"))
+        expected = torch.einsum("hqk,khd->qhd", scores.softmax(-1), v)
+        torch.testing.assert_close(
+            output[start : start + query_len].float(), expected, atol=2e-2, rtol=2e-2
+        )
+        start += query_len
 
 
 @triton.jit

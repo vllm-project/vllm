@@ -408,9 +408,12 @@ def kernel_unified_attention(
     MM_PREFIX_CLAMP_SW: tl.constexpr = False,
     # 3D only: split the sliding window's tiles, not the whole sequence, into
     # segments so every segment does useful work once seq_len exceeds the
-    # window. Enabled by the launcher for plain causal sliding windows only;
-    # ``reduce_segments`` must be launched with the same value.
+    # window. Enabled by the launcher for plain sliding windows only;
+    # ``reduce_segments`` must be launched with the same values.
     WINDOW_SEGMENTS: tl.constexpr = False,
+    # Upper bound on the query length of every sequence (its windows start up
+    # to ``SEGMENT_QUERY_LEN - 1`` keys earlier than the last query's).
+    SEGMENT_QUERY_LEN: tl.constexpr = 1,
     # Per-token-head K/V alignment and offset of V from K (kv_tile_alignment).
     v_cache_delta: tl.int64 = 0,
     K_ALIGN: tl.constexpr = 1,
@@ -469,7 +472,12 @@ def kernel_unified_attention(
 
     if IS_3D:
         segm_base_tile, tiles_per_segment, num_active_segments = split_k_segment_layout(
-            seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
+            seq_len,
+            NUM_SEGMENTS_PER_SEQ,
+            SLIDING_WINDOW,
+            TILE_SIZE,
+            WINDOW_SEGMENTS,
+            SEGMENT_QUERY_LEN,
         )
         if segm_idx >= num_active_segments:
             return
@@ -876,10 +884,11 @@ def reduce_segments(
     USE_FP8: tl.constexpr,  # bool
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
-    # Must match the WINDOW_SEGMENTS / SLIDING_WINDOW the segments were
-    # produced with (see kernel_unified_attention).
+    # Must match the WINDOW_SEGMENTS / SLIDING_WINDOW / SEGMENT_QUERY_LEN the
+    # segments were produced with (see kernel_unified_attention).
     WINDOW_SEGMENTS: tl.constexpr = False,
     SLIDING_WINDOW: tl.constexpr = 0,
+    SEGMENT_QUERY_LEN: tl.constexpr = 1,
 ):
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
@@ -899,7 +908,12 @@ def reduce_segments(
 
     # number of segments for this particular sequence
     _, _, act_num_segments = split_k_segment_layout(
-        seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
+        seq_len,
+        NUM_SEGMENTS_PER_SEQ,
+        SLIDING_WINDOW,
+        TILE_SIZE,
+        WINDOW_SEGMENTS,
+        SEGMENT_QUERY_LEN,
     )
 
     # create masks for subsequent loads
@@ -1292,8 +1306,8 @@ def unified_attention(
     # 1. No split-K threshold or scratch buffers, or the scratch has fewer
     #    rows than query tokens, or
     # 2. max_seqlen_q > 1 and either it exceeds MAX_3D_QUERY_LEN, masking is
-    #    non-causal, per-sequence causal, or mm-prefix, or the tuned
-    #    large-head path applies, or
+    #    per-sequence causal or mm-prefix, or the tuned large-head path
+    #    applies, or
     # 3. The number of Q blocks exceeds seq_threshold_3D, or
     # 4. Batch invariance is enabled
     use_3d = not (
@@ -1306,7 +1320,6 @@ def unified_attention(
             max_seqlen_q > 1
             and (
                 max_seqlen_q > MAX_3D_QUERY_LEN
-                or not use_causal
                 or use_per_seq_causal
                 or use_mm_prefix
                 or tuned_large_head
@@ -1434,20 +1447,20 @@ def unified_attention(
 
     # With a sliding window, splitting the whole sequence into segments leaves
     # most of them outside the window once seq_len exceeds it. For a plain
-    # causal window and one query token per sequence (what
-    # split_k_segment_layout assumes), split only the window's tiles
-    # instead. Every other case keeps the whole-sequence split.
+    # window (causal or not), split only the tiles the windows of the last
+    # max_seqlen_q query positions reach instead (every query of a sequence
+    # is one of its last max_seqlen_q tokens, and keys stop at seq_len).
+    # Every other case keeps the whole-sequence split.
     window_segments = (
         use_3d
         and window_aware_segments
-        and max_seqlen_q == 1
         and sliding_window_val > 0
         and chunk_lookback < 0
-        and use_causal
         and not use_per_seq_causal
         and not use_mm_prefix
         and not use_rswa
     )
+    segment_query_len = int(max_seqlen_q) if window_segments else 1
 
     # The kernel signature is the same for 2D and 3D — only the launch
     # grid + a handful of constexpr toggles differ.  Per-token-head scale
@@ -1588,6 +1601,7 @@ def unified_attention(
         USE_TD_QO=use_td_qo,
         MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
         WINDOW_SEGMENTS=window_segments,
+        SEGMENT_QUERY_LEN=segment_query_len,
         v_cache_delta=v_cache_delta,
         K_ALIGN=k_align,
         V_ALIGN=v_align,
@@ -1615,5 +1629,6 @@ def unified_attention(
             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
             WINDOW_SEGMENTS=window_segments,
             SLIDING_WINDOW=sliding_window_val if window_segments else 0,
+            SEGMENT_QUERY_LEN=segment_query_len,
             USE_FP8=output_scale is not None,
         )

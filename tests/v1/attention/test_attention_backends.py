@@ -2682,6 +2682,64 @@ def test_rocm_aiter_fa_unquantized_cache_ignores_kv_scales(
     )
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-specific test")
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize(
+    "batch_spec",
+    [
+        pytest.param(
+            BatchSpec(seq_lens=[40, 1032, 2056], query_lens=[8, 8, 8]), id="uniform"
+        ),
+        pytest.param(
+            BatchSpec(seq_lens=[40, 1029, 2056], query_lens=[8, 5, 8]), id="ragged"
+        ),
+    ],
+)
+def test_rocm_aiter_fa_non_causal_multi_token_decode(
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
+    kv_cache_dtype: str,
+    batch_spec: BatchSpec,
+):
+    """Non-causal draft decodes (DFlash: draft rows attend to each other) with a
+    BF16 or an FP8 KV cache."""
+    from vllm._aiter_ops import is_aiter_found_and_supported
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionImpl
+
+    if not is_aiter_found_and_supported():
+        pytest.skip("AITER is required")
+
+    calls = []
+    non_causal_decode = AiterFlashAttentionImpl._non_causal_decode
+
+    def record(self, *args):
+        calls.append(args)
+        return non_causal_decode(self, *args)
+
+    monkeypatch.setattr(AiterFlashAttentionImpl, "_non_causal_decode", record)
+
+    def bidirectional_mask_mod(
+        b: torch.Tensor,
+        h: torch.Tensor,
+        q_idx: torch.Tensor,
+        kv_idx: torch.Tensor,
+        *,
+        context_len: int,
+    ):
+        return q_idx >= 0
+
+    _test_backend_correctness(
+        batch_spec,
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.ROCM_AITER_FA],
+        bidirectional_mask_mod,
+        causal=False,
+        kv_cache_dtype=kv_cache_dtype,
+        num_speculative_tokens=7,
+    )
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize(
     "batch_spec_name",
     [
