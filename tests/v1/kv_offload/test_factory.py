@@ -928,6 +928,7 @@ def test_cpu_spec_create_worker_rank_assignment(
 
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", MagicMock())
     monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", memory_check)
     monkeypatch.setattr(spec, "_shared_region_barrier", barrier)
     _patch_local_rank(monkeypatch, local_rank)
