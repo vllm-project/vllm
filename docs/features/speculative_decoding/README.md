@@ -15,6 +15,7 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods 
 - [DFly](dfly.md)
 - [Single- and Double-Forward Drafting](single_forward.md)
 - [Hierarchical LM Head (Experimental)](hierarchical_lm_head.md)
+- [Remote Draft Placement (Experimental)](remote_draft.md)
 - [Draft Model](draft_model.md)
 - [N-Gram](n_gram.md)
 - [Suffix Decoding](suffix.md)
