@@ -428,3 +428,57 @@ def test_split_k_matmul_cuda_graph(split_k_table):
             out = bi.linear_batch_invariant(x, w)
         graph.replay()
         assert torch.equal(out, eager)
+
+
+_SPLIT_K_TABLE_SHAPES = [
+    pytest.param(family, n, k, id=f"{family}-{n}x{k}")
+    for family, table in _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS.items()
+    for (n, k), config in table.items()
+    if config.split_k > 1
+]
+
+
+@skip_unsupported
+@pytest.mark.parametrize("family,n,k", _SPLIT_K_TABLE_SHAPES)
+def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
+    # The shipped split-K entries, including their 128x128 8-warp prefill tiles.
+    capability = (
+        current_platform.get_device_capability() if current_platform.is_cuda() else None
+    )
+    if _get_tuned_matmul_arch_family(capability) != family:
+        pytest.skip(f"{family} table entry")
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
+    torch.manual_seed(0)
+    x = torch.randn(8192, k, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    w = torch.randn(n, k, dtype=torch.bfloat16, device=DEVICE_TYPE) * 0.02
+    bias = torch.randn(n, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    for b in (None, bias):
+        full = bi.linear_batch_invariant(x, w, b)
+        for m in (
+            1,
+            2,
+            3,
+            7,
+            16,
+            17,
+            31,
+            32,
+            33,
+            63,
+            64,
+            65,
+            127,
+            128,
+            129,
+            255,
+            256,
+            1024,
+            2048,
+        ):
+            assert torch.equal(bi.linear_batch_invariant(x[:m], w, b), full[:m]), m
+        xs = x[:300].clone()
+        for pos in (0, 9, 64, 299):
+            xs[pos] = x[5]
+            for m in (pos + 1, 300):
+                out = bi.linear_batch_invariant(xs[:m], w, b)
+                assert torch.equal(out[pos], full[5]), (pos, m)
