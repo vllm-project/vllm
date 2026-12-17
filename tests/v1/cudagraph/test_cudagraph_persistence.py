@@ -29,14 +29,24 @@ PROMPTS = [
 ]
 
 
+@pytest.mark.parametrize("breakable", [False, True], ids=["full", "breakable"])
 def test_save_and_load_match_native(
-    vllm_runner, caplog_mp_spawn, tmp_path, monkeypatch
+    vllm_runner, caplog_mp_spawn, tmp_path, monkeypatch, breakable
 ):
     # The native start tunes FlashInfer and stores the tactics here; SAVE and
     # LOAD serve them without tuning.
     monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path / "tactics"))
     toml = tmp_path / "foundry.toml"
     toml.write_text(f'workspace_root = "{tmp_path / "archive"}"\n')
+
+    # breakable: FULL decode graphs plus breakable PIECEWISE graphs for the
+    # prefill batches (the default for frontier models on NVIDIA).
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1" if breakable else "0")
+    compilation_config = {
+        "mode": 0,
+        "cudagraph_mode": "FULL_AND_PIECEWISE" if breakable else "FULL_DECODE_ONLY",
+        "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32, 64] if breakable else [1, 2, 4],
+    }
 
     def run(mode=None, utilization=0.5):
         flags = {}
@@ -53,11 +63,7 @@ def test_save_and_load_match_native(
                 max_model_len=512,
                 max_num_seqs=4,
                 gpu_memory_utilization=utilization,
-                compilation_config={
-                    "mode": 0,
-                    "cudagraph_mode": "FULL_DECODE_ONLY",
-                    "cudagraph_capture_sizes": [1, 2, 4],
-                },
+                compilation_config=compilation_config,
                 kernel_config={"enable_jit_warmup": False},
                 # Pinned by --cuda-graph-persistence; native runs alike.
                 enable_extensible_kv_cache=False,
@@ -77,6 +83,11 @@ def test_save_and_load_match_native(
     assert num_saved and num_restored
     assert int(num_saved[1]) == int(num_restored[1]) > 0
     assert "FlashInfer tactics" in save_log and "FlashInfer tactics" in load_log
+    if breakable:
+        saved_bcg = re.search(r"breakable \{'saved': (\d+)", save_log)
+        restored_bcg = re.search(r"breakable \{'saved': 0, 'restored': (\d+)", load_log)
+        assert saved_bcg and restored_bcg
+        assert int(saved_bcg[1]) == int(restored_bcg[1]) > 0
     # SAVE captures, and LOAD replays, the kernels a native start captures.
     # Native starts themselves differ slightly from one start to the next.
     for name, outputs in (("save", saved), ("load", loaded)):

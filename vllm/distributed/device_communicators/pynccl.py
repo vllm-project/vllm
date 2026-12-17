@@ -5,6 +5,7 @@
 # ===================== import region =====================
 import contextlib
 import threading
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -86,6 +87,36 @@ def register_nccl_symmetric_ops(pynccl_comm):
         op_func=all_reduce_symmetric_with_copy_impl,
         fake_impl=all_reduce_symmetric_with_copy_fake,
     )
+
+
+# `.active`: the breakable capture (vllm.compilation.breakable_cudagraph) on
+# this thread that runs NCCL collectives as eager steps, if any.
+eager_collectives_capture = threading.local()
+
+
+def _group_name(comm: "PyNcclCommunicator") -> str:
+    """The unique name of the group coordinator that owns `comm`."""
+    from vllm.distributed import parallel_state
+
+    for name, ref in parallel_state._groups.items():
+        group = ref()
+        device_comm = None if group is None else group.device_communicator
+        if getattr(device_comm, "pynccl_comm", None) is comm:
+            return name
+    raise RuntimeError("This PyNccl communicator belongs to no vLLM group.")
+
+
+def pynccl_all_reduce_into(
+    in_tensor: torch.Tensor, out_tensor: torch.Tensor, group_name: str
+) -> None:
+    """Sum-all-reduce `in_tensor` into `out_tensor` with the PyNccl
+    communicator of the vLLM group `group_name` (an eager step)."""
+    from vllm.distributed import parallel_state
+
+    group = parallel_state._groups[group_name]()
+    comm = getattr(getattr(group, "device_communicator", None), "pynccl_comm", None)
+    assert comm is not None, f"vLLM group {group_name} has no PyNccl communicator"
+    comm.all_reduce(in_tensor, out_tensor)
 
 
 class PyNcclCommunicator:
@@ -324,6 +355,12 @@ class PyNcclCommunicator:
             f"but the input tensor is on {in_tensor.device}"
         )
 
+        capture = getattr(eager_collectives_capture, "active", None)
+        if capture is not None and capture._capturing:
+            return self._all_reduce_eager_step(
+                capture, in_tensor, out_tensor, op, stream
+            )
+
         comm, nccl_stream = self._resolve_stream(stream)
         if out_tensor is None:
             out_tensor = torch.empty_like(in_tensor)
@@ -336,6 +373,40 @@ class PyNcclCommunicator:
             ncclRedOpTypeEnum.from_torch(op),
             comm,
             nccl_stream,
+        )
+        return out_tensor
+
+    def _all_reduce_eager_step(
+        self,
+        capture: Any,
+        in_tensor: torch.Tensor,
+        out_tensor: torch.Tensor | None,
+        op: ReduceOp,
+        stream: torch.Stream | None,
+    ) -> torch.Tensor:
+        """Inside a breakable capture that asks for eager collectives (CUDA
+        graph persistence): run the all-reduce as an eager step instead of
+        capturing it, since a restored graph cannot hold an NCCL kernel."""
+        from vllm.compilation.breakable_cudagraph import EagerStep
+        from vllm.utils.torch_utils import weak_ref_tensor
+
+        if op != ReduceOp.SUM or stream is not None:
+            raise RuntimeError(
+                "An NCCL all-reduce with a non-default op or stream cannot run "
+                "as an eager step of a breakable CUDA graph capture."
+            )
+        if out_tensor is None:
+            out_tensor = torch.empty_like(in_tensor)
+        capture.add_eager(
+            EagerStep(
+                pynccl_all_reduce_into,
+                (
+                    weak_ref_tensor(in_tensor),
+                    weak_ref_tensor(out_tensor),
+                    _group_name(self),
+                ),
+                {},
+            )
         )
         return out_tensor
 

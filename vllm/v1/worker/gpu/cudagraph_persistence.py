@@ -33,6 +33,8 @@ logger = init_logger(__name__)
 FOUNDRY_API = "foundry.integration.vllm.api"
 # Foundry API versions this adapter calls: same major, at least this minor.
 FOUNDRY_API_VERSION = (1, 3)
+# Breakable (PIECEWISE) graphs need this minor; older ones capture them natively.
+FOUNDRY_BREAKABLE_API_VERSION = (1, 4)
 INSTALL_HINT = (
     "--cuda-graph-persistence needs Foundry: pip install 'foundry-core>=0.2' "
     "(https://github.com/foundry-org/foundry)"
@@ -84,6 +86,23 @@ class CudaGraphPersistenceBackend:
         to capture natively."""
         return None
 
+    def capture_one_breakable(
+        self,
+        key: Any,
+        capture_fn: Callable[..., tuple[Any, Any]],
+        *,
+        pool: Any,
+        model: Any,
+        input_addresses: list[int],
+    ) -> tuple[Any, Any] | None:
+        """In place of the capture of one breakable (PIECEWISE) graph entry,
+        keyed by its `BatchDescriptor`. `capture_fn(graph_factory=...,
+        eager_collectives=...)` runs vLLM's capture with the given segment
+        graph class and returns `(capture, output)`; a backend may also return
+        a restored `BreakableCUDAGraphCapture` without calling it. Returns
+        `(capture, output)`, or None to capture natively."""
+        return None
+
 
 class _Inactive(CudaGraphPersistenceBackend):
     pass
@@ -100,6 +119,8 @@ class FoundryBackend(CudaGraphPersistenceBackend):
         # Foundry activated in this process: its distributed-init agreement
         # must run on this rank even after a refusal of this rank's own.
         self._joined = False
+        version = tuple(getattr(api, "INTEGRATION_API_VERSION", (0, 0)))
+        self._breakable = version >= FOUNDRY_BREAKABLE_API_VERSION
 
     def _refused(self, e: Any) -> None:
         self._api.deactivate(step=e.step, reason=e.reason, quiet=e.quiet)
@@ -167,6 +188,21 @@ class FoundryBackend(CudaGraphPersistenceBackend):
         if not self.active:
             return None
         return self._api.capture_one(desc, forward, pool=pool)
+
+    def capture_one_breakable(
+        self,
+        key: Any,
+        capture_fn: Callable[..., tuple[Any, Any]],
+        *,
+        pool: Any,
+        model: Any,
+        input_addresses: list[int],
+    ) -> tuple[Any, Any] | None:
+        if not (self.active and self._breakable):
+            return None
+        return self._api.capture_one_breakable(
+            key, capture_fn, pool=pool, model=model, input_addresses=input_addresses
+        )
 
 
 _backend: CudaGraphPersistenceBackend = _Inactive()
