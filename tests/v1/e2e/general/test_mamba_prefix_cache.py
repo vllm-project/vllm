@@ -924,7 +924,8 @@ def test_mamba_prefix_cache_mrv2_async_sycl(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or not (
-        current_platform.is_device_capability(90)
+        current_platform.is_device_capability_family(80)
+        or current_platform.is_device_capability(90)
         or (
             (
                 current_platform.is_device_capability_family(100)
@@ -933,7 +934,7 @@ def test_mamba_prefix_cache_mrv2_async_sycl(monkeypatch: pytest.MonkeyPatch):
             and current_platform.get_cuda_runtime_major() >= 13
         )
     ),
-    reason="FlashInfer GDN prefill needs SM90, or SM100/SM120 with CUDA 13.",
+    reason="FlashInfer GDN prefill needs SM8.x, SM90, or SM100/SM120 with CUDA 13.",
 )
 @create_new_process_for_each_test()
 def test_mamba_prefix_cache_mrv2_async_flashinfer(monkeypatch: pytest.MonkeyPatch):
@@ -947,7 +948,8 @@ def test_mamba_prefix_cache_mrv2_async_flashinfer(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or not (
-        current_platform.is_device_capability(90)
+        current_platform.is_device_capability_family(80)
+        or current_platform.is_device_capability(90)
         or (
             (
                 current_platform.is_device_capability_family(100)
@@ -956,7 +958,7 @@ def test_mamba_prefix_cache_mrv2_async_flashinfer(monkeypatch: pytest.MonkeyPatc
             and current_platform.get_cuda_runtime_major() >= 13
         )
     ),
-    reason="FlashInfer GDN prefill needs SM90, or SM100/SM120 with CUDA 13.",
+    reason="FlashInfer GDN prefill needs SM8.x, SM90, or SM100/SM120 with CUDA 13.",
 )
 @pytest.mark.parametrize(
     "model,backend,enforce_eager",

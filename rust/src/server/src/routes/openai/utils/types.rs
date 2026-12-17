@@ -648,8 +648,6 @@ pub enum ChatMessage {
         content: MessageContent,
         tool_call_id: String,
     },
-    #[serde(rename = "function")]
-    Function { content: String, name: String },
     #[serde(rename = "developer")]
     Developer {
         content: MessageContent,
@@ -666,14 +664,7 @@ pub enum ChatMessage {
 }
 
 /// Role tags of the standard [`ChatMessage`] variants.
-const STANDARD_CHAT_ROLES: &[&str] = &[
-    "system",
-    "user",
-    "assistant",
-    "tool",
-    "function",
-    "developer",
-];
+const STANDARD_CHAT_ROLES: &[&str] = &["system", "user", "assistant", "tool", "developer"];
 
 /// Wire shape of [`ChatMessage::Custom`].
 #[derive(Deserialize, Serialize)]
@@ -754,7 +745,6 @@ impl ChatMessage {
             | Self::Developer { content, .. }
             | Self::Custom { content, .. } => Some(content),
             Self::Assistant { content, .. } => content.as_ref(),
-            Self::Function { .. } => None,
         };
         match content {
             Some(MessageContent::Parts(parts)) => parts,
