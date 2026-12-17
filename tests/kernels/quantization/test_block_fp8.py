@@ -622,36 +622,90 @@ def test_w8a8_block_fp8_trtllm_matmul(M, N, K):
     assert torch.equal(out, ref)
 
 
+# Every entry of SM100_SKINNY_FP8_BLOCK_GEMM_PLANS and
+# SM103_SKINNY_FP8_BLOCK_GEMM_PLANS (hardcoded to avoid importing cutlass at
+# collection time on non-CUDA platforms).
+_SKINNY_FP8_BLOCK_GEMM_PLAN_CASES = [
+    # SM100 (B200)
+    *[
+        ((10, 0), n, k, m)
+        for n, k in [
+            (2048, 4096),
+            (1024, 2048),
+            (2048, 512),
+            (2048, 2048),
+            (512, 2048),
+            (2304, 2048),
+            (2048, 1024),
+            (256, 2048),
+        ]
+        for m in (1, 2, 4, 8)
+    ],
+    *[
+        ((10, 0), n, k, m)
+        for n, k in [
+            (6144, 2048),
+            (4608, 2048),
+            (5120, 6144),
+            (5120, 17408),
+            (5120, 3072),
+            (7168, 5120),
+            (5120, 8704),
+        ]
+        for m in (1, 2)
+    ],
+    ((10, 0), 9216, 2048, 1),
+    *[((10, 0), 3072, 2048, m) for m in (1, 2, 4)],
+    ((10, 0), 8192, 5120, 1),
+    # SM103 (B300)
+    *[
+        ((10, 3), n, k, m)
+        for n, k in [(2048, 4096), (1024, 2048), (2048, 512)]
+        for m in (1, 2, 4)
+    ],
+    ((10, 3), 6144, 2048, 2),
+    ((10, 3), 4608, 2048, 2),
+    ((10, 3), 2048, 2048, 2),
+    ((10, 3), 2048, 2048, 4),
+    ((10, 3), 512, 2048, 2),
+    ((10, 3), 512, 2048, 4),
+]
+
+
 @pytest.mark.skipif(
     not FlashInferTrtllmFp8BlockLinearKernel.is_supported()[0],
     reason="FlashInfer's TRT-LLM block-FP8 GEMM runs on SM100 and SM103 only.",
 )
-# Every entry of SM103_SKINNY_FP8_BLOCK_GEMM_PLANS; runs on SM100 too.
-@pytest.mark.parametrize(
-    "N,K,M",
-    [
-        *[
-            (n, k, m)
-            for n, k in [(2048, 4096), (1024, 2048), (2048, 512)]
-            for m in (1, 2, 4)
-        ],
-        (6144, 2048, 2),
-        (4608, 2048, 2),
-        (2048, 2048, 2),
-        (2048, 2048, 4),
-        (512, 2048, 2),
-        (512, 2048, 4),
-    ],
+def test_w8a8_block_fp8_trtllm_skinny_gemm_plan_coverage():
+    """Hardcoded test cases stay in sync with every planned (cap, N, K, M) entry."""
+    from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm import (
+        SKINNY_FP8_BLOCK_GEMM_PLANS_BY_CAPABILITY,
+    )
+
+    expected = {
+        (cap, n, k, m)
+        for cap, plans in SKINNY_FP8_BLOCK_GEMM_PLANS_BY_CAPABILITY.items()
+        for (n, k), plan in plans.items()
+        for m in plan
+    }
+    assert len(_SKINNY_FP8_BLOCK_GEMM_PLAN_CASES) == len(expected)
+    assert set(_SKINNY_FP8_BLOCK_GEMM_PLAN_CASES) == expected
+
+
+@pytest.mark.skipif(
+    not FlashInferTrtllmFp8BlockLinearKernel.is_supported()[0],
+    reason="FlashInfer's TRT-LLM block-FP8 GEMM runs on SM100 and SM103 only.",
 )
+@pytest.mark.parametrize("cap,N,K,M", _SKINNY_FP8_BLOCK_GEMM_PLAN_CASES)
 @torch.inference_mode()
-def test_w8a8_block_fp8_trtllm_skinny_gemm(N, K, M):
+def test_w8a8_block_fp8_trtllm_skinny_gemm(cap, N, K, M):
     """Every planned skinny block-FP8 GEMM config matches `cutlass_scaled_mm`."""
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm import (
-        SM103_SKINNY_FP8_BLOCK_GEMM_PLANS,
+        SKINNY_FP8_BLOCK_GEMM_PLANS_BY_CAPABILITY,
         shape_dynamic_skinny_fp8_block_gemm,
     )
 
-    config = SM103_SKINNY_FP8_BLOCK_GEMM_PLANS[(N, K)][M]
+    config = SKINNY_FP8_BLOCK_GEMM_PLANS_BY_CAPABILITY[cap][(N, K)][M]
     g = torch.Generator(device="cuda").manual_seed(0)
     fp8 = torch.float8_e4m3fn
     A = (torch.randn(M, K, device="cuda", generator=g) / 4).to(fp8)

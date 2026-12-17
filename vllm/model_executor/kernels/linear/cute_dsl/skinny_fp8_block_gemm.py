@@ -286,6 +286,116 @@ shape_dynamic_skinny_fp8_block_gemm = ShapeDynamicSkinnyFp8BlockGemm()
 SkinnyFp8BlockGemmPlan = dict[int, SkinnyFp8BlockGemmConfig]
 _C = SkinnyFp8BlockGemmConfig
 
+# B200, Qwen3.6-35B-A3B-FP8 (TP=1/2/4) and Qwen3.6-27B-FP8 (TP=1/2) local
+# shapes. _C(num_rows, block_size, outputs_per_block, static_k).
+SM100_SKINNY_FP8_BLOCK_GEMM_PLANS: dict[tuple[int, int], SkinnyFp8BlockGemmPlan] = {
+    # Qwen3.6-35B-A3B TP1 GDN out_proj / attention o_proj.
+    (2048, 4096): {
+        1: _C(1, 256, 2, 4096),
+        2: _C(2, 128, 2, 4096),
+        4: _C(4, 64, 2, 4096),
+        8: _C(8, 64, 4, 4096),
+    },
+    # Qwen3.6-35B-A3B TP1 shared-expert gate_up_proj.
+    (1024, 2048): {
+        1: _C(1, 128, 2, 2048),
+        2: _C(2, 128, 2, 2048),
+        4: _C(4, 128, 2, 2048),
+        8: _C(8, 128, 1, 2048),
+    },
+    # Qwen3.6-35B-A3B TP1 shared-expert down_proj.
+    (2048, 512): {
+        1: _C(1, 32, 4, 512),
+        2: _C(2, 32, 4, 512),
+        4: _C(4, 32, 4, 512),
+        8: _C(8, 32, 4, 512),
+    },
+    # Qwen3.6-35B-A3B TP1 attention qkv_proj.
+    (9216, 2048): {
+        1: _C(1, 64, 4, 2048),
+    },
+    # Qwen3.6-35B-A3B TP2 GDN in_proj_qkvz.
+    (6144, 2048): {
+        1: _C(1, 128, 4, 2048),
+        2: _C(2, 32, 4, 2048),
+    },
+    # Qwen3.6-35B-A3B TP2 attention qkv_proj.
+    (4608, 2048): {
+        1: _C(1, 128, 4, 2048),
+        2: _C(2, 128, 4, 2048),
+    },
+    # Qwen3.6-35B-A3B TP2 GDN out_proj / attention o_proj.
+    (2048, 2048): {
+        1: _C(1, 128, 4, 2048),
+        2: _C(2, 128, 2, 2048),
+        4: _C(4, 128, 2, 2048),
+        8: _C(8, 32, 2, 2048),
+    },
+    # Qwen3.6-35B-A3B TP2 shared-expert gate_up_proj.
+    (512, 2048): {
+        1: _C(1, 128, 1, 2048),
+        2: _C(2, 128, 1, 2048),
+        4: _C(4, 128, 1, 2048),
+        8: _C(8, 128, 1, 2048),
+    },
+    # Qwen3.6-35B-A3B TP4 GDN in_proj_qkvz.
+    (3072, 2048): {
+        1: _C(1, 128, 4, 2048),
+        2: _C(2, 128, 2, 2048),
+        4: _C(4, 32, 2, 2048),
+    },
+    # Qwen3.6-35B-A3B TP4 attention qkv_proj.
+    (2304, 2048): {
+        1: _C(1, 128, 4, 2048),
+        2: _C(2, 128, 4, 2048),
+        4: _C(4, 128, 2, 2048),
+        8: _C(8, 32, 2, 2048),
+    },
+    # Qwen3.6-35B-A3B TP4 GDN out_proj / attention o_proj.
+    (2048, 1024): {
+        1: _C(1, 64, 4, 1024),
+        2: _C(2, 64, 4, 1024),
+        4: _C(4, 32, 4, 1024),
+        8: _C(8, 32, 2, 1024),
+    },
+    # Qwen3.6-35B-A3B TP4 shared-expert gate_up_proj.
+    (256, 2048): {
+        1: _C(1, 128, 1, 2048),
+        2: _C(2, 128, 1, 2048),
+        4: _C(4, 128, 1, 2048),
+        8: _C(8, 128, 1, 2048),
+    },
+    # Qwen3.6-27B TP1 GDN out_proj / attention o_proj.
+    (5120, 6144): {
+        1: _C(1, 128, 2, 6144),
+        2: _C(2, 128, 1, 6144),
+    },
+    # Qwen3.6-27B TP1 MLP down_proj.
+    (5120, 17408): {
+        1: _C(1, 64, 2, 17408),
+        2: _C(2, 64, 2, 17408),
+    },
+    # Qwen3.6-27B TP2 GDN out_proj / attention o_proj.
+    (5120, 3072): {
+        1: _C(1, 64, 2, 3072),
+        2: _C(2, 64, 2, 3072),
+    },
+    # Qwen3.6-27B TP2 GDN in_proj_qkvz.
+    (8192, 5120): {
+        1: _C(1, 64, 2, 5120),
+    },
+    # Qwen3.6-27B TP2 attention qkv_proj.
+    (7168, 5120): {
+        1: _C(1, 32, 4, 5120),
+        2: _C(2, 64, 4, 5120),
+    },
+    # Qwen3.6-27B TP2 MLP down_proj.
+    (5120, 8704): {
+        1: _C(1, 32, 1, 8704),
+        2: _C(2, 32, 2, 8704),
+    },
+}
+
 # B300, Qwen3.6-35B-A3B-FP8 local shapes at TP=1/2. _C(num_rows, block_size,
 # outputs_per_block, static_k).
 SM103_SKINNY_FP8_BLOCK_GEMM_PLANS: dict[tuple[int, int], SkinnyFp8BlockGemmPlan] = {
@@ -330,6 +440,7 @@ SM103_SKINNY_FP8_BLOCK_GEMM_PLANS: dict[tuple[int, int], SkinnyFp8BlockGemmPlan]
 SKINNY_FP8_BLOCK_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], SkinnyFp8BlockGemmPlan]
 ] = {
+    (10, 0): SM100_SKINNY_FP8_BLOCK_GEMM_PLANS,
     (10, 3): SM103_SKINNY_FP8_BLOCK_GEMM_PLANS,
 }
 
