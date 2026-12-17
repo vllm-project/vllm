@@ -55,6 +55,8 @@ def model_config_with_media_io_defaults() -> ModelConfig:
 class _StubRenderer(BaseRenderer):
     """Captures what the downstream stages of each render path receive."""
 
+    tokenize_in_chat_template = False
+
     def __init__(self, rendered_prompt=None, model_config=None):
         # Deliberately no super().__init__: none of the tested paths touch
         # the resources, tokenizer, or cache created there.
