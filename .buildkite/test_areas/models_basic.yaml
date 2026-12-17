@@ -67,6 +67,7 @@ steps:
       - tests/models/registry.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
+      - vllm/models/ergo/
       - vllm/models/hy_v4/
       - vllm/models/hy_v4_flash/
 
@@ -207,6 +208,11 @@ steps:
       - tests/models/test_muse_spark_rocm_ulysses_sp.py
       - tests/models/test_muse_spark_rocm_fp8_dense.py
       - tests/models/test_muse_spark_rocm_draft_fp8.py
+      - vllm/models/ergo/
+      - vllm/model_executor/amd_kernels_routes.py
+      - tests/models/ergo/test_amd_moe.py
+      - tests/models/ergo/test_mega_moe.py
+      - tests/models/ergo/test_amd_kernels_routes.py
       commands:
       - >-
         pytest -v -s
@@ -250,6 +256,8 @@ steps:
       - pytest -v -s tests/models/hy_v4/test_flash_decode_bench_config.py
       - pytest -v -s tests/models/hy_v4/test_flash_dp_config.py
       - pytest -v -s tests/models/test_dsv4_mono_decode.py
+      - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
+      - pytest -v -s tests/models/ergo/test_amd_kernels_routes.py
 
 - label: ":nvidia: (B200) Inkling"
   key: inkling-unit-tests-b200
@@ -412,6 +420,29 @@ steps:
         --ignore=tests/models/kimi_k3/test_prefix_cache.py
         --ignore=tests/models/kimi_k3/amd_specialized_decode
 
+- label: ":nvidia: (B200) ZAYA1"
+  key: zaya-unit-tests-b200
+  timeout_in_minutes: 40
+  device: b200-k8s
+  source_file_dependencies:
+  - vllm/models/zaya/
+  - vllm/v1/worker/gpu/spec_decode/single_forward/
+  - tests/models/zaya/
+  working_dir: "/vllm-workspace/"
+  commands:
+    # The FA4, MegaMoE, CuTe low-row and router-fold kernels require SM100; those cases skip elsewhere.
+    - pytest -v -s tests/models/zaya
+  mirror:
+    amd:
+      # The gfx950 HIP kernels' tests; the CUDA-only cases skip
+      label: ":amd: (MI355) ZAYA1"
+      dind: false
+      device: mi355_1
+      timeout_in_minutes: 40
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+
 - label: ":nvidia: (4xB200) [Nightly] Kimi K3 Prefix Cache"
   key: kimi-k3-prefix-cache-4xb200
   # Nightly only: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
@@ -525,6 +556,7 @@ steps:
   source_file_dependencies:
   - vllm/models/glm5next/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+  - vllm/model_executor/model_loader/reload/
   - tests/models/glm5next/
   - vllm/model_executor/layers/mamba/checkpoint.py
   working_dir: "/vllm-workspace/"
@@ -677,6 +709,22 @@ steps:
       tests/models/qwen4_exp/test_config.py
       tests/models/qwen4_exp/test_ple.py
 
+- label: ":cpu: Ergo ROCm MonoKernel (host)"
+  key: ergo-monokernel-host-cpu
+  automatic_shard: true
+  depends_on:
+  - image-build-cpu
+  timeout_in_minutes: 20
+  device: cpu-small
+  source_file_dependencies:
+  - vllm/models/ergo/amd/
+  - vllm/config/kernel.py
+  - vllm/model_executor/model_loader/reload/
+  - tests/models/ergo/amd/test_mono_host.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/ergo/amd/test_mono_host.py
+
 - label: ":nvidia: (B200) Qwen3.5"
   key: qwen3-5-unit-tests-b200
   automatic_shard: true
@@ -761,6 +809,7 @@ steps:
   - tests/models/test_language_model_cache_is_weak.py
   - tests/models/deepseek_v32/test_sequence_parallel.py
   - tests/models/deepseek_v32/test_pp_topk.py
+  - tests/models/deepseek_v32/test_indexer_skip.py
   - tests/models/test_deepseek_v4_fi_moe_ep.py
   - tests/models/test_deepseek_dspark_packed_mapping.py
   - tests/models/test_dspark_mla.py
@@ -786,6 +835,7 @@ steps:
       tests/models/test_language_model_cache_is_weak.py
       tests/models/deepseek_v32/test_sequence_parallel.py
       tests/models/deepseek_v32/test_pp_topk.py
+      tests/models/deepseek_v32/test_indexer_skip.py
       tests/models/test_deepseek_v4_fi_moe_ep.py
       tests/models/test_deepseek_dspark_packed_mapping.py
       tests/models/test_dspark_mla.py
@@ -916,27 +966,6 @@ steps:
     tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py
     tests/models/deepseek_v41/nvidia/test_mxfp4_marlin_padding.py
     tests/models/deepseek_v41/nvidia/test_quantization.py
-
-- label: ":nvidia: (8xH100) DeepSeek-V4.1 SM80 and SM90 Decode"
-  key: dsv41-nvidia-sm80-sm90-decode-8xh100
-  # Nightly only
-  optional: true
-  timeout_in_minutes: 20
-  device: h100
-  num_devices: 8
-  source_file_dependencies:
-  - vllm/models/deepseek_v41/nvidia/
-  - vllm/models/deepseek_v41/attention.py
-  - vllm/models/deepseek_v41/common/
-  - vllm/models/deepseek_v41/quant_config.py
-  - tests/models/deepseek_v41/
-  working_dir: "/vllm-workspace/"
-  commands:
-  # Only the two 8-GPU SM90 collective tests require an 8xH100 node.
-  - >-
-    pytest -v -s
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_all_gather.py::test_hopper_column_gathers
-    tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_mhc_all_reduce.py::test_sm90_mhc_all_reduce
 
 - label: ":nvidia: (B200) Mistral Large 4"
   key: mistral-large-4-unit-tests-b200

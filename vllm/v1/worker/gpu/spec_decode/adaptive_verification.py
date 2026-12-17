@@ -473,9 +473,9 @@ class AdaptiveVerificationManager:
         ):
             return num_tokens
         drafts, non_drafts, budget = batch_budget
-        num_non_draft_tokens = sum(non_drafts.values())
+        num_non_draft_tokens = int(non_drafts.sum())
         budget_limit = min(
-            sum(drafts.values()),
+            int(drafts.sum()),
             self._max_total_logits - len(drafts) * self.num_bonus_tokens,
             batch_desc.num_tokens - num_non_draft_tokens,
         )
