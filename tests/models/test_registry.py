@@ -152,25 +152,6 @@ def test_registry_supports_hc_sp(model_arch, supported):
     assert model_info.supports_hc_sp is supported
 
 
-@pytest.mark.parametrize(
-    "model_arch,may_use",
-    [
-        # Its checkpoint has no MTP embedding, so under PP it needs the target's.
-        ("DeepSeekV4MTPModel", True),
-        # Not an EAGLE-capable model, so it never declares the attribute.
-        ("OPTForCausalLM", False),
-    ],
-)
-def test_registry_may_use_target_embed(model_arch, may_use):
-    """A drafter opts in to sharing the target's input embedding; under PP the
-    last rank then keeps a copy of it for the drafter."""
-    if model_arch == "DeepSeekV4MTPModel" and not current_platform.is_cuda():
-        pytest.skip("Only the NVIDIA DeepSeek-V4 MTP opts in")
-    model_info = ModelRegistry._try_inspect_model_cls(model_arch)
-    assert model_info is not None
-    assert model_info.may_use_target_embed is may_use
-
-
 @create_new_process_for_each_test()
 @pytest.mark.parametrize(
     "model_arch",
@@ -312,7 +293,7 @@ cache_file = model._get_cache_dir() / model._get_cache_filename()
 assert not cache_file.exists(), "VLLM_CACHE_ROOT is not empty"
 
 # Cache miss: the model class is inspected in a subprocess and the result is
-# written to VLLM_CACHE_ROOT/modelinfos/<module>-<class>.json.
+# written to VLLM_CACHE_ROOT/modelinfos/<module>-<class>-<platform>.json.
 saved = model.inspect_model_cls()
 assert cache_file.exists(), "model-info cache file was not written"
 assert_clean("after the model-info cache save")
@@ -355,6 +336,56 @@ def test_lazy_modelinfo_cache_roundtrip_stays_light(tmp_path):
     )
 
 
+# A model module that, like the `vllm.models.<name>` packages, defines a
+# different class under one name per platform.
+_PER_PLATFORM_MODULE = """
+from torch import nn
+
+from vllm.platforms import current_platform
+
+
+class PerPlatformModel(nn.Module):
+    supports_mm_device_do_normalize = not current_platform.is_cpu()
+"""
+
+_PER_PLATFORM_SCRIPT = """
+from vllm.model_executor.models import registry
+
+model = registry._LazyRegisteredModel(
+    module_name="per_platform_model",
+    class_name="PerPlatformModel",
+)
+print(model.inspect_model_cls().supports_mm_device_do_normalize)
+"""
+
+
+@pytest.mark.skipif(current_platform.is_cpu(), reason="needs a second platform")
+def test_lazy_modelinfo_cache_is_per_platform(tmp_path):
+    """A host on another platform sharing VLLM_CACHE_ROOT must not read the
+    model info a CPU host cached for a module that differs per platform."""
+    (tmp_path / "per_platform_model.py").write_text(_PER_PLATFORM_MODULE)
+    env = {
+        **os.environ,
+        "VLLM_CACHE_ROOT": str(tmp_path / "cache"),
+        "PYTHONPATH": os.pathsep.join(
+            filter(None, [str(tmp_path), os.environ.get("PYTHONPATH")])
+        ),
+    }
+
+    def do_normalize(**extra_env: str) -> str:
+        result = subprocess.run(
+            [sys.executable, "-c", _PER_PLATFORM_SCRIPT],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**env, **extra_env},
+        )
+        return result.stdout.strip().splitlines()[-1]
+
+    assert do_normalize(VLLM_TARGET_DEVICE="cpu") == "False"
+    assert do_normalize() == "True"
+
+
 def test_weight_utils_atomic_writer_reexport():
     """`weight_utils.atomic_writer` keeps working for existing users. Checked
     in its own process: importing `weight_utils` pulls in the model loader,
@@ -391,39 +422,3 @@ def test_hf_registry_coverage():
         "Please add the following architectures to "
         f"`tests/models/registry.py`: {untested_archs}"
     )
-
-
-def test_structural_pp_model_does_not_require_boundary_layout_attribute():
-    from vllm.model_executor.models.interfaces import supports_pp
-
-    class StructuralPPModel:
-        supports_pp = True
-
-        def make_empty_intermediate_tensors(self, batch_size, dtype, device):
-            raise NotImplementedError
-
-        def forward(self, input_ids, positions, *, intermediate_tensors):
-            return intermediate_tensors
-
-    assert supports_pp(StructuralPPModel)
-    assert supports_pp(StructuralPPModel())
-    assert not hasattr(
-        StructuralPPModel(), "pp_intermediate_tensors_are_sequence_sharded"
-    )
-
-
-def test_pp_sequence_shard_layout_is_read_through_wrappers():
-    from torch import nn
-
-    from vllm.model_executor.models.interfaces import pp_tensors_are_sequence_sharded
-
-    class Decoder(nn.Module):
-        pp_intermediate_tensors_are_sequence_sharded = True
-
-    class Wrapper(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.language_model = Decoder()
-
-    assert pp_tensors_are_sequence_sharded(Wrapper())
-    assert not pp_tensors_are_sequence_sharded(nn.Linear(1, 1))

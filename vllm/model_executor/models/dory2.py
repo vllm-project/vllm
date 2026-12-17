@@ -40,6 +40,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.models.nemotron_h.common.model import NemotronHMLP
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.dory2 import (
     Dory2Config,
@@ -51,7 +52,6 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 
 from .interfaces import HasInnerState, IsHybrid
-from .nemotron_h import NemotronHMLP
 from .utils import extract_layer_index, maybe_prefix
 
 if TYPE_CHECKING:
@@ -333,6 +333,7 @@ class Dory2Attention(nn.Module):
         q, kv = qkv.split([self.q_size, 2 * self.kv_size], dim=-1)
         # Folded conditioning: every token runs every loop, so nothing is stashed.
         if self.stash is not None and folded is None:
+            assert active is not None
             stash = self.stash[: kv.shape[0]]
             kv = torch.where(active.unsqueeze(-1), kv, stash)
             stash.copy_(kv)
