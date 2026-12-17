@@ -735,16 +735,16 @@ class FlashAttentionMetadata:
 
 
 def _get_sliding_window_configs(
-    vllm_config: VllmConfig,
+    vllm_config: VllmConfig, layer_names: list[str]
 ) -> set[tuple[int, int] | None]:
-    """Get the set of all sliding window configs used in the model.
+    """Get the set of sliding window configs used by `layer_names`.
 
     Only inspects FlashAttentionImpl layers, including implementations wrapped
     by a composite backend. Other backends (e.g. TurboQuant, MLA) use their own
     metadata builders and are skipped.
     """
     sliding_window_configs: set[tuple[int, int] | None] = set()
-    layers = get_layers_from_vllm_config(vllm_config, Attention)
+    layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
     for layer in layers.values():
         for impl in layer.impl.get_impl_variants():
             if isinstance(impl, FlashAttentionImpl):
@@ -1034,7 +1034,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # build() call so the layers are constructed (cannot populate)
             # in __init__.
             if aot_schedule:
-                sliding_window_configs = _get_sliding_window_configs(self.vllm_config)
+                sliding_window_configs = _get_sliding_window_configs(
+                    self.vllm_config, self.layer_names
+                )
                 if len(sliding_window_configs) == 1:
                     sliding_window_config = sliding_window_configs.pop()
                     if sliding_window_config is not None:
