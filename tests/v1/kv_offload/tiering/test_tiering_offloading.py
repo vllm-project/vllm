@@ -2140,12 +2140,12 @@ class TestTieringOffloadingManager:
         self._write_primary(residents)
         writer = ReqContext(req_id="writer")
         self._start_request(writer)
-        # An in-flight write cannot be evicted, so only the residents could
-        # make room.
-        assert self.primary_tier.prepare_write(to_keys([91]), writer) is not None
         self.secondary_tier1.chunks[secondary] = True
 
         assert self.manager.commit_hits([*residents, secondary], _CTX) is not None
+        # A write after admission takes the free slot; only the residents
+        # could make room.
+        assert self.primary_tier.prepare_write(to_keys([91]), writer) is not None
         self._simulate_on_schedule_end()
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
         for key in residents:
@@ -2155,6 +2155,22 @@ class TestTieringOffloadingManager:
         # The next step reads the failed claim back.
         self._simulate_on_schedule_end()
         assert _CTX.req_id in self.manager._promotion_failed_requests
+
+    def test_commit_counts_the_residents_its_promotion_pins(self, manager_setup):
+        """A promoting commit needs room for its evictable residents too, since
+        its slot claim pins them before it allocates."""
+        residents = to_keys(range(86, 90))
+        secondary = to_keys([90])[0]
+        self._start_request()
+        self._write_primary(residents)
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        assert self.primary_tier.prepare_write(to_keys([91]), writer) is not None
+        self.secondary_tier1.chunks[secondary] = True
+
+        assert self.manager.commit_hits([*residents, secondary], _CTX) is None
+        assert not self.manager._pending_load_submissions
+        assert self.manager._req_state[_CTX.req_id].commit_pins == set()
 
     def test_unscheduled_plan_keeps_pins_while_promoting(self, manager_setup):
         """A plan's promotion pins its residents as it claims its slot, and the
