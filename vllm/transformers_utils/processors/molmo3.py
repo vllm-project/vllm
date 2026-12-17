@@ -23,6 +23,8 @@ from transformers.utils import TensorType, cached_file
 from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import VideoMetadata
 
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
+
 IMAGE_PROMPT = "<|image|>"
 VIDEO_PROMPT = "<|video|>"
 IMAGE_PATCH_TOKEN = "<im_patch>"
@@ -557,6 +559,7 @@ class Molmo3Processor(ProcessorMixin):
         )
 
     @classmethod
+    @validate_tokenizer_config()
     def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
         tokenizer = kwargs.pop("tokenizer", None)
         hub_keys = (

@@ -24,7 +24,3 @@ if envs.VLLM_USE_MODELSCOPE:
             "Please install modelscope>=1.18.1 via "
             "`pip install modelscope>=1.18.1` to use ModelScope."
         ) from err
-
-from vllm.transformers_utils.tokenizer import patch_tokenizer_loading  # noqa: E402
-
-patch_tokenizer_loading()

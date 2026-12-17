@@ -22,6 +22,7 @@ from transformers.processing_utils import (
 from transformers.video_processing_utils import BaseVideoProcessor
 
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
 
 IMAGE_MEAN: tuple[float, float, float] = (0.48145466, 0.4578275, 0.40821073)
 IMAGE_STD: tuple[float, float, float] = (0.26862954, 0.26130258, 0.27577711)
@@ -522,6 +523,7 @@ class MistralContrastiveProcessor(ProcessorMixin):
     valid_kwargs = MistralContrastiveProcessorKwargs
 
     @classmethod
+    @validate_tokenizer_config()
     def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
         # Bypass ProcessorMixin's dynamic module lookup so this native processor
         # loads cleanly without trust_remote_code across transformers v4 and v5.

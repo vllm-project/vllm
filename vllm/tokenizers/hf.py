@@ -17,6 +17,7 @@ from transformers import (
 )
 
 from vllm.transformers_utils.config import get_sentence_transformer_tokenizer_config
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
 
 from .protocol import TokenizerLike, supports_prompt_offsets
 
@@ -353,6 +354,7 @@ def get_cached_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
 
 class CachedHfTokenizer(TokenizerLike):
     @classmethod
+    @validate_tokenizer_config()
     def from_pretrained(
         cls,
         path_or_repo_id: str | Path,

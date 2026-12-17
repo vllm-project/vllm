@@ -17,6 +17,7 @@ from transformers import AutoTokenizer
 from vllm.tokenizers.hf import HfTokenizer, get_cached_tokenizer
 from vllm.tokenizers.protocol import TokenizerLike
 from vllm.transformers_utils.configs.alpamayo2_super import Alpamayo2SuperConfig
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
 
 # The order defines the token ids that follow the trajectory tokens.
 SPECIAL_TOKENS = tuple(
@@ -67,6 +68,7 @@ _TRAJ_ID_TOKENS = {
 
 class Alpamayo2SuperTokenizer(TokenizerLike):
     @classmethod
+    @validate_tokenizer_config()
     def from_pretrained(
         cls,
         path_or_repo_id: str | Path,

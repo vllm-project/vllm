@@ -30,7 +30,10 @@ from vllm.transformers_utils.repo_utils import (
     get_hf_file_to_dict,
     get_non_weight_snapshot_path,
 )
-from vllm.transformers_utils.tokenizer import InvalidTokenizerConfig
+from vllm.transformers_utils.tokenizer import (
+    InvalidTokenizerConfig,
+    validate_tokenizer_config,
+)
 from vllm.transformers_utils.utils import convert_model_repo_to_path
 from vllm.utils.func_utils import get_allowed_kwarg_only_overrides
 
@@ -263,6 +266,7 @@ def get_video_processor_cls_name(
     return _cached_get_video_processor_cls_name(model, revision=revision)
 
 
+@validate_tokenizer_config()
 def get_processor(
     processor_name: str,
     *args: Any,
