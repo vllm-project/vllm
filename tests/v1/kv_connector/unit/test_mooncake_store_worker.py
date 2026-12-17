@@ -5339,8 +5339,8 @@ def test_piece_put_rotation_and_write_rounds(piece_store):
     for job in (1, 2):
         assert service.put(
             ["k0", "k1", "k2", "k3"],
-            [[11, 12], [21], [31], [41]],
-            [[3, 5], [9], [4], [6]],
+            [[11, 12], [21], [31, 32], [41, 42]],
+            [[3, 5], [9], [4, 4], [4, 4]],
             config,
             groups=[1, 0, 1, 1],
             tp_rank=1,
@@ -5350,6 +5350,10 @@ def test_piece_put_rotation_and_write_rounds(piece_store):
         items, group_ids = seen[-1]
         assert group_ids == ["c", "d", "a"]
         assert [item.key for item in items] == ["k2", "k3", "k0"]
+        # Uniform slice rows pass scalar size and share PieceTarget; mixed keeps list.
+        assert items[0].sizes == 4 and items[1].sizes == 4
+        assert items[0].target is items[1].target
+        assert items[-1].sizes == [3, 5]
         assert items[-1].target == (8, 32, f"engine:0:{job}")
         assert items[-1].ptrs == [11, 12]
     piece_store.batch_is_exist.assert_not_called()
@@ -5449,6 +5453,32 @@ def test_piece_get_groups_slices_by_registered_base_regions(piece_store):
     )
 
 
+def test_piece_get_uniform_single_region_and_mixed_fallback(piece_store):
+    service = worker.MooncakeStoreService(piece_store)
+    service.pieces = {0: Piece(1, 2), 1: Piece(0, 2)}
+    service.set_registered_regions([(1000, 200), (2000, 200)])
+    # Group 0 is a uniform single-region group; group 1 shares region 1000 on
+    # block 1 and crosses into an unregistered pointer on block 2 (fallback).
+    piece_store.get_into_ranges_from_snapshot.return_value = [
+        [[4, 6], [4, 6], [8]],
+        [[8]],
+    ]
+    assert service.get(
+        ["g0a", "g1a", "g1b", "g0b"],
+        [[1010, 1020], [1100], [5000], [1030, 1040]],
+        [[4, 6], [8], [8], [4, 6]],
+        groups=[0, 1, 1, 0],
+    ) == [10, 8, 8, 10]
+    piece_store.get_into_ranges_from_snapshot.assert_called_once_with(
+        piece_store.prepare_get_into_ranges_snapshot.return_value,
+        [1000, 5000],
+        [["g0a", "g0b", "g1a"], ["g1b"]],
+        [[[10, 20], [30, 40], [100]], [[0]]],
+        [[[10, 14], [10, 14], [0]], [[0]]],
+        [[[4, 6], [4, 6], [8]], [[8]]],
+    )
+
+
 def test_register_kv_caches_records_registered_regions_on_store_service(piece_store):
     piece_store.register_buffer.return_value = 0
     w = _make_bare_worker()
@@ -5519,6 +5549,7 @@ def _setup_piece_put_dist(
     pp_size: int = 1,
     pcp_size: int = 1,
     extra_config: dict[str, object] | None = None,
+    store_config: dict[str, object] | None = None,
     instance_id: str = "inst",
     all_gather=None,
 ):
@@ -5564,7 +5595,9 @@ def _setup_piece_put_dist(
     monkeypatch.setattr(
         torch.distributed, "all_gather_object", all_gather or default_all_gather
     )
-    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", _write_mooncake_config(tmp_path, {}))
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH", _write_mooncake_config(tmp_path, store_config or {})
+    )
     config = _make_vllm_config(
         tensor_parallel_size=tp_size, extra_config=extra_config or {}
     )
@@ -5749,6 +5782,21 @@ def test_piece_put_explicit_false_skips_auto_probe(tmp_path, monkeypatch, piece_
     w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
     assert w.enable_piece_put is False
     assert not w.store_service.pieces
+    piece_store.batch_piece_put.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("auto", False), (True, True)])
+def test_piece_put_tcp_falls_back_in_auto_and_works_explicit(
+    tmp_path, monkeypatch, piece_store, mode, expected
+):
+    piece_store.setup.return_value = 0
+    extra = {} if mode == "auto" else {"enable_piece_put": True}
+    config, _ = _setup_piece_put_dist(
+        tmp_path, monkeypatch, extra_config=extra, store_config={"protocol": "tcp"}
+    )
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is expected
+    assert bool(w.store_service.pieces) is expected
     piece_store.batch_piece_put.assert_not_called()
 
 

@@ -2006,6 +2006,11 @@ class MooncakeStoreWorker:
         cache_prefix: str,
     ) -> tuple[Any, ...]:
         """Validate local auto-enable eligibility and return the KV layout key."""
+        if store_config.protocol != "rdma":
+            raise ValueError(
+                "auto PiecePut requires protocol='rdma' "
+                f"(got {store_config.protocol!r})"
+            )
         if store_group_plans is not None:
             raise ValueError("heterogeneous Store TP layout is active")
         if self.tp_size > 128:
