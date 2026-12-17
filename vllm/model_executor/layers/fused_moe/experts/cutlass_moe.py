@@ -607,11 +607,10 @@ def run_cutlass_moe_fp4(
     c_map = torch.empty((topk_ids.numel()), dtype=torch.int32, device=device)
 
     if apply_router_weight_on_input:
-        # TODO: this only works for topK=1, will need to update for topK>1
+        # The prepare step already scaled the input by the router weights.
         assert num_topk == 1, (
             "apply_router_weight_on_input is only implemented for topk=1"
         )
-        a.mul_(topk_weights.to(out_dtype))
 
     # problem shapes should have [m, n, k]
     # Note that problem sizes are based on logical number of elements.
