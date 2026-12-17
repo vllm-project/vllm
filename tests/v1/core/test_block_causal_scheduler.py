@@ -7,9 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm.model_executor.models.nemotron_block_causal import (
+from vllm.model_executor.models.nemotron_block_causal import BlockCausalSpec
+from vllm.model_executor.models.nemotron_packed_layout import (
     BLOCK_CAUSAL,
-    BlockCausalSpec,
+    STATE_END_TOKEN_ID,
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
@@ -28,25 +29,28 @@ from .utils import EOS_TOKEN_ID, create_scheduler
 
 pytestmark = pytest.mark.cpu_test
 
-MARKER = 9
+STATE_END = 9
 READ = 100
-#: Blocks of exactly 10 tokens (the delimiter 7 never occurs) before the marker.
+#: Blocks of exactly 10 tokens (the delimiter 7 never occurs) through the
+#: state-end token.
 SPEC = {
     "min_block_len": 10,
     "max_block_len": 10,
     "max_blocks": 64,
-    "final_block_marker": [MARKER],
     "delimiter_token_ids": [7],
 }
-#: Closed blocks [0, 10) [10, 20) [20, 30), final block [30, 41).
-PROMPT = [*range(1000, 1030), MARKER, *range(10, 19), READ]
+#: Closed blocks [0, 10) [10, 20) [20, 30) of the state, which ends at 30, and
+#: the final block [30, 41): the question and the read token.
+PROMPT = [*range(1000, 1029), STATE_END, *range(10, 20), READ]
 
 
 @pytest.fixture(autouse=True)
 def block_causal_model(monkeypatch):
     """The test model's config reads `SPEC`, as the NemotronForDecision hook
     leaves it."""
-    spec = BlockCausalSpec.from_config(SimpleNamespace(**{BLOCK_CAUSAL: SPEC}))
+    spec = BlockCausalSpec.from_config(
+        SimpleNamespace(**{BLOCK_CAUSAL: SPEC, STATE_END_TOKEN_ID: STATE_END})
+    )
     monkeypatch.setattr(
         block_causal_scheduler.BlockCausalSpec,
         "from_config",
@@ -128,10 +132,20 @@ def test_prefix_cache_hits_keep_whole_blocks():
     assert run(scheduler, make_request("c", list(PROMPT)))[0] == (40, 1)
 
 
+def test_questions_of_a_state_share_its_blocks():
+    """Another question of the same state shares the pages of the state's
+    blocks, [0, 28): the page [28, 32) also holds question tokens."""
+    scheduler = make_scheduler()
+    run(scheduler, make_request("a", PROMPT))
+    other = [*PROMPT[:30], *range(50, 60), READ]
+    assert run(scheduler, make_request("b", other)) == [(28, 13)]
+
+
 def test_a_block_larger_than_a_step_is_refused():
     scheduler = make_scheduler()
-    # Without the marker the whole prompt is the final block: 41 tokens.
-    request = make_request("big", [t for t in PROMPT if t != MARKER] + [READ])
+    # Without the state-end token the whole prompt is the final block: 41
+    # tokens.
+    request = make_request("big", [t for t in PROMPT if t != STATE_END] + [READ])
     scheduler.add_request(request)
     output = scheduler.schedule()
     assert not output.num_scheduled_tokens

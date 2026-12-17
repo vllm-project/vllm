@@ -19,16 +19,16 @@ from vllm.config import (
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.entrypoints.common.cli_args import make_arg_parser
 from vllm.model_executor.models.nemotron_block_causal import (
-    BLOCK_CAUSAL,
     BlockCausalSpec,
     BlockLayout,
-    final_block_start,
     request_layout,
     split_segments,
+    state_end,
 )
 from vllm.model_executor.models.nemotron_packed_layout import (
     ALL_QUESTIONS,
     ATTENTION_LAYOUT,
+    BLOCK_CAUSAL,
     NO_QUESTIONS,
     OWN_QUESTION,
     STATE_END_TOKEN_ID,
@@ -36,8 +36,8 @@ from vllm.model_executor.models.nemotron_packed_layout import (
     NemotronPlainReadValidator,
     attention_layout,
     cannot_pack,
-    packed_read,
     state_end_token_id,
+    state_sees_no_questions,
 )
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -255,7 +255,7 @@ def test_attention_layout_is_own_question_unless_declared_or_overridden(
         model=str(tmp_path), skip_tokenizer_init=True, hf_overrides=overrides
     ).hf_config
     assert attention_layout(hf_config) == expected
-    assert packed_read(hf_config) is (expected == NO_QUESTIONS)
+    assert state_sees_no_questions(hf_config) is (expected == NO_QUESTIONS)
 
 
 @pytest.mark.parametrize(
@@ -380,16 +380,16 @@ def test_checkpoint_names_its_state_end_token_id(tmp_path):
         ).hf_config
 
     assert state_end_token_id(served()) == 30
-    assert packed_read(served())
+    assert state_sees_no_questions(served())
     # Read one question at a time, the prompt keeps its token.
     own_question = served(**{ATTENTION_LAYOUT: OWN_QUESTION})
     assert state_end_token_id(own_question) == 30
-    assert not packed_read(own_question)
+    assert not state_sees_no_questions(own_question)
     # The prompt without the token, for the same checkpoint. It is not read
     # packed.
     plain = served(**{ATTENTION_LAYOUT: OWN_QUESTION, STATE_END_TOKEN_ID: None})
     assert state_end_token_id(plain) is None
-    assert not packed_read(plain)
+    assert not state_sees_no_questions(plain)
 
 
 @pytest.mark.parametrize(
@@ -789,13 +789,14 @@ BLOCK_CAUSAL_SPEC = {
     "min_block_len": 4,
     "max_block_len": 8,
     "max_blocks": 3,
-    "final_block_marker": [29, 28],
     "delimiter_token_ids": [27],
 }
-"""Blocks of 4 to 8 tokens, cut after token 27, before the last 29, 28."""
+"""Blocks of 4 to 8 tokens, cut after token 27, through the state-end token 30."""
+BLOCK_CAUSAL_CONFIG = {BLOCK_CAUSAL: BLOCK_CAUSAL_SPEC, **PACKED}
+"""A checkpoint whose state sees no questions, read block-causally."""
 
 
-@pytest.mark.parametrize("config", [{BLOCK_CAUSAL: BLOCK_CAUSAL_SPEC}], indirect=True)
+@pytest.mark.parametrize("config", [BLOCK_CAUSAL_CONFIG], indirect=True)
 def test_block_causal_reads_attend_over_the_kv_cache(config, backbone):
     """A block-causal checkpoint keeps prefix caching and chunked prefill, and
     reads with the KV cache, the block-causal state and scheduler, and without
@@ -809,7 +810,7 @@ def test_block_causal_reads_attend_over_the_kv_cache(config, backbone):
     hf_config = config.model_config.hf_config
     assert hf_config.is_causal
     assert BlockCausalSpec.from_config(hf_config) == BlockCausalSpec(
-        4, 8, 3, (29, 28), frozenset({27})
+        4, 8, 3, 30, frozenset({27})
     )
     assert config.cache_config.enable_prefix_caching
     assert config.scheduler_config.enable_chunked_prefill
@@ -817,7 +818,7 @@ def test_block_causal_reads_attend_over_the_kv_cache(config, backbone):
         "vllm.v1.core.sched.block_causal_scheduler.BlockCausalScheduler"
     )
     assert config.attention_config.backend == AttentionBackendEnum.FLASH_ATTN
-    assert f"the checkpoint sets {BLOCK_CAUSAL}" in (cannot_pack(config) or "")
+    assert f"{BLOCK_CAUSAL} reads it block-causally" in (cannot_pack(config) or "")
     assert config.model_config.logits_processors == [VALIDATORS[False]]
     assert resolve_model_state_cls(config, backbone) is NemotronBlockCausalModelState
     for layer in backbone.model.layers:
@@ -833,7 +834,12 @@ def test_block_causal_reads_attend_over_the_kv_cache(config, backbone):
         ({**BLOCK_CAUSAL_SPEC, "max_blocks": "3"}, {}, "takes integers"),
         (4096, {}, "takes an object"),
         (BLOCK_CAUSAL_SPEC, {"max_num_batched_tokens": 6}, "must be at least"),
-        (BLOCK_CAUSAL_SPEC, {"packed": True}, "cannot run packed reads"),
+        (
+            BLOCK_CAUSAL_SPEC,
+            {"layout": OWN_QUESTION},
+            f"with {ATTENTION_LAYOUT} {NO_QUESTIONS}, not {OWN_QUESTION}",
+        ),
+        (BLOCK_CAUSAL_SPEC, {"layout": None}, f"no {STATE_END_TOKEN_ID}"),
         (
             {"min_block_len": 4, "max_block_len": 8, "max_blocks": 3},
             {},
@@ -847,15 +853,17 @@ def test_block_causal_reads_attend_over_the_kv_cache(config, backbone):
         "not-an-int",
         "not-an-object",
         "block-over-step",
-        "packed-layout",
+        "own-question-layout",
+        "no-state-end-token",
         "no-tokenizer",
     ],
 )
 def test_block_causal_spec_is_checked_at_startup(tmp_path, spec, server, refusal):
+    layout = server.get("layout", NO_QUESTIONS)
     save_checkpoint(
         tmp_path,
         **{BLOCK_CAUSAL: spec},
-        **(PACKED if server.get("packed") else {}),
+        **({ATTENTION_LAYOUT: layout, **STATE_END} if layout else {}),
     )
     with pytest.raises(ValueError, match=re.escape(refusal)):
         VllmConfig(
@@ -896,18 +904,17 @@ def test_block_causal_segments_give_the_block_causal_mask_in_one_step_or_chunked
     """The attention sequences of a prompt read in one step, or in the chunks
     the scheduler cuts, give the block-causal mask; tokens after the prompt attend
     causally."""
-    spec = BlockCausalSpec.from_config(
-        Ministral3Config(**{BLOCK_CAUSAL: BLOCK_CAUSAL_SPEC})
-    )
+    spec = BlockCausalSpec.from_config(Ministral3Config(**BLOCK_CAUSAL_CONFIG))
     assert spec is not None
     rng = np.random.default_rng(0)
     for _ in range(200):
-        prompt = rng.integers(20, 30, int(rng.integers(2, 60))).tolist() + [31]
+        prompt = rng.integers(20, 31, int(rng.integers(2, 60))).tolist() + [31]
         layout = request_layout(spec, prompt)
         n = len(prompt)
-        # Cuts after 27 and at 8 tokens, at most 3, before the last 29, 28.
-        limit = final_block_start(prompt[:-1], [29, 28])
+        # Cuts after 27 and at 8 tokens, at most 3, the last at the state end.
+        limit = state_end(prompt[:-1], 30)
         assert all(e <= limit for e in layout.ends) and len(layout.ends) <= 3
+        assert layout.ends[-1:] == ([limit] if limit else [])
         want = block_causal_mask(n, layout.ends)
         assert (segment_mask(layout, n, [(0, n)]) == want).all()
         budget = layout.largest_block() + int(rng.integers(0, 6))
@@ -922,6 +929,22 @@ def test_block_causal_segments_give_the_block_causal_mask_in_one_step_or_chunked
         with_outputs = segment_mask(layout, n + 3, [(0, n + 3)])
         assert (with_outputs[:n, :n] == want).all()
         assert (with_outputs[n:] == np.tri(n + 3, dtype=bool)[n:]).all()
+
+
+def test_block_causal_state_does_not_depend_on_the_question():
+    """The closed blocks of a state are the same for every question: the
+    last one ends at the state-end token."""
+    spec = BlockCausalSpec.from_config(Ministral3Config(**BLOCK_CAUSAL_CONFIG))
+    assert spec is not None
+    state = [20, 21, 27, 22, 23, 24, 25, 26, 20, 21, 22, 30]
+    layouts = [
+        request_layout(spec, [*state, *question, 31])
+        for question in ([23, 27, 24], [27, 25, 26, 27, 28, 20, 21, 22, 23])
+    ]
+    assert [layout.ends for layout in layouts] == [[8, 12]] * 2
+    # At most max_blocks: the last closed block ends at the state end.
+    long_state = [20] * 30 + [30]
+    assert request_layout(spec, [*long_state, 25, 31]).ends == [8, 16, 31]
 
 
 def test_block_causal_page_keys_cover_the_whole_block():

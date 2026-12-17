@@ -1867,6 +1867,8 @@ class NemotronDecisionStrategy(ReadStrategy):
         engine_client = context.engine_client
         model_config = engine_client.model_config
         block_causal = BlockCausalSpec.from_config(model_config.hf_config) is not None
+        #: Whether the state reads block-causally: a question a request.
+        self.block_causal = block_causal
         if getattr(model_config.hf_config, "is_causal", True) and not block_causal:
             raise ValueError(
                 "NemotronForDecision requires bidirectional or block-causal reads"
@@ -1929,7 +1931,12 @@ class NemotronDecisionStrategy(ReadStrategy):
                 f"read_kwargs: {ATTENTION_LAYOUT} is {OWN_QUESTION} or "
                 f"{NO_QUESTIONS}, not {layout!r}"
             )
-        if layout == NO_QUESTIONS and self.cannot_pack:
+        if self.block_causal and layout != NO_QUESTIONS:
+            raise StructuredDecisionError(
+                f"read_kwargs: this server reads the state block-causally, so "
+                f"its {ATTENTION_LAYOUT} is {NO_QUESTIONS}"
+            )
+        if layout == NO_QUESTIONS and self.cannot_pack and not self.block_causal:
             raise StructuredDecisionError(
                 f"read_kwargs: this server does not run packed reads: "
                 f"{self.cannot_pack}"
@@ -2019,8 +2026,11 @@ class NemotronDecisionStrategy(ReadStrategy):
             prompts, shared = await self._token_ids(state, asked)
         except ValueError as e:
             raise StructuredDecisionError(str(e)) from e
-        # Only a packed read shares the tokens through the state-end token.
-        if (read_kwargs or {}).get(ATTENTION_LAYOUT, self.layout) != NO_QUESTIONS:
+        # Only a packed read shares the tokens through the state-end token. A
+        # block-causal read keeps them from the question in each request, and
+        # its questions share their KV through the prefix cache.
+        layout = (read_kwargs or {}).get(ATTENTION_LAYOUT, self.layout)
+        if layout != NO_QUESTIONS or self.block_causal:
             shared = 0
         for q, ids in zip(asked, prompts):
             if len(ids) > self.max_prompt_tokens:

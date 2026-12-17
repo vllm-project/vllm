@@ -1433,13 +1433,28 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         from .nemotron_block_causal import BlockCausalSpec
-        from .nemotron_packed_layout import check_read_keys
+        from .nemotron_packed_layout import (
+            ATTENTION_LAYOUT,
+            BLOCK_CAUSAL,
+            NO_QUESTIONS,
+            attention_layout,
+            check_read_keys,
+        )
 
         config = model_config.hf_config
         # A read key with a wrong value or spelling stops the server.
         check_read_keys(config)
+        block_causal = BlockCausalSpec.from_config(config) is not None
+        # The layout says what the state sees; the block-causal read, how the
+        # state's tokens see each other. It keeps the state from the questions.
+        if block_causal and (layout := attention_layout(config)) != NO_QUESTIONS:
+            raise ValueError(
+                f"NemotronForDecision reads {BLOCK_CAUSAL} with "
+                f"{ATTENTION_LAYOUT} {NO_QUESTIONS}, not {layout}: set "
+                f"--hf-overrides.{ATTENTION_LAYOUT} {NO_QUESTIONS}."
+            )
         # A block-causal read attends over the KV cache.
-        config.is_causal = BlockCausalSpec.from_config(config) is not None
+        config.is_causal = block_causal
         # The Ministral3 checkpoint keeps its Llama 4 query scaling in RoPE.
         rope = config.rope_parameters
         if (beta := rope.get("llama_4_scaling_beta")) is not None:
@@ -1480,6 +1495,14 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
                 ATTENTION_LAYOUT,
                 layout,
             )
+        elif spec is not None:
+            logger.info(
+                "NemotronForDecision reads %s %s block-causally, a question a "
+                "request: the questions of a state share its KV through the "
+                "prefix cache.",
+                ATTENTION_LAYOUT,
+                layout,
+            )
         elif layout == NO_QUESTIONS:
             raise ValueError(
                 f"NemotronForDecision cannot run packed reads: {reason}. "
@@ -1510,12 +1533,8 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
         from vllm.tokenizers import cached_tokenizer_from_config
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-        from .nemotron_block_causal import (
-            BLOCK_CAUSAL,
-            FINAL_BLOCK_MARKER_TEXT,
-            BlockCausalSpec,
-            delimiter_token_ids,
-        )
+        from .nemotron_block_causal import BlockCausalSpec, delimiter_token_ids
+        from .nemotron_packed_layout import BLOCK_CAUSAL
 
         model_config = vllm_config.model_config
         hf_config = model_config.hf_config
@@ -1546,22 +1565,18 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
                 f"--max-num-batched-tokens ({budget}) must be at least "
                 f"{BLOCK_CAUSAL}.max_block_len ({spec.max_block_len})."
             )
-        if not spec.final_block_marker or not spec.delimiter_token_ids:
+        if not spec.delimiter_token_ids:
             tokenizer = cached_tokenizer_from_config(model_config)
             if tokenizer is None:
                 raise ValueError(
-                    f"{BLOCK_CAUSAL} without final_block_marker and "
-                    "delimiter_token_ids needs the tokenizer."
+                    f"{BLOCK_CAUSAL} without delimiter_token_ids needs the tokenizer."
                 )
             spec = BlockCausalSpec(
                 spec.min_block_len,
                 spec.max_block_len,
                 spec.max_blocks,
-                spec.final_block_marker
-                or tuple(
-                    tokenizer.encode(FINAL_BLOCK_MARKER_TEXT, add_special_tokens=False)
-                ),
-                spec.delimiter_token_ids or frozenset(delimiter_token_ids(tokenizer)),
+                spec.state_end_token_id,
+                frozenset(delimiter_token_ids(tokenizer)),
             )
             # The engine core and the workers read the spec from the config.
             setattr(hf_config, BLOCK_CAUSAL, spec.to_config())

@@ -2,20 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Layout of a NemotronForDecision block-causal read.
 
-A block-causal read serves a NemotronForDecision checkpoint with a
-content-defined split of its prompt into blocks, set through
-`decision_block_causal` (for example with `--hf-overrides`). A *closed block*
-ends after a delimiter token once it holds `min_block_len` tokens, or at
-`max_block_len` tokens, for at most `max_blocks` blocks; closed blocks only
-form before the last occurrence of `final_block_marker` in the prompt (no
-closed block without one). A closed block attends to itself and to every
-earlier block; the final block, the rest of the prompt, attends to the whole
-prompt.
+A block-causal read serves a NemotronForDecision checkpoint whose state does
+not see its questions (`decision_attention_layout` `state_sees_no_questions`)
+with a content-defined split of the state into blocks, set through
+`decision_block_causal` (for example with `--hf-overrides`). The state ends
+with the checkpoint's `state_end_token_id`. A *closed block* of the state ends
+after a delimiter token once it holds `min_block_len` tokens, or at
+`max_block_len` tokens, and the last closed block ends at the state-end token,
+for at most `max_blocks` blocks. A closed block attends to itself and to every
+earlier block; the final block, the question and its mask token, attends to
+the whole prompt. A prompt without the state-end token is one final block.
 
 A block end depends only on the tokens before it, so the KV of a closed block
-is the same in every prompt that starts with the same blocks: the KV cache and
-the prefix cache keep it. The scheduler, the block hasher and the model state
-compute the same layout from the prompt.
+is the same in every prompt that starts with the same blocks, and the KV of
+the state is the same for every question: the KV cache and the prefix cache
+keep it. The scheduler, the block hasher and the model state compute the same
+layout from the prompt.
 """
 
 import bisect
@@ -26,12 +28,12 @@ from typing import Any
 
 import numpy as np
 
-#: HF config key of the block-causal read: an object with the keys of
-#: `BlockCausalSpec`. Absent: the checkpoint reads bidirectionally.
-BLOCK_CAUSAL = "decision_block_causal"
-#: The text that starts the question of a NemotronForDecision prompt: closed
-#: blocks end before its last occurrence.
-FINAL_BLOCK_MARKER_TEXT = ' "question":'
+from vllm.model_executor.models.nemotron_packed_layout import (
+    BLOCK_CAUSAL,
+    STATE_END_TOKEN_ID,
+    state_end_token_id,
+)
+
 #: A token whose text holds a newline, or ends with one of these once trailing
 #: spaces are removed, can close a block.
 DELIMITER_CHARS = (",", "}", "]", ".", ";", "\n")
@@ -56,15 +58,14 @@ def delimiter_token_ids(tokenizer: Any) -> list[int]:
 
 @dataclass(frozen=True)
 class BlockCausalSpec:
-    """The `decision_block_causal` object of the HF config."""
+    """The `decision_block_causal` object of the HF config, and the
+    checkpoint's state-end token."""
 
     min_block_len: int
     max_block_len: int
     max_blocks: int
-    final_block_marker: tuple[int, ...] = ()
-    """Closed blocks end before the last occurrence of these tokens; empty: at
-    most at the end of the prompt. The config hook encodes
-    `FINAL_BLOCK_MARKER_TEXT` when the config does not name them."""
+    state_end_token_id: int
+    """The token that closes the state, and its last closed block."""
     delimiter_token_ids: frozenset[int] = field(default_factory=frozenset)
     """The ids that can close a block. The config hook takes those of the
     tokenizer when the config does not name them."""
@@ -91,51 +92,56 @@ class BlockCausalSpec:
                 f"and max_blocks, not {spec!r}."
             )
         required = ("min_block_len", "max_block_len", "max_blocks")
-        optional = ("final_block_marker", "delimiter_token_ids")
-        if unknown := sorted(set(spec) - {*required, *optional}):
+        if unknown := sorted(set(spec) - {*required, "delimiter_token_ids"}):
             raise ValueError(f"{BLOCK_CAUSAL} has unknown keys {unknown}.")
         if missing := [key for key in required if key not in spec]:
             raise ValueError(f"{BLOCK_CAUSAL} needs {', '.join(missing)}.")
         values = {key: spec[key] for key in required}
-        lists = {key: spec.get(key, ()) for key in optional}
-        if not all(type(v) is int for v in values.values()) or not all(
-            isinstance(v, (list, tuple)) and all(type(t) is int for t in v)
-            for v in lists.values()
+        delimiters = spec.get("delimiter_token_ids", ())
+        if not all(type(v) is int for v in values.values()) or not (
+            isinstance(delimiters, (list, tuple))
+            and all(type(t) is int for t in delimiters)
         ):
             raise ValueError(
-                f"{BLOCK_CAUSAL} takes integers, and lists of token ids, got {spec!r}."
+                f"{BLOCK_CAUSAL} takes integers, and a list of token ids, got {spec!r}."
+            )
+        state_end = state_end_token_id(hf_config)
+        if state_end is None:
+            raise ValueError(
+                f"{BLOCK_CAUSAL} closes the state at its state-end token: the "
+                f"checkpoint's config.json has no {STATE_END_TOKEN_ID}."
             )
         return cls(
             **values,
-            final_block_marker=tuple(lists["final_block_marker"]),
-            delimiter_token_ids=frozenset(lists["delimiter_token_ids"]),
+            state_end_token_id=state_end,
+            delimiter_token_ids=frozenset(delimiters),
         )
 
     def to_config(self) -> dict[str, Any]:
+        """The `decision_block_causal` object: the state-end token has its own
+        key."""
         return {
             "min_block_len": self.min_block_len,
             "max_block_len": self.max_block_len,
             "max_blocks": self.max_blocks,
-            "final_block_marker": list(self.final_block_marker),
             "delimiter_token_ids": sorted(self.delimiter_token_ids),
         }
 
 
-def final_block_start(ids: Sequence[int], marker: Sequence[int]) -> int:
-    """Where the last occurrence of `marker` in `ids` starts; 0 without one.
-    An empty marker: `len(ids)`."""
-    m = len(marker)
-    if m == 0:
-        return len(ids)
-    first, want = marker[0], tuple(marker)
-    for i in range(len(ids) - m, -1, -1):
-        if ids[i] == first and tuple(ids[i : i + m]) == want:
-            return i
+def state_end(ids: Sequence[int], token_id: int) -> int:
+    """The end of the state: just after the last `token_id` in `ids`; 0 without
+    one."""
+    for i in range(len(ids) - 1, -1, -1):
+        if ids[i] == token_id:
+            return i + 1
     return 0
 
 
 def block_ends(ids: Sequence[int], limit: int, spec: BlockCausalSpec) -> list[int]:
-    """The (exclusive) ends of the closed blocks of `ids`, all at most `limit`."""
+    """The (exclusive) ends of the closed blocks of `ids[:limit]`, the state:
+    the last one ends at `limit`, for at most `max_blocks` blocks."""
+    if limit <= 0:
+        return []
     ends: list[int] = []
     start = 0
     for i in range(min(limit, len(ids))):
@@ -147,6 +153,9 @@ def block_ends(ids: Sequence[int], limit: int, spec: BlockCausalSpec) -> list[in
             start = i + 1
             if len(ends) >= spec.max_blocks:
                 break
+    if not ends or ends[-1] != limit:
+        # The last closed block ends at the state-end token.
+        ends = [e for e in ends if e < limit][: spec.max_blocks - 1] + [limit]
     return ends
 
 
@@ -202,9 +211,9 @@ class BlockLayout:
 
 def request_layout(spec: BlockCausalSpec, prompt: Sequence[int]) -> BlockLayout:
     """The layout of a prompt whose last token is the read (mask) token: the
-    blocks of the prompt without it."""
+    closed blocks of its state."""
     ids = prompt[:-1]
-    ends = block_ends(ids, final_block_start(ids, spec.final_block_marker), spec)
+    ends = block_ends(ids, state_end(ids, spec.state_end_token_id), spec)
     return BlockLayout(prompt_len=len(prompt), ends=ends)
 
 
