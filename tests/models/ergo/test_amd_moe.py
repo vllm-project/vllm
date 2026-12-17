@@ -366,7 +366,7 @@ def test_sp_reduce_scatter_fp32_rounds_once(monkeypatch, tp_size: int, aiter: bo
 @pytest.mark.parametrize("num_rows", [64, 333])
 @override_parallel_groups(SingleRankGroup())
 def test_replicated_shared_expert_mxfp8_matches_bf16(
-    default_vllm_config, monkeypatch, num_rows: int
+    default_vllm_config, monkeypatch, tmp_path: Path, num_rows: int
 ):
     """The replicated prefill shared expert (`moe_fused_ep`) on Ergo's
     shared-expert shape: its MXFP8 copy (weights and activations) stays close
@@ -378,7 +378,11 @@ def test_replicated_shared_expert_mxfp8_matches_bf16(
     from vllm._aiter_ops import rocm_aiter_ops
 
     rocm_aiter_ops.refresh_env_variables()
+    import json
+
     import vllm.model_executor.layers.utils  # noqa: F401  (registers the GEMM op)
+    from tests.models.ergo.amd import mono_reference as M
+    from vllm.config import ModelConfig
     from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.linear import (
         ColumnParallelLinear,
@@ -388,7 +392,13 @@ def test_replicated_shared_expert_mxfp8_matches_bf16(
         OnlineQuantizationConfig,
     )
     from vllm.models.ergo.amd.ops.moe import ReplicatedSharedExpert
+    from vllm.utils.torch_utils import set_default_torch_dtype
 
+    # Online quantization reads the model dtype.
+    (tmp_path / "config.json").write_text(json.dumps(M.CONFIG))
+    default_vllm_config.model_config = ModelConfig(
+        str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+    )
     hidden, inter = 8192, 8192
     g = torch.Generator(device="cuda").manual_seed(0)
 
@@ -399,17 +409,23 @@ def test_replicated_shared_expert_mxfp8_matches_bf16(
     w_up, w_down = weight(inter, hidden), weight(hidden, inter)
 
     def shared_linears(quant_config):
-        with torch.device("cuda"):
-            up = ColumnParallelLinear(
-                hidden, inter, bias=False, quant_config=quant_config
-            )
-            down = RowParallelLinear(
-                inter, hidden, bias=False, quant_config=quant_config
-            )
-        for linear, w in ((up, w_up), (down, w_down)):
+        linears = []
+        for cls, k, n, w in (
+            (ColumnParallelLinear, hidden, inter, w_up),
+            (RowParallelLinear, inter, hidden, w_down),
+        ):
+            # A BF16 default dtype, as in a BF16 model, also lets the online
+            # linears pick the kernels that keep their weights shuffled.
+            with set_default_torch_dtype(torch.bfloat16):
+                linear = cls(k, n, bias=False, quant_config=quant_config)
+            # Online quantization creates the weight on the meta device.
+            if linear.weight.is_meta:
+                linear = linear.to_empty(device="cuda")
+            linear = linear.cuda()
             linear.weight.data.copy_(w)
             linear.quant_method.process_weights_after_loading(linear)
-        return up, down
+            linears.append(linear)
+        return linears
 
     def act(t: torch.Tensor) -> torch.Tensor:
         return torch.square(torch.relu(t))
