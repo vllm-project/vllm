@@ -163,6 +163,9 @@ class KVCacheBlock:
     block_id: int
     # Reference count.
     ref_cnt: int = 0
+    # A snapshot-mode prefix-cache snapshot holds the block (always False in
+    # block mode).
+    cache_held: bool = field(default=False, kw_only=True, compare=False)
     # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
     pool: "weakref.ref[BlockPool] | None" = field(
         default=None, repr=False, compare=False, kw_only=True
