@@ -6,11 +6,10 @@ implementation, so the canonical JSON and the manifest shape are pinned."""
 import hashlib
 import json
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
-from vllm.config.multimodal import MultiModalConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.renderers.fingerprint import (
     CONFIG_FILES,
     PROCESSOR_FILES,
@@ -23,6 +22,8 @@ from vllm.renderers.fingerprint import (
     render_fingerprint,
     renderer_tag,
 )
+from vllm.renderers.hf import HfRenderer
+from vllm.tokenizers.registry import cached_tokenizer_from_config
 
 FIXTURE = Path(__file__).parent / "render_fingerprint_fixture"
 
@@ -126,10 +127,14 @@ def test_each_file_group_resolves_against_its_own_source(tmp_path):
     ],
 )
 def test_flags_record_video_pruning_but_not_image_pruning(method, expected):
-    mm_config = MultiModalConfig(vision_pruning_rate=0.5, vision_pruning_method=method)
-    renderer = MagicMock(
-        model_config=MagicMock(multimodal_config=mm_config, max_model_len=None),
-        chat_template_config=None,
+    model_config = ModelConfig(
+        "Qwen/Qwen3-VL-4B-Instruct",
+        vision_pruning_rate=0.5,
+        vision_pruning_method=method,
+    )
+    renderer = HfRenderer(
+        VllmConfig(model_config=model_config),
+        cached_tokenizer_from_config(model_config),
     )
     settings = RenderFingerprintSettings(
         tokenizer_mode="auto",
