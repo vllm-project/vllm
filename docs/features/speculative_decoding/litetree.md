@@ -22,7 +22,7 @@ LiLiCorr one, with a drafter checkpoint that ships a tree head trained for the
 target and drafter pair.
 
 ```bash
-vllm serve /path/to/nemotron-3.5-super-nvfp4 \
+VLLM_USE_RUST_FRONTEND=0 vllm serve /path/to/nemotron-3.5-super-nvfp4 \
     --trust-remote-code --language-model-only --max-num-seqs 1 \
     --attention-backend FLASHINFER --kv-cache-dtype fp8 \
     --mamba-backend flashinfer \
@@ -36,7 +36,9 @@ vllm serve /path/to/nemotron-3.5-super-nvfp4 \
 [required](#requirements). `--attention-backend FLASHINFER` and the two Mamba
 cache dtypes spell out what a bfloat16 Nemotron-H model uses when they are left
 unset. `--language-model-only` and the drafter's `attention_backend` are the
-setup LiteTree was validated with.
+setup LiteTree was validated with. `VLLM_USE_RUST_FRONTEND=0` selects the
+Python frontend, which rejects the requests that tree verification does not
+support; see [Limitations](#limitations).
 
 The drafter checkpoint declares the tree head with `litetree_*` entries in
 the `dflash_config` of its `config.json`, beside the drafter's own entries
@@ -267,7 +269,11 @@ layers do. LiteTree makes the other checks of the list.
   `thinking_token_budget` or `structured_outputs` are rejected with a
   validation error (HTTP 400). This is vLLM's validation for every speculator
   that drafts trees (see
-  [Custom Speculators](README.md#custom-speculators-experimental)).
+  [Custom Speculators](README.md#custom-speculators-experimental)), and the
+  Python frontend makes it. The Rust frontend, which `vllm serve` selects
+  when it can serve the configuration, does not: serve LiteTree with
+  `VLLM_USE_RUST_FRONTEND=0` (see
+  [Frontend selection](../../serving/online_serving/openai_compatible_server.md#frontend-selection)).
   The logprob parameters are rejected for a request with `max_tokens` 1 as
   well, so what sends such requests is not served: beam search
   (`use_beam_search`, `LLM.beam_search`) and the Generative Scoring API

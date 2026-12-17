@@ -522,6 +522,33 @@ def test_commit_spec_tree_commits_nothing_without_a_verified_tree(
     assert speculator._accepted_rows.tolist() == list(range(NUM_NODES))
 
 
+def test_commit_spec_tree_refuses_a_batch_other_than_the_recorded_one(speculator):
+    """The model state reads the accepted path from the batch that it kept
+    when it recorded the tree step, and the runner hands the hook that same
+    batch. A call with another batch while a tree step is in flight, here a
+    copy in which the tree sampler left the accepted path, is an error: the
+    model state would find no path in the batch it kept and commit nothing,
+    while the runner goes on with the accepted tokens. Nothing is committed
+    and the step stays in flight."""
+    model_state, commits, _ = bind_model_state(speculator)
+    tree = model_state.tree
+    input_batch = make_input_batch()
+    # The model state keeps the batch and the logits of a tree step.
+    model_state._tree_batch = input_batch
+    logits = tree.logits = torch.randn(NUM_NODES, 16)
+    other_batch = replace(
+        input_batch, spec_tree_path=torch.tensor([ACCEPTED_ROWS], dtype=torch.int32)
+    )
+    num_sampled = torch.tensor([3], dtype=torch.int32)
+
+    with pytest.raises(AssertionError):
+        speculator.commit_spec_tree(other_batch, num_sampled)
+
+    assert commits == []
+    assert model_state._tree_batch is input_batch
+    assert tree.logits is logits
+
+
 def test_prepare_propose_feeds_the_head_once_per_verified_tree(monkeypatch, speculator):
     """After a tree step the model state leaves the logits of the nodes in
     the tree state. `prepare_propose` takes them and updates the Markov

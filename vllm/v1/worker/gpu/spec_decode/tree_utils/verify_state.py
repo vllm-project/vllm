@@ -59,7 +59,7 @@ class TreeVerifyMixin(DefaultModelState):
 
     `commit_tree_step` commits the accepted path. It is no hook of the model
     state: the speculator calls it from `commit_spec_tree`, which the runner
-    calls once it has accepted a path and before it post-processes the
+    calls on every step, after its sampler and before it post-processes the
     state. `postprocess_state` of the base reads the state slot of the
     accepted position, and finds the path committed.
 

@@ -279,6 +279,9 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
         # The model state kept `input_batch` when it recorded a tree step and
         # reads the accepted path from it. It keeps no batch of any other
         # step, whose path is a chain or None, and then commits nothing.
+        tree_batch = model_state._tree_batch
+        # A path left in another batch than the kept one would not be seen.
+        assert tree_batch is None or tree_batch is input_batch
         model_state.commit_tree_step(num_sampled)
 
     def prepare_propose(
