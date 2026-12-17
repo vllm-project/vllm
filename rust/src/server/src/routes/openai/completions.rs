@@ -314,27 +314,20 @@ async fn collect_completion(
     let finish_reason = completion_finish_reason_to_openai(&finish_reason)?.to_string();
 
     let logprobs = if requested_logprobs.is_some() {
-        // With `return_token_ids` the prompt is left out of `text` and goes
-        // back as `prompt_token_ids`, so the logprobs cover the generated
-        // tokens only. `prompt_logprobs` still carries the prompt's scores.
-        let echoed_prompt_logprobs = (echo.is_some() && !return_token_ids)
+        let echoed_prompt_logprobs = echo
+            .is_some()
             .then(|| {
                 echoed_prompt_logprobs_to_openai(
                     collected.prompt_logprobs.as_ref(),
                     &collected.prompt_token_ids,
                     tokenizer.as_ref(),
+                    return_token_ids,
                     return_tokens_as_token_ids,
                 )
             })
             .transpose()?;
         if prompt_only {
-            if return_token_ids {
-                // The prompt is left out of `text` and nothing is generated, so
-                // there is nothing to score: an empty entry, like Python.
-                Some(LogProbs::default())
-            } else {
-                echoed_prompt_logprobs
-            }
+            echoed_prompt_logprobs
         } else {
             Some(collected_logprobs_to_openai(
                 &collected,
@@ -495,15 +488,14 @@ async fn completion_chunk_stream(
                 if let Some(prompt) = echo.as_ref() {
                     // Like Python, the echoed prompt carries its own logprobs, and
                     // generated tokens continue from the offsets they report.
-                    // With `return_token_ids` the prompt is left out of `text`
-                    // and goes back as `prompt_token_ids`, so the logprobs cover
-                    // the generated tokens only.
-                    let logprobs = (requested_logprobs.is_some() && !return_token_ids)
+                    let logprobs = requested_logprobs
+                        .is_some()
                         .then(|| {
                             echoed_prompt_logprobs_to_openai(
                                 prompt_logprobs.as_ref(),
                                 &prompt_token_ids,
                                 tokenizer.as_ref(),
+                                return_token_ids,
                                 return_tokens_as_token_ids,
                             )
                         })
@@ -790,6 +782,10 @@ fn stop_reason_to_json(stop_reason: &StopReason) -> Value {
 
 /// Build the echoed prompt's `logprobs`, one entry per prompt token.
 ///
+/// With `return_token_ids` the prompt goes back as `prompt_token_ids` and is
+/// left out of `text`, so it has no entries, like Python; `prompt_logprobs`
+/// still carries its scores on non-streaming responses.
+///
 /// Without prompt logprobs from the engine, every prompt token gets a `null`
 /// logprob and is decoded on its own, like Python's `_padded_prompt_logprobs`:
 /// a one-token prompt has no position to score, and a request aborted before
@@ -798,8 +794,12 @@ fn echoed_prompt_logprobs_to_openai(
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
     prompt_token_ids: &[u32],
     tokenizer: &dyn Tokenizer,
+    return_token_ids: bool,
     return_tokens_as_token_ids: bool,
 ) -> Result<LogProbs, ApiError> {
+    if return_token_ids {
+        return Ok(LogProbs::default());
+    }
     if let Some(prompt_logprobs) = prompt_logprobs {
         return decoded_prompt_logprobs_to_openai(prompt_logprobs, 0, return_tokens_as_token_ids);
     }
@@ -1878,7 +1878,7 @@ mod tests {
     /// A one-token prompt has no position to score, so the engine sends no
     /// prompt logprobs even when the request completes normally.
     #[tokio::test]
-    async fn collect_completion_echoes_single_token_prompt_logprobs_with_generated_tokens() {
+    async fn collect_completion_echo_return_token_ids_leaves_single_token_prompt_out_of_logprobs() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![9707].into(),
@@ -1905,9 +1905,6 @@ mod tests {
             )),
         ]);
 
-        // With `return_token_ids`, a token-ID prompt echoes no text, so the
-        // token string can only come from the tokenizer, and the logprobs cover
-        // the generated tokens only.
         let response = collect_completion(
             stream,
             Some(String::new()),
@@ -1932,6 +1929,142 @@ mod tests {
         assert_eq!(logprobs.tokens, ["!"]);
         assert_eq!(logprobs.token_logprobs, [Some(-0.5)]);
         assert_eq!(logprobs.text_offset, [0]);
+    }
+
+    /// Streaming echo with `return_token_ids`: the prompt chunk carries no text
+    /// and an empty logprobs entry, though the engine scored the prompt, and the
+    /// generated tokens' offsets start at 0, like Python.
+    #[tokio::test]
+    async fn completion_chunk_stream_echo_return_token_ids_leaves_prompt_out_of_logprobs() {
+        let stream = stream::iter(vec![
+            Ok(DecodedTextEvent::Start {
+                prompt_token_ids: vec![b'H'.into(), b'i'.into()].into(),
+                prompt_cache_usage: Default::default(),
+                prompt_logprobs: Some(DecodedPromptLogprobs {
+                    first_token_id: b'H'.into(),
+                    first_token: "H".to_string(),
+                    scored_positions: vec![DecodedPositionLogprobs {
+                        entries: vec![DecodedTokenLogprob::from_text(b'i'.into(), "i", -1.0, 1)],
+                    }],
+                }),
+                prompt_token_id_logprobs: None,
+            }),
+            Ok(decoded_delta(
+                "!",
+                vec![b'!'.into()],
+                Some(DecodedLogprobs {
+                    positions: vec![DecodedPositionLogprobs {
+                        entries: vec![DecodedTokenLogprob::from_text(b'!'.into(), "!", -0.5, 1)],
+                    }],
+                }),
+                Some(Finished {
+                    usage: vllm_llm::TokenUsage {
+                        prompt_token_count: 2,
+                        output_token_count: 1,
+                        prompt_cache_usage: Default::default(),
+                    },
+                    ..finished_without_output(2, FinishReason::Length)
+                }),
+            )),
+        ]);
+
+        let chunks = completion_chunk_stream(
+            stream,
+            Some(String::new()),
+            test_tokenizer(),
+            "cmpl-1".to_string(),
+            "model".to_string(),
+            1,
+            None,
+            ApiServerOptions::default(),
+            ResponseOptions {
+                requested_logprobs: Some(0),
+                return_token_ids: true,
+                ..Default::default()
+            },
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let chunks: Vec<_> = chunks.into_iter().try_collect().expect("stream should succeed");
+        let payloads: Vec<_> = chunks
+            .iter()
+            .map(|chunk| serde_json::to_value(chunk).expect("chunk should serialize"))
+            .collect();
+        let prompt = &payloads[0]["choices"][0];
+        assert_eq!(prompt["text"], "");
+        assert_eq!(prompt["prompt_token_ids"], serde_json::json!([72, 105]));
+        assert_eq!(
+            prompt["logprobs"],
+            serde_json::json!({"tokens": [], "token_logprobs": [], "top_logprobs": [], "text_offset": []})
+        );
+        let generated = &payloads[1]["choices"][0];
+        assert_eq!(generated["text"], "!");
+        assert_eq!(generated["logprobs"]["tokens"], serde_json::json!(["!"]));
+        assert_eq!(generated["logprobs"]["text_offset"], serde_json::json!([0]));
+    }
+
+    /// Non-streaming echo with `return_token_ids` keeps a scored prompt out of
+    /// `logprobs`, and `prompt_logprobs` still carries its scores.
+    #[tokio::test]
+    async fn collect_completion_echo_return_token_ids_keeps_prompt_scores_in_prompt_logprobs() {
+        let stream = stream::iter(vec![
+            Ok(DecodedTextEvent::Start {
+                prompt_token_ids: vec![b'H'.into(), b'i'.into()].into(),
+                prompt_cache_usage: Default::default(),
+                prompt_logprobs: Some(DecodedPromptLogprobs {
+                    first_token_id: b'H'.into(),
+                    first_token: "H".to_string(),
+                    scored_positions: vec![DecodedPositionLogprobs {
+                        entries: vec![DecodedTokenLogprob::from_text(b'i'.into(), "i", -1.0, 1)],
+                    }],
+                }),
+                prompt_token_id_logprobs: None,
+            }),
+            Ok(decoded_delta(
+                "!",
+                vec![b'!'.into()],
+                Some(DecodedLogprobs {
+                    positions: vec![DecodedPositionLogprobs {
+                        entries: vec![DecodedTokenLogprob::from_text(b'!'.into(), "!", -0.5, 1)],
+                    }],
+                }),
+                Some(Finished {
+                    usage: vllm_llm::TokenUsage {
+                        prompt_token_count: 2,
+                        output_token_count: 1,
+                        prompt_cache_usage: Default::default(),
+                    },
+                    ..finished_without_output(2, FinishReason::Length)
+                }),
+            )),
+        ]);
+
+        let response = collect_completion(
+            stream,
+            Some(String::new()),
+            test_tokenizer(),
+            "cmpl-1".to_string(),
+            "model".to_string(),
+            1,
+            None,
+            ApiServerOptions::default(),
+            ResponseOptions {
+                requested_logprobs: Some(0),
+                include_prompt_logprobs: true,
+                return_token_ids: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("collect completion");
+
+        let choice = serde_json::to_value(&response.choices[0]).expect("choice should serialize");
+        assert_eq!(choice["text"], "!");
+        assert_eq!(choice["logprobs"]["tokens"], serde_json::json!(["!"]));
+        assert_eq!(choice["logprobs"]["text_offset"], serde_json::json!([0]));
+        assert_eq!(choice["prompt_logprobs"][0], serde_json::Value::Null);
+        assert_eq!(choice["prompt_logprobs"][1]["105"]["logprob"], -1.0);
     }
 
     /// Prompt-only echo with `return_token_ids` generates nothing and echoes no
