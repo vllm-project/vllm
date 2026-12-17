@@ -35,6 +35,7 @@ class _RecordingCPUManager(CPUOffloadingManager):
     def __init__(self, num_chunks: int):
         super().__init__(num_chunks=num_chunks)
         self.seen_store_triggers: list[StoreTrigger] = []
+        self.store_positions: list[int] = []
 
     def _get_load_store_spec(self, keys, chunks):
         return MockLoadStoreSpec(list(keys))
@@ -42,13 +43,18 @@ class _RecordingCPUManager(CPUOffloadingManager):
     def prepare_store(
         self,
         keys,
+        positions,
         req_context,
         *,
         trigger: StoreTrigger,
         drain: bool = False,
     ):
         self.seen_store_triggers.append(trigger)
-        return super().prepare_store(keys, req_context, trigger=trigger, drain=drain)
+        assert positions is not None
+        self.store_positions.extend(positions)
+        return super().prepare_store(
+            keys, positions, req_context, trigger=trigger, drain=drain
+        )
 
 
 def _attach_cpu_manager(
@@ -177,6 +183,7 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
         expected_stored=(0, 1, 2, 3, 4, 5),
     )
     assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
+    assert cpu_manager.store_positions == [8, 16, 24]
 
     # Step 3: restore GPU blocks and clear GPU prefix cache -> preempted req
     # reloads all 3 chunks (prompt + decode) from CPU and finishes.

@@ -2500,8 +2500,8 @@
       },
       {
         "rule": "too-many-positional-arguments",
-        "startColumn": 34,
-        "endColumn": 57,
+        "startColumn": 40,
+        "endColumn": 63,
         "lineCount": 1
       },
       {
@@ -2512,8 +2512,8 @@
       },
       {
         "rule": "too-many-positional-arguments",
-        "startColumn": 34,
-        "endColumn": 57,
+        "startColumn": 40,
+        "endColumn": 63,
         "lineCount": 1
       }
     ],

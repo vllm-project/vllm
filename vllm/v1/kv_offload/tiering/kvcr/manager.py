@@ -615,7 +615,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 (
                     pos
                     for key in job.keys
-                    if (pos := ctx.get_offload_key_position(key)) is not None
+                    if (pos := job.positions.get(key)) is not None
                 ),
                 default=-1,
             )
