@@ -223,12 +223,12 @@ def test_mhc_delayed_seam_degenerates_to_rms_norm_of_one_stream():
     fn, scale = _rand(24, 64, seed=15), _rand(3, seed=16)
     base, weight = _rand(24, seed=17), _rand(16, seed=18)
     pre = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=F64).expand(3, 4)
-    folded, layer_input, *_ = R.mhc_delayed_seam(
+    folded, layer_input, _ = R.mhc_delayed_seam(
         x,
         residual,
-        torch.zeros(3, 4, dtype=F64),
-        torch.eye(4, dtype=F64).expand(3, 4, 4),
-        pre,
+        R.Mixes(
+            pre, torch.zeros(3, 4, dtype=F64), torch.eye(4, dtype=F64).expand(3, 4, 4)
+        ),
         fn,
         scale,
         base,
@@ -247,20 +247,18 @@ def test_mhc_delayed_seam_without_a_norm_weight_does_not_normalize():
     x, residual = _rand(3, 16, seed=96), _rand(3, 4, 16, seed=97)
     fn, scale, base = _rand(24, 64, seed=98), _rand(3, seed=99), _rand(24, seed=100)
     weight = _rand(16, seed=101)
-    args = (
+    mixes = R.Mixes(
+        torch.full((3, 4), 0.25, dtype=F64),
         torch.full((3, 4), 0.5, dtype=F64),
         R.sinkhorn(_rand(3, 4, 4, seed=102), 0.0, 20),
-        torch.full((3, 4), 0.25, dtype=F64),
-        fn,
-        scale,
-        base,
     )
+    args = (mixes, fn, scale, base)
     kwargs = _seam_kwargs(norm_eps=1e-6)
-    folded, bare, *_ = R.mhc_delayed_seam(x, residual, *args, None, **kwargs)
-    assert torch.equal(bare, R.mhc_collapse(folded, args[2]))
+    folded, bare, _ = R.mhc_delayed_seam(x, residual, *args, None, **kwargs)
+    assert torch.equal(bare, R.mhc_collapse(folded, mixes.pre))
     # And a weight still normalizes, so the branch is a contract and not a
     # way of skipping the RMSNorm.
-    _, normed, *_ = R.mhc_delayed_seam(x, residual, *args, weight, **kwargs)
+    _, normed, _ = R.mhc_delayed_seam(x, residual, *args, weight, **kwargs)
     _close(normed, R.rms_norm(bare, weight, 1e-6), scale=16.0)
     assert not torch.allclose(normed, bare)
 
@@ -279,66 +277,73 @@ def test_mhc_delayed_seam_mixes_come_from_the_folded_residual():
     non-zero `x` has to move them."""
     residual, x = _rand(3, 4, 16, seed=19), _rand(3, 16, seed=20)
     args = (
-        torch.full((3, 4), 0.5, dtype=F64),
-        R.sinkhorn(_rand(3, 4, 4, seed=21), 0.0, 20),
-        torch.full((3, 4), 0.25, dtype=F64),
+        R.Mixes(
+            torch.full((3, 4), 0.25, dtype=F64),
+            torch.full((3, 4), 0.5, dtype=F64),
+            R.sinkhorn(_rand(3, 4, 4, seed=21), 0.0, 20),
+        ),
         _rand(24, 64, seed=22),
         _rand(3, seed=23),
         _rand(24, seed=24),
     )
     kwargs = _seam_kwargs()
-    _, _, *quiet = R.mhc_delayed_seam(torch.zeros_like(x), residual, *args, **kwargs)
-    _, _, *loud = R.mhc_delayed_seam(x, residual, *args, **kwargs)
+    _, _, quiet = R.mhc_delayed_seam(torch.zeros_like(x), residual, *args, **kwargs)
+    _, _, loud = R.mhc_delayed_seam(x, residual, *args, **kwargs)
     for was, now in zip(quiet, loud):
         assert not torch.allclose(was, now)
 
 
 def test_mhc_seams_chain_into_each_other():
     """A delayed seam applies the mixes the previous one published, so what a
-    seam returns has to be what the next one takes -- same shapes, same
-    order, nothing reshaped in between. `seam(y, folded, *mixes, ...)` is the
-    whole claim, and it is the one thing no single-seam test can make.
+    seam returns has to be what the next one takes, unchanged and unreshaped.
+    `seam(y, folded, mixes, ...)` is the whole claim, and it is the one thing
+    no single-seam test can make.
     """
     t, m, h = 3, 4, 16
     fn, scale = _rand(m * (m + 2), m * h, seed=79), _rand(3, seed=80)
     base, residual = _rand(m * (m + 2), seed=81), _rand(t, m, h, seed=82)
     kwargs = _seam_kwargs()
-    folded, _, post, comb, pre = R.mhc_delayed_seam(
+    folded, _, mixes = R.mhc_delayed_seam(
         _rand(t, h, seed=83),
         residual,
-        torch.full((t, m), 0.5, dtype=F64),
-        R.sinkhorn(_rand(t, m, m, seed=84), 0.0, 20),
-        torch.full((t, m), 0.25, dtype=F64),
+        R.Mixes(
+            torch.full((t, m), 0.25, dtype=F64),
+            torch.full((t, m), 0.5, dtype=F64),
+            R.sinkhorn(_rand(t, m, m, seed=84), 0.0, 20),
+        ),
         fn,
         scale,
         base,
         **kwargs,
     )
-    mixes = (post, comb, pre)
-    assert (post.shape, comb.shape, pre.shape) == ((t, m), (t, m, m), (t, m))
-    # Which slot holds which mix, settled against `mhc_mixes` by name. Going
-    # back to the forwarded tuple instead would be circular -- `pre` and
-    # `post` are both [T, M], so a swap lands in a slot of the right shape
-    # and every assertion downstream of it agrees with itself.
-    mix_kwargs = {k: v for k, v in kwargs.items() if k != "norm_eps"}
-    want_pre, want_post, want_comb = R.mhc_mixes(folded, fn, scale, base, **mix_kwargs)
-    assert torch.equal(post, want_post)
-    assert torch.equal(comb, want_comb)
-    assert torch.equal(pre, want_pre)
-    y = _rand(t, h, seed=85)
-    again, layer_input, *_ = R.mhc_delayed_seam(
-        y, folded, *mixes, fn, scale, base, **kwargs
+    assert (mixes.pre.shape, mixes.post.shape, mixes.comb.shape) == (
+        (t, m),
+        (t, m),
+        (t, m, m),
     )
-    _close(again, R.mhc_post(y, folded, want_post, want_comb), scale=16.0)
+    # Which field holds which mix, settled against `mhc_mixes` by name. The
+    # names are what make the forwarding below safe: `pre` and `post` are both
+    # [T, M], so a swap between two positions would land in a slot of the
+    # right shape and agree with itself ever after.
+    mix_kwargs = {k: v for k, v in kwargs.items() if k != "norm_eps"}
+    want = R.mhc_mixes(folded, fn, scale, base, **mix_kwargs)
+    assert torch.equal(mixes.pre, want.pre)
+    assert torch.equal(mixes.post, want.post)
+    assert torch.equal(mixes.comb, want.comb)
+    y = _rand(t, h, seed=85)
+    again, layer_input, _ = R.mhc_delayed_seam(
+        y, folded, mixes, fn, scale, base, **kwargs
+    )
+    _close(again, R.mhc_post(y, folded, want.post, want.comb), scale=16.0)
     # No `norm_weight` here, so the layer input is the collapse untouched.
-    assert torch.equal(layer_input, R.mhc_collapse(again, want_pre))
+    assert torch.equal(layer_input, R.mhc_collapse(again, want.pre))
 
 
 def test_mhc_mixes_stay_in_their_ranges():
     """A pre mix is a sigmoid plus `pre_eps`, so no stream is ever switched
     off; a post mix is a sigmoid times `post_mult`, so the fold is bounded;
     a comb mix is Sinkhorn output, so it is positive."""
-    pre, post, comb = R.mhc_mixes(
+    mixes = R.mhc_mixes(
         _rand(6, 4, 16, seed=25, scale=10.0),
         _rand(24, 64, seed=26, scale=4.0),
         _rand(3, seed=27, scale=4.0),
@@ -353,9 +358,9 @@ def test_mhc_mixes_stay_in_their_ranges():
     # exactly, and saturating there is the bound holding rather than failing.
     # At the bottom `pre_eps` is then the whole value, which is what it is
     # for -- a stream the mix has given up on still contributes.
-    assert torch.all((pre >= 1e-3) & (pre <= 1.0 + 1e-3))
-    assert torch.all((post >= 0.0) & (post <= 2.0))
-    assert torch.all(comb > 0.0)
+    assert torch.all((mixes.pre >= 1e-3) & (mixes.pre <= 1.0 + 1e-3))
+    assert torch.all((mixes.post >= 0.0) & (mixes.post <= 2.0))
+    assert torch.all(mixes.comb > 0.0)
 
 
 def test_mhc_post_rejects_mixes_of_the_wrong_stream_count():
@@ -562,6 +567,65 @@ def test_mla_combine_order_is_load_bearing_once_it_rounds():
     )
 
 
+def test_mla_round_partial_rounds_the_pv_partial_and_nothing_else():
+    """`round_partial` is where DSv4.1's combine narrows: `store_partial`
+    writes each split's PV partial as bf16, while the `(max, sum)` pair stays
+    fp32 and `tot` and `lsum` then accumulate in fp32 with nothing narrowing
+    them in between (`deepseek_v41/amd/mono/attention/back.py`). So it has to
+    bite on the partial and leave the running sums alone.
+
+    One key per chunk makes a partial exactly that key's value, so values that
+    are already bf16 numbers give partials bf16 rounding cannot move: the
+    answer comes back bit-identical to no rounding at all, even though the
+    denominator it is divided by is not a bf16 number. `round_to` at the same
+    width does move it, which is the asymmetry the two hooks exist for."""
+    q = _rand(4, 8, seed=104)
+    # m / 8 for |m| < 64 is seven significant bits, inside bf16's eight.
+    exact = torch.randint(-64, 64, (6, 8), generator=_gen(105)).to(F64) / 8.0
+    chunks = [1] * 6
+    plain = R.mla_decode(q, exact, 0.5, chunks=chunks)
+    assert torch.equal(
+        R.mla_decode(q, exact, 0.5, chunks=chunks, round_partial=R.bf16_rne), plain
+    )
+    assert not torch.equal(
+        R.mla_decode(q, exact, 0.5, chunks=chunks, round_to=R.bf16_rne), plain
+    )
+    # And on a value bf16 cannot hold, it bites.
+    rough = exact.clone()
+    rough[0, 0] = 1.0 + 2.0**-12
+    assert not torch.equal(
+        R.mla_decode(q, rough, 0.5, chunks=chunks, round_partial=R.bf16_rne),
+        R.mla_decode(q, rough, 0.5, chunks=chunks),
+    )
+
+
+def test_mla_round_partial_leaves_the_combine_order_alone():
+    """Rounding every partial once, before any of them are added, does not put
+    the order into the answer: the terms are the same whatever order they are
+    summed in, and float64 adds them to round-off either way. It takes a
+    rounding *between* the adds, which is what `round_to` is, for `order` to
+    become load-bearing -- on the same chunks and the same two orders that the
+    test above separates."""
+    d = 8
+    q = torch.zeros(1, d, dtype=F64)
+    q[0, 0] = 1.0
+    keys = torch.zeros(4, d, dtype=F64)
+    keys[:, 0] = torch.tensor([0.0, -9.0, -9.0, -9.0], dtype=F64) / R.LOG2E
+    keys[:, 1] = 1.0
+    rounded = dict(chunks=[1, 1, 1, 1], round_partial=R.bf16_rne)
+    # Not a vacuous pass: the rounding does reach the answer, it just reaches
+    # it the same way from both ends.
+    assert not torch.equal(
+        R.mla_decode(q, keys, 1.0, **rounded),
+        R.mla_decode(q, keys, 1.0, chunks=[1, 1, 1, 1]),
+    )
+    _close(
+        R.mla_decode(q, keys, 1.0, **rounded),
+        R.mla_decode(q, keys, 1.0, order=[1, 2, 3, 0], **rounded),
+        scale=16.0,
+    )
+
+
 def test_mla_over_one_key_returns_that_key():
     """A window of one: the only weight is one, whatever the logit."""
     q, keys = _rand(8, 32, seed=54), _rand(1, 32, seed=55)
@@ -733,8 +797,8 @@ def test_unshuffle_weight_inverts_the_documented_shuffle(dtype: torch.dtype, lan
     A lane is 16 bytes, so how many values it holds is the dtype's business:
     16 for the one-byte codes of the case below, 8 at bf16's width, 4 at
     int32's. The two here are one layout at two widths, and both are what a
-    width read off `cols` rather than derived from the dtype gets wrong: it
-    returns a matrix of the right shape with its columns permuted."""
+    lane width taken as a value count rather than derived from the dtype gets
+    wrong: it returns a matrix of the right shape with its columns permuted."""
     n, k = 64, 128
     logical = torch.arange(n * k, dtype=dtype).view(n, k)
     shuffled = (
@@ -745,8 +809,9 @@ def test_unshuffle_weight_inverts_the_documented_shuffle(dtype: torch.dtype, lan
 
 def test_unshuffle_weight_gives_a_byte_code_the_whole_lane():
     """The one-byte case, which is the one every caller here uses: 16 bytes is
-    16 codes, so the lane is all of `cols`. Random bytes rather than a range
-    because uint8 has only 256 distinct values and this shape wants 8192."""
+    16 codes, so the lane is the whole 16-value group. Random bytes rather than
+    a range because uint8 has only 256 distinct values and this shape wants
+    8192."""
     n, k = 64, 128
     logical = torch.randint(0, 256, (n, k), generator=_gen(77), dtype=torch.uint8)
     shuffled = logical.view(n // 16, 16, k // 16, 16).permute(0, 2, 1, 3).reshape(n, k)
@@ -787,14 +852,6 @@ def test_unshuffle_scale_puts_a_32_row_block_in_one_run():
 def test_unshuffle_weight_rejects_a_partial_block(rows: int, cols: int):
     with pytest.raises(AssertionError, match="whole blocks"):
         R.unshuffle_weight(torch.zeros(rows, cols, dtype=torch.uint8))
-
-
-def test_unshuffle_weight_rejects_a_lane_narrower_than_a_value():
-    """`cols` is a byte count, and a lane that does not hold a whole value
-    describes no layout at all. Left unchecked it reshapes to a zero-width
-    lane and raises somewhere further in, about a shape nobody asked for."""
-    with pytest.raises(AssertionError, match="whole number"):
-        R.unshuffle_weight(torch.zeros(16, 16, dtype=torch.int32), cols=2)
 
 
 def test_unshuffle_scale_rejects_a_partial_block():

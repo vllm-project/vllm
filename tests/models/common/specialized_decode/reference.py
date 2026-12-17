@@ -33,6 +33,7 @@ measures against -- shared, so that it measures every model the same way."""
 
 import math
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -205,20 +206,24 @@ def ulp(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 
 
 # ---------------------------------------------------------------- operands
-def unshuffle_weight(
-    weight: torch.Tensor, rows: int = 16, cols: int = 16
-) -> torch.Tensor:
-    """A weight held in AITER's `(rows, cols)` preshuffle, back in row-major
+def unshuffle_weight(weight: torch.Tensor, rows: int = 16) -> torch.Tensor:
+    """A weight held in AITER's `shuffle_weight` preshuffle, back in row-major
     [..., N, K] order so that a dequantizer can read it.
 
     The preshuffle stores `[N / rows][K / lane][row][lane]`, the order an
     MFMA's operand loads want, so undoing it is that transpose the other way
-    round. A lane is `cols` *bytes*, which is `cols / element_size` stored
-    values: `shuffle_weight` reads its innermost width as `16 /
-    x.element_size()`, so 16 bytes is 16 fp8 codes (and so half of a packed
-    fp4x2 weight's K) but only 8 bf16 values. Reading `cols` as a value count
-    instead would return a matrix of the right shape with its columns
-    permuted, so the width is derived here rather than assumed.
+    round. A lane is always 16 bytes, which is `16 / element_size` stored
+    values: 16 fp8 codes (so half of a packed fp4x2 weight's K) but only 8
+    bf16 ones. `shuffle_weight` takes its width as `16 / x.element_size()` for
+    that reason, and the width is derived the same way here.
+
+    There is no `cols`. AITER's layout is a pair, but its second value only
+    sets a K block that is then split into lanes, and the block index and the
+    sub-index recombine into the lane index, so it cancels out of the
+    permutation: `(16, 16)` and `(16, 32)` shuffle a weight identically. Every
+    call site in vLLM passes `(16, 16)` anyway. Taking it as a parameter would
+    offer a knob that only ever scrambles the result, so `rows` (AITER's `IN`,
+    which does change the grouping) is the one that stays.
 
     Written here because AITER ships the forward permutation and no inverse,
     and these tests run on CPU, where AITER does not import at all. If an
@@ -226,14 +231,10 @@ def unshuffle_weight(
     two places is a layout that drifts.
     """
     n, k = weight.shape[-2:]
-    size = weight.element_size()
-    assert cols % size == 0, (
-        f"a {cols}-byte lane holds no whole number of {size}-byte values"
-    )
-    lane = cols // size
+    lane = 16 // weight.element_size()
     assert n % rows == 0 and k % lane == 0, (
-        f"a ({rows}, {cols}) byte shuffle needs whole blocks, got [{n}, {k}] "
-        f"of {size}-byte values"
+        f"a ({rows}, 16) byte shuffle needs whole blocks, got [{n}, {k}] "
+        f"of {weight.element_size()}-byte values"
     )
     blocks = weight.reshape(-1, n // rows, k // lane, rows, lane)
     return blocks.transpose(-3, -2).reshape(weight.shape)
@@ -248,6 +249,14 @@ def unshuffle_scale(scales: torch.Tensor) -> torch.Tensor:
     codes then come out in `(r, c, e, b, d, a)` order. That puts one 32-row
     block's scales -- both 16-row halves, all of K -- in a contiguous run.
     This function is that permutation inverted.
+
+    The padding is the caller's to remove. AITER reaches this permutation
+    through `e8m0_shuffle` (`aiter/utility/fp4_utils.py`), which first pads
+    the rows up to a multiple of 256 and the columns up to a multiple of 8.
+    The permutation stays within a 32-row block, so inverting it on the
+    padded array is correct and the padding comes back where it went in, but
+    it does come back: a caller holding a real `[m, n]` scale tensor wants
+    `unshuffle_scale(padded)[..., :m, :n]`.
     """
     rows, cols = scales.shape[-2:]
     assert rows % 32 == 0 and cols % 8 == 0, (
@@ -406,6 +415,21 @@ def mhc_collapse(residual: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
     return (pre_mix.double().unsqueeze(-1) * residual.double()).sum(-2)
 
 
+class Mixes(NamedTuple):
+    """One seam's three mix tensors, which the next seam consumes.
+
+    Named rather than positional because `pre` and `post` are both [T, M]: a
+    swap between them would land in a slot of the right shape, fold or
+    collapse with the wrong mix, and agree with itself ever after. A tuple of
+    three tensors cannot be checked by any assertion inside the functions that
+    take it, so the names carry the check instead.
+    """
+
+    pre: torch.Tensor  # [T, M], collapses the streams to a sublayer input
+    post: torch.Tensor  # [T, M], weights the sublayer output back in
+    comb: torch.Tensor  # [T, M, M], mixes the streams among themselves
+
+
 def mhc_mixes(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -417,14 +441,14 @@ def mhc_mixes(
     sinkhorn_eps: float,
     post_mult: float,
     sinkhorn_repeat: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Mixes:
     """The mixes a seam hands the next one, read off the folded residual
     `residual` [T, M, H] by the gate projection `fn` [M (M + 2), M H] of the
     flattened streams, scaled by their own RMS.
 
     The projection's `M (M + 2)` rows split three ways: pre, post, then the
     M x M comb. Each row group takes its own entry of `hc_scale` and its own
-    slice of `hc_base`. -> pre [T, M], post [T, M], comb [T, M, M].
+    slice of `hc_base`. -> `Mixes`.
 
     The pre mix has `pre_eps` added rather than multiplied, so no stream can
     be switched off entirely. The post mix is a sigmoid times `post_mult`, so
@@ -462,15 +486,13 @@ def mhc_mixes(
     comb = mixes[..., 2 * m :].unflatten(-1, (m, m)) * scale[2] + base[2 * m :].view(
         m, m
     )
-    return pre, post, sinkhorn(comb, sinkhorn_eps, sinkhorn_repeat)
+    return Mixes(pre, post, sinkhorn(comb, sinkhorn_eps, sinkhorn_repeat))
 
 
 def mhc_delayed_seam(
     x: torch.Tensor,
     residual: torch.Tensor,
-    post_mix: torch.Tensor,
-    comb_mix: torch.Tensor,
-    pre_mix: torch.Tensor,
+    mixes: Mixes,
     fn: torch.Tensor,
     hc_scale: torch.Tensor,
     hc_base: torch.Tensor,
@@ -482,7 +504,7 @@ def mhc_delayed_seam(
     sinkhorn_eps: float,
     post_mult: float,
     sinkhorn_repeat: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, Mixes]:
     """One delayed mHC seam, in four steps:
 
     1. fold `x` into the residual with the mixes the previous seam left
@@ -493,40 +515,41 @@ def mhc_delayed_seam(
        given;
     4. read this seam's own mixes off the same folded residual.
 
-    -> (residual [T, M, H], layer input [T, H], post [T, M], comb [T, M, M],
-    pre [T, M]).
+    -> (residual [T, M, H], layer input [T, H], this seam's `Mixes`).
 
     Delayed means a seam does not apply the mixes it computes. It applies the
     previous seam's and publishes its own, so the projection reading the
-    residual need not finish before the sublayer input leaves.
+    residual need not finish before the sublayer input leaves. Chaining is
+    therefore `_, y, mixes = seam(x, residual, mixes, ...)` with the mixes
+    going straight back in, which is why they travel as one named value and
+    not as three positions that could be rotated.
 
     `norm_weight` of None means no normalization, not an unweighted RMSNorm.
     `_apply_mhc_norm` (`vllm/model_executor/layers/mhc.py`) returns the
     collapsed residual untouched when it has no weight, because the unfused
     path normalizes in a separate layer. Normalizing anyway would fail a
     correct kernel.
-
-    The three mixes come back in the order the next seam takes them, so
-    `seam(y, folded, *mixes, fn, ...)` chains. Any other order would make that
-    forwarding silently misroute a mix.
     """
-    folded = mhc_post(x, residual, post_mix, comb_mix)
-    collapsed = mhc_collapse(folded, pre_mix)
+    folded = mhc_post(x, residual, mixes.post, mixes.comb)
+    collapsed = mhc_collapse(folded, mixes.pre)
     layer_input = (
         collapsed if norm_weight is None else rms_norm(collapsed, norm_weight, norm_eps)
     )
-    pre, post, comb = mhc_mixes(
+    return (
         folded,
-        fn,
-        hc_scale,
-        hc_base,
-        rms_eps=rms_eps,
-        pre_eps=pre_eps,
-        sinkhorn_eps=sinkhorn_eps,
-        post_mult=post_mult,
-        sinkhorn_repeat=sinkhorn_repeat,
+        layer_input,
+        mhc_mixes(
+            folded,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps=rms_eps,
+            pre_eps=pre_eps,
+            sinkhorn_eps=sinkhorn_eps,
+            post_mult=post_mult,
+            sinkhorn_repeat=sinkhorn_repeat,
+        ),
     )
-    return folded, layer_input, post, comb, pre
 
 
 def rope_pairs(
@@ -571,6 +594,7 @@ def mla_decode(
     sink: torch.Tensor | None = None,
     chunks: Sequence[int] | None = None,
     order: Sequence[int] | None = None,
+    round_partial: Callable[[torch.Tensor], torch.Tensor] | None = None,
     round_to: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """One token's MLA decode: queries `q` [H, D] against the latent KV
@@ -590,13 +614,25 @@ def mla_decode(
     exponentiated against its own maximum, then rescaled to the final one as
     it is combined, in `order`, after the sink term.
 
-    `order` changes the answer only when `round_to` is given. The float64
-    combine is associative, so every order agrees to round-off -- that is what
-    makes flash decoding sound, and the split-invariance test asserts it. A
-    kernel holding its partials in fp32 or bf16 is order-dependent, and
-    `round_to` describes that: it is applied to the running numerator and
+    The two roundings are separate because a kernel's are. `round_partial`
+    rounds each chunk's PV partial where a kernel writes it out, before the
+    rescale that merges it; `round_to` rounds the running numerator and
     denominator after the sink seed and after every chunk, which is
-    `ordered_sum`'s convention.
+    `ordered_sum`'s convention, and is what a kernel holding its accumulators
+    narrow does. DSv4.1's combine
+    (`deepseek_v41/amd/mono/attention/back.py::stage_combine`) is the first:
+    `store_partial` writes the PV partial as bf16 and the `(max, sum)` pair as
+    fp32, and `tot` and `lsum` then accumulate in fp32 with nothing narrowing
+    them in between. So it asks for `round_partial=bf16_rne` and no
+    `round_to`. One function over both sums could not say that, since the two
+    partials are not stored at the same width.
+
+    Only `round_to` makes `order` matter. The float64 combine is associative,
+    so every order agrees to round-off -- that is what makes flash decoding
+    sound, and the split-invariance test asserts it. Rounding each partial
+    once, before any of them are added, does not change that: the terms are
+    the same whatever order they are summed in. It takes a rounding *between*
+    the adds to make the order part of the answer.
     """
     q, keys = q.double(), keys.double()
     sizes = [keys.shape[0]] if chunks is None else list(chunks)
@@ -626,8 +662,11 @@ def mla_decode(
     for c in order:
         weights = torch.exp2(parts[c] - maxes[c].unsqueeze(-1))
         rescale = torch.exp2(maxes[c] - top)
+        partial = weights @ values[c]
+        if round_partial is not None:
+            partial = round_partial(partial)
         denominator = denominator + weights.sum(-1) * rescale
-        numerator = numerator + (weights @ values[c]) * rescale.unsqueeze(-1)
+        numerator = numerator + partial * rescale.unsqueeze(-1)
         if round_to is not None:
             denominator, numerator = round_to(denominator), round_to(numerator)
     return numerator / denominator.unsqueeze(-1)
