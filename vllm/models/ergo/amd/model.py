@@ -77,8 +77,6 @@ def sequence_parallel_supported(vllm_config: VllmConfig) -> bool:
         and pc.prefill_context_parallel_size == 1
         and pc.decode_context_parallel_size == 1
         and not pc.use_sequence_parallel_moe
-        # QuickReduce only implements all-reduce.
-        and envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION == "NONE"
     )
 
 
