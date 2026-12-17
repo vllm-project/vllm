@@ -44,6 +44,8 @@ _ACCEPT_DEFER_CHECKS = 5
 # The load of a worker that is not accepting (also the initial value of the
 # shared array), so it is never the least loaded.
 _NOT_ACCEPTING = 2**31 - 1
+# Teardown time EngineCore gets past the drain deadline, as in the gRPC server.
+_ENGINE_TEARDOWN_S = 5.0
 
 
 class NoSignalServer(uvicorn.Server):
@@ -305,8 +307,11 @@ async def serve_http(
                 timeout,
             )
 
+            # EngineCore aborts what is left at the drain deadline; give it time
+            # to deliver those aborts and tear down before it is killed.
+            engine_timeout = (timeout + _ENGINE_TEARDOWN_S) if timeout > 0 else timeout
             await loop.run_in_executor(
-                None, partial(engine_client.shutdown, timeout=timeout)
+                None, partial(engine_client.shutdown, timeout=engine_timeout)
             )
             logger.info_once("[shutdown] API server: engine client stopped")
 
@@ -402,17 +407,26 @@ def create_server_unix_socket(path: str) -> socket.socket:
     return sock
 
 
-@instrument(span_name="API server setup")
-def setup_server(args, *, reuse_port: bool):
-    """Validate API server args and create the server socket."""
+def prepare_server_args(args):
+    """Load parser plugins and validate serving arguments before engine startup."""
     log_version_and_model(logger, VLLM_VERSION, args.model)
     log_non_default_args(args)
     init_parser_plugin(args)
     validate_api_server_args(args)
 
+
+@instrument(span_name="API server setup")
+def setup_server(args, *, reuse_port: bool):
+    """Validate API server args and create the server socket."""
+    prepare_server_args(args)
     # workaround to make sure that we bind the port before the engine is set up.
     # This avoids race conditions with ray.
     # see https://github.com/vllm-project/vllm/issues/8204
+    return bind_server_socket(args, reuse_port=reuse_port)
+
+
+def bind_server_socket(args, *, reuse_port: bool):
+    """Bind after argument validation."""
     if args.uds:
         sock = create_server_unix_socket(args.uds)
     else:
