@@ -7,33 +7,27 @@ arithmetic each helper performs, not measured from the kernel they check.
 They are shared so that every model's tests are bounded the same way.
 The one exception is `_FP8_BLOCK_PRECISION`, an empirical envelope.
 
-Two things carry a bound through a formula. `RoundingModel` differentiates
-an elementwise formula by autograd: the shorter way to write a primitive.
-`Bounded` and its propagators carry `(exact value, bound)` forward one
-operation at a time with a closed form for each reduction: the way to write
-a whole decode. Autograd cannot do the second job, because it
-differentiates `result.sum()`, which equals the per-element derivative only
-for a diagonal Jacobian, and a 640-key softmax's Jacobian is too large to
-materialize.
+Two ways to carry a bound. `RoundingModel` differentiates an elementwise
+formula by autograd: the short way to write a primitive. `Bounded` and its
+propagators carry `(value, bound)` forward one operation at a time with a
+closed form per reduction: the way to write a whole decode. Autograd cannot
+do the second, since it differentiates `result.sum()`, which is the
+per-element derivative only for a diagonal Jacobian.
 
-What the result does and does not mean:
+Three things the result is not:
 
-- It is a **first-order** bound. Second-order products of two error terms
-  are dropped, here as in `RoundingModel`.
-- It bounds the distance from *an emulation*, not from the real number. A
-  caller that reproduces a kernel's intermediate rounding in its float64
-  reference declares a `depth` that excludes those steps, and that rounding
-  then contributes nothing, because the reference already did it.
-- A worst-case forward bound grows like K where the error actually grows
-  like sqrt(K); at K=5120 the ratio is 0.6366 sqrt(3) sqrt(K), about 79. So
-  a bound over an unemulated, unpinned reduction of that depth is useless:
-  bounding MXFP8 activation rounding at K=5120 gives relative 2.85, where a
-  completely wrong answer is about 1. Tightness comes back from emulating
-  the rounding and from declaring the real `depth`, both of which cost
-  nothing in rigor. See `mfma_accumulation_bound`.
-- `_FP8_BLOCK_PRECISION` is empirical, and at K=5120 with block=32 it is
-  about 97% of the resulting GEMV bound. So "no model supplies a tolerance"
-  is true of this file and "every bound is derived" is not.
+- Not second order. Products of two error terms are dropped.
+- Not a distance from the real number, but from an *emulation*. Rounding
+  the caller already reproduced in its float64 reference is excluded by a
+  smaller `depth`; see `mfma_accumulation_bound`.
+- Not tight over a deep unemulated reduction. The worst case grows like K
+  where the real error grows like sqrt(K), 79x at K=5120, enough for the
+  bound to exceed the answer it bounds. Emulated rounding and a declared
+  `depth` buy that back.
+
+`_FP8_BLOCK_PRECISION` is the one empirical number here, about 97% of the
+GEMV bound at K=5120 with block=32. So "no model supplies a tolerance" is
+true of this file; "every bound is derived" is not.
 
 ISA references:
 - CDNA3: https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/amd-instinct-mi300-cdna3-instruction-set-architecture.pdf
@@ -159,21 +153,17 @@ def mfma_accumulation_bound(
     round. For FP8 MFMAs, pass `block` to add the block-sum term
     `block * _FP8_BLOCK_PRECISION * sum_blocks max_k |a_k b_k|`.
 
-    `depth` is the number of rounding steps the caller's float64 reference
-    did **not** already reproduce, defaulting to `K + 1`: every add, plus
-    the accumulator's. Two things make the real number much smaller, and
-    neither gives anything up.
+    `depth` counts the rounding steps the caller's float64 reference did
+    **not** already reproduce. The `K + 1` default (every add, plus the
+    accumulator's) assumes the worst on both counts, and two things shrink
+    it at no cost in rigor:
 
-    A kernel that pins its summation order sums a tree, not a chain. The
-    DeepSeek-V4.1 router sums 5120 products as 4 parts of 8 waves of 5
-    butterfly steps, so its longest dependent chain is 47 adds, not 5121:
-    `depth=47` is 109x tighter than the default and equally true. This is
-    the RFC's "whether the summation order is pinned", priced.
-
-    A caller whose float64 reference emulates the rounding, summing in the
-    kernel's order and rounding to the kernel's dtype at each step, passes
-    the count of what is left, down to `depth=0` when every step is
-    emulated and this term is zero.
+    - A pinned summation order is a tree, not a chain. DeepSeek-V4.1's
+      router sums 5120 products as 4 parts of 8 waves of 5 butterfly steps,
+      so its longest dependent chain is 47 adds rather than 5121:
+      `depth=47`, 109x tighter and equally true.
+    - Rounding the reference already emulated is not rounding this bound
+      has to cover. `depth=0` once it emulated all of it.
 
     Args:
         a: Dequantized float64 operand, `[..., M, K]`.
@@ -197,15 +187,13 @@ def mfma_accumulation_bound(
 class Bounded:
     """A float64 value and a bound on how far an implementation of it lands.
 
-    `value` is the exact result of the arithmetic up to this point, possibly
-    with a kernel's intermediate rounding emulated into it. `error` bounds
-    `|implementation - value|` elementwise, and is non-negative.
+    `value` is the exact result so far, possibly with a kernel's
+    intermediate rounding emulated into it; `error` bounds
+    `|implementation - value|` elementwise and is non-negative.
 
-    The propagators below each take the incoming `error` through their own
-    Jacobian and add what their own arithmetic rounds off, so a decode is
-    written once as a walk through them and yields its reference and its
-    tolerance from the same expression. There is then no second place for
-    the two to disagree about what the kernel computes.
+    Each propagator below carries `error` through its own Jacobian and adds
+    what its own arithmetic rounds off, so one walk through them yields a
+    decode's reference and its tolerance from the same expression.
     """
 
     value: torch.Tensor
@@ -329,12 +317,10 @@ def normalize(x: Bounded, dim: int = -1, *, depth: int | None = None) -> Bounded
     """`x / sum(x)` over `dim`, for non-negative `x`: a softmax's second
     half, a Sinkhorn pass, a renormalized route.
 
-    With `p = x / s`, the Jacobian is `(delta_ij - p_i) / s`, so the
-    propagated error is `((1 - p) e_i + p (sum(e) - e_i)) / s`, every term
-    of which is non-negative because `0 <= p <= 1`.
-
-    Composing `exp2` with this gives back the exact softmax Jacobian
-    `p_i (delta_ij - p_j)` in `O(n)`, without forming it."""
+    With `p = x / s` the Jacobian is `(delta_ij - p_i) / s`, so the error
+    propagates as `((1 - p) e_i + p (sum(e) - e_i)) / s`, non-negative
+    throughout because `0 <= p <= 1`. Composing `exp2` with this gives back
+    the exact softmax Jacobian `p_i (delta_ij - p_j)` in `O(n)`."""
     assert (x.value >= 0).all(), (
         "normalize is for non-negative values; its Jacobian bound uses "
         "0 <= p <= 1, which a mixed-sign row breaks"
@@ -354,17 +340,14 @@ def normalize(x: Bounded, dim: int = -1, *, depth: int | None = None) -> Bounded
 
 def rms_norm(x: Bounded, eps: float, *, depth: int | None = None) -> Bounded:
     """`x * rsqrt(mean(x^2) + eps)` over the last dimension, without the
-    learned weight: multiply that in with `mul` afterwards.
+    learned weight: multiply that in with `mul` afterwards. `eps` sits next
+    to a *mean*, so a kernel that adds it to a *sum* must divide by `n`
+    first.
 
-    With `m = mean(x^2) + eps` and `r = m^-0.5`, the Jacobian is
+    With `m = mean(x^2) + eps` and `r = m^-0.5` the Jacobian is
     `delta_ij r - x_i x_j r^3 / n`. The diagonal keeps its sign rather than
-    being split by the triangle inequality: the two terms there subtract,
-    and bounding them apart overstates by `2 x_i^2 / (n m)`, which is a
-    third of the bound at a typical element.
-
-    `eps` sits next to a *mean*, so it means the same thing at every hidden
-    size. A caller whose kernel adds `eps` to a *sum* instead must divide
-    it by `n` before passing it here."""
+    being split by the triangle inequality, which would overstate by
+    `2 x_i^2 / (n m)`, a third of the bound at a typical element."""
     n = x.value.shape[-1]
     m = (x.value * x.value).mean(-1, keepdim=True) + eps
     r = m.rsqrt()
@@ -397,21 +380,19 @@ def weighted_sum(
     """`sum_i w_i v_i` over `dim`, which is how a token combines its
     experts and how flash decoding combines its chunks.
 
-    The order of that sum is part of what the kernel computes, so a caller
-    whose float64 reference already summed in the kernel's order, rounding
-    to the kernel's dtype at each step, passes the `depth` that is left,
-    down to 0."""
+    The sum's order is part of what the kernel computes, so a caller whose
+    float64 reference already summed in that order, rounding to the
+    kernel's dtype at each step, passes the `depth` that is left, down to
+    0."""
     terms = values.value * weights.value
     value = terms.sum(dim)
     propagated = (
         weights.value.abs() * values.error + values.value.abs() * weights.error
     ).sum(dim)
-    # Each product rounds once, and summing n of them in a fixed order
-    # rounds `depth` more, all relative to the sum of the magnitudes.
-    # Counted on `terms`, not on `values`: the two operands broadcast against
-    # each other, so a caller whose values are shared across `dim` still sums
-    # as many terms as the weights have, and counting on `values` would
-    # declare depth 0 and drop the add rounding entirely.
+    # Each product rounds once, and summing them in a fixed order rounds
+    # `depth` more, relative to the sum of the magnitudes. Counted on
+    # `terms`, not `values`: the operands broadcast, so values shared across
+    # `dim` still contribute as many terms as the weights have.
     if depth is None:
         depth = terms.shape[dim] - 1
     generated = (depth + 1) * F32_ROUNDOFF * terms.abs().sum(dim)

@@ -3,33 +3,26 @@
 """`DecodeNumerics`: the T2 contract a specialized decode is held to.
 
 A specialized decode is one kernel standing in for a whole transformer
-layer, so "is it right" cannot be answered by comparing it to anything that
-exists: the thing it replaces runs different arithmetic in a different
-order, and the kernel is what the reference exists to measure. What can be
+layer, so "is it right" cannot be answered by comparison: the thing it
+replaces runs different arithmetic in a different order. What can be
 answered is "is it within the error its own arithmetic can produce".
 
-So a model does not supply a tolerance. It supplies a **declaration**: a
-single walk of its decode through `bounds.Bounded`, naming the operations
-in order with their reduction depths and storage formats. That walk yields
-the float64 reference and the error bound together, from one expression, so
-there is no second place for them to disagree about what the kernel
-computes. This file turns that into tests, identically for every model.
+So a model supplies no tolerance. It supplies a **declaration**: one walk
+of its decode through `bounds.Bounded`, naming each operation with its
+reduction depth and storage format. Reference and bound come out of that
+one expression, so they cannot disagree about what the kernel computes.
+This file turns that into tests, identically for every model.
 
-The declaration is only checked in one direction. Understating the kernel's
-arithmetic produces a bound the kernel exceeds, and the test says so.
-Overstating it buys slack that nothing here compares against the kernel's
-source to catch, so
-`test_the_declared_bound_can_tell_the_answer_from_a_wrong_one` is the
-backstop: a bound that admits the all-zero output fails, whatever it was
-derived from. See `bounds` for what the number means and where it is
-empirical.
-
-Routing is deliberately not covered by a tolerance. One flipped expert out
-of a top-6-of-384 moves a DeepSeek-V4.1 token's output by around 0.17,
-roughly 200x any roundoff bound, so a tolerance wide enough to absorb a
-flip is wide enough to absorb anything. Routing is an equality assertion,
-with rows excused only where the derived score bound says the choice was
-undetermined, and the number excused is itself asserted.
+Two caveats on a green run. The declaration is checked in one direction
+only: understating the arithmetic fails loudly, overstating it buys silent
+slack, which is what
+`test_the_declared_bound_can_tell_the_answer_from_a_wrong_one` exists to
+catch (see `bounds` for where the numbers are empirical). Routing is an
+equality rather than a tolerance, because one flipped expert of a
+top-6-of-384 moves a
+DeepSeek-V4.1 token by about 0.17, roughly 200x any roundoff bound; rows
+are excused only where the declared score bounds leave the choice
+undetermined, and the excused count is itself asserted.
 
 A model subclasses `DecodeNumerics` and overrides the `spec` fixture.
 """
@@ -63,18 +56,15 @@ def cosine(result: torch.Tensor, reference: torch.Tensor) -> float:
 
 # ------------------------------------------------------------ width sweep
 def sweep_widths(widths: Sequence[int], max_width: int) -> tuple[int, ...]:
-    """The token counts a decode is tested at, derived from the widths it
-    declares rather than written out by hand.
+    """The token counts a decode is tested at, derived from `widths` rather
+    than written out by hand, which would drift as widths are added.
 
     A specialized decode merges its tokens into one of a fixed set of
     widths and pads the rest, so the interesting counts are the small ones,
     each declared width, and each width's neighbours, where an off-by-one
-    in the padding shows up. A hand-written list drifts from `widths` as
-    soon as a width is added; this cannot.
-
-    `max_width + 1` is not included: it is not a width to compare at, it is
-    a width that must be refused, which
-    `test_a_width_past_the_maximum_is_refused` does separately."""
+    in the padding shows up. `max_width + 1` is excluded: it must be
+    refused, not compared at, which
+    `test_a_width_past_the_maximum_is_refused` covers."""
     assert widths, "a decode that declares no widths has nothing to sweep"
     assert min(widths) >= 1, (
         f"a width is a token count, so it is at least 1, got {min(widths)}. "
@@ -97,8 +87,8 @@ class Routing:
     and the scores it chose them from, as a declared `Bounded`.
 
     The tie margin comes from `scores.error`, so it tightens and loosens
-    with the arithmetic that produced the scores rather than sitting in a
-    constant somebody picked."""
+    with the arithmetic rather than sitting in a constant somebody
+    picked."""
 
     chosen: torch.Tensor  # `[tokens, topk]`, the kernel's expert ids
     scores: B.Bounded  # `[tokens, experts]`, declared
@@ -124,15 +114,14 @@ class Routing:
         return picked.sort(dim=-1).values
 
     def undetermined(self) -> torch.Tensor:
-        """`[tokens]`: rows where some expert outside the top-k could reach
-        it within the declared bound, so either choice is consistent with
-        the declared arithmetic and a difference is not evidence of a bug.
+        """`[tokens]`: rows where an expert outside the top-k could reach it
+        within the declared bound, so either choice is consistent and a
+        difference is not evidence of a bug.
 
-        Compared as sets, not as the adjacent pair: an expert well down the
-        order but carrying a much wider bound can still overtake a selected
-        one, and testing only the k-th against the (k+1)-th would call that
-        row determined and reject a legitimate choice. The two agree when
-        the per-expert bounds are equal, which is the common case."""
+        Compared as sets rather than as the adjacent k-th/(k+1)-th pair,
+        which would call a row determined when an expert further down
+        carries a bound wide enough to overtake a selected one. The two
+        agree when the per-expert bounds are equal."""
         order = self.scores.value.argsort(dim=-1, descending=True)
         value = self.scores.value.gather(-1, order)
         error = self.scores.error.gather(-1, order)
@@ -220,11 +209,10 @@ def _table(rows: list[tuple]) -> str:
 class DecodeNumerics:
     """The T2 suite. Subclass it and override `spec`.
 
-    Each width is built with `seed=width`, so a run is one draw per width
-    rather than a search. That is deliberate: a bound that only holds for
-    some inputs is a wrong bound, and what establishes these bounds bite is
-    the mutation suite in `test_specialized_decode_numerics.py`, not a
-    larger sample here."""
+    Each width is built with `seed=width`: one draw per width, not a
+    search. A bound that only holds for some inputs is a wrong bound, so
+    what establishes these bounds bite is the mutation suite in
+    `test_specialized_decode_numerics.py`, not a larger sample here."""
 
     @pytest.fixture
     def spec(self) -> DecodeSpec:
@@ -235,10 +223,9 @@ class DecodeNumerics:
         arithmetic can produce, at every width the kernel merges to.
 
         vLLM's path, where the spec supplies one, may only excuse an element
-        on which it is itself further from the reference. It is a second
-        implementation, so it cannot be the thing that fails the kernel.
-        That excusal is capped by `max_excused` and reported either way, so
-        it cannot grow unnoticed."""
+        on which it is itself further from the reference: it is a second
+        implementation, so it can never fail the kernel. That excusal is
+        capped by `max_excused` and reported either way."""
         rows: list[tuple] = []
         failures: list[str] = []
         for width in sweep_widths(spec.widths, spec.max_width):
@@ -313,9 +300,9 @@ class DecodeNumerics:
         """Which experts ran is a discrete choice, so it is compared by
         equality, not by tolerance.
 
-        A row is excused only where the declared score bound says the k-th
-        and (k+1)-th experts were not separable, and the excused fraction is
-        asserted against the spec's own `max_undetermined`."""
+        A row is excused only where the declared score bounds leave the
+        selected and unselected sets overlapping, and the excused fraction
+        is asserted against the spec's own `max_undetermined`."""
         for width in sweep_widths(spec.widths, spec.max_width):
             inputs = spec.build(width, seed=width)
             routing = spec.route(inputs)

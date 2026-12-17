@@ -417,11 +417,10 @@ def test_bounding_an_unemulated_quantization_at_depth_admits_the_zero_answer():
     MXFP8 e4m3 keeps 4 significand bits inside a block, so quantizing an
     activation is 2^-4 relative. Carried through a K=5120 GEMV as a *bound*
     that is `2^-4 * 0.6366 * K / sqrt(K)`, around 2.8, where the all-zero
-    answer is 1: the bound rejects nothing. The ratio to what the error
-    actually does is `0.6366 sqrt(3) sqrt(K)`, about 79 at this K.
-
-    The same rounding *emulated* into the reference costs nothing at all,
-    which is why `reference` exposes the rounding rules and the orders."""
+    answer is 1: the bound rejects nothing, and it overstates what the error
+    actually does by `0.6366 sqrt(3) sqrt(K)`, about 79 at this K. The same
+    rounding *emulated* into the reference costs nothing, which is why
+    `reference` exposes the rounding rules and the orders."""
     k = 5120
     generator = torch.Generator().manual_seed(0)
     a = torch.randn(1, k, generator=generator, dtype=R.F64)
