@@ -219,10 +219,9 @@ workspace to the KV cache budget.
 
 Select this backend explicitly on a gfx1201 or gfx1151 GPU. Use BF16 model
 activations, TP1/PP1, a fixed local cache, and standard causal full attention.
-gfx1201 supports head sizes of 128 and 256. gfx1151 supports head size 128.
-Single-token full decode graph replay requires head size 128 and a 16-token
-page. Speculative decoding and KV transfer are incompatible with this
-configuration.
+The backend requires one homogeneous full-attention cache group, 128-dimensional
+heads, and 16-token pages. Full graph replay is limited to single-token decode.
+Speculative decoding and KV transfer are incompatible with this configuration.
 
 ```bash
 vllm serve Qwen/Qwen3-4B \

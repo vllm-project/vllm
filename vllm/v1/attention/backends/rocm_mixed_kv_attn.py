@@ -86,7 +86,6 @@ class RocmMixedKVMetadataBuilder(TurboQuantMetadataBuilder):
         if (
             config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
             and mixed.execution_mode == "adaptive"
-            and self.kv_cache_spec.head_size == 128
             and is_flash_attn_varlen_func_available()
             and is_workspace_manager_initialized()
         ):
@@ -120,16 +119,11 @@ class RocmMixedKVAttentionBackend(AttentionBackend):
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
-        if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx1151
-
-            if on_gfx1151():
-                return [128]
-        return [128, 256]
+        return [128]
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
-        return [MultipleOf(16)]
+        return [16]
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -218,9 +212,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             self.head_size,
             self.max_num_kv_splits,
         )
-        self.adaptive_restore = (
-            head_size == 128 and is_flash_attn_varlen_func_available()
-        )
+        self.adaptive_restore = is_flash_attn_varlen_func_available()
         if self.graph_enabled and self.adaptive_restore:
             self.attention_workspace_budget = max(
                 self.attention_workspace_budget,
@@ -237,8 +229,7 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             )
 
     def _store_kv(self, key, value, kv_cache, slot_mapping, layer) -> None:
-        inline_limit = 2048 if self.head_size == 128 else 64
-        if key.shape[0] <= inline_limit and key.stride(-1) == value.stride(-1) == 1:
+        if key.shape[0] <= 2048 and key.stride(-1) == value.stride(-1) == 1:
             triton_turboquant_store(
                 key,
                 value,
@@ -402,16 +393,12 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
         decode_step: bool = False,
         padded_decode: bool = False,
     ) -> None:
-        grouped_k4v4 = (
-            self.head_size == 128
-            and self.num_kv_groups in (4, 8)
-            and (
-                padded_decode
-                or (
-                    decode_step
-                    and max_seq_len >= 2048
-                    and (query.shape[0] >= 4 or max_seq_len >= 4096)
-                )
+        grouped_k4v4 = self.num_kv_groups in (4, 8) and (
+            padded_decode
+            or (
+                decode_step
+                and max_seq_len >= 2048
+                and (query.shape[0] >= 4 or max_seq_len >= 4096)
             )
         )
         num_splits = self.max_num_kv_splits
@@ -500,7 +487,6 @@ class RocmMixedKVAttentionImpl(TurboQuantAttentionImpl):
             if (
                 not self.graph_enabled
                 and self.mixed_config.restore_tile_tokens is None
-                and self.head_size == 128
                 and md.max_seq_len > tile
                 and 2 * seq_lens.numel() * tile <= self.restore_tile_budget
             ):

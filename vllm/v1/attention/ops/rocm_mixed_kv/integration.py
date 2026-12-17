@@ -36,9 +36,9 @@ RESTORE_PLAN_BYTES = 32 * 1024
 
 def _mixed_group(
     groups: list["KVCacheGroup"],
-) -> tuple[int, "KVCacheGroup", AttentionSpec]:
-    mixed = []
-    for index, group in enumerate(groups):
+) -> tuple["KVCacheGroup", AttentionSpec]:
+    if len(groups) == 1:
+        (group,) = groups
         specs = set(group.kv_cache_specs.values())
         if (
             len(specs) == 1
@@ -46,12 +46,8 @@ def _mixed_group(
             and spec.kv_quant_mode == KVQuantMode.CUSTOM
             and group.manager_cls is FullAttentionManager
         ):
-            mixed.append((index, group, spec))
-    if len(mixed) != 1:
-        raise ValueError(
-            "ROCM_MIXED_KV requires one homogeneous full-attention KV group"
-        )
-    return mixed[0]
+            return group, spec
+    raise ValueError("ROCM_MIXED_KV requires one homogeneous full-attention KV group")
 
 
 def fused_workspace_bytes(tokens: int, heads: int, dim: int, splits: int) -> int:
@@ -142,18 +138,14 @@ def plan_mixed_kv(
             "speculative decoding, KV sharing or sleep mode"
         )
 
-    _, group, spec = _mixed_group(groups)
+    group, spec = _mixed_group(groups)
+    if spec.head_size != 128 or spec.block_size != 16:
+        raise ValueError(
+            "ROCM_MIXED_KV requires 128-dimensional heads and 16-token pages"
+        )
     graph_mode = config.compilation_config.cudagraph_mode
-    if graph_mode == CUDAGraphMode.FULL or (
-        graph_mode.has_full_cudagraphs() and spec.head_size != 128
-    ):
-        raise ValueError(
-            "ROCM_MIXED_KV full graphs only support D=128 single-token decode"
-        )
-    if spec.block_size % 16 or (spec.head_size == 128 and spec.block_size != 16):
-        raise ValueError(
-            "ROCM_MIXED_KV requires P16 for D=128 and a P16 multiple for D=256"
-        )
+    if graph_mode == CUDAGraphMode.FULL:
+        raise ValueError("ROCM_MIXED_KV full graphs only support single-token decode")
     mixed = config.attention_config.rocm_mixed_kv
     tile = mixed.restore_tile_tokens or 1024
     if mixed.execution_mode == "restore" and (
@@ -190,7 +182,7 @@ def plan_mixed_kv(
     )
     if mixed.execution_mode == "restore":
         workspace = flash_bytes if flash_available else restore_bytes
-    elif mixed.execution_mode == "adaptive" and dim == 128 and flash_available:
+    elif mixed.execution_mode == "adaptive" and flash_available:
         if graph_mode != CUDAGraphMode.NONE:
             flash_bytes = graph_restore_workspace_bytes(
                 config.scheduler_config.max_num_batched_tokens,
@@ -238,7 +230,7 @@ class MixedKVWorkerState:
         kv_caches: Mapping[str, torch.Tensor],
         device: torch.device,
     ) -> None:
-        self.group_idx, group, spec = _mixed_group(kv_config.kv_cache_groups)
+        group, spec = _mixed_group(kv_config.kv_cache_groups)
         mixed = config.attention_config.rocm_mixed_kv
         self.policy = NativePagePolicy(mixed.native_slots)
         self.block_size = spec.block_size
@@ -293,14 +285,14 @@ class MixedKVWorkerState:
 
         computed: dict[str, int] = {}
         for request in output.scheduled_new_reqs:
-            self.pages[request.req_id] = list(request.block_ids[self.group_idx])
+            self.pages[request.req_id] = list(request.block_ids[0])
             computed[request.req_id] = request.num_computed_tokens
         cached = output.scheduled_cached_reqs
         for req_id, added, start in zip(
             cached.req_ids, cached.new_block_ids, cached.num_computed_tokens
         ):
             if added is not None:
-                self.pages[req_id].extend(added[self.group_idx])
+                self.pages[req_id].extend(added[0])
             computed[req_id] = start
 
         wanted: list[list[int]] = []

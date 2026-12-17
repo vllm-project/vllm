@@ -27,7 +27,7 @@ def _new_request_step(
         cast(
             NewRequestData,
             SimpleNamespace(
-                req_id=req_id, block_ids=([6], blocks), num_computed_tokens=start
+                req_id=req_id, block_ids=(blocks,), num_computed_tokens=start
             ),
         )
     )
@@ -49,15 +49,11 @@ def test_worker_reuses_native_slot_only_for_eligible_generation():
         kv_quant_mode=KVQuantMode.CUSTOM,
         state_content_bytes=134,
     )
-    native = AttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
-    )
     manager = FullAttentionManager.config()
     kv_config = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroup({"other": native}, manager, 16),
             KVCacheGroup({"mixed": packed}, manager, 16),
         ],
     )
@@ -69,7 +65,7 @@ def test_worker_reuses_native_slot_only_for_eligible_generation():
     )
     assert layer.impl.native_slot_by_block is state.device_slots
 
-    cold = _new_request_step("cold", [1, 2], [1, 2, 6], 0, 32)
+    cold = _new_request_step("cold", [1, 2], [1, 2], 0, 32)
     state.update(cold)
     assert state.device_slots.tolist() == [-1, -1, 0, -1, -1, -1, -1, -1]
 

@@ -133,7 +133,7 @@ def _unpack_tq4(
 @pytest.mark.skipif(
     not torch.version.hip or not torch.cuda.is_available(), reason="ROCm MixedKV"
 )
-@pytest.mark.parametrize(("head_dim", "gqa_ratio"), [(128, 4), (128, 8), (256, 4)])
+@pytest.mark.parametrize(("head_dim", "gqa_ratio"), [(128, 4), (128, 8)])
 @pytest.mark.parametrize("selected_pages", [(), (2, 3), (1, 2, 3, 4)])
 def test_mixed_attention_matches_reconstructed_cache(
     head_dim, gqa_ratio, selected_pages

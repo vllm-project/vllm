@@ -325,11 +325,7 @@ class AttentionConfig:
         return self.indexer_logits_dtype
 
     def uses_rocm_mixed_kv(self) -> bool:
-        return (
-            self.backend == AttentionBackendEnum.ROCM_MIXED_KV
-            or self.backend_per_kind.get("full_attention")
-            == AttentionBackendEnum.ROCM_MIXED_KV
-        )
+        return self.backend == AttentionBackendEnum.ROCM_MIXED_KV
 
     def compile_factors(self) -> CompileFactors:
         """Provide a hash that uniquely identifies all the configs
