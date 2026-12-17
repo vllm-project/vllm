@@ -163,6 +163,7 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
         ),
         target_model_config=SimpleNamespace(hf_config=hf_config, architectures=[]),
         dspark_draft_topk=None,
+        use_confidence_head=None,
         quantization=None,
         draft_lm_head_quantization=None,
         num_speculative_tokens=7,
@@ -634,6 +635,131 @@ def test_nvfp4_ds_mla_accepts_decode_context_parallelism(dcp_size):
             distributed_executor_backend="mp",
         ),
     )
+
+
+_TINY_MLA = dict(
+    vocab_size=1024,
+    hidden_size=256,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    kv_lora_rank=512,
+    qk_nope_head_dim=128,
+    qk_rope_head_dim=64,
+    v_head_dim=128,
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "cache_dtype", "skip_layers", "draft_dtype", "fp8_prefill", "error"),
+    [
+        ("dense", "nvfp4", False, None, True, None),
+        ("sparse", "nvfp4", False, None, False, "not supported with this MLA"),
+        # A draft with another KV dtype does not exempt the target's own.
+        ("sparse", "nvfp4", False, "fp8", False, "not supported with this MLA"),
+        ("dense", "nvfp4_4over6", False, None, False, "not supported with this MLA"),
+        ("hybrid", "nvfp4", False, None, False, None),
+        ("hybrid", "nvfp4", True, None, False, "skip-layers"),
+        ("dense", "nvfp4", False, "fp8", True, "FP8 prefill"),
+        ("dense", "fp8", False, "nvfp4", True, "FP8 prefill"),
+        ("dense", "nvfp4", False, "fp8", False, None),
+        ("dense", "nvfp4", False, "auto", True, None),
+    ],
+)
+def test_nvfp4_kv_cache_with_mla_config_checks(
+    tmp_path, model, cache_dtype, skip_layers, draft_dtype, fp8_prefill, error
+):
+    # Plain nvfp4 is the dense-MLA layout. Sparse MLA, skip layers on hybrid
+    # MLA, and an MLA draft that mixes nvfp4 and fp8 under FP8 prefill (whose
+    # context workspace is typed by the target's KV dtype) fail at startup.
+    from transformers import DeepseekV2Config
+
+    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+
+    hf_configs = {
+        "dense": DeepseekV2Config(architectures=["DeepseekV2ForCausalLM"], **_TINY_MLA),
+        "sparse": DeepseekV2Config(
+            architectures=["DeepseekV2ForCausalLM"], index_topk=2048, **_TINY_MLA
+        ),
+        "hybrid": KimiLinearConfig(
+            architectures=["KimiLinearForCausalLM"],
+            linear_attn_config={"kda_layers": [1], "full_attn_layers": [2]},
+            **_TINY_MLA,
+        ),
+    }
+    model_configs = {}
+    for name in {model, "dense"}:
+        _write_json(tmp_path / name / "config.json", hf_configs[name].to_dict())
+        model_configs[name] = ModelConfig(
+            model=str(tmp_path / name), tokenizer_mode="skip", max_model_len=2048
+        )
+
+    config = VllmConfig(
+        cache_config=CacheConfig(
+            cache_dtype=cache_dtype,
+            kv_cache_dtype_skip_layers=["0"] if skip_layers else [],
+        ),
+        attention_config=AttentionConfig(use_prefill_query_quantization=fp8_prefill),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    config.model_config = model_configs[model]
+    if draft_dtype is not None:
+        config.speculative_config = SpeculativeConfig(
+            method="draft_model",
+            model=str(tmp_path / "dense"),
+            num_speculative_tokens=1,
+            kv_cache_dtype=draft_dtype,
+            target_model_config=config.model_config,
+            target_parallel_config=config.parallel_config,
+        )
+
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        config.validate_nvfp4_kv_cache_with_mla()  # ty: ignore[not-callable]
+
+
+@pytest.mark.parametrize(
+    ("target_sparse", "draft_sparse", "error"),
+    [
+        # Kimi-K3.1's DSpark: a dense MLA draft on a sparse MLA target.
+        (True, False, None),
+        (False, True, "speculative_config.kv_cache_dtype"),
+    ],
+)
+def test_nvfp4_mla_draft_cache_is_checked_against_the_draft(
+    tmp_path, target_sparse, draft_sparse, error
+):
+    # Draft loaders rebuild the VllmConfig with the draft's KV dtype but keep
+    # the target's model config, so an nvfp4 draft cache must be checked
+    # against the draft model, not the target.
+    from transformers import DeepseekV2Config
+
+    for name, sparse in (("target", target_sparse), ("draft", draft_sparse)):
+        hf_config = DeepseekV2Config(
+            architectures=["DeepseekV2ForCausalLM"],
+            **({"index_topk": 2048} if sparse else {}),
+            **_TINY_MLA,
+        )
+        _write_json(tmp_path / name / "config.json", hf_config.to_dict())
+    parallel_config = ParallelConfig()
+    model_config = ModelConfig(
+        model=str(tmp_path / "target"), tokenizer_mode="skip", max_model_len=2048
+    )
+    config = VllmConfig(
+        model_config=model_config,
+        parallel_config=parallel_config,
+        cache_config=CacheConfig(cache_dtype="fp8_e4m3"),
+        speculative_config=SpeculativeConfig(
+            method="draft_model",
+            model=str(tmp_path / "draft"),
+            num_speculative_tokens=1,
+            kv_cache_dtype="nvfp4",
+            target_model_config=model_config,
+            target_parallel_config=parallel_config,
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        config.speculative_config.apply_draft_overrides(config)
 
 
 def test_per_request_spec_decode_metrics_requires_spec_decode():
@@ -3766,6 +3892,25 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("use_confidence_head", "expected"), [(None, "unset"), (False, False)]
+)
+def test_use_confidence_head_false_disables_draft_head(
+    tmp_path: Path, use_confidence_head: bool | None, expected
+):
+    speculative_config = SpeculativeConfig(
+        method="dspark",
+        num_speculative_tokens=1,
+        target_model_config=_write_deepseek_v41_config(tmp_path / "target"),
+        target_parallel_config=ParallelConfig(),
+        use_confidence_head=use_confidence_head,
+    )
+
+    hf_config = speculative_config.draft_model_config.hf_config
+    assert getattr(hf_config, "enable_confidence_head", "unset") == expected
+
+
+@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("target_ep", [False, True], ids=["ep-off", "ep-on"])
 @pytest.mark.parametrize("pass_none", [False, True], ids=["omitted", "explicit-none"])
 def test_draft_parallel_config_preserves_ep_without_model(
@@ -5942,24 +6087,60 @@ def test_dual_key_gumbel_alpha_warning_is_not_emitted(
     assert "is not used" not in caplog_vllm.text
 
 
-def test_dual_key_gumbel_requires_probabilistic_drafting():
+@pytest.mark.parametrize("algorithm", ["gumbel", "dual_key_gumbel"])
+def test_watermarking_allows_greedy_drafting(caplog_vllm, disable_log_dedup, algorithm):
     config = _watermarked_vllm_config()
-    config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
+    config.watermark_config = WatermarkConfig(algorithm=algorithm, key=42)
     config.speculative_config = fake_speculative_config(
         method="mtp",
         draft_sample_method="greedy",
         rejection_sample_method="standard",
     )
 
-    with pytest.raises(ValueError, match="draft_sample_method='probabilistic'"):
+    with caplog_vllm.at_level(logging.WARNING):
         config._check_supports_watermarking()
 
+    assert "Target-only watermarking" not in caplog_vllm.text
 
-@pytest.mark.parametrize("method", ["eagle", "eagle3", "mtp", "dspark", "dflash"])
-def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(method):
+
+def test_dual_key_gumbel_alpha_applies_with_greedy_drafts(
+    caplog_vllm, disable_log_dedup
+):
+    config = _watermarked_vllm_config()
+    config.watermark_config = WatermarkConfig(
+        algorithm="dual_key_gumbel", key=42, alpha=0.25
+    )
+    config.speculative_config = fake_speculative_config(
+        method="mtp",
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+        parallel_drafting=False,
+    )
+
+    with caplog_vllm.at_level(logging.WARNING):
+        config._check_supports_watermarking()
+
+    assert "is not used" not in caplog_vllm.text
+
+
+@pytest.mark.parametrize(
+    ("method", "speculator_config_cls"),
+    [
+        ("eagle", None),
+        ("eagle3", None),
+        ("mtp", None),
+        ("dspark", None),
+        ("dflash", None),
+        ("dflash", DFlash2SpeculatorConfig),
+    ],
+)
+def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(
+    method, speculator_config_cls
+):
     config = _watermarked_vllm_config()
     config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
     config.speculative_config = fake_speculative_config(
+        speculator_config_cls,
         method=method,
         draft_sample_method="probabilistic",
         rejection_sample_method="standard",
@@ -5968,25 +6149,23 @@ def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(method):
     config._check_supports_watermarking()
 
 
-_DFLASH_CANDIDATE_SPECULATOR_CONFIGS = {
-    "DFlash2DraftModel": DFlash2SpeculatorConfig,
-    "LiLiCorrDraftModel": LiLiCorrSpeculatorConfig,
-}
-
-
-@pytest.mark.parametrize("architecture", ["DFlash2DraftModel", "LiLiCorrDraftModel"])
-def test_dual_key_gumbel_rejects_dflash_candidate_drafts(architecture):
+@pytest.mark.parametrize(
+    ("speculator_config_cls", "architecture"),
+    [(DSpineSpeculatorConfig, "DSpineDraftModel")],
+)
+def test_dual_key_gumbel_rejects_unvalidated_candidate_drafts(
+    speculator_config_cls, architecture
+):
     config = _watermarked_vllm_config()
     config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
     config.speculative_config = fake_speculative_config(
-        _DFLASH_CANDIDATE_SPECULATOR_CONFIGS[architecture],
+        speculator_config_cls,
         method="dflash",
         draft_sample_method="probabilistic",
         rejection_sample_method="standard",
         draft_model_config=SimpleNamespace(architectures=[architecture]),
     )
-
-    with pytest.raises(ValueError, match="candidate-head drafters"):
+    with pytest.raises(ValueError, match="not LiLiCorr or DSpine drafters"):
         config._check_supports_watermarking()
 
 
@@ -6047,7 +6226,7 @@ def test_unwatermarked_beam_does_not_bypass_engine_incompatibilities():
         num_speculative_tokens=1,
     )
 
-    with pytest.raises(ValueError, match="Speculative decoding with watermarking"):
+    with pytest.raises(ValueError, match="Watermarking supports only"):
         config._check_supports_watermarking(
             BeamSearchParams(beam_width=2, max_tokens=1, watermarking=False)
         )
