@@ -22,9 +22,8 @@ What the result means, stated plainly so nobody reads more into it:
   are dropped, here as in `RoundingModel`.
 - It bounds the distance from *an emulation*, not from the real number. A
   caller that reproduces a kernel's intermediate rounding in its float64
-  reference (`reference.ordered_sum`'s `order=` and `round_to=`) declares a
-  `depth` that excludes those steps, and that rounding then contributes
-  nothing, because the reference already did it.
+  reference declares a `depth` that excludes those steps, and that rounding
+  then contributes nothing, because the reference already did it.
 - A worst-case forward bound grows like K where the error actually grows
   like sqrt(K); at K=5120 the ratio is 0.6366 sqrt(3) sqrt(K), about 79. So
   a bound over an unemulated, unpinned reduction of that depth is useless:
@@ -171,9 +170,10 @@ def mfma_accumulation_bound(
     `depth=47` is 109x tighter than the default and equally true. This is
     the RFC's "whether the summation order is pinned", priced.
 
-    A caller whose reference emulates the rounding (`reference.ordered_sum`
-    with `order=` and `round_to=`) passes the count of what is left, down to
-    `depth=0` when every step is emulated and this term is zero.
+    A caller whose float64 reference emulates the rounding, summing in the
+    kernel's order and rounding to the kernel's dtype at each step, passes
+    the count of what is left, down to `depth=0` when every step is
+    emulated and this term is zero.
 
     Args:
         a: Dequantized float64 operand, `[..., M, K]`.
@@ -363,7 +363,8 @@ def rms_norm(x: Bounded, eps: float, *, depth: int | None = None) -> Bounded:
     third of the bound at a typical element.
 
     `eps` sits next to a *mean*, so it means the same thing at every hidden
-    size, which is the definition `reference.rms_norm` is held to."""
+    size. A caller whose kernel adds `eps` to a *sum* instead must divide
+    it by `n` before passing it here."""
     n = x.value.shape[-1]
     m = (x.value * x.value).mean(-1, keepdim=True) + eps
     r = m.rsqrt()
@@ -397,9 +398,9 @@ def weighted_sum(
     experts and how flash decoding combines its chunks.
 
     The order of that sum is part of what the kernel computes, so a caller
-    whose reference already summed in the kernel's order with
-    `reference.moe_combine`'s `order=` and `round_to=` passes the `depth`
-    that is left, down to 0."""
+    whose float64 reference already summed in the kernel's order, rounding
+    to the kernel's dtype at each step, passes the `depth` that is left,
+    down to 0."""
     terms = values.value * weights.value
     value = terms.sum(dim)
     propagated = (

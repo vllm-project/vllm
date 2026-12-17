@@ -90,6 +90,7 @@ class SyntheticDecode:
     widths: tuple[int, ...] = WIDTHS
     max_width: int = MAX_WIDTH
     max_undetermined: float = 0.0
+    max_excused: float = 0.0
 
     def build(self, width: int, seed: int) -> _Weights:
         generator = torch.Generator().manual_seed(seed)
@@ -184,21 +185,26 @@ class SyntheticDecode:
         return self._combine(hidden, inputs, chosen)
 
     # -------------------------------------------------------- the "kernel"
-    def run(self, inputs: _Weights) -> torch.Tensor:
-        assert self.supports(inputs.x.shape[0]), "unsupported width"
+    def _hidden(self, inputs: _Weights) -> torch.Tensor:
+        """Everything the kernel does before the router, mutations included.
+
+        `run` and `run_scores` both go through here so they cannot disagree
+        about what the kernel computed: a mutation honoured by only one of
+        them would be invisible to the other's test."""
         x = R.bf16_rne(inputs.x.double()).float()
         wq = inputs.wq.T if self.mutation == "transposed_weight" else inputs.wq
-        query = x @ wq.T
-        logits = query @ inputs.keys.T
-        weights = _softmax2(logits)
-        attended = weights @ inputs.values
+        attended = _softmax2(x @ wq.T @ inputs.keys.T) @ inputs.values
         attended = R.bf16_rne(attended.double()).float()
         if self.mutation == "unnormalized":
             normed = attended
         else:
             rstd = (attended.square().mean(-1, keepdim=True) + 1e-6).rsqrt()
             normed = attended * rstd
-        hidden = normed * inputs.gain
+        return normed * inputs.gain
+
+    def run(self, inputs: _Weights) -> torch.Tensor:
+        assert self.supports(inputs.x.shape[0]), "unsupported width"
+        hidden = self._hidden(inputs)
         scores = hidden @ inputs.router.T
         if self.mutation == "lowest_experts":
             chosen = scores.topk(TOPK, dim=-1, largest=False).indices
@@ -230,13 +236,8 @@ class SyntheticDecode:
         )
 
     def run_scores(self, inputs: _Weights) -> torch.Tensor:
-        """The kernel's router scores, which is what it takes its top-k
-        from."""
-        x = R.bf16_rne(inputs.x.double()).float()
-        attended = _softmax2(x @ inputs.wq.T @ inputs.keys.T) @ inputs.values
-        attended = R.bf16_rne(attended.double()).float()
-        rstd = (attended.square().mean(-1, keepdim=True) + 1e-6).rsqrt()
-        return (attended * rstd * inputs.gain) @ inputs.router.T
+        """The kernel's router scores, which is what it takes its top-k from."""
+        return self._hidden(inputs) @ inputs.router.T
 
 
 # ------------------------------------------------------- the suite itself
@@ -275,6 +276,49 @@ def test_a_flipped_route_is_caught_by_equality_not_absorbed_by_a_tolerance():
     spec = SyntheticDecode(mutation="lowest_experts")
     with pytest.raises(AssertionError, match="chose different experts"):
         N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(spec)
+
+
+def test_a_mutation_before_the_router_is_caught_by_the_routing_test():
+    """`transposed_weight` corrupts the hidden state the router scores, so
+    the routing test must see it too, not only the bound test.
+
+    This is what stops the kernel's scores from being computed by a second
+    code path that quietly stays correct while `run` is broken."""
+    spec = SyntheticDecode(mutation="transposed_weight")
+    with pytest.raises(AssertionError, match="chose different experts"):
+        N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(spec)
+
+
+def test_a_non_finite_output_is_rejected_rather_than_passing_every_comparison():
+    """`nan > bound` is False, so an all-NaN kernel satisfies every
+    comparison in the suite. It has to be rejected by name."""
+
+    @dataclass(frozen=True)
+    class NotANumber(SyntheticDecode):
+        def run(self, inputs: _Weights) -> torch.Tensor:
+            out = super().run(inputs).clone()
+            out[0, 0] = float("nan")
+            return out
+
+    with pytest.raises(AssertionError, match="non-finite"):
+        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(NotANumber())
+
+
+def test_an_excusal_by_the_vllm_path_is_counted_against_the_declared_cap():
+    """A spec may let vLLM excuse an element where vLLM is itself further
+    off, but not silently and not without limit: the default cap is 0.0, so
+    the first excusal is a failure until the spec declares one."""
+
+    @dataclass(frozen=True)
+    class Generous(SyntheticDecode):
+        def vllm(self, inputs: _Weights) -> torch.Tensor:
+            # Three times the wrong sign, so vLLM is further from the
+            # reference than the flipped kernel is and excuses every element.
+            return SyntheticDecode().run(inputs) * -3.0
+
+    spec = Generous(mutation="flipped_sign")
+    with pytest.raises(AssertionError, match="were excused"):
+        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(spec)
 
 
 def test_a_kernel_that_accepts_too_many_tokens_is_rejected():
@@ -316,6 +360,16 @@ def test_an_undetermined_route_is_counted_rather_than_quietly_dropped():
 
     with pytest.raises(AssertionError, match="over the declared"):
         N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(Tied())
+
+
+def test_routing_to_every_expert_is_refused_rather_than_indexing_off_the_end():
+    """`undetermined` needs a (k+1)-th score to measure the tie margin
+    against. With top-k over every expert there is none, and the raw
+    IndexError says nothing about why."""
+    scores = B.Bounded.exact(torch.randn(WIDTHS[0], EXPERTS).double())
+    chosen = torch.zeros(WIDTHS[0], EXPERTS, dtype=torch.long)
+    with pytest.raises(AssertionError, match="no .* tie margin"):
+        N.Routing(chosen=chosen, scores=scores, topk=EXPERTS)
 
 
 # ------------------------------------------------- the design's two numbers
@@ -572,6 +626,10 @@ def test_the_sweep_refuses_a_maximum_below_a_declared_width():
         N.sweep_widths(WIDTHS, max(WIDTHS) - 1)
     with pytest.raises(AssertionError, match="no widths"):
         N.sweep_widths((), MAX_WIDTH)
+    # A zero width would sweep to the empty tuple, and every test that loops
+    # over the sweep would then pass without comparing anything.
+    with pytest.raises(AssertionError, match="at least 1"):
+        N.sweep_widths((0,), MAX_WIDTH)
 
 
 # ---------------------------------------------------------------- metrics

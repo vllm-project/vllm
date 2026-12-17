@@ -76,6 +76,11 @@ def sweep_widths(widths: Sequence[int], max_width: int) -> tuple[int, ...]:
     a width that must be refused, which
     `test_a_width_past_the_maximum_is_refused` does separately."""
     assert widths, "a decode that declares no widths has nothing to sweep"
+    assert min(widths) >= 1, (
+        f"a width is a token count, so it is at least 1, got {min(widths)}. "
+        "Without this the sweep can come back empty and every test that "
+        "loops over it passes without comparing anything."
+    )
     assert max_width >= max(widths), (
         f"max_width {max_width} is below the declared width {max(widths)}"
     )
@@ -105,6 +110,10 @@ class Routing:
         )
         assert self.chosen.shape[0] == self.scores.value.shape[0], (
             "one row of chosen experts per row of scores"
+        )
+        assert self.topk < self.scores.value.shape[-1], (
+            f"top-{self.topk} of {self.scores.value.shape[-1]} experts leaves "
+            "no (k+1)-th score, so there is no tie margin to derive"
         )
 
     def reference_choice(self) -> torch.Tensor:
@@ -143,12 +152,24 @@ class DecodeSpec(Protocol):
     """The largest token count it accepts, its own `supports` upper bound."""
 
     max_undetermined: float
-    """The fraction of rows whose routing may be undetermined, asserted.
+    """The fraction of rows that may route differently *and* be excused as a
+    near-tie, asserted.
 
     0.0 is the default a spec should want. A spec that raises it is saying
     its router produces near-ties at that rate, and owes the reason beside
     the number: this is the one place in the contract where a reviewer has
-    to take something on trust, so it is kept to one scalar in one file."""
+    to take something on trust, so it is kept to one scalar in one file.
+
+    A row whose scores are a near-tie but whose experts match the reference
+    costs nothing here: it is reported, not charged."""
+
+    max_excused: float
+    """The fraction of elements the vLLM path may excuse, asserted.
+
+    Same bargain as `max_undetermined`: the excusal is still allowed, but it
+    is counted and capped rather than applied silently. 0.0 is the default,
+    which means a spec supplying `vllm()` gets a second opinion in the
+    report and no leniency at all until it declares otherwise."""
 
     def build(self, width: int, seed: int) -> Any:
         """Weights and activations for a decode of `width` tokens."""
@@ -175,8 +196,20 @@ class DecodeSpec(Protocol):
 
 
 # --------------------------------------------------------------- the suite
+def _assert_finite(tensor: torch.Tensor, what: str, width: int) -> None:
+    """A NaN is invisible to every comparison below: `nan > bound` is False,
+    so a kernel that returns one would pass without a bound ever rejecting
+    it. Checked explicitly rather than trusted."""
+    bad = ~tensor.isfinite()
+    assert not bad.any(), (
+        f"width {width}: {what} has {int(bad.sum())} non-finite elements, "
+        f"first at {bad.nonzero()[0].tolist()}. These cannot be bounded: "
+        "every comparison against them is False, so they would pass."
+    )
+
+
 def _table(rows: list[tuple]) -> str:
-    header = ("width", "relative", "cosine", "bound/|ref|", "over")
+    header = ("width", "relative", "cosine", "bound/|ref|", "over", "excused")
     widths = [max(len(str(r[i])) for r in [header, *rows]) for i in range(len(header))]
     lines = [
         "  ".join(str(c).rjust(w) for c, w in zip(row, widths))
@@ -198,13 +231,19 @@ class DecodeNumerics:
 
         vLLM's path, where the spec supplies one, may only excuse an element
         on which it is itself further from the reference. It is a second
-        implementation, so it cannot be the thing that fails the kernel."""
+        implementation, so it cannot be the thing that fails the kernel.
+        That excusal is capped by `max_excused` and reported either way: an
+        exclusion nobody counts is how a suite turns green without turning
+        correct."""
         rows: list[tuple] = []
         failures: list[str] = []
         for width in sweep_widths(spec.widths, spec.max_width):
             inputs = spec.build(width, seed=width)
             declared = spec.declare(inputs)
             result = spec.run(inputs).double()
+            _assert_finite(result, "the kernel's output", width)
+            _assert_finite(declared.value, "the declared reference", width)
+            _assert_finite(declared.error, "the declared bound", width)
             gap = (result - declared.value).abs()
             over = gap > declared.error
             advisory = spec.vllm(inputs)
@@ -212,6 +251,7 @@ class DecodeNumerics:
             if advisory is not None:
                 excused = over & (gap <= (advisory.double() - declared.value).abs())
                 over = over & ~excused
+            excused_fraction = excused.double().mean().item()
             rows.append(
                 (
                     width,
@@ -219,18 +259,21 @@ class DecodeNumerics:
                     f"{cosine(result, declared.value):.6f}",
                     f"{(declared.error.norm() / declared.value.norm()).item():.3e}",
                     int(over.sum()),
+                    f"{int(excused.sum())} ({excused_fraction:.3%})",
                 )
             )
             if over.any():
-                worst = (gap / declared.error.clamp(min=R.FLT_MIN)).max().item()
+                worst = (gap[over] / declared.error[over].clamp(min=R.FLT_MIN)).max()
                 failures.append(
                     f"width {width}: {int(over.sum())} of {over.numel()} elements "
-                    f"outside the declared bound, worst {worst:.2f}x it"
-                    + (
-                        f", {int(excused.sum())} excused by vLLM"
-                        if advisory is not None
-                        else ""
-                    )
+                    f"outside the declared bound, worst {worst.item():.2f}x it"
+                )
+            if excused_fraction > spec.max_excused:
+                failures.append(
+                    f"width {width}: {excused_fraction:.3%} of elements were "
+                    f"excused because vLLM's own path is further off, over the "
+                    f"declared {spec.max_excused:.3%}. The bound is too tight "
+                    "for the kernel, or vLLM's path is the one that drifted."
                 )
         print("\n" + _table(rows))
         assert not failures, "\n".join(failures)
