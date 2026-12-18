@@ -11,6 +11,8 @@ from tests.kernels.utils import opcheck
 from vllm.config import (
     CompilationConfig,
     CompilationMode,
+    KernelConfig,
+    ModelConfig,
     VllmConfig,
     set_current_vllm_config,
 )
@@ -19,9 +21,11 @@ from vllm.model_executor.layers.activation import (
     GeluAndMul,
     ReLUSquaredActivation,
     SiluAndMul,
+    SiluAndMulWithClamp,
 )
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -34,7 +38,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
 )
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import set_random_seed
+from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 
 DTYPES = [torch.bfloat16, torch.float16]
 QUANT_DTYPES = [current_platform.fp8_dtype()]
@@ -135,6 +139,65 @@ def test_gelu_tanh_mul_fp8_per_token_quant(
 # ---------------------------------------------------------------------------
 # Tests for maybe_fused_act_quant interface
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(90),
+    reason="CUDA SM90+ block-FP8 consumer",
+)
+@pytest.mark.parametrize("tokens", [1, 17, 129])
+@pytest.mark.parametrize("block_fp8", [False, True])
+@pytest.mark.parametrize("cuda_activation", [False, True])
+@torch.inference_mode()
+def test_clamped_swiglu_manual_quant_consumer(
+    tmp_path, dist_init, tokens, block_fp8, cuda_activation
+):
+    """The manual producer preserves activation settings and the consumer format."""
+    from transformers import DeepseekV4Config
+
+    from vllm.models.deepseek_v4.nvidia.model import DeepseekV4MLP
+
+    hf_config = DeepseekV4Config(
+        hidden_size=256, architectures=["DeepseekV4ForCausalLM"]
+    )
+    hf_config.save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), dtype="bfloat16"),
+        compilation_config=CompilationConfig(
+            mode=0,
+            custom_ops=(
+                ["all"] if cuda_activation else ["all", "-silu_and_mul_with_clamp"]
+            ),
+        ),
+        kernel_config=KernelConfig(linear_backend="cutlass"),
+    )
+    quant_config = Fp8Config(weight_block_size=[128, 128]) if block_fp8 else None
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    with (
+        set_current_vllm_config(config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        mlp = DeepseekV4MLP(
+            256, 512, "silu", swiglu_limit=10.0, quant_config=quant_config
+        )
+        for linear in (mlp.gate_up_proj, mlp.down_proj):
+            linear.weight.copy_(torch.randn(linear.weight.shape, generator=generator))
+            if block_fp8:
+                linear.weight_scale_inv.fill_(0.04)
+                linear.quant_method.process_weights_after_loading(linear)
+        x = torch.randn(tokens, 256, generator=generator) * 64
+        gate_up, _ = mlp.gate_up_proj(x)
+        activation = SiluAndMulWithClamp(
+            10.1, alpha=1.702, beta=1.0, compile_native=False
+        )
+        expected, _ = mlp.down_proj(activation(gate_up))
+        produced = maybe_fused_act_quant(activation, gate_up, mlp.down_proj)
+        assert isinstance(produced, QuantizedActivation) == (
+            block_fp8 and cuda_activation
+        )
+        actual, _ = mlp.down_proj(produced)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 class MockLinearFp8Static(torch.nn.Module):

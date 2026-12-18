@@ -24,6 +24,7 @@ from vllm.model_executor.layers.activation import (
     GeluAndMul,
     ReLUSquaredActivation,
     SiluAndMul,
+    SiluAndMulWithClamp,
 )
 from vllm.model_executor.layers.fusion.act_nvfp4_quant import (
     _act_nvfp4_max_rows,
@@ -37,6 +38,9 @@ from vllm.model_executor.layers.fusion.relu2_fp8_quant import (
     relu_squared_static_fp8_quant,
 )
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
@@ -52,7 +56,7 @@ FP4_DTYPE = torch.uint8
 
 
 def _silu_and_mul_fp8_static(
-    x: torch.Tensor, linear: LinearBase
+    x: torch.Tensor, linear: LinearBase, act_fn: torch.nn.Module | None = None
 ) -> QuantizedActivation:
     """SiluAndMul + FP8 static per-tensor quantization."""
     d = x.shape[-1] // 2
@@ -72,7 +76,11 @@ def _silu_and_mul_fp8_static(
 
 
 def _silu_and_mul_fp8_dynamic_block(
-    x: torch.Tensor, linear: LinearBase, group_size: int, quant_key: QuantKey
+    x: torch.Tensor,
+    linear: LinearBase,
+    group_size: int,
+    quant_key: QuantKey,
+    act_fn: torch.nn.Module | None = None,
 ) -> QuantizedActivation:
     """SiluAndMul + FP8 dynamic per-block quantization."""
     assert x.ndim in (2, 3), f"Input must be 2D or 3D, got {x.shape}"
@@ -82,20 +90,30 @@ def _silu_and_mul_fp8_dynamic_block(
     num_tokens = x.shape[0]
     num_groups = d // group_size
 
-    result = torch.empty((num_tokens, d), dtype=FP8_DTYPE, device=x.device)
-    # Column-major scales, the layout the CUTLASS block-FP8 consumer reads.
-    scales = torch.empty(
-        (num_groups, num_tokens), dtype=torch.float32, device=x.device
-    ).t()
-
-    torch.ops._C.silu_and_mul_per_block_quant(
-        out=result,
-        input=x,
-        scales=scales,
-        group_size=group_size,
-        scale_ub=None,
-        is_scale_transposed=True,
-    )
+    if isinstance(act_fn, SiluAndMulWithClamp):
+        result, scales = silu_mul_per_token_group_quant_fp8_colmajor(
+            x,
+            use_ue8m0=False,
+            clamp_limit=act_fn.swiglu_limit,
+            group_size=group_size,
+            alpha=act_fn.alpha,
+            beta=act_fn.beta,
+            quantize_like_native=True,
+        )
+    else:
+        result = torch.empty((num_tokens, d), dtype=FP8_DTYPE, device=x.device)
+        # Column-major scales, the layout the CUTLASS block-FP8 consumer reads.
+        scales = torch.empty(
+            (num_groups, num_tokens), dtype=torch.float32, device=x.device
+        ).t()
+        torch.ops._C.silu_and_mul_per_block_quant(
+            out=result,
+            input=x,
+            scales=scales,
+            group_size=group_size,
+            scale_ub=None,
+            is_scale_transposed=True,
+        )
 
     return QuantizedActivation(
         data=result.view(out_shape),
@@ -107,14 +125,14 @@ def _silu_and_mul_fp8_dynamic_block(
 
 
 def _silu_and_mul_fp8_dynamic_128(
-    x: torch.Tensor, linear: LinearBase
+    x: torch.Tensor, linear: LinearBase, act_fn: torch.nn.Module | None = None
 ) -> QuantizedActivation:
     """SiluAndMul + FP8 dynamic per-group (group=128) quantization."""
-    return _silu_and_mul_fp8_dynamic_block(x, linear, 128, kFp8Dynamic128Sym)
+    return _silu_and_mul_fp8_dynamic_block(x, linear, 128, kFp8Dynamic128Sym, act_fn)
 
 
 def _silu_and_mul_nvfp4_dynamic(
-    x: torch.Tensor, linear: LinearBase
+    x: torch.Tensor, linear: LinearBase, act_fn: torch.nn.Module | None = None
 ) -> QuantizedActivation:
     """SiluAndMul + NVFP4 dynamic quantization."""
     assert x.ndim in (2, 3), f"Input must be 2D or 3D, got {x.shape}"
@@ -160,6 +178,7 @@ def _silu_and_mul_nvfp4_dynamic(
 
 
 # (activation module type, consumer input quantization key) -> fused producer.
+# Producers receive act_fn to preserve parameterized activations' settings.
 # Add a row for each supported manual producer.
 _FUSED_ACT_QUANT: dict[tuple[type, QuantKey], Callable] = {
     (SiluAndMul, kFp8StaticTensorSym): _silu_and_mul_fp8_static,
@@ -285,6 +304,20 @@ if current_platform.is_rocm():
 if current_platform.is_cuda_alike():
     _FUSED_ACT_QUANT[(SiluAndMul, kFp8Dynamic128Sym)] = _silu_and_mul_fp8_dynamic_128
 
+if current_platform.is_cuda():
+    _CLAMP_FP8_KEY = (SiluAndMulWithClamp, kFp8Dynamic128Sym)
+    _FUSED_ACT_QUANT[_CLAMP_FP8_KEY] = _silu_and_mul_fp8_dynamic_128
+    _FUSED_ACT_QUANT_SUPPORT[_CLAMP_FP8_KEY] = lambda act, x, linear: (
+        x.is_cuda
+        and x.ndim in (2, 3)
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and x.is_contiguous()
+        and x.shape[-1] > 0
+        and x.shape[-1] % 256 == 0
+        and type(act._forward_method) is MethodType
+        and act._forward_method.__func__ is SiluAndMulWithClamp.forward_cuda
+    )
+
 # Add NVFP4 if supported (requires SM100+)
 if current_platform.is_cuda() and hasattr(torch.ops._C, "silu_and_mul_nvfp4_quant"):
     _FUSED_ACT_QUANT[(SiluAndMul, kNvfp4Dynamic)] = _silu_and_mul_nvfp4_dynamic
@@ -315,5 +348,5 @@ def maybe_fused_act_quant(
         producer = _FUSED_ACT_QUANT.get(registry_key)
         support = _FUSED_ACT_QUANT_SUPPORT.get(registry_key)
         if producer is not None and (support is None or support(act_fn, x, linear)):
-            return producer(x, linear)
+            return producer(x, linear, act_fn=act_fn)
     return act_fn(x)
