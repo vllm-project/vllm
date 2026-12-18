@@ -255,11 +255,11 @@ def test_beam_fp8_context_cache_matches_backend_and_replays(rows, cache_dtype):
 
 
 def test_draft_quant_exclusions_alias_fp8_ignored_layers():
-    """fp8 skips live in ``ignored_layers`` and must alias to the draft root.
+    """fp8 skips live in `ignored_layers` and must alias to the draft root.
 
-    ``Fp8Config`` keeps checkpoint ``modules_to_not_convert`` entries in
-    ``ignored_layers`` and matches them exactly, so globally numbered draft
-    modules are only skipped when both the offset and the ``model.`` root
+    `Fp8Config` keeps checkpoint `modules_to_not_convert` entries in
+    `ignored_layers` and matches them exactly, so globally numbered draft
+    modules are only skipped when both the offset and the `model.` root
     alias are present. Prefix-rooted names, root-level modules, and checkpoint
     aliases renamed by the model mapper need the same aliases (#61003).
     """
