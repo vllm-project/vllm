@@ -447,10 +447,21 @@ class MiniMaxM3VLMultiModalProcessor(
             )
             fps = meta.get("fps") if meta else None
             frames_indices = meta.get("frames_indices") if meta else None
+            # A clip whose source fps is unknown reports fps=0.0, which would
+            # divide by zero here; NaN/inf fps would render garbage labels. The
+            # HF processor emits no timestamps in these cases either, so skip
+            # them to keep the two paths aligned.
+            has_timestamps = (
+                fps is not None
+                and math.isfinite(fps)
+                and fps > 0
+                and frames_indices is not None
+                and len(frames_indices) > 0
+            )
 
             full: list[int] = []
             for frame_idx in range(T):
-                if fps is not None and frames_indices is not None:
+                if has_timestamps:
                     idx = min(frame_idx * temporal_patch_size, len(frames_indices) - 1)
                     ts = frames_indices[idx] / fps
                     full += tokenizer.encode(
