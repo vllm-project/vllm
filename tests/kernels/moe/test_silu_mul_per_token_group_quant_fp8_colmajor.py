@@ -83,6 +83,31 @@ def reference_with_clamp(
     return reference(torch.cat([gate, up], dim=-1), use_ue8m0)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm graph test")
+def test_packed_quant_skips_empty_row_tiles_on_graph_replay():
+    # 512 rows and group size 128 select four-row tiles.
+    set_random_seed(42)
+    x = torch.randn((512, 1024), device=DEVICE, dtype=torch.bfloat16)
+    ids = torch.full((512,), -1, device=DEVICE, dtype=torch.int32)
+    ref_q, ref_s = silu_mul_quant_fp8_packed_triton(x)
+    silu_mul_quant_fp8_packed_triton(x, row_expert_ids=ids)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        q, scales = silu_mul_quant_fp8_packed_triton(x, row_expert_ids=ids)
+
+    for live_count in (0, 5):
+        ids[128 : 128 + live_count] = 1
+        q.view(torch.uint8).fill_(91)
+        scales.fill_(-1)
+        graph.replay()
+        live = ids >= 0
+        empty = ~live.reshape(-1, 4).any(dim=1).repeat_interleave(4)
+        assert torch.equal(q.view(torch.uint8)[live], ref_q.view(torch.uint8)[live])
+        assert torch.equal(scales[live], ref_s[live])
+        assert (q.view(torch.uint8)[empty] == 91).all()
+        assert (scales[empty] == -1).all()
+
+
 @pytest.mark.parametrize("T", [128, 256, 512])
 @pytest.mark.parametrize("N", [128 * 2, 256 * 2, 768 * 2, 2048 * 2, 7168 * 2])
 def test_silu_mul_fp8_quant_deep_gemm(T: int, N: int):
