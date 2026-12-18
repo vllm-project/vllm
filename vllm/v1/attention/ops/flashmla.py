@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import next_power_of_2
 
 if current_platform.is_cuda():
     try:
@@ -74,9 +75,9 @@ def is_flashmla_sparse_supported() -> tuple[bool, str | None]:
 
 
 def get_sparse_decode_padded_heads(num_heads: int) -> int:
-    """Select a supported query width for FlashMLA FP8 sparse decode."""
-    if num_heads in (8, 16, 32) and current_platform.is_device_capability(90):
-        return num_heads
+    """Select the smallest supported query width for FlashMLA FP8 sparse decode."""
+    if num_heads <= 32 and current_platform.is_device_capability(90):
+        return max(8, next_power_of_2(num_heads))
     if num_heads > 128:
         raise ValueError(
             f"FlashMLA sparse decode supports at most 128 heads, got {num_heads}"
