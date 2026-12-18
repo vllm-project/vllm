@@ -534,6 +534,7 @@ def test_compressed_tensors_mxfp4_preserves_checkpoint_packing(backend) -> None:
     w13, w2, s13, s2 = tensors
     converted = mxfp4_oracle.convert_weight_to_mxfp4_moe_kernel_format(
         mxfp4_backend=backend,
+        experts_cls=mxfp4_oracle.backend_to_kernel_cls(backend)[0],
         layer=torch.nn.Module(),
         w13_weight=w13,
         w2_weight=w2,

@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 from dataclasses import dataclass
+from inspect import getattr_static
 from typing import TYPE_CHECKING, Literal
 
 from packaging.utils import canonicalize_name
@@ -36,6 +37,9 @@ DRY_RUN_TIMEOUT_S = 120
 # `online_quant_config` in `--additional-config` into the quantization method and
 # HF config overrides before the model config is built.
 _FRONTEND_NEUTRAL_GENERAL_PLUGINS = frozenset({("amd-quark", "quark_online_quant")})
+
+# `Platform` hooks that only the Python frontend calls.
+_PYTHON_ONLY_PLATFORM_HOOKS = ("validate_request", "get_max_output_tokens")
 
 
 class FrontendUnsupported(ValueError):
@@ -67,6 +71,8 @@ class ModelFacts:
     # Declared by the model's multimodal processor, and only while media input
     # is on.
     requires_rust_frontend: bool
+    # Python would render with `mistral_common`, which Rust does not implement.
+    mistral_tokenizer: bool = False
     # For the dry run's arguments.
     model_config: "ModelConfig | None" = None
 
@@ -84,6 +90,7 @@ def lookup_model_facts(args: argparse.Namespace) -> ModelFacts:
     after the decision."""
     from vllm.engine.arg_utils import AsyncEngineArgs
     from vllm.multimodal import MULTIMODAL_REGISTRY
+    from vllm.tokenizers.registry import tokenizer_args_from_config
 
     args = _as_served(args)
     model_config = AsyncEngineArgs.from_cli_args(args).create_model_config()
@@ -94,6 +101,10 @@ def lookup_model_facts(args: argparse.Namespace) -> ModelFacts:
         supports_multimodal_inputs=supports_mm,
         requires_rust_frontend=(
             supports_mm and MULTIMODAL_REGISTRY.requires_rust_frontend(model_config)
+        ),
+        mistral_tokenizer=(
+            not model_config.skip_tokenizer_init
+            and tokenizer_args_from_config(model_config)[0] == "mistral"
         ),
         model_config=model_config,
     )
@@ -125,6 +136,17 @@ def _frontend_neutral(plugin: "EntryPoint") -> bool:
         and (canonicalize_name(plugin.dist.name), plugin.name)
         in _FRONTEND_NEUTRAL_GENERAL_PLUGINS
     )
+
+
+def _overridden_platform_hooks() -> list[str]:
+    from vllm.platforms import Platform, current_platform
+
+    # Static lookup: accessing a classmethod creates a new bound method each time.
+    return [
+        hook
+        for hook in _PYTHON_ONLY_PLATFORM_HOOKS
+        if getattr_static(current_platform, hook) is not getattr_static(Platform, hook)
+    ]
 
 
 def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | None:
@@ -160,11 +182,15 @@ def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | 
 
     if (args.api_server_count or 0) > 1:
         return "api-server-count"
+    if hooks := _overridden_platform_hooks():
+        return f"platform-hook: {', '.join(hooks)}"
     plugins = _third_party_plugins(DEFAULT_PLUGINS_GROUP)
     if plugins := [p for p in plugins if not _frontend_neutral(p)]:
         return f"general-plugin: {', '.join(p.name for p in plugins)}"
     if facts.supports_multimodal_inputs:
         return "multimodal"
+    if facts.mistral_tokenizer:
+        return "mistral-tokenizer"
     return None
 
 
