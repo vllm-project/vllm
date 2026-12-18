@@ -26,7 +26,7 @@ if [ -z "${CI_INFRA_OTEL_RUNTIME_DIR}" ] ||
   [ -z "${_CI_INFRA_OTEL_PYTHON}" ] ||
   [ ! -f "${CI_INFRA_OTEL_DIR}/ci_otel.py" ] ||
   ! mkdir -p "${CI_INFRA_OTEL_SPOOL_DIR}" ||
-  ! "${_CI_INFRA_OTEL_PYTHON}" -BES -c \
+  ! "${_CI_INFRA_OTEL_PYTHON}" -IBS -c \
     'import sys; sys.path.insert(0, sys.argv[1]); import ci_otel' \
     "${CI_INFRA_OTEL_DIR}" >/dev/null 2>&1; then
   echo "vLLM CI OTel: tracing unavailable; test command will run normally" >&2 || :

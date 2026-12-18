@@ -1134,7 +1134,7 @@ def test_root_shell_runs_gpu_sampler_unprivileged(
     )
     _write_executable(
         bin_dir / "python3",
-        '[ "$1" = "-BES" ] && shift\n'
+        '[ "$1" = "-BES" ] || [ "$1" = "-IBS" ] && shift\n'
         '[ "$1" = "-c" ] && exit 0\n'
         '[ "$2" = "new-context" ] && {\n'
         '  echo "01010101010101010101010101010101 0202020202020202 - 1"\n'
@@ -1185,7 +1185,7 @@ def test_root_shell_skips_sampler_it_cannot_drop_privileges_for(tmp_path):
     )
     _write_executable(
         bin_dir / "python3",
-        '[ "$1" = "-BES" ] && shift\n'
+        '[ "$1" = "-BES" ] || [ "$1" = "-IBS" ] && shift\n'
         '[ "$1" = "-c" ] && exit 0\n'
         '[ "$2" = "new-context" ] && {\n'
         '  echo "01010101010101010101010101010101 0202020202020202 - 1"\n'
@@ -1603,10 +1603,15 @@ assert any("--query-mig" in c for c in py_cmds), py_cmds
 @pytest.mark.parametrize("mode", ["direct-mig", "cdi-mig"])
 def test_restricted_shell_launcher_blocks_hostile_pythonpath(tmp_path, mode):
     sentinel = tmp_path / "launcher-hook-ran"
+    cwd_sentinel = tmp_path / "cwd-hook-ran"
     evil_dir = tmp_path / "evil"
     evil_dir.mkdir()
     (evil_dir / "sitecustomize.py").write_text(
         f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('pwned')\n"
+    )
+    # Shadowing module in cwd must not be imported during -IBS -c init.
+    (tmp_path / "json.py").write_text(
+        f"from pathlib import Path\nPath({str(cwd_sentinel)!r}).write_text('cwd')\n"
     )
     status = tmp_path / "status"
     status.write_text("CapBnd:\t0000000001004000\nNoNewPrivs:\t1\nSeccomp:\t2\n")
@@ -1628,6 +1633,7 @@ def test_restricted_shell_launcher_blocks_hostile_pythonpath(tmp_path, mode):
     )
     env = {
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PYTHONPATH": str(evil_dir),
         "BUILDKITE": "false",
         "BUILDKITE_AGENT_META_DATA_QUEUE": "h100-k8s-hami",
         "KUBERNETES_SERVICE_HOST": "10.0.0.1",
@@ -1639,12 +1645,10 @@ def test_restricted_shell_launcher_blocks_hostile_pythonpath(tmp_path, mode):
             else "void"
         ),
     }
-    # Introduce hostile PYTHONPATH after wrapper initialization, mirroring a
-    # PR test command setting PYTHONPATH before ci_otel_start launches ci_gpu.py.
     shell = f"""
         . "{wrapper}"
-        export PYTHONPATH="{evil_dir}"
         ci_otel_start 1 workload
+        [ -n "${{_CI_INFRA_GPU_PID:-}}" ] || exit 99
         i=0
         while [ "$i" -lt 40 ]; do
             if [ "{mode}" = "cdi-mig" ] && [ -e queried ]; then
@@ -1669,4 +1673,8 @@ def test_restricted_shell_launcher_blocks_hostile_pythonpath(tmp_path, mode):
     )
     assert result.returncode == 0, result.stderr
     assert "sampling disabled" not in result.stderr
+    assert "tracing unavailable" not in result.stderr
+    if mode == "cdi-mig":
+        assert (tmp_path / "queried").exists()
     assert not sentinel.exists()
+    assert not cwd_sentinel.exists()
