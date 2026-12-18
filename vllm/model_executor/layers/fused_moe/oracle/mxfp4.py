@@ -1082,8 +1082,9 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
 
         # matmul_ogs uses block_k=128 for MXFP4 on pre-CDNA4 GPUs.
         # CDNA4's F16xMXFP4 configuration uses block_k=256.
+        cdna_version = get_cdna_version()
         triton_uses_128 = (
-            backend == Mxfp4MoeBackend.TRITON_UNFUSED and get_cdna_version() != 4
+            backend == Mxfp4MoeBackend.TRITON_UNFUSED and cdna_version != 4
         )
         aiter_w4a4 = backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
 
@@ -1094,6 +1095,13 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         )
         # W4A4 stage 1 still requires a 256-aligned hidden dimension.
         hidden_alignment = 256 if aiter_w4a4 else intermediate_alignment
+        if (
+            backend == Mxfp4MoeBackend.TRITON_UNFUSED
+            and is_situ_or_silu
+            and cdna_version == 3
+        ):
+            # CDNA3 keeps StridedLayout scales and masks K/N tails.
+            intermediate_alignment = OCP_MX_BLOCK_SIZE
 
         intermediate_size = round_up(intermediate_size, intermediate_alignment)
         hidden_size = round_up(hidden_size, hidden_alignment)

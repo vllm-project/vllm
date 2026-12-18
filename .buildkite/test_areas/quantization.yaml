@@ -67,6 +67,7 @@ steps:
       - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 pytest -v -s tests/rocm/test_moe_padding.py
       - pytest -v -s tests/rocm/test_aiter_untuned_shapes.py
       - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_ct_w4a8_mxfp4_auto_emulation_on_gfx942
+      - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_triton_unfused_mxfp4_silu_mx_block_intermediate_on_gfx942
 
 - label: ":nvidia: (H200 MIG 35GB) Quantized Fusions"
   device: h200_35gb
