@@ -9,17 +9,14 @@ then minimizes intra-rank variance `sum_r ||sum_{i in r} z_i||^2` (`kK=0`).
 from __future__ import annotations
 
 import hashlib
-import json
 import math
-import os
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
 from numba import njit
 
-from vllm.distributed.eplb.initial_placement import EpDispersionSpec, EpWeightPlan
+from vllm.distributed.eplb.initial_placement import ExpertLayout, InitialPlacement
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.logger import init_logger
 
@@ -117,13 +114,14 @@ def _solve_trial(
     return home, cost
 
 
-def _solve_layer(gram: np.ndarray, ep_size: int, layer_id: int) -> np.ndarray:
+def _solve_layer(
+    gram: np.ndarray, rank_capacities: tuple[int, ...], layer_id: int
+) -> np.ndarray:
     """Assign experts to linear EP slots by balanced greedy search and 2-opt."""
     g = _gram_to_correlation(gram)
     num_experts = len(g)
-    base, extra = divmod(num_experts, ep_size)
-    caps = np.full(ep_size, base, dtype=np.int32)
-    caps[:extra] += 1
+    caps = np.asarray(rank_capacities, dtype=np.int32)
+    ep_size = len(caps)
 
     g_off = g.copy()
     np.fill_diagonal(g_off, 0.0)
@@ -160,66 +158,22 @@ def _solve_layer(gram: np.ndarray, ep_size: int, layer_id: int) -> np.ndarray:
     return np.argsort(best_home, kind="stable")
 
 
-def _load_gate_weights_from_safetensors(
-    model_dir: str, spec: EpDispersionSpec
-) -> dict[int, torch.Tensor]:
-    from safetensors import safe_open
-
-    index_path = os.path.join(model_dir, "model.safetensors.index.json")
-    if os.path.isfile(index_path):
-        with open(index_path) as f:
-            weight_map: dict[str, str] = json.load(f)["weight_map"]
-    else:
-        filename = "model.safetensors"
-        with safe_open(
-            os.path.join(model_dir, filename), framework="pt", device="cpu"
-        ) as sf:
-            weight_map = dict.fromkeys(sf.keys(), filename)
-
-    by_file: dict[str, list[tuple[int, str]]] = {}
-    for lid in spec.layer_ids:
-        for prefix in spec.raw_prefixes:
-            key = prefix.format(lid) + ".gate.weight"
-            if key in weight_map:
-                by_file.setdefault(weight_map[key], []).append((lid, key))
-                break
-        else:
-            raise ValueError(f"No router weight for layer {lid} in {model_dir}")
-
-    def read_shard(fname: str) -> dict[int, torch.Tensor]:
-        with safe_open(
-            os.path.join(model_dir, fname), framework="pt", device="cpu"
-        ) as sf:
-            return {
-                lid: sf.get_tensor(key)[: spec.num_routed_experts]
-                for lid, key in by_file[fname]
-            }
-
-    out: dict[int, torch.Tensor] = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for shard in pool.map(read_shard, by_file):
-            out.update(shard)
-    return out
-
-
-def build_init_disperse_permutations(
-    model_dir: str, spec: EpDispersionSpec
-) -> EpWeightPlan:
+def compute_initial_placement(
+    router_weights: dict[int, torch.Tensor], layout: ExpertLayout
+) -> InitialPlacement:
     """Broadcast FP32 probe products, solve layers on their owners and gather."""
     t0 = time.perf_counter()
     ep_group = get_ep_group()
     rank = ep_group.rank_in_group
     ep_size = ep_group.world_size
     bcast_dev = ep_group.device
-    sorted_lids = sorted(spec.layer_ids)
+    sorted_lids = sorted(layout.layer_ids)
     n_layers = len(sorted_lids)
-    num_routed_experts = spec.num_routed_experts
+    num_routed_experts = layout.num_routed_experts
     if rank == 0:
-        gates_map = _load_gate_weights_from_safetensors(model_dir, spec)
         grams_dev = _compute_probe_grams(
-            [gates_map[lid] for lid in sorted_lids], bcast_dev
+            [router_weights[lid] for lid in sorted_lids], bcast_dev
         )
-        del gates_map
     else:
         grams_dev = torch.empty(
             (n_layers, num_routed_experts, num_routed_experts),
@@ -235,7 +189,7 @@ def build_init_disperse_permutations(
     rows_per_rank = math.ceil(n_layers / ep_size)
     local_table = torch.zeros((rows_per_rank, num_routed_experts), dtype=torch.int32)
     for k, row in enumerate(range(rank, n_layers, ep_size)):
-        order = _solve_layer(grams_cpu[k], ep_size, sorted_lids[row])
+        order = _solve_layer(grams_cpu[k], layout.rank_capacities, sorted_lids[row])
         local_table[k].copy_(torch.from_numpy(order))
 
     gathered = ep_group.all_gather(local_table.to(device=bcast_dev), dim=0).cpu()
@@ -245,9 +199,6 @@ def build_init_disperse_permutations(
         .transpose(0, 1)
         .flatten(0, 1)[:n_layers]
     )
-    new_to_old = dict(zip(sorted_lids, table_cpu.long()))
-    old_to_new = {lid: order.argsort() for lid, order in new_to_old.items()}
-
     if rank == 0:
         digest = hashlib.sha256(table_cpu.numpy().tobytes()).hexdigest()[:12]
         logger.info(
@@ -261,4 +212,4 @@ def build_init_disperse_permutations(
             digest,
             time.perf_counter() - t0,
         )
-    return EpWeightPlan(spec.raw_prefixes, new_to_old, old_to_new)
+    return InitialPlacement(dict(zip(sorted_lids, table_cpu.numpy())), ep_size)

@@ -18,7 +18,11 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from vllm.distributed.eplb.initial_placement import EpDispersionSpec, EpWeightPlan
+from vllm.distributed.eplb.initial_placement import (
+    EpWeightPlan,
+    ExpertLayout,
+    linear_rank_capacities,
+)
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import (
     get_forward_context,
@@ -2058,11 +2062,13 @@ class DeepseekV41LLMForCausalLM(
         forward(); valid after each target step."""
         return getattr(self.model, "_mtp_hidden_buffer", None)
 
-    def get_ep_dispersion_spec(self) -> EpDispersionSpec:
-        return EpDispersionSpec(
+    def get_expert_layout(self, ep_size: int) -> ExpertLayout:
+        return ExpertLayout(
             owner=self.model,
             layer_ids=list(range(self.config.num_hidden_layers)),
-            num_routed_experts=self.config.n_routed_experts,
+            rank_capacities=linear_rank_capacities(
+                self.config.n_routed_experts, ep_size
+            ),
             raw_prefixes=("layers.{}.ffn",),
             num_expert_groups=self.num_expert_groups,
         )

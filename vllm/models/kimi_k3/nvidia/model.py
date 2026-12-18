@@ -16,7 +16,11 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
-from vllm.distributed.eplb.initial_placement import EpDispersionSpec, EpWeightPlan
+from vllm.distributed.eplb.initial_placement import (
+    EpWeightPlan,
+    ExpertLayout,
+    linear_rank_capacities,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
@@ -2278,18 +2282,18 @@ class KimiK3ForConditionalGeneration(
             vllm_config, attn_page_size_1_token, mamba_page_size, alignment
         )
 
-    def get_ep_dispersion_spec(self) -> EpDispersionSpec | None:
+    def get_expert_layout(self, ep_size: int) -> ExpertLayout | None:
         cfg = self.config.text_config
         if cfg.num_experts is None:
             return None
-        return EpDispersionSpec(
+        return ExpertLayout(
             owner=self,
             layer_ids=[
                 i
                 for i in range(cfg.first_k_dense_replace, cfg.num_hidden_layers)
                 if i % cfg.moe_layer_freq == 0
             ],
-            num_routed_experts=cfg.num_experts,
+            rank_capacities=linear_rank_capacities(cfg.num_experts, ep_size),
             raw_prefixes=(
                 "language_model.model.layers.{}.block_sparse_moe",
                 "language_model.layers.{}.block_sparse_moe",

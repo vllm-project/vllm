@@ -20,7 +20,11 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
-from vllm.distributed.eplb.initial_placement import EpDispersionSpec, EpWeightPlan
+from vllm.distributed.eplb.initial_placement import (
+    EpWeightPlan,
+    ExpertLayout,
+    linear_rank_capacities,
+)
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -474,15 +478,17 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
-    def get_ep_dispersion_spec(self) -> EpDispersionSpec:
-        return EpDispersionSpec(
+    def get_expert_layout(self, ep_size: int) -> ExpertLayout:
+        return ExpertLayout(
             owner=self,
             layer_ids=[
                 i
                 for i, kind in enumerate(self.config.mlp_layer_types)
                 if kind != "dense"
             ],
-            num_routed_experts=self.config.n_routed_experts,
+            rank_capacities=linear_rank_capacities(
+                self.config.n_routed_experts, ep_size, padded=True
+            ),
             raw_prefixes=(
                 "model.layers.{}.mlp",
                 "model.llm.layers.{}.mlp",

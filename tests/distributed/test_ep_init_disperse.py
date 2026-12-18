@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from itertools import product
 
 import numpy as np
 import pytest
@@ -20,9 +21,11 @@ from vllm.distributed.eplb.init_disperse import (
     _solve_layer,
 )
 from vllm.distributed.eplb.initial_placement import (
-    EpDispersionSpec,
     EpWeightPlan,
-    resolve_ep_weight_permutations,
+    ExpertLayout,
+    InitialPlacement,
+    get_expert_layout,
+    linear_rank_capacities,
 )
 
 
@@ -58,12 +61,31 @@ def test_dispersion_reduces_intra_rank_correlation(n_layers):
         assert g[:8, :8][~np.eye(8, dtype=bool)].mean() > 0.3
         assert g[:8, 8:].mean() < 0
 
-        order = _solve_layer(raw, 4, lid)
+        order = _solve_layer(raw, (8,) * 4, lid)
         np.testing.assert_array_equal(np.sort(order), np.arange(32))
         same_rank = linear[:, None] == linear
         assert g[np.ix_(order, order)][same_rank].sum() < g[same_rank].sum()
         for slots in order.reshape(4, 8):
             assert np.bincount(slots // 8).max() <= 3
+
+
+def test_inkling_dispersion_matches_padded_ep_slots():
+    """Each group of identical experts fits once per rank on the padded layout."""
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        determine_expert_map,
+    )
+
+    groups = np.repeat(np.arange(22), [12] * 14 + [11] * 8)
+    caps = linear_rank_capacities(256, 12, padded=True)
+    layout = ExpertLayout(torch.nn.Module(), [2], caps, ("model.layers.{}.mlp",))
+    order = _solve_layer(np.equal.outer(groups, groups), caps, 2)
+    plan = EpWeightPlan.from_placement(InitialPlacement({2: order}, 12), layout)
+    for rank in range(12):
+        _, expert_map, _ = determine_expert_map(12, rank, 264)
+        assert expert_map is not None
+        loaded = plan.new_to_old[2][expert_map[:256] >= 0]
+        assert plan.local_expert_ids(rank)["model.layers.2.mlp"] == set(loaded.tolist())
+        assert np.unique(groups[loaded.numpy()]).size == len(loaded)
 
 
 def _checkpoint_gates():
@@ -81,17 +103,23 @@ def _solve_on_rank(rank, path):
     from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
     class Checkpoint(torch.nn.Module):
-        def get_ep_dispersion_spec(self):
-            return EpDispersionSpec(self, [0, 1, 2], 15, ("layers.{}.ffn",))
+        ep_weight_plan: EpWeightPlan | None = None
+
+        def get_expert_layout(self, ep_size):
+            caps = linear_rank_capacities(15, ep_size)
+            return ExpertLayout(self, [0, 1, 2], caps, ("layers.{}.ffn",))
 
         def load_weights(self, weights):
-            self.loaded = dict(self.ep_weight_plan.permute_moe_weights(weights))
+            if self.ep_weight_plan is not None:
+                weights = self.ep_weight_plan.permute_moe_weights(weights)
+            self.loaded = dict(weights)
 
     class Loader(DefaultModelLoader):
         def create_model(self, vllm_config, model_config, prefix=""):
             return Checkpoint()
 
-    model_config = ModelConfig(model=str(path), tokenizer_mode="skip")
+    indexed = ModelConfig(model=str(path), tokenizer_mode="skip")
+    plain = ModelConfig(model=str(path / "tensors"), tokenizer_mode="skip")
     config = VllmConfig(
         parallel_config=ParallelConfig(
             eplb_config=EPLBConfig(initial_placement="covariance"),
@@ -113,8 +141,8 @@ def _solve_on_rank(rank, path):
             initialize_model_parallel(tensor_model_parallel_size=2, backend="gloo")
             gates = _checkpoint_gates()
             grams = _compute_probe_grams(gates, torch.device("cpu")).numpy()
-            expected = [_solve_layer(g, 2, i) for i, g in enumerate(grams)]
-            for filtered in (False, True):
+            expected = [_solve_layer(g, (8, 7), i) for i, g in enumerate(grams)]
+            for model_config, filtered in product((plain, indexed), (False, True)):
                 config.parallel_config.enable_ep_weight_filter = filtered
                 model = Loader(config.load_config).load_model(config, model_config)
                 plan = model.ep_weight_plan
@@ -137,20 +165,27 @@ def _solve_on_rank(rank, path):
                             assert key not in model.loaded
                         else:
                             assert model.loaded[key].item() == old
+            # A draft loads inside the target's config context with its own config.
+            draft = VllmConfig()
+            model = Loader(draft.load_config).load_model(draft, plain)
+            assert model.ep_weight_plan is None
+            assert torch.equal(model.loaded["layers.0.ffn.gate.weight"], gates[0])
         finally:
             cleanup_dist_env_and_memory()
 
 
-def test_build_init_disperse_permutations_distributed_sharding(monkeypatch, tmp_path):
+def test_distributed_covariance_loading(monkeypatch, tmp_path):
     """Uneven Gloo shards match a single-process solve on every rank."""
     from transformers import DeepseekV2Config
 
-    DeepseekV2Config(
+    config = DeepseekV2Config(
         architectures=["DeepseekV2ForCausalLM"],
         n_routed_experts=15,
         num_experts_per_tok=2,
         num_hidden_layers=3,
-    ).save_pretrained(tmp_path)
+    )
+    config.save_pretrained(tmp_path)
+    config.save_pretrained(tmp_path / "tensors")
     tensors = {}
     for i, gate in enumerate(_checkpoint_gates()):
         prefix = f"layers.{i}.ffn"
@@ -159,19 +194,18 @@ def test_build_init_disperse_permutations_distributed_sharding(monkeypatch, tmp_
         tensors[f"{prefix}.shared_experts.w1.weight"] = torch.tensor(-1)
         for expert in range(15):
             tensors[f"{prefix}.experts.{expert}.w1.weight"] = torch.tensor(expert)
-    shard = "model-00001-of-00001.safetensors"
-    save_file(tensors, str(tmp_path / shard))
+    shard = "tensors/shard.safetensors"
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": dict.fromkeys(tensors, shard)})
     )
+    save_file(tensors, str(tmp_path / shard))
     monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
     torch.multiprocessing.spawn(_solve_on_rank, args=(tmp_path,), nprocs=2)
 
 
-@pytest.mark.parametrize("indexed", [False, True])
-def test_per_layer_filter_preserves_gate_expert_and_scale_alignment(tmp_path, indexed):
+def test_per_layer_filter_preserves_gate_expert_and_scale_alignment(tmp_path):
     """Kimi gates and experts may independently use short or long prefixes."""
-    from vllm.distributed.eplb.init_disperse import _load_gate_weights_from_safetensors
+    from vllm.model_executor.model_loader.default_loader import _load_router_weights
     from vllm.model_executor.model_loader.weight_utils import (
         safetensors_weights_iterator,
     )
@@ -181,8 +215,9 @@ def test_per_layer_filter_preserves_gate_expert_and_scale_alignment(tmp_path, in
         "language_model.model.layers.{}.block_sparse_moe",
         "language_model.layers.{}.block_sparse_moe",
     )
-    orders = {0: torch.tensor([2, 0, 1]), 1: torch.tensor([1, 2, 0])}
-    plan = EpWeightPlan(prefixes, orders, {i: p.argsort() for i, p in orders.items()})
+    orders = {0: np.array([2, 0, 1]), 1: np.array([1, 2, 0])}
+    layout = ExpertLayout(torch.nn.Module(), list(orders), (1, 1, 1), prefixes)
+    plan = EpWeightPlan.from_placement(InitialPlacement(orders, 3), layout)
     checkpoint = {}
     for layer in orders:
         gate = prefixes[layer].format(layer)
@@ -193,20 +228,16 @@ def test_per_layer_filter_preserves_gate_expert_and_scale_alignment(tmp_path, in
             key = f"{ffn}.experts.{e}.w1"
             checkpoint[f"{key}.weight_packed"] = torch.tensor([e])
             checkpoint[f"{key}.weight_scale"] = torch.tensor([20 + e])
-    path = tmp_path / ("shard.safetensors" if indexed else "model.safetensors")
-    save_file(checkpoint, str(path))
-    if indexed:
-        (tmp_path / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": dict.fromkeys(checkpoint, path.name)})
-        )
-    spec = EpDispersionSpec(torch.nn.Module(), list(orders), 3, prefixes)
-    gates = _load_gate_weights_from_safetensors(str(tmp_path), spec)
+    path = str(tmp_path / "shard.safetensors")
+    save_file(checkpoint, path)
+    gates = _load_router_weights([path], layout)
     weights = safetensors_weights_iterator(
-        [str(path)], False, local_expert_ids=plan.local_expert_ids({0})
+        [path], False, local_expert_ids=plan.local_expert_ids(0)
     )
     mapper = KimiK3ForConditionalGeneration.hf_to_vllm_mapper
     loaded = dict(plan.permute_moe_weights(mapper.apply(weights)))
-    for layer, n2o in orders.items():
+    for layer, ids in orders.items():
+        n2o = torch.from_numpy(ids)
         prefix = prefixes[0].format(layer)
         np.testing.assert_array_equal(gates[layer].flatten(), np.arange(3))
         assert torch.equal(loaded[f"{prefix}.gate.weight"].flatten(), n2o)
@@ -270,13 +301,24 @@ def test_covariance_requires_compatible_ep():
         )
 
 
+@pytest.mark.parametrize("load_format", ["dummy", "tensorizer"])
+def test_covariance_rejects_unsupported_loader(load_format):
+    from vllm.config import LoadConfig
+
+    pc = ParallelConfig(
+        tensor_parallel_size=2,
+        enable_expert_parallel=True,
+        distributed_executor_backend="mp",
+        eplb_config=EPLBConfig(initial_placement="covariance"),
+    )
+    with pytest.raises(ValueError, match="requires a safetensors checkpoint"):
+        VllmConfig(parallel_config=pc, load_config=LoadConfig(load_format=load_format))
+
+
 def test_single_rank_skips_dispersion():
     pc = ParallelConfig(
         enable_expert_parallel=True,
         eplb_config=EPLBConfig(initial_placement="covariance"),
     )
     cfg = VllmConfig(parallel_config=pc)
-    plan = resolve_ep_weight_permutations(
-        torch.nn.Module(), cfg, model_config=cfg.model_config
-    )
-    assert plan is None
+    assert get_expert_layout(torch.nn.Module(), cfg) is None

@@ -297,7 +297,7 @@ def main(argv: list[str] | None = None) -> None:
         f"--draft-mode {args.draft_mode}"
     )
     np.savez(args.out, note=np.str_(note), **plan)
-    loaded = InitialPlacement(args.out)
+    loaded = InitialPlacement.from_file(args.out)
     for i, row in loaded.layers.items():
         loaded.row(i, TARGET_EXPERTS, len(row), RANKS)
     for i, row in zip(plan.get("draft_layer_ids", ()), plan.get("draft_phys2log", ())):
