@@ -507,7 +507,7 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue(full_block_size):
     assert manager.get_blocks("0").get_block_ids()[1][1] == partial_mamba_block_id
 
     req0.num_computed_tokens = 6
-    manager.cache_snapshots(req0)
+    manager.cache_blocks(req0)
     cache = manager.coordinator.snapshot_cache
     node = cache.nodes[partial_mamba_hash]
     req0.append_output_token_ids([3])
@@ -641,7 +641,7 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
 
     manager.block_pool.free_blocks(retained)
     request.num_computed_tokens = request.num_tokens
-    manager.cache_snapshots(request)
+    manager.cache_blocks(request)
     assert checkpoint_block.cache_ref_cnt == 1
     manager.free(request)
     manager.new_step_starts()
@@ -1926,8 +1926,8 @@ def test_hybrid_partial_hash_truncates_full_attention_hit_length(enable_snapshot
     if enable_snapshot_cache:
         # Block hashes alone do not make a resumable snapshot.
         assert manager.get_computed_blocks(req)[1:] == (0, 10)
-        req.num_computed_tokens = 10
-        manager.cache_snapshots(req)
+        assert manager.allocate_slots(req, 6, delay_cache_blocks=True)
+        manager.cache_blocks(req, 6)
     manager.take_events()
     req.kv_cache_report_mode = "full"
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req)
@@ -3230,7 +3230,7 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         request2.append_output_token_ids([tokens[pos]])
         assert manager.allocate_slots(request2, 1) is not None
         request2.num_computed_tokens = pos + 1
-        manager.cache_snapshots(request2)
+        manager.cache_blocks(request2)
         manager.new_step_starts()
 
     manager.free(request2)

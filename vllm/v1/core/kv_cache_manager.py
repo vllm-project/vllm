@@ -208,6 +208,7 @@ class KVCacheManager:
             index_snapshots=True,
             enable_snapshot_cache=enable_snapshot_cache,
         )
+        self.uses_snapshots = bool(self.coordinator.snapshot_cache.block_sizes)
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
         # junction costs a forward pass and displaces the block-boundary stop.
@@ -1008,30 +1009,25 @@ class KVCacheManager:
 
         return cached_tokens or 0
 
-    def cache_snapshots(
-        self, request: Request, completed_before: int = 0, num_hashes_before: int = 0
+    def cache_blocks(
+        self, request: Request, num_computed_tokens: int | None = None
     ) -> None:
-        """Index newly completed boundaries after applying the model output."""
-        # Scheduling indexed the prompt only up to the last known hash.
-        start = min(
-            max(request.num_prompt_tokens, completed_before),
-            num_hashes_before * self.hash_block_size,
-        )
-        self.coordinator.cache_snapshots(request, start)
-
-    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         """Cache the blocks for the request, if enabled.
 
         Args:
             request: The request to cache the blocks.
             num_computed_tokens: The number of computed tokens, including tokens
-                that are already cached and tokens to be cached.
+                that are already cached and tokens to be cached. Defaults to the
+                completed prefix, excluding any steps still in flight.
 
         """
-        if self.enable_caching:
-            self.coordinator.cache_blocks(request, num_computed_tokens)
-            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                self.coordinator.cache_snapshots(request)
+        if not self.enable_caching:
+            return
+        if num_computed_tokens is None:
+            num_computed_tokens = (
+                request.num_computed_tokens - request.num_in_flight_tokens
+            )
+        self.coordinator.cache_blocks(request, num_computed_tokens)
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]

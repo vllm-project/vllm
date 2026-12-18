@@ -150,6 +150,7 @@ class KVCacheCoordinator:
         self.retention_interval = retention
 
         self.snapshot_cache = SnapshotCache(hash_block_size)
+        self.num_snapshot_tokens: dict[str, int] = {}
         if enable_snapshot_cache:
             pool_cls = partial(SnapshotBlockPool, snapshot_cache=self.snapshot_cache)
         else:
@@ -400,6 +401,9 @@ class KVCacheCoordinator:
             assert all(len(blocks) == 0 for blocks in new_computed_blocks)
             return
 
+        if self.snapshot_cache.block_sizes:
+            self.num_snapshot_tokens[request_id] = num_local_computed_tokens
+
         # Two-phase allocation (issue #33775): first touch every group's local
         # cache-hit blocks, then allocate external blocks for every group. This
         # ensures an earlier group's external `get_new_blocks` cannot evict a
@@ -504,39 +508,28 @@ class KVCacheCoordinator:
                 replay_boundaries=boundaries,
             )
 
-        if start is not None and start < request.num_prompt_tokens:
-            self.cache_snapshots(
-                request, start, min(num_cacheable_tokens, request.num_prompt_tokens)
-            )
-
-    def cache_snapshots(
-        self, request: Request, start: int = 0, prompt_end: int | None = None
-    ) -> None:
-        """Index scheduled prompt blocks and completed decode states."""
         if not self.snapshot_cache.block_sizes:
             return
-        completed = (
-            request.num_computed_tokens - request.num_in_flight_tokens
-            if prompt_end is None
-            else prompt_end
-        )
         step = self._cache_hit_alignment_tokens
-        end = min(completed, len(request.block_hashes) * self.hash_block_size)
+        end = min(
+            num_cacheable_tokens, len(request.block_hashes) * self.hash_block_size
+        )
         interval = self.retention_interval
-        # Refresh the shared prefix while it is in use. Otherwise refresh
-        # the prompt boundary at which an identical request could resume.
-        if prompt_end is None and interval is not None:
-            pos = round_down(request.shared_prefix_boundary, step)
-            if not pos:
-                pos = get_reusable_prefix_length(
-                    request.num_prompt_tokens,
-                    self.block_pool.num_hash_lookahead_tokens,
-                    step,
-                )
-            if 0 < pos <= end:
-                self.snapshot_cache.touch(
-                    request.block_hashes[pos // self.hash_block_size - 1]
-                )
+        if start is not None:
+            # Same-step prompt hits are optimistic. Only completed output
+            # advances the cursor, in case a duplicate was invalidated meanwhile.
+            end = min(end, request.num_prompt_tokens)
+        else:
+            start = self.num_snapshot_tokens.get(request.request_id, 0)
+            self.num_snapshot_tokens[request.request_id] = end
+            if interval is not None:
+                # Refresh the shared prefix or the resend boundary while in use.
+                pos = round_down(request.shared_prefix_boundary, step)
+                pos = pos or round_down(boundaries[0], step)
+                if 0 < pos <= end:
+                    self.snapshot_cache.touch(
+                        request.block_hashes[pos // self.hash_block_size - 1]
+                    )
 
         first = round_down(start, step) + step
         if first > end:
@@ -549,7 +542,6 @@ class KVCacheCoordinator:
 
         # The sparse mask retains replay positions and optional periodic windows.
         if first <= request.num_prompt_tokens or interval:
-            boundaries = self.get_replay_boundaries(request)
             positions = {round_down(n, step) for n in boundaries}
             if self.enable_partial_hash_hits:
                 # A prefill chunk can leave a full block before a partial snapshot.
@@ -694,6 +686,7 @@ class KVCacheCoordinator:
         return True
 
     def _cache_prefix_on_free(self, request: Request) -> None:
+        self.num_snapshot_tokens.pop(request.request_id, None)
         if not self.block_pool.enable_caching:
             return
         if self.retention_interval is None and not self.snapshot_cache.nodes:
@@ -932,6 +925,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
     full attention or all attention layers use sliding window attention.
     """
 
+    # Deprecated override. Snapshots use the base implementation.
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
@@ -943,7 +937,6 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
                 block_hashes, max_cache_hit_length, num_request_tokens
             )
 
-        # Deprecated block prefix cache lookup.
         hit_blocks, hit_length = self.single_type_managers[0].find_longest_cache_hit(
             block_hashes=block_hashes,
             max_length=max_cache_hit_length,
@@ -1025,6 +1018,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 hit_lengths[gid] = hit
         return tuple(blocks), tuple(hit_lengths)
 
+    # Deprecated override. Snapshots use the base implementation.
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
@@ -1056,7 +1050,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 block_hashes, max_cache_hit_length, num_request_tokens
             )
 
-        # Deprecated block prefix cache lookup.
         num_groups = len(self.kv_cache_config.kv_cache_groups)
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1

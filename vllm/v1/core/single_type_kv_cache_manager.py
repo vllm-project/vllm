@@ -836,7 +836,7 @@ class SingleTypeKVCacheManager(ABC):
         return None
 
     def reset_prefix_cache(self) -> None:
-        """Reset any per-manager prefix-cache metadata."""
+        """Deprecated. Reset the block cache's per-manager metadata."""
         return None
 
     @classmethod
@@ -957,6 +957,7 @@ class SingleTypeKVCacheManager(ABC):
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1303,6 +1304,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
     def new_step_starts(self) -> None:
         self.cached_block_ids_this_step.clear()
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1724,6 +1726,7 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1894,6 +1897,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     ) -> None:
         self._claim_ring_block(request_id, record_for_zeroing)
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1978,6 +1982,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         )
         self.attention_chunk_size = self.manager_config.params.attention_chunk_size
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -2239,7 +2244,7 @@ class MambaManager(SingleTypeKVCacheManager):
         self.has_prefill_checkpoint_blocks = (
             self.enable_caching and params.num_prefill_checkpoint_blocks > 0
         )
-        # The block cache keeps the last decode state until the request is freed.
+        # The deprecated block cache holds the last decode state until release.
         self.keep_decode_resume_state = (
             self.block_pool.use_legacy_cache
             and self.enable_caching
@@ -2260,8 +2265,8 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
 
             if self.block_pool.use_legacy_cache:
-                # Mapping from request ID to the index of the block
-                # allocated in the previous step
+                # Deprecated block cache state. Track the previous step's
+                # block index and the decode state held for each request.
                 self.last_state_block_idx: dict[str, int] = {}
                 self._decode_resume_blocks: dict[str, int] = {}
                 # Tracks Mamba tip chains (None = root tip, BlockHash = t-1
@@ -2270,6 +2275,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 self._tips: dict[BlockHash, BlockHash | None] = {}
                 self._req_hit: dict[str, BlockHash] = {}
 
+    # Deprecated override. Snapshots use the base implementation.
     def add_local_computed_blocks(
         self,
         request_id: str,
@@ -2293,6 +2299,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 new_computed_blocks[-1].block_hash
             )
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -2437,6 +2444,7 @@ class MambaManager(SingleTypeKVCacheManager):
             else last_block
         )
 
+    # Deprecated override. Snapshots use the base implementation.
     def remove_skipped_blocks(
         self,
         request_id: str,
@@ -2975,8 +2983,8 @@ class MambaManager(SingleTypeKVCacheManager):
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
     ) -> int | None:
-        """Index of the state block at the latest common boundary past the
-        prompt, or `None` if there is none."""
+        """Deprecated. Return the state block index at the latest common
+        boundary past the prompt, or `None` if there is none."""
         boundary = round_down(processed_tokens, self.scheduler_block_size)
         idx = boundary // self.block_size - 1
         if idx < num_prompt_tokens // self.block_size:
@@ -2989,8 +2997,7 @@ class MambaManager(SingleTypeKVCacheManager):
         return idx
 
     def cache_blocks_on_free(self, request: Request) -> None:
-        """Cache the held latest decode-crossed boundary state and deprioritize
-        superseded states."""
+        """Deprecated. Cache the last decode state and deprioritize older ones."""
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(
@@ -3032,6 +3039,7 @@ class MambaManager(SingleTypeKVCacheManager):
             )
 
     def _deprioritize_superseded_state(self, request: Request) -> None:
+        """Deprecated. Move superseded Mamba states forward in the block queue."""
         hit_hash = self._req_hit.pop(request.request_id, None)
         tip = self._req_tip.pop(request.request_id, None)
         if request.status not in (
@@ -3085,6 +3093,7 @@ class MambaManager(SingleTypeKVCacheManager):
             }
 
     def reset_prefix_cache(self) -> None:
+        """Deprecated. Clear the block cache's Mamba tip history."""
         if self.prefix_caching:
             self._tips.clear()
             self._req_hit.clear()
@@ -3211,6 +3220,7 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         # requests, so this method is not relevant.
         raise ValueError("Should not be called as prefix caching is disabled.")
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -3432,6 +3442,7 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
     ) -> None:
         return None
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,

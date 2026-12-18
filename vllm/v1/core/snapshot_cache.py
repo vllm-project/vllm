@@ -225,7 +225,7 @@ class SnapshotCache:
         assert not src_block.cache_ref_cnt
 
     def _iter_released_blocks(
-        self, node: SnapshotNode, child: SnapshotNode | None
+        self, node: SnapshotNode, child: SnapshotNode | None = None
     ) -> Iterator[KVCacheBlock]:
         """Yield references the child does not inherit."""
         if child is None:
@@ -241,40 +241,38 @@ class SnapshotCache:
             for i in range(end, len(blocks)):
                 yield blocks[i]
 
-    def _iter_queued_blocks(self, limit: int) -> Iterator[KVCacheBlock]:
-        # A parent and child can appear in either order.
+    def _preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         tail_first = self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST
+        # A parent can release its shared history once both it and its child
+        # have come up for eviction, in either order.
         pending_parents: set[BlockHash] = set()
         for key in islice(chain(self._evict_first, self.lru), limit):
             node = self.nodes[key]
-            if len(node.children) > 1:
-                # Shared history may survive several evictions.
-                continue
-            if node.children and key not in pending_parents:
+            if len(node.children) == 1 and key not in pending_parents:
+                # Parent first. The child still needs part of its history.
                 pending_parents.add(key)
                 (child,) = node.children
                 yield from self._iter_released_blocks(node, self.nodes[child])
                 continue
 
-            # A leaf can release history inherited from earlier victims.
-            # In tail-first order its parent becomes the next victim.
-            yield from chain.from_iterable(node.blocks)
-            while node.parent is not None:
-                if not tail_first and node.parent not in pending_parents:
-                    # When this parent comes up, its child is already gone.
-                    pending_parents.add(node.parent)
+            # Walk back from the leaf until a branch or a parent still queued.
+            # Tail-first eviction puts each newly exposed parent at the front.
+            while len(node.children) <= 1:
+                yield from self._iter_released_blocks(node)
+                parent = node.parent
+                if parent is None:
                     break
-                node = self.nodes[node.parent]
-                if len(node.children) > 1:
+                if not tail_first and parent not in pending_parents:
+                    pending_parents.add(parent)
                     break
-                yield from chain.from_iterable(node.blocks)
+                node = self.nodes[parent]
 
     def iter_best_effort_eviction_candidates(
         self, max_snapshots: int, max_blocks: int
     ) -> Iterator[KVCacheBlock]:
         """Preview idle blocks for lazy offloading. Consume before mutation."""
         # Bound both the queue walk and the work on long prefixes.
-        blocks = self._iter_queued_blocks(max_snapshots)
+        blocks = self._preview_evictions(max_snapshots)
         seen: set[int] = set()
         for block in islice(blocks, max_blocks):
             if not block.ref_cnt and block.block_id not in seen:

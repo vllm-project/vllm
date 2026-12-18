@@ -3344,7 +3344,7 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit(enable_snapshot_cache
 
     # Step 3: once the duplicate has been computed, it is safe to hit.
     skip_read.num_computed_tokens = len(prompt)
-    manager.cache_snapshots(skip_read)
+    manager.cache_blocks(skip_read)
     manager.new_step_starts()
     blocks, num_computed, _ = manager.get_computed_blocks(deferred)
     assert num_computed == 3 * block_size
@@ -7026,7 +7026,7 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(
         blocks = manager.allocate_slots(req0, 1, num_lookahead_tokens=lookahead)
         assert blocks is not None
         req0.num_computed_tokens += 1
-        manager.cache_snapshots(req0)
+        manager.cache_blocks(req0)
 
     pool = manager.block_pool
 
@@ -7108,7 +7108,7 @@ def test_mamba_decode_retains_only_latest_common_boundary(
         req0.append_output_token_ids(token)
         assert manager.allocate_slots(req0, 1, num_lookahead_tokens=lookahead)
         req0.num_computed_tokens += 1
-        manager.cache_snapshots(req0)
+        manager.cache_blocks(req0)
         held = manager.get_blocks(req0.request_id).blocks[1]
         peak = max(peak, sum(not block.is_null for block in held))
         assert peak <= 3 + lookahead
@@ -7668,7 +7668,7 @@ def _run_finished_request(
         assert manager.allocate_slots(request, end - num_computed, *prefix_hit)
         prefix_hit = ()
         request.num_computed_tokens = num_computed = end
-        manager.cache_snapshots(request)
+        manager.cache_blocks(request)
     request.status = status
     manager.free(request)
     return hit
@@ -8239,7 +8239,7 @@ def test_live_common_prefix_requires_entire_window():
     assert manager.get_computed_blocks(probe)[1] == 64
     for _ in range(2):
         request.num_in_flight_tokens -= 32
-        manager.cache_snapshots(request)
+        manager.cache_blocks(request)
 
     blocks, hit, shared = manager.get_computed_blocks(probe)
     assert (hit, shared) == (64, 0)
@@ -8388,7 +8388,7 @@ def test_sparse_decode_tail_eviction(reuse, policy):
         manager.new_step_starts()
         assert manager.allocate_slots(rollout_a, 1)
         rollout_a.num_computed_tokens += 1
-        manager.cache_snapshots(rollout_a)
+        manager.cache_blocks(rollout_a)
     rollout_a.status = RequestStatus.FINISHED_STOPPED
     manager.free(rollout_a)
 
@@ -8535,7 +8535,7 @@ def test_deferred_free_only_caches_completed_window(computed, expected):
     assert manager.allocate_slots(request, 17)
     request.num_computed_tokens = 17
     for token in range(17, computed):
-        manager.cache_snapshots(request)
+        manager.cache_blocks(request)
         request.append_output_token_ids(token)
         assert manager.allocate_slots(request, 1)
         request.num_computed_tokens += 1

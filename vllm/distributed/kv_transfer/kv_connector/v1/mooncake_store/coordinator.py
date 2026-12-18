@@ -308,7 +308,7 @@ class MooncakeStoreCoordinator:
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-        """Converge registered managers' hits as in HybridKVCacheCoordinator."""
+        """Deprecated. Reconcile per-manager hits for the block prefix cache."""
         alignment_tokens = (
             self.hash_block_size
             if self.enable_partial_hash_hits

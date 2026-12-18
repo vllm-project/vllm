@@ -2740,8 +2740,6 @@ class Scheduler(SchedulerInterface):
             request = self.requests.get(req_id)
             output_is_stale = False
             if request is not None:
-                completed = request.num_computed_tokens - request.num_in_flight_tokens
-                num_hashes = len(request.block_hashes)
                 request.num_in_flight_tokens -= num_tokens_scheduled
                 # Drain any stale share (see _preempt_request) in lockstep.
                 if request.num_stale_output_tokens > 0:
@@ -2831,29 +2829,21 @@ class Scheduler(SchedulerInterface):
             status_before_stop = request.status
 
             # Check for stop and update request status.
+            cache_blocks = self.kv_cache_manager.uses_snapshots
             if new_token_ids:
-                has_output_placeholders = request.num_output_placeholders > 0
+                cache_blocks = (
+                    cache_blocks
+                    or request.num_output_placeholders > 0
+                    or self.num_spec_tokens > 0
+                    or (
+                        self.has_mamba_layers
+                        and not self.scheduler_config.async_scheduling
+                        and self.cache_config.enable_prefix_caching
+                    )
+                )
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
                 )
-                if (
-                    not output_is_stale
-                    and status_before_stop == RequestStatus.RUNNING
-                    and (
-                        has_output_placeholders
-                        or self.num_spec_tokens > 0
-                        or (
-                            self.has_mamba_layers
-                            and not self.scheduler_config.async_scheduling
-                            and self.cache_config.enable_prefix_caching
-                        )
-                    )
-                ):
-                    # Publish finalized states before retirement or completion.
-                    self.kv_cache_manager.cache_blocks(
-                        request,
-                        request.num_computed_tokens - request.num_in_flight_tokens,
-                    )
             elif request.pooling_params and pooler_output is not None:
                 # Pooling stops as soon as there is output.
                 request.status = RequestStatus.FINISHED_STOPPED
@@ -2870,8 +2860,13 @@ class Scheduler(SchedulerInterface):
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
 
-            if not output_is_stale and status_before_stop == RequestStatus.RUNNING:
-                self.kv_cache_manager.cache_snapshots(request, completed, num_hashes)
+            if (
+                cache_blocks
+                and not output_is_stale
+                and status_before_stop == RequestStatus.RUNNING
+            ):
+                # Publish finalized states before retirement or completion.
+                self.kv_cache_manager.cache_blocks(request)
 
             if new_token_ids and not self.structured_output_manager.accept_tokens(
                 request, new_token_ids
