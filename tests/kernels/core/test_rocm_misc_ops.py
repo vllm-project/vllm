@@ -174,6 +174,26 @@ def test_rocm_aiter_ops_is_aiter_found():
     assert is_aiter_found() == IS_AITER_FOUND
 
 
+@pytest.mark.parametrize(
+    "cdna_version,rdna,supported,enabled",
+    [(3, False, True, True), (2, False, False, False), (0, True, True, False)],
+)
+def test_aiter_support_on_cdna_and_rdna(
+    monkeypatch, cdna_version, rdna, supported, enabled
+):
+    """RDNA has no aiter CK build, so it must not pass the `is_enabled()` gates."""
+    import vllm._aiter_ops as aiter_ops
+    from vllm.platforms import rocm
+
+    monkeypatch.setattr(aiter_ops, "IS_AITER_FOUND", True)
+    monkeypatch.setattr(rocm, "get_cdna_version", lambda: cdna_version)
+    monkeypatch.setattr(rocm, "on_rdna", lambda: rdna)
+    monkeypatch.setattr(aiter_ops.rocm_aiter_ops, "_AITER_ENABLED", True)
+
+    assert aiter_ops.is_aiter_found_and_supported() is supported
+    assert bool(aiter_ops.rocm_aiter_ops.is_enabled()) is enabled
+
+
 def test_rocm_aiter_ops_refresh_env_variables_doesnt_crash():
     """refresh_env_variables works without crashing.
 
