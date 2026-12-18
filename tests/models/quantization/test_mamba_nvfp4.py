@@ -13,6 +13,7 @@ from transformers import NemotronHConfig
 
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
+from vllm.lora.request import LoRARequest
 from vllm.platforms import current_platform
 from vllm.transformers_utils.repo_utils import hf_fs
 
@@ -132,9 +133,17 @@ def mamba_nvfp4_checkpoint(tmp_path):
     not current_platform.is_device_capability_family(120),
     reason="Mamba's configured-B12x override requires SM120/SM121",
 )
-@pytest.mark.parametrize("prompt_tokens", [79, 111])
+@pytest.mark.parametrize(
+    "prompt_tokens,enable_lora", [(79, False), (111, False), (79, True)]
+)
 def test_mamba_nvfp4_loaded_generation(
-    vllm_runner, mamba_nvfp4_checkpoint, monkeypatch, enable_pickle, prompt_tokens
+    vllm_runner,
+    mamba_nvfp4_checkpoint,
+    tmp_path,
+    monkeypatch,
+    enable_pickle,
+    prompt_tokens,
+    enable_lora,
 ):
     """Load/pack, run a ragged prefill, then two recurrent decode steps."""
     capability = current_platform.get_device_capability()
@@ -142,6 +151,42 @@ def test_mamba_nvfp4_loaded_generation(
         "Run this regression in the DGX Spark Mamba Marlin CI step"
     )
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    lora_request = None
+    if enable_lora:
+        adapter = tmp_path / "adapter"
+        adapter.mkdir()
+        (adapter / "adapter_config.json").write_text(
+            json.dumps(
+                {
+                    "base_model_name_or_path": str(mamba_nvfp4_checkpoint),
+                    "peft_type": "LORA",
+                    "task_type": "CAUSAL_LM",
+                    "inference_mode": True,
+                    "r": 8,
+                    "lora_alpha": 8,
+                    "lora_dropout": 0.0,
+                    "bias": "none",
+                    "target_modules": ["in_proj", "out_proj"],
+                }
+            )
+        )
+        generator = torch.Generator().manual_seed(17)
+        weights = {}
+        for name, size_in, size_out in (
+            ("in_proj", 4096, 18560),
+            ("out_proj", 8192, 4096),
+        ):
+            prefix = f"base_model.model.backbone.layers.0.mixer.{name}"
+            weights[f"{prefix}.lora_A.weight"] = (
+                torch.randn(8, size_in, generator=generator, dtype=torch.bfloat16)
+                * 0.01
+            )
+            weights[f"{prefix}.lora_B.weight"] = (
+                torch.randn(size_out, 8, generator=generator, dtype=torch.bfloat16)
+                * 0.01
+            )
+        save_file(weights, adapter / "adapter_model.safetensors")
+        lora_request = LoRARequest("mamba-rank8", 1, str(adapter))
     outputs = []
     for disable_marlin in (False, True):
         if disable_marlin:
@@ -150,7 +195,10 @@ def test_mamba_nvfp4_loaded_generation(
             monkeypatch.delenv("VLLM_DISABLED_KERNELS", raising=False)
 
         def check_model(
-            worker, disable_marlin=disable_marlin, expected_prefill=prompt_tokens
+            worker,
+            disable_marlin=disable_marlin,
+            expected_prefill=prompt_tokens,
+            enable_lora=enable_lora,
         ):
             from vllm.model_executor.kernels.linear.nvfp4.b12x import (
                 B12xNvFp4W4A16LinearKernel,
@@ -169,13 +217,20 @@ def test_mamba_nvfp4_loaded_generation(
                 else MarlinNvFp4LinearKernel
             )
             for projection in (mixer.in_proj, mixer.out_proj):
-                assert type(projection.quant_method.kernel) is expected, (
+                if enable_lora:
+                    from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+
+                    assert isinstance(projection, BaseLinearLayerWithLoRA)
+                    base_projection = projection.base_layer
+                else:
+                    base_projection = projection
+                assert type(base_projection.quant_method.kernel) is expected, (
                     f"Expected {expected.__name__}, got "
-                    f"{type(projection.quant_method.kernel).__name__}"
+                    f"{type(base_projection.quant_method.kernel).__name__}"
                 )
                 # Marlin repacks to int32; B12x retains the serialized uint8
                 # tensor and builds its own packed-weight object.
-                assert projection.weight.dtype == (
+                assert base_projection.weight.dtype == (
                     torch.uint8 if disable_marlin else torch.int32
                 )
                 rows: list[int] = []
@@ -204,18 +259,31 @@ def test_mamba_nvfp4_loaded_generation(
             max_model_len=384,
             max_num_seqs=1,
             gpu_memory_utilization=0.1,
+            enable_lora=enable_lora,
+            max_loras=1,
+            max_lora_rank=8,
+            lora_target_modules=["in_proj", "out_proj"] if enable_lora else None,
         ) as runner:
             runner.collective_rpc(check_model)
-            result = runner.generate_w_logprobs(
-                [[1] + [3 + index % 253 for index in range(prompt_tokens - 1)]],
-                SamplingParams(
-                    temperature=0,
-                    max_tokens=3,
-                    ignore_eos=True,
-                    logprobs=5,
-                    detokenize=False,
-                ),
+            prompt = [[1] + [3 + index % 253 for index in range(prompt_tokens - 1)]]
+            sampling = SamplingParams(
+                temperature=0,
+                max_tokens=3,
+                ignore_eos=True,
+                logprobs=5,
+                detokenize=False,
             )
+            if enable_lora:
+                baseline = runner.generate_w_logprobs(prompt, sampling)
+            result = runner.generate_w_logprobs(
+                prompt,
+                sampling,
+                lora_request=lora_request,
+            )
+            if enable_lora:
+                assert {
+                    token: value.logprob for token, value in baseline[0][2][0].items()
+                } != {token: value.logprob for token, value in result[0][2][0].items()}
             assert len(result) == 1 and len(result[0][0]) == 3
             assert result[0][2] is not None and len(result[0][2]) == 3
             assert all(

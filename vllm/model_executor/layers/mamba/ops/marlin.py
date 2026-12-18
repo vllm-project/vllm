@@ -24,7 +24,6 @@ def select_mamba_marlin_kernels(layer, config) -> None:
     if (
         not current_platform.is_cuda()
         or envs.VLLM_BATCH_INVARIANT
-        or config.lora_config is not None
         or layer.tp_size != 1
     ):
         return

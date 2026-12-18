@@ -69,9 +69,10 @@ module prefix and decoder layer indices before constructing quantized layers.
     with BF16 activations. Other selected backends, including Humming,
     are preserved; attention and MoE keep their configured backends. This
     choice applies to both prefill and decode and uses one Marlin weight
-    representation. LoRA, batch-invariant mode and listing
-    `MarlinNvFp4LinearKernel` in
-    `VLLM_DISABLED_KERNELS` retain their existing selection.
+    representation. LoRA keeps its normal low-rank correction around the
+    Marlin base projections. Batch-invariant mode and listing
+    `MarlinNvFp4LinearKernel` in `VLLM_DISABLED_KERNELS` retain their existing
+    selection.
 
     On SM121 (GB10), Marlin also uses tuned prefill and decode launch
     profiles, sized by the device's SM count, for GEMMs with N=18560/K=4096,

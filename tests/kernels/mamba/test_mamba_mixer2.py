@@ -16,12 +16,13 @@ from vllm.utils.system_utils import update_environment_variables
 from vllm.utils.torch_utils import set_random_seed
 
 
+@pytest.mark.parametrize("enable_lora", [False, True])
 @pytest.mark.parametrize(
     "linear_backend,disable_marlin",
     [("b12x", False), ("b12x", True), ("humming", False)],
 )
 def test_mamba_nvfp4_backend_selection(
-    tmp_path, dist_init, monkeypatch, linear_backend, disable_marlin
+    tmp_path, dist_init, monkeypatch, linear_backend, disable_marlin, enable_lora
 ):
     """Mamba changes its projection backends without changing unrelated linears."""
     from transformers import NemotronHConfig
@@ -29,6 +30,7 @@ def test_mamba_nvfp4_backend_selection(
     from vllm.config import (
         CacheConfig,
         KernelConfig,
+        LoRAConfig,
         ModelConfig,
         SchedulerConfig,
         VllmConfig,
@@ -79,6 +81,7 @@ def test_mamba_nvfp4_backend_selection(
     config = VllmConfig(
         model_config=model,
         cache_config=cache,
+        lora_config=LoRAConfig(max_loras=1, max_lora_rank=8) if enable_lora else None,
         scheduler_config=SchedulerConfig(
             max_num_seqs=1, max_model_len=1024, is_encoder_decoder=False
         ),
