@@ -9,8 +9,11 @@
   size), never on line count: kernels in an include-only header, one thin `.cu`
   per variant, and an entry-point unit that only declares and dispatches, so
   every entry it declares is defined in a variant unit. Keep `<torch/all.h>` out
-  of kernel headers. Copy an existing split in `csrc/` and its CMake wiring,
-  including the arch-gated source list of the file it came from.
+  of kernel headers. Preserve the original architecture gates when splitting.
+- **Register new architecture-gated CUDA kernels with `optional_cuda_sources`.**
+  Check the kernel's instructions and fallback paths before reusing a shared
+  architecture list. Check the selected images and binding
+  defines for a supported target, an unrelated target and a mixed release build.
 - **Never vary a shared function body with a per-unit `#define`.** Identical
   symbol names with different bodies are an ODR violation, and the linker keeps
   one copy, so the other variants silently run the wrong code or fail: give each
