@@ -1077,6 +1077,9 @@ def test_nemotron_vl_eonly_cudagraph_outputs(vllm_runner, image_assets, monkeypa
         max_dynamic_patch=12,
         dynamic_image_size=True,
         use_thumbnail=True,
+        # The input norm takes raw 8-bit pixels.
+        do_rescale=False,
+        do_normalize=False,
     )
     first, second = [asset.pil_image for asset in image_assets]
     batches = [
@@ -1233,8 +1236,13 @@ def _check_dots_ocr_replay_and_threshold(worker, grids, hits, misses):
     with torch.inference_mode():
         num_patches = sum(t * h * w for t, h, w in grids)
         kwargs = {
-            "pixel_values": torch.randn(
-                num_patches, patch_dim, device=runner.device, dtype=torch.bfloat16
+            # The input norm takes raw 8-bit pixels.
+            "pixel_values": torch.randint(
+                0,
+                256,
+                (num_patches, patch_dim),
+                device=runner.device,
+                dtype=torch.uint8,
             ),
             "image_grid_thw": grids,
         }

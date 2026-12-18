@@ -549,13 +549,17 @@ class EncoderCudaGraphManager:
     ) -> bool:
         """Return True when any replay tensor does not fit its capture buffer.
 
-        Capture buffers have a fixed leading dimension. Copying a longer
-        replay tensor raises in the padded copy path; callers must fall
-        back to eager execution instead.
+        Capture buffers have a fixed leading dimension and dtype. Copying a
+        longer replay tensor raises in the padded copy path, and copying
+        floats into an integer buffer (e.g. `uint8` pixels) narrows them;
+        callers must fall back to eager execution instead.
         """
         for key, buf in input_buffers.items():
             src = replay_values.get(key)
-            if src is not None and src.ndim > 0 and src.shape[0] > buf.shape[0]:
+            if src is not None and (
+                (src.ndim > 0 and src.shape[0] > buf.shape[0])
+                or (src.is_floating_point() and not buf.is_floating_point())
+            ):
                 return True
         return False
 
@@ -597,7 +601,7 @@ class EncoderCudaGraphManager:
 
         Returns:
             Encoder outputs, or None if graph not captured or replay tensors
-            exceed the captured buffer capacity.
+            do not fit the captured buffers.
 
         """
         graph_set = self._get_graph_set(path)

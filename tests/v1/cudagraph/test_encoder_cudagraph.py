@@ -271,7 +271,7 @@ def test_item_multiple_budgets_fit_fixed_size_items():
 
 
 class TestReplayExceedsCapture:
-    """Replay tensors must fit the fixed capture-buffer leading dimension."""
+    """Replay tensors must fit the fixed capture-buffer leading dimension and dtype."""
 
     def test_fits_when_src_shorter_or_equal(self):
         input_buffers = {"cu_seqlens": torch.zeros(33, dtype=torch.int32)}
@@ -283,6 +283,13 @@ class TestReplayExceedsCapture:
     def test_exceeds_when_src_longer(self):
         input_buffers = {"cu_seqlens": torch.zeros(33, dtype=torch.int32)}
         replay_values = {"cu_seqlens": torch.arange(67, dtype=torch.int32)}
+        assert EncoderCudaGraphManager._replay_exceeds_capture(
+            input_buffers, replay_values
+        )
+
+    def test_exceeds_when_float_src_and_integer_buffer(self):
+        input_buffers = {"pixel_values": torch.zeros(8, 3, dtype=torch.uint8)}
+        replay_values = {"pixel_values": torch.full((4, 3), 127.5)}
         assert EncoderCudaGraphManager._replay_exceeds_capture(
             input_buffers, replay_values
         )
