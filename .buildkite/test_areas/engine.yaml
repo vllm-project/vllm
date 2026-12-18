@@ -235,6 +235,7 @@ steps:
   device: h100
   num_devices: 1
   key: replayssm-e2e
+  gpu_memory_gib: 26
   automatic_shard: true
   timeout_in_minutes: 90
   working_dir: "/vllm-workspace/"
@@ -302,6 +303,7 @@ steps:
   device: h100
   num_devices: 2
   key: replayssm-e2e-tp2
+  gpu_memory_gib: 24
   automatic_shard: true
   timeout_in_minutes: 30
   working_dir: "/vllm-workspace/"
@@ -358,6 +360,7 @@ steps:
   device: h100
   num_devices: 1
   key: replayssm-e2e-nightly-1gpu
+  gpu_memory_gib: 26
   optional: true
   automatic_shard: true
   timeout_in_minutes: 150
@@ -419,6 +422,7 @@ steps:
   device: h100
   num_devices: 2
   key: replayssm-e2e-nightly
+  gpu_memory_gib: 24
   optional: true
   automatic_shard: true
   timeout_in_minutes: 90
