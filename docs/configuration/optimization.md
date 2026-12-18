@@ -149,18 +149,20 @@ from vllm import LLM
 llm = LLM(model="meta-llama/Llama-3.3-70B-Instruct", tensor_parallel_size=4)
 ```
 
-For models that are too large to fit on a single GPU (like 70B parameter models), tensor parallelism is essential.
-
 ### Pipeline Parallelism (PP)
 
-Pipeline parallelism distributes model layers across multiple GPUs. Each GPU processes different parts of the model in sequence.
+Pipeline parallelism splits a model into stages, each responsible for a contiguous
+set of layers. Set `--pipeline-parallel-size` to the number of stages (default `1`).
+Check the PP column in [Supported Models](../models/supported_models.md) for your model.
 
-**When to use:**
+PP can improve throughput by running different batches on different stages
+at the same time. For a single request, each decode step must pass through all
+stages before the next token is available, so adding stages can increase
+inter-token latency.
 
-- When you've already maxed out efficient tensor parallelism but need to distribute the model further, or across nodes
-- For very deep and narrow models where layer distribution is more efficient than tensor sharding
-
-Pipeline parallelism can be combined with tensor parallelism for very large models:
+If a model exceeds the memory of one GPU, you can use PP alone or combine it
+with TP. In this example, each of the two stages uses four GPUs on a single
+eight-GPU node.
 
 ```python
 from vllm import LLM
@@ -172,6 +174,36 @@ llm = LLM(
     pipeline_parallel_size=2,
 )
 ```
+
+#### Balancing pipeline stages
+
+By default, vLLM divides the layers evenly. It assigns any remaining layers
+one per stage, starting at the second-to-last stage and working backward.
+For example, the default split for 22 layers across four stages is `5,6,6,5`.
+
+To override the split, set `VLLM_PP_LAYER_PARTITION` to a comma-separated list
+of nonnegative layer counts in pipeline order. Specify one count per stage.
+The counts must sum to the model's layer count. Use the same setting on all nodes.
+For example, if the last stage needs more memory for the LM head,
+`VLLM_PP_LAYER_PARTITION=5,6,7,4` moves one layer to the preceding stage.
+
+#### Sizing prefill chunks
+
+With [chunked prefill](#chunked-prefill), different stages can process successive
+chunks of a long prompt concurrently. When vLLM can split prompts freely, it
+recomputes a limit on prefill tokens at each step by dividing the remaining
+uncached prefill tokens across all requests by the number of stages and rounding up.
+`--pp-microbatch-min-tokens` (default `4096`) sets a lower bound on this limit.
+The available token budget or the remaining prompt can still yield a smaller chunk.
+
+For example, consider a single uncached prompt of 18,000 tokens, four stages,
+and 16,384 tokens available for prefill per step. The first chunk has 4,500 tokens
+(`18000 / 4`). At the next step, `13500 / 4 = 3375`, so the 4,096-token floor
+applies. The five chunks contain `4500, 4096, 4096, 4096, 1212` tokens.
+
+Lower the floor to allow smaller chunks and more overlap on light workloads.
+Set `--pp-microbatch-min-tokens 0` to disable the PP limit while keeping chunked
+prefill enabled. The same prompt then splits into `16384, 1616` tokens.
 
 ### Expert Parallelism (EP)
 

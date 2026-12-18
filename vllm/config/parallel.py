@@ -272,9 +272,9 @@ class ParallelConfig:
     """Configuration for the distributed execution."""
 
     pipeline_parallel_size: int = Field(default=1, ge=1)
-    """Number of pipeline parallel groups."""
+    """Number of pipeline stages per model replica. Set to 1 to disable PP."""
     tensor_parallel_size: int = Field(default=1, ge=1)
-    """Number of tensor parallel groups."""
+    """Number of ranks in each tensor parallel group."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count."""
@@ -479,12 +479,10 @@ class ParallelConfig:
         str | DistributedExecutorBackend | type[Executor] | None
     ) = None
     """
-    Backend to use for distributed model workers, either "ray" or "mp"
-    (multiprocessing). If the product of pipeline_parallel_size and tensor_parallel_size
-    is less than or equal to the number of GPUs available, "mp" will be used to
-    keep processing on a single host. Otherwise, an error will be raised. To use "mp"
-    you must also set nnodes, and to use "ray" you must manually set
-    distributed_executor_backend to "ray".
+    Backend for distributed model workers. Standalone multi-GPU CUDA launches
+    default to multiprocessing (`mp`) when the local GPUs can accommodate the
+    requested world size or `nnodes` is greater than 1. Otherwise, set `nnodes`
+    for multi-node multiprocessing or select `ray` to use a Ray cluster.
 
     Note:
         [TPU](https://docs.vllm.ai/projects/tpu/en/latest/) platform only supports Ray
