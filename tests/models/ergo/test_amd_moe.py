@@ -4,10 +4,12 @@
 the per-expert RMSNorm hook, score prompts like its BF16 Triton experts on the
 same expert weights."""
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import ray
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -20,7 +22,7 @@ from tests.models.ergo.test_mega_moe import (
     _spawned_multi_gpu_test,
     _write_checkpoint,
 )
-from tests.utils import multi_gpu_marks
+from tests.utils import multi_gpu_marks, multi_process_parallel
 from vllm.config.kernel import AmdKernelsConfig
 from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
@@ -279,6 +281,63 @@ def _greedy(request_outputs) -> tuple[list[list[int]], torch.Tensor]:
     outs = [o.outputs[0] for o in request_outputs]
     logprobs = [lp[t].logprob for o in outs for lp, t in zip(o.logprobs, o.token_ids)]
     return [list(o.token_ids) for o in outs], torch.tensor(logprobs)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _sp_reduce_scatter_fp32_rank(monkeypatch, tp_size, pp_size, rank, port) -> None:
+    from tests.utils import cuda_communicator, init_test_distributed_environment
+    from vllm.distributed import ensure_model_parallel_initialized, get_tp_group
+    from vllm.models.ergo.amd.ops.sequence_parallel import sp_reduce_scatter_fp32
+
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        m.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        device = torch.device("cuda", rank)
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        comm = cuda_communicator(get_tp_group())
+        aiter = os.environ["VLLM_ROCM_USE_AITER"] == "1"
+        assert comm.use_aiter_tp_all_gather == aiter
+        reduced: list[torch.dtype] = []
+        if aiter:
+            assert comm.aiter_ar_comm is not None
+            reduce_scatter = comm.aiter_ar_comm.custom_reduce_scatter
+
+            def spy(inp, *args, **kwargs):
+                reduced.append(inp.dtype)
+                return reduce_scatter(inp, *args, **kwargs)
+
+            m.setattr(comm.aiter_ar_comm, "custom_reduce_scatter", spy)
+
+        rows = 64 * tp_size
+        partials = [
+            1 + torch.rand(rows, 256, generator=torch.Generator().manual_seed(r))
+            for r in range(tp_size)
+        ]
+        partials = [p.bfloat16() for p in partials]
+        # Sums of up to 8 values in [1, 2) are exact in FP32, so FP32
+        # accumulation rounds once, to the BF16 nearest the exact sum.
+        expected = torch.stack(partials).double().sum(0).bfloat16()
+        expected = expected.chunk(tp_size)[rank].to(device)
+        out = sp_reduce_scatter_fp32(partials[rank].to(device))
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        # AITER reduced the BF16 partials themselves, not FP32 copies.
+        assert reduced == ([torch.bfloat16] if aiter else []), reduced
+
+
+@pytest.mark.parametrize("aiter", [False, True], ids=["fp32_copies", "aiter"])
+@pytest.mark.parametrize(
+    "tp_size", [pytest.param(n, marks=multi_gpu_marks(num_gpus=n)) for n in (2, 4, 8)]
+)
+def test_sp_reduce_scatter_fp32_rounds_once(monkeypatch, tp_size: int, aiter: bool):
+    """The sequence-parallel reduce-scatter sums the BF16 partials in FP32 and
+    rounds once, on AITER's reduce-scatter and on FP32 copies elsewhere. From 4
+    ranks up, rounding the running sum to BF16 at every hop misses on a large
+    share of these elements."""
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", str(int(aiter)))
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_CUSTOM_AR", "1")
+    multi_process_parallel(monkeypatch, tp_size, 1, _sp_reduce_scatter_fp32_rank)
 
 
 @pytest.mark.parametrize("num_rows", [64, 333])
