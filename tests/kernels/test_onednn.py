@@ -213,3 +213,22 @@ def test_onednn_gemm(
             use_stride=use_stride,
             dtype=dtype,
         )
+
+
+def test_onednn_arm_bf16_small_m_preserves_acl_merge():
+    if not ops._supports_onednn or not ops.is_onednn_acl_supported():
+        pytest.skip("requires ACL-backed oneDNN")
+
+    generator = torch.Generator().manual_seed(46)
+    weight = torch.randn((896, 4864), generator=generator, dtype=torch.bfloat16)
+    weight.mul_(4864**-0.5)
+    bias = torch.zeros(896, dtype=torch.bfloat16)
+
+    for weights in (weight, -weight):
+        handler = ops.create_onednn_mm(weights.t(), primitive_cache_size=2)
+        for m in (1, 4, 2, 3, 8, 1):
+            x = torch.randn((m, 4864), generator=generator, dtype=torch.bfloat16)
+            output = ops.onednn_mm(handler, x, None)
+            # A zero bias forces the stock ACL path for the same M.
+            expected = ops.onednn_mm(handler, x, bias)
+            assert torch.equal(output.view(torch.int16), expected.view(torch.int16))

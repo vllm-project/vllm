@@ -445,6 +445,10 @@ if (ENABLE_X86_ISA OR (ASIMD_FOUND AND NOT APPLE_SILICON_FOUND) OR POWER9_FOUND 
         PUBLIC ${oneDNN_BINARY_DIR}/include
         PRIVATE ${oneDNN_SOURCE_DIR}/src
     )
+    if (ASIMD_FOUND AND ARM_BF16_FOUND AND NOT APPLE_SILICON_FOUND)
+        target_include_directories(dnnl_ext PRIVATE
+            "$ENV{ACL_ROOT_DIR}" "$ENV{ACL_ROOT_DIR}/include")
+    endif()
     target_link_libraries(dnnl_ext dnnl torch)
     if (ENABLE_X86_ISA)
         target_compile_options(dnnl_ext PRIVATE ${CXX_COMPILE_FLAGS_AVX2} -fPIC)

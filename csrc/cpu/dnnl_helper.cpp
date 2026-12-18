@@ -7,6 +7,10 @@
 #include "cpu/utils.hpp"
 #include "cpu/dnnl_helper.h"
 
+#if defined(VLLM_USE_ACL) && defined(ARM_BF16_SUPPORT)
+  #include "cpu/micro_gemm/cpu_micro_gemm_acl_bf16.hpp"
+#endif
+
 static dnnl::engine& default_engine() {
   static dnnl::engine engine(dnnl::engine::kind::cpu, 0);
   return engine;
@@ -456,7 +460,8 @@ void MatMulPrimitiveHandler::execute(ExecArgs& args) {
     bias_storage->set_data_handle((void*)args.bias_ptr);
   }
 #endif
-  dnnl::matmul matmul = get_matmul_cache(args);
+  const auto plan = get_matmul_cache(args);
+  const auto& matmul = plan.primitive;
 
 // With ACL backend of oneDNN, the required memory format might change when the
 // source tensor dims change. This does not really happen in practice, so isn't
@@ -470,6 +475,14 @@ void MatMulPrimitiveHandler::execute(ExecArgs& args) {
     prepack_weight(memory_cache_[DNNL_ARG_WEIGHTS].get_data_handle(),
                    b_target_mem_desc_, new_expected_wei_desc);
   }
+  #ifdef ARM_BF16_SUPPORT
+  if (plan.k_block > 0) {
+    cpu_micro_gemm::acl_bf16_small_m(
+        args.a_ptr, memory_cache_[DNNL_ARG_WEIGHTS].get_data_handle(),
+        args.c_ptr, args.a_m_size, b_n_size_, b_k_size_, plan.k_block);
+    return;
+  }
+  #endif
 #endif
 
   auto&& [scratchpad_storage, scratchpad_mem_desc] = get_runtime_memory_ptr(3);
@@ -480,7 +493,7 @@ void MatMulPrimitiveHandler::execute(ExecArgs& args) {
   default_stream().wait();
 }
 
-dnnl::matmul MatMulPrimitiveHandler::get_matmul_cache(
+MatMulPrimitiveHandler::MatmulPlan MatMulPrimitiveHandler::get_matmul_cache(
     const MSizeCacheKey& key) {
   if (m_size_cache_.get() == nullptr) {
     ClassMatmulCacheKey class_key = {.b_n_size = b_n_size_,
@@ -494,7 +507,16 @@ dnnl::matmul MatMulPrimitiveHandler::get_matmul_cache(
     dnnl::matmul::primitive_desc desc = this->create_primitive_desc(key, false);
     auto manager = cpu_utils::ScratchPadManager::get_scratchpad_manager();
     manager->realloc(desc.scratchpad_desc().get_size());
-    return dnnl::matmul(desc);
+    MatmulPlan plan{dnnl::matmul(desc)};
+#if defined(VLLM_USE_ACL) && defined(ARM_BF16_SUPPORT)
+    if (!key.use_bias && key.a_m_stride == b_k_size_ &&
+        b_type_ == dnnl::memory::data_type::bf16 &&
+        c_type_ == dnnl::memory::data_type::bf16) {
+      plan.k_block = cpu_micro_gemm::acl_bf16_small_m_k_block(
+          desc, key.a_m_size, b_n_size_, b_k_size_);
+    }
+#endif
+    return plan;
   });
 }
 
