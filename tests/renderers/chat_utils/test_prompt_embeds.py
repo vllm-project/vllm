@@ -313,6 +313,12 @@ def test_null_tool_argument_embeds_are_ignored(
         calls = conversation[0]["tool_calls"]
         assert calls is not None
         assert calls[0]["function"]["arguments"] == {"a": "plain"}
+        assert "prompt_embeds" not in calls[0]["function"]
+        assert messages[0]["tool_calls"][0]["function"] == {
+            "name": "f",
+            "arguments": '{"a": "plain"}',
+            "prompt_embeds": None,
+        }
     assert mm_data is None or "prompt_embeds" not in mm_data
 
 

@@ -642,6 +642,14 @@ def _replace_tool_call_argument_embeds(
 ) -> None:
     for i, call in enumerate(calls):
         if not _has_argument_embeds(call):
+            if (
+                isinstance(call, dict)
+                and isinstance(function := call.get("function"), dict)
+                and "prompt_embeds" in function
+            ):
+                function = dict(function)
+                del function["prompt_embeds"]
+                calls[i] = {**call, "function": function}
             continue
         if not allow_embeds or call["type"] != "function":
             raise VLLMValidationError(

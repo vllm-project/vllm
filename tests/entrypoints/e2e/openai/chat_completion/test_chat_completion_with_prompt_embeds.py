@@ -437,7 +437,7 @@ async def test_null_tool_argument_embeds_match_omitted(
         "max_tokens": 5,
         "chat_template": (
             "{% for m in messages %}{% for call in m.get('tool_calls', []) %}"
-            "{{ call.function.arguments.value }}{% endfor %}{{ m.content }}{% endfor %}"
+            "{{ call.function | tojson }}{% endfor %}{{ m.content }}{% endfor %}"
         ),
         "messages": [
             {
