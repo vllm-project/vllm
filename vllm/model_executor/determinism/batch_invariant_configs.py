@@ -1472,6 +1472,21 @@ _HOPPER_GENERIC_MATMUL_CONFIG = _MatmulShapeConfig(
     ),
 )
 
+_SM120_GENERIC_MATMUL_CONFIG = _MatmulShapeConfig(
+    block_k=64,
+    m_buckets=(
+        (16, _MatmulMConfig(16, 128, 8, 3)),
+        (32, _MatmulMConfig(32, 128, 8, 3)),
+        (64, _MatmulMConfig(64, 128, 8, 3)),
+        (2048, _MatmulMConfig(128, 128, 8, 3)),
+    ),
+)
+
+_GENERIC_MATMUL_CONFIGS = {
+    "hopper": _HOPPER_GENERIC_MATMUL_CONFIG,
+    "sm120": _SM120_GENERIC_MATMUL_CONFIG,
+}
+
 
 class _MoEConfig(NamedTuple):
     block_m: int
@@ -1570,9 +1585,8 @@ def _get_matmul_config(
         return default
     shape_config = device_configs.get((N, K))
     if shape_config is None:
-        if _TUNED_MATMUL_ARCH_FAMILY == "hopper":
-            shape_config = _HOPPER_GENERIC_MATMUL_CONFIG
-        else:
+        shape_config = _GENERIC_MATMUL_CONFIGS.get(_TUNED_MATMUL_ARCH_FAMILY)
+        if shape_config is None:
             return default
     # Values above the tuned range reuse the largest bucket;
     # shape-wide BLOCK_K keeps this batch-invariant.
