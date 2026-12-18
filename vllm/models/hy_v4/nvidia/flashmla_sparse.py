@@ -27,7 +27,6 @@ import torch
 
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
-from vllm.models.hy_v4.common.sinks import gather_full_sinks_
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.v1.attention.backends.mla.flashmla_sparse import (
@@ -41,6 +40,7 @@ from vllm.v1.attention.ops.flashmla import (
     flash_mla_with_kvcache,
     get_mla_metadata,
 )
+from vllm.v1.attention.ops.shardq import gather_full_sinks_
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -417,9 +417,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
             // self.prefill_padding
             * self.prefill_padding
         )
-        use_small_heads = self._should_use_bf16_small_head_kernel(
-            num_tokens, actual_num_heads
-        )
+        use_small_heads = self._should_use_bf16_small_head_kernel(actual_num_heads)
         kernel_heads = actual_num_heads if use_small_heads else padded_num_heads
         # q_concat_buffer may already include the kernel-required padding.
         # The sink remains defined only for the real query heads.
@@ -445,7 +443,9 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
                 *_, q_padded, _, _ = current_workspace_manager().get_simultaneous(
                     *self.workspace_specs
                 )
-                q_padded = q_padded[:num_tokens]
+                q_padded = q_padded[: num_tokens * padded_num_heads * q.shape[2]].view(
+                    num_tokens, padded_num_heads, q.shape[2]
+                )
                 q_padded[:, actual_num_heads:].zero_()
             q_padded[:, :actual_num_heads, :] = q
             q = q_padded
