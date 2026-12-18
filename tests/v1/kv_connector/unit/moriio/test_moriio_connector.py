@@ -1195,8 +1195,7 @@ def _fake_speculative_config(num_speculative_tokens: int = 1) -> SimpleNamespace
 def _spec_vllm_config() -> VllmConfig:
     vllm_config = create_vllm_config(role="kv_producer", read_mode=False)
     vllm_config.speculative_config = _fake_speculative_config()
-    # HMA off => the WRITE+hybrid guard is skipped, so construction reaches the
-    # spec-decode guard (the only path that hits it).
+    # HMA off: the path a uniform sliding-window model takes.
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
     return vllm_config
 
@@ -1242,18 +1241,39 @@ def test_spec_decode_allowed_with_sliding_window_in_read_mode():
     assert connector.connector_scheduler is not None
 
 
-def test_hybrid_write_mode_rejected():
-    """Hybrid KV cache groups are unsupported in WRITE mode and fail closed."""
+def test_hybrid_write_mode_accepts_sliding_window():
+    """WRITE takes a sliding-window group without MLA (Gemma-like)."""
     vllm_config = create_vllm_config(role="kv_producer", read_mode=False)
-    with (
-        set_current_vllm_config(vllm_config),
-        pytest.raises(NotImplementedError),
-    ):
-        MoRIIOConnector(
+    with set_current_vllm_config(vllm_config):
+        connector = MoRIIOConnector(
             vllm_config,
             KVConnectorRole.SCHEDULER,
             _make_hybrid_kv_cache_config(),
         )
+    assert connector.connector_scheduler._is_hma_required
+
+
+@pytest.mark.parametrize("role", ["kv_consumer", "kv_producer"])
+def test_write_sliding_window_stops_one_token_short(role):
+    """D recomputes the last prompt token. With a 47-token prompt, a 32-token
+    window and 16-token blocks, token 46 reads from position 15: loading 47
+    tokens would leave block 0 a null slot. D loads 46 and P transfers 46."""
+    vllm_config = create_vllm_config(role=role, read_mode=False)
+    kv_cache_config = _make_sliding_window_only_kv_cache_config()
+    kv_cache_config.hash_block_size = 16
+    with set_current_vllm_config(vllm_config):
+        connector = MoRIIOConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+        )
+    scheduler = connector.connector_scheduler
+    if role == "kv_producer":
+        request = create_request(num_tokens=47, do_remote_decode=True)
+        scheduler.on_new_request(request)
+        assert request.num_prompt_tokens == 47
+        assert scheduler._write_prompt_tokens(request) == 46
+    else:
+        request = create_request(num_tokens=47, do_remote_prefill=True)
+        assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 46
 
 
 def test_worker_layer_to_group_routing(mock_parallel_groups):

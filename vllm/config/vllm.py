@@ -4,6 +4,7 @@
 import copy
 import getpass
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -139,6 +140,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
         "MistralLarge4ForCausalLM",
+        "MistralLarge5ForCausalLM",
+        "MistralLarge5ForConditionalGeneration",
+        "MistralLarge5MTP",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
         "Qwen4ExpForCausalLM",
@@ -1428,6 +1432,9 @@ class VllmConfig:
         """Reject configurations unsupported by enabled auxiliary outputs."""
         if not self.aux_output_config.enabled:
             return
+        if self.model_config.runner_type == "draft":
+            self.aux_output_config = AuxOutputConfig()
+            return
         if self.model_config.runner_type != "generate":
             raise ValueError("AuxOutput Connector only supports generate runners.")
         if (
@@ -2251,6 +2258,14 @@ class VllmConfig:
                     "HiSparse requires --scheduler-reserve-full-isl; remove "
                     "--no-scheduler-reserve-full-isl."
                 )
+            if self.parallel_config.use_ubatching:
+                # Prefill steps stage host rows per step, not per microbatch,
+                # so only decode steps are microbatched.
+                logger.warning_once(
+                    "HiSparse microbatches only decode steps; ignoring "
+                    "dbo_prefill_token_threshold."
+                )
+                self.parallel_config.dbo_prefill_token_threshold = sys.maxsize
             if (
                 self.model_config is not None
                 and not hasattr(self.model_config.hf_text_config, "index_topk")
@@ -3691,6 +3706,10 @@ class VllmConfig:
             unsupported = (
                 "it sizes the KV cache from measured memory, which "
                 "num_gpu_blocks_override overrides"
+            )
+        elif cache_config.kv_cache_host_pinned:
+            unsupported = (
+                "kv_cache_host_pinned backs its KV cache with registered host memory"
             )
         elif self.parallel_config.enable_elastic_ep:
             unsupported = (
