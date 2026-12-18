@@ -115,11 +115,6 @@ def reset_counter(counter):
 
 
 @asm()
-def cp_async_wait_all():
-    return "cp.async.wait_all;", "~{memory}", ()
-
-
-@asm()
 def umma(d_address, a_desc, b_desc, accumulate):
     code = "{ .reg .pred p; setp.ne.b32 p, $3, 0; "
     code += f"tcgen05.mma.cta_group::1.kind::f16 [$0], $1, $2, {IDESC}, p; }}"

@@ -226,11 +226,11 @@ class QKNormRoPEKVCacheTestModel(torch.nn.Module):
         # which call `kv_cache.unbind(0)` and therefore require a tensor.
         self.attn.kv_cache = kv_cache
 
-        attn_metadata = self.builder.build(
+        self.builder.build(
             common_prefix_len=0, common_attn_metadata=common_attn_metadata
         )
 
-        return attn_metadata
+        return common_attn_metadata
 
     def forward(
         self, qkv: torch.Tensor, positions: torch.Tensor
@@ -454,8 +454,8 @@ def test_muse_qk_norm_rope_cache_fuses_all_token_counts(
 
         with set_forward_context(None, vllm_config):
             context = get_forward_context()
-            metadata = model.build_attn_metadata(num_tokens, KVCacheLayout.LBHNC)
-            context.slot_mapping = {model.layer_name: metadata.slot_mapping}
+            common = model.build_attn_metadata(num_tokens, KVCacheLayout.LBHNC)
+            context.slot_mapping = {model.layer_name: common.slot_mapping}
             expected = model(qkv, positions)
             expected_cache = model.attn.kv_cache.clone()
 
@@ -463,8 +463,8 @@ def test_muse_qk_norm_rope_cache_fuses_all_token_counts(
         torch._dynamo.mark_dynamic(positions, 0)
         with set_forward_context(None, vllm_config):
             context = get_forward_context()
-            metadata = model.build_attn_metadata(num_tokens, KVCacheLayout.LBHNC)
-            context.slot_mapping = {model.layer_name: metadata.slot_mapping}
+            common = model.build_attn_metadata(num_tokens, KVCacheLayout.LBHNC)
+            context.slot_mapping = {model.layer_name: common.slot_mapping}
             actual = torch.compile(model, backend=backend)(qkv, positions)
             actual_cache = model.attn.kv_cache.clone()
 
@@ -649,11 +649,11 @@ def _run_qk_norm_rope_kvcache_fusion_test(
         # Run unfused (eager) forward
         with set_forward_context(None, vllm_config):
             forward_context = get_forward_context()
-            attn_metadata = model.build_attn_metadata(num_tokens, kv_layout)
+            common = model.build_attn_metadata(num_tokens, kv_layout)
             forward_context.slot_mapping = (
                 {}
                 if attn_type == AttentionType.ENCODER_ONLY
-                else {model.layer_name: attn_metadata.slot_mapping}
+                else {model.layer_name: common.slot_mapping}
             )
             q_unfused, k_unfused, v_unfused, dummy = model(qkv_unfused, pos_unfused)
             attn_layer = forward_context.no_compile_layers[model.layer_name]
@@ -666,11 +666,11 @@ def _run_qk_norm_rope_kvcache_fusion_test(
         with set_forward_context(None, vllm_config):
             model_fused = torch.compile(model, backend=backend)
             forward_context = get_forward_context()
-            attn_metadata = model_fused.build_attn_metadata(num_tokens, kv_layout)
+            common = model_fused.build_attn_metadata(num_tokens, kv_layout)
             forward_context.slot_mapping = (
                 {}
                 if attn_type == AttentionType.ENCODER_ONLY
-                else {model.layer_name: attn_metadata.slot_mapping}
+                else {model.layer_name: common.slot_mapping}
             )
             q_fused, k_fused, v_fused, dummy = model_fused(qkv, pos)
             attn_layer = forward_context.no_compile_layers[model.layer_name]
@@ -807,21 +807,38 @@ _BACKEND_LAYOUTS = [
     ),
 ]
 
+# Block size only changes the KV cache page, so it is swept across every layout
+# on one head shape; the other shapes use the default block size.
+_SHAPE_BLOCK_SIZES = [
+    pytest.param(*shape.values, block_size, id=f"{shape.id}-bs{block_size}")
+    for shape, block_size in [
+        *((p, 16) for p in _FUSION_CONFIGS),
+        (_FUSION_CONFIGS[0], 32),
+        (_FUSION_CONFIGS[0], 64),
+    ]
+]
+
+# On ROCm the RoPE custom op only picks the in-place or out-of-place IR node the
+# pattern must match, and the AITER triton RoPE only replaces the unfused
+# reference kernel, so the two are paired instead of crossed.
+_ROPE_SETTINGS = [
+    pytest.param("+rms_norm", False, id="rope_op_off-native_rope"),
+    pytest.param("+rotary_embedding", True, id="rope_op_on-aiter_triton_rope"),
+]
+
 
 @pytest.mark.parametrize(
-    "num_heads, num_kv_heads, head_size, rotary_dim, is_neox",
-    _FUSION_CONFIGS,
+    "num_heads, num_kv_heads, head_size, rotary_dim, is_neox, block_size",
+    _SHAPE_BLOCK_SIZES,
 )
 @pytest.mark.parametrize(
     "attn_backend, use_shuffle_kv_layout, kv_layout", _BACKEND_LAYOUTS
 )
 @pytest.mark.parametrize("num_tokens", [5, 2048])
-@pytest.mark.parametrize("enable_aiter_triton_rope", [True, False])
-@pytest.mark.parametrize("block_size", [16, 32, 64])
+@pytest.mark.parametrize("custom_op, enable_aiter_triton_rope", _ROPE_SETTINGS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 @pytest.mark.parametrize("rms_norm_eps", [1e-6])
-@pytest.mark.parametrize("custom_op", ["+rotary_embedding", "+rms_norm"])
 @pytest.mark.skipif(
     not IS_AITER_FOUND,
     reason="Requires AITER",
