@@ -265,3 +265,110 @@ pub trait BlockHashSource {
     /// Copy `self[hash_idx]` into an owned key when inserting into the cache.
     fn extract_boxed(&self, hash_idx: usize) -> Result<Box<[u8]>>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_first_live_invariant(table: &BlockTable) {
+        assert!(table.first_live <= table.blocks.len());
+        assert!(table.blocks[..table.first_live].iter().all(|&id| id == 0));
+        if table.first_live < table.blocks.len() {
+            assert_ne!(table.blocks[table.first_live], 0);
+        }
+        let expected = table.blocks.iter().take_while(|&&id| id == 0).count();
+        assert_eq!(table.first_live, expected);
+    }
+
+    #[test]
+    fn first_live_invariant_holds_under_random_mutations() {
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next = || -> usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 32) as usize) & 0x7FFF_FFFF
+        };
+
+        let mut table = BlockTable::default();
+        let mut released = Vec::new();
+        assert_first_live_invariant(&table);
+
+        for _ in 0..2000 {
+            let op = next() % 9;
+            match op {
+                0 => {
+                    let bid = if next() % 3 == 0 {
+                        0
+                    } else {
+                        (next() % 50 + 1) as u32
+                    };
+                    table.push(bid);
+                }
+                1 => {
+                    let bid = if next() % 3 == 0 {
+                        0
+                    } else {
+                        (next() % 50 + 1) as u32
+                    };
+                    table.prepend(bid);
+                }
+                2 => {
+                    table.push_nulls(next() % 5);
+                }
+                3 => {
+                    let len = next() % 5;
+                    let slice: Vec<u32> = (0..len)
+                        .map(|_| {
+                            if next() % 2 == 0 {
+                                0
+                            } else {
+                                (next() % 50 + 1) as u32
+                            }
+                        })
+                        .collect();
+                    table.extend_from_slice(&slice);
+                }
+                4 if !table.is_empty() => {
+                    let idx = next() % table.total_len();
+                    let bid = if next() % 2 == 0 {
+                        0
+                    } else {
+                        (next() % 50 + 1) as u32
+                    };
+                    table.set(idx, bid).unwrap();
+                }
+                5 if !table.is_empty() => {
+                    let idx = next() % (table.total_len() + 2);
+                    table.set_zero(idx);
+                }
+                6 => {
+                    let new_len = if table.is_empty() {
+                        0
+                    } else {
+                        next() % (table.total_len() + 1)
+                    };
+                    table.truncate(new_len);
+                }
+                7 => {
+                    let skip = next() % (table.total_len() + 4);
+                    table.skip_prefix(skip);
+                }
+                8 => {
+                    released.clear();
+                    let bound = table.total_len() + 2;
+                    let a = next() % bound;
+                    let b = next() % bound;
+                    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                    let stop_on_null = next() % 2 == 0;
+                    let skip_idx =
+                        (next() % 3 == 0 && !table.is_empty()).then(|| next() % table.total_len());
+                    table.clear_range_rev(start, end, stop_on_null, skip_idx, &mut released);
+                }
+                _ => {}
+            }
+            if table.total_len() > 64 {
+                table.truncate(16);
+            }
+            assert_first_live_invariant(&table);
+        }
+    }
+}

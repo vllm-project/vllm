@@ -3619,21 +3619,40 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                     still_pin.append((ids, due))
             pinned = still_pin
 
-        for op_idx in range(120):
-            if op_idx == 0 or rng.random() < 0.45:
-                step_num += 1
-                for r_py, r_rs, _, _ in active.values():
-                    r_py.num_in_flight_tokens = r_rs.num_in_flight_tokens = 0
-                py.new_step_starts()
-                rs.new_step_starts()
-                flush_deferred()
-                drain_outputs()
-                check_state()
+        step_scheduled: set[str] = set()
+        step_prev_computed: dict[str, int] = {}
 
+        def end_step() -> None:
+            drain_outputs()
+            check_state()
+            step_scheduled.clear()
+            step_prev_computed.clear()
+
+        def start_step() -> None:
+            nonlocal step_num
+            step_num += 1
+            for r_py, r_rs, _, _ in active.values():
+                r_py.num_in_flight_tokens = r_rs.num_in_flight_tokens = 0
+            py.new_step_starts()
+            rs.new_step_starts()
+            flush_deferred()
+            check_state()
+
+        start_step()
+        for op_idx in range(160):
+            if op_idx > 0 and rng.random() < 0.35:
+                end_step()
+                start_step()
+
+            schedulable_active = [rid for rid in active if rid not in step_scheduled]
             actions = ["admit"] * 4
+            if schedulable_active:
+                actions += ["step"] * 5
             if active:
-                actions += ["step"] * 5 + ["finish"] * 3 + ["mid"] * 2
-            if not active or rng.random() < 0.25:
+                actions += ["finish"] * 3 + ["mid"] * 2
+            if step_scheduled:
+                actions += ["same_step_preempt"] * 2
+            if not active or rng.random() < 0.2:
                 actions.append("pool")
             action = rng.choice(actions)
 
@@ -3760,6 +3779,8 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                 )
                 _assert_kv_blocks_equal(py_alloc, rs_alloc)
                 if py_alloc is not None:
+                    step_prev_computed[r_py.request_id] = 0
+                    step_scheduled.add(r_py.request_id)
                     r_py.status = r_rs.status = RequestStatus.RUNNING
                     r_py.num_computed_tokens = r_rs.num_computed_tokens = (
                         py_hit + ext + num_new
@@ -3772,22 +3793,21 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                     r_py.shared_prefix_boundary = r_rs.shared_prefix_boundary = 0
                     if len(waiting) < 4:
                         waiting.append((r_py, r_rs, False, enc))
-                drain_outputs()
                 check_state()
 
             elif action == "step":
-                rid = rng.choice(list(active))
+                rid = rng.choice(schedulable_active)
                 r_py, r_rs, delayed, enc = active[rid]
                 if delayed and rng.random() < 0.6:
                     py.cache_blocks(r_py, r_py.num_computed_tokens)
                     rs.cache_blocks(r_rs, r_rs.num_computed_tokens)
                     active[rid] = (r_py, r_rs, False, enc)
                     delayed = False
-                    drain_outputs()
                     check_state()
                 if r_py.num_computed_tokens >= profile.max_model_len - 4:
                     action = "finish"
                 else:
+                    prev_comp = r_py.num_computed_tokens
                     if r_py.num_computed_tokens < r_py.num_tokens:
                         rem = r_py.num_tokens - r_py.num_computed_tokens
                         num_new = rng.randint(1, rem)
@@ -3814,6 +3834,8 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                     )
                     _assert_kv_blocks_equal(py_alloc, rs_alloc)
                     if py_alloc is not None:
+                        step_prev_computed[rid] = prev_comp
+                        step_scheduled.add(rid)
                         new_comp = min(
                             r_py.num_computed_tokens + num_new, r_py.num_tokens
                         )
@@ -3823,6 +3845,8 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                         py.free(r_py)
                         rs.free(r_rs)
                         del active[rid]
+                        step_scheduled.discard(rid)
+                        step_prev_computed.pop(rid, None)
                         r_py.status = r_rs.status = RequestStatus.PREEMPTED
                         r_py.num_computed_tokens = r_rs.num_computed_tokens = 0
                         r_py.num_in_flight_tokens = r_rs.num_in_flight_tokens = 0
@@ -3830,11 +3854,47 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                         r_py.num_preemptions += 1
                         r_rs.num_preemptions += 1
                         waiting.append((r_py, r_rs, False, enc))
-                    drain_outputs()
+                    check_state()
+
+            elif action == "same_step_preempt" and step_scheduled:
+                rid = rng.choice(sorted(step_scheduled))
+                step_scheduled.discard(rid)
+                prev_comp = step_prev_computed.pop(rid, 0)
+                if rid in active:
+                    r_py, r_rs, _, enc = active.pop(rid)
+                    r_py.num_computed_tokens = r_rs.num_computed_tokens = prev_comp
+                    r_py.status = r_rs.status = RequestStatus.PREEMPTED
+                    py.evict_uncomputed_blocks(rid, prev_comp)
+                    rs.evict_uncomputed_blocks(rid, prev_comp)
+                    if rng.random() < 0.35:
+                        py_pop = py.pop_blocks_for_free(r_py)
+                        rs_pop = rs.pop_blocks_for_free(r_rs)
+                        assert [b.block_id for b in rs_pop] == [
+                            b.block_id for b in py_pop
+                        ]
+                        deferred.append(
+                            (
+                                list(reversed(py_pop)),
+                                list(reversed(rs_pop)),
+                                step_num + rng.randint(1, 2),
+                            )
+                        )
+                    else:
+                        py.free(r_py)
+                        rs.free(r_rs)
+                    r_py.num_computed_tokens = r_rs.num_computed_tokens = 0
+                    r_py.num_in_flight_tokens = r_rs.num_in_flight_tokens = 0
+                    r_py.shared_prefix_boundary = r_rs.shared_prefix_boundary = 0
+                    r_py.num_preemptions += 1
+                    r_rs.num_preemptions += 1
+                    if len(waiting) < 4:
+                        waiting.append((r_py, r_rs, False, enc))
                     check_state()
 
             if action == "finish" and active:
                 rid = rng.choice(list(active))
+                step_scheduled.discard(rid)
+                step_prev_computed.pop(rid, None)
                 r_py, r_rs, _, _ = active.pop(rid)
                 assert rs.finalize_partial_tail_offloads(
                     r_rs
@@ -3853,7 +3913,6 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                 else:
                     py.free(r_py)
                     rs.free(r_rs)
-                drain_outputs()
                 check_state()
 
             elif action == "mid" and active:
@@ -3893,7 +3952,6 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                     start = rng.randrange(0, max_start + 1, sbs)
                     py.record_blocks_for_zeroing(rid, start)
                     rs.record_blocks_for_zeroing(rid, start)
-                drain_outputs()
                 check_state()
 
             elif action == "pool":
@@ -3906,8 +3964,9 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                     rs.evict_blocks(ev_ids)
                 else:
                     assert rs.reset_prefix_cache() == py.reset_prefix_cache()
-                drain_outputs()
                 check_state()
+
+        end_step()
 
         for r_py, r_rs, _, _ in active.values():
             py.free(r_py)
@@ -4115,3 +4174,282 @@ def test_rust_differential_fuzz_scheduler_real_models(
 
     for seed in range(2):
         run_seed(seed)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("deferred_free", [False, True])
+def test_rust_mamba_same_step_preemption_free_queue_parity(deferred_free: bool):
+    """Same-step preemption of a FA + Mamba request with an undrained prefill
+    checkpoint must preserve exact per-group teardown and free-queue order."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    hash_bs = 16
+    mamba_bs = 64
+    num_blocks = 32
+
+    def make_cfg() -> KVCacheConfig:
+        return KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(
+                    ["attn"],
+                    AttentionSpec(
+                        block_size=hash_bs,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                ),
+                new_kv_cache_group(
+                    ["mamba"],
+                    MambaManager.layer_config(
+                        MambaSpec(
+                            block_size=mamba_bs,
+                            shapes=((1, 1),),
+                            dtypes=(torch.float32,),
+                        ),
+                        enable_prefix_caching=True,
+                        num_prefill_checkpoint_blocks=1,
+                        prefill_checkpoint_alignment=hash_bs,
+                    ),
+                ),
+            ],
+        )
+
+    def run(mgr_cls: type[Any]):
+        mgr = mgr_cls(
+            kv_cache_config=make_cfg(),
+            max_model_len=256,
+            scheduler_block_size=mamba_bs,
+            hash_block_size=hash_bs,
+            enable_caching=True,
+        )
+        # 56 tokens -> 4 FA blocks (3 hashed, 1 unhashed tail) + 1 Mamba block
+        # + 1 detached Mamba checkpoint at token 48 (alignment 16).
+        req = make_request("r_preempt", list(range(56)), hash_bs, sha256)
+        mgr.new_step_starts()
+        blocks = mgr.allocate_slots(req, num_new_tokens=56)
+        assert blocks is not None
+
+        # Preempt in the same step BEFORE draining pending checkpoints/offloads.
+        mgr.evict_uncomputed_blocks(req.request_id, req.num_computed_tokens)
+        req.status = RequestStatus.PREEMPTED
+        if deferred_free:
+            popped = mgr.pop_blocks_for_free(req)
+            popped_ids = [b.block_id for b in popped]
+            mid_fq = [
+                b.block_id
+                for b in mgr.block_pool.free_block_queue.get_all_free_blocks()
+            ]
+            mgr.free_blocks(reversed(popped))
+        else:
+            popped_ids = None
+            mid_fq = None
+            mgr.free(req)
+
+        fq_after = [
+            b.block_id for b in mgr.block_pool.free_block_queue.get_all_free_blocks()
+        ]
+        ckpts = mgr.take_mamba_prefill_checkpoints()
+        offloads = mgr.take_boundary_state_offloads()
+        # Verify next allocation sees the exact same physical block IDs.
+        req2 = make_request("r_next", list(range(100, 148)), hash_bs, sha256)
+        mgr.new_step_starts()
+        next_alloc = mgr.allocate_slots(req2, num_new_tokens=48)
+        assert next_alloc is not None
+        return (
+            popped_ids,
+            mid_fq,
+            fq_after,
+            ckpts,
+            offloads,
+            mgr.get_num_free_blocks(),
+            next_alloc.get_block_ids(),
+        )
+
+    assert run(RustKVCacheManager) == run(KVCacheManager)
+
+
+@pytest.mark.cpu_test
+def test_rust_block_ids_mutation_isolation_and_live_get_blocks():
+    """get_block_ids() must return fresh independent containers (both list and
+    packed array), and get_blocks() must stay live across request mutations."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import KVCacheBlockIds, RustKVCacheManager
+
+    cfg_py = make_kv_cache_config(16, 128)
+    cfg_rs = make_kv_cache_config(16, 128)
+    py_mgr = KVCacheManager(
+        cfg_py,
+        max_model_len=2048,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        enable_caching=True,
+    )
+    rs_mgr = RustKVCacheManager(
+        cfg_rs,
+        max_model_len=2048,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        enable_caching=True,
+    )
+
+    # 1. Mutation isolation on KVCacheBlockIds, empty_kv_cache_blocks,
+    #    _from_nonempty_lists (small alloc), _NativeKVCacheBlocks (large alloc),
+    #    and _LiveRequestKVCacheBlocks (get_blocks).
+    raw_ids = KVCacheBlockIds(([7],))
+    list_view = raw_ids.get_block_ids()
+    list_view[0].append(99)
+    assert raw_ids.get_block_ids() == ([7],)
+    packed_view = raw_ids.get_block_ids(packed=True)
+    packed_view[0].append(88)
+    assert raw_ids.get_block_ids(packed=True) == (array("i", [7]),)
+    assert raw_ids.get_block_ids() == ([7],)
+
+    empty_list = rs_mgr.empty_kv_cache_blocks.get_block_ids()
+    empty_list[0].append(123)
+    assert rs_mgr.empty_kv_cache_blocks.get_block_ids() == ([],)
+
+    # Unknown request returns non-live empty_kv_cache_blocks (matching Python).
+    assert py_mgr.get_blocks("unknown") is py_mgr.empty_kv_cache_blocks
+    assert rs_mgr.get_blocks("unknown") is rs_mgr.empty_kv_cache_blocks
+
+    # Small allocation (_from_nonempty_lists) + live get_blocks() across growth.
+    r_py = make_request("r1", list(range(64)), 16, sha256)
+    r_rs = make_request("r1", list(range(64)), 16, sha256)
+    py_alloc1 = py_mgr.allocate_slots(r_py, 16)
+    rs_alloc1 = rs_mgr.allocate_slots(r_rs, 16)
+    assert py_alloc1 is not None and rs_alloc1 is not None
+    rs_a1_list = rs_alloc1.get_block_ids()
+    rs_a1_list[0].append(999)
+    assert rs_alloc1.get_block_ids() == py_alloc1.get_block_ids()
+    rs_a1_packed = rs_alloc1.get_block_ids(packed=True)
+    rs_a1_packed[0].append(888)
+    assert rs_alloc1.get_block_ids(packed=True) == py_alloc1.get_block_ids(packed=True)
+
+    r_py.num_computed_tokens = r_rs.num_computed_tokens = 16
+    py_live = py_mgr.get_blocks("r1")
+    rs_live = rs_mgr.get_blocks("r1")
+    assert rs_live.get_block_ids() == py_live.get_block_ids()
+
+    # Mutating returned containers from live view does not affect subsequent reads.
+    rs_live_list = rs_live.get_block_ids()
+    rs_live_list[0].append(777)
+    assert rs_live.get_block_ids() == py_live.get_block_ids()
+    rs_live_packed = rs_live.get_block_ids(packed=True)
+    rs_live_packed[0].append(666)
+    assert rs_live.get_block_ids(packed=True) == py_live.get_block_ids(packed=True)
+
+    # Second allocation updates the retained get_blocks() handle live.
+    py_mgr.allocate_slots(r_py, 16)
+    rs_mgr.allocate_slots(r_rs, 16)
+    assert rs_live.get_block_ids() == py_live.get_block_ids()
+    assert len(rs_live.get_block_ids()[0]) == 2
+    assert [b.block_id for b in rs_live.blocks[0]] == [
+        b.block_id for b in py_live.blocks[0]
+    ]
+
+    # Large allocation (> 32 blocks -> _NativeKVCacheBlocks) mutation isolation.
+    r_big_py = make_request("r_big", list(range(640)), 16, sha256)
+    r_big_rs = make_request("r_big", list(range(640)), 16, sha256)
+    py_big = py_mgr.allocate_slots(r_big_py, 640)
+    rs_big = rs_mgr.allocate_slots(r_big_rs, 640)
+    assert py_big is not None and rs_big is not None
+    rs_big_list = rs_big.get_block_ids()
+    rs_big_list[0].clear()
+    assert rs_big.get_block_ids() == py_big.get_block_ids()
+    rs_big_packed = rs_big.get_block_ids(packed=True)
+    rs_big_packed[0].append(555)
+    assert rs_big.get_block_ids(packed=True) == py_big.get_block_ids(packed=True)
+
+
+@pytest.mark.cpu_test
+def test_rust_evict_uncomputed_event_order_and_watcher_reset_order():
+    """Verify per-group KV event order in evict_uncomputed_blocks() and
+    insertion-order reuse watcher callbacks on reset_prefix_cache()."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    def make_hybrid_cfg() -> KVCacheConfig:
+        return KVCacheConfig(
+            num_blocks=32,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(
+                    ["attn"],
+                    AttentionSpec(
+                        block_size=16,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                ),
+                new_kv_cache_group(
+                    ["mamba"],
+                    MambaManager.layer_config(
+                        MambaSpec(
+                            block_size=16,
+                            shapes=((1, 1),),
+                            dtypes=(torch.float32,),
+                        ),
+                        enable_prefix_caching=True,
+                    ),
+                ),
+            ],
+        )
+
+    def run_evict_events(mgr_cls: type[Any]):
+        mgr = mgr_cls(
+            kv_cache_config=make_hybrid_cfg(),
+            max_model_len=256,
+            scheduler_block_size=16,
+            hash_block_size=16,
+            enable_caching=True,
+            enable_kv_cache_events=True,
+        )
+        # Seed free queue as [2, 3, 1, ...] so group 0 gets [2, 3] and
+        # group 1 gets a smaller block_id [1].
+        seed = mgr.block_pool.get_new_blocks(3)  # [1, 2, 3]
+        mgr.block_pool.free_blocks([seed[0]])  # queue head: 1
+        mgr.block_pool.free_blocks([seed[2], seed[1]])  # queue head: 2, 3, 1, ...
+        req = make_request("r_ev", list(range(32)), 16, sha256)
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(req, 32) is not None
+        mgr.take_events()
+        mgr.evict_uncomputed_blocks(req.request_id, 0)
+        return mgr.take_events()
+
+    assert run_evict_events(RustKVCacheManager) == run_evict_events(KVCacheManager)
+
+    # Reuse watcher callback ordering across unpin, partial reuse, re-unpin, and reset.
+    def run_watcher_order(mgr_cls: type[Any]) -> tuple[list[int], list[int]]:
+        mgr = mgr_cls(
+            kv_cache_config=make_kv_cache_config(16, 6),
+            max_model_len=128,
+            scheduler_block_size=16,
+            hash_block_size=16,
+            enable_caching=True,
+        )
+        fired_alloc: list[int] = []
+        fired_reset: list[int] = []
+        blks = mgr.block_pool.get_new_blocks(4)
+        mgr.block_pool.unpin_blocks(
+            [blks[2], blks[0], blks[3], blks[1]],
+            lambda b: fired_alloc.append(b.block_id),
+        )
+        # Re-unpin existing watcher -> original insertion order preserved.
+        mgr.block_pool.touch([blks[0]])
+        mgr.block_pool.unpin_blocks([blks[0]], lambda b: fired_reset.append(b.block_id))
+        # Pop the first free block (blks[2]), then re-unpin it at the tail of order.
+        reused = mgr.block_pool.get_new_blocks(1)
+        mgr.block_pool.unpin_blocks(reused, lambda b: fired_reset.append(b.block_id))
+        # Also overwrite remaining watchers to collect into fired_reset.
+        for blk in (blks[3], blks[1]):
+            mgr.block_pool.touch([blk])
+            mgr.block_pool.unpin_blocks([blk], lambda b: fired_reset.append(b.block_id))
+        assert mgr.reset_prefix_cache() is True
+        return fired_alloc, fired_reset
+
+    assert run_watcher_order(RustKVCacheManager) == run_watcher_order(KVCacheManager)

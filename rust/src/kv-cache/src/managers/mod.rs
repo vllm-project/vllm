@@ -62,51 +62,100 @@ impl CoordConfig {
     }
 }
 
-/// Step-local output queues populated by managers and drained by `Scheduler`.
+#[derive(Default)]
+struct GroupOutputs {
+    new_attention_block_ids: Vec<u32>,
+    pending_cow_copies: Vec<(u32, u32)>,
+    pending_boundary_state_offloads: Vec<(String, usize, u32, usize)>,
+}
+
+/// Step-local per-group output queues populated by managers and drained by `Scheduler`.
 #[derive(Default)]
 pub struct StepOutputs {
-    new_attention_block_ids: Vec<(usize, u32)>,
-    pending_cow_copies: Vec<(usize, u32, u32)>,
-    pub pending_boundary_state_offloads: Vec<(String, usize, u32, usize)>,
+    groups: Vec<GroupOutputs>,
 }
 
 impl StepOutputs {
+    pub fn with_groups(num_groups: usize) -> Self {
+        Self {
+            groups: (0..num_groups).map(|_| GroupOutputs::default()).collect(),
+        }
+    }
+
+    fn group_mut(&mut self, group_id: usize) -> &mut GroupOutputs {
+        if group_id >= self.groups.len() {
+            self.groups.resize_with(group_id + 1, GroupOutputs::default);
+        }
+        &mut self.groups[group_id]
+    }
+
     pub(crate) fn push_new_block_id(&mut self, group_id: usize, block_id: u32) {
-        self.new_attention_block_ids.push((group_id, block_id));
+        self.group_mut(group_id).new_attention_block_ids.push(block_id);
     }
 
     pub(crate) fn extend_new_block_ids(&mut self, group_id: usize, block_ids: &[u32]) {
-        self.new_attention_block_ids
-            .extend(block_ids.iter().copied().map(|bid| (group_id, bid)));
+        self.group_mut(group_id).new_attention_block_ids.extend_from_slice(block_ids);
     }
 
     pub fn push_cow_copy(&mut self, group_id: usize, src_block_id: u32, dst_block_id: u32) {
-        self.pending_cow_copies.push((group_id, src_block_id, dst_block_id));
+        self.group_mut(group_id).pending_cow_copies.push((src_block_id, dst_block_id));
+    }
+
+    pub(crate) fn push_boundary_state_offload(
+        &mut self,
+        request_id: String,
+        group_id: usize,
+        block_id: u32,
+        num_tokens: usize,
+    ) {
+        self.group_mut(group_id)
+            .pending_boundary_state_offloads
+            .push((request_id, group_id, block_id, num_tokens));
+    }
+
+    pub(crate) fn drop_boundary_offloads_for_request(&mut self, group_id: usize, request_id: &str) {
+        if let Some(group) = self.groups.get_mut(group_id)
+            && !group.pending_boundary_state_offloads.is_empty()
+        {
+            group.pending_boundary_state_offloads.retain(|entry| entry.0 != request_id);
+        }
     }
 
     pub fn take_new_block_ids(&mut self) -> Vec<u32> {
-        if self.new_attention_block_ids.is_empty() {
+        let total: usize = self.groups.iter().map(|g| g.new_attention_block_ids.len()).sum();
+        if total == 0 {
             return Vec::new();
         }
-        // Match Python's per-group drain order while preserving intra-group FIFO.
-        self.new_attention_block_ids.sort_by_key(|&(group_id, _)| group_id);
-        self.new_attention_block_ids.drain(..).map(|(_, bid)| bid).collect()
+        let mut out = Vec::with_capacity(total);
+        for group in &mut self.groups {
+            out.append(&mut group.new_attention_block_ids);
+        }
+        out
     }
 
     pub fn take_pending_cow_copies(&mut self) -> Vec<(u32, u32)> {
-        if self.pending_cow_copies.is_empty() {
+        let total: usize = self.groups.iter().map(|g| g.pending_cow_copies.len()).sum();
+        if total == 0 {
             return Vec::new();
         }
-        self.pending_cow_copies.sort_by_key(|&(group_id, _, _)| group_id);
-        self.pending_cow_copies.drain(..).map(|(_, src, dst)| (src, dst)).collect()
+        let mut out = Vec::with_capacity(total);
+        for group in &mut self.groups {
+            out.append(&mut group.pending_cow_copies);
+        }
+        out
     }
 
     pub fn take_pending_boundary_state_offloads(&mut self) -> Vec<(String, usize, u32, usize)> {
-        if self.pending_boundary_state_offloads.is_empty() {
+        let total: usize =
+            self.groups.iter().map(|g| g.pending_boundary_state_offloads.len()).sum();
+        if total == 0 {
             return Vec::new();
         }
-        self.pending_boundary_state_offloads.sort_by_key(|entry| entry.1);
-        std::mem::take(&mut self.pending_boundary_state_offloads)
+        let mut out = Vec::with_capacity(total);
+        for group in &mut self.groups {
+            out.append(&mut group.pending_boundary_state_offloads);
+        }
+        out
     }
 }
 
@@ -635,6 +684,16 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         num_encoder_tokens: usize,
         reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>>;
+
+    fn cache_blocks_on_free(
+        &mut self,
+        _pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
+        _coord: &CoordConfig,
+        _ctx: &FreeContext<'_>,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()>;
 

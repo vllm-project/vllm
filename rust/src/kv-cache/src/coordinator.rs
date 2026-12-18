@@ -775,46 +775,38 @@ impl KVCacheCoordinator {
         )
     }
 
-    fn prepare_free(
-        &mut self,
-        outputs: &mut StepOutputs,
-        request_id: &str,
-        block_hashes: Option<&dyn BlockHashSource>,
+    #[allow(clippy::too_many_arguments)]
+    fn build_free_context<'a>(
+        &self,
+        req_id: ReqId,
+        request_id: &'a str,
+        block_hashes: Option<&'a dyn BlockHashSource>,
         processed_computed_tokens: usize,
         num_prompt_tokens: Option<usize>,
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
-    ) -> Result<Option<ReqId>> {
-        let Some(req_id) = self.req_ids.get(request_id) else {
-            return Ok(None);
-        };
-        if self.has_mamba_prefix_cached {
-            let hash_len = match block_hashes {
+    ) -> Result<FreeContext<'a>> {
+        let hash_len = if self.has_mamba_prefix_cached {
+            match block_hashes {
                 Some(bh) => bh.len()?,
                 None => 0,
-            };
-            let ctx = FreeContext {
-                req_id,
-                request_id,
-                block_hashes,
-                hash_len,
-                processed_computed_tokens,
-                num_prompt_tokens,
-                shared_prefix_boundary,
-                is_finished_normally,
-            };
-            for mgr in &mut self.managers {
-                if let Some(mamba) = mgr.as_mamba_mut() {
-                    mamba.on_free_before_release(&mut self.pool, &self.config, &ctx)?;
-                }
             }
-            if !outputs.pending_boundary_state_offloads.is_empty() {
-                outputs.pending_boundary_state_offloads.retain(|entry| entry.0 != request_id);
-            }
-        }
-        Ok(Some(req_id))
+        } else {
+            0
+        };
+        Ok(FreeContext {
+            req_id,
+            request_id,
+            block_hashes,
+            hash_len,
+            processed_computed_tokens,
+            num_prompt_tokens,
+            shared_prefix_boundary,
+            is_finished_normally,
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn free(
         &mut self,
         outputs: &mut StepOutputs,
@@ -825,19 +817,20 @@ impl KVCacheCoordinator {
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
     ) -> Result<()> {
-        let Some(req_id) = self.prepare_free(
-            outputs,
+        let Some(req_id) = self.req_ids.get(request_id) else {
+            return Ok(());
+        };
+        let ctx = self.build_free_context(
+            req_id,
             request_id,
             block_hashes,
             processed_computed_tokens,
             num_prompt_tokens,
             shared_prefix_boundary,
             is_finished_normally,
-        )?
-        else {
-            return Ok(());
-        };
+        )?;
         for mgr in &mut self.managers {
+            mgr.cache_blocks_on_free(&mut self.pool, outputs, &self.config, &ctx)?;
             mgr.free(&mut self.pool, req_id)?;
         }
         // Only unmap and recycle ReqId after all managers have succeeded.
@@ -845,6 +838,7 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn pop_blocks_for_free(
         &mut self,
         outputs: &mut StepOutputs,
@@ -855,20 +849,21 @@ impl KVCacheCoordinator {
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
     ) -> Result<Vec<u32>> {
-        let Some(req_id) = self.prepare_free(
-            outputs,
+        let Some(req_id) = self.req_ids.get(request_id) else {
+            return Ok(Vec::new());
+        };
+        let ctx = self.build_free_context(
+            req_id,
             request_id,
             block_hashes,
             processed_computed_tokens,
             num_prompt_tokens,
             shared_prefix_boundary,
             is_finished_normally,
-        )?
-        else {
-            return Ok(Vec::new());
-        };
+        )?;
         let mut popped = Vec::new();
         for mgr in &mut self.managers {
+            mgr.cache_blocks_on_free(&mut self.pool, outputs, &self.config, &ctx)?;
             mgr.pop_blocks_for_free(req_id, &mut popped);
         }
         // Only unmap and recycle ReqId after all managers have succeeded.
@@ -951,21 +946,22 @@ impl KVCacheCoordinator {
         let Some(req_id) = self.req_ids.get(request_id) else {
             return;
         };
-        let mut to_evict = Vec::new();
+        let mut group_to_evict = Vec::new();
         for mgr in &self.managers {
+            group_to_evict.clear();
             for &block_id in mgr.request_block_slice(req_id) {
                 if block_id != 0
                     && self.pool.is_block_unmaterialized(block_id)
                     && self.pool.hash_num_tokens(block_id) > num_computed_tokens
                 {
-                    to_evict.push(block_id);
+                    group_to_evict.push(block_id);
                 }
             }
-        }
-        to_evict.sort_unstable();
-        to_evict.dedup();
-        for block_id in to_evict {
-            self.pool.maybe_evict_cached_block(block_id);
+            group_to_evict.sort_unstable();
+            group_to_evict.dedup();
+            for &block_id in &group_to_evict {
+                self.pool.maybe_evict_cached_block(block_id);
+            }
         }
     }
 

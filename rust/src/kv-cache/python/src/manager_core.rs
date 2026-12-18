@@ -495,9 +495,10 @@ impl KVCacheManagerCore {
             retention_interval,
             manager_configs.into_iter().map(|c| c.0).collect(),
         )?;
+        let num_groups = coordinator.num_groups();
         Ok(Self {
             coordinator,
-            outputs: StepOutputs::default(),
+            outputs: StepOutputs::with_groups(num_groups),
         })
     }
 

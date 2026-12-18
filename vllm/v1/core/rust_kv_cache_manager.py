@@ -171,11 +171,11 @@ def _unpack_to_arrays(raw: bytes, lens: Sequence[int]) -> "tuple[array[int], ...
 
 
 class KVCacheBlockIds(KVCacheBlocks):
-    """KV cache allocation result backed directly by block ID lists or arrays.
+    """KV cache allocation result backed directly by block ID sequences.
 
     Avoids materializing Python `KVCacheBlock` objects (and, on the packed
-    admission path, Python `list[int]`). The `blocks` attribute and
-    `get_block_ids()` remain available lazily.
+    admission path, Python `list[int]`). Every `get_block_ids()` call returns
+    fresh independent containers matching `KVCacheBlocks` mutation semantics.
     """
 
     def __init__(
@@ -184,28 +184,13 @@ class KVCacheBlockIds(KVCacheBlocks):
         block_lookup: Sequence[KVCacheBlock] | None = None,
     ) -> None:
         self._num_groups = len(block_ids)
-        self._packed_block_ids: tuple[array[int], ...] | None = (
-            tuple(
-                group
-                for group in block_ids
-                if isinstance(group, array) and group.typecode == "i"
-            )
-            if all(
-                isinstance(group, array) and group.typecode == "i"
-                for group in block_ids
-            )
-            else None
-        )
-        self._list_block_ids: tuple[list[int], ...] | None = (
-            None
-            if self._packed_block_ids is not None
-            else tuple(
-                group if isinstance(group, list) else list(group) for group in block_ids
-            )
+        self._groups: tuple[Sequence[int], ...] = tuple(
+            array("i", group)
+            if isinstance(group, array) and group.typecode == "i"
+            else tuple(group)
+            for group in block_ids
         )
         self._is_empty = all(len(group) == 0 for group in block_ids)
-        self._packed_raw: bytes | None = None
-        self._packed_lens: Sequence[int] | None = None
         self._blocks_view: tuple[Sequence[KVCacheBlock], ...] | None = None
         self._block_lookup = block_lookup
 
@@ -217,29 +202,8 @@ class KVCacheBlockIds(KVCacheBlocks):
     ) -> "KVCacheBlockIds":
         inst = cls.__new__(cls)
         inst._num_groups = len(groups)
-        inst._packed_block_ids = None
-        inst._list_block_ids = groups
+        inst._groups = groups
         inst._is_empty = False
-        inst._packed_raw = None
-        inst._packed_lens = None
-        inst._blocks_view = None
-        inst._block_lookup = block_lookup
-        return inst
-
-    @classmethod
-    def from_packed_buffer(
-        cls,
-        raw: bytes,
-        group_lens: Sequence[int],
-        block_lookup: Sequence[KVCacheBlock] | None = None,
-    ) -> "KVCacheBlockIds":
-        inst = cls.__new__(cls)
-        inst._num_groups = len(group_lens)
-        inst._packed_block_ids = _unpack_to_arrays(raw, group_lens)
-        inst._list_block_ids = None
-        inst._is_empty = len(raw) == 0
-        inst._packed_raw = raw
-        inst._packed_lens = group_lens
         inst._blocks_view = None
         inst._block_lookup = block_lookup
         return inst
@@ -251,13 +215,8 @@ class KVCacheBlockIds(KVCacheBlocks):
     def blocks(self) -> tuple[Sequence[KVCacheBlock], ...]:
         if self._blocks_view is None:
             lookup = getattr(self, "_block_lookup", None)
-            groups: tuple[Sequence[int], ...] = (
-                self._packed_block_ids
-                if self._packed_block_ids is not None
-                else self.get_block_ids()
-            )
             self._blocks_view = tuple(
-                _BlockIdSequence(group, lookup) for group in groups
+                _BlockIdSequence(group, lookup) for group in self._groups
             )
         return self._blocks_view
 
@@ -328,60 +287,27 @@ class KVCacheBlockIds(KVCacheBlocks):
     ) -> "tuple[list[int], ...] | tuple[array[int], ...] | None":
         if allow_none and self._is_empty:
             return None
+        selected = _select_groups(self._groups, group_ids, allow_none)
+        if selected is None:
+            return None
         if packed:
-            if self._packed_block_ids is None:
-                assert self._list_block_ids is not None
-                self._packed_block_ids = tuple(
-                    array("i", group) for group in self._list_block_ids
-                )
-            if group_ids is None:
-                return self._packed_block_ids
-            return _select_groups(self._packed_block_ids, group_ids, allow_none)
-        if self._list_block_ids is None:
-            assert self._packed_block_ids is not None
-            self._list_block_ids = tuple(
-                group.tolist() for group in self._packed_block_ids
-            )
-        if group_ids is None:
-            return self._list_block_ids
-        return _select_groups(self._list_block_ids, group_ids, allow_none)
+            return tuple(array("i", group) for group in selected)
+        return tuple(list(group) for group in selected)
 
     def get_unhashed_block_ids(self) -> list[int]:
         assert self._num_groups == 1, "Only one group is supported"
         if self._is_empty:
             return []
-        if (
-            self._packed_raw is not None
-            and self._packed_lens is not None
-            and (core := self._native_core()) is not None
-        ):
-            return core.filter_unhashed_packed(
-                self._packed_raw, self._packed_lens, True
-            )[0]
         return super().get_unhashed_block_ids()
 
     def get_unhashed_block_ids_all_groups(self) -> list[list[int]]:
         if self._is_empty:
             return [[] for _ in range(self._num_groups)]
-        if (
-            self._packed_raw is not None
-            and self._packed_lens is not None
-            and (core := self._native_core()) is not None
-        ):
-            return core.filter_unhashed_packed(
-                self._packed_raw, self._packed_lens, False
-            )
         return super().get_unhashed_block_ids_all_groups()
 
     def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
         if self._is_empty:
             return (0,) * self._num_groups
-        if (
-            self._packed_raw is not None
-            and self._packed_lens is not None
-            and (core := self._native_core()) is not None
-        ):
-            return tuple(core.count_hashed_packed(self._packed_raw, self._packed_lens))
         return super().get_num_hashed_blocks_per_group()
 
     def new_empty(self) -> KVCacheBlocks:
@@ -946,10 +872,22 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
     ) -> None:
         self._view = view
         self._num_groups = view.num_groups()
-        self._packed_block_ids: tuple[array[int], ...] | None = None
-        self._list_block_ids: tuple[list[int], ...] | None = None
         self._blocks_view: tuple[Sequence[KVCacheBlock], ...] | None = None
         self._block_lookup = block_lookup
+
+    @property
+    def blocks(self) -> tuple[Sequence[KVCacheBlock], ...]:
+        if self._blocks_view is None:
+            raw, lens = self._view.to_packed_bytes()
+            groups = _unpack_to_arrays(raw, lens)
+            self._blocks_view = tuple(
+                _BlockIdSequence(group, self._block_lookup) for group in groups
+            )
+        return self._blocks_view
+
+    @blocks.setter
+    def blocks(self, value: tuple[Sequence[KVCacheBlock], ...]) -> None:
+        self._blocks_view = value
 
     @overload
     def get_block_ids(
@@ -997,13 +935,11 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
         if allow_none and self._view.is_empty():
             return None
         if packed:
-            if self._packed_block_ids is None:
-                raw, lens = self._view.to_packed_bytes()
-                self._packed_block_ids = _unpack_to_arrays(raw, lens)
-            return _select_groups(self._packed_block_ids, group_ids, allow_none)
-        if self._list_block_ids is None:
-            self._list_block_ids = tuple(self._view.to_lists())
-        return _select_groups(self._list_block_ids, group_ids, allow_none)
+            raw, lens = self._view.to_packed_bytes()
+            groups: tuple[Any, ...] = _unpack_to_arrays(raw, lens)
+        else:
+            groups = tuple(self._view.to_lists())
+        return _select_groups(groups, group_ids, allow_none)
 
     def get_unhashed_block_ids(self) -> list[int]:
         assert self._view.num_groups() == 1, "Only one group is supported"
@@ -1024,6 +960,111 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
     def new_empty(self) -> KVCacheBlocks:
         return KVCacheBlockIds(
             tuple(() for _ in range(self._view.num_groups())),
+            block_lookup=self._block_lookup,
+        )
+
+
+class _LiveRequestKVCacheBlocks(KVCacheBlockIds):
+    """Live view over a request's block tables in the Rust coordinator."""
+
+    def __init__(
+        self,
+        core: _NativeKVCacheManagerCore,
+        request_id: str,
+        num_groups: int,
+        block_lookup: Sequence[KVCacheBlock],
+    ) -> None:
+        self._core = core
+        self._request_id = request_id
+        self._num_groups = num_groups
+        self._block_lookup = block_lookup
+        self._blocks_view: tuple[Sequence[KVCacheBlock], ...] | None = None
+
+    @property
+    def blocks(self) -> tuple[Sequence[KVCacheBlock], ...]:
+        if self._blocks_view is not None:
+            return self._blocks_view
+        raw, lens = self._core.export_request_blocks(self._request_id)
+        groups = _unpack_to_arrays(raw, lens)
+        return tuple(_BlockIdSequence(group, self._block_lookup) for group in groups)
+
+    @blocks.setter
+    def blocks(self, value: tuple[Sequence[KVCacheBlock], ...]) -> None:
+        self._blocks_view = value
+
+    @overload
+    def get_block_ids(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+        packed: Literal[False] = False,
+    ) -> tuple[list[int], ...]: ...
+
+    @overload
+    def get_block_ids(
+        self,
+        allow_none: Literal[True] = True,
+        *,
+        group_ids: Sequence[int] | None = None,
+        packed: Literal[False] = False,
+    ) -> tuple[list[int], ...] | None: ...
+
+    @overload
+    def get_block_ids(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+        packed: Literal[True],
+    ) -> "tuple[array[int], ...]": ...
+
+    @overload
+    def get_block_ids(
+        self,
+        allow_none: Literal[True] = True,
+        *,
+        group_ids: Sequence[int] | None = None,
+        packed: Literal[True],
+    ) -> "tuple[array[int], ...] | None": ...
+
+    def get_block_ids(
+        self,
+        allow_none: bool = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+        packed: bool = False,
+    ) -> "tuple[list[int], ...] | tuple[array[int], ...] | None":
+        if packed:
+            raw, lens = self._core.export_request_blocks(self._request_id)
+            if allow_none and not raw:
+                return None
+            return _select_groups(_unpack_to_arrays(raw, lens), group_ids, allow_none)
+        groups = tuple(self._core.get_block_ids(self._request_id))
+        return _select_groups(groups, group_ids, allow_none)
+
+    def get_unhashed_block_ids(self) -> list[int]:
+        assert self._num_groups == 1, "Only one group is supported"
+        raw, lens = self._core.export_request_blocks(self._request_id)
+        if not raw:
+            return []
+        return self._core.filter_unhashed_packed(raw, lens, True)[0]
+
+    def get_unhashed_block_ids_all_groups(self) -> list[list[int]]:
+        raw, lens = self._core.export_request_blocks(self._request_id)
+        if not raw:
+            return [[] for _ in range(self._num_groups)]
+        return self._core.filter_unhashed_packed(raw, lens, False)
+
+    def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
+        raw, lens = self._core.export_request_blocks(self._request_id)
+        if not raw:
+            return (0,) * self._num_groups
+        return tuple(self._core.count_hashed_packed(raw, lens))
+
+    def new_empty(self) -> KVCacheBlocks:
+        return KVCacheBlockIds(
+            tuple(() for _ in range(self._num_groups)),
             block_lookup=self._block_lookup,
         )
 
@@ -1643,10 +1684,11 @@ class RustKVCacheManager:
         )
 
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
-        raw, lens = self._core.export_request_blocks(request_id)
-        if not raw:
+        if not self._core.has_request(request_id):
             return self.empty_kv_cache_blocks
-        return KVCacheBlockIds.from_packed_buffer(raw, lens, self.block_pool.blocks)
+        return _LiveRequestKVCacheBlocks(
+            self._core, request_id, self._num_groups, self.block_pool.blocks
+        )
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         return tuple(self._core.get_block_ids(request_id))
