@@ -246,7 +246,7 @@ You can find more information about vLLM's wheels in
 
     pip install --index-url ${ROCM_INDEX} \
         "rocm[libraries,devel,device-${GPU_ARCH}]==10.1.0" \
-        "torch[device-${GPU_ARCH}]==2.14.0+rocm10.1.0" \
+        "torch[device-${GPU_ARCH}]==2.15.0+rocm10.1.0" \
         "torchvision[device-${GPU_ARCH}]==0.29.2+rocm10.1.0"
     rocm-sdk init
 
