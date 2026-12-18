@@ -56,9 +56,9 @@ class _RequestCacheAccess:
     key_groups: dict[int, list[OffloadKey]] = field(default_factory=dict)
     seen_keys: set[OffloadKey] = field(default_factory=set)
     inserted_keys: set[OffloadKey] = field(default_factory=set)
-    # Keys stored from the GPU, without tiering promotions. Recorded only for a
-    # request-scoped cpu.invalidate, which drops them when the request finishes.
-    stored_keys: set[OffloadKey] | None = None
+    # Chunks stored from the GPU by key, without tiering promotions. Recorded only
+    # for a request-scoped cpu.invalidate, which drops them when the request finishes.
+    stored_chunks: dict[OffloadKey, ChunkStatus] | None = None
     reused_keys: set[OffloadKey] = field(default_factory=set)
     store_miss_keys: set[OffloadKey] = field(default_factory=set)
     # Keys this request has counted toward store_threshold. Each counts once
@@ -104,6 +104,9 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_evictable_cache_chunks: int = 0
         # Track chunks with an in-flight store (ref_cnt -1, not yet completed).
         self._num_write_pending_chunks: int = 0
+        # Chunks a fatal store may still write to. They are out of the pool and
+        # never reused; a cache reset must not recycle their ids.
+        self._quarantined_chunk_ids: set[int] = set()
 
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
@@ -174,13 +177,15 @@ class CPUOffloadingManager(OffloadingManager):
                     labelvalues=(action_type, outcome),
                 )
 
-    def _invalidate(self, keys: Iterable[OffloadKey]) -> None:
+    def _invalidate(
+        self, targets: Iterable[tuple[OffloadKey, ChunkStatus | None]]
+    ) -> None:
         """Drop keys no live lease retains; ones in use are dropped once released."""
         removed_keys: list[OffloadKey] = []
         applied = not_cached = retained = 0
-        for key in keys:
+        for key, expected in targets:
             chunk = self._policy.get(key)
-            if chunk is None or chunk.invalidated:
+            if chunk is None or chunk.invalidated or chunk is not expected:
                 not_cached += 1
                 continue
             if chunk.retained:
@@ -317,14 +322,22 @@ class CPUOffloadingManager(OffloadingManager):
         self._finished_req_ids.pop(req_context.req_id, None)
         state = self._get_request_cache_access(req_context)
         invalidations = self._retention.on_new_request(req_context)
-        if invalidations.invalidate_request and state.stored_keys is None:
-            state.stored_keys = set()
+        if invalidations.invalidate_request and state.stored_chunks is None:
+            state.stored_chunks = {}
         if invalidations.lease_keys:
-            self._invalidate(invalidations.lease_keys)
+            self._invalidate(
+                (key, self._policy.get(key)) for key in invalidations.lease_keys
+            )
         return RequestOffloadingContext()
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+        *,
+        record_sync: bool = True,
+    ) -> LookupResult:
         chunk = self._policy.get(key)
         if chunk is None or chunk.invalidated:
             return LookupResult.MISS
@@ -479,9 +492,9 @@ class CPUOffloadingManager(OffloadingManager):
         # a chunk that was already stored must remain in the cache after this call.
         protected = set(keys)
         if drain:
-            # A drain extends the request's stored prefix; evicting that
-            # prefix would make the stored suffix unreachable.
-            protected |= state.inserted_keys
+            # A drain extends the request's prefix, inserted or reused; evicting
+            # that prefix would make the stored suffix unreachable.
+            protected |= state.seen_keys
 
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
@@ -574,8 +587,8 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_write_pending_chunks += len(keys_to_store)
         state.inserted_keys.update(keys_to_store)
         # Promotions are not recorded, so a request-scoped invalidate keeps them.
-        if record_stored and state.stored_keys is not None:
-            state.stored_keys.update(keys_to_store)
+        if record_stored and state.stored_chunks is not None:
+            state.stored_chunks.update(zip(keys_to_store, chunks))
 
         # build store specs for allocated chunks
         store_spec = self._get_load_store_spec(keys_to_store, chunks)
@@ -659,16 +672,16 @@ class CPUOffloadingManager(OffloadingManager):
         if state is None:
             self._retention.on_request_finished(req_context, ())
             return
-        stored_keys = state.stored_keys
+        stored_chunks = state.stored_chunks
         # Keys a request-scoped invalidate drops are not retained.
-        keys = state.seen_keys - stored_keys if stored_keys else state.seen_keys
+        keys = state.seen_keys - (stored_chunks or {}).keys()
         # After policy finalization and all of the request's prepare_store calls.
         outcomes = self._retention.on_request_finished(req_context, keys)
         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
-        if stored_keys:
+        if stored_chunks:
             # An expired lease keeps no key, even before on_schedule_end sweeps it.
             self._retention.sweep_expired()
-            self._invalidate(stored_keys)
+            self._invalidate(stored_chunks.items())
 
     def _finalize_request_access(
         self, req_context: ReqContext
@@ -707,6 +720,9 @@ class CPUOffloadingManager(OffloadingManager):
 
     @override
     def reset_cache(self) -> None:
+        assert not self._quarantined_chunk_ids, (
+            "reset_cache with quarantined chunks: a failed write may still touch them"
+        )
         # Clear ALL chunks unconditionally. The scheduler's _stale_job_threshold
         # guarantees that complete_load / complete_store are never called for
         # pre-reset jobs, so no lazy cleanup is needed. The scheduler also
@@ -722,9 +738,36 @@ class CPUOffloadingManager(OffloadingManager):
         self._free_list.clear()
         self._num_allocated_chunks = 0
 
+    def quarantine_store(self, keys: Collection[OffloadKey]) -> None:
+        """Fail pending writes without returning their chunks to the pool.
+
+        A fatal store may still land, so the keys leave the index (lookups miss)
+        and the chunks stay allocated until the process exits.
+        """
+        held: list[OffloadKey] = []
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is None or chunk.is_ready:
+                continue
+            self._policy.remove(key)
+            self._num_write_pending_chunks -= 1
+            self._quarantined_chunk_ids.add(chunk.chunk_id)
+            held.append(key)
+        if held and self.events is not None:
+            self.events.append(
+                OffloadingEvent(
+                    keys=held, medium=self.medium, removed=True, metadata_only=True
+                )
+            )
+
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
         for transfer in context.transfers:
+            if transfer.fatal:
+                # A fatal load is terminal in the worker, so it never completes.
+                assert transfer.trigger is not None
+                self.quarantine_store(transfer.keys)
+                continue
             if transfer.trigger is None:
                 self.complete_load(transfer.keys, transfer.req_context)
             else:

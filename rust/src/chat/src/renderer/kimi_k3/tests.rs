@@ -17,7 +17,9 @@ use super::{KimiK3ChatRenderer, KimiK3Variant};
 use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::renderer::kimi_k3::encoding::{CLOSE, END_OF_MSG, IMAGE_PLACEHOLDER, OPEN, SEP};
-use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
+use crate::renderer::test_utils::{
+    FixtureRequestOptions, fixture_chat_request, tool_search_request,
+};
 use crate::request::{ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode};
 use crate::{AssistantContentBlock, AssistantToolCall};
 
@@ -231,6 +233,27 @@ fn tool_declare_omits_absent_fields_and_preserves_parameter_nulls() {
     ));
     assert!(!rendered.contains(r#""description":"#));
     assert!(!rendered.contains(r#""strict":"#));
+}
+
+/// A tool sent without `parameters` (lowered to `null`) declares no
+/// `parameters` key, like the other absent fields.
+#[test]
+fn tool_declare_omits_absent_parameters() {
+    let mut request = crate::request::ChatRequest::for_test();
+    let tools = vec![ChatTool {
+        name: "ping".to_string(),
+        description: None,
+        parameters: json!(null),
+        strict: None,
+        defer_loading: None,
+    }];
+    request.tool_context =
+        crate::request::ResolvedToolContext::new(&request.messages, tools, None, true)
+            .expect("tool context should resolve");
+
+    let rendered = render_request(&request);
+
+    assert!(rendered.contains(r#"[{"function":{"name":"ping"},"type":"function"}]"#));
 }
 
 #[test]
@@ -589,4 +612,16 @@ fn k31_accepts_medium_reasoning_effort() {
         panic!("Kimi K3 renders token IDs");
     };
     assert!(tokenizer.decode(&token_ids, false).unwrap().contains("thinking_effort=medium"));
+}
+
+/// K3 has no form of a tool reference: a tool search result is written as the
+/// referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let prompt = render_request(&tool_search_request(&["get_weather", "get_time"]));
+    let result = prompt.split_once("role=\"tool\"").unwrap().1;
+    let result = result.split_once(END_OF_MSG).unwrap().0;
+    expect![[r#"
+         tool="tool_search" index="1"<|sep|>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}<|close|>message<|sep|>"#]].assert_eq(result);
 }
