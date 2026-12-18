@@ -675,6 +675,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
     "NomicBertModel": _HfExamplesInfo(
         "nomic-ai/nomic-embed-text-v2-moe", trust_remote_code=True
     ),
+    "Param2EmbeddingModel": _HfExamplesInfo("bharatgenai/Param2-Embedding-1.4B"),
     "Qwen2Model": _HfExamplesInfo("vllm/Qwen2-7B-Instruct-embed-base"),
     "Qwen3_5TextModel": _HfExamplesInfo(
         "buddhist-nlp/mitra-qwen35-2b-embedder-sentence-alignment"

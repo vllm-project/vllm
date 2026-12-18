@@ -240,6 +240,7 @@ _EMBEDDING_MODELS = {
     "LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel"),
     "ModernBertModel": ("modernbert", "ModernBertModel"),
     "NomicBertModel": ("bert_with_rope", "NomicBertModel"),
+    "Param2EmbeddingModel": ("param2_embedding", "Param2EmbeddingModel"),
     "Qwen3_5TextModel": ("vllm.models.qwen3_5", "Qwen3_5ForCausalLM"),
     "RobertaForMaskedLM": ("roberta", "RobertaEmbeddingModel"),
     "RobertaModel": ("roberta", "RobertaEmbeddingModel"),
