@@ -19,6 +19,9 @@ from vllm.compilation.passes.fusion.rms_quant_fusion import (
     FusedRMSQuantKey,
     RMSNormQuantFusionPass,
 )
+from vllm.compilation.passes.fusion.rms_quant_rewrite import (
+    RMSNormDynamicQuantRewritePass,
+)
 from vllm.compilation.passes.fx_utils import find_auto_fn_maybe
 from vllm.compilation.passes.utility.fix_functionalization import (
     FixFunctionalizationPass,
@@ -443,6 +446,99 @@ def test_fusion_rmsnorm_quant(
         )
         backend.check_before_ops(
             model.ops_in_model_before_partial(), fully_replaced=False
+        )
+
+
+class FlattenRMSNormQuantModel(torch.nn.Module):
+    """RMSNorm on [1, tokens, hidden], flattened before the FP8 linear as in the
+    Transformers modeling backend."""
+
+    def __init__(self, hidden_size: int, eps: float, force_kernel, dtype):
+        super().__init__()
+        self.norm = RMSNorm(hidden_size, eps)
+        self.fp8_linear_layers = [
+            TestFP8Layer(
+                weight_shape=(hidden_size, hidden_size),
+                activation_quant_key=create_fp8_quant_key(
+                    False, group_shape=GroupShape.PER_TOKEN
+                ),
+                weight_quant_key=create_fp8_quant_key(
+                    True, group_shape=GroupShape.PER_TOKEN
+                ),
+                force_kernel=force_kernel,
+                input_dtype=dtype,
+            )
+        ]
+
+    def forward(self, x):
+        y = self.norm(torch.relu(x))
+        return self.fp8_linear_layers[0](y.reshape(-1, y.shape[-1]))
+
+    def ops_in_model_before_partial(self):
+        return [torch.ops.vllm_ir.rms_norm]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("eps", [1e-5, 1e-6])
+@pytest.mark.parametrize(
+    "force_kernel",
+    [k for k, shape in KERNEL_GROUPSHAPE_COMBINATIONS if shape.is_per_token()],
+)
+@pytest.mark.parametrize("flatten", [False, True])
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Only test on CUDA, ROCm and XPU",
+)
+def test_rmsnorm_dynamic_quant_rewrite(dtype, eps, force_kernel, flatten):
+    """Rewriting native RMSNorm + dynamic per-token quant keeps the output."""
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(dtype=dtype),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            custom_ops=["none"],
+            pass_config=PassConfig(eliminate_noops=True),
+        ),
+    )
+    with (
+        vllm.config.set_current_vllm_config(vllm_config),
+        vllm_config.kernel_config.ir_op_priority.set_priority(),
+    ):
+        torch.set_default_device(current_platform.device_type)
+        torch.set_default_dtype(dtype)
+        torch.manual_seed(1)
+
+        rewrite_pass = RMSNormDynamicQuantRewritePass(vllm_config)
+        if flatten:
+            model = FlattenRMSNormQuantModel(256, eps, force_kernel, dtype)
+            x = torch.rand(1, 257, 256)
+            torch._dynamo.mark_dynamic(x, 1)
+        else:
+            model = TestModel(
+                hidden_size=256,
+                eps=eps,
+                force_kernel=force_kernel,
+                group_shape=GroupShape.PER_TOKEN,
+                dtype=dtype,
+            )
+            x = torch.rand(257, 256)
+            torch._dynamo.mark_dynamic(x, 0)
+        if any(
+            type(layer.kernel) is not force_kernel for layer in model.fp8_linear_layers
+        ):
+            pytest.skip(f"{force_kernel.__name__} is not supported on this platform")
+
+        noop_pass = NoOpEliminationPass(vllm_config)
+        cleanup_pass = PostCleanupPass(vllm_config)
+        backend = TestBackend(noop_pass, rewrite_pass, cleanup_pass)
+        result = torch.compile(model, backend=backend)(x)
+        expected = torch.compile(model, backend=TestBackend(noop_pass, cleanup_pass))(x)
+
+        # Skipping the BF16/FP16 rounding of the norm output can move FP8 codes at
+        # rounding boundaries by one step, which shifts whole rows of the output.
+        torch.testing.assert_close(result, expected, atol=1e-2, rtol=1e-2)
+        assert rewrite_pass.matched_count == (1 if flatten else 3)
+        backend.check_before_ops(
+            model.ops_in_model_before_partial(), fully_replaced=flatten
         )
 
 
