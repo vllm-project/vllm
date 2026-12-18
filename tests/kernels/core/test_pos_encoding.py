@@ -245,3 +245,63 @@ def test_rotary_embedding_fp32_cache_with_bf16_query(cache_dtype, default_vllm_c
     if cache_dtype == torch.float32:
         _assert_gptj_fp64_rotation(out_query, query, saved_table, positions)
         _assert_gptj_fp64_rotation(out_key, key, saved_table, positions)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize("is_neox", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("cache_dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("head_size,rotary_dim", [(128, 128), (192, 64)])
+@pytest.mark.parametrize("num_tokens", [1, 17, 256])
+@torch.inference_mode()
+def test_rotary_embedding_vec8_fastpath(
+    is_neox: bool,
+    dtype: torch.dtype,
+    cache_dtype: torch.dtype,
+    head_size: int,
+    rotary_dim: int,
+    num_tokens: int,
+) -> None:
+    """Compare vectorized in-place and out-of-place RoPE against scalar kernel."""
+    set_random_seed(0)
+    num_heads, num_kv_heads = 32, 8
+    positions = torch.randint(0, 4096, (num_tokens,), device="cuda")
+    cos_sin_cache = torch.randn(4096, rotary_dim, dtype=cache_dtype, device="cuda")
+    query = torch.randn(num_tokens, num_heads, head_size, dtype=dtype, device="cuda")
+    key = torch.randn(num_tokens, num_kv_heads, head_size, dtype=dtype, device="cuda")
+
+    # Padded head_stride = head_size + 1 is not divisible by 8, forcing the
+    # preserved scalar rotary_embedding_kernel as the reference.
+    ref_q_buf = torch.empty(
+        num_tokens, num_heads, head_size + 1, dtype=dtype, device="cuda"
+    )
+    ref_k_buf = torch.empty(
+        num_tokens, num_kv_heads, head_size + 1, dtype=dtype, device="cuda"
+    )
+    ref_q = ref_q_buf[..., :head_size]
+    ref_k = ref_k_buf[..., :head_size]
+    ref_q.copy_(query)
+    ref_k.copy_(key)
+    ops.rotary_embedding(positions, ref_q, ref_k, head_size, cos_sin_cache, is_neox)
+
+    in_q, in_k = query.clone(), key.clone()
+    ops.rotary_embedding(positions, in_q, in_k, head_size, cos_sin_cache, is_neox)
+
+    out_q = torch.empty_like(query)
+    out_k = torch.empty_like(key)
+    ops.rotary_embedding_out(
+        positions, query, key, out_q, out_k, head_size, cos_sin_cache, is_neox
+    )
+
+    for got, ref in [(in_q, ref_q), (in_k, ref_k), (out_q, ref_q), (out_k, ref_k)]:
+        if cache_dtype == dtype:
+            torch.testing.assert_close(got, ref, atol=0, rtol=0)
+        else:
+            # Mixed-dtype FMA contraction can flip isolated 1-ULP ties.
+            ulp = (
+                torch.nextafter(ref, torch.full_like(ref, float("inf"))) - ref
+            ).abs()
+            diff = (got.float() - ref.float()).abs()
+            assert bool((diff <= ulp.float() + 1e-7).all()), (
+                f"max diff {diff.max().item()} exceeded 1 ULP"
+            )
