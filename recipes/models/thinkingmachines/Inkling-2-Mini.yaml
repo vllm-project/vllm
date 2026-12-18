@@ -5,7 +5,7 @@ meta:
   provider: "Thinking Machines Lab"
   description: "Looped multimodal (text and image in, text out) MoE from Thinking Machines Lab with 26B total and 3.5B active parameters and up to 1M context: its 12 middle layers run three passes per token, each with its own KV cache and gated messages from the previous pass. Bundles a DSpark speculator."
   date_added: 2026-11-20
-  date_updated: 2026-11-30
+  date_updated: 2026-12-18
   difficulty: intermediate
   tasks:
     - multimodal
@@ -20,6 +20,7 @@ meta:
     h100: verified
     h200: verified
     dgx_spark_gb10: verified
+    jetson_agx_thor: verified
 
 model:
   model_id: "thinkingmachines/Inkling-2-Mini"
@@ -69,7 +70,7 @@ hardware_overrides: {}
 strategy_overrides:
   # One GPU serves the model's full 1M context (a GB200 holds ~1.8 concurrent
   # 1M-token requests; ~69 KB of cache per token). H100 (80 GB) and DGX Spark
-  # (128 GB shared with the host) keep a 262,144-token cap.
+  # (128 GB shared with the host) keep a 262,144-token cap; Jetson AGX Thor 524,288.
   single_node_tp:
     tp: 1
     hardware_overrides:
@@ -81,6 +82,14 @@ strategy_overrides:
         extra_args:
           - "--max-model-len"
           - "262144"
+      # Jetson AGX Thor (128 GB shared with the host): 524,288 tokens at 0.65 of memory (the cache
+      # holds ~845k tokens there). Inkling's own kernels build for Thor from vllm-project/vllm#75285.
+      jetson_agx_thor:
+        extra_args:
+          - "--max-model-len"
+          - "524288"
+          - "--gpu-memory-utilization"
+          - "0.65"
 
 guide: |
   ## Overview
@@ -113,8 +122,9 @@ guide: |
 
   ## Configurations
 
-  Inkling 2 Mini runs on NVIDIA Blackwell (B200, GB200, B300, GB300), Hopper (H100, H200) and
-  DGX Spark, and is verified on GB200, B300, GB300, H100, H200 and DGX Spark. The configurations
+  Inkling 2 Mini runs on NVIDIA Blackwell (B200, GB200, B300, GB300), Hopper (H100, H200),
+  DGX Spark and Jetson AGX Thor, and is verified on GB200, B300, GB300, H100, H200, DGX Spark and
+  Jetson AGX Thor. The configurations
   below were verified on GB200 with DSpark and the reasoning parser enabled:
 
   - **One GPU, TP1:** the full 1,048,576-token context (a GB200 holds about 1.8 concurrent
@@ -127,6 +137,12 @@ guide: |
 
   Ampere and Ada GPUs (SM80, SM86, SM89) are supported, with BF16 expert activations. FP8 KV
   cache (`--kv-cache-dtype fp8`) is also supported.
+
+  **Jetson AGX Thor** (SM110, 128 GB unified memory): Inkling's own kernels build for SM110 from
+  vllm-project/vllm#75285, so use a vLLM built after it (verified with a source build,
+  `TORCH_CUDA_ARCH_LIST=11.0`). Verified on one Thor with DSpark: 50-53 output tokens/s for one
+  request (39.6 without DSpark), about 3,600 prefill tokens/s, 82.5 tokens/s across 4 requests,
+  and a 524,288-token context. The KV cache stays BF16 there.
 
   Tool calling uses the `inkling` tool-call parser (opt-in above).
 
