@@ -484,9 +484,11 @@ _register_fused_ep_loader()
 
 class FusedEpProbe:
     """Worker extension: whether every MoE layer has the fused-EP route, and
-    how many fused-EP launches this rank ran since the last check."""
+    how many fused-EP launches this rank ran, and on how many rows with no
+    route, since the last check."""
 
     _calls: int = 0
+    _unrouted: int = 0
     _counted: bool = False
 
     def fused_ep_layers(self) -> bool:
@@ -497,18 +499,19 @@ class FusedEpProbe:
         if not FusedEpProbe._counted:
             call = AkrFusedEp.__call__
 
-            def counted(self, *args, **kwargs):
+            def counted(self, x, topk_weights, topk_ids, eps):
                 FusedEpProbe._calls += 1
-                return call(self, *args, **kwargs)
+                FusedEpProbe._unrouted += int((topk_ids < 0).all(1).sum())
+                return call(self, x, topk_weights, topk_ids, eps)
 
             AkrFusedEp.__call__ = counted
             FusedEpProbe._counted = True
-        FusedEpProbe._calls = 0
+        FusedEpProbe._calls = FusedEpProbe._unrouted = 0
         layers = [m for m in model.modules() if isinstance(m, ErgoMoE)]
         return bool(layers) and all(m.akr_fused_ep is not None for m in layers)
 
-    def fused_ep_calls(self) -> int:
-        return FusedEpProbe._calls
+    def fused_ep_calls(self) -> tuple[int, int]:
+        return FusedEpProbe._calls, FusedEpProbe._unrouted
 
 
 # Ergo's released layout (MXFP4 experts, 256 experts: 32 a rank at EP8, the
@@ -579,6 +582,9 @@ def test_fused_ep_prefill_matches_staged(
             # One prompt a step: each step's rows a rank are its own case.
             outs = [llm.llm.generate([p], params)[0] for p in prompts]
             calls = llm.llm.collective_rpc("fused_ep_calls")
-            assert all((n > 0) is fused for n in calls), calls
+            assert all((n > 0) is fused for n, _ in calls), calls
+            # the shards' padding rows (to a multiple of the 8 ranks) dispatch nothing
+            unrouted = sum(u for _, u in calls)
+            assert unrouted == fused * sum(-n % 8 for n in _FUSED_EP_PROMPT_LENS)
             outputs[fused] = _prompt_logprobs(outs)
     _assert_close(outputs[False], outputs[True])
