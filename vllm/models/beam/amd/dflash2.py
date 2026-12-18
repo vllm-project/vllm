@@ -38,7 +38,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models.qwen3_dflash import can_project_aux_locally
 from vllm.model_executor.models.qwen3_dflash2 import DFlashGroupedConv, _score_edges
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -563,10 +562,6 @@ class DFlash2BeamForCausalLM(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.model(input_ids, positions, inputs_embeds)
-
-    @property
-    def supports_local_aux_projection(self) -> bool:
-        return can_project_aux_locally(self.model.fc)
 
     def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Project the concatenated target-layer states to the drafter's width."""
