@@ -72,8 +72,10 @@ class KVConnectorWorker(ABC):
     """Worker half of a V2 connector, one per worker process. Called only on
     the worker's connector thread; methods must return promptly.
 
-    `complete` reports job results and `send` sends a message to the
-    scheduler half; both are thread-safe. A job is reported only once the
+    `complete` reports job results, `send` sends a message to the scheduler
+    half and `request_poll` has the connector thread call `poll()`; all three
+    are thread-safe, so the connector can wait for completions on its own
+    threads instead of being polled. A job is reported only once the
     worker's GPU accesses for it have finished, also when it is cancelled.
     """
 
@@ -86,11 +88,13 @@ class KVConnectorWorker(ABC):
         kv_caches: "KVCacheViews",
         complete: Callable[[Sequence[JobResult]], None],
         send: Callable[[bytes], None],
+        request_poll: Callable[[], None],
     ):
         self.name = name
         self.rank = rank
         self.complete = complete
         self.send = send
+        self.request_poll = request_poll
 
     @abstractmethod
     def submit(self, jobs: Sequence[TransferJob]) -> None:
@@ -104,12 +108,8 @@ class KVConnectorWorker(ABC):
         """A message from the scheduler half."""
         return
 
-    def has_pending(self) -> bool:
-        """Whether `poll()` must be called to make progress."""
-        return False
-
     def poll(self) -> None:
-        """Make progress and report finished jobs."""
+        """Report finished jobs; called after `request_poll`."""
         return
 
     def shutdown(self) -> None:

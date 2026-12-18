@@ -17,7 +17,6 @@ messages and the completed step number.
 import contextlib
 import os
 import queue
-import select
 import threading
 from collections import deque
 from collections.abc import Sequence
@@ -47,9 +46,6 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 
 logger = init_logger(__name__)
-
-# How often the connector thread polls a connector with outstanding work.
-_POLL_INTERVAL_S = 0.0002
 
 
 class KVConnectorWorkerRuntime:
@@ -91,11 +87,13 @@ class KVConnectorWorkerRuntime:
             kv_caches,
             complete=self._complete,
             send=self._send_message,
+            request_poll=self._request_poll,
         )
         self._channel: WorkerChannel | None = None
         self._steps = queue.SimpleQueue[tuple[int, torch.cuda.Event] | None]()
         self._free_events: list[torch.cuda.Event] = []
         self._completed_step = 0
+        self._poll_requested = False
         self._waiting: list[TransferJob] = []
         self._stopping = False
         self._threads: list[threading.Thread] = []
@@ -143,6 +141,10 @@ class KVConnectorWorkerRuntime:
         with contextlib.suppress(BlockingIOError):
             os.write(self._wake_w, b"\0")
 
+    def _request_poll(self) -> None:
+        self._poll_requested = True
+        self._wake()
+
     def _complete(self, results: Sequence[JobResult]) -> None:
         self._outbox.append(JobResults(list(results)))
         self._wake()
@@ -163,18 +165,15 @@ class KVConnectorWorkerRuntime:
         poller.register(self._wake_r, zmq.POLLIN)
         try:
             while not self._stopping:
-                if not self.connector.has_pending():
-                    poller.poll()
-                elif not poller.poll(0):
-                    # ZMQ polls in milliseconds; wait on the wake pipe instead.
-                    select.select([self._wake_r], [], [], _POLL_INTERVAL_S)
+                poller.poll()
                 with contextlib.suppress(BlockingIOError):
                     while os.read(self._wake_r, 4096):
                         pass
                 while (command := channel.recv()) is not None:
                     self._handle(command)
                 self._submit_ready()
-                if self.connector.has_pending():
+                if self._poll_requested:
+                    self._poll_requested = False
                     self.connector.poll()
                 while self._outbox:
                     channel.send(self._outbox.popleft())

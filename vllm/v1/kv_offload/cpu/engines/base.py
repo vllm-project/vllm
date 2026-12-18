@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+import torch
 
 
 @dataclass(slots=True)
@@ -114,6 +115,12 @@ class CopyStream(ABC):
             RuntimeError: The transfer failed.
 
         """
+
+    def completion_event(self) -> "torch.Event | None":
+        """An event that completes with the last submitted transfer and that
+        another thread can wait on without spinning; None if the mechanism
+        has none."""
+        return None
 
 
 class CopyEngine(ABC):

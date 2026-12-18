@@ -72,6 +72,11 @@ class TorchCopyStream(CopyStream):
                 )
             self._end.record(self._stream)
 
+    def completion_event(self) -> torch.Event:
+        event = torch.Event(blocking=True)
+        event.record(self._stream)
+        return event
+
     def abort(self) -> None:
         if self._engine.config.clear_error is not None:
             self._engine.config.clear_error()

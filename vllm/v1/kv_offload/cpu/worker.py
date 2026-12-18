@@ -538,6 +538,11 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # success
         return True
 
+    def completion_event(self, job_id: int) -> torch.Event | None:
+        """See `OffloadingWorker.completion_event`."""
+        transfer = self._job_transfers.get(job_id)
+        return None if transfer is None else transfer.stream.completion_event()
+
     def get_finished(self) -> list[TransferResult]:
         # A fatal load may still write device blocks. Completing it would let
         # the scheduler reuse them, so the direction is terminal instead.
@@ -755,6 +760,16 @@ class CPUOffloadingWorker(OffloadingWorker):
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
         handler = self._expedited_load_handler if expedited else self._load_handler
         return handler.transfer_async(job_id, device_ptrs, src_spec)
+
+    def completion_event(self, job_id: int) -> torch.Event | None:
+        for handler in (
+            self._store_handler,
+            self._load_handler,
+            self._expedited_load_handler,
+        ):
+            if (event := handler.completion_event(job_id)) is not None:
+                return event
+        return None
 
     def get_finished(self) -> list[TransferResult]:
         return (
