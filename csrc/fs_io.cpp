@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <array>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -45,62 +46,164 @@ constexpr int kShortWrite = -2;
 // per block. Keep in sync with _MAX_IO_RETRIES in fs/io.py.
 constexpr int kMaxIoRetries = 10;
 
-// Delete on failed read by default (e.g. EIO from checksum-validating
-// filesystems or premature EOF); escape errnos that indicate transient host,
-// network, access, alignment/config, or path errors rather than corrupt
-// on-disk block data. Keep in sync with _NON_DELETABLE_ERRNOS in fs/io.py.
-inline bool should_delete(int err) {
-  switch (err) {
-    case EACCES:
-    case EAGAIN:
+// Errnos that indicate transient host, network, access, alignment/config, or
+// path errors rather than corrupt on-disk block data. Keep in sync with
+// _NON_DELETABLE_ERRNOS in fs/io.py (exported as fs_io_C.NON_DELETABLE_ERRNOS).
+constexpr std::array kNonDeletableErrnos = {
+    EACCES,
+    EAGAIN,
 #if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
-    case EWOULDBLOCK:
+    EWOULDBLOCK,
 #endif
-    case EBADF:
-    case EBUSY:
-    case ECONNABORTED:
-    case ECONNREFUSED:
-    case ECONNRESET:
-    case EFAULT:
+    EBADF,
+    EBUSY,
+    ECONNABORTED,
+    ECONNREFUSED,
+    ECONNRESET,
+    EFAULT,
 #if defined(EHOSTDOWN)
-    case EHOSTDOWN:
+    EHOSTDOWN,
 #endif
-    case EHOSTUNREACH:
-    case EINTR:
-    case EINVAL:
-    case EISDIR:
+    EHOSTUNREACH,
+    EINTR,
+    EINVAL,
+    EISDIR,
 #if defined(EKEYEXPIRED)
-    case EKEYEXPIRED:
+    EKEYEXPIRED,
 #endif
-    case ELOOP:
-    case EMFILE:
-    case ENAMETOOLONG:
-    case ENETDOWN:
-    case ENETUNREACH:
-    case ENFILE:
-    case ENOBUFS:
-    case ENODEV:
-    case ENOENT:
-    case ENOLCK:
-    case ENOMEM:
-    case ENOTCONN:
-    case ENOTDIR:
-    case ENXIO:
-    case EOPNOTSUPP:
-    case EPERM:
-    case EROFS:
-    case ESTALE:
-    case ETIMEDOUT:
+    ELOOP,
+    EMFILE,
+    ENAMETOOLONG,
+    ENETDOWN,
+    ENETUNREACH,
+    ENFILE,
+    ENOBUFS,
+    ENODEV,
+    ENOENT,
+    ENOLCK,
+    ENOMEM,
+    ENOTCONN,
+    ENOTDIR,
+    ENXIO,
+    EOPNOTSUPP,
+    EPERM,
+    EROFS,
+    ESTALE,
+    ETIMEDOUT,
+};
+
+// Delete on failed read by default (e.g. EIO from checksum-validating
+// filesystems or premature EOF); escape errnos in kNonDeletableErrnos.
+inline bool should_delete(int err) {
+  for (const int non_deletable : kNonDeletableErrnos) {
+    if (err == non_deletable) {
       return false;
-    default:
-      return true;
+    }
   }
+  return true;
 }
 
 // Retry transient interrupted read(2)/write(2) syscalls up to kMaxIoRetries
 // times. Keep in sync with should_retry() in fs/io.py.
 inline bool should_retry(int err, int retries) {
   return retries < kMaxIoRetries && err == EINTR;
+}
+
+// Write `size` bytes from `src` to `fd`, retrying EINTR and partial writes.
+// Under O_DIRECT, advancing into the buffer on an unaligned short write would
+// fail with EINVAL, so retry the whole block from offset 0 via pwrite(2).
+inline int write_with_retry(int fd, const char* src, size_t size,
+                            bool use_o_direct) {
+  if (use_o_direct) {
+    int retries = 0;
+    while (true) {
+      const ssize_t written = pwrite(fd, src, size, 0);
+      if (written < 0) {
+        const int err = errno;
+        if (should_retry(err, retries)) {
+          retries++;
+          continue;
+        }
+        return err;
+      }
+      if (static_cast<size_t>(written) == size) {
+        return 0;
+      }
+      if (written == 0 || retries >= kMaxIoRetries) {
+        return kShortWrite;
+      }
+      retries++;
+    }
+  }
+
+  size_t total_written = 0;
+  int retries = 0;
+  while (total_written < size) {
+    const ssize_t written =
+        write(fd, src + total_written, size - total_written);
+    if (written < 0) {
+      const int err = errno;
+      if (should_retry(err, retries)) {
+        retries++;
+        continue;
+      }
+      return err;
+    }
+    if (written == 0) {
+      return kShortWrite;
+    }
+    total_written += static_cast<size_t>(written);
+  }
+  return 0;
+}
+
+// Read `size` bytes from `fd` into `dst`, retrying EINTR and partial reads.
+// Under O_DIRECT, advancing into the buffer on an unaligned short read would
+// fail with EINVAL, so retry the whole block from offset 0 via pread(2).
+// Returns 0 on success, EIO on premature EOF / repeated short read, or the
+// failing syscall errno.
+inline int read_with_retry(int fd, char* dst, size_t size, bool use_o_direct) {
+  if (use_o_direct) {
+    int retries = 0;
+    while (true) {
+      const ssize_t bytes_read = pread(fd, dst, size, 0);
+      if (bytes_read < 0) {
+        const int err = errno;
+        if (should_retry(err, retries)) {
+          retries++;
+          continue;
+        }
+        return err;
+      }
+      if (static_cast<size_t>(bytes_read) == size) {
+        return 0;
+      }
+      if (bytes_read == 0 || retries >= kMaxIoRetries) {
+        return EIO;
+      }
+      retries++;
+    }
+  }
+
+  size_t total_read = 0;
+  int retries = 0;
+  while (total_read < size) {
+    const ssize_t bytes_read = read(fd, dst + total_read, size - total_read);
+    if (bytes_read < 0) {
+      const int err = errno;
+      if (should_retry(err, retries)) {
+        retries++;
+        continue;
+      }
+      return err;
+    }
+    if (bytes_read == 0) {
+      // Provable premature EOF: the block is genuinely truncated/corrupt.
+      return EIO;
+    }
+    total_read += static_cast<size_t>(bytes_read);
+  }
+  return 0;
 }
 
 // Core single-block store: src/size are raw pointer + byte count. Returns 0
@@ -125,27 +228,10 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
     return errno;
   }
 
-  size_t total_written = 0;
-  int retries = 0;
-  while (total_written < size) {
-    const ssize_t written =
-        write(fd, src + total_written, size - total_written);
-    if (written < 0) {
-      const int err = errno;
-      if (should_retry(err, retries)) {
-        retries++;
-        continue;
-      }
-      close(fd);  // Best-effort cleanup; the real error is already captured.
-      unlink(tmp_path);
-      return err;
-    }
-    if (written == 0) {
-      close(fd);
-      unlink(tmp_path);
-      return kShortWrite;
-    }
-    total_written += static_cast<size_t>(written);
+  if (const int err = write_with_retry(fd, src, size, use_o_direct); err != 0) {
+    close(fd);  // Best-effort cleanup; the real error is already captured.
+    unlink(tmp_path);
+    return err;
   }
 
   if (close(fd) != 0) {
@@ -183,34 +269,16 @@ inline int _load_block(const char* source_path, char* dst, size_t size,
     return errno;
   }
 
-  size_t total_read = 0;
-  int retries = 0;
-  while (total_read < size) {
-    const ssize_t bytes_read = read(fd, dst + total_read, size - total_read);
-    if (bytes_read < 0) {
-      const int err = errno;
-      if (should_retry(err, retries)) {
-        retries++;
-        continue;
-      }
-      close(fd);
-      if (should_delete(err)) {
-        unlink(source_path);
-      }
-      return err;
-    }
-    if (bytes_read == 0) {
-      // Provable premature EOF: the block is genuinely truncated/corrupt.
-      close(fd);
-      unlink(source_path);
-      return EIO;
-    }
-    total_read += static_cast<size_t>(bytes_read);
-  }
-
+  const int err = read_with_retry(fd, dst, size, use_o_direct);
   // A close error after a successful full read is harmless: the data is
   // already in the destination buffer, so the load succeeds.
   close(fd);
+  if (err != 0) {
+    if (should_delete(err)) {
+      unlink(source_path);
+    }
+    return err;
+  }
   return 0;
 }
 
@@ -454,23 +522,7 @@ static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
   Py_RETURN_NONE;
 }
 
-static PyObject* py_should_delete(PyObject* /*self*/, PyObject* args) {
-  int err = 0;
-  if (!PyArg_ParseTuple(args, "i", &err)) {
-    return nullptr;
-  }
-  if (should_delete(err)) {
-    Py_RETURN_TRUE;
-  }
-  Py_RETURN_FALSE;
-}
-
 static PyMethodDef fs_io_C_methods[] = {
-    {"should_delete", py_should_delete, METH_VARARGS,
-     "should_delete(err: int) -> bool\n"
-     "\n"
-     "Return whether a failed read with errno err should delete the block "
-     "file."},
     {"batch_lookup", batch_lookup, METH_VARARGS,
      "batch_lookup(paths: list[str]) -> list[bool]\n"
      "\n"
@@ -498,6 +550,40 @@ static struct PyModuleDef fs_io_C_module = {
     fs_io_C_methods,
 };
 
-PyMODINIT_FUNC PyInit_fs_io_C(void) { return PyModule_Create(&fs_io_C_module); }
+PyMODINIT_FUNC PyInit_fs_io_C(void) {
+  PyObject* m = PyModule_Create(&fs_io_C_module);
+  if (m == nullptr) {
+    return nullptr;
+  }
+
+  PyObject* tuple =
+      PyTuple_New(static_cast<Py_ssize_t>(kNonDeletableErrnos.size()));
+  if (tuple == nullptr) {
+    Py_DECREF(m);
+    return nullptr;
+  }
+  for (size_t i = 0; i < kNonDeletableErrnos.size(); i++) {
+    PyObject* val = PyLong_FromLong(kNonDeletableErrnos[i]);
+    if (val == nullptr) {
+      Py_DECREF(tuple);
+      Py_DECREF(m);
+      return nullptr;
+    }
+    PyTuple_SET_ITEM(tuple, static_cast<Py_ssize_t>(i), val);
+  }
+
+  PyObject* errnos = PyFrozenSet_New(tuple);
+  Py_DECREF(tuple);
+  if (errnos == nullptr) {
+    Py_DECREF(m);
+    return nullptr;
+  }
+  if (PyModule_AddObject(m, "NON_DELETABLE_ERRNOS", errnos) < 0) {
+    Py_DECREF(errnos);
+    Py_DECREF(m);
+    return nullptr;
+  }
+  return m;
+}
 
 }  // extern "C"

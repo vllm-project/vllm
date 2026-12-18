@@ -152,6 +152,115 @@ def _validate_offsets(view: memoryview, offsets: list[int], block_size: int) -> 
             )
 
 
+def _write_with_retry(
+    fd: int,
+    view_slice: memoryview,
+    dest_path: str,
+    use_o_direct: bool,
+) -> None:
+    """Write *view_slice* to *fd*, retrying EINTR and partial writes.
+
+    Under O_DIRECT, advancing into the buffer on an unaligned short write would
+    fail with EINVAL, so seek back to offset 0 and retry the whole block.
+    """
+    short_write_msg = (
+        f"Encountered short-write error when writing {dest_path}. "
+        "This could be a hardware error or the filesystem may be "
+        "full (ENOSPC)"
+    )
+    if use_o_direct:
+        retries = 0
+        while True:
+            try:
+                written = os.write(fd, view_slice)
+            except OSError as exc:
+                # PEP 475 retries EINTR inside os.write; kept for symmetry
+                # with csrc/fs_io.cpp and monkeypatched tests.
+                if should_retry(exc.errno, retries):
+                    retries += 1
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    continue
+                raise
+            if written == len(view_slice):
+                return
+            if written == 0 or retries >= _MAX_IO_RETRIES:
+                raise OSError(short_write_msg)
+            retries += 1
+            os.lseek(fd, 0, os.SEEK_SET)
+
+    remaining = view_slice
+    retries = 0
+    while remaining:
+        try:
+            written = os.write(fd, remaining)
+        except OSError as exc:
+            # PEP 475 retries EINTR inside os.write; kept for symmetry
+            # with csrc/fs_io.cpp and monkeypatched tests.
+            if should_retry(exc.errno, retries):
+                retries += 1
+                continue
+            raise
+        if written == 0:
+            # write(2) sets no errno on a zero-byte write, so name the
+            # likely cause. Keep in sync with the message in csrc/fs_io.cpp.
+            raise OSError(short_write_msg)
+        remaining = remaining[written:]
+
+
+def _read_with_retry(
+    fd: int,
+    view_slice: memoryview,
+    block_size: int,
+    use_o_direct: bool,
+) -> None:
+    """Read *block_size* bytes from *fd* into *view_slice*, retrying EINTR and
+    partial reads.
+
+    Under O_DIRECT, advancing into the buffer on an unaligned short read would
+    fail with EINVAL, so seek back to offset 0 and retry the whole block.
+    """
+    if use_o_direct:
+        retries = 0
+        while True:
+            try:
+                bytes_read = os.readv(fd, [view_slice])
+            except OSError as exc:
+                # PEP 475 retries EINTR inside os.readv; kept for symmetry
+                # with csrc/fs_io.cpp and monkeypatched tests.
+                if should_retry(exc.errno, retries):
+                    retries += 1
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    continue
+                raise
+            if bytes_read == block_size:
+                return
+            if bytes_read == 0 or retries >= _MAX_IO_RETRIES:
+                raise OSError(
+                    f"Short read: expected {block_size} bytes, read {bytes_read}"
+                )
+            retries += 1
+            os.lseek(fd, 0, os.SEEK_SET)
+
+    remaining = view_slice
+    total_read = 0
+    retries = 0
+    while remaining:
+        try:
+            bytes_read = os.readv(fd, [remaining])
+        except OSError as exc:
+            # PEP 475 retries EINTR inside os.readv; kept for symmetry
+            # with csrc/fs_io.cpp and monkeypatched tests.
+            if should_retry(exc.errno, retries):
+                retries += 1
+                continue
+            raise
+        if bytes_read == 0:
+            # Provable premature EOF: the block is genuinely truncated.
+            raise OSError(f"Short read: expected {block_size} bytes, read {total_read}")
+        total_read += bytes_read
+        remaining = remaining[bytes_read:]
+
+
 def _store_block(
     dest_path: str,
     buffer: memoryview,
@@ -185,28 +294,7 @@ def _store_block(
     )
     try:
         try:
-            remaining = view_slice
-            retries = 0
-            while remaining:
-                try:
-                    written = os.write(fd, remaining)
-                except OSError as exc:
-                    # PEP 475 retries EINTR inside os.write; kept for symmetry
-                    # with csrc/fs_io.cpp and monkeypatched tests.
-                    if should_retry(exc.errno, retries):
-                        retries += 1
-                        continue
-                    raise
-                if written == 0:
-                    # write(2) sets no errno on a zero-byte write, so name the
-                    # likely cause. Keep in sync with the message in
-                    # csrc/fs_io.cpp.
-                    raise OSError(
-                        f"Encountered short-write error when writing {dest_path}. "
-                        "This could be a hardware error or the filesystem may be "
-                        "full (ENOSPC)"
-                    )
-                remaining = remaining[written:]
+            _write_with_retry(fd, view_slice, dest_path, use_o_direct)
         finally:
             os.close(fd)
         try:
@@ -249,27 +337,7 @@ def _load_block(
     fd = os.open(source_path, os.O_RDONLY | o_direct)
     try:
         try:
-            remaining = view_slice
-            total_read = 0
-            retries = 0
-            while remaining:
-                try:
-                    bytes_read = os.readv(fd, [remaining])
-                except OSError as exc:
-                    # PEP 475 retries EINTR inside os.readv; kept for symmetry
-                    # with csrc/fs_io.cpp and monkeypatched tests.
-                    if should_retry(exc.errno, retries):
-                        retries += 1
-                        continue
-                    raise
-                if bytes_read == 0:
-                    # Provable premature EOF: the block is genuinely truncated.
-                    delete_file = True
-                    raise OSError(
-                        f"Short read: expected {block_size} bytes, read {total_read}"
-                    )
-                total_read += bytes_read
-                remaining = remaining[bytes_read:]
+            _read_with_retry(fd, view_slice, block_size, use_o_direct)
         except OSError as exc:
             if should_delete(exc.errno):
                 delete_file = True

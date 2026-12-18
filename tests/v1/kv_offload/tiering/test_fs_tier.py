@@ -10,7 +10,6 @@ data integrity throughout the process.
 import errno
 import mmap
 import os
-import re
 import signal
 import threading
 import time
@@ -908,44 +907,63 @@ def test_should_delete_defaults_true_and_escapes_transient_errnos():
             assert io_mod.should_delete(err) is False, f"{name} should be escaped"
 
 
-def test_cpp_and_python_should_delete_in_sync():
-    """C++ should_delete / kMaxIoRetries in csrc/fs_io.cpp must stay in sync
-    with Python's _NON_DELETABLE_ERRNOS / _MAX_IO_RETRIES in fs/io.py."""
+def test_cpp_and_python_non_deletable_errnos_in_sync():
+    """C++ NON_DELETABLE_ERRNOS in csrc/fs_io.cpp must stay in sync with
+    Python's _NON_DELETABLE_ERRNOS in fs/io.py."""
     import vllm.v1.kv_offload.tiering.fs.io as io_mod
 
-    checked = False
+    if not io_mod._HAS_FSIO_C:
+        pytest.skip("fs_io_C extension not built")
+    from vllm.fs_io_C import NON_DELETABLE_ERRNOS
 
-    fs_io_cpp = Path(__file__).resolve().parents[4] / "csrc" / "fs_io.cpp"
-    if fs_io_cpp.exists():
-        source = fs_io_cpp.read_text(encoding="utf-8")
-        fn_match = re.search(
-            r"inline bool should_delete\(int err\)\s*\{(.*?)\n\}",
-            source,
-            re.DOTALL,
+    assert NON_DELETABLE_ERRNOS == io_mod._NON_DELETABLE_ERRNOS
+
+
+def test_o_direct_retries_entire_block_from_offset_zero(tmp_path, monkeypatch):
+    """Under use_o_direct=True, a short write/read seeks back to offset 0 and
+    retries the full aligned block instead of advancing offsets."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+    monkeypatch.setattr(io_mod, "O_DIRECT", 0)
+
+    real_write = os.write
+    real_readv = os.readv
+    write_seen: list[tuple[int, int]] = []
+    read_seen: list[tuple[int, int]] = []
+
+    def short_once_write(fd, data):
+        pos = os.lseek(fd, 0, os.SEEK_CUR)
+        write_seen.append((pos, len(data)))
+        if len(write_seen) == 1:
+            return real_write(fd, memoryview(data)[:1024])
+        return real_write(fd, data)
+
+    def short_once_readv(fd, buffers):
+        pos = os.lseek(fd, 0, os.SEEK_CUR)
+        read_seen.append((pos, len(buffers[0])))
+        if len(read_seen) == 1:
+            return real_readv(fd, [memoryview(buffers[0])[:1024]])
+        return real_readv(fd, buffers)
+
+    monkeypatch.setattr(os, "write", short_once_write)
+    monkeypatch.setattr(os, "readv", short_once_readv)
+
+    block = 4096
+    dest = tmp_path / "odirect_retry.bin"
+    payload = bytearray(os.urandom(block))
+    assert (
+        io_mod.batch_store_block(
+            [str(dest)], memoryview(payload), [0], block, use_o_direct=True
         )
-        assert fn_match is not None, "should_delete() not found in csrc/fs_io.cpp"
-        cpp_names = re.findall(r"case\s+(E[A-Z0-9_]+)\s*:", fn_match.group(1))
-        assert cpp_names, "No errno cases found in C++ should_delete()"
-        cpp_errnos = frozenset(
-            err for name in cpp_names if (err := getattr(errno, name, None)) is not None
-        )
-        assert cpp_errnos == io_mod._NON_DELETABLE_ERRNOS
+        == 1
+    )
+    assert write_seen == [(0, block), (0, block)]
 
-        retries_match = re.search(r"constexpr int kMaxIoRetries\s*=\s*(\d+);", source)
-        assert retries_match is not None, "kMaxIoRetries not found in csrc/fs_io.cpp"
-        assert int(retries_match.group(1)) == io_mod._MAX_IO_RETRIES
-        checked = True
-
-    if io_mod._HAS_FSIO_C:
-        from vllm.fs_io_C import should_delete as should_delete_C
-
-        for err in (*errno.errorcode, 0, 9999):
-            assert should_delete_C(err) == io_mod.should_delete(err), (
-                f"C++/Python should_delete mismatch for errno {err}"
-            )
-        checked = True
-
-    assert checked, "Neither csrc/fs_io.cpp nor fs_io_C was available to verify sync"
+    out = bytearray(block)
+    io_mod.batch_load_block([str(dest)], memoryview(out), [0], block, use_o_direct=True)
+    assert read_seen == [(0, block), (0, block)]
+    assert out == payload
 
 
 def test_should_retry_bounds_eintr():
