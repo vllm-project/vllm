@@ -120,7 +120,7 @@ class TestStreamingBenchmark(unittest.TestCase):
             )
         changed_rows = [row.copy() for row in result["requests"]]
         changed_rows[0]["output_tokens"] -= 1
-        with self.assertRaisesRegex(ValueError, "Request outputs or finish reasons"):
+        with self.assertRaisesRegex(ValueError, "output token counts or finish reasons"):
             compare(result, {**result, "requests": changed_rows})
         with self.assertRaisesRegex(ValueError, "Invalid request ID"):
             compare(result, {**result, "requests": [changed_rows[0]] * len(changed_rows)})

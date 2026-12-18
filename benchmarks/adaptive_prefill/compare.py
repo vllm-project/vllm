@@ -43,7 +43,7 @@ def compare(baseline, adaptive):
     baseline_requests, baseline_completion = completion_summary(baseline)
     adaptive_requests, adaptive_completion = completion_summary(adaptive)
     if baseline_requests != adaptive_requests:
-        raise ValueError("Request outputs or finish reasons differ")
+        raise ValueError("Request output token counts or finish reasons differ")
     metrics = (
         "decode_token_gap_p99_ms",
         "decode_stream_event_gap_p99_ms",
@@ -62,6 +62,7 @@ def compare(baseline, adaptive):
             "change_percent": (y / x - 1) * 100 if x and y is not None else None,
         }
     result["note"] = (
+        "Request matching checks output token counts and finish reasons. "
         "Hardware, server commit/config and idle load must also match; verify manually."
     )
     return result
