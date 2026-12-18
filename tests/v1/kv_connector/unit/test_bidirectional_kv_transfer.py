@@ -746,6 +746,41 @@ def test_remote_num_tokens_bounded_by_blocks():
     assert kv["remote_num_tokens"] > 0
 
 
+@pytest.mark.parametrize("has_mamba", [False, True])
+def test_d_node_excludes_in_flight_spec_tokens(has_mamba):
+    """With async scheduling and spec decode, the step still in flight when a
+    request finishes has advanced num_computed_tokens past the last token
+    (into another block here). D offers P only the tokens with final KV, and
+    nothing for a recurrent model, whose state that step already advanced."""
+    vllm_config = create_vllm_config(
+        kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG,
+    )
+    scheduler = create_scheduler(vllm_config)
+    BS = vllm_config.cache_config.block_size
+    req = create_request(
+        request_id=502, block_size=BS, num_tokens=3 * BS - 1, do_remote_prefill=True
+    )
+    req.kv_transfer_params["do_remote_prefill"] = False
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    # Last token and 3 drafts scheduled in the step still running.
+    req.num_computed_tokens = req.num_tokens - 1 + 4
+    assert isinstance(scheduler.connector, NixlConnector)
+    conn = scheduler.connector.connector_scheduler
+    assert conn is not None
+    conn._has_mamba = has_mamba
+    delay_free, kv = conn.request_finished(req, ([10, 11, 12, 13],))
+    if has_mamba:
+        # No params: P must not even ask D to release blocks D already freed.
+        assert not delay_free
+        assert kv is None
+        assert req.request_id not in conn._reqs_need_send
+    else:
+        assert delay_free
+        assert kv is not None
+        assert kv["remote_num_tokens"] == req.num_tokens - 1
+        assert [list(g) for g in kv["remote_block_ids"]] == [[10, 11, 12]]
+
+
 def test_kv_recompute_threshold_skips_small_transfer():
     """Edge case 3: When remote tokens are below kv_recompute_threshold,
     P should skip the remote pull and compute locally instead of

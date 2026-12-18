@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     kv_lease_extension,
 )
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -239,6 +240,16 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             self._reqs_need_save.pop(request.request_id, None)
             return False, None
 
+        # With async scheduling and spec decode, D's num_computed_tokens also
+        # counts the step still in flight (last token and drafts), whose KV
+        # isn't final: only the tokens before the last one are.
+        num_final_tokens = request.num_tokens - 1
+        in_flight = is_d_node and request.num_computed_tokens > num_final_tokens
+        if in_flight and self._has_mamba:
+            # That step also moved the recurrent state past them: offer nothing,
+            # so P prefills the next turn locally.
+            return False, None
+
         # TODO: check whether block_ids actually ever be 0. If not we could
         # remove the conditional below
         delay_free_blocks = any(len(group) > 0 for group in block_ids)
@@ -261,13 +272,18 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # initial lease, extended by heartbeats; D blocks: the turn-2 TTL.
             blocks_expiry_time = time.perf_counter() + request_kv_blocks_ttl
             self._reqs_need_send[request.request_id] = blocks_expiry_time
+            remote_num_tokens = request.num_computed_tokens
+            if in_flight:
+                # P aligns D's blocks from the end: drop those past the final KV
+                # while the lists still start at token 0.
+                remote_num_tokens = num_final_tokens
+                keep = cdiv(remote_num_tokens, self.block_size)
+                block_ids = tuple(group[:keep] for group in block_ids)
             # NOTE HMA will "mark" empty/null blocks in groups with 0s (eg SWA ones),
             # trimming down after allocating for the whole sequence length. Empty
             # blocks are always at the start of the list.
             # Here we "unpad" blocks to send the actual remote blocks to be read.
             block_ids = self.get_exchange_clipped_blocks(block_ids)
-
-            remote_num_tokens = request.num_computed_tokens
 
         return delay_free_blocks, dict(
             do_remote_prefill=is_p_node,
