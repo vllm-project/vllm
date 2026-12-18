@@ -430,6 +430,15 @@ class LoRAModelManager:
             "Use LRUCacheLoRAModelManager for pinning"
         )
 
+    @property
+    def language_punica_wrapper(self) -> PunicaWrapperBase:
+        prefix = (
+            self.mm_mapping.language_model[0]
+            if self.supports_mm
+            else DEFAULT_LANGUAGE_WRAPPER_KEY
+        )
+        return self.punica_wrapper_mapping[prefix]
+
     def _set_adapter_mapping(self, mapping: LoRAMapping) -> None:
         # Default to the main language model wrapper
         if not (self.supports_mm and self.supports_tower_connector_lora):

@@ -422,6 +422,50 @@ test_params = {
 
 DTYPES = [torch.float16, torch.bfloat16]
 DEVICES = [f"{DEVICE_TYPE}:{0}"]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires the GPU Punica wrapper"
+)
+def test_update_metadata_groups_known_adapter_slots(device):
+    from vllm.config import LoRAConfig
+    from vllm.lora.layers import LoRAMapping
+    from vllm.lora.punica_wrapper.punica_gpu import PunicaWrapperGPU
+
+    wrapper = PunicaWrapperGPU(
+        8,
+        8,
+        device,
+        lora_config=LoRAConfig(max_loras=4, specialize_active_lora=True),
+    )
+    reference = LoRAKernelMeta.make(
+        4, 8, device, wrapper.token_mapping_meta.captured_lora_counts
+    )
+    for adapter_ids, slots in (
+        ((13, 0, 7, 13, 17), (3, -1, 0, 3, 2)),
+        ((13, 13), (3, 3)),
+        ((0, 0), (-1, -1)),
+    ):
+        wrapper.update_metadata(
+            LoRAMapping(adapter_ids, adapter_ids[1:]), [7, None, 17, 13], 4, 1024
+        )
+        for meta, row_slots in (
+            (wrapper.token_mapping_meta, slots),
+            (wrapper.prompt_mapping_meta, slots[1:]),
+        ):
+            reference.prepare_tensors(torch.tensor(row_slots, device=device))
+            actual = meta.meta_args(len(row_slots), True)
+            expected = reference.meta_args(len(row_slots), True)
+            if reference.no_lora_flag_cpu.item():
+                actual = (actual[0], *actual[-2:])
+                expected = (expected[0], *expected[-2:])
+            for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
+                torch.testing.assert_close(
+                    actual_tensor, expected_tensor, rtol=0, atol=0
+                )
+
+
 SEED = [0]
 
 

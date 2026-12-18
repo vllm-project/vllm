@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from vllm.utils.torch_utils import async_tensor_h2d
+
 
 @dataclass(slots=True)
 class LoRAKernelMeta:
@@ -97,6 +99,42 @@ class LoRAKernelMeta:
             else [],
         )
 
+    @classmethod
+    def make_fixed_slots(
+        cls, max_loras: int, max_num_tokens: int, device: torch.device
+    ) -> "LoRAKernelMeta":
+        """Keep one launch shape for every adapter mix, including padding."""
+        meta = cls.make(max_loras, max_num_tokens, device)
+        torch.arange(-1, max_loras, out=meta.active_lora_ids)
+        meta.num_active_loras_cpu.copy_(meta.default_num_active_loras_cpu)
+        return meta
+
+    def prepare_replay(
+        self, mapping: torch.Tensor | None, rows: torch.Tensor, num_tokens: int
+    ) -> None:
+        """Gather token slots and regroup them without reading GPU data on the host."""
+        slots = self.token_lora_mapping[:num_tokens]
+        num_rows = rows.numel() if mapping is not None else 0
+        # mapping is the full batch's token-row to lora slow tensor (before trimming)
+        if mapping is not None:
+            torch.index_select(mapping, 0, rows, out=slots[:num_rows])
+        slots[num_rows:].fill_(-1)
+
+        self._group_tokens(slots, self.active_lora_ids.numel())
+
+    def _group_tokens(self, slots: torch.Tensor, num_slots: int) -> None:
+        sorted_slots, order = torch.sort(slots, stable=True)
+        self.token_indices_sorted_by_lora_ids[: slots.numel()].copy_(order)
+        starts = self.lora_token_start_loc[: num_slots + 1]
+        torch.searchsorted(
+            sorted_slots,
+            self.active_lora_ids[:num_slots],
+            out_int32=True,
+            out=starts[:-1],
+        )
+        starts[-1:].fill_(slots.numel())
+        torch.sub(starts[1:], starts[:-1], out=self.num_tokens_per_lora[:num_slots])
+
     def _reset(self):
         self.active_lora_ids.fill_(-1)
         self.num_tokens_per_lora.fill_(0)
@@ -104,19 +142,28 @@ class LoRAKernelMeta:
         self.no_lora_flag_cpu.fill_(False)
         self.num_active_loras_cpu.fill_(0)
 
-    def prepare_tensors(self, token_lora_mapping: torch.Tensor) -> None:
+    def prepare_tensors(
+        self,
+        token_lora_mapping: torch.Tensor,
+        *,
+        active_slots: list[int] | None = None,
+    ) -> None:
         """Prepare kernel metadata tensors for the current forward pass.
 
         Args:
             token_lora_mapping (torch.Tensor): Tensor containing lora indices
                 for each input token.
+            active_slots: Sorted distinct token slots, when known on the host.
 
         """
         self._reset()
 
-        # Check and record no-lora case.
-        no_lora = torch.all(token_lora_mapping == -1)
-        self.no_lora_flag_cpu[0] = no_lora
+        no_lora = (
+            bool(torch.all(token_lora_mapping == -1))
+            if active_slots is None
+            else not active_slots or active_slots == [-1]
+        )
+        self.no_lora_flag_cpu.fill_(no_lora)
 
         num_tokens = token_lora_mapping.size(0)
 
@@ -129,25 +176,23 @@ class LoRAKernelMeta:
             # Early exit. LoRA kernels will not be run.
             return
 
-        # token_indices_sorted_by_lora_ids
-        _, token_indices_sorted_by_lora_ids = torch.sort(
-            token_lora_mapping, stable=True
-        )
-        # start gpu transfer
-        self.token_indices_sorted_by_lora_ids[:num_tokens].copy_(
-            token_indices_sorted_by_lora_ids, non_blocking=True
-        )
-
-        # active_lora_ids, num_tokens_per_lora
-        lora_ids, num_tokens_per_lora = torch.unique(
-            token_lora_mapping, sorted=True, return_counts=True
-        )
-        self.active_lora_ids[: lora_ids.size(0)].copy_(lora_ids, non_blocking=True)
-        self.num_tokens_per_lora[: num_tokens_per_lora.size(0)].copy_(
-            num_tokens_per_lora, non_blocking=True
-        )
-
-        num_active_loras = lora_ids.size(0)
+        if active_slots is None:
+            # Callers that only have a device mapping need to discover its slots.
+            _, order = torch.sort(token_lora_mapping, stable=True)
+            self.token_indices_sorted_by_lora_ids[:num_tokens].copy_(order)
+            lora_ids, counts = torch.unique(
+                token_lora_mapping, sorted=True, return_counts=True
+            )
+            num_active_loras = lora_ids.numel()
+            self.active_lora_ids[:num_active_loras].copy_(lora_ids)
+            self.num_tokens_per_lora[:num_active_loras].copy_(counts)
+            self.lora_token_start_loc[1 : num_active_loras + 1].copy_(
+                torch.cumsum(counts, dim=0)
+            )
+        else:
+            num_active_loras = len(active_slots)
+            async_tensor_h2d(active_slots, out=self.active_lora_ids[:num_active_loras])
+            self._group_tokens(self.token_lora_mapping[:num_tokens], num_active_loras)
 
         # Round up num_active_loras to match cudagraph capture keys.
         # This ensures the kernel grid dimension matches the captured graph.
@@ -157,12 +202,6 @@ class LoRAKernelMeta:
                 num_active_loras = self.captured_lora_counts[idx]
 
         self.num_active_loras_cpu[0] = num_active_loras
-
-        # lora_token_start_loc
-        lora_token_start_loc = torch.cumsum(num_tokens_per_lora, dim=0)
-        self.lora_token_start_loc[1 : 1 + lora_token_start_loc.size(0)].copy_(
-            lora_token_start_loc, non_blocking=True
-        )
 
     def meta_args(
         self,

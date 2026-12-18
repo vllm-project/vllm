@@ -679,8 +679,7 @@ class CompilationConfig:
     cudagraph_decoder_replay: bool = True
     """Run the decoder replay layers of YOCO models (e.g. DeepSeek-V4.1) in CUDA
     graphs of their own, and trim them in PIECEWISE graph steps. Requires
-    breakable PIECEWISE graphs; off under LoRA, prompt embeddings and non-first
-    PP ranks."""
+    breakable PIECEWISE graphs; off with prompt embeddings or on non-first PP ranks."""
 
     decoder_replay_cudagraph_capture_sizes: list[int] = field(default_factory=list)
     """Decoder replay CUDA graph sizes for YOCO models (e.g. DeepSeek-V4.1), at

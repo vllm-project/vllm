@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -23,6 +23,9 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
+
+if TYPE_CHECKING:
+    from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 
 class ModelSpecificAttnMetadata:
@@ -153,6 +156,10 @@ class ModelState(ABC):
     ) -> None:
         """Capture the CUDA graphs this state runs inside the model's forward,
         on `stream`: the model graphs' capture stream."""
+        return None
+
+    def set_language_lora_wrapper(self, wrapper: "PunicaWrapperBase") -> None:
+        """Provide the worker's language LoRA wrapper before graph capture."""
         return None
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
