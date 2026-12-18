@@ -101,6 +101,127 @@ def test_torch_profiler_rebuilds_one_shot_profiler_each_round(tmp_path):
         profiler.stop.assert_called_once_with()
 
 
+@pytest.mark.parametrize(
+    ("wait_iterations", "warmup_iterations", "active_iterations"),
+    [(0, 1, 1), (1, 1, 2), (2, 0, 2)],
+)
+def test_torch_profiler_schedule_stops_after_active_window(
+    tmp_path, wait_iterations, warmup_iterations, active_iterations
+):
+    trace_paths: list[str] = []
+
+    def export_trace(prof: torch.profiler.profile) -> None:
+        path = str(tmp_path / "trace.json")
+        prof.export_chrome_trace(path)
+        trace_paths.append(path)
+
+    wrapper = TorchProfilerWrapper(
+        ProfilerConfig(
+            profiler="torch",
+            torch_profiler_dir=str(tmp_path),
+            torch_profiler_dump_cuda_time_total=False,
+            torch_profiler_with_stack=False,
+            wait_iterations=wait_iterations,
+            warmup_iterations=warmup_iterations,
+            active_iterations=active_iterations,
+        ),
+        worker_name="worker",
+        local_rank=1,
+        activities=["CPU"],
+        on_trace_ready=export_trace,
+    )
+    wrapper.start()
+    try:
+        total_iterations = wait_iterations + warmup_iterations + active_iterations
+        for iteration in range(total_iterations):
+            wrapper.step()
+            with torch.profiler.record_function(
+                f"profiler_schedule_iteration_{iteration}"
+            ):
+                pass
+        running_after_schedule = wrapper.is_running
+        annotating_after_schedule = wrapper.should_annotate
+    finally:
+        wrapper.stop()
+
+    assert not running_after_schedule
+    assert not annotating_after_schedule
+    assert len(trace_paths) == 1
+    with open(trace_paths[0], encoding="utf-8", errors="replace") as f:
+        events = json.load(f)["traceEvents"]
+    # profiler.start() consumes schedule step 0, so the first active worker
+    # iteration is wait + warmup - 1.
+    first_active = max(wait_iterations + warmup_iterations - 1, 0)
+    expected = {
+        f"profiler_schedule_iteration_{i}"
+        for i in range(first_active, first_active + active_iterations)
+    }
+    actual = {
+        event["name"]
+        for event in events
+        if event.get("name", "").startswith("profiler_schedule_iteration_")
+    }
+    assert actual == expected
+
+    # An automatic stop must release the wrapper for a later session.
+    wrapper.start()
+    assert wrapper.is_running
+    wrapper.stop()
+
+
+@pytest.mark.parametrize(
+    ("active_iterations", "max_iterations"),
+    [(5, 2), (2, 10)],
+)
+def test_torch_profiler_schedule_respects_max_iterations(
+    tmp_path, active_iterations, max_iterations
+):
+    trace_paths: list[str] = []
+
+    def export_trace(prof: torch.profiler.profile) -> None:
+        path = str(tmp_path / "trace.json")
+        prof.export_chrome_trace(path)
+        trace_paths.append(path)
+
+    wrapper = TorchProfilerWrapper(
+        ProfilerConfig(
+            profiler="torch",
+            torch_profiler_dir=str(tmp_path),
+            torch_profiler_dump_cuda_time_total=False,
+            torch_profiler_with_stack=False,
+            warmup_iterations=1,
+            active_iterations=active_iterations,
+            max_iterations=max_iterations,
+        ),
+        worker_name="worker",
+        local_rank=1,
+        activities=["CPU"],
+        on_trace_ready=export_trace,
+    )
+    wrapper.start()
+    try:
+        recorded_iterations = min(active_iterations, max_iterations)
+        for iteration in range(recorded_iterations + 1):
+            wrapper.step()
+            with torch.profiler.record_function(f"profiler_max_iteration_{iteration}"):
+                pass
+        running_after_limit = wrapper.is_running
+    finally:
+        wrapper.stop()
+
+    assert not running_after_limit
+    assert len(trace_paths) == 1
+    with open(trace_paths[0], encoding="utf-8", errors="replace") as f:
+        events = json.load(f)["traceEvents"]
+    expected = {f"profiler_max_iteration_{i}" for i in range(recorded_iterations)}
+    actual = {
+        event["name"]
+        for event in events
+        if event.get("name", "").startswith("profiler_max_iteration_")
+    }
+    assert actual == expected
+
+
 def test_torch_profiler_records_each_profile_round(tmp_path):
     trace_paths: list[str] = []
 
