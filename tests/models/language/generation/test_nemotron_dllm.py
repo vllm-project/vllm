@@ -748,7 +748,6 @@ def _assert_ar_runner(obj):
 def test_ar_logits_and_generation(monkeypatch, hf_overrides, fp32_reference):
     """Both AR selectors use causal HF logits and ordinary cached generation."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     from vllm import LLM, SamplingParams
     from vllm.distributed import cleanup_dist_env_and_memory
     from vllm.inputs import TokensPrompt

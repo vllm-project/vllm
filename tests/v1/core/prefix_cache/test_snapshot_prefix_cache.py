@@ -1694,11 +1694,9 @@ def test_repair_skips_a_snapshot_its_eviction_already_removed():
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 @pytest.mark.parametrize("layout", ["fa", "fa2"])
 def test_in_step_preemption_rolls_back_unwritten_blocks(layout: str, mode: str):
-    """A running request is scheduled, caches its next chunk, then is
-    preempted in the same `schedule()` by a higher-priority request. Its
-    just-cached blocks never get KV: the snapshot index uncaches them, block
-    mode (pre-existing) leaves them hashed, and with one group a later
-    request hits one. Snapshot mode runs block mode on one group."""
+    """The last chunk of a request preempted before execution has no KV.
+    Neither cache mode can reuse it, including the single-group fallback.
+    """
     scheduler = _scheduler(
         LAYOUTS[layout](),
         num_blocks=11 if layout == "fa" else 21,
@@ -1719,7 +1717,7 @@ def test_in_step_preemption_rolls_back_unwritten_blocks(layout: str, mode: str):
     # of its blocks.
     _step(scheduler)
     assert low.status == RequestStatus.PREEMPTED
-    assert _hit(scheduler, prompt) == (112 if layout == "fa" else 96)
+    assert _hit(scheduler, prompt) == 96
     _drain(scheduler)
 
 

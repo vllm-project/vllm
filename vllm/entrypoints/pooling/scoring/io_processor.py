@@ -814,21 +814,21 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         model_config = self.model_config
         tokenizer = self.tokenizer
 
-        chat_template_kwargs = self.renderer.resolve_chat_params(
-            ChatParams(),
+        chat_params = self.renderer.resolve_chat_params(
+            ChatParams(
+                chat_template_content_format=chat_template_content_format or "auto",
+                chat_template_kwargs=chat_template_kwargs or {},
+            ),
             template_config=self.chat_template_config,
-            template_kwargs=chat_template_kwargs,
-        ).chat_template_kwargs
+        )
+        chat_template_kwargs = chat_params.chat_template_kwargs
         if chat_template is None and self.saved_chat_template is not None:
             chat_template = self.saved_chat_template
             chat_template_kwargs = merge_kwargs(
                 self.saved_chat_template_kwargs, chat_template_kwargs
             )
 
-        given_format = (
-            chat_template_content_format
-            or self.chat_template_config.chat_template_content_format
-        )
+        given_format = chat_params.chat_template_content_format
         content_format: ChatTemplateContentFormat = "string"
         if chat_template is not None:
             content_format = (

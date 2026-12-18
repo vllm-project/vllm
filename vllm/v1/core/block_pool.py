@@ -3,6 +3,7 @@
 import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from operator import attrgetter
 from typing import Any, Protocol
 
 from vllm.distributed.kv_events import (
@@ -34,6 +35,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+_GET_BLOCK_ID = attrgetter("block_id")
 
 # Per drop, in order, the blocks an `EvictionSource` released: those that lost
 # their last hold and, with hits inside a block, held blocks to trim.
@@ -883,6 +885,10 @@ class BlockPool:
                 block.ref_cnt = 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
+        # Return blocks in ascending block_id order so P/D KV transfers
+        # coalesce contiguous (+1, +1) ranges without changing evicted victims.
+        if len(ret) > 1:
+            ret.sort(key=_GET_BLOCK_ID)
         return ret
 
     def _reclaim_cache_held(self, num_blocks: int) -> None:

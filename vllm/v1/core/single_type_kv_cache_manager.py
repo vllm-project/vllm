@@ -1316,9 +1316,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             alignment_tokens=alignment_tokens,
         )
 
-        # The number of contiguous blocks needed for a prefix cache hit.
+        # The number of contiguous blocks needed for a prefix cache hit: every
+        # block the hit retains (see get_num_skipped_tokens).
         sliding_window_contiguous_blocks = cdiv(
-            manager_config.params.sliding_window - 1, block_size
+            cls.sliding_window_reach(manager_config), block_size
         )
 
         # TODO: reduce i by sliding_window_contiguous_blocks when cache miss, to
@@ -1401,7 +1402,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             # drops a block that could serve a hit.
             return None
 
-        need = cdiv(manager_config.params.sliding_window - 1, block_size)
+        need = cdiv(cls.sliding_window_reach(manager_config), block_size)
 
         mask = [False] * (end_block - start_block)
 
@@ -1619,7 +1620,8 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
         cls, params: _TailBackedSlidingWindowManager.Params, block_size: int
     ) -> int:
         # Resend, extension, and shared-prefix boundaries.
-        return 3 * cdiv(params.sliding_window - 1, block_size)
+        num_retained_tokens = params.sliding_window - 1 + params.extra_retained_tokens
+        return 3 * cdiv(num_retained_tokens, block_size)
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
