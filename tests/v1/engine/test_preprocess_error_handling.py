@@ -22,8 +22,9 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+from vllm.outputs import RequestError
 from vllm.platforms import current_platform
 from vllm.v1.engine import (
     EngineCoreOutputs,
@@ -56,13 +57,41 @@ def test_decode_error_does_not_stop_input_processing(
     decoder = MsgpackDecoder(EngineCoreRequest)
 
     with caplog.at_level(logging.ERROR, logger="vllm.v1.engine.core"):
-        assert _decode_add_request(decoder, encoder.encode(malformed_request)) is None
+        error = _decode_add_request(decoder, encoder.encode(malformed_request))
+    assert isinstance(error, RequestError)
+    assert error.code == "validation_error"
+    assert "Expected `int`, got `float`" in error.message
+    assert isinstance(error.to_exception(), VLLMValidationError)
 
     request = _decode_add_request(decoder, encoder.encode(valid_request))
-    assert request is not None
+    assert isinstance(request, EngineCoreRequest)
     assert request.request_id == "good"
     np.testing.assert_array_equal(request.prompt_token_ids, [1])
     assert "Failed to deserialize ADD request" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "failure", [queue.Empty(), RuntimeError("Private tensor transport details")]
+)
+def test_add_tensor_ipc_failure_is_internal_error(failure, caplog):
+    def receive_tensor(dtype, shape, metadata):
+        raise failure
+
+    request = msgspec.structs.replace(make_decode_error_request(), priority=0)
+    payload = msgspec.msgpack.decode(MsgpackEncoder().encode(request)[0])
+    payload[EngineCoreRequest.__struct_fields__.index("prompt_embeds")] = [
+        "float32",
+        [1],
+        {},
+    ]
+    decoder = MsgpackDecoder(EngineCoreRequest, oob_tensor_provider=receive_tensor)
+    with caplog.at_level(logging.ERROR, logger="vllm.v1.engine.core"):
+        error = _decode_add_request(decoder, [msgspec.msgpack.encode(payload)])
+    assert error == RequestError(
+        code="internal_error", message="Failed to deserialize ADD request."
+    )
+    assert isinstance(error.to_exception(), GenerationError)
+    assert any(r.exc_info and r.exc_info[1] is failure for r in caplog.records)
 
 
 def make_decode_error_request(client_index=0):
@@ -140,6 +169,7 @@ def test_decode_error_socket_recovery(vllm_runner, monkeypatch):
         assert output.finish_reason == FinishReason.ERROR
         assert output.error is not None
         assert output.error.code == "validation_error"
+        assert "Expected `int`, got `float`" in output.error.message
 
         params = SamplingParams(temperature=0, max_tokens=2)
         rejected = llm.generate("Hello", params, priority=[0.5], use_tqdm=False)
