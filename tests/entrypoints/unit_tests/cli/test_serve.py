@@ -57,11 +57,13 @@ def test_headless_rejects_hybrid_lb_before_building_engine_config():
         data_parallel_hybrid_lb=True,
     )
 
-    with patch(
-        "vllm.entrypoints.cli.serve.vllm.AsyncEngineArgs.from_cli_args"
-    ) as from_cli_args:
-        with pytest.raises(ValueError, match="hybrid_lb is not applicable"):
-            run_headless(args)
+    with (
+        patch(
+            "vllm.entrypoints.cli.serve.vllm.AsyncEngineArgs.from_cli_args"
+        ) as from_cli_args,
+        pytest.raises(ValueError, match="hybrid_lb is not applicable"),
+    ):
+        run_headless(args)
 
     from_cli_args.assert_not_called()
 
