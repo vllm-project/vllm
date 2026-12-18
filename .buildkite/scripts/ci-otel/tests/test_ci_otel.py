@@ -1741,3 +1741,46 @@ def test_export_logs_otlp_http_stage_and_status_without_body(monkeypatch, capsys
     assert "CI timing upload skipped: otlp HTTP 401" in stderr
     assert "INTERNAL_OTLP_BODY" not in stderr
     assert "oidc-secret-jwt" not in stderr
+
+
+def test_load_nvml_under_bes_uses_trusted_sysconfig_and_ignores_untrusted_paths(
+    tmp_path,
+):
+    """Under -BES, load_nvml resolves vllm from sysconfig, not cwd/PYTHONPATH."""
+    trusted_lib = tmp_path / "trusted_site"
+    trusted_nvml = trusted_lib / "vllm" / "third_party" / "pynvml.py"
+    trusted_nvml.parent.mkdir(parents=True)
+    trusted_nvml.write_text('MARKER = "trusted"\n')
+
+    evil_dir = tmp_path / "evil"
+    evil_nvml = evil_dir / "vllm" / "third_party" / "pynvml.py"
+    evil_nvml.parent.mkdir(parents=True)
+    evil_nvml.write_text('raise RuntimeError("untrusted PYTHONPATH loaded")\n')
+    (evil_dir / "sitecustomize.py").write_text(
+        'raise RuntimeError("untrusted sitecustomize loaded")\n'
+    )
+
+    cwd_nvml = tmp_path / "vllm" / "third_party" / "pynvml.py"
+    cwd_nvml.parent.mkdir(parents=True)
+    cwd_nvml.write_text('raise RuntimeError("untrusted cwd loaded")\n')
+
+    probe = (
+        "import sys, sysconfig; "
+        f"sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+        f"sysconfig.get_paths = lambda *a, **k: {{'purelib': {str(trusted_lib)!r}, "
+        f"'platlib': {str(trusted_lib)!r}}}; "
+        "import ci_gpu; "
+        "mod = ci_gpu.load_nvml(); "
+        "assert mod.MARKER == 'trusted'; "
+        "print(mod.MARKER)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-BES", "-c", probe],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=8,
+        env={"PATH": os.environ["PATH"], "PYTHONPATH": str(evil_dir)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "trusted"

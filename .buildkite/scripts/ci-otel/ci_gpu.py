@@ -16,6 +16,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import uuid as uuid_module
@@ -106,14 +107,40 @@ def visible_mig_devices() -> list[str]:
     return list(dict.fromkeys(devices))[:MAX_DEVICES]
 
 
+def _trusted_nvml_path() -> Path | None:
+    """Find bundled pynvml in trusted sysconfig install dirs under -S."""
+    schemes: list[str | None] = [None]
+    available = set(sysconfig.get_scheme_names())
+    for scheme in ("posix_local", "deb_system", "posix_prefix"):
+        if scheme in available:
+            schemes.append(scheme)
+    seen: set[str] = set()
+    for scheme in schemes:
+        paths = sysconfig.get_paths() if scheme is None else sysconfig.get_paths(scheme)
+        for key in ("purelib", "platlib"):
+            lib_dir = paths.get(key)
+            if not lib_dir or lib_dir in seen:
+                continue
+            seen.add(lib_dir)
+            candidate = Path(lib_dir) / "vllm" / "third_party" / "pynvml.py"
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 def load_nvml():
     """Load the standalone bundled binding without importing vLLM or Torch."""
     # Test images install vLLM as a wheel and keep only tests/helpers in the
     # checkout. Finding the top-level package does not execute its __init__.
-    package = importlib.util.find_spec("vllm")
-    if package is None or package.origin is None:
-        raise ImportError("Installed vLLM package unavailable")
-    path = Path(package.origin).parent / "third_party/pynvml.py"
+    if sys.flags.no_site:
+        path = _trusted_nvml_path()
+        if path is None:
+            raise ImportError("Installed vLLM package unavailable")
+    else:
+        package = importlib.util.find_spec("vllm")
+        if package is None or package.origin is None:
+            raise ImportError("Installed vLLM package unavailable")
+        path = Path(package.origin).parent / "third_party/pynvml.py"
     spec = importlib.util.spec_from_file_location("ci_nvml", path)
     if spec is None or spec.loader is None:
         raise ImportError("Bundled NVML binding unavailable")
