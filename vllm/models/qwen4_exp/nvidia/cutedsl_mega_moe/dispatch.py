@@ -331,6 +331,7 @@ class DispatchSort:
             if bidx == 0:
                 if tidx == 0:
                     ptx.st_b32(lws + ll.fc1_ctr, 0)
+            cute.arch.barrier()
             signal_peers_once(lws + ll.arrive0, G, pb, sl.rout_flag, rank, ep + 1)
         else:
             signal_peers_once(lws + ll.arrive0, G, pb, sl.disp_cnt, rank)
