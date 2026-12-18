@@ -597,10 +597,24 @@ def test_string_scoring_templates_keep_model_placeholders(
     assert prompt == "a<|vision_start|><|image_pad|><|vision_end|>"
 
 
+def test_scoring_auto_uses_configured_content_format(llm_reranker_processor):
+    processor = llm_reranker_processor
+    processor.chat_template_config.chat_template_content_format = "openai"
+    prompt, _ = processor.get_score_prompt(
+        "a",
+        "bc",
+        {},
+        chat_template="{{ 'string' if messages[0].content is string else 'openai' }}",
+        chat_template_content_format="auto",
+    )
+    assert prompt == "openai"
+
+
 def test_scoring_detects_structured_content_with_saved_template(
     multimodal_reranker_processor,
 ):
     processor = multimodal_reranker_processor
+    processor.chat_template_config.chat_template_content_format = "auto"
     prompt, _ = processor.get_score_prompt(
         "a", "bc", {}, chat_template_content_format="auto"
     )
