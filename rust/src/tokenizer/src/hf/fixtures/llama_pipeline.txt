@@ -1,0 +1,40 @@
+llama(legacy=false, add_prefix_space=true)
+  "hello world" -> ["▁hello", "▁world"]
+  "hello</s>world" -> ["▁hello", "</s>", "world"]
+  "hello</s>\nworld" -> ["▁hello", "</s>", "<0x0A>", "world"]
+  "<s>hello</s><s>world" -> ["<s>", "hello", "</s>", "<s>", "world"]
+  " hello" -> ["▁hello"]
+  "hello </s> world" -> ["▁hello", "▁", "</s>", "▁world"]
+  decode: "hello</s>\nworld"
+llama(legacy=true, add_prefix_space=true)
+  "hello world" -> ["▁hello", "▁world"]
+  "hello</s>world" -> ["▁hello", "</s>", "▁world"]
+  "hello</s>\nworld" -> ["▁hello", "</s>", "▁", "<0x0A>", "world"]
+  "<s>hello</s><s>world" -> ["<s>", "▁hello", "</s>", "<s>", "▁world"]
+  " hello" -> ["▁hello"]
+  "hello </s> world" -> ["▁hello", "▁", "</s>", "▁world"]
+  decode: "hello</s> \nworld"
+llama(legacy=false, add_prefix_space=false)
+  "hello world" -> ["hello", "▁world"]
+  "hello</s>world" -> ["hello", "</s>", "world"]
+  "hello</s>\nworld" -> ["hello", "</s>", "<0x0A>", "world"]
+  "<s>hello</s><s>world" -> ["<s>", "hello", "</s>", "<s>", "world"]
+  " hello" -> ["▁hello"]
+  "hello </s> world" -> ["hello", "▁", "</s>", "▁world"]
+  decode: "hello</s>\nworld"
+code_llama(add_prefix_space=true)
+  "hello world" -> ["▁hello", "▁world"]
+  "hello</s>world" -> ["▁hello", "</s>", "world"]
+  "hello</s>\nworld" -> ["▁hello", "</s>", "<0x0A>", "world"]
+  "<s>hello</s><s>world" -> ["<s>", "hello", "</s>", "<s>", "world"]
+  " hello" -> ["▁hello"]
+  "hello </s> world" -> ["▁hello", "▁", "</s>", "▁world"]
+  decode: "hello</s>\nworld"
+code_llama(add_prefix_space=false)
+  "hello world" -> ["hello", "▁world"]
+  "hello</s>world" -> ["hello", "</s>", "world"]
+  "hello</s>\nworld" -> ["hello", "</s>", "<0x0A>", "world"]
+  "<s>hello</s><s>world" -> ["<s>", "hello", "</s>", "<s>", "world"]
+  " hello" -> ["▁hello"]
+  "hello </s> world" -> ["hello", "▁", "</s>", "▁world"]
+  decode: "hello</s>\nworld"
