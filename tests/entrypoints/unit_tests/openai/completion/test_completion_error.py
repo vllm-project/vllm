@@ -664,15 +664,20 @@ async def test_completion_suffix_rejects_token_prompt(
 
 
 @pytest.mark.asyncio
-async def test_completion_error_non_stream():
-    """Test finish_reason='error' returns 500 InternalServerError (non-streaming)."""
+@pytest.mark.parametrize("remote_prefill", [False, True])
+async def test_completion_error_non_stream(remote_prefill):
+    """Test finish_reason='error' returns 500 InternalServerError (non-streaming).
+    A remote-prefill request the engine failed is not reported as rejected: the
+    engine's KV connector already released the producer's blocks."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
     mock_engine.model_config = MockModelConfig()
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
+    mock_engine.notify_kv_transfer_request_rejected = AsyncMock()
 
     serving_completion = _build_serving_completion(mock_engine)
+    serving_completion.has_kv_connector = remote_prefill
 
     completion_output = CompletionOutput(
         index=0,
@@ -706,10 +711,12 @@ async def test_completion_error_non_stream():
         prompt="Test prompt",
         max_tokens=10,
         stream=False,
+        kv_transfer_params={"do_remote_prefill": True} if remote_prefill else None,
     )
 
     with pytest.raises(GenerationError):
         await serving_completion.create_completion(request)
+    mock_engine.notify_kv_transfer_request_rejected.assert_not_awaited()
 
 
 @pytest.mark.asyncio

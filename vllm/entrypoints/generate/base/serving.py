@@ -272,6 +272,10 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
             if not isinstance(result, ErrorResponse):
                 notify = False
             return result
+        except GenerationError:
+            # The engine finished the request, so its connector already did.
+            notify = False
+            raise
         finally:
             if notify:
                 try:
