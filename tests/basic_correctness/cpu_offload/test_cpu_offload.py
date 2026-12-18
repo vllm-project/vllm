@@ -117,6 +117,58 @@ def test_uva_fallback_stages_only_offloaded_parameters(monkeypatch):
     assert offloader.cpu_offload_bytes == expected_bytes
 
 
+def test_prefetch_skips_cpu_and_meta_parameters():
+    """Layers without accelerator parameters are not offloaded."""
+    offloader = PrefetchOffloader(group_size=1, num_in_group=1, prefetch_step=1)
+    layer = nn.Linear(4, 4)
+    layer.meta_weight = nn.Parameter(torch.empty(4, 4, device="meta"))
+
+    offloader.wrap_modules(iter([layer]))
+
+    assert not offloader.module_offloaders
+
+
+@requires_accelerator
+def test_prefetch_offloads_only_accelerator_parameters():
+    """CPU host tables and meta weights are excluded from the whitelist."""
+    device = torch.device(current_platform.device_type)
+    offloader = PrefetchOffloader(group_size=1, num_in_group=1, prefetch_step=1)
+    layer = nn.Linear(4, 4, device=device)
+    layer.host_table = nn.Parameter(torch.ones(4, 4))
+    layer.meta_weight = nn.Parameter(torch.empty(4, 4, device="meta"))
+
+    offloader.wrap_modules(iter([layer]))
+    (module_offloader,) = offloader.module_offloaders
+    module_offloader.post_init()
+
+    expected_bytes = sum(
+        param.numel() * param.element_size() for param in (layer.weight, layer.bias)
+    )
+    assert module_offloader.offloaded_bytes == expected_bytes
+
+
+@requires_accelerator
+def test_prefetch_rejects_parameters_shared_across_layers():
+    device = torch.device(current_platform.device_type)
+    layers = [nn.Linear(4, 4, device=device) for _ in range(2)]
+    layers[1].weight = layers[0].weight
+    offloader = PrefetchOffloader(group_size=1, num_in_group=1, prefetch_step=1)
+
+    with pytest.raises(ValueError, match="shared"):
+        offloader.wrap_modules(iter(layers))
+
+
+@requires_accelerator
+def test_prefetch_rejects_shared_parameter_from_unselected_layer():
+    device = torch.device(current_platform.device_type)
+    layers = [nn.Linear(4, 4, device=device) for _ in range(2)]
+    layers[1].weight = layers[0].weight
+    offloader = PrefetchOffloader(group_size=2, num_in_group=1, prefetch_step=1)
+
+    with pytest.raises(ValueError, match="shared"):
+        offloader.wrap_modules(iter(layers))
+
+
 @pytest.mark.parametrize(
     ("offload_kwargs", "offloader_type"),
     [
