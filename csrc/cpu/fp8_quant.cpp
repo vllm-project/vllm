@@ -121,6 +121,21 @@ inline float row_absmax(const scalar_t* __restrict__ in, int64_t n) {
 }
 
 template <typename scalar_t, typename fp8_t>
+inline void quant_row_with_scale(fp8_t* __restrict__ out,
+                                 const scalar_t* __restrict__ in, int64_t n,
+                                 float scale) {
+  // A zero scale accompanies all-zero data: multiply by 0 instead of 1/0
+  // (inf) so zeros do not become NaN. When 1/scale overflows to inf (tiny
+  // subnormal scale), divide directly instead of multiplying by inf.
+  const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
+  if (std::isinf(inv)) {
+    quant_row<true>(out, in, n, scale);
+  } else {
+    quant_row<false>(out, in, n, inv);
+  }
+}
+
+template <typename scalar_t, typename fp8_t>
 void static_quant_impl(fp8_t* __restrict__ out, const scalar_t* __restrict__ in,
                        const float* __restrict__ scale, int64_t num_tokens,
                        int64_t hidden_size, int64_t in_row_stride,
@@ -132,11 +147,11 @@ void static_quant_impl(fp8_t* __restrict__ out, const scalar_t* __restrict__ in,
     fp8_t* row_out = out + m * out_row_stride;
     const float* row_scale = scale + (m / group_m) * scale_stride_i;
     if (scale_stride_j == 0) {
-      quant_row<false>(row_out, row_in, hidden_size, 1.0f / row_scale[0]);
+      quant_row_with_scale(row_out, row_in, hidden_size, row_scale[0]);
     } else {
       for (int64_t n = 0; n < hidden_size; n += group_n) {
-        quant_row<false>(row_out + n, row_in + n, group_n,
-                         1.0f / row_scale[(n / group_n) * scale_stride_j]);
+        quant_row_with_scale(row_out + n, row_in + n, group_n,
+                             row_scale[(n / group_n) * scale_stride_j]);
       }
     }
   }
