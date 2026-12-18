@@ -14,6 +14,8 @@ import torch
 
 from vllm.triton_utils import tl, tldevice, triton
 
+from .sm80_e4m3 import pack_e4m3
+
 libdevice = tldevice
 
 
@@ -47,7 +49,12 @@ def _store_summary(
     """Write the summary of the region holding KV `slot`; blocks of `Mean`
     are `MEAN_BLOCK` bytes apart."""
     summary = tl.div_rn(numerator, _maximum(denominator, 1e-20)).to(tl.bfloat16)
-    summary_fp8 = summary.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    if tl.target_info.cuda_capability_geq(8) and not tl.target_info.cuda_capability_geq(
+        8, 1
+    ):
+        summary_fp8 = pack_e4m3(summary)
+    else:
+        summary_fp8 = summary.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     address = slot // BLOCK_SIZE * MEAN_BLOCK + slot % BLOCK_SIZE // 8 * 256
     tl.store(Mean + address + dim, summary_fp8)
 

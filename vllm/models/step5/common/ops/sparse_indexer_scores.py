@@ -6,6 +6,7 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+from .sm80_e4m3 import indexer_kernel_view, unpack_e4m3
 from .sparse_indexer import DecodeIndexerMetadata
 
 
@@ -81,7 +82,7 @@ def _direct_scores(
             valid[:, None],
             other=0,
         )
-        key = raw.to(tl.float8e4nv, bitcast=True)
+
         query = tl.load(
             Q.to(tl.pointer_type(tl.uint8))
             + token * Q_TOKEN
@@ -91,8 +92,12 @@ def _direct_scores(
             h[None, :] < HEADS,
             other=0,
         )
-        query = query.to(tl.float8e4nv, bitcast=True)
-        dot = tl.dot(key, query, out_dtype=tl.float32, max_num_imprecise_acc=0)
+        if Q.dtype.element_ty == tl.uint8:
+            dot = tl.dot(unpack_e4m3(raw), unpack_e4m3(query), out_dtype=tl.float32)
+        else:
+            key = raw.to(tl.float8e4nv, bitcast=True)
+            query = query.to(tl.float8e4nv, bitcast=True)
+            dot = tl.dot(key, query, out_dtype=tl.float32, max_num_imprecise_acc=0)
         dot = tl.maximum(dot, 0.0)
         w = tl.load(W + token * W_TOKEN + kv_group * W_GROUP + h, h < HEADS, other=0)
         # FI's FP32 epilogue has four independent FMA chains followed by
@@ -127,7 +132,7 @@ def decode_summary_scores(
 ) -> tuple[torch.Tensor, DecodeIndexerMetadata]:
     """Read raw FP8 summaries without repacking keys or allocating unit scales.
 
-    Only the 128-region rounded live prefix is written. Consumers must use
+    Only the tile-rounded live prefix is written. Consumers must use
     lengths/topk_lengths to ignore the unspecified score tail. Each group of
     `row_groups` query rows is one token of `slots`; each `query_len`
     tokens are one request of `block_table`/`seq_lens`.
@@ -150,7 +155,10 @@ def decode_summary_scores(
     lengths = torch.empty(batch, device=query.device, dtype=torch.int32)
     topk_lengths = torch.empty_like(lengths)
     # Bound idle CTAs for short contexts; each worker walks its live tiles.
-    workers = min(triton.cdiv(capacity, 128), triton.cdiv(2 * num_sms, batch))
+    query = indexer_kernel_view(query)
+    # BF16 operands need twice the space of their FP8 counterparts.
+    tile = 32 if query.dtype == torch.uint8 else 128
+    workers = min(triton.cdiv(capacity, tile), triton.cdiv(2 * num_sms, batch))
     _direct_scores[(workers, batch)](
         query,
         weights,
@@ -178,7 +186,7 @@ def decode_summary_scores(
         capacity,
         scores.stride(0),
         8,
-        128,
+        tile,
         workers,
         row_groups,
         query_len,
