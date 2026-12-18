@@ -432,6 +432,41 @@ def test_profile_partition_shards_prefill_chunks_per_rank(monkeypatch, pcp_rank)
     expected = ([0, 3, 4, 7], [1, 2, 5, 6])[pcp_rank]
     assert batch.num_tokens == 4
     assert batch.input_ids.tolist() == expected
+    expected_pos = ([0, 3, 0, 3], [1, 2, 1, 2])[pcp_rank]
+    assert batch.positions.tolist() == expected_pos
+    assert batch.seq_lens[: batch.num_reqs].tolist() == ([4, 4], [3, 3])[pcp_rank]
+
+
+@pytest.mark.parametrize("pcp_rank", [0, 1])
+def test_dummy_prefill_positions_preserve_seq_lens(monkeypatch, pcp_rank):
+    """Sharded dummy prefills set positions so PCP seq_lens >= query_lens."""
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=pcp_rank,
+        device=torch.device("cpu"),
+        shard_decode_requests=False,
+        max_num_reqs=4,
+        max_num_tokens=16,
+    )
+    dummy = InputBatch.make_dummy(
+        num_reqs=3,
+        num_tokens=8,
+        input_buffers=InputBuffers(4, 16, torch.device("cpu")),
+        max_query_len=4,
+        is_padding=False,
+        is_prefill=True,
+    )
+    assert dummy.positions.tolist() == [0, 1, 0, 1, 2, 0, 1, 2]
+
+    batch, _ = manager.prepare_inputs_for_capture_or_profile(
+        dummy, _profile_desc(dummy)
+    )
+    local_query_lens = (
+        batch.query_start_loc[1 : batch.num_reqs + 1]
+        - batch.query_start_loc[: batch.num_reqs]
+    )
+    assert (batch.seq_lens[: batch.num_reqs] >= local_query_lens).all()
 
 
 def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):

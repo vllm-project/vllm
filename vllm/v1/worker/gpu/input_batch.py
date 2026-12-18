@@ -198,6 +198,13 @@ class InputBatch:
 
         input_ids = input_buffers.input_ids[:num_tokens_after_padding].zero_()
         positions = input_buffers.positions[:num_tokens_after_padding].zero_()
+        if is_prefill:
+            # PCP derives rank-local seq_lens from local_end_positions + 1;
+            # all-zero positions would collapse seq_lens to 1 < query_len.
+            local_pos = np.arange(num_tokens, dtype=np.int64) - np.repeat(
+                query_start_loc_np[:num_reqs], num_scheduled_tokens
+            )
+            positions[:num_tokens].copy_(torch.from_numpy(local_pos))
 
         input_buffers.is_padding[:num_tokens_after_padding].fill_(is_padding)
         is_padding = input_buffers.is_padding[:num_tokens_after_padding]
