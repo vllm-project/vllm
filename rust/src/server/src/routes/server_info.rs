@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -13,6 +12,7 @@ use serde::Deserialize;
 use crate::error::ApiError;
 use crate::server_info::ServerInfoConfigFormat;
 use crate::state::AppState;
+use crate::utils::Json;
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]

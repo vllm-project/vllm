@@ -4,16 +4,20 @@
 input staging, and numerics against a dequantized reference for every routed
 format, activation and shared-expert fusion in the feature matrix."""
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm.config.load import LoadConfig
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
+    MEGA_MOE_FP8_BLOCK_SM90,
     MEGA_MOE_MXFP4,
     MEGA_MOE_MXFP4_SM90,
+    MEGA_MOE_MXFP8,
     MEGA_MOE_NVFP4,
     MEGA_MOE_WEIGHT_FORMATS,
     DeepGemmMegaMoEExperts,
@@ -31,12 +35,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kNvfp4DynamicToken,
 )
+from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.reload import (
     finalize_layerwise_reload,
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+from vllm.models.ergo.nvidia.mega_moe import ErgoMegaMoEExperts
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import _import_deep_gemm, is_deep_gemm_supported
 
@@ -100,6 +106,7 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
     experts.shared_spec = None
     experts.weight_format = MEGA_MOE_MXFP4
     experts._kernel_kwargs = {}
+    experts._block_m_from_mean_tokens = False
     monkeypatch.setattr(
         experts,
         "get_symm_buffer",
@@ -239,7 +246,9 @@ def _make_mega_moe_experts(
     )
 
 
-def _load_mega_moe_checkpoint_shuffled(experts, num_logical_experts, seed):
+def _mega_moe_checkpoint(experts, num_logical_experts, seed):
+    """A random checkpoint, stacked by logical expert, and its shards:
+    `(param name, tensor, shard id, expert id)` as model loaders pass them."""
     hidden, inter = experts.hidden_size, experts.intermediate_size
     routed = experts.weight_format.routed
     group = routed.scale_group_k
@@ -266,6 +275,8 @@ def _load_mega_moe_checkpoint_shuffled(experts, num_logical_experts, seed):
     shards = []
     for expert_id in range(num_logical_experts):
         for name, tensor in ckpt.items():
+            if name.endswith("weight_scale"):
+                tensor = tensor.view(routed.scale_dtype)
             if name.startswith("w2_"):
                 shards.append((name, tensor[expert_id], "w2", expert_id))
             elif tensor.dim() == 1:
@@ -275,10 +286,17 @@ def _load_mega_moe_checkpoint_shuffled(experts, num_logical_experts, seed):
             else:
                 shards.append((name, tensor[expert_id, :inter], "w1", expert_id))
                 shards.append((name, tensor[expert_id, inter:], "w3", expert_id))
+    return ckpt, shards
+
+
+def _load_mega_moe_checkpoint_shuffled(experts, num_logical_experts, seed):
+    """Load a random checkpoint, one shard per `weight_loader` call in a
+    shuffled order, then run post-load processing."""
+    ckpt, shards = _mega_moe_checkpoint(experts, num_logical_experts, seed)
+    generator = torch.Generator().manual_seed(seed)
     for i in torch.randperm(len(shards), generator=generator).tolist():
         name, loaded_weight, shard_id, expert_id = shards[i]
-        if name.endswith("weight_scale"):
-            loaded_weight = loaded_weight.view(routed.scale_dtype)
+        # Through the parameter, as model loaders do (reload wraps it).
         param = getattr(experts, name)
         assert param.weight_loader(
             param,
@@ -288,6 +306,7 @@ def _load_mega_moe_checkpoint_shuffled(experts, num_logical_experts, seed):
             expert_id=expert_id,
             return_success=True,
         )
+    experts.process_weights_after_loading()
     return ckpt
 
 
@@ -354,20 +373,27 @@ def test_deep_gemm_mega_moe_loads_shards_into_kernel_layout(weight_format):
     assert experts.w2_weight_scale.stride() == (256 * 384 // group_k, 1, 256)
     if weight_format.routed.has_global_scale:
         physical = torch.arange(4) % 3
-        for name in ("w13_weight_scale_2", "w2_weight_scale_2", "w2_input_scale"):
-            assert torch.equal(getattr(experts, name), ckpt[name][physical])
+        l1_scale = ckpt["w13_weight_scale_2"][physical]
+        assert torch.equal(experts.w13_weight_scale_2, l1_scale.expand(2, 4))
+        assert torch.equal(
+            experts.w2_weight_scale_2, ckpt["w2_weight_scale_2"][physical]
+        )
+        assert torch.equal(experts.w2_input_scale, ckpt["w2_input_scale"])
         assert experts.l2_activation_scale == ckpt["w2_input_scale"].max().item()
 
 
 @requires_sm90_mega_moe_on_sm90
 @pytest.mark.parametrize("weight_format", [MEGA_MOE_MXFP4, MEGA_MOE_NVFP4])
 def test_deep_gemm_mega_moe_reload_overwrites_kernel_layout_in_place(weight_format):
-    """A second load must update the live kernel tensors without reallocating."""
+    """A second load and post-load processing must update the live kernel
+    tensors without reallocating."""
     experts = _make_mega_moe_experts(2, 2, weight_format)
     _load_mega_moe_checkpoint_shuffled(experts, 2, seed=0)
-    data_ptrs = [param.data_ptr() for param in experts.parameters()]
+    data_ptrs = [t.data_ptr() for t in (*experts.parameters(), *experts.buffers())]
     ckpt = _load_mega_moe_checkpoint_shuffled(experts, 2, seed=1)
-    assert [param.data_ptr() for param in experts.parameters()] == data_ptrs
+    assert [
+        t.data_ptr() for t in (*experts.parameters(), *experts.buffers())
+    ] == data_ptrs
     _assert_mega_moe_layout(experts, _expected_mega_moe_layout(ckpt, 2, 2))
 
 
@@ -409,6 +435,138 @@ def test_deep_gemm_mega_moe_sm90_rejects_scale_rows_beyond_kernel_range():
     assert torch.equal(experts.w13_weight_scale, loaded)
 
 
+class _MegaMoEModel(torch.nn.Module):
+    """One MegaMoE layer with per-expert checkpoint names,
+    `experts.{expert}.{shard}.{param}`, as model loaders map them."""
+
+    def __init__(self, weight_format):
+        super().__init__()
+        self.experts = _make_mega_moe_experts(4, 3, weight_format)
+
+    def load_weights(self, weights):
+        for name, loaded_weight in weights:
+            _, expert_id, shard_id, param_name = name.split(".")
+            param = getattr(self.experts, param_name)
+            param.weight_loader(
+                param,
+                loaded_weight,
+                f"experts.{param_name}",
+                shard_id=shard_id,
+                expert_id=int(expert_id),
+            )
+
+
+@requires_sm90_mega_moe_on_sm90
+@pytest.mark.parametrize(
+    "weight_format",
+    [
+        pytest.param(
+            MEGA_MOE_MXFP4,
+            marks=pytest.mark.skipif(
+                is_sm90, reason="SM90 repacks MXFP4 shards in the loader"
+            ),
+        ),
+        MEGA_MOE_NVFP4,
+    ],
+)
+def test_deep_gemm_mega_moe_load_plan_is_direct_and_matches_cold_start(
+    monkeypatch, weight_format
+):
+    """Every routed-expert name is direct in a load plan, and updates through
+    the plan or through `load_weights` in another order end where a cold
+    start on the new checkpoint does, at the same addresses."""
+    from vllm.distributed.weight_transfer.base import ParamMeta
+    from vllm.model_executor.model_loader.reload import (
+        finish_reload,
+        load_planned,
+        plan_loads,
+        start_reload,
+    )
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    model_config = SimpleNamespace(
+        word_embeddings_untied_by_checkpoint=False, quantization=None
+    )
+    device = torch.device("cpu")
+
+    def checkpoint(model, seed):
+        _, shards = _mega_moe_checkpoint(model.experts, 3, seed)
+        return {f"experts.{e}.{s}.{name}": t for name, t, s, e in shards}
+
+    def cold_start(seed):
+        model = _MegaMoEModel(weight_format)
+        model.load_weights(checkpoint(model, seed).items())
+        process_weights_after_loading(model, model_config, device)
+        return model
+
+    def tensors(model):
+        return dict((*model.named_parameters(), *model.named_buffers()))
+
+    def assert_matches_cold_start(model, seed):
+        fresh = cold_start(seed)
+        actual, expected = tensors(model), tensors(fresh)
+        assert actual.keys() == expected.keys()
+        for name, tensor in actual.items():
+            assert torch.equal(tensor, expected[name]), name
+            assert tensor.data_ptr() == ptrs[name], f"{name} moved"
+        assert model.experts.l2_activation_scale == fresh.experts.l2_activation_scale
+
+    model = cold_start(seed=0)
+    ptrs = {name: t.data_ptr() for name, t in tensors(model).items()}
+    weights = checkpoint(model, seed=1)
+    start_reload(model)
+    plan = plan_loads(
+        model, [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in weights.items()]
+    )
+    assert {n: e.reason for n, e in plan.entries.items() if e.writes is None} == {}
+    load_planned(model, plan, weights.items())
+    finish_reload(model, model_config, device)
+    assert_matches_cold_start(model, seed=1)
+
+    weights = list(checkpoint(model, seed=2).items())
+    start_reload(model)
+    order = torch.randperm(len(weights), generator=torch.Generator().manual_seed(2))
+    model.load_weights(weights[i] for i in order.tolist())
+    finish_reload(model, model_config, device)
+    assert_matches_cold_start(model, seed=2)
+
+
+@requires_sm90_mega_moe_on_sm90
+@pytest.mark.parametrize("weight_format", [MEGA_MOE_MXFP4, MEGA_MOE_NVFP4])
+def test_deep_gemm_mega_moe_layerwise_reload_waits_for_the_last_tensor(
+    weight_format,
+):
+    """Layerwise reload does not process the layer before its last checkpoint
+    tensor arrives; an over-count of the byte-copied block scales drops loads."""
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    model = torch.nn.Module()
+    model.experts = _make_mega_moe_experts(4, 3, weight_format)
+    _load_mega_moe_checkpoint_shuffled(model.experts, 3, seed=0)
+    layerwise.record_metadata_for_reloading(model)
+    layerwise.initialize_layerwise_reload(model)
+    # Processing resets the layer's info, after which it cannot load.
+    info = layerwise.get_layerwise_info(model.experts)
+    ckpt, shards = _mega_moe_checkpoint(model.experts, 3, seed=1)
+    # Block scales last: an over-count of them would process the layer early.
+    shards.sort(key=lambda shard: shard[0].endswith("weight_scale"))
+    for name, loaded_weight, shard_id, expert_id in shards:
+        assert info.can_load(), "processed before its last tensor"
+        param = getattr(model.experts, name)
+        param.weight_loader(
+            param,
+            loaded_weight,
+            f"experts.{name}",
+            shard_id=shard_id,
+            expert_id=expert_id,
+        )
+    layerwise.finalize_layerwise_reload(model, SimpleNamespace(quantization=None))
+    _assert_mega_moe_layout(model.experts, _expected_mega_moe_layout(ckpt, 4, 3))
+    if weight_format.routed.has_global_scale:
+        assert model.experts.l2_activation_scale == ckpt["w2_input_scale"].max().item()
+
+
 def test_deep_gemm_mega_moe_nvfp4_l2_scale_covers_every_expert():
     """Every rank quantizes L2 inputs with the max input scale over all experts,
     including those it does not own, so EPLB can move experts between ranks."""
@@ -423,7 +581,7 @@ def test_deep_gemm_mega_moe_nvfp4_l2_scale_covers_every_expert():
     )
     assert experts.l2_activation_scale == 1.0
     for expert_id, scale in enumerate((0.5, 4.0, 1.0, 2.0)):
-        loaded = experts.weight_loader(
+        assert experts.weight_loader(
             experts.w2_input_scale,
             torch.tensor(scale),
             "experts.w2_input_scale",
@@ -431,9 +589,9 @@ def test_deep_gemm_mega_moe_nvfp4_l2_scale_covers_every_expert():
             expert_id=expert_id,
             return_success=True,
         )
-        assert loaded == (expert_id >= 2)
+    experts.process_weights_after_loading()
     assert experts.l2_activation_scale == 4.0
-    assert experts.w2_input_scale.tolist() == [1.0, 2.0]
+    assert experts.w2_input_scale.tolist() == [0.5, 4.0, 1.0, 2.0]
     # A reload replaces the expert's scale rather than keeping the old max.
     experts.weight_loader(
         experts.w2_input_scale,
@@ -442,9 +600,44 @@ def test_deep_gemm_mega_moe_nvfp4_l2_scale_covers_every_expert():
         shard_id="w2",
         expert_id=1,
     )
+    experts.process_weights_after_loading()
     assert experts.l2_activation_scale == 2.0
-    # Global scales are expert weights that EPLB moves.
+    # w2_input_scale is not moved; both w13_weight_scale_2 rows are.
     assert len(experts.get_expert_weights()) == 7
+    # A dummy load with a fixed scale starts from it, so graphs capture it.
+    fixed = _make_experts(
+        num_experts=4,
+        num_local_experts=2,
+        experts_start_idx=0,
+        top_k=2,
+        hidden_size=128,
+        intermediate_size=128,
+        weight_format=MEGA_MOE_NVFP4,
+        l2_input_scale=1 / 16,
+    )
+    DummyModelLoader(LoadConfig()).load_weights(fixed, None)
+    fixed.process_weights_after_loading()
+    assert fixed.l2_activation_scale == 1 / 16
+
+
+def test_deep_gemm_mega_moe_nvfp4_eplb_views_move_whole_experts():
+    """Swapping two local experts through the EPLB views swaps every expert
+    tensor the kernel reads, including both w13_weight_scale_2 rows."""
+    experts = _make_mega_moe_experts(2, 2, MEGA_MOE_NVFP4)
+    _load_mega_moe_checkpoint_shuffled(experts, 2, seed=0)
+    for row, scale in enumerate(experts.w13_weight_scale_2):
+        scale.copy_(torch.tensor([1.0, 2.0]) + 10 * row)
+    before = {n: p.clone() for n, p in experts.named_parameters()}
+    for view in experts.get_expert_weights():
+        assert view.shape[0] == 2
+        view.copy_(view.flip(0))
+    for name, param in experts.named_parameters():
+        if name == "w2_input_scale":  # per logical expert, not moved
+            assert torch.equal(param, before[name])
+        elif name == "w13_weight_scale_2":
+            assert torch.equal(param, before[name].flip(1))
+        else:
+            assert torch.equal(param, before[name].flip(0)), name
 
 
 def test_deep_gemm_mega_moe_nvfp4_rejects_mismatched_l1_scales():
@@ -462,30 +655,23 @@ def test_deep_gemm_mega_moe_nvfp4_rejects_mismatched_l1_scales():
 
     load("w1", 0.5)
     load("w3", 0.5)
-    # A reload may change the scale while the old pair is still live.
+    experts.process_weights_after_loading()
+    # Checked once all tensors are loaded, so the order does not matter.
     load("w3", 2.0)
     load("w1", 2.0)
+    experts.process_weights_after_loading()
     load("w1", 1.0)
-    with pytest.raises(ValueError, match="one L1 scale per expert"):
-        load("w3", 4.0)
+    load("w3", 4.0)
+    # Each lands in its own row; row 0 (w1) is the kernel's L1 alpha.
+    assert experts.w13_weight_scale_2[:, 0].tolist() == [1.0, 4.0]
+    with pytest.raises(ValueError, match=r"w1 weight_scale_2 1\.0 != w3 .* 4\.0"):
+        experts.process_weights_after_loading()
 
 
-def test_deep_gemm_mega_moe_nvfp4_meta_load_skips_host_scales():
-    """Reload dry runs load meta stand-ins, which must not reach host state."""
-    experts = _make_mega_moe_experts(1, 1, MEGA_MOE_NVFP4)
-    for name, shard_id in (
-        ("w2_input_scale", "w2"),
-        ("w13_weight_scale_2", "w1"),
-        ("w13_weight_scale_2", "w3"),
-    ):
-        assert experts.weight_loader(
-            getattr(experts, name).to("meta"),
-            torch.empty((), device="meta"),
-            f"experts.{name}",
-            shard_id=shard_id,
-            expert_id=0,
-            return_success=True,
-        )
+def test_deep_gemm_mega_moe_nvfp4_skips_post_load_processing_on_meta():
+    """A layer still on meta (weight cache) skips post-load processing."""
+    experts = _make_mega_moe_experts(1, 1, MEGA_MOE_NVFP4).to("meta")
+    experts.process_weights_after_loading()
     assert experts.l2_activation_scale == 1.0
 
 
@@ -855,9 +1041,125 @@ def test_deep_gemm_mega_moe_adds_unfused_shared_expert_once(monkeypatch, fused):
     assert ("shared_l1_weights" in launches[-1]) == fused
 
 
+@pytest.mark.parametrize("dp_num_tokens", [None, [0, 2, 4, 3]])
+@pytest.mark.parametrize("build", ["new", "old", "upstream_only"])
+@pytest.mark.parametrize(
+    "weight_format,shared_dtype",
+    [
+        (MEGA_MOE_MXFP4, torch.float8_e4m3fn),
+        (MEGA_MOE_NVFP4, torch.float8_e4m3fn),
+        (MEGA_MOE_NVFP4, torch.bfloat16),
+        (MEGA_MOE_BF16, torch.bfloat16),
+    ],
+)
+def test_deep_gemm_mega_moe_block_m_follows_mean_tokens_per_rank(
+    monkeypatch, weight_format, shared_dtype, build, dp_num_tokens
+):
+    """Each rank's experts receive the tokens of every rank, so with uneven DP
+    ranks the kernel picks BLOCK_M from the mean tokens per EP rank
+    (`num_tokens_for_block_m`), and scaled shared-expert inputs are laid out by
+    the BLOCK_M of the same count. Builds whose SM100 kernels do not run the
+    argument keep this rank's count: older ones, and ones with only upstream's
+    `*_inference` argument, whose `fp8_fp4_mega_moe` still asserts SM90."""
+    monkeypatch.setattr(
+        DeepGemmMegaMoEExperts, "_kernel_fuses_shared_experts", lambda self, spec: True
+    )
+    launches, block_m_num_tokens, staged_block_m = [], [], []
+
+    def with_hint(y, l1, l2, symm_buffer, num_tokens_for_block_m=None, **kwargs):
+        launches.append(num_tokens_for_block_m)
+
+    def sm90_hint(y, l1, l2, symm_buffer, num_tokens_for_block_m=None, **kwargs):
+        assert is_sm90 or num_tokens_for_block_m is None, "SM90-only"
+        launches.append(num_tokens_for_block_m)
+
+    def without_hint(y, l1, l2, symm_buffer, **kwargs):
+        assert "num_tokens_for_block_m" not in kwargs
+        launches.append(None)
+
+    def get_block_m(num_ranks, num_experts, num_max_tokens, num_tokens, *args):
+        block_m_num_tokens.append(num_tokens)
+        return 8
+
+    def stage(*args, shared_block_m=None, **kwargs):
+        staged_block_m.append(shared_block_m)
+
+    new = build == "new"
+    monkeypatch.setattr(
+        "vllm.utils.deep_gemm._import_deep_gemm",
+        lambda: SimpleNamespace(
+            fp8_fp4_mega_moe=with_hint if new else sm90_hint,
+            fp8_fp4_mega_moe_inference=without_hint if build == "old" else with_hint,
+            bf16_mega_moe=with_hint if new else without_hint,
+            nvfp4_mega_moe=with_hint if new else without_hint,
+            get_block_m_for_mega_moe=get_block_m,
+            get_block_m_for_nvfp4_mega_moe=get_block_m,
+        ),
+    )
+    module = "vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe"
+    dp_metadata = None
+    if dp_num_tokens is not None:
+        dp_metadata = SimpleNamespace(
+            num_tokens_across_dp_cpu=torch.tensor(dp_num_tokens)
+        )
+    forward_context = SimpleNamespace(dp_metadata=dp_metadata, is_padding=None)
+    monkeypatch.setattr(f"{module}.prepare_megamoe_inputs", stage)
+    monkeypatch.setattr(f"{module}.prepare_megamoe_nvfp4_inputs", stage)
+    monkeypatch.setattr(f"{module}.is_forward_context_available", lambda: True)
+    monkeypatch.setattr(f"{module}.get_forward_context", lambda: forward_context)
+    monkeypatch.setattr(f"{module}.get_ep_group", lambda: SimpleNamespace(world_size=4))
+    scaled = shared_dtype == torch.float8_e4m3fn
+    experts = _make_experts(
+        num_experts=8,
+        num_local_experts=2,
+        experts_start_idx=0,
+        top_k=1,
+        hidden_size=128,
+        intermediate_size=128,
+        weight_format=weight_format,
+        shared_experts=_shared_mlp(
+            128, 128, shared_dtype, torch.float8_e8m0fnu if scaled else None
+        ),
+    )
+    assert experts.has_fused_shared_experts
+    symm_buffer = SimpleNamespace(
+        x=torch.empty(4, 128),
+        x_sf=torch.empty(4, 1),
+        x_scales=torch.empty(4),
+        topk_idx=torch.empty(4, 1),
+        topk_weights=torch.empty(4, 1),
+        shared_l1_acts=torch.empty(4, 128),
+        shared_l1_acts_sf=torch.empty(128, 1),
+        num_max_tokens_per_rank=4,
+    )
+    monkeypatch.setattr(experts, "get_symm_buffer", lambda: symm_buffer)
+    monkeypatch.setattr(experts, "_synchronize_first_launch", lambda: None)
+
+    hidden_states = torch.zeros(2, 128, dtype=torch.bfloat16)
+    experts(hidden_states, torch.ones(2, 1), torch.zeros(2, 1, dtype=torch.int64))
+
+    # SM90 hosts run the SM90 kernel, which always takes the hint
+    takes_hint = new or experts.weight_format.sm90
+    assert experts._block_m_from_mean_tokens == takes_hint
+    # 2 local tokens; cdiv(0 + 2 + 4 + 3, 4 EP ranks) = 3 with DP metadata
+    mean_num_tokens = 2 if dp_num_tokens is None else 3
+    assert launches == [mean_num_tokens if takes_hint else None]
+    expected = [mean_num_tokens if takes_hint else 2] if scaled else []
+    assert block_m_num_tokens == expected
+    assert staged_block_m == [8 if scaled else None]
+
+
+def _deep_gemm_module(name: str):
+    """`deep_gemm.<name>` of the DeepGEMM vLLM runs: loading the vendored
+    copy's extension next to an external `deep_gemm` aborts the process."""
+    from vllm.utils.deep_gemm import _import_deep_gemm
+
+    return importlib.import_module(f"{_import_deep_gemm().__name__}.{name}")
+
+
 def _reference_fp8_cast(x: torch.Tensor, hidden_quant):
     """DeepGEMM's cast: packed UE8M0 per 32 K, or the bits of FP32 scales per 128 K."""
-    from vllm.third_party.deep_gemm.utils import per_token_cast_to_fp8
+    per_token_cast_to_fp8 = _deep_gemm_module("utils").per_token_cast_to_fp8
 
     if hidden_quant.scale.dtype == torch.float32:
         x_fp8, sf = per_token_cast_to_fp8(x, use_ue8m0=False, gran_k=128)
@@ -1145,7 +1447,7 @@ def test_prepare_megamoe_inputs_stages_shared_scale_tma_layout(
 @pytest.mark.parametrize("num_tokens", [7, 65, 135])
 def test_prepare_megamoe_inputs_masks_padding(nonfinite_padding, num_tokens, quantize):
     """Padded tokens are unrouted; BF16 dispatch copies the hidden states."""
-    from vllm.third_party.deep_gemm.utils import per_token_cast_to_fp8
+    per_token_cast_to_fp8 = _deep_gemm_module("utils").per_token_cast_to_fp8
 
     device = torch.device("cuda")
     hidden_size = 256
@@ -1229,8 +1531,8 @@ def test_prepare_megamoe_inputs_masks_padding(nonfinite_padding, num_tokens, qua
 def test_prepare_megamoe_nvfp4_inputs_is_bitwise_exact(num_tokens, shared):
     """Per-token NVFP4 dispatch, shared-expert inputs, unrouted padding and the
     L2 alphas match DeepGEMM's reference quantizers bit for bit."""
-    from vllm.third_party.deep_gemm.utils import per_token_cast_to_fp8
-    from vllm.third_party.deep_gemm.utils.nvfp4 import per_token_cast_to_nvfp4
+    per_token_cast_to_fp8 = _deep_gemm_module("utils").per_token_cast_to_fp8
+    per_token_cast_to_nvfp4 = _deep_gemm_module("utils.nvfp4").per_token_cast_to_nvfp4
 
     device = torch.device("cuda")
     hidden_size, top_k, shared_block_m = 5120, 8, 32
@@ -1323,16 +1625,14 @@ ACTIVATIONS = {
 def _quantize(w: torch.Tensor, spec: MegaMoEWeightSpec):
     """Return checkpoint `(weight, scale, global_scale)` and the dequantized
     weight; NVFP4 takes `global_scale` as `weight_scale_2`."""
-    from vllm.third_party.deep_gemm.utils.math import (
-        cast_back_from_fp4,
-        cast_back_from_fp8,
-        per_token_cast_to_fp4,
-        per_token_cast_to_fp8,
-    )
-    from vllm.third_party.deep_gemm.utils.nvfp4 import (
-        cast_back_from_nvfp4,
-        per_token_cast_to_nvfp4,
-    )
+    dg_math = _deep_gemm_module("utils.math")
+    cast_back_from_fp4 = dg_math.cast_back_from_fp4
+    cast_back_from_fp8 = dg_math.cast_back_from_fp8
+    per_token_cast_to_fp4 = dg_math.per_token_cast_to_fp4
+    per_token_cast_to_fp8 = dg_math.per_token_cast_to_fp8
+    dg_nvfp4 = _deep_gemm_module("utils.nvfp4")
+    cast_back_from_nvfp4 = dg_nvfp4.cast_back_from_nvfp4
+    per_token_cast_to_nvfp4 = dg_nvfp4.per_token_cast_to_nvfp4
 
     if spec.scale_group_k is None:
         return w, None, None, w.float()
@@ -1352,14 +1652,12 @@ def _quantize(w: torch.Tensor, spec: MegaMoEWeightSpec):
 
 def _round_trip(x: torch.Tensor, quant, nvfp4_scale: float | None = None):
     """What the kernel computes on: x after `quant` (None keeps BF16)."""
-    from vllm.third_party.deep_gemm.utils.math import (
-        cast_back_from_fp8,
-        per_token_cast_to_fp8,
-    )
-    from vllm.third_party.deep_gemm.utils.nvfp4 import (
-        cast_back_from_nvfp4,
-        per_token_cast_to_nvfp4,
-    )
+    dg_math = _deep_gemm_module("utils.math")
+    cast_back_from_fp8 = dg_math.cast_back_from_fp8
+    per_token_cast_to_fp8 = dg_math.per_token_cast_to_fp8
+    dg_nvfp4 = _deep_gemm_module("utils.nvfp4")
+    cast_back_from_nvfp4 = dg_nvfp4.cast_back_from_nvfp4
+    per_token_cast_to_nvfp4 = dg_nvfp4.per_token_cast_to_nvfp4
 
     if quant is None:
         return x.bfloat16().float()
@@ -1520,6 +1818,7 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
                     expert_id=e,
                     return_success=True,
                 )
+    experts.process_weights_after_loading()
 
     shared_w13 = torch.cat([shared_ckpt[0][3], shared_ckpt[1][3]])
     # NVFP4 dispatches a scaled shared expert in MXFP8.
@@ -1561,6 +1860,236 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
             _expert(
                 x[token], w13[e], w2[e], topk_weights[token, slot], fmt, act, l2_scale
             ),
+        )
+
+    assert output.dtype == torch.bfloat16
+    assert _calc_diff(output, expected) < 1e-3
+    assert F.cosine_similarity(output.float(), expected, dim=-1).min() > 0.99
+
+
+@pytest.mark.skipif(
+    not (is_sm100 and is_deep_gemm_supported()),
+    reason="DeepGEMM MegaMoE with ReLU² needs SM100",
+)
+@pytest.mark.parametrize("fuse_shared", [False, True])
+def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
+    dist_init, fuse_shared
+):
+    """Ergo's MXFP8 ReLU² experts: each route RMS-normalized with its expert's
+    scale before the weighted sum; the fused BF16 shared expert runs on the
+    BF16 input with its own norm scale and weight 1."""
+    fmt, eps = MEGA_MOE_MXFP8, 1e-6
+    shared_inter = 2 * INTER
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=NUM_TOKENS),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    shared_kwargs = (
+        {
+            "shared_intermediate_size": shared_inter,
+            "shared_spec": MEGA_MOE_BF16.routed,
+            "prequantized": True,
+        }
+        if fuse_shared
+        else {}
+    )
+    with torch.device(device):
+        experts = (ErgoMegaMoEExperts if fuse_shared else DeepGemmMegaMoEExperts)(
+            vllm_config,
+            num_experts=NUM_EXPERTS,
+            num_local_experts=NUM_EXPERTS,
+            experts_start_idx=0,
+            top_k=TOP_K,
+            hidden_size=HIDDEN,
+            intermediate_size=INTER,
+            activation=MegaMoEActivation("relu2"),
+            weight_format=fmt,
+            post_expert_norm_eps=eps,
+            **shared_kwargs,
+            prefix=f"model.layers.0.relu2_post_expert_norm_{fuse_shared}",
+        )
+    assert experts.has_fused_shared_experts == fuse_shared
+
+    def randn(*shape, fan_in):
+        return (torch.randn(*shape, device=device) / fan_in**0.5).bfloat16()
+
+    w1 = torch.empty(NUM_EXPERTS, INTER, HIDDEN, device=device)
+    w2 = torch.empty(NUM_EXPERTS, HIDDEN, INTER, device=device)
+    for e in range(NUM_EXPERTS):
+        w1_ckpt = _quantize(randn(INTER, HIDDEN, fan_in=HIDDEN), fmt.routed)
+        w2_ckpt = _quantize(randn(HIDDEN, INTER, fan_in=INTER), fmt.routed)
+        w1[e], w2[e] = w1_ckpt[3], w2_ckpt[3]
+        for shard_id, param, (weight, scale, _, _) in (
+            ("w1", "w13", w1_ckpt),
+            ("w2", "w2", w2_ckpt),
+        ):
+            for suffix, tensor in (("weight", weight), ("weight_scale", scale)):
+                name = f"{param}_{suffix}"
+                assert experts.weight_loader(
+                    getattr(experts, name),
+                    tensor,
+                    f"experts.{name}",
+                    shard_id=shard_id,
+                    expert_id=e,
+                    return_success=True,
+                )
+    norm_scale = 1 + 0.1 * torch.randn(NUM_EXPERTS, HIDDEN, device=device)
+    param = experts.post_expert_norm_scale
+    param.weight_loader(param, norm_scale)
+    if fuse_shared:
+        shared_w1 = randn(shared_inter, HIDDEN, fan_in=HIDDEN)
+        shared_w2 = randn(HIDDEN, shared_inter, fan_in=shared_inter)
+        shared_scale = 1 + 0.1 * torch.randn(HIDDEN, device=device)
+        experts.load_shared_expert_weight("shared_experts.w1.weight", shared_w1)
+        experts.load_shared_expert_weight("shared_experts.w2.weight", shared_w2)
+        experts.shared_post_expert_norm_scale.data.copy_(shared_scale)
+
+    hidden_states = torch.randn(NUM_TOKENS, HIDDEN, device=device).bfloat16()
+    scores = torch.randn(NUM_TOKENS, NUM_EXPERTS, device=device).sigmoid()
+    topk_weights, topk_ids = torch.topk(scores, TOP_K, dim=-1)
+    topk_weights = topk_weights / topk_weights.sum(-1, keepdim=True) * 2.828
+
+    output = experts(hidden_states, topk_weights, topk_ids)
+
+    x = _round_trip(hidden_states.float(), fmt.hidden_quant)
+    expected = torch.zeros(NUM_TOKENS, HIDDEN, device=device)
+    if fuse_shared:
+        a = F.relu(hidden_states.float() @ shared_w1.float().t()).square()
+        y = a.bfloat16().float() @ shared_w2.float().t()
+        rstd = torch.rsqrt(y.square().mean(-1, keepdim=True) + eps)
+        expected += y * rstd * shared_scale
+    for e in range(NUM_EXPERTS):
+        token, slot = (topk_ids == e).nonzero(as_tuple=True)
+        a = _round_trip(F.relu(x[token] @ w1[e].t()).square(), fmt.hidden_quant)
+        y = a @ w2[e].t()
+        y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_scale[e]
+        expected.index_add_(0, token, y * topk_weights[token, slot, None])
+
+    assert output.dtype == torch.bfloat16
+    assert _calc_diff(output, expected) < 1e-3
+    assert F.cosine_similarity(output.float(), expected, dim=-1).min() > 0.99
+
+
+def _block_fp8_checkpoint(n: int, k: int, device: torch.device):
+    """Block-FP8 weight, its 128x128 scales (spread so a misplaced one shows)
+    and the dequantized weight."""
+    weight = torch.randn(n, k, device=device).to(torch.float8_e4m3fn)
+    scale = (torch.rand(n // 128, k // 128, device=device) + 0.5) / k**0.5
+    full = scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    return weight, scale, weight.float() * full
+
+
+@pytest.mark.skipif(
+    not (
+        has_sm90_mega_moe
+        and hasattr(_import_deep_gemm(), "transform_fp8_block_sf_for_sm90_mega_moe")
+    ),
+    reason="The SM90 block-FP8 MegaMoE kernel requires SM90 and DeepGEMM",
+)
+@pytest.mark.parametrize("fuse_shared", [False, True])
+@pytest.mark.parametrize(
+    "act_name",
+    [
+        name
+        for name, act in ACTIVATIONS.items()
+        if act.name in MEGA_MOE_FP8_BLOCK_SM90.activations
+    ],
+)
+def test_deep_gemm_mega_moe_fp8_block_sm90_matches_reference(
+    dist_init, act_name, fuse_shared
+):
+    """A 128x128 block-FP8 checkpoint loaded through the GLM experts matches
+    the dequantized reference."""
+    from vllm.models.glm5next.nvidia.mega_moe import Glm5NextMegaMoEExperts
+
+    fmt, act = MEGA_MOE_FP8_BLOCK_SM90, ACTIVATIONS[act_name]
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=NUM_TOKENS),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    with torch.device(device):
+        experts = Glm5NextMegaMoEExperts(
+            vllm_config,  # type: ignore[arg-type]
+            weight_block_size=(128, 128),
+            num_shared_experts=int(fuse_shared),
+            num_experts=NUM_EXPERTS,
+            num_local_experts=NUM_EXPERTS,
+            experts_start_idx=0,
+            top_k=TOP_K,
+            hidden_size=HIDDEN,
+            intermediate_size=INTER,
+            activation=act,
+            prefix=f"model.layers.0.{fmt.name}.{act_name}.{fuse_shared}",
+        )
+    assert experts.weight_format == fmt
+    assert experts.has_fused_shared_experts == fuse_shared
+
+    def shards(w13_ckpt, w2_ckpt):
+        """`(shard_id, param name, weight, block scale)` of one expert."""
+        (w13, s13, _), (w2, s2, _) = w13_ckpt, w2_ckpt
+        blocks = INTER // 128
+        return (
+            ("w1", "w13", w13[:INTER], s13[:blocks]),
+            ("w3", "w13", w13[INTER:], s13[blocks:]),
+            ("w2", "w2", w2, s2),
+        )
+
+    w13 = torch.empty(NUM_EXPERTS, 2 * INTER, HIDDEN, device=device)
+    w2 = torch.empty(NUM_EXPERTS, HIDDEN, INTER, device=device)
+    for e in range(NUM_EXPERTS):
+        w13_ckpt = _block_fp8_checkpoint(2 * INTER, HIDDEN, device)
+        w2_ckpt = _block_fp8_checkpoint(HIDDEN, INTER, device)
+        w13[e], w2[e] = w13_ckpt[2], w2_ckpt[2]
+        for shard_id, name, weight, scale in shards(w13_ckpt, w2_ckpt):
+            for suffix, tensor in (("weight", weight), ("weight_scale_inv", scale)):
+                param = getattr(experts, f"{name}_{suffix}")
+                assert experts.weight_loader(
+                    param,
+                    tensor,
+                    f"experts.{name}_{suffix}",
+                    shard_id=shard_id,
+                    expert_id=e,
+                    return_success=True,
+                )
+
+    shared_ckpt = (
+        _block_fp8_checkpoint(2 * INTER, HIDDEN, device),
+        _block_fp8_checkpoint(HIDDEN, INTER, device),
+    )
+    reference_shared = _ReferenceSharedExpert(
+        shared_ckpt[0][2], shared_ckpt[1][2], fmt.hidden_quant, act
+    )
+    if fuse_shared:
+        projs = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
+        for shard_id, _, weight, scale in shards(*shared_ckpt):
+            prefix = f"mlp.shared_experts.{projs[shard_id]}"
+            experts.load_shared_expert_weight(f"{prefix}.weight", weight)
+            experts.load_shared_expert_weight(f"{prefix}.weight_scale_inv", scale)
+    experts.finalize_block_fp8_weights()
+
+    hidden_states = torch.randn(NUM_TOKENS, HIDDEN, device=device).bfloat16()
+    scores = torch.randn(NUM_TOKENS, NUM_EXPERTS, device=device)
+    topk_weights, topk_ids = torch.topk(scores.softmax(-1), TOP_K, dim=-1)
+
+    output = experts(
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        None if fuse_shared else reference_shared,
+    )
+
+    x = _round_trip(hidden_states.float(), fmt.hidden_quant)
+    expected = reference_shared(hidden_states).float()
+    for e in range(NUM_EXPERTS):
+        token, slot = (topk_ids == e).nonzero(as_tuple=True)
+        expected.index_add_(
+            0,
+            token,
+            _expert(x[token], w13[e], w2[e], topk_weights[token, slot], fmt, act, 1.0),
         )
 
     assert output.dtype == torch.bfloat16
