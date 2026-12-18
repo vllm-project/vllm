@@ -5204,6 +5204,32 @@ def test_token_task_disables_prefix_caching_by_default():
     assert config.cache_config.enable_prefix_caching is False
 
 
+def test_hybrid_sequence_pooling_disables_prefix_caching_by_default():
+    from vllm.engine.arg_utils import EngineArgs
+
+    config = EngineArgs(
+        model="Qwen/Qwen3.5-0.8B",
+        runner="pooling",
+        skip_tokenizer_init=True,
+        max_model_len=4096,
+    ).create_engine_config()
+    assert config.model_config.attn_type == "hybrid"
+    assert config.model_config.pooler_config.seq_pooling_type == "LAST"
+    assert config.cache_config.enable_prefix_caching is False
+
+
+def test_sequence_pooling_keeps_prefix_caching_by_default():
+    from vllm.engine.arg_utils import EngineArgs
+
+    config = EngineArgs(
+        model="Qwen/Qwen3-Embedding-0.6B",
+        skip_tokenizer_init=True,
+        max_model_len=4096,
+    ).create_engine_config()
+    assert config.model_config.is_prefix_caching_supported is True
+    assert config.cache_config.enable_prefix_caching is True
+
+
 def test_replace_keeps_compile_factors_with_blocked_fp8_weights(tmp_path):
     """Caches keyed by the compile factors (the FlashInfer autotune cache,
     compiled graphs) must resolve to the same entry before and after replace()."""
