@@ -179,19 +179,19 @@ _reduce_scatters = [0]
 
 
 def _count_reduce_scatters(model) -> None:
-    """Counts this worker's `sp_reduce_scatter` calls in Ergo's attention and
+    """Counts this worker's `sp_reduce_scatter_fp32` calls in Ergo's attention and
     MoE from here on."""
     from vllm.models.ergo.amd import attention, moe
 
     _reduce_scatters[0] = 0
     for module in (attention, moe):
-        reduce_scatter = module.sp_reduce_scatter
+        reduce_scatter = module.sp_reduce_scatter_fp32
 
         def counted(x: torch.Tensor, reduce_scatter=reduce_scatter) -> torch.Tensor:
             _reduce_scatters[0] += 1
             return reduce_scatter(x)
 
-        module.sp_reduce_scatter = counted
+        module.sp_reduce_scatter_fp32 = counted
 
 
 def _num_reduce_scatters(model) -> int:
