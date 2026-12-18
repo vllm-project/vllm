@@ -287,7 +287,7 @@ def _greedy(request_outputs) -> tuple[list[list[int]], torch.Tensor]:
 def _sp_reduce_scatter_fp32_rank(monkeypatch, tp_size, pp_size, rank, port) -> None:
     from tests.utils import cuda_communicator, init_test_distributed_environment
     from vllm.distributed import ensure_model_parallel_initialized, get_tp_group
-    from vllm.models.ergo.amd.ops.sequence_parallel import sp_reduce_scatter_fp32
+    from vllm.models.ergo.amd.ops import sequence_parallel
 
     with monkeypatch.context() as m:
         m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
@@ -299,16 +299,25 @@ def _sp_reduce_scatter_fp32_rank(monkeypatch, tp_size, pp_size, rank, port) -> N
         comm = cuda_communicator(get_tp_group())
         aiter = os.environ["VLLM_ROCM_USE_AITER"] == "1"
         assert comm.use_aiter_tp_all_gather == aiter
-        reduced: list[torch.dtype] = []
-        if aiter:
-            assert comm.aiter_ar_comm is not None
-            reduce_scatter = comm.aiter_ar_comm.custom_reduce_scatter
+        reduced: list[tuple[str, torch.dtype]] = []
 
-            def spy(inp, *args, **kwargs):
-                reduced.append(inp.dtype)
+        def spy(path, reduce_scatter):
+            def wrapped(inp, *args, **kwargs):
+                reduced.append((path, inp.dtype))
                 return reduce_scatter(inp, *args, **kwargs)
 
-            m.setattr(comm.aiter_ar_comm, "custom_reduce_scatter", spy)
+            return wrapped
+
+        m.setattr(
+            sequence_parallel,
+            "sp_reduce_scatter",
+            spy("rccl", sequence_parallel.sp_reduce_scatter),
+        )
+        if aiter:
+            assert comm.aiter_ar_comm is not None
+            aiter_comm = comm.aiter_ar_comm
+            rs = spy("aiter", aiter_comm.custom_reduce_scatter)
+            m.setattr(aiter_comm, "custom_reduce_scatter", rs)
 
         rows = 64 * tp_size
         partials = [
@@ -320,10 +329,11 @@ def _sp_reduce_scatter_fp32_rank(monkeypatch, tp_size, pp_size, rank, port) -> N
         # accumulation rounds once, to the BF16 nearest the exact sum.
         expected = torch.stack(partials).double().sum(0).bfloat16()
         expected = expected.chunk(tp_size)[rank].to(device)
-        out = sp_reduce_scatter_fp32(partials[rank].to(device))
+        out = sequence_parallel.sp_reduce_scatter_fp32(partials[rank].to(device))
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
-        # AITER reduced the BF16 partials themselves, not FP32 copies.
-        assert reduced == ([torch.bfloat16] if aiter else []), reduced
+        # One reduce-scatter: AITER's of the BF16 partials, or RCCL's of FP32 copies.
+        path = ("aiter", torch.bfloat16) if aiter else ("rccl", torch.float32)
+        assert reduced == [path], reduced
 
 
 @pytest.mark.parametrize("aiter", [False, True], ids=["fp32_copies", "aiter"])
