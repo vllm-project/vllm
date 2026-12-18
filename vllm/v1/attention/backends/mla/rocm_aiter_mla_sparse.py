@@ -1412,7 +1412,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
                     # Older AITER builds do not expose this capability.
                     capability = getattr(
-                        sparse_mla, "is_gfx1250_strict_fp8_ds_mla_supported", None
+                        sparse_mla, "is_gfx1250_strict_fp8_dsv32_mla_supported", None
                     )
                     a0_supported = capability is not None and capability()
                 if not a0_supported:
