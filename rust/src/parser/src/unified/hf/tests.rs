@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use vllm_tokenizer::test_utils::TestTokenizer;
 use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution, Tokenizer as _};
 
-use super::{HfTemplateError, HfUnifiedParser, ResponseTemplate};
+use super::{HfUnifiedParser, ResponseTemplate};
 use crate::tool::Tool;
 use crate::tool::test_utils::split_by_chars;
 use crate::unified::{UnifiedParser, UnifiedParserError, UnifiedParserEvent, UnifiedParserOutput};
@@ -180,7 +180,7 @@ fn message(events: &[UnifiedParserEvent]) -> Value {
     let mut calls: BTreeMap<usize, (String, String)> = BTreeMap::new();
     for event in events {
         match event {
-            UnifiedParserEvent::Text(text) => content.push_str(text),
+            UnifiedParserEvent::Text(piece) => content.push_str(&piece.text),
             UnifiedParserEvent::Reasoning(piece) => reasoning.push_str(&piece.text),
             UnifiedParserEvent::ToolCall(delta) => {
                 let call = calls.entry(delta.tool_index).or_default();
@@ -327,22 +327,21 @@ fn upstream_fixtures_match_transformers_values() {
     }
 }
 
-/// Upstream fixtures whose patterns have no literal prefix are rejected at load.
+/// Zero-width boundaries that match after each other stop before repeating a
+/// scan at the same position, where Transformers would loop: here the field
+/// opens and closes, and the text goes to the implicit field.
 #[test]
-fn patterns_without_literal_prefix_are_unsupported() {
-    let ernie = json!({
-        "start_anchor": "Assistant:",
-        "fields": {"thinking": {"open_pattern": r"(?:^|<think>\s*)", "close": "</think>"}},
-    });
-    let inkling = json!({
-        "start_anchor": "<|message_model|>",
-        "fields": {"content": {"open_pattern": r"(?:<\|message_model\|>)?[^<]*<\|content_text\|>", "close": "<|end_message|>"}},
-    });
-    for template in [ernie, inkling] {
-        assert!(matches!(
-            ResponseTemplate::from_json(&template),
-            Err(HfTemplateError::Unsupported { .. })
-        ));
+fn zero_width_boundary_cycles_end() {
+    let template = compile(json!({
+        "start_anchor": "<|assistant|>",
+        "fields": {
+            "reasoning_content": {"open_pattern": "(?=<x>)", "close_pattern": "(?=<x>)"},
+            "content": {},
+        },
+    }));
+    for chunks in [vec!["a<x>b"], split_by_chars("a<x>b", 1)] {
+        let events = parse_events(&template, &[], "", &chunks).unwrap();
+        assert_eq!(message(&events), json!({"content": "a<x>b"}));
     }
 }
 
@@ -447,7 +446,10 @@ fn gemma4_streams_text_and_starts_calls_at_the_opener() {
                 "<channel|>Sure",
                 [
                     Text(
-                        "Sure",
+                        DecodedText {
+                            text: "Sure",
+                            attributions: [],
+                        },
                     ),
                 ],
             ),
@@ -455,7 +457,10 @@ fn gemma4_streams_text_and_starts_calls_at_the_opener() {
                 ". <|tool_call>call:get_weather",
                 [
                     Text(
-                        ".",
+                        DecodedText {
+                            text: ".",
+                            attributions: [],
+                        },
                     ),
                 ],
             ),
@@ -712,6 +717,7 @@ fn stripped_reasoning_whitespace_keeps_its_tokens() {
             text: c.to_string(),
             attributions: [TokenAttribution {
                 token_id: u32::try_from(index).unwrap(),
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -747,7 +753,7 @@ fn reset_returns_uncommitted_text() {
             &mut output,
         )
         .unwrap();
-    assert_eq!(parser.reset(), "<|tool_call>call:f{a:<|\"|>x");
+    assert_eq!(parser.reset().text, "<|tool_call>call:f{a:<|\"|>x");
 }
 
 #[test]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::Serialize;
@@ -17,8 +18,8 @@ use self::format::{
 };
 use self::template::{CompiledChatTemplate, TemplateContext, request_template_fuel};
 use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
-use crate::error::Result;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
+use crate::error::{Result, bail_invalid_continue_final_message, invalid_continue_final_message};
+use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ResolvedToolContext};
 use crate::{
     AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
 };
@@ -233,8 +234,9 @@ impl HfChatRenderer {
             .chat_template
             .as_ref()
             .map(|template| self.compile_template(template.clone(), self.request_template_fuel))
-            .transpose()?;
-        let model_template = if request.tools().is_empty() {
+            .transpose()
+            .map_err(request_template_error)?;
+        let model_template = if request.listed_tools().is_empty() {
             None
         } else {
             self.tool_use_template.as_ref()
@@ -255,8 +257,13 @@ impl HfChatRenderer {
     ) -> Result<RenderedPrompt> {
         let lowered = effective_template.developer_role().lower(&request.messages);
         let content_format = effective_template.content_format_for(&lowered);
-        let mut messages =
-            to_template_messages(&lowered, content_format, self.multimodal.as_ref())?;
+        let mut messages = to_template_messages(
+            &lowered,
+            &request.tool_context,
+            content_format,
+            effective_template.renders_tool_references(content_format),
+            self.multimodal.as_ref(),
+        )?;
 
         // Handling of `continue_final_message`:
         // Append a sentinel tag to the final message content, render as usual, then
@@ -269,7 +276,8 @@ impl HfChatRenderer {
             None
         };
 
-        let tools = (!request.tools().is_empty()).then(|| to_template_tools(request.tools()));
+        let tools =
+            (!request.listed_tools().is_empty()).then(|| to_template_tools(request.listed_tools()));
         trace!(
             message_count = messages.len(),
             ?content_format,
@@ -290,11 +298,9 @@ impl HfChatRenderer {
                 template_kwargs: Some(&effective_template_kwargs),
                 special_tokens: self.special_tokens.as_ref(),
             })
-            .map_err(|error| match error.thrown_message() {
-                Some(message) => Error::ChatTemplateThrown {
-                    message: message.to_owned(),
-                },
-                None => Error::ChatTemplate(error.to_report_string()),
+            .map_err(|error| Error::ChatTemplateRender {
+                message: (error.thrown_message().map(str::to_owned))
+                    .unwrap_or_else(|| error.to_report_string()),
             })?;
 
         let prompt = match &final_message_text {
@@ -324,6 +330,16 @@ impl ChatRenderer for HfChatRenderer {
 
     fn renders_request_chat_template(&self) -> bool {
         true
+    }
+}
+
+/// A request's own chat template that fails to compile blames
+/// `chat_template`, where the model's template failing to compile is this
+/// process's error.
+fn request_template_error(error: Error) -> Error {
+    match error {
+        Error::ChatTemplate(message) => Error::InvalidRequestChatTemplate { message },
+        error => error,
     }
 }
 
@@ -406,24 +422,36 @@ struct TemplateToolDefinition {
 /// Convert chat messages into the JSON shape expected by Jinja chat templates.
 fn to_template_messages<'a>(
     messages: &'a [ChatMessage],
+    tool_context: &ResolvedToolContext,
     content_format: ChatTemplateContentFormat,
+    renders_tool_references: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<Vec<TemplateMessage<'a>>> {
     messages
         .iter()
-        .map(|message| to_template_message(message, content_format, multimodal))
+        .map(|message| {
+            to_template_message(
+                message,
+                tool_context,
+                content_format,
+                renders_tool_references,
+                multimodal,
+            )
+        })
         .collect()
 }
 
 fn to_template_message<'a>(
     message: &'a ChatMessage,
+    tool_context: &ResolvedToolContext,
     content_format: ChatTemplateContentFormat,
+    renders_tool_references: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateMessage<'a>> {
     Ok(match message {
         ChatMessage::System { content } => TemplateMessage {
             role: "system",
-            content: to_template_content(content, content_format, multimodal)?,
+            content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
             reasoning: None,
             reasoning_content: None,
@@ -432,7 +460,7 @@ fn to_template_message<'a>(
         },
         ChatMessage::Developer { content, tools } => TemplateMessage {
             role: "developer",
-            content: to_template_content(content, content_format, multimodal)?,
+            content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: tools.as_deref().map(to_template_tools),
             reasoning: None,
             reasoning_content: None,
@@ -441,7 +469,7 @@ fn to_template_message<'a>(
         },
         ChatMessage::User { content } => TemplateMessage {
             role: "user",
-            content: to_template_content(content, content_format, multimodal)?,
+            content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
             reasoning: None,
             reasoning_content: None,
@@ -462,7 +490,7 @@ fn to_template_message<'a>(
                 })
                 .collect();
             let content =
-                to_template_content(&ChatContent::Parts(text_parts), content_format, multimodal)?;
+                format_content(&ChatContent::Parts(text_parts), content_format, multimodal)?;
             TemplateMessage {
                 role: "assistant",
                 content,
@@ -476,9 +504,16 @@ fn to_template_message<'a>(
         ChatMessage::ToolResponse {
             content,
             tool_call_id,
+            ..
         } => TemplateMessage {
             role: "tool",
-            content: to_template_tool_content(content, content_format, multimodal)?,
+            content: to_template_tool_content(
+                content,
+                tool_context,
+                content_format,
+                renders_tool_references,
+                multimodal,
+            )?,
             tools: None,
             reasoning: None,
             reasoning_content: None,
@@ -487,7 +522,7 @@ fn to_template_message<'a>(
         },
         ChatMessage::Custom { role, content } => TemplateMessage {
             role,
-            content: to_template_content(content, content_format, multimodal)?,
+            content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
             reasoning: None,
             reasoning_content: None,
@@ -514,7 +549,59 @@ fn to_template_tool_calls(content: &[AssistantContentBlock]) -> Option<Vec<Templ
     (!tool_calls.is_empty()).then_some(tool_calls)
 }
 
+/// The content of a message other than a tool result; tool references become
+/// the tools' schema lines.
 fn to_template_content(
+    content: &ChatContent,
+    tool_context: &ResolvedToolContext,
+    content_format: ChatTemplateContentFormat,
+    multimodal: Option<&MultimodalRenderInfo>,
+) -> Result<TemplateContent> {
+    format_content(
+        &content.tool_references_as_schema_lines(tool_context),
+        content_format,
+        multimodal,
+    )
+}
+
+/// Text-only tool results reach the template as one string in both formats,
+/// like Python: most templates only handle string tool content, while clients
+/// such as Claude Code send tool results as text parts.
+///
+/// A template that renders tool references expands them from `tools`, so a
+/// result keeps its references only when every tool they name is listed there.
+/// Otherwise they all become the tools' schema lines, never both forms in one
+/// result: GLM-5.3 renders only the references when the first part is one.
+fn to_template_tool_content(
+    content: &ChatContent,
+    tool_context: &ResolvedToolContext,
+    content_format: ChatTemplateContentFormat,
+    renders_tool_references: bool,
+    multimodal: Option<&MultimodalRenderInfo>,
+) -> Result<TemplateContent> {
+    let listed = |name: &str| tool_context.listed_tools().iter().any(|tool| tool.name == name);
+    let content = if renders_tool_references && content.tool_references().all(listed) {
+        Cow::Borrowed(content)
+    } else {
+        content.tool_references_as_schema_lines(tool_context)
+    };
+    let text_only = match content.as_ref() {
+        ChatContent::Text(_) => true,
+        ChatContent::Parts(parts) => {
+            parts.iter().all(|part| matches!(part, ChatContentPart::Text { .. }))
+        }
+    };
+    if text_only {
+        Ok(TemplateContent::String(to_template_string_content(
+            &content, multimodal,
+        )?))
+    } else {
+        format_content(&content, content_format, multimodal)
+    }
+}
+
+/// Write content in the given format.
+fn format_content(
     content: &ChatContent,
     content_format: ChatTemplateContentFormat,
     multimodal: Option<&MultimodalRenderInfo>,
@@ -527,29 +614,6 @@ fn to_template_content(
             TemplateContent::OpenAi(to_template_openai_content(content, multimodal)?)
         }
     })
-}
-
-/// Text-only tool results reach the template as one string in both formats,
-/// like Python: most templates only handle string tool content, while clients
-/// such as Claude Code send tool results as text parts.
-fn to_template_tool_content(
-    content: &ChatContent,
-    content_format: ChatTemplateContentFormat,
-    multimodal: Option<&MultimodalRenderInfo>,
-) -> Result<TemplateContent> {
-    let text_only = match content {
-        ChatContent::Text(_) => true,
-        ChatContent::Parts(parts) => {
-            parts.iter().all(|part| matches!(part, ChatContentPart::Text { .. }))
-        }
-    };
-    if text_only {
-        Ok(TemplateContent::String(to_template_string_content(
-            content, multimodal,
-        )?))
-    } else {
-        to_template_content(content, content_format, multimodal)
-    }
 }
 
 fn to_template_openai_content(
@@ -618,7 +682,9 @@ fn to_template_string_content(
                             .and_then(|multimodal| multimodal.audio_token.as_deref())
                             .ok_or(Error::UnsupportedMultimodalContent("audio"))
                     }
-                    ChatContentPart::ToolReference { name } => Ok(name.as_str()),
+                    ChatContentPart::ToolReference { .. } => {
+                        unreachable!("tool references are written as schema lines")
+                    }
                 })
                 .collect::<Result<_>>()?;
             Ok(segments.join("\n"))
@@ -653,10 +719,9 @@ fn append_continue_final_message_tag(message: &mut TemplateMessage<'_>) -> Resul
         }),
     };
     let text = text.ok_or_else(|| {
-        Error::ChatTemplate(
+        invalid_continue_final_message!(
             "continue_final_message is set but there is no text to continue \
              in the final message"
-                .to_string(),
         )
     })?;
 
@@ -676,13 +741,13 @@ fn truncate_prompt_at_continue_final_message_tag(
         .rfind(CONTINUE_FINAL_MESSAGE_TAG.trim_end())
         .filter(|_| rendered.contains(final_message_text.trim()));
     let Some(tag_loc) = tag_loc else {
-        return Err(Error::ChatTemplate(format!(
+        bail_invalid_continue_final_message!(
             "continue_final_message is set but the final message does not appear \
              in the prompt after applying the chat template! This can happen if \
              the chat template deletes portions of the final message. Final \
              message to continue: {}",
             final_message_text.trim(),
-        )));
+        );
     };
 
     if rendered[tag_loc..].starts_with(CONTINUE_FINAL_MESSAGE_TAG) {
@@ -697,7 +762,7 @@ fn truncate_prompt_at_continue_final_message_tag(
     Ok(rendered)
 }
 
-fn to_template_tools(tools: &[ChatTool]) -> Vec<TemplateTool> {
+pub(super) fn to_template_tools(tools: &[ChatTool]) -> Vec<TemplateTool> {
     tools
         .iter()
         .map(|tool| TemplateTool {
@@ -718,7 +783,7 @@ mod tests {
     use std::collections::HashMap;
 
     use expect_test::expect;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use thiserror_ext::AsReport as _;
     use vllm_text::Prompt;
     use vllm_text::backend::hf::{HfSpecialTokens, NamedSpecialToken};
@@ -726,15 +791,19 @@ mod tests {
     use super::developer::tests::ALTERNATING_TURNS;
     use super::{ChatTemplateContentFormatOption, HfChatRenderer, MultimodalRenderInfo};
     use crate::EffortValue;
+    use crate::renderer::test_utils::{
+        assert_tool_search_keeps_prompt_prefix, tool_search_request,
+    };
     use crate::request::{
         ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice,
         GenerationPromptMode, ResolvedToolContext,
     };
-    use crate::{AssistantContentBlock, ChatRenderer, Error, Result};
+    use crate::{AssistantContentBlock, ChatRenderer, Error, ErrorKind, InputAudioFormat, Result};
 
     const QWEN3_0_6B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen3.jinja");
     const QWEN3_5_0_8B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen35.jinja");
     const STEP5_VL_TEMPLATE: &str = include_str!("../../../tests/templates/step5_vl.jinja");
+    const GLM_5_3_TEMPLATE: &str = include_str!("../glm5_next/fixtures/glm_5_3.jinja");
 
     fn sample_request(messages: Vec<ChatMessage>) -> ChatRequest {
         let tool_context = ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap();
@@ -777,7 +846,7 @@ mod tests {
 
         assert_eq!(rendered, "2:developer:lookup:lookup");
         assert_eq!(request.tool_choice(), &ChatToolChoice::Auto);
-        assert_eq!(request.tools().len(), 1);
+        assert_eq!(request.listed_tools().len(), 1);
     }
 
     fn render(template: Option<&str>, request: &ChatRequest) -> Result<String> {
@@ -850,7 +919,7 @@ mod tests {
     fn audio_request() -> ChatRequest {
         sample_request(vec![ChatMessage::user(vec![
             ChatContentPart::text("a"),
-            ChatContentPart::input_audio("dGVzdA==", Some("wav".to_string())),
+            ChatContentPart::input_audio("dGVzdA==", Some(InputAudioFormat::Wav)),
             ChatContentPart::audio_url("https://example.com/demo.mp3"),
             ChatContentPart::text("b"),
         ])])
@@ -986,6 +1055,43 @@ mod tests {
             render(ALTERNATING_TURNS, &codex),
             render(ALTERNATING_TURNS, &before_assistant),
         ]);
+    }
+
+    /// Its tools are listed up front, so the message itself writes no turn,
+    /// also when it opens the conversation.
+    #[test]
+    fn developer_messages_with_only_tools_render_no_turn() {
+        let tool = ChatTool {
+            name: "lookup".to_string(),
+            description: None,
+            parameters: json!({"type": "object"}),
+            strict: None,
+            defer_loading: None,
+        };
+        let history = [
+            ChatMessage::user("question"),
+            ChatMessage::assistant_text("answer"),
+            ChatMessage::tool_response("result", "call-1"),
+        ];
+        let mut up_front = sample_request(history.to_vec());
+        up_front.tool_context =
+            ResolvedToolContext::new(&up_front.messages, vec![tool.clone()], None, true).unwrap();
+        for position in [0, history.len()] {
+            let mut messages = history.to_vec();
+            messages.insert(
+                position,
+                ChatMessage::developer("", Some(vec![tool.clone()])),
+            );
+            let added = sample_request(messages);
+
+            for template in [QWEN3_0_6B_TEMPLATE, QWEN3_5_0_8B_TEMPLATE] {
+                assert_eq!(
+                    render(Some(template), &added).unwrap(),
+                    render(Some(template), &up_front).unwrap(),
+                    "position {position}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1215,7 +1321,11 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(error, Error::ChatTemplate(_)));
+        assert!(matches!(error, Error::InvalidContinueFinalMessage { .. }));
+        assert_eq!(
+            error.kind(),
+            ErrorKind::invalid_param("continue_final_message")
+        );
     }
 
     #[test]
@@ -1229,10 +1339,10 @@ mod tests {
         .unwrap_err();
 
         assert!(
-            matches!(&error, Error::ChatTemplateThrown { message } if message == "No user query found in messages."),
+            matches!(&error, Error::ChatTemplateRender { message } if message == "No user query found in messages."),
             "expected an exception thrown by the template, got: {error:?}"
         );
-        assert!(error.is_request_validation_error());
+        assert!(error.kind().is_invalid_request());
     }
 
     #[test]
@@ -1326,14 +1436,101 @@ mod tests {
             "x\ny"
             "x"
             "x\n<image>"
-            "x\nget_weather"
+            "x\n{\"name\": \"get_weather\", \"parameters\": {\"type\": \"object\"}, \"type\": \"function\"}"
             OpenAi:
             [{"type": "text", "text": "a"}, {"type": "text", "text": ""}, {"type": "text", "text": "b"}]
             []
             "x\ny"
             "x"
             [{"type": "text", "text": "x"}, {"type": "image"}]
-            [{"type": "text", "text": "x"}, {"type": "tool_reference", "name": "get_weather"}]
+            "x\n{\"name\": \"get_weather\", \"parameters\": {\"type\": \"object\"}, \"type\": \"function\"}"
+        "#]].assert_eq(&rendered);
+    }
+
+    /// A tool result keeps its references only for a template that expands
+    /// them from `tools`, in the `openai` format, and when it lists every
+    /// referenced tool; otherwise it is the tools' schema lines.
+    #[test]
+    fn tool_references_reach_only_templates_that_render_them() {
+        let request = tool_search_request(&["get_weather"]);
+        let mut tools_excluded = request.clone();
+        tools_excluded.tool_context.tool_choice = ChatToolChoice::None;
+        tools_excluded.tool_context.exclude_initial_tools_if_none();
+        let (auto, string) = (
+            ChatTemplateContentFormatOption::Auto,
+            ChatTemplateContentFormatOption::String,
+        );
+        let cases = [
+            ("glm_5_3", GLM_5_3_TEMPLATE, auto, &request),
+            ("glm_5_3 string", GLM_5_3_TEMPLATE, string, &request),
+            (
+                "glm_5_3 tools excluded",
+                GLM_5_3_TEMPLATE,
+                auto,
+                &tools_excluded,
+            ),
+            ("qwen3", QWEN3_0_6B_TEMPLATE, auto, &request),
+        ];
+
+        let rendered = cases
+            .into_iter()
+            .map(|(name, template, content_format, request)| {
+                let prompt = render_mm(template, request, content_format)
+                    .unwrap()
+                    .prompt
+                    .into_text()
+                    .unwrap();
+                let result = prompt.rsplit_once("<tool_response>").unwrap().1;
+                let result = result.split_once("</tool_response>").unwrap().0;
+                format!("{name}:\n{result}\n")
+            })
+            .collect::<String>();
+        expect![[r#"
+            glm_5_3:
+            <tools>
+            {"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
+            </tools>
+            glm_5_3 string:
+            {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+            glm_5_3 tools excluded:
+            get_weather
+            qwen3:
+
+            {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+
+        "#]].assert_eq(&rendered);
+    }
+
+    /// A tool that a search loaded is never in the template's tool list, so
+    /// the prompt before the search stays its prefix; the result references a
+    /// tool the template does not list, so it is the tool's schema line.
+    #[test]
+    fn tools_loaded_by_tool_search_stay_out_of_the_template_tools() {
+        let rendered = [
+            ("glm_5_3", GLM_5_3_TEMPLATE),
+            ("qwen3", QWEN3_0_6B_TEMPLATE),
+        ]
+        .into_iter()
+        .map(|(name, template)| {
+            let prompt = assert_tool_search_keeps_prompt_prefix(|request| {
+                render_mm(template, request, ChatTemplateContentFormatOption::Auto)
+                    .unwrap()
+                    .prompt
+                    .into_text()
+                    .unwrap()
+            });
+            let result = prompt.rsplit_once("<tool_response>").unwrap().1;
+            let result = result.split_once("</tool_response>").unwrap().0;
+            format!("{name}:\n{result}\n")
+        })
+        .collect::<String>();
+        expect![[r#"
+            glm_5_3:
+            {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+            qwen3:
+
+            {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+
         "#]].assert_eq(&rendered);
     }
 
@@ -1490,13 +1687,53 @@ mod tests {
 
         let error = renderer.render(&request).unwrap_err();
         assert!(matches!(error, Error::UntrustedRequestChatTemplate));
-        assert!(error.is_request_validation_error());
+        assert!(error.kind().is_invalid_request());
 
         request.chat_options.chat_template = None;
         assert_eq!(
             renderer.render(&request).unwrap().prompt.into_text().unwrap(),
             "hello"
         );
+    }
+
+    /// A request template that does not compile is the request's error, as
+    /// Python answers a Jinja `TemplateError` with 400; the same template as
+    /// the model's own fails the renderer at load instead.
+    #[test]
+    fn malformed_request_template_is_a_request_error() {
+        let mut request = sample_request(vec![ChatMessage::text(ChatRole::User, "hi")]);
+        request.chat_options.chat_template = Some("{% if %}".to_string());
+
+        let error = render(None, &request).unwrap_err();
+
+        assert!(
+            matches!(error, Error::InvalidRequestChatTemplate { .. }),
+            "expected an invalid request template, got: {error:?}"
+        );
+        assert_eq!(error.kind(), ErrorKind::invalid_param("chat_template"));
+        let error = render(Some("{% if %}"), &sample_request(vec![])).unwrap_err();
+        assert!(matches!(error, Error::ChatTemplate(_)));
+        assert_eq!(error.kind(), ErrorKind::Internal);
+    }
+
+    /// A template that fails while rendering is the request's error without
+    /// a `param`, whether the model or the request supplied it, as Python
+    /// answers a Jinja `TemplateError` with 400.
+    #[test]
+    fn template_render_failure_is_a_request_error() {
+        let template = "{{ messages[0].content | no_such_filter }}";
+        let mut request = sample_request(vec![ChatMessage::text(ChatRole::User, "hi")]);
+        let model_error = render(Some(template), &request).unwrap_err();
+        request.chat_options.chat_template = Some(template.to_string());
+        let request_error = render(None, &request).unwrap_err();
+
+        for error in [model_error, request_error] {
+            assert!(
+                matches!(error, Error::ChatTemplateRender { .. }),
+                "{error:?}"
+            );
+            assert_eq!(error.kind(), ErrorKind::invalid_request(), "{error:?}");
+        }
     }
 
     #[test]
@@ -1508,7 +1745,7 @@ mod tests {
         assert!(render(Some(template), &request).is_ok());
 
         request.chat_options.chat_template = Some(template.to_string());
-        let Err(Error::ChatTemplate(message)) = render(None, &request) else {
+        let Err(Error::ChatTemplateRender { message }) = render(None, &request) else {
             panic!("expected the request template to run out of fuel");
         };
         expect!["chat template exceeded its fuel budget; adjust VLLM_CHAT_TEMPLATE_FUEL to override: engine ran out of fuel (in chat:1)"].assert_eq(&message);
@@ -1623,29 +1860,43 @@ mod tests {
             .chat_options
             .template_kwargs
             .insert("enable_thinking".to_string(), Value::Bool(true));
-        request.chat_options.template_kwargs.extend([
-            ("reasoning_effort".to_string(), Value::Null),
-            ("mode".to_string(), Value::String("auto".to_string())),
-        ]);
 
         let renderer = HfChatRenderer::new(
-            Some(
-                "{{ enable_thinking }}|{{ default_only }}|{{ reasoning_effort is none }}|{{ mode }}"
-                    .to_string(),
-            ),
+            Some("{{ enable_thinking }}|{{ default_only }}".to_string()),
             HashMap::from([
                 ("enable_thinking".to_string(), Value::Bool(false)),
                 ("default_only".to_string(), Value::String("x".to_string())),
-                ("reasoning_effort".to_string(), Value::String("medium".to_string())),
-                ("mode".to_string(), Value::String("strict".to_string())),
-            ]), None,
+            ]),
+            None,
             ChatTemplateContentFormatOption::Auto,
         )
         .unwrap();
 
         let rendered = renderer.render(&request).unwrap().prompt;
 
-        assert_eq!(rendered, Prompt::Text("True|x|True|auto".to_string()));
+        assert_eq!(rendered, Prompt::Text("True|x".to_string()));
+    }
+
+    #[test]
+    fn chat_template_request_fields_override_template_kwargs() {
+        let renderer = HfChatRenderer::new(
+            Some("{{ documents[0].title }}|{{ add_generation_prompt }}".to_string()),
+            HashMap::new(),
+            None,
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let mut request = sample_request(vec![ChatMessage::text(ChatRole::User, "hello")]);
+        request.chat_options.template_kwargs = HashMap::from([
+            ("documents".to_string(), json!([{"title": "nested"}])),
+            ("add_generation_prompt".to_string(), json!(false)),
+        ]);
+        let render = |request: &ChatRequest| renderer.render(request).unwrap().prompt;
+
+        // Like Python's `merge_kwargs`, an unset request field leaves the kwarg.
+        assert_eq!(render(&request), Prompt::Text("nested|True".to_string()));
+        request.documents = Some(vec![[("title".to_string(), "top".to_string())].into()]);
+        assert_eq!(render(&request), Prompt::Text("top|True".to_string()));
     }
 
     #[test]
