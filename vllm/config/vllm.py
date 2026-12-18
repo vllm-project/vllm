@@ -1429,6 +1429,9 @@ class VllmConfig:
         """Reject configurations unsupported by enabled auxiliary outputs."""
         if not self.aux_output_config.enabled:
             return
+        if self.model_config.runner_type == "draft":
+            self.aux_output_config = AuxOutputConfig()
+            return
         if self.model_config.runner_type != "generate":
             raise ValueError("AuxOutput Connector only supports generate runners.")
         if (

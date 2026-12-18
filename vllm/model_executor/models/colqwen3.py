@@ -293,6 +293,18 @@ class ColQwen3Model(Qwen3VLForConditionalGeneration, SupportsLateInteraction):
                 if self.custom_text_proj is not None:
                     param_name = name.split(".")[-1]
                     param = getattr(self.custom_text_proj, param_name, None)
+                    if param is None and param_name == "bias":
+                        # ColPali defines the projection with bias=True, so
+                        # checkpoints can carry a trained bias even though the
+                        # layer is built bias-less; attach it on demand.
+                        param = nn.Parameter(
+                            torch.empty(
+                                weight.shape,
+                                device=self.custom_text_proj.weight.device,
+                                dtype=self.custom_text_proj.weight.dtype,
+                            )
+                        )
+                        self.custom_text_proj.bias = param
                     if param is not None:
                         weight = weight.to(device=param.device, dtype=param.dtype)
                         default_weight_loader(param, weight)
