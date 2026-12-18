@@ -1709,3 +1709,26 @@ Other libraries' caches follow the environment. Warmup and warm starts reuse
 the caller's caches. `--server-ready-timeout` defaults to 1800 seconds to
 allow for a large model's first start. With `--output-json`, each iteration
 records the path to its server log. Otherwise the server writes to the terminal.
+
+Both modes also print a startup breakdown per phase, taking the slowest rank
+per value: each worker's startup phases (device init, weight loading,
+`torch.compile`, JIT warmup, FlashInfer autotuning, CUDA graph capture, ...)
+and the FlashInfer JIT build, Triton compile, Triton cache load and Triton
+autotune (including its compiles) time inside each. A phase's kernel time is
+the wall time those events cover, so it never exceeds the phase; `total [...]`
+rows sum every event, so parallel compiles can exceed wall time. FlashInfer
+JIT covers only the builds FlashInfer logs, not its cache loads or autotuner.
+With `--serve-cmd` and `--output-json`, the per-rank JSON files are kept next
+to each server log.
+
+Every server also logs a one-line startup summary (`Worker startup took ...`)
+on rank 0, with the full breakdown at DEBUG level. FlashInfer JIT time is
+included only when `VLLM_STARTUP_TIMING_DIR` or `FLASHINFER_JIT_BUILD_LOG` is
+set. With `VLLM_STARTUP_TIMING_DIR`, each worker also writes its timing as
+JSON there; to measure many replicas starting at once, point them all at one
+shared directory, then summarize it:
+
+```bash
+VLLM_STARTUP_TIMING_DIR=/shared/startup-timing vllm serve ...
+python -m vllm.tracing.startup_timing /shared/startup-timing
+```
