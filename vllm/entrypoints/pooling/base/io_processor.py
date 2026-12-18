@@ -311,11 +311,7 @@ class PoolingIOProcessor:
             template_config=config,
         )
         renderer.validate_request_chat_template_kwargs(chat_params.chat_template_kwargs)
-        return renderer.resolve_chat_params(
-            chat_params,
-            template_config=config,
-            template_kwargs={"tokenize": renderer.is_mistral_tokenizer},
-        )
+        return renderer.resolve_chat_params(chat_params, template_config=config)
 
     @staticmethod
     def _copy_prompt_for_render(prompt: DictPrompt) -> DictPrompt:
