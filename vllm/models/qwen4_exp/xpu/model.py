@@ -55,8 +55,6 @@ from vllm.model_executor.models.qwen3_next import (
 from vllm.model_executor.models.qwen3_vl import (
     Qwen3_VisionTransformer,
     Qwen3VLDummyInputsBuilder,
-    Qwen3VLMultiModalProcessor,
-    Qwen3VLProcessingInfo,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -86,6 +84,10 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+from ..common.processing import (
+    Qwen4ExpMultiModalProcessor,
+    Qwen4ExpProcessingInfo,
+)
 from .hyperconnection import (
     BlockOutput,
     GatedResidual,
@@ -1020,13 +1022,8 @@ class Qwen4ExpForCausalLM(
         return loader.load_weights(weights, mapper=mapper)
 
 
-class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
-    def get_hf_config(self) -> Qwen4ExpConfig:
-        return self.ctx.get_hf_config(Qwen4ExpConfig)
-
-
 @MULTIMODAL_REGISTRY.register_processor(
-    Qwen3VLMultiModalProcessor,
+    Qwen4ExpMultiModalProcessor,
     info=Qwen4ExpProcessingInfo,
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )

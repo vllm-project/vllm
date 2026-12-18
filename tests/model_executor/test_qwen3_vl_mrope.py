@@ -246,6 +246,9 @@ def _build_prompt(
     video_grid_thw: tuple[int, int, int],
     spatial_merge_size: int,
     num_retained: int | None,
+    *,
+    outer_markers: bool = False,
+    prefix_len: int = 3,
 ):
     """Build `TEXT <media> TEXT ... <media> TEXT` as the Qwen3-VL processor does.
 
@@ -276,7 +279,8 @@ def _build_prompt(
         )
         pos += max(grid_h, grid_w)
 
-    add_text(*[TEXT_TOKEN_ID] * 3)
+    if prefix_len:
+        add_text(*[TEXT_TOKEN_ID] * prefix_len)
     for modality in layout:
         grid_thw = video_grid_thw if modality == "video" else (1, 8, 12)
         t, grid_h, grid_w = grid_thw
@@ -289,6 +293,8 @@ def _build_prompt(
             length = len(tokens) - offset
             add_text(VISION_END_TOKEN_ID)
         else:
+            if outer_markers:
+                add_text(VISION_START_TOKEN_ID)
             offset = len(tokens)
             for frame in range(t):
                 add_text(*[TEXT_TOKEN_ID] * (2 + frame % 3), VISION_START_TOKEN_ID)
@@ -302,6 +308,8 @@ def _build_prompt(
             length = len(tokens) - offset
             if num_retained is not None:
                 expected[offset:] = [[-1] * 3] * length
+            if outer_markers:
+                add_text(VISION_END_TOKEN_ID)
         mm_features.append(
             MultiModalFeatureSpec(
                 data=MultiModalKwargsItem(
@@ -383,48 +391,87 @@ def test_get_mrope_input_positions_pruned_video(
     [((12, 34, 60), 2, ("evs", 0.3)), ((5, 6, 10), 1, ("vidcom2", 0.95))],
     ids=["12x34x60-evs0.3", "5x6x10-vidcom2-0.95"],
 )
-@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.parametrize(
+    ("layout", "outer_markers", "prefix_len", "num_computed_tokens", "seed"),
+    [
+        (["video"], False, 3, 0, 0),
+        (["video"], False, 3, 0, 1),
+        (["video"], True, 3, 0, 0),
+        (["video", "video"], True, 3, 0, 0),
+        (["video"], False, 0, 0, 0),
+        (["video"], True, 0, 0, 0),
+        (["video"], True, 0, 1, 0),
+    ],
+    ids=[
+        "unwrapped-s0",
+        "unwrapped-s1",
+        "wrapped",
+        "2videos-wrapped",
+        "at-start-unwrapped",
+        "at-start-wrapped",
+        "at-start-wrapped-chunked",
+    ],
+)
 def test_pruned_video_prefix_cache_hit_matches_recompute(
     video_grid_thw: tuple[int, int, int],
     spatial_merge_size: int,
     pruning: tuple[str, float],
+    layout: list[str],
+    outer_markers: bool,
+    prefix_len: int,
+    num_computed_tokens: int,
     seed: int,
 ):
-    """Whichever tokens are kept, the positions after a pruned video are the ones
-    that `_recompute_mrope_positions` gives them when the video is encoded.
-    """
+    """Positions inside and after pruned videos match `_recompute_mrope_positions`,
+    with or without outer markers and at token index 0."""
     hf_config = DummyConfig(vision_config=DummyVisionConfig(spatial_merge_size))
     num_retained = _num_retained(pruning, video_grid_thw, spatial_merge_size)
     tokens, mm_features, _, _ = _build_prompt(
-        ["video"], video_grid_thw, spatial_merge_size, num_retained
+        layout,
+        video_grid_thw,
+        spatial_merge_size,
+        num_retained,
+        outer_markers=outer_markers,
+        prefix_len=prefix_len,
     )
     unpruned_tokens, unpruned_features, unpruned_positions, _ = _build_prompt(
-        ["video"], video_grid_thw, spatial_merge_size, None
+        layout,
+        video_grid_thw,
+        spatial_merge_size,
+        None,
+        outer_markers=outer_markers,
+        prefix_len=prefix_len,
     )
 
-    # The positions that `_get_expanded_positions` appends to the embeddings:
-    # those of the unpruned video, for the tokens that are kept.
-    start = unpruned_features[0].mm_position.offset
-    end = start + unpruned_features[0].mm_position.length
-    video_tokens = torch.tensor(unpruned_tokens[start:end])
-    is_video = video_tokens == VIDEO_TOKEN_ID
-    video_token_indices = is_video.nonzero().squeeze(1)
     generator = torch.Generator().manual_seed(seed)
-    order = torch.randperm(len(video_token_indices), generator=generator)
-    kept = torch.ones(len(video_tokens), dtype=torch.bool)
-    kept[video_token_indices[order[num_retained:]]] = False
-    expanded_positions = torch.cat(
-        [
-            unpruned_positions[:, start:end][:, kept] - unpruned_positions[0, start],
-            (video_tokens[kept] == VISION_START_TOKEN_ID).long()[None],
-            is_video[kept].long()[None],
-        ]
-    )
-    assert expanded_positions.shape[1] == mm_features[0].mm_position.length
-    embeddings = torch.cat(
-        [torch.zeros(expanded_positions.shape[1], 4), expanded_positions.T.float()],
-        dim=1,
-    )
+    embeddings_list = []
+    for unpruned_feat, pruned_feat in zip(unpruned_features, mm_features):
+        start = unpruned_feat.mm_position.offset
+        end = start + unpruned_feat.mm_position.length
+        video_tokens = torch.tensor(unpruned_tokens[start:end])
+        is_video = video_tokens == VIDEO_TOKEN_ID
+        video_token_indices = is_video.nonzero().squeeze(1)
+        order = torch.randperm(len(video_token_indices), generator=generator)
+        kept = torch.ones(len(video_tokens), dtype=torch.bool)
+        kept[video_token_indices[order[num_retained:]]] = False
+        expanded_positions = torch.cat(
+            [
+                unpruned_positions[:, start:end][:, kept]
+                - unpruned_positions[0, start],
+                (video_tokens[kept] == VISION_START_TOKEN_ID).long()[None],
+                is_video[kept].long()[None],
+            ]
+        )
+        assert expanded_positions.shape[1] == pruned_feat.mm_position.length
+        embeddings_list.append(
+            torch.cat(
+                [
+                    torch.zeros(expanded_positions.shape[1], 4),
+                    expanded_positions.T.float(),
+                ],
+                dim=1,
+            )
+        )
 
     positions, delta = Qwen3VLForConditionalGeneration._get_mrope_input_positions(
         input_tokens=tokens, mm_features=mm_features, config=hf_config
@@ -432,17 +479,31 @@ def test_pruned_video_prefix_cache_hit_matches_recompute(
     _, recomputed, recomputed_delta = (
         Qwen3VLForConditionalGeneration._recompute_mrope_positions(
             input_ids=torch.tensor(tokens),
-            multimodal_embeddings=[embeddings],
+            multimodal_embeddings=embeddings_list,
             mrope_positions=positions.clone(),
-            num_computed_tokens=0,
+            num_computed_tokens=num_computed_tokens,
             vision_start_token_id=hf_config.vision_start_token_id,
             image_token_id=hf_config.image_token_id,
             video_token_id=hf_config.video_token_id,
         )
     )
 
-    video_end = mm_features[0].mm_position.offset + mm_features[0].mm_position.length
+    prev_end = 0
+    for feature, embeddings in zip(mm_features, embeddings_list):
+        start = feature.mm_position.offset
+        end = start + feature.mm_position.length
+        torch.testing.assert_close(
+            positions[:, prev_end:start], recomputed[:, prev_end:start], rtol=0, atol=0
+        )
+        base = recomputed[0, start - 1] + 1 if start > 0 else 0
+        torch.testing.assert_close(
+            recomputed[:, start:end],
+            embeddings[:, -5:-2].T.long() + base,
+            rtol=0,
+            atol=0,
+        )
+        prev_end = end
     torch.testing.assert_close(
-        positions[:, video_end:], recomputed[:, video_end:], rtol=0, atol=0
+        positions[:, prev_end:], recomputed[:, prev_end:], rtol=0, atol=0
     )
     assert delta == recomputed_delta

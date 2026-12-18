@@ -71,6 +71,7 @@ steps:
   - vllm/preload/
   - vllm/models/nemotron_h/
   - vllm/models/ergo/amd/
+  - vllm/multimodal/video_prune/
   - tests/model_executor
   - tests/single_rank_group.py
   - tests/model_executor/test_jit_warmup.py

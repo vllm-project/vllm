@@ -234,7 +234,7 @@ def recompute_mrope_positions(
         0
     ]
 
-    for mm_pos in multimodal_positions:
+    for mm_idx, mm_pos in enumerate(multimodal_positions):
         # Each mm_pos can be a complete embedding for single media
         # or it can be a part of a single media (due to chunked prefill)
 
@@ -244,10 +244,11 @@ def recompute_mrope_positions(
         # - Regular case
         has_video_tokens = False
         num_timestamp_tokens = 0
+        first_vid_rel = 0
         if mm_pos.shape[0] == 5 and mm_pos.shape[1] > 0:
             # mm_pos[4, :] indicates which positions are for video embeddings.
             # If there are no video embeddings, skip timestamp adjustment.
-            has_video_tokens = torch.any(mm_pos[4, :]).item()
+            has_video_tokens = bool(torch.any(mm_pos[4, :]).item())
             if has_video_tokens:
                 # Channel 3 flags VISION_START tokens.  Timestamp tokens
                 # precede the first VISION_START, so its index gives us the
@@ -255,13 +256,18 @@ def recompute_mrope_positions(
                 # frames have all their video tokens pruned (which would
                 # push argmax(channel 4) far into a later frame).
                 first_vs = (mm_pos[3, :] == 1).nonzero(as_tuple=True)[0]
-                num_timestamp_tokens = first_vs[0].item() if len(first_vs) > 0 else 0
+                num_timestamp_tokens = (
+                    int(first_vs[0].item()) if len(first_vs) > 0 else 0
+                )
+                first_vid_rel = int(
+                    (mm_pos[4, :] == 1).nonzero(as_tuple=True)[0][0].item()
+                )
 
         seen_vision_start_indices = vision_start_indices[
             vision_start_indices < num_computed_tokens
         ]
-
-        if len(seen_vision_start_indices):
+        in_the_middle_of_media = False
+        if mm_idx == 0 and len(seen_vision_start_indices):
             # If we have encountered some vision start indexes,
             # then we should check the condition:
             # | --- prefill 1 ------| ---- prefill 2 ----- |
@@ -270,43 +276,50 @@ def recompute_mrope_positions(
             seem_mm_tokens_before_last_vision_start = torch.count_nonzero(
                 media_mask[:last_vision_start_token]
             )
-            in_the_middle_of_media = (
+            in_the_middle_of_media = bool(
                 seen_mm_tokens > seem_mm_tokens_before_last_vision_start
             )
-            # For Qwen3 VL, we can be inside a media segment even before any
-            # video tokens appear (timestamp tokens are text). If we've passed
-            # the last vision_start token but haven't reached the first video
-            # embedding, treat this as "in the middle of media".
+            # Only treat as mid-media after passing frame 0's inner
+            # `vision_start` (so `mm_pos` begins at video embeddings), not an
+            # outer wrapper ahead of timestamps.
             if (
                 not in_the_middle_of_media
                 and has_video_tokens
+                and mm_pos[4, 0].item() == 1
                 and num_computed_tokens > last_vision_start_token
                 and num_computed_tokens
                 <= last_vision_start_token + num_timestamp_tokens + 1
             ):
                 in_the_middle_of_media = True
 
-            if in_the_middle_of_media:
-                mm_embeddings_seen = (
-                    seen_mm_tokens - seem_mm_tokens_before_last_vision_start
-                )
-                global_mm_start = last_vision_start_token
-            else:
-                # We have completed previous mm_embedding part and
-                # ready to start a new one
-                next_vision_start_token = vision_start_indices[
-                    vision_start_indices >= num_computed_tokens
-                ][0]
-                mm_embeddings_seen = 0
-                global_mm_start = next_vision_start_token
-
+        if in_the_middle_of_media:
+            mm_embeddings_seen = (
+                seen_mm_tokens - seem_mm_tokens_before_last_vision_start
+            )
+            global_mm_start = last_vision_start_token
         else:
-            # If there were no vision start indexes so far,
-            # let's find first vision start index
+            # We have completed previous mm_embedding part and
+            # ready to start a new one
             next_vision_start_token = vision_start_indices[
                 vision_start_indices >= num_computed_tokens
             ][0]
-
+            if mm_pos.shape[0] == 5 and has_video_tokens:
+                vs = int(next_vision_start_token.item())
+                inner = vs + 1 + num_timestamp_tokens
+                cand_vid = vs - num_timestamp_tokens + first_vid_rel
+                # Skip an outer `<|vision_start|>` wrapping timestamps + inner marker.
+                if (
+                    inner < N
+                    and input_ids[vs + 1].item() != video_token_id
+                    and input_ids[inner].item() == vision_start_token_id
+                    and (
+                        not (0 <= cand_vid < N)
+                        or input_ids[cand_vid].item() != video_token_id
+                    )
+                ):
+                    next_vision_start_token = (
+                        next_vision_start_token + 1 + num_timestamp_tokens
+                    )
             mm_embeddings_seen = 0
             global_mm_start = next_vision_start_token
 
@@ -314,7 +327,12 @@ def recompute_mrope_positions(
         # when starting a new media. Adjust global_mm_start to point to where
         # the sequence actually begins (before timestamp tokens).
         adjusted_for_timestamps = False
-        if mm_pos.shape[0] == 5 and mm_embeddings_seen == 0 and has_video_tokens:
+        if (
+            mm_pos.shape[0] == 5
+            and not in_the_middle_of_media
+            and mm_embeddings_seen == 0
+            and has_video_tokens
+        ):
             # NOTE: -1 is because there is a vision start token right after
             # timestamp tokens before any video embeddings appear.
 
@@ -326,7 +344,7 @@ def recompute_mrope_positions(
         # Offset calculation depends on whether we adjusted for timestamp tokens
         if adjusted_for_timestamps:
             # Start from position before the first timestamp token
-            base = positions[-1, global_mm_start - 1] + 1
+            base = positions[-1, global_mm_start - 1] + 1 if global_mm_start > 0 else 0
             local_start = global_mm_start + mm_embeddings_seen
         else:
             # Original logic: start after vision_start_token
@@ -349,7 +367,7 @@ def recompute_mrope_positions(
         positions[:, local_end:N] = text_pos_sum + offset - 1
 
         # Include distance to the next vision start token
-        num_computed_tokens += mm_pos.shape[1]
+        num_computed_tokens = local_end
 
     mrope_positions_delta = (positions.max() + 1 - N).item()
     return positions, mrope_positions_delta

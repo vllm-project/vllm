@@ -29,7 +29,7 @@ from copy import copy
 from dataclasses import replace
 from functools import lru_cache, partial
 from itertools import islice
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 import numpy as np
 import torch
@@ -37,7 +37,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers
 from packaging.version import Version
-from transformers import BatchFeature
+from transformers import BatchFeature, ProcessorMixin
 from transformers.models.qwen2_vl import Qwen2VLImageProcessor
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     smart_resize as image_smart_resize,
@@ -740,14 +740,20 @@ class Qwen3VLMultiModalDataParser(Qwen2VLMultiModalDataParser):
     }
 
 
+_P = TypeVar("_P", bound=ProcessorMixin)
+
+
 class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
     default_mm_limits = {"video": 32}
 
     def get_hf_config(self):
         return self.ctx.get_hf_config(Qwen3VLConfig)
 
-    def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
-        processor = self.ctx.get_hf_processor(Qwen3VLProcessor, **kwargs)
+    def _apply_video_frame_limits(
+        self,
+        processor: _P,
+        kwargs: Mapping[str, object],
+    ) -> _P:
         merged_kwargs = self.ctx.get_merged_mm_kwargs(kwargs)
         video_kwargs = {**merged_kwargs, **merged_kwargs.get("videos_kwargs", {})}
         frame_limits = {
@@ -763,6 +769,11 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
             for key, value in frame_limits.items():
                 setattr(processor.video_processor, key, value)
         return processor
+
+    def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
+        return self._apply_video_frame_limits(
+            self.ctx.get_hf_processor(Qwen3VLProcessor, **kwargs), kwargs
+        )
 
     def get_image_processor(self, **kwargs: object) -> Qwen2VLImageProcessor:
         return self.get_hf_processor(**kwargs).image_processor
