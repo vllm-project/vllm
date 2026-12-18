@@ -2486,6 +2486,54 @@ def get_samples(
 # -----------------------------------------------------------------------------
 
 
+def _parse_tool_call(tool_call: dict) -> dict:
+    """Copy a tool call, parsing its JSON-string arguments into a dict."""
+    function = tool_call.get("function")
+    if not isinstance(function, dict):
+        return dict(tool_call)
+    parsed = dict(tool_call)
+    parsed["function"] = dict(function)
+    if isinstance(function.get("arguments"), str):
+        with suppress(Exception):
+            parsed["function"]["arguments"] = json.loads(function["arguments"])
+    return parsed
+
+
+def _render_messages(
+    tokenizer: TokenizerLike,
+    messages: list[dict],
+    chat_template_kwargs: dict | None,
+) -> str | None:
+    """Render chat messages to text for a prompt-length estimate.
+
+    Mirrors the server, which parses tool-call argument strings before
+    applying the template. Works on copies so requests keep the original
+    messages. Returns `None` if the template cannot render them.
+    """
+    rendered_messages = [dict(m) for m in messages]
+    for message in rendered_messages:
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list):
+            message["tool_calls"] = [
+                _parse_tool_call(tc) if isinstance(tc, dict) else tc
+                for tc in tool_calls
+            ]
+    try:
+        return tokenizer.apply_chat_template(
+            rendered_messages,
+            add_generation_prompt=True,
+            tokenize=False,
+            **(chat_template_kwargs or {}),
+        )
+    except Exception as e:
+        logger.warning(
+            "custom dataset: apply_chat_template failed for messages, "
+            "falling back to plain-text length: %s",
+            e,
+        )
+        return None
+
+
 class CustomDataset(BenchmarkDataset):
     """Implements the Custom dataset.  Loads data from a JSONL file and generates
     sample requests based on conversation turns. E.g.,
@@ -2520,9 +2568,15 @@ class CustomDataset(BenchmarkDataset):
                 path_or_buf=self.dataset_path, lines=True, dtype={"prompt": object}
             )
 
-            # check if the JSONL file has a 'prompt' column
-            if "prompt" not in jsonl_data.columns:
-                raise ValueError("JSONL file must contain a 'prompt' column.")
+            # check if the JSONL file has a 'prompt' or a 'messages' column
+            if (
+                "prompt" not in jsonl_data.columns
+                and "messages" not in jsonl_data.columns
+            ):
+                raise ValueError(
+                    "JSONL file must contain a 'prompt' column (plain text) "
+                    "or a 'messages' column (OpenAI chat message dicts)."
+                )
 
             # Pooling accepts request objects. Other prompts are consumed as text.
             prompts = jsonl_data["prompt"]
@@ -2572,7 +2626,21 @@ class CustomDataset(BenchmarkDataset):
         for i, item in enumerate(self.data):
             if len(sampled_requests) >= num_requests:
                 break
-            prompt = item["prompt"]
+            prompt = item["prompt"] if isinstance(item.get("prompt"), str) else None
+            messages = item.get("messages")
+            # pandas fills a column that only some rows define with NaN.
+            if messages is not None and not isinstance(messages, list):
+                messages = None
+            if messages is not None and not all(isinstance(m, dict) for m in messages):
+                raise ValueError(
+                    f"Row {i} in the custom dataset has a 'messages' field "
+                    "that must be a list of chat message dicts."
+                )
+            if prompt is None and messages is None:
+                raise ValueError(
+                    f"Row {i} in the custom dataset must contain either a "
+                    f"'prompt' string or a 'messages' list."
+                )
 
             if tokenizer is None:
                 new_output_len = 1
@@ -2596,6 +2664,13 @@ class CustomDataset(BenchmarkDataset):
 
             if tokenizer is None:
                 prompt_len = 1
+                if messages is not None:
+                    prompt = ""
+            elif messages is not None:
+                prompt = _render_messages(tokenizer, messages, chat_template_kwargs)
+                if prompt is None:
+                    prompt = "\n".join(str(m.get("content", "")) for m in messages)
+                prompt_len = len(tokenizer(prompt).input_ids)
             else:
                 # apply template
                 if not skip_chat_template:
@@ -2613,6 +2688,7 @@ class CustomDataset(BenchmarkDataset):
                     prompt_len=prompt_len,
                     expected_output_len=new_output_len,
                     request_id=request_id_prefix + str(i),
+                    chat_messages=messages,
                 )
             )
         self.maybe_oversample_requests(
