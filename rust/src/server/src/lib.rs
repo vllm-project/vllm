@@ -466,9 +466,7 @@ async fn serve(
 
     info!(model, "starting vLLM server");
 
-    let listener = Listener::bind(&config.listener_mode)
-        .await
-        .context("failed to bind listener for OpenAI server")?;
+    let listener = Listener::bind("OpenAI server", &config.listener_mode).await?;
     let bind_address = listener.local_addr_display()?;
 
     // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
@@ -481,9 +479,7 @@ async fn serve(
     // synchronously here so bind errors (port in use, permission denied, ...)
     // surface before serving rather than being deferred until shutdown.
     let grpc_setup = if let Some(grpc_listener_mode) = &config.grpc_listener_mode {
-        let grpc_listener = Listener::bind(grpc_listener_mode)
-            .await
-            .with_context(|| format!("failed to bind gRPC listener for {grpc_listener_mode:?}"))?;
+        let grpc_listener = Listener::bind("gRPC", grpc_listener_mode).await?;
         let addr = grpc_listener.local_addr_display()?;
         let grpc_tls = server_tls.as_ref().and_then(|tls| tls.grpc.clone());
         let message_limit = state.api_server_options.request_body_limit_bytes.unwrap_or(usize::MAX);
