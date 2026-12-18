@@ -209,13 +209,16 @@ def split_tokens_by_modality(
     input_ids: torch.Tensor,
     num_tokens: int,
     delimiter_ids: torch.Tensor,
+    query_start_loc: torch.Tensor | None = None,
 ) -> ModalityTokenIndices | None:
     """Build the routing indices without reading device memory on the host.
 
     `is_patch` marks the patch tokens and is expected on the CPU, so the
     per-modality batch sizes are known on the host. Image and video
-    delimiters sit right before and after a run of patches; only those
-    neighbors are checked on the device.
+    delimiters sit right before and after a run of patches, or at the first
+    or last token of a request when the scheduler splits it next to its
+    patches; only those positions are checked on the device. `query_start_loc`
+    holds the request boundaries on the CPU.
     """
     if is_patch.device.type != "cpu":
         with gpu_sync_allowed():
@@ -229,7 +232,11 @@ def split_tokens_by_modality(
     num_unpadded = mask.size
     edges = np.diff(mask.view(np.int8), prepend=0, append=0)
     boundary = np.union1d(np.flatnonzero(edges == 1) - 1, np.flatnonzero(edges == -1))
+    if query_start_loc is not None:
+        starts = query_start_loc.numpy()
+        boundary = np.union1d(boundary, np.concatenate([starts[:-1], starts[1:] - 1]))
     boundary = boundary[(boundary >= 0) & (boundary < num_unpadded)]
+    boundary = boundary[~mask[boundary]]
 
     # Padding tokens go to the text experts.
     text_idx = np.concatenate(

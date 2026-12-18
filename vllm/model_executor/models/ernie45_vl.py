@@ -39,6 +39,7 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
 from vllm.distributed import parallel_state
 from vllm.distributed import utils as dist_utils
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import QuickGELU
@@ -1941,6 +1942,9 @@ class Ernie4_5_VLMoeForConditionalGeneration(
                 self._mm_input_ids,
                 inputs_embeds.shape[0],
                 delimiter_ids.to(self._mm_input_ids.device),
+                get_forward_context().query_start_loc_cpu
+                if is_forward_context_available()
+                else None,
             )
             self._is_patch = None
             self._mm_input_ids = None
