@@ -4,7 +4,7 @@
 use prometheus_client::metrics::family::Family;
 use prometheus_client::registry::Registry;
 
-use crate::{EngineLabels, U64Counter};
+use crate::{BaseCacheStats, CachingMetrics, EngineLabels, U64Counter};
 
 /// Multimodal processor cache counters, recorded by the frontend that owns the
 /// sender side of the cache.
@@ -13,6 +13,8 @@ use crate::{EngineLabels, U64Counter};
 pub struct MmCacheMetrics {
     pub queries: Family<EngineLabels, U64Counter>,
     pub hits: Family<EngineLabels, U64Counter>,
+    /// Non-Prometheus hit rate for the periodic text logs.
+    pub recent: Family<EngineLabels, CachingMetrics>,
 }
 
 impl MmCacheMetrics {
@@ -32,7 +34,11 @@ impl MmCacheMetrics {
             hits.clone(),
         );
 
-        Self { queries, hits }
+        Self {
+            queries,
+            hits,
+            recent: Family::default(),
+        }
     }
 
     /// Resolve the handles of one engine, creating its series at zero.
@@ -44,6 +50,7 @@ impl MmCacheMetrics {
         MmCacheHandles {
             queries: self.queries.get_or_create_owned(&labels),
             hits: self.hits.get_or_create_owned(&labels),
+            recent: self.recent.get_or_create_owned(&labels),
         }
     }
 }
@@ -52,6 +59,7 @@ impl MmCacheMetrics {
 pub struct MmCacheHandles {
     queries: U64Counter,
     hits: U64Counter,
+    recent: CachingMetrics,
 }
 
 impl MmCacheHandles {
@@ -59,6 +67,20 @@ impl MmCacheHandles {
     pub fn record(&self, queries: u64, hits: u64) {
         self.queries.inc_by(queries);
         self.hits.inc_by(hits);
+        self.recent.observe(&BaseCacheStats {
+            reset: false,
+            requests: 1,
+            queries,
+            hits,
+        });
+    }
+
+    /// Restart the logged hit rate after the cache was cleared.
+    pub fn reset_recent(&self) {
+        self.recent.observe(&BaseCacheStats {
+            reset: true,
+            ..Default::default()
+        });
     }
 }
 
