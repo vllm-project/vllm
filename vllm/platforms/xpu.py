@@ -145,6 +145,7 @@ class XPUPlatformBase(Platform):
         "modelopt",
         "modelopt_mxfp8",
         "compressed-tensors",
+        "mistral_large5",
     ]
 
     @classmethod
