@@ -233,6 +233,70 @@ def test_multiple_structured_outputs_rejected():
         )
 
 
+def _priority_envelope(action_type="vllm.set_priority", **payload):
+    return {
+        "protocol_version": "0.1",
+        "message_id": "m1",
+        "actions": [
+            {
+                "action_id": "a1",
+                "action_type": action_type,
+                "action_version": "1.0",
+                "payload": {
+                    "apply_at": "completion",
+                    "blocks": {"type": "token_range", "start": 0, "end": 16},
+                    "location": "GPU",
+                    "priority": 80,
+                    "ttl_unit": "sec",
+                    "ttl_value": 600,
+                    **payload,
+                },
+            }
+        ],
+    }
+
+
+def _build_request_with_kv_hints(kv_hints):
+    return ChatCompletionRequest(
+        model="dummy",
+        messages=[{"role": "user", "content": "hi"}],
+        kv_hints=kv_hints,
+    )
+
+
+def test_kv_hints_absent_is_none():
+    req = _build_request_with_kv_hints(None)
+    assert req.kv_hints_envelope is None
+
+
+def test_kv_hints_round_trips_to_envelope():
+    req = _build_request_with_kv_hints(_priority_envelope())
+    env = req.kv_hints_envelope
+    assert env is not None
+    assert env.message_id == "m1"
+    assert env.actions[0].action_type == "vllm.set_priority"
+    assert env.actions[0].payload["priority"] == 80
+
+
+def test_kv_hints_other_action_types_pass_through():
+    req = _build_request_with_kv_hints(_priority_envelope(action_type="kv.fetch"))
+    assert req.kv_hints_envelope is not None
+
+
+def test_kv_hints_malformed_envelope_rejected():
+    with pytest.raises(VLLMValidationError, match="kv_hints"):
+        _build_request_with_kv_hints({"actions": []})
+
+
+def test_kv_hints_invalid_action_payload_is_left_to_the_engine():
+    """The engine reports an invalid action as rejected; the frontend must not
+    turn it into a 400 for the whole request."""
+    req = _build_request_with_kv_hints(_priority_envelope(priority=0))
+    env = req.kv_hints_envelope
+    assert env is not None
+    assert env.actions[0].payload["priority"] == 0
+
+
 SAMPLE_TOOL_CALL = {
     "id": "call_1",
     "type": "function",
