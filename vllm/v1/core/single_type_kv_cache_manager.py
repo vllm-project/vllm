@@ -2937,7 +2937,7 @@ class MambaManager(SingleTypeKVCacheManager):
         The prediction comes from `SamplingParams.prior_reasoning` (how the chat
         template renders this output in a follow-up prompt) and, when reasoning
         is dropped at each new user message, from whether the output ends in a
-        tool call. Unset means unknown: refresh the request's own prompt state.
+        tool call. Unset or `kept`: refresh the request's own prompt state.
         Only normal finishes apply the prediction: a preempted request resumes
         itself, and an aborted one has no follow-up to predict.
         """
@@ -2959,15 +2959,10 @@ class MambaManager(SingleTypeKVCacheManager):
                 junction = self._junction_hash(request)
                 # Not this request's state if it resumed there unchanged.
                 own_is_new = own is not None and own not in (hit, junction)
-                if policy is None:
+                if policy is None or policy == "kept":
+                    # Even when the template repeats the output, clients may
+                    # rewrite it, and the next request resumes from the prompt.
                     self._refresh_state(own)
-                elif policy == "kept":
-                    # The next prompt repeats the output: it resumes from the
-                    # decode state, if there is one.
-                    if d_block is not None and own_is_new:
-                        self._demote_state(own)
-                    else:
-                        self._refresh_state(own)
                 elif policy == "always_dropped":
                     # The next prompt drops the output.
                     self._refresh_state(own)

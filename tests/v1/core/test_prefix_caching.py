@@ -8004,8 +8004,7 @@ _TOOL_END = 1031  # the last output token of `_run_mamba_finished_request(..., 3
     [
         # base, hit, own prompt state, decode state of the second request
         (None, None, "stopped", ("aged", "fresh", "fresh", "fresh")),
-        ("kept", None, "stopped", ("demoted", "fresh", "demoted", "fresh")),
-        ("kept", None, "aborted", ("demoted", "fresh", "fresh", "fresh")),
+        ("kept", None, "stopped", ("aged", "fresh", "fresh", "fresh")),
         ("always_dropped", None, "stopped", ("aged", "fresh", "fresh", "demoted")),
         (
             "dropped_at_user",
@@ -8015,6 +8014,8 @@ _TOOL_END = 1031  # the last output token of `_run_mamba_finished_request(..., 3
         ),
         ("dropped_at_user", None, "stopped", ("fresh", "fresh", "demoted", "fresh")),
         ("dropped_at_user", [], "stopped", ("fresh", "demoted", "demoted", "demoted")),
+        # Aborted: no prediction.
+        ("dropped_at_user", [], "aborted", ("aged", "fresh", "fresh", "fresh")),
         ("dropped_at_user", [7], "stopped", ("fresh", "demoted", "demoted", "demoted")),
     ],
 )
