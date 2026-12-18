@@ -354,6 +354,18 @@ class FusedEpProbe:
     def fused_ep_calls(self) -> tuple[int, int]:
         return FusedEpProbe._calls, int(FusedEpProbe._unrouted)
 
+    def ring_row_layout(self) -> bool:
+        """Whether the experts run on the ring placement and every fused-EP
+        layer reads w2 in the row layout."""
+        from vllm.models.ergo.amd.moe import ErgoMoE
+
+        model = self.model_runner.model  # ty: ignore[missing-attribute]
+        ring = any(getattr(m, "ring", None) is not None for m in model.modules())
+        layers = [m for m in model.modules() if isinstance(m, ErgoMoE)]
+        return ring and all(
+            m.akr_fused_ep is None or m.akr_fused_ep.weights.w2_rows for m in layers
+        )
+
 
 # Ergo's released layout (MXFP4 experts, 256 experts: 32 a rank at EP8, the
 # shape amd_kernels' fused EP kernel is built for), one dense and one MoE
@@ -362,22 +374,52 @@ class FusedEpProbe:
 _FUSED_EP_PROMPT_LENS = (1029, 8201)
 
 
+_MXFP8_SHARED = {"targets": {"*shared_up_proj": "mxfp8", "*shared_down_proj": "mxfp8"}}
+
+
+def _ring_row_layout_kernels() -> bool:
+    """Whether the installed amd_kernels runs the ring placement in its experts
+    kernel and the row layout in its fused-EP kernel."""
+    import inspect
+
+    try:
+        from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import (  # noqa: E501
+            ExpertWeights,
+        )
+        from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import host
+    except ImportError:
+        return False
+    return (
+        "ring_tables" in inspect.signature(host.mxfp4_experts).parameters
+        and "w2_rows" in inspect.signature(ExpertWeights.from_shuffled).parameters
+    )
+
+
 @pytest.mark.parametrize(
-    "quantization_config",
+    "quantization_config, kernel_config",
     [
-        None,
-        {"targets": {"*shared_up_proj": "mxfp8", "*shared_down_proj": "mxfp8"}},
+        (None, {}),
+        (_MXFP8_SHARED, {}),
+        # the experts on the ring's storage, w2 in the row layout
+        pytest.param(
+            _MXFP8_SHARED,
+            {"ring_expert_copies": 8, "amd_kernels": {"ergo_relu2_row_skip": True}},
+            marks=pytest.mark.skipif(
+                not _ring_row_layout_kernels(),
+                reason="needs amd_kernels with the ring and the fused-EP row layout",
+            ),
+        ),
     ],
-    ids=["bf16_shared", "online_mxfp8_shared"],
+    ids=["bf16_shared", "online_mxfp8_shared", "ring_row_skip"],
 )
 @_spawned_multi_gpu_test(num_gpus=8)
 def test_fused_ep_prefill_matches_staged(
-    vllm_runner, tmp_path: Path, monkeypatch, quantization_config
+    vllm_runner, tmp_path: Path, monkeypatch, quantization_config, kernel_config
 ):
     """TP8 + EP on Ergo's MoE shape: sharded prefill with `amd_kernels` fused
     EP and the replicated shared expert (BF16, or gathered from an online-MXFP8
     shared expert) scores prompts as the staged path (all-gather, experts,
-    reduce-scatter) does."""
+    reduce-scatter) does, also with the ring placement and the row layout."""
     import json
 
     from tests.models.ergo.amd import mono_reference as M
@@ -410,7 +452,11 @@ def test_fused_ep_prefill_matches_staged(
             skip_tokenizer_init=True,
             moe_backend="aiter",
             quantization_config=quantization_config,
-            kernel_config={"amd_kernels": {"ergo_fused_ep_prefill": fused}},
+            kernel_config=kernel_config
+            | {
+                "amd_kernels": kernel_config.get("amd_kernels", {})
+                | {"ergo_fused_ep_prefill": fused}
+            },
             max_model_len=8320,
             max_num_batched_tokens=8320,
             enable_prefix_caching=False,
@@ -419,6 +465,9 @@ def test_fused_ep_prefill_matches_staged(
         ) as llm:
             routed = llm.llm.collective_rpc("fused_ep_layers")
             assert routed == [fused] * 8, routed
+            if kernel_config:
+                layout = llm.llm.collective_rpc("ring_row_layout")
+                assert layout == [True] * 8, layout
             # One prompt a step: each step's rows a rank are its own case.
             outs = [llm.llm.generate([p], params)[0] for p in prompts]
             calls = llm.llm.collective_rpc("fused_ep_calls")

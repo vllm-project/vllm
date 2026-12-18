@@ -65,8 +65,9 @@ ROUTES = AmdKernelsRoutes(
 
 def relu2_row_skip_refusals(vllm_config) -> list[str]:
     """Why `AmdKernelsConfig.ergo_relu2_row_skip` cannot run in this deployment
-    (every reason; none when it is off). The re-laid w2 has one reader, the
-    `moe_experts` route, so every MoE call must take it."""
+    (every reason; none when it is off). The re-laid w2's readers are the
+    `moe_experts` route and the fused-EP prefill, so every other MoE call
+    must take the route."""
     kc = vllm_config.kernel_config
     akr = kc.amd_kernels
     if not akr.ergo_relu2_row_skip:
@@ -82,11 +83,6 @@ def relu2_row_skip_refusals(vllm_config) -> list[str]:
         reasons.append(
             "ergo_relu2_row_skip and monokernel exclude each other: the monokernel "
             "reads the routed w2 in AITER's layout"
-        )
-    if akr.ergo_fused_ep_prefill:
-        reasons.append(
-            "ergo_relu2_row_skip and ergo_fused_ep_prefill exclude each other: "
-            "fused EP reads the routed w2 in AITER's layout"
         )
     pc = vllm_config.parallel_config
     if not pc.enable_expert_parallel:
@@ -705,9 +701,23 @@ class AkrFusedEp:
                 return None
             _fused_ep_runtimes[key] = rt
         mod = importlib.import_module(type(rt).__module__)
+        layout = {}
+        if moe.relu2_row_skip:
+            import inspect
+
+            if (
+                "w2_rows"
+                not in inspect.signature(mod.ExpertWeights.from_shuffled).parameters
+            ):
+                covered(
+                    "moe.relu2_norm_expert_parallel",
+                    "amd_kernels fused EP without the row layout",
+                )
+                return None
+            layout["w2_rows"] = True
         qc = experts.quant_config
         weights = mod.ExpertWeights.from_shuffled(
-            routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale
+            routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale, **layout
         )
         max_tokens = int(getattr(mod, "MAX_TOKENS", 1024))
         norm_scale = ep.all_gather(

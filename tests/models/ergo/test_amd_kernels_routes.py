@@ -369,8 +369,8 @@ def _skip_config(**over):
         ({}, None),
         # the monokernel reads w2 in AITER's layout
         ({"monokernel": True}, "exclude each other"),
-        # the fused-EP prefill route reads w2 in AITER's layout too
-        ({"fused_ep_prefill": True}, "ergo_fused_ep_prefill"),
+        # the fused-EP prefill reads the re-laid w2 too (or declines)
+        ({"fused_ep_prefill": True}, None),
         # the route runs one contiguous block of experts per rank
         ({"enable_expert_parallel": False}, "needs expert parallelism"),
         ({"enable_eplb": True}, "no EPLB"),
