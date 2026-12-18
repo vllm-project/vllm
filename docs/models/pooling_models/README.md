@@ -117,6 +117,10 @@ For more detailed information, please refer to the link below.
 - [Scoring Usages](scoring.md)
 - [Specific Model Examples](specific_models.md)
 
+!!! note
+    Encoder-only pooling models do not support prefix caching. Keep it disabled
+    in both `LLM` and `vllm serve`.
+
 ## Offline Inference
 
 Each pooling model in vLLM supports one or more of these tasks according to
