@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import weakref
+from __future__ import annotations
+
 from collections.abc import Callable, Iterable, Sequence
 from itertools import islice
 from operator import attrgetter
+from typing import TYPE_CHECKING
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
@@ -13,9 +15,11 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
     resolve_block_hashes,
 )
-from vllm.v1.core.snapshot_cache import SnapshotCache
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.request import Request
+
+if TYPE_CHECKING:
+    from vllm.v1.core.snapshot_cache import SnapshotCache
 
 _GET_BLOCK_ID = attrgetter("block_id")
 
@@ -32,31 +36,37 @@ class SnapshotBlockPool(BlockPool):
         self, *args, snapshot_cache: SnapshotCache | None = None, **kwargs
     ) -> None:
         super().__init__(*args, **kwargs)
-        self.snapshot_cache = snapshot_cache or SnapshotCache(self.hash_block_size)
-        self.snapshot_cache.block_pool = weakref.proxy(self)
+        self.snapshot_cache = snapshot_cache
         self.num_available_blocks = self.free_block_queue.num_free_blocks
 
-    def retain_for_snapshot(self, block: KVCacheBlock) -> None:
+    @staticmethod
+    def retain_for_snapshot(block: KVCacheBlock) -> None:
         """Keep the block off the free queue while it belongs to a snapshot."""
         # A block found by hash may already be on the free queue.
         if block.prev_free_block is not None:
-            self.free_block_queue.remove(block)
+            pool = block.pool() if block.pool else None
+            assert pool is not None
+            pool.free_block_queue.remove(block)
         block.cache_ref_cnt += 1
 
-    def release_from_snapshot(self, block: KVCacheBlock) -> bool:
-        """Drop a snapshot reference and report whether eviction can reclaim it."""
+    @staticmethod
+    def release_from_snapshot(block: KVCacheBlock) -> None:
+        """Return idle blocks to their own pool, keeping hashes until reuse."""
         assert block.cache_ref_cnt > 0
         block.cache_ref_cnt -= 1
-        # Copied or invalidated blocks have already lost their hashes.
-        return (
+        # Copied or invalidated blocks already lost their hashes.
+        if (
             not block.cache_ref_cnt
             and not block.ref_cnt
             and block.block_hash is not None
-        )
+        ):
+            pool = block.pool() if block.pool else None
+            assert pool is not None
+            pool.free_block_queue.append(block)
 
     @property
     def max_snapshot_tokens(self) -> int:
-        return self.snapshot_cache.max_tokens
+        return self.snapshot_cache.max_tokens if self.snapshot_cache is not None else 0
 
     def cache_full_blocks(
         self,
@@ -150,6 +160,7 @@ class SnapshotBlockPool(BlockPool):
             self._unmaterialized_block_ids.add(dst_block.block_id)
 
         if src_block.cache_ref_cnt:
+            assert self.snapshot_cache is not None
             self.snapshot_cache.move_tail(src_block, dst_block, moved_hashes)
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
@@ -158,12 +169,13 @@ class SnapshotBlockPool(BlockPool):
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret = queue.popleft_n(min(num_blocks, queue.num_free_blocks))
-        if missing := num_blocks - len(ret):
-            reclaimed = self.snapshot_cache.evict(missing)
-            ret.extend(reclaimed[:missing])
-            # Surplus blocks can still serve connector lookups until reused.
-            queue.append_n(reclaimed[missing:])
+        if num_blocks > queue.num_free_blocks:
+            assert self.snapshot_cache is not None
+            # A snapshot can release blocks in several pools.
+            for _ in self.snapshot_cache.evict_in_order():
+                if queue.num_free_blocks >= num_blocks:
+                    break
+        ret = queue.popleft_n(num_blocks)
 
         self.num_available_blocks -= num_blocks
         if self._reuse_watchers:
@@ -276,21 +288,19 @@ class SnapshotBlockPool(BlockPool):
 
         # Finish transferring snapshot references before returning blocks.
         if invalidate_snapshots:
-            cached.extend(self.snapshot_cache.invalidate(block_ids))
+            assert self.snapshot_cache is not None
+            self.snapshot_cache.invalidate()
         free.reverse()
         self.free_block_queue.prepend_n(free)
         self.free_block_queue.append_n(cached)
 
     def reset_prefix_cache(self) -> bool:
-        if not super().reset_prefix_cache():
-            return False
-        self.snapshot_cache.clear()
-        for block in self.blocks:
-            if block.cache_ref_cnt:
-                block.cache_ref_cnt = 0
-                self.free_block_queue.append(block)
-        self.free_block_queue.reset_cached_head()
-        return True
+        if (
+            self.snapshot_cache is not None
+            and self.get_num_free_blocks() == self.num_gpu_blocks - 1
+        ):
+            self.snapshot_cache.clear()
+        return super().reset_prefix_cache()
 
     def get_num_free_blocks(self) -> int:
         """Include idle blocks that snapshot eviction can reclaim."""
@@ -310,16 +320,28 @@ class SnapshotBlockPool(BlockPool):
         queue = self.free_block_queue
         candidates = super().get_offload_candidates(target)
         if target > queue.num_free_blocks:
+            assert self.snapshot_cache is not None
             # Allow extra work for shared prefixes and active readers. Each
             # cached block in the free queue has already used one entry.
             limit = 2 * target
-            preview = self.snapshot_cache.iter_best_effort_eviction_candidates(
-                max_snapshots=limit - len(candidates),
-                max_blocks=4 * limit - len(candidates),
-            )
-            candidates.extend(islice(preview, target - queue.num_free_blocks))
+            preview = self.snapshot_cache.preview_evictions(limit - len(candidates))
+            seen: set[int] = set()
+            for block in islice(preview, 4 * limit - len(candidates)):
+                if block.pool is not self._weak_self or block.ref_cnt:
+                    continue
+                if block.block_id not in seen:
+                    seen.add(block.block_id)
+                    candidates.append(block)
+                    if len(seen) == target - queue.num_free_blocks:
+                        break
         return candidates
 
 
 class SnapshotSharedEventQueueBlockPool(SharedEventQueueBlockPool, SnapshotBlockPool):
     """HiSparse host pool with the same eviction policy as the device pool."""
+
+    def __init__(self, *, event_owner: BlockPool, **kwargs) -> None:
+        assert isinstance(event_owner, SnapshotBlockPool)
+        super().__init__(
+            event_owner=event_owner, snapshot_cache=event_owner.snapshot_cache, **kwargs
+        )

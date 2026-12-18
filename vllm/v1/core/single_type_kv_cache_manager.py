@@ -64,8 +64,15 @@ class SingleTypeKVCacheManager(ABC):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
+    # Every block from the start of the prefix is required at every hit.
+    requires_full_context: ClassVar[bool] = False
+
     # Sparse retention skips intermediate prefill blocks.
     supports_sparse_retention: ClassVar[bool] = False
+
+    # The remaining prefill can rebuild missing context. A shorter hit
+    # never requires additional cached blocks for this group.
+    can_refill_context: ClassVar[bool] = False
 
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
@@ -618,7 +625,7 @@ class SingleTypeKVCacheManager(ABC):
                 cached is None
                 and end > num_tokens
                 and end // hash_size <= len(block_hashes)
-                and isinstance(self, FullAttentionManager)
+                and self.requires_full_context
             ):
                 key = block_hashes[end // hash_size - 1]
                 cached = pool.get_cached_block(key, [self.kv_cache_group_id])
@@ -955,6 +962,7 @@ class SingleTypeKVCacheManager(ABC):
 
 
 class FullAttentionManager(SingleTypeKVCacheManager):
+    requires_full_context = True
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     # Deprecated block prefix cache lookup.
@@ -1707,6 +1715,8 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     `[L - sliding_window + 1, h)`: the drafter reads only past the last target
     token, and everything from `h` on is recomputed.
     """
+
+    can_refill_context = True
 
     @classmethod
     def get_num_required_context_tokens(

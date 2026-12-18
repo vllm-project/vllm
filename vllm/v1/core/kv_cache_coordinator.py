@@ -19,7 +19,6 @@ from vllm.v1.core.prefix_cache_lookup import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
-    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -27,11 +26,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     create_single_type_manager,
 )
 from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
-from vllm.v1.core.snapshot_cache import (
-    SnapshotCache,
-    SnapshotEvictionPolicy,
-    SnapshotNode,
-)
+from vllm.v1.core.snapshot_cache import SnapshotCache, SnapshotNode
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     get_reusable_prefix_length,
@@ -142,14 +137,32 @@ class KVCacheCoordinator:
         _validate_prefix_cache_retention_interval(
             retention, scheduler_block_size, kv_cache_config
         )
-        self.attention_groups = prefix_lookup_groups(kv_cache_config.kv_cache_groups)
+        groups = kv_cache_config.kv_cache_groups
+        # The deprecated lookup methods apply DCP scaling themselves.
+        self.attention_groups = prefix_lookup_groups(
+            groups, dcp_world_size=dcp_world_size if enable_snapshot_cache else 1
+        )
         if enable_snapshot_cache and not any(
             g.manager_cls.supports_sparse_retention for g in self.attention_groups
         ):
             retention = None
         self.retention_interval = retention
 
-        self.snapshot_cache = SnapshotCache(hash_block_size)
+        full, limited = split_lookup_groups(self.attention_groups)
+        self.full_context_groups = full
+        self.limited_context_groups = limited
+        self.snapshot_cache: SnapshotCache | None = None
+        if index_snapshots:
+            windows = [g for g in limited if not g.manager_cls.can_refill_context]
+            # Dense overlapping windows are cheaper to look up directly.
+            dense = retention is None and any(
+                g.manager_cls.sliding_window_reach(g.manager_config)
+                >= 2 * scheduler_block_size
+                for g in windows
+            )
+            # One full-context group already indexes every block.
+            if not dense and (windows or sum(len(g.group_ids) for g in full) > 1):
+                self.snapshot_cache = SnapshotCache(hash_block_size, limited + full)
         self.num_snapshot_tokens: dict[str, int] = {}
         if enable_snapshot_cache:
             pool_cls = partial(SnapshotBlockPool, snapshot_cache=self.snapshot_cache)
@@ -157,9 +170,7 @@ class KVCacheCoordinator:
             pool_cls = BlockPool
             # Put full attention first: its efficient left-to-right scan provides
             # a tighter initial bound, reducing work for subsequent groups.
-            self.attention_groups.sort(
-                key=lambda g: not issubclass(g.manager_cls, FullAttentionManager)
-            )
+            self.attention_groups = full + limited
         self.block_pool = pool_cls(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
@@ -182,27 +193,9 @@ class KVCacheCoordinator:
                 needs_kv_cache_zeroing=self.kv_cache_config.needs_kv_cache_zeroing,
                 retention_interval=retention,
             )
-            for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
+            for i, kv_cache_group in enumerate(groups)
         )
         self.group_block_sizes = tuple(m.block_size for m in self.single_type_managers)
-        # The deprecated lookup methods apply DCP scaling themselves.
-        if enable_snapshot_cache and dcp_world_size > 1:
-            # Managers have already resolved the token span of each sharded block.
-            self.attention_groups = [
-                g._replace(block_size=self.group_block_sizes[g.group_ids[0]])
-                for g in self.attention_groups
-            ]
-
-        full, limited = split_lookup_groups(self.attention_groups)
-        self.full_context_groups = full
-        self.limited_context_groups = limited
-        index_snapshots = index_snapshots and enable_snapshot_cache
-        self.draft_groups = [
-            g
-            for g in limited
-            if index_snapshots and g.manager_cls is DFlashSlidingWindowManager
-        ]
-        self.target_windows = [g for g in limited if g not in self.draft_groups]
 
         # For models using only Mamba, block_size is set to max_model_len when
         # prefix caching is disabled, and hash_block_size validation is skipped.
@@ -214,70 +207,43 @@ class KVCacheCoordinator:
             assert hash_block_size == self.group_block_sizes[0], (
                 "UnitaryKVCacheCoordinator assumes hash_block_size == block_size"
             )
-            if isinstance(managers[0], SlidingWindowManager):
-                return
-        else:
-            assert self.attention_groups
-            # Only cacheable groups constrain hashing. Scratch groups such as
-            # the GLM-5.3-Flash indexer tail may use a different block size.
-            for group in self.attention_groups:
-                block_size = self.group_block_sizes[group.group_ids[0]]
-                assert block_size % hash_block_size == 0, (
-                    f"Group block size {block_size} must be divisible by "
-                    f"hash_block_size={hash_block_size}"
-                )
-            if dcp_world_size > 1:
-                for g in kv_cache_config.kv_cache_groups:
-                    assert issubclass(g.manager_cls, FullAttentionManager) or (
-                        not g.dcp_sharded
-                    ), (
-                        "DCP with hybrid KV cache layouts only supports "
-                        "full-attention, Mamba, and replicated draft groups, got: "
-                        f"{g.manager_cls.__name__}."
-                    )
-            # Fine-grained hash hits require compatible cache managers in every
-            # group. TP needs hashing finer than the Mamba block;
-            # DCP accepts equality because it scales the effective full-attention
-            # block instead.
-            self.enable_partial_hash_hits = (
-                allow_partial_hash_hits
-                and partial_hash_hits_enabled(
-                    kv_cache_config.kv_cache_groups,
-                    hash_block_size,
-                    dcp_world_size,
-                    [type(manager) for manager in managers],
-                )
+            return
+
+        assert self.attention_groups
+        # Only cacheable groups constrain hashing. Scratch groups such as
+        # the GLM-5.3-Flash indexer tail may use a different block size.
+        for group in self.attention_groups:
+            block_size = self.group_block_sizes[group.group_ids[0]]
+            assert block_size % hash_block_size == 0, (
+                f"Group block size {block_size} must be divisible by "
+                f"hash_block_size={hash_block_size}"
             )
-            if self.enable_partial_hash_hits:
-                self._cache_hit_alignment_tokens = hash_block_size
-                for manager in managers:
-                    manager.cache_hit_alignment_tokens = hash_block_size
-
-        # External stores use block hashes directly.
-        if not index_snapshots or any(m.retains_longer_hit for m in managers):
-            return
-
-        # Dense overlapping windows are cheaper to look up directly.
-        if retention is None and any(
-            g.manager_cls.sliding_window_reach(g.manager_config)
-            >= 2 * scheduler_block_size
-            for g in self.target_windows
-        ):
-            return
-
-        # Only target groups have fixed dependencies. Draft windows depend
-        # on the next prompt's length and are checked at lookup.
-        block_sizes = {
-            i: g.block_size for g in (*self.target_windows, *full) for i in g.group_ids
-        }
-        if self.target_windows:
-            self.snapshot_cache.eviction_policy = (
-                SnapshotEvictionPolicy.PREFER_RECENT_PROMPTS
+        if dcp_world_size > 1:
+            for g in groups:
+                assert issubclass(g.manager_cls, FullAttentionManager) or (
+                    not g.dcp_sharded
+                ), (
+                    "DCP with hybrid KV cache layouts only supports "
+                    "full-attention, Mamba, and replicated draft groups, got: "
+                    f"{g.manager_cls.__name__}."
+                )
+        # Fine-grained hash hits require compatible cache managers in every
+        # group. TP needs hashing finer than the Mamba block;
+        # DCP accepts equality because it scales the effective full-attention
+        # block instead.
+        self.enable_partial_hash_hits = (
+            allow_partial_hash_hits
+            and partial_hash_hits_enabled(
+                groups,
+                hash_block_size,
+                dcp_world_size,
+                [type(manager) for manager in managers],
             )
-        elif len(block_sizes) == 1:
-            # A single full-context target already indexes every block.
-            return
-        self.snapshot_cache.block_sizes = block_sizes
+        )
+        if self.enable_partial_hash_hits:
+            self._cache_hit_alignment_tokens = hash_block_size
+            for manager in managers:
+                manager.cache_hit_alignment_tokens = hash_block_size
 
     def get_num_blocks_to_allocate(
         self,
@@ -401,7 +367,7 @@ class KVCacheCoordinator:
             assert all(len(blocks) == 0 for blocks in new_computed_blocks)
             return
 
-        if self.snapshot_cache.block_sizes:
+        if self.snapshot_cache is not None:
             self.num_snapshot_tokens[request_id] = num_local_computed_tokens
 
         # Two-phase allocation (issue #33775): first touch every group's local
@@ -508,7 +474,7 @@ class KVCacheCoordinator:
                 replay_boundaries=boundaries,
             )
 
-        if not self.snapshot_cache.block_sizes:
+        if self.snapshot_cache is None:
             return
         step = self._cache_hit_alignment_tokens
         end = min(
@@ -535,9 +501,8 @@ class KVCacheCoordinator:
         if first > end:
             return
 
-        if interval is None or not self.target_windows:
-            for pos in range(first, end + 1, step):
-                self._cache_snapshot(request, pos)
+        if interval is None or not self.snapshot_cache.has_fixed_window:
+            self.cache_snapshots(request, start, end)
             return
 
         # The sparse mask retains replay positions and optional periodic windows.
@@ -561,6 +526,13 @@ class KVCacheCoordinator:
             for pos in range(first, end + 1, size):
                 self._cache_window(request, pos)
 
+    def cache_snapshots(self, request: Request, start: int, end: int) -> None:
+        """Index complete boundaries, including delayed host write-backs."""
+        if self.snapshot_cache is not None:
+            step = self._cache_hit_alignment_tokens
+            for pos in range(round_down(start, step) + step, end + 1, step):
+                self._cache_snapshot(request, pos)
+
     def _cache_window(self, request: Request, pos: int) -> None:
         # Sparse retention can skip blocks in the last complete window.
         # Save them even when the target uses direct lookup.
@@ -568,12 +540,13 @@ class KVCacheCoordinator:
             first, end = group.get_required_context_block_range(pos, pos)
             for gid in group.group_ids:
                 self.single_type_managers[gid].cache_missing_blocks(request, first, end)
-        if self.snapshot_cache.block_sizes:
+        if self.snapshot_cache is not None:
             self._cache_snapshot(request, pos)
 
     def _cache_snapshot(self, request: Request, pos: int) -> None:
-        """Index the target prefix and attach any newly cached draft blocks."""
+        """Index the prefix and attach any newly cached optional blocks."""
         cache = self.snapshot_cache
+        assert cache is not None
         step = self._cache_hit_alignment_tokens
         hashes = request.block_hashes
         key = hashes[pos // self.hash_block_size - 1]
@@ -585,13 +558,13 @@ class KVCacheCoordinator:
                 return
             cache.insert(key, node, request.num_prompt_tokens)
 
-        for group in self.draft_groups:
+        for group in cache.optional_context_groups:
             start = cache.nodes[node.parent].num_tokens if node.parent else 0
             size = group.block_size
             for gid in group.group_ids:
                 manager = self.single_type_managers[gid]
                 table = manager.req_to_blocks[request.request_id]
-                cache.add_draft_blocks(node, gid, table[start // size : pos // size])
+                cache.add_optional_blocks(node, gid, table[start // size : pos // size])
 
     def _build_snapshot(
         self,
@@ -601,24 +574,25 @@ class KVCacheCoordinator:
         request: Request | None = None,
     ) -> SnapshotNode | None:
         managers = self.single_type_managers
+        cache = self.snapshot_cache
+        assert cache is not None
         first_block = [0] * len(managers)
-        for group in self.target_windows:
-            first, _ = group.get_required_context_block_range(pos, pos)
-            for gid in group.group_ids:
-                first_block[gid] = first
-
-        parent_tokens = (
-            self.snapshot_cache.nodes[parent].num_tokens if parent is not None else 0
-        )
+        parent_tokens = cache.nodes[parent].num_tokens if parent is not None else 0
 
         blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in managers]
-        for gid, size in self.snapshot_cache.block_sizes.items():
+        for group in cache.fixed_context_groups:
             # Only complete blocks can be inherited from the parent.
-            first = max(first_block[gid], parent_tokens // size)
-            blocks = managers[gid].get_cached_blocks(hashes, first, pos, request)
-            if blocks is None:
-                return None
-            blocks_by_group[gid] = blocks
+            start = parent_tokens // group.block_size
+            first = 0
+            if not group.manager_cls.requires_full_context:
+                first, _ = group.get_required_context_block_range(pos, pos)
+                start = max(first, start)
+            for gid in group.group_ids:
+                first_block[gid] = first
+                blocks = managers[gid].get_cached_blocks(hashes, start, pos, request)
+                if blocks is None:
+                    return None
+                blocks_by_group[gid] = blocks
         if not any(blocks_by_group):
             return None
         return SnapshotNode(parent, pos, first_block, blocks_by_group)
@@ -689,7 +663,7 @@ class KVCacheCoordinator:
         self.num_snapshot_tokens.pop(request.request_id, None)
         if not self.block_pool.enable_caching:
             return
-        if self.retention_interval is None and not self.snapshot_cache.nodes:
+        if self.retention_interval is None and not self.block_pool.max_snapshot_tokens:
             return
 
         processed = min(
@@ -703,7 +677,7 @@ class KVCacheCoordinator:
                 self._cache_window(request, boundary)
 
         # Only count completed requests that extended the shared prefix.
-        if request.status in (
+        if self.snapshot_cache is not None and request.status in (
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH_CAPPED,
             RequestStatus.FINISHED_REPETITION,
@@ -821,18 +795,18 @@ class KVCacheCoordinator:
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
         cache = self.snapshot_cache
-        if cache.block_sizes:
+        if cache is not None:
             end = round_down(
                 min(max_cache_hit_length, len(block_hashes) * self.hash_block_size),
                 alignment,
             )
             blocks: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
             limit = end
-            if self.draft_groups and cache.nodes:
-                # Shortening a hit only shrinks the draft window, so each
+            if cache.optional_context_groups and cache.nodes:
+                # Shortening a hit only shrinks the required context, so each
                 # group can narrow the search without revisiting earlier ones.
                 limit = min(end, cache.max_tokens)
-                for group in self.draft_groups:
+                for group in cache.optional_context_groups:
                     limit = extend_group_hit(
                         group,
                         self.block_pool,
@@ -846,8 +820,14 @@ class KVCacheCoordinator:
             key = cache.find_snapshot(block_hashes, limit, alignment)
             node = cache.nodes[key] if key is not None else None
             hit = shared = node.num_tokens if node else 0
-            if hit < end and self.limited_context_groups and self.full_context_groups:
-                group = self.full_context_groups[0]
+            full = self.full_context_groups
+            group = full[0] if full else None
+            if (
+                hit < end
+                and group
+                and self.limited_context_groups
+                and not group.manager_cls.retains_longer_hit
+            ):
                 shared = extend_full_context_hit(
                     group, self.block_pool, block_hashes, hit, end, alignment
                 )
@@ -857,9 +837,15 @@ class KVCacheCoordinator:
                     # just that boundary without indexing every shorter prefix.
                     node = self._build_snapshot(block_hashes, boundary, key) or node
             hit = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
-            for _, size, gids in self.draft_groups:
+            for _, size, gids in cache.optional_context_groups:
                 for gid in gids:
                     del blocks[gid][hit // size :]
+            # A connector may supply missing indexer blocks beyond the joint hit.
+            if hit < end and group and group.manager_cls.retains_longer_hit:
+                pool = self.single_type_managers[group.group_ids[0]].block_pool
+                extend_full_context_hit(
+                    group, pool, block_hashes, hit, end, alignment, blocks
+                )
             return tuple(blocks), hit, shared - hit
 
         return lookup_cached_blocks(
@@ -995,12 +981,15 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             alignment,
         )
         managers = self.single_type_managers
-        key = self.snapshot_cache.find_snapshot(block_hashes, end, alignment)
-        node = self.snapshot_cache.nodes[key] if key is not None else None
         blocks: list[list[KVCacheBlock]] = [[] for _ in managers]
-        start = self.snapshot_cache.get_snapshot_blocks(
-            node, blocks, self.block_pool.null_block
-        )
+        start = 0
+        cache = self.snapshot_cache
+        if cache is not None:
+            key = cache.find_snapshot(block_hashes, end, alignment)
+            if key is not None:
+                start = cache.get_snapshot_blocks(
+                    cache.nodes[key], blocks, self.block_pool.null_block
+                )
         hit_lengths = [0] * len(managers)
         for group in self.attention_groups:
             pool = managers[group.group_ids[0]].block_pool
@@ -1008,7 +997,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 group,
                 pool,
                 block_hashes,
-                0 if group in self.draft_groups else start,
+                0 if group.manager_cls.can_refill_context else start,
                 end,
                 alignment,
                 num_request_tokens,
@@ -1207,6 +1196,9 @@ def get_kv_cache_coordinator(
         enable_caching = False
     elif len(groups) == 1:
         coordinator_cls = UnitaryKVCacheCoordinator
+        # A single sliding window is already indexed by its blocks.
+        if issubclass(groups[0].manager_cls, SlidingWindowManager):
+            index_snapshots = False
     else:
         coordinator_cls = HybridKVCacheCoordinator
     return coordinator_cls(
@@ -1219,7 +1211,8 @@ def get_kv_cache_coordinator(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         metrics_collector=metrics_collector,
-        index_snapshots=index_snapshots,
+        # External stores use block hashes directly.
+        index_snapshots=enable_caching and enable_snapshot_cache and index_snapshots,
         enable_snapshot_cache=enable_snapshot_cache,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         allow_partial_hash_hits=allow_partial_hash_hits,

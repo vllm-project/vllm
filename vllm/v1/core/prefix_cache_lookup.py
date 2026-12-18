@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
 if TYPE_CHECKING:
@@ -19,10 +18,10 @@ if TYPE_CHECKING:
 def split_lookup_groups(
     groups: list[PrefixLookupGroup],
 ) -> tuple[list[PrefixLookupGroup], list[PrefixLookupGroup]]:
-    """Split lookup groups by whether they require full or limited context."""
+    """Only limited-context groups need rechecking when the hit shrinks."""
     full_context, limited_context = [], []
     for group in groups:
-        if issubclass(group.manager_cls, FullAttentionManager):
+        if group.manager_cls.requires_full_context:
             full_context.append(group)
         else:
             limited_context.append(group)
@@ -191,7 +190,7 @@ def extend_group_hit(
 ) -> int:
     """Extend one group's hit beyond the blocks supplied by a snapshot."""
     config, size, group_ids = group
-    if issubclass(config.manager_cls, FullAttentionManager):
+    if config.manager_cls.requires_full_context:
         return extend_full_context_hit(
             group, pool, block_hashes, start, end, alignment, blocks_by_group
         )

@@ -596,6 +596,32 @@ def test_hisparse_host_prefix_can_be_completed_by_indexer_offload():
     assert transfers[0].device_block_ids == (device_blocks[2].block_id,)
 
 
+@pytest.mark.parametrize("evict_host", [False, True])
+def test_hisparse_snapshot_eviction(evict_host):
+    """Pressure on either pool releases the joint snapshot in both pools."""
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    assert manager.uses_snapshots
+    size = HISPARSE_BLOCK_SIZE
+    tokens = list(range(4 * size))
+    request = make_request("original", tokens, size, sha256)
+    assert _allocate_scheduled(manager, request, len(tokens))
+    _publish_hisparse_pages(manager)
+    host, indexer, _, _ = manager.get_blocks(request.request_id).blocks
+    tails = host[-1], indexer[-1]
+    manager.free(request)
+
+    resumed = make_request("resumed", tokens + [99], size, sha256)
+    assert manager.get_computed_blocks(resumed)[1] == 4 * size
+    pool = _host_manager(manager).block_pool if evict_host else manager.block_pool
+    # Leave room for only the first three pages.
+    taken = pool.get_new_blocks(pool.get_num_free_blocks() - 3)
+    assert all(pool.blocks[block.block_id] is block for block in taken)
+    assert all(block.cache_ref_cnt == 0 for block in tails)
+    assert manager.get_computed_blocks(resumed)[1] == 3 * size
+    pool.free_blocks(taken)
+    assert manager.reset_prefix_cache()
+
+
 def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
     manager = make_hisparse_kv_cache_manager(
         32,
@@ -918,10 +944,7 @@ def test_hisparse_import_promotion_keeps_cached_prefixes():
     assert allocate_external_prefix(manager, imported, num_tokens + 1) is not None
     coordinator = get_hisparse_coordinator(manager)
     pool = coordinator.gpu_pool
-    num_cached = sum(
-        block.block_hash is not None
-        for block in pool.free_block_queue.get_all_free_blocks()
-    )
+    num_cached = len(pool.get_offload_candidates(pool.get_num_free_blocks()))
     assert num_cached > coordinator.read_from_host_watermark
     # Other requests hold every uncached block above the read-from-host watermark.
     pool.get_new_blocks(

@@ -941,6 +941,8 @@ class PrefixLookupGroup(NamedTuple):
 
 def prefix_lookup_groups(
     groups: Sequence[KVCacheGroup],
+    *,
+    dcp_world_size: int = 1,
 ) -> list[PrefixLookupGroup]:
     """Partition the prefix-cacheable groups into joint cache-hit lookups."""
     lookups: dict[tuple, PrefixLookupGroup] = {}
@@ -948,8 +950,9 @@ def prefix_lookup_groups(
         if not g.prefix_cacheable:
             continue
         key = (g.manager_config, g.block_size, g.dcp_sharded)
+        block_size = g.block_size * (dcp_world_size if g.dcp_sharded else 1)
         lookup = lookups.setdefault(
-            key, PrefixLookupGroup(g.manager_config, g.block_size, [])
+            key, PrefixLookupGroup(g.manager_config, block_size, [])
         )
         lookup.group_ids.append(i)
     return list(lookups.values())

@@ -23,7 +23,6 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
-    FullAttentionManager,
     MambaManager,
     get_kv_cache_kind,
 )
@@ -208,7 +207,7 @@ class KVCacheManager:
             index_snapshots=True,
             enable_snapshot_cache=enable_snapshot_cache,
         )
-        self.uses_snapshots = bool(self.coordinator.snapshot_cache.block_sizes)
+        self.uses_snapshots = self.coordinator.snapshot_cache is not None
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
         # junction costs a forward pass and displaces the block-boundary stop.
@@ -235,8 +234,7 @@ class KVCacheManager:
         self.prefix_probe_group_ids = [
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
-            if isinstance(manager, FullAttentionManager)
-            and manager.block_size == hash_block_size
+            if manager.requires_full_context and manager.block_size == hash_block_size
         ]
         # Alignment of the prefix-cached Mamba states, or None without one.
         self.state_checkpoint_alignment = next(
@@ -773,7 +771,7 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
-            if num_new_computed_tokens:
+            if num_new_computed_tokens and self.coordinator.snapshot_cache is not None:
                 end = num_local_computed_tokens // self.block_pool.hash_block_size
                 self.coordinator.snapshot_cache.touch(request.block_hashes[end - 1])
             # Append the new computed blocks to the request blocks until now to
