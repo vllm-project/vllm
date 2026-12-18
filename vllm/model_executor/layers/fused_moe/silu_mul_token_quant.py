@@ -58,7 +58,13 @@ def _silu_mul_token_quant_kernel(
     # of becoming inf.
     dt = x_ptr.dtype.element_ty
     silu = (gate * tl.sigmoid(gate)).to(dt).to(tl.float32)
-    act = (silu * up).to(dt).to(tl.float32)
+    act = silu * up
+    if dt == tl.float16:
+        # Clamp to the finite FP16 range before casting so products >= 65520
+        # saturate instead of becoming inf (which turns scale into inf and
+        # corrupts the entire quantized row), while propagating genuine NaNs.
+        act = tl.clamp(act, -65504.0, 65504.0, propagate_nan=tl.PropagateNan.ALL)
+    act = act.to(dt).to(tl.float32)
     amax = tl.max(tl.where(m, tl.abs(act), 0.0), axis=0)
     scale = tl.maximum(amax / fp8_max, min_scale)
     q = tl.clamp(act / scale, -fp8_max, fp8_max)

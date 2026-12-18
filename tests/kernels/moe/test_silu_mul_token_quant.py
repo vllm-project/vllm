@@ -234,3 +234,41 @@ def test_triton_experts_takes_fused_path(monkeypatch, use_ep):
     out_unfused = run()
     assert len(calls) == 2
     torch.testing.assert_close(out_fused, out_unfused, rtol=0, atol=0)
+
+
+def test_silu_mul_token_quant_fp16_overflow():
+    """FP16 products past the FP16 finite range must saturate instead of turning
+    into inf and corrupting the row's dynamic scale and quantized outputs."""
+    h = 256
+    x = torch.zeros((3, 2 * h), dtype=torch.float16, device="cuda")
+    # Row 0: positive overflow (256 * 256 = 65536 > 65504)
+    x[0, :h] = 256.0
+    x[0, h:] = 256.0
+    # Row 1: negative overflow (256 * -256 = -65536)
+    x[1, :h] = 256.0
+    x[1, h:] = -256.0
+    # Row 2: single overflowing element alongside finite (6.0, 6.0) entries
+    x[2, 0] = 256.0
+    x[2, h] = 256.0
+    x[2, 1:h] = 6.0
+    x[2, h + 1 :] = 6.0
+
+    q, scale = silu_mul_token_quant(x)
+
+    assert torch.isfinite(scale).all()
+    assert torch.isfinite(q.float()).all()
+    assert (q[0].float() > 0).all()
+    assert (q[1].float() < 0).all()
+    assert (q[2, 1:].float() > 0).all()
+
+    # Compare against an FP32 saturated reference matching the clamped FP16 rounding.
+    gate = x[:, :h].float()
+    up = x[:, h:].float()
+    silu_fp16 = (gate * torch.sigmoid(gate)).to(torch.float16).float()
+    act = (silu_fp16 * up).clamp(-65504.0, 65504.0).to(torch.float16).float()
+    ref_scale = (act.abs().amax(dim=-1, keepdim=True) / FP8.max).clamp(min=1e-12)
+    ref_q = (act / ref_scale).clamp(-FP8.max, FP8.max).to(current_platform.fp8_dtype())
+    torch.testing.assert_close(scale, ref_scale, rtol=1e-5, atol=0)
+    torch.testing.assert_close(
+        q.float(), ref_q.float(), rtol=FP8.eps, atol=FP8.smallest_normal * FP8.eps
+    )
