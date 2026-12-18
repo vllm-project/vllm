@@ -18,6 +18,18 @@ Refer to [Mooncake official repository](https://github.com/kvcache-ai/Mooncake) 
 
 ## Usage
 
+Two connectors move KV over Mooncake, and both use the same proxy and the same
+`kv_transfer_config` fields:
+
+| Connector | Who moves the bytes | Metadata on the critical path |
+| ------------- | ------------- | ------------- |
+| `MooncakeConnector` | The prefiller writes into the decoder's registered memory | The decoder sends its KV layout to each prefiller worker once, then block ids and a layout id per request |
+| `MooncakePullConnector` | The decoder reads from the prefiller's registered memory | The decoder fetches the prefiller's KV layout once per peer worker, then caches it, and asks for block ids per request |
+
+Use the same connector name on **both** sides: the two protocols are not
+interchangeable, and a mixed pair fails the request instead of transferring bytes
+neither side can interpret.
+
 ### Prefiller Node (192.168.0.2)
 
 ```bash
@@ -70,6 +82,24 @@ In both modes, D starts decoding after all required KV transfers finish, and P k
 
 At the start of each step, P can send complete cached-prefix blocks, including blocks from earlier prefill chunks, once D provides its destination buffers. This behavior is enabled by default for layers whose cache regions all use `FullAttentionManager` with one token per state, including ordinary MLA and indexer caches. Incomplete blocks wait for layer computation. Windowed and recurrent/ring states wait until their final state is ready.
 
+### Prefill context parallelism (PCP)
+
+Both `request` (the default) and `layerwise` transfer support
+`--prefill-context-parallel-size` on P and D, including different PCP sizes.
+Use a model and attention backend that support PCP with complete KV-cache
+replicas, and set `--decode-context-parallel-size 1` on both sides.
+This does not support sequence-sharded KV caches.
+
+For each producer TP/PP position, only PCP rank 0 serves transfers. Each
+consumer PCP rank receives its own KV replica, and P retains the source blocks
+until all paired consumer workers finish. PCP does not change the existing
+TP/PP mapping or cache-layout requirements. Configure P requests to generate
+one token so the handoff uses the replicated prefill cache.
+
+Request mode also supports `kv_both`: every PCP rank can receive KV, while
+only PCP rank 0 serves outgoing transfers. Layerwise mode requires the fixed
+`kv_producer` and `kv_consumer` roles.
+
 ### Layerwise limits
 
 - Per-layer hooks in the AMD DeepSeek V3.2 and MiniMax M3 fused attention paths
@@ -118,6 +148,27 @@ At the start of each step, P can send complete cached-prefix blocks, including b
 - Match P/D logical and kernel block sizes, dtype, cache layouts, and cache semantics. Recurrent/ring states also require equal TP sizes. Chunked-local attention is unsupported.
 
 For multimodal Encode-Prefill-Decode with encoder embeddings, see [ECMooncakeConnector Usage Guide](mooncake_ec_connector_usage.md).
+
+### Pull mode
+
+Swap the connector name on both sides and keep the same proxy:
+
+```bash
+# Prefiller node
+vllm serve Qwen/Qwen2.5-7B-Instruct --port 8010 --kv-transfer-config '{"kv_connector":"MooncakePullConnector","kv_role":"kv_producer"}'
+# Decoder node
+vllm serve Qwen/Qwen2.5-7B-Instruct --port 8020 --kv-transfer-config '{"kv_connector":"MooncakePullConnector","kv_role":"kv_consumer"}'
+```
+
+The decoder issues the reads at its own scheduling pace and releases the
+prefiller's blocks as each read finishes, so the prefiller holds KV only until
+its readers report in. A prefiller also releases the blocks of a request that no
+reader takes within `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`.
+
+The decoder validates the prefiller's registered layout before the first read:
+region lengths, group layout and TP ratio must describe a cache this decoder can
+address, and a pair that disagrees fails the request with the reason instead of
+transferring bytes neither side can interpret.
 
 ## HiSparse decoding (experimental)
 
@@ -181,9 +232,12 @@ The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
 
 - **transfer_mode**: `"request"` (default) or `"layerwise"`. Set the same mode on P and D at startup.
 - **layerwise_transfer_interval**: Positive integer, default `1`. In layerwise mode, P attempts a batch submission after this many distinct transformer-layer save hooks in each forward. For example, `"kv_connector_extra_config": {"transfer_mode": "layerwise", "layerwise_transfer_interval": 4}` batches every four layers. Set this on P; D does not need the same interval. Repeated hooks for the same layer do not count toward a new batch. A single readiness event fences each batch, and all ready descriptors for the same destination session (including multiple requests) share a WRITE call. In-flight sends or late D readiness may merge more layers into a later batch. Cached-prefix transfers can start immediately; `wait_for_save` flushes remaining layers, including a partial final batch. Larger intervals reduce event/submission overhead but delay transfer overlap; they do not reduce model compute operators or KV payload bytes. Ignored in request mode.
-- **num_workers**: Size of thread pool for one prefiller worker to transfer KV caches by mooncake. (default 10)
+- **num_workers**: Size of the thread pool one worker uses to move KV caches: the prefiller's send pool with `MooncakeConnector`, the decoder's read pool with `MooncakePullConnector`. (default 10)
 - **mooncake_protocol**: Mooncake connector protocol. (default "rdma")
 - **device_name**: Comma-separated whitelist of RDMA devices (e.g. `"mlx5_0,mlx5_1"`) to restrict topology discovery to. Empty discovers every device. Useful on hosts exposing a mix of InfiniBand and RoCE ports, where both peers must settle on the same link layer.
+- **transfer_engine**: `"te"` (default) or `"tent"`, the Mooncake transfer engine that moves the KV blocks. `"te"` is Mooncake's Transfer Engine; `"tent"` is Transfer Engine NEXT. Left unset, `MC_USE_TENT` or `MC_USE_TEV1` selects `"tent"`; setting `"te"` while either variable is set is an error rather than a silent override. Both sides of a transfer must run the same engine.
+- **tent_config**: Optional object deep-merged into the TENT configuration vLLM generates. The generated keys cover `metadata_type`, `rpc_server_hostname`, the requested transport, the RDMA device whitelist, and `metrics.enabled`; overrides replace them.
+- **transfer_timeout_s**: Seconds a `"tent"` transfer waits for the engine before giving up on it. (default 60) `0` waits forever, which leaves a sender pinned when a peer disappears mid-transfer. On expiry the engine drains in-flight work and either returns each range's terminal state or raises if descriptors remain pending.
 - **kv_lease_duration**: Seconds the prefiller holds a finished request's KV blocks before the decoder must renew them. (default unset)
     - Unset keeps the fixed `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`.
     - In both request and layerwise modes, heartbeats renew only P's KV retention lease; they do not extend D's receive timeout.
@@ -199,6 +253,21 @@ The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
     - Only set it when prefill and decode instances run the same vLLM build, KV cache dtype, block size and attention configuration. Mooncake copies blocks byte for byte and cannot verify this.
     - The setting applies to every `kv_role`. Set it on prefill and decode instances alike so both select the same attention path.
 
+!!! note
+    `transfer_engine: "tent"` needs a `mooncake.tent` or `tent` Python module (from a Mooncake wheel that bundles TENT or a source build with `-DUSE_TENT=ON` at commit `98cf1a1` or later), so keep `te` unless the deployment ships one. Serving KV blocks that live in GPU memory also needs `-DUSE_CUDA=ON`; without it, registering a CUDA tensor crashes inside TENT instead of reporting an error.
+
+### TENT transfer engine
+
+With `transfer_engine: "tent"`, vLLM submits the KV ranges ready for a peer in one `transfer_sync_arrays` call:
+
+- Ranges are passed as three `uint64` arrays so TENT constructs and submits the batch in C++ without per-range Python overhead.
+- `transfer_timeout_s` is passed as `timeout_ms` (`0` waits without a limit). When a positive timeout expires, TENT cancels queued descriptors and drains in-flight work for one RDMA retry budget (600 ms): if every range reaches a terminal state, any non-completed range fails the batch with the first failing engine state name so the decoder reschedules the affected blocks; if descriptors remain pending after the drain, TENT raises an engine error so buffers are not reused while in flight.
+- A failed transfer leaves that peer's segment open: `closeRemote` drops the segment for every concurrent transfer, so segments are closed only by `shutdown`.
+- `shutdown` stops accepting transfers, waits up to 5 s for the in-flight ones to finish, and closes the peers' segments once drained (skipping segment teardown with a warning if transfers are still active at the deadline).
+- The engine names its segment after the configured `rpc_server_hostname`; that name has to be the address peers reach this worker by.
+- TENT metrics are off by default because the connector passes no metrics port; set `tent_config: {"metrics": {"enabled": true, "http_port": 9100 + rank}}` to enable the engine's own HTTP metrics without colliding with other ranks on the host.
+- `mooncake_protocol` and `device_name` keep their meaning: the protocol (`rdma`, `tcp`, or `memfabric`) selects the TENT transport, and the whitelist becomes `topology/rdma_whitelist`. With `rdma`, NVLink stays enabled next to it so same-host peers use it; other protocols turn it off.
+
 ## Prometheus metrics
 
 The following Prometheus metrics are exported when MooncakeConnector is active, each with the standard `model_name` and `engine` labels:
@@ -213,15 +282,20 @@ The following Prometheus metrics are exported when MooncakeConnector is active, 
 | `vllm:mooncake_num_kv_expired_reqs` | Counter | Requests whose KV blocks expired on the prefiller before the decoder read them (tracked on the P instance). |
 
 !!! note
-    Mooncake is push-based: the prefiller (P) performs the transfer, so the
-    three histograms are only populated on P instances, while the decoder (D)
-    reports only the failures it observes.
+    The side that issues the transfer records the three histograms: P with
+    `MooncakeConnector` (push), D with `MooncakePullConnector` (pull). Both
+    sides record the failures they observe.
 
 !!! tip
     High `vllm:mooncake_num_kv_expired_reqs` indicates that the prefiller's
     lease duration is too short for your network or workload. Increase
     `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`, or set `kv_lease_duration` on both
     instances so that queued requests keep their blocks.
+
+!!! note
+    These metrics come from the connector. With `transfer_engine: "tent"` the
+    engine exports its own set on a separate HTTP port; see the TENT section
+    above.
 
 ## Example Scripts/Code
 
