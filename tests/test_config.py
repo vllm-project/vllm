@@ -188,8 +188,10 @@ def test_dspark_target_lm_head_quantization_needs_tp2_on_gfx950(
     monkeypatch, tp_size, gfx950, elastic_ep, accepted
 ):
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
-    monkeypatch.setitem(
-        sys.modules, "vllm.platforms.rocm", SimpleNamespace(on_gfx950=lambda: gfx950)
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda capability: capability == ((9, 5) if gfx950 else (9, 4)),
     )
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type="dspark"),
