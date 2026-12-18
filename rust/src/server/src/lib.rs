@@ -255,6 +255,7 @@ async fn build_state(
     let anthropic_disabled_thinking_effort = resolve_disabled_thinking_effort(
         chat.request_processor(),
         config.anthropic_disabled_thinking_effort,
+        config.skip_tokenizer_init,
     )
     .await;
 

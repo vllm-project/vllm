@@ -175,8 +175,12 @@ fn log_message_completion(
 pub(crate) async fn resolve_disabled_thinking_effort(
     processor: &ChatRequestProcessor,
     effort: AnthropicDisabledThinkingEffort,
+    skip_tokenizer_init: bool,
 ) -> EffortValue {
     let effort = match effort {
+        AnthropicDisabledThinkingEffort::Auto if skip_tokenizer_init => {
+            AnthropicDisabledThinkingEffort::None
+        }
         AnthropicDisabledThinkingEffort::Auto => {
             let effort = probe_disabled_thinking_effort(processor).await;
             info!(

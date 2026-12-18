@@ -278,8 +278,12 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
         )
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
         .with_media_concurrency(config.media_concurrency);
-    let anthropic_disabled_thinking_effort =
-        resolve_disabled_thinking_effort(&chat, config.anthropic_disabled_thinking_effort).await;
+    let anthropic_disabled_thinking_effort = resolve_disabled_thinking_effort(
+        &chat,
+        config.anthropic_disabled_thinking_effort,
+        config.skip_tokenizer_init,
+    )
+    .await;
     Ok(Arc::new(RenderState {
         model: config.model.clone(),
         served_model_names,

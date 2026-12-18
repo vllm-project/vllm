@@ -709,11 +709,19 @@ async fn disabled_thinking_effort_resolves_like_python() {
     ] {
         let processor = ChatRequestProcessor::new(hf_chat_backend(template).await, None, None);
         assert_eq!(
-            resolve_disabled_thinking_effort(&processor, effort).await,
+            resolve_disabled_thinking_effort(&processor, effort, false).await,
             EffortValue::from(expected),
             "{template} {effort}"
         );
     }
+
+    let processor =
+        ChatRequestProcessor::new(hf_chat_backend(REJECTS_NONE_TEMPLATE).await, None, None);
+    assert_eq!(
+        resolve_disabled_thinking_effort(&processor, AnthropicDisabledThinkingEffort::Auto, true)
+            .await,
+        EffortValue::from("none")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -723,6 +731,7 @@ async fn disabled_thinking_uses_low_when_the_template_rejects_none() {
     let effort = resolve_disabled_thinking_effort(
         &ChatRequestProcessor::new(backend.clone(), None, None),
         AnthropicDisabledThinkingEffort::Auto,
+        false,
     )
     .await;
     let expected = token_ids("low|user:Hi;");
