@@ -2838,6 +2838,31 @@ async fn static_dp_lora_load_failure_recovers_only_when_no_rank_kept_the_adapter
     }
 }
 
+/// Static DP LoRA keeps every rank's adapter slots equal, so a frontend that
+/// reaches only some of the DP ranks (external or hybrid load balancing)
+/// fails startup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn static_dp_lora_requires_every_rank_at_startup() {
+    let mut ready = default_ready_response();
+    ready.supports_lora = true;
+    ready.effective_data_parallel_size = 2;
+    ready.max_loras = 1;
+    let (state, _engine_task) =
+        test_admin_state_with_ready_and_engine_script(ready, |_dealer, _push| {
+            boxed_test_future(async {})
+        })
+        .await;
+
+    let error = crate::lora::load_static_loras(&state, &[], &Default::default())
+        .await
+        .expect_err("one of two DP ranks");
+    assert!(
+        error.to_string().contains("internal load balancing"),
+        "{error:#}"
+    );
+}
+
 async fn test_app_with_engine_handle() -> (axum::Router, MockEngineTask) {
     test_app_with_stream_output_specs(default_stream_output_specs()).await
 }

@@ -211,9 +211,8 @@ pub(crate) enum UnloadLoraError {
 /// Whether adapter slots must stay identical and resident across DP ranks,
 /// like Python's static `DPLoRAManager` mode. Engines report DP > 1 only
 /// for coordinated (MoE) DP; dense DP ranks are independent and report 1.
-/// The engine's own config check already refuses the combinations Python's
-/// `resolve_dp_lora_mode` rejects (runtime updating, external or hybrid load
-/// balancing, `max_cpu_loras != max_loras`) before the frontend starts.
+/// The engine's own config check already refuses runtime updating and
+/// `max_cpu_loras != max_loras`, like Python's `resolve_dp_lora_mode`.
 fn uses_static_dp_lora(ready: &EngineCoreReadyResponse) -> bool {
     ready.supports_lora && ready.effective_data_parallel_size > 1
 }
@@ -247,6 +246,17 @@ pub(crate) async fn load_static_loras(
     lora_modules: &[LoraModulePath],
     default_mm_loras: &DefaultMmLoras,
 ) -> anyhow::Result<()> {
+    // Python refuses external and hybrid load balancing in its config check,
+    // but `vllm-rs serve` runs them on internal-LB engines, so check here that
+    // this frontend reaches every rank whose adapter slots it keeps equal.
+    let client = state.engine_core_client();
+    let ready = client.ready_response();
+    anyhow::ensure!(
+        !uses_static_dp_lora(ready)
+            || client.engine_count() as u64 == ready.effective_data_parallel_size,
+        "Data-parallel LoRA requires internal load balancing. External/hybrid load \
+         balancing is not supported."
+    );
     load_lora_modules(state, lora_modules, "--lora-modules").await?;
     let default_mm_loras = (default_mm_loras.iter())
         .map(|(modality, path)| LoraModulePath {
