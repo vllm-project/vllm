@@ -84,6 +84,11 @@ others; `--attention-config.indexer_logits_dtype bfloat16` halves FP32 logits.
 Batches that fit are not split. A larger budget launches fewer
 chunks in eager and piecewise steps; a smaller one reserves less memory.
 
+Qwen4 QSA on NVIDIA GPUs also uses this budget for FP32 decode logits.
+Each chunk includes whole requests and scores the full set of compressed
+columns. At least one request must fit, even if it exceeds the budget.
+The same bound applies during memory profiling and CUDA graph capture.
+
 ## Adjust cache size
 
 If you run out of CPU RAM, try the following options:
