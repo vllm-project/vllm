@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from math import lcm
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from vllm.distributed.kv_events import MEDIUM_CPU
@@ -2589,10 +2590,31 @@ class MambaManager(SingleTypeKVCacheManager):
                     total_computed_tokens, num_tokens, prefill_end, num_prompt_tokens
                 )
             )
+            # The exact checkpoint of this range drives per-step allocation. At
+            # admission the range is the whole remaining prefill, whose later
+            # chunks may each export a checkpoint the full range does not
+            # select, so allow one export if a chunk can hold an aligned one.
+            detached_checkpoint_hold = checkpoint_position > 0
+            alignment = self.prefill_checkpoint_alignment
+            if (
+                apply_admission_cap
+                and self.has_prefill_checkpoint_blocks
+                and alignment is not None
+                and self._is_prefill_chunk(
+                    total_computed_tokens, num_tokens, prefill_end, num_prompt_tokens
+                )
+            ):
+                # Both the chunk start and checkpoint are hash-aligned. The
+                # offset must also align to the exporter and end strictly
+                # inside the chunk.
+                min_offset = lcm(self.block_pool.hash_block_size, alignment)
+                detached_checkpoint_hold |= (
+                    num_tokens - total_computed_tokens > min_offset
+                )
             num_new_blocks = (
                 num_table_new_blocks
                 + int(has_partial_hit)
-                + int(checkpoint_position > 0)
+                + int(detached_checkpoint_hold)
                 + retained_checkpoint_hold
             )
             return num_new_blocks + num_external_blocks + num_evictable_computed_blocks

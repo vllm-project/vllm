@@ -696,6 +696,60 @@ def test_detached_sub_block_checkpoint_outlives_earlier_table_state():
     assert queue.index(earlier) < queue.index(later)
 
 
+@pytest.mark.parametrize("usable_blocks", [6, 7])
+def test_admission_reserves_a_later_chunk_export(usable_blocks):
+    """Admission checks the whole remaining prefill [0, 304], where @288 is
+    not an aligned export; the final chunk [224, 304] exports it at offset 64
+    while it holds the retained @128, input @224 and output @304 states."""
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=32,
+        full_block_size=128,
+        mamba_block_size=128,
+        num_blocks=usable_blocks + 1,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=64,
+    )
+    manager.coordinator.retention_interval = 0
+    pool = manager.block_pool
+
+    def step(request, end, *args, **kwargs):
+        manager.new_step_starts()
+        new_blocks = manager.allocate_slots(
+            request, end - request.num_computed_tokens, *args, **kwargs
+        )
+        checkpoints, step_retained = manager.take_mamba_prefill_checkpoints()
+        pool.free_blocks(step_retained)
+        if new_blocks is not None:
+            request.num_computed_tokens = end
+        return new_blocks, checkpoints
+
+    shared = list(range(128))
+    primer = make_request("primer", shared + [7] * 132, 32, sha256)
+    for end in (96, 128, 224, 256, 260):
+        assert step(primer, end)[0] is not None
+    manager.free(primer)
+
+    request = make_request("follower", shared + [8] * 176, 32, sha256)
+    manager.new_step_starts()
+    computed, num_hit, junction = manager.get_computed_blocks(request)
+    assert (num_hit, junction) == (0, 128)
+    request.shared_prefix_boundary = junction
+
+    first, _ = step(request, 96, num_hit, computed, full_sequence_must_fit=True)
+    if usable_blocks == 6:
+        assert first is None
+        return
+    assert first is not None
+
+    for end in (128, 224, 304):
+        new_blocks, checkpoints = step(request, end)
+        assert new_blocks is not None
+    offset, checkpoint_id = checkpoints[1][request.request_id]
+    assert offset == 64
+    assert pool.blocks[checkpoint_id].block_hash_num_tokens == 288
+
+
 def _resume_mid_block(retention_interval, prompt_len):
     """A 100-token prompt caches state@96, mid Mamba block 1 (block 64); a
     request extending it to `prompt_len` hits there."""
