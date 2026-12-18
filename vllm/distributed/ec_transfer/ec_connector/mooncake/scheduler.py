@@ -467,22 +467,9 @@ class ECMooncakeScheduler:
                 )
             }
             if self._memfd_prefetch:
-                self._scheduler_prefetch.resolve_ready_misses(
-                    self._store_loading.pending_starts(request.request_id, expected),
-                    self._store_loading,
+                self._scheduler_prefetch.resolve_request_misses(
+                    request.request_id, expected, self._store_loading
                 )
-            # Consume only complete all-miss groups before reserving GPU cache.
-            # Mixed/shared/inflight groups retain the original admission protocol.
-            if (
-                self._memfd_prefetch
-                and expected
-                and not any(self._store_loading.pending(key) for key in expected)
-                and self._scheduler_prefetch.arena.consume_completed_misses(
-                    request.request_id, expected
-                )
-            ):
-                self._store_loading.consume_misses(request.request_id, expected)
-                self._scheduler_prefetch._scheduler_miss_fastpath_count += len(expected)
             indices = {
                 request.mm_features[index].identifier: index for index in input_ids
             }

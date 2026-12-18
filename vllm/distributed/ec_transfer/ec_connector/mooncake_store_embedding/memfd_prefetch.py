@@ -79,10 +79,10 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
         self._request_sizes[request_id] = size
         self._metadata_bytes += size
 
-    def resolve_ready_misses(self, starts, loading):
-        """Consume completed pending misses without waiting or starting I/O."""
+    def resolve_request_misses(self, request_id, expected, loading):
+        """Consume known misses before admission, including previously queued loads."""
         misses = {}
-        for load_id, spec in starts.items():
+        for load_id, spec in loading.pending_starts(request_id, expected).items():
             lease = self._leases.get(load_id) or self._normal_loads.get(load_id)
             if (
                 lease is not None
@@ -94,6 +94,14 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
                 misses[load_id] = spec
         if misses:
             self.resolve_completed_misses(misses, loading)
+        # Unreserved all-miss groups need no GPU targets or borrowed CPU leases.
+        if (
+            expected
+            and not any(loading.pending(key) for key in expected)
+            and self.arena.consume_completed_misses(request_id, expected)
+        ):
+            loading.consume_misses(request_id, expected)
+            self._scheduler_miss_fastpath_count += len(expected)
 
     def resolve_completed_misses(self, starts, loading):
         """Finish known GET misses locally before any Worker receives the range.
