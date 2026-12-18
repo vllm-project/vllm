@@ -102,7 +102,6 @@ from vllm.v1.outputs import (
     ECConnectorOutput,
     ModelRunnerOutput,
 )
-from vllm.v1.sample.ops.topk_topp_sampler import maybe_reserve_topk_topp_workspace
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
@@ -182,6 +181,9 @@ from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_proce
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
+    maybe_reserve_topk_topp_workspace,
+)
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
@@ -549,7 +551,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Speculative verification and seeded sampling use native top-k/top-p
             # masking even when target-only sampling uses FlashInfer's fused sampler.
             if current_platform.is_rocm() or current_platform.is_cuda():
-                from vllm.v1.sample.ops.topk_topp_sampler import (
+                from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
                     register_top_k_top_p_warmups,
                 )
 

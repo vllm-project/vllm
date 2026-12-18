@@ -407,7 +407,7 @@ steps:
   - vllm/v1/spec_decode/
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -1908,7 +1908,7 @@ steps:
   - vllm/benchmarks/
   - vllm/entrypoints/openai/
   - vllm/entrypoints/serve/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - tests/utils.py
   - tests/benchmarks/test_serve_cli.py
   - tests/entrypoints/e2e/openai/chat_completion/test_chat_completion.py
@@ -2056,7 +2056,7 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/model_executor/layers
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/entrypoints/generate/beam_search/
   - tests/samplers
   - tests/conftest.py
@@ -5485,7 +5485,7 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/model_executor/layers
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/entrypoints/generate/beam_search/
   - tests/samplers
   - tests/conftest.py
@@ -5566,7 +5566,7 @@ steps:
   - vllm/v1/spec_decode/
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -5584,7 +5584,7 @@ steps:
   - vllm/v1/spec_decode/
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - vllm/transformers_utils/configs/speculators/
   - tests/v1/e2e/spec_decode/
@@ -5605,7 +5605,7 @@ steps:
   - vllm/v1/spec_decode/
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -5623,7 +5623,7 @@ steps:
   - vllm/v1/spec_decode/
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -5642,7 +5642,7 @@ steps:
   - vllm/v1/spec_decode/
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -6198,7 +6198,7 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/v1/spec_decode/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/v1/worker/gpu/
   - vllm/v1/worker/gpu_worker.py
   - vllm/model_executor/model_loader/
@@ -6245,7 +6245,7 @@ steps:
   - vllm/transformers_utils/configs/speculators/
   - vllm/v1/spec_decode/
   - vllm/v1/worker/gpu/spec_decode/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/v1/attention/backends/
   - vllm/v1/attention/selector.py
   - vllm/model_executor/model_loader/
@@ -6279,7 +6279,7 @@ steps:
   - vllm/model_executor/models/laguna_dflash.py
   - tests/v1/e2e/spec_decode/
   - vllm/v1/attention/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/model_loader/
   - vllm/model_executor/layers/
   - vllm/model_executor/models/qwen3.py
@@ -6302,7 +6302,7 @@ steps:
   - vllm/model_executor/models/gemma4_dspark.py
   - tests/v1/e2e/spec_decode/
   - vllm/v1/attention/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/model_loader/
   - vllm/model_executor/layers/
   - vllm/model_executor/models/qwen3.py
@@ -6468,7 +6468,7 @@ steps:
   - vllm/v1/worker/gpu/
   - vllm/v1/worker/gpu_worker.py
   - vllm/model_executor/warmup/
-  - vllm/v1/sample/ops/topk_topp_sampler.py
+  - vllm/v1/worker/gpu/sample/topk_topp_sampler.py
   - vllm/utils/jit_monitor.py
   - vllm/config/observability.py
   - vllm/platforms/rocm.py

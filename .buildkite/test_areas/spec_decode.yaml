@@ -73,7 +73,7 @@ steps:
       - vllm/v1/spec_decode/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
@@ -103,7 +103,7 @@ steps:
       - vllm/v1/spec_decode/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
@@ -137,7 +137,7 @@ steps:
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/models/
       - vllm/model_executor/model_loader/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
       - vllm/v1/attention/
       - tests/v1/e2e/spec_decode/
@@ -173,7 +173,7 @@ steps:
       - vllm/v1/spec_decode/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
       - vllm/transformers_utils/configs/speculators/
       - tests/v1/e2e/spec_decode/
@@ -206,7 +206,7 @@ steps:
       - vllm/v1/spec_decode/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
       - vllm/transformers_utils/configs/speculators/
       - tests/v1/e2e/spec_decode/
@@ -245,7 +245,7 @@ steps:
       - vllm/v1/spec_decode/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
       - vllm/transformers_utils/configs/speculators/
       - vllm/model_executor/models/glm4_moe_mtp.py
@@ -285,7 +285,7 @@ steps:
       - vllm/v1/spec_decode/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
       - vllm/transformers_utils/configs/speculators/
       - vllm/model_executor/models/qwen3_5_mtp.py
@@ -330,7 +330,7 @@ steps:
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/models/
       - vllm/model_executor/model_loader/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
       - vllm/v1/attention/
       - vllm/transformers_utils/configs/speculators/
@@ -367,7 +367,7 @@ steps:
       - vllm/v1/worker/gpu/sample/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
@@ -397,7 +397,7 @@ steps:
       - vllm/v1/spec_decode/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
@@ -436,7 +436,7 @@ steps:
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/models/
       - vllm/model_executor/model_loader/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
       - vllm/v1/attention/
       - tests/v1/e2e/spec_decode/
@@ -551,7 +551,7 @@ steps:
       - vllm/v1/spec_decode/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/attention/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/model_loader/
       - vllm/model_executor/layers/
       - vllm/model_executor/models/qwen3.py
@@ -680,7 +680,7 @@ steps:
       - vllm/v1/spec_decode/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/attention/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/model_loader/
       - vllm/model_executor/layers/
       - vllm/model_executor/models/qwen3.py
@@ -720,7 +720,7 @@ steps:
       working_dir: "/vllm-workspace/"
       source_file_dependencies:
       - vllm/v1/spec_decode/
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/v1/worker/gpu/
       - vllm/v1/worker/gpu_worker.py
       - vllm/model_executor/model_loader/
