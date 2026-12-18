@@ -1768,7 +1768,7 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             )
             supported_methods = {"mtp", "ngram", "ngram_gpu"}
             if supports_aux_spec:
-                supported_methods.update({"dflash", "dspark"})
+                supported_methods.update({"dflash", "dspark", "extract_hidden_states"})
             if spec_config.method not in supported_methods:
                 raise NotImplementedError(
                     "Qwen4Exp supports only the following speculative decoding "
