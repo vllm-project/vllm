@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from vllm.distributed import nixl_utils
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
@@ -662,6 +663,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             with self._sending_transfers_lock:
                 self._sending_transfers[req_id].extend(handles)
 
+    def _can_retry_write(self, request_id: str) -> bool:
+        deadline = self._reqs_to_send.get(request_id)
+        return (
+            not self._push_writer_stop.is_set()
+            and deadline is not None
+            and time.perf_counter() < deadline
+        )
+
     def _xfer_blocks(
         self,
         remote_rank: int,
@@ -723,14 +732,29 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         handle = None
         try:
-            handle = self.nixl_wrapper.make_prepped_xfer(
-                "WRITE",
-                stage.local_descs.handle,
-                local_block_descs_ids,
-                stage.xfer_side_handles[remote_rank],
-                remote_block_descs_ids,
-                notif_msg=notif_id,
-            )
+            # Backend resources can be temporarily busy during preparation.
+            # Only transfer() can post the WRITE, so keep it outside the retry.
+            for retry in (False, True):
+                try:
+                    handle = self.nixl_wrapper.make_prepped_xfer(
+                        "WRITE",
+                        stage.local_descs.handle,
+                        local_block_descs_ids,
+                        stage.xfer_side_handles[remote_rank],
+                        remote_block_descs_ids,
+                        notif_msg=notif_id,
+                    )
+                    break
+                except Exception as e:
+                    if (
+                        retry
+                        or nixl_utils.nixlBackendError is None
+                        or not isinstance(e, nixl_utils.nixlBackendError)
+                        or not self._can_retry_write(request_id)
+                    ):
+                        raise
+            if retry and not self._can_retry_write(request_id):
+                raise RuntimeError("Lease expired or writer stopped during WRITE retry")
             self.nixl_wrapper.transfer(handle)
             # Caller tracks the handle (atomically with the request's other
             # writes) so P can free blocks once all of them are done.

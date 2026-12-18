@@ -33,6 +33,7 @@ import msgspec
 import numpy as np
 import pytest
 
+from vllm.distributed import nixl_utils
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     KVOutputAggregator,
     TransferTopology,
@@ -1317,7 +1318,8 @@ class TestPushWriterNotifs:
         stage.local_descs = MagicMock(handle=1)
         stage.xfer_side_handles = {0: 2}
         w.nixl_wrapper.make_prepped_xfer.return_value = 101
-        w.nixl_wrapper.transfer.side_effect = RuntimeError("submit")
+        monkeypatch.setattr(nixl_utils, "nixlBackendError", OSError, raising=False)
+        w.nixl_wrapper.transfer.side_effect = OSError("submit")
         if release_fails:
             w.nixl_wrapper.release_xfer_handle.side_effect = [
                 RuntimeError("release"),
@@ -1334,6 +1336,7 @@ class TestPushWriterNotifs:
             remote_request_id="decode-request",
             stage=stage,
         )
+        w.nixl_wrapper.transfer.assert_called_once_with(101)
         assert handle == (101 if release_fails else None)
         w._sending_transfers[request_id] = [102]
         if handle is not None:
@@ -1712,6 +1715,66 @@ class TestPushWriterNegative:
             assert w._reqs_to_send[rid] >= now
         # Unknown request must not be inserted by the heartbeat path.
         assert "req-unknown" not in w._reqs_to_send
+
+
+@pytest.fixture
+def push_producer(monkeypatch):
+    monkeypatch.setattr(nixl_utils, "nixlBackendError", OSError, raising=False)
+    w, _ = TestPushPrefixCaching._worker_driving_xfer(monkeypatch)
+    meta = NixlConnectorMetadata()
+    meta.reqs_in_batch.add("p")
+    meta.reqs_to_send["p"] = time.perf_counter() + 30
+    w.start_load_kv(meta)
+    return w
+
+
+@pytest.mark.parametrize(
+    "preparation, posts, failures",
+    [
+        pytest.param([OSError(), 7], [7], 0, id="recovers"),
+        pytest.param([OSError(), OSError()], [], 1, id="exhausted"),
+        pytest.param([ValueError()], [], 1, id="invalid"),
+    ],
+)
+def test_push_write_preparation(push_producer, preparation, posts, failures):
+    """A recoverable preparation error costs at most one retry and one WRITE."""
+    w = push_producer
+    w.nixl_wrapper.make_prepped_xfer.side_effect = preparation
+
+    NixlPushConnectorWorker._do_start_push_kv(
+        w, "p", ([10],), _registration_data("d", local_block_ids=([500],))
+    )
+
+    assert w.nixl_wrapper.make_prepped_xfer.call_count == len(preparation)
+    assert [c.args[0] for c in w.nixl_wrapper.transfer.call_args_list] == posts
+    assert w._sending_transfers.get("p", []) == posts
+    assert len(w.xfer_stats.data["num_failed_transfers"]) == failures
+
+
+@pytest.mark.parametrize("expire_on", [1, 2])
+def test_push_write_retry_respects_lease(push_producer, monkeypatch, expire_on):
+    """Check the lease both before retrying and before posting the new handle."""
+    w = push_producer
+    prepare = w.nixl_wrapper.make_prepped_xfer
+
+    def expire_lease(*args, **kwargs):
+        if prepare.call_count == expire_on:
+            deadline = w._reqs_to_send["p"]
+            monkeypatch.setattr(time, "perf_counter", lambda: deadline)
+        if prepare.call_count == 1:
+            raise OSError()
+        return 7
+
+    prepare.side_effect = expire_lease
+    NixlPushConnectorWorker._do_start_push_kv(
+        w, "p", ([10],), _registration_data("d", local_block_ids=([500],))
+    )
+
+    assert prepare.call_count == expire_on
+    w.nixl_wrapper.transfer.assert_not_called()
+    if expire_on == 2:
+        w.nixl_wrapper.release_xfer_handle.assert_called_once_with(7)
+    assert "p" not in w._sending_transfers
 
 
 # ----------------------------------------------------------------- #

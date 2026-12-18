@@ -16,6 +16,7 @@ logger = init_logger(__name__)
 NixlWrapper: Any
 nixl_agent_config: Any
 nixl_thread_sync_t: Any
+nixlBackendError: Any
 nixlRemoteDisconnectError: Any
 nixlXferTelemetry: Any
 
@@ -45,7 +46,7 @@ def _get_nixl_package_name() -> str:
 
 def _get_nixl_module_name(name: str) -> str:
     package_name = _get_nixl_package_name()
-    if name in ("nixlXferTelemetry", "nixlRemoteDisconnectError"):
+    if name in ("nixlXferTelemetry", "nixlBackendError", "nixlRemoteDisconnectError"):
         return f"{package_name}._bindings"
     return f"{package_name}._api"
 
@@ -55,6 +56,7 @@ def _load_nixl_attr(name: str) -> Any:
         "NixlWrapper": "nixl_agent",
         "nixl_agent_config": "nixl_agent_config",
         "nixl_thread_sync_t": "nixl_thread_sync_t",
+        "nixlBackendError": "nixlBackendError",
         "nixlRemoteDisconnectError": "nixlRemoteDisconnectError",
         "nixlXferTelemetry": "nixlXferTelemetry",
     }[name]
@@ -134,6 +136,7 @@ __all__ = [
     "NixlWrapper",
     "nixl_agent_config",
     "nixl_thread_sync_t",
+    "nixlBackendError",
     "nixlRemoteDisconnectError",
     "nixlXferTelemetry",
     "is_nixl_available",
