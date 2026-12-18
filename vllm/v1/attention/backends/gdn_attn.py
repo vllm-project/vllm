@@ -109,11 +109,13 @@ def flashinfer_gdn_prefill_takes_cp(
     a batch without checkpoint slots.
 
     It pays off only for a few long sequences: FlashInfer takes it with fewer
-    (sequence, head) tiles than SMs on every GPU. The metadata builder drops
-    slots, which force the other route, only when this holds.
+    (sequence, head) tiles than SMs on every GPU. Whether it runs depends on
+    what shares the step, so batch invariance skips it. The metadata builder
+    drops slots, which force the other route, only when this holds.
     """
     return (
-        num_prefill_tokens >= FLASHINFER_GDN_PREFILL_CP_MIN_TOKENS
+        not envs.VLLM_BATCH_INVARIANT
+        and num_prefill_tokens >= FLASHINFER_GDN_PREFILL_CP_MIN_TOKENS
         and num_prefills * num_heads < current_platform.num_compute_units(device.index)
     )
 
