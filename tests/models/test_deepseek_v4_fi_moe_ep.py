@@ -172,7 +172,6 @@ def _megakernel_moe(moe_backend: str, **overrides) -> SimpleNamespace:
         skip_final_all_reduce=False,
         in_dtype=torch.bfloat16,
         has_bias=False,
-        apply_router_weight_on_input=False,
         swiglu_alpha=None,
         swiglu_beta=None,
         qat_activation_key=None,

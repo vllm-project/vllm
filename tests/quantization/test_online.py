@@ -4641,8 +4641,8 @@ def test_online_int4_moe_matches_reference(
 ) -> None:
     """`int4_per_group_32` MoE from block-FP8, MXFP4 (Kimi-K3) and bf16
     checkpoints, on the backend the oracle selects, against a float32 MoE over
-    the same int4 weights. With `llama4_routing`, top-1 with the router weight
-    applied to the input, which AITER's a16wi4 kernels cannot do."""
+    the same int4 weights. `llama4_routing` is top-1 with the router weight
+    applied to the input."""
     set_aiter_moe(aiter)
     _, scale_name, (num_experts, hidden, inter, top_k) = _INT4_MOE_SOURCES[source]
     if llama4_routing:
@@ -4663,7 +4663,7 @@ def test_online_int4_moe_matches_reference(
         )
     method = runner._quant_method
     assert type(method) is Int4PerGroup32OnlineMoEMethod
-    if aiter and _AITER_GFX942 and not llama4_routing:
+    if aiter and _AITER_GFX942:
         expected_backend = WNA16MoEBackend.AITER
     elif activation == "silu":
         expected_backend = WNA16MoEBackend.TRITON

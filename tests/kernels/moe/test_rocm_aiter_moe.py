@@ -1171,42 +1171,48 @@ def test_aiter_int4_experts_situ_fails_closed(
     assert supports(MoEActivation.SITU) is supported
 
 
-def test_aiter_int4_experts_reject_router_weight_on_input():
-    """The a16wi4 kernels drop doweight_stage1 and scale the output by an
-    uninitialized buffer, so the experts raise before calling AITER."""
+@pytest.mark.parametrize("experts_name", ["AiterInt4Experts", "AiterFp8BlockExperts"])
+def test_aiter_experts_unit_weights_for_router_weight_on_input(experts_name: str):
+    """Kernels that ignore doweight_stage1 get unit weights, since prepare()
+    already weighted the input."""
     from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import (
+        fp8_w8a8_moe_quant_config,
         int4_w4a16_moe_quant_config,
     )
     from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
 
     num_experts, hidden_dim, intermediate_dim, num_tokens = 4, 256, 128, 8
-    experts = rocm_aiter_moe.AiterInt4Experts(
+    quant_config = (
+        int4_w4a16_moe_quant_config(
+            w1_scale=torch.empty(0), w2_scale=torch.empty(0), block_shape=[0, 32]
+        )
+        if experts_name == "AiterInt4Experts"
+        else fp8_w8a8_moe_quant_config(
+            w1_scale=torch.empty(0), w2_scale=torch.empty(0), block_shape=[128, 128]
+        )
+    )
+    experts = getattr(rocm_aiter_moe, experts_name)(
         make_dummy_moe_config(
             num_experts=num_experts,
             hidden_dim=hidden_dim,
             intermediate_size=intermediate_dim,
         ),
-        int4_w4a16_moe_quant_config(
-            w1_scale=torch.empty(0),
-            w2_scale=torch.empty(0),
-            block_shape=[0, 32],
-        ),
+        quant_config,
     )
     hidden_states = torch.zeros(num_tokens, hidden_dim, dtype=torch.bfloat16)
     workspace = torch.empty(0)
-    with (
-        mock.patch.object(rocm_aiter_ops, "fused_moe") as fused_moe,
-        pytest.raises(AssertionError, match="apply_router_weight_on_input"),
-    ):
+    with mock.patch.object(
+        rocm_aiter_ops, "fused_moe", return_value=hidden_states
+    ) as fused_moe:
         experts.apply(
             output=torch.empty_like(hidden_states),
             hidden_states=hidden_states,
             w1=torch.empty(0),
             w2=torch.empty(0),
-            topk_weights=torch.ones(num_tokens, 1),
+            topk_weights=torch.full((num_tokens, 1), 0.5),
             topk_ids=torch.zeros(num_tokens, 1, dtype=torch.int32),
             activation=MoEActivation.SILU,
             global_num_experts=num_experts,
@@ -1218,48 +1224,9 @@ def test_aiter_int4_experts_reject_router_weight_on_input():
             expert_tokens_meta=None,
             apply_router_weight_on_input=True,
         )
-    fused_moe.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("experts_name", "weight_key", "activation_key"),
-    [
-        ("AiterInt4Experts", "kInt4Static32", None),
-        ("AiterFp8BlockExperts", "kFp8Static128BlockSym", "kFp8Dynamic128Sym"),
-    ],
-)
-def test_aiter_experts_decline_router_weight_on_input(
-    monkeypatch: pytest.MonkeyPatch,
-    experts_name: str,
-    weight_key: str,
-    activation_key: str | None,
-):
-    """Experts that cannot apply the router weight to the input (Llama-4) must
-    be rejected by the oracle, so it falls back instead of asserting."""
-    from tests.kernels.moe.utils import make_dummy_moe_config
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.fused_moe import modular_kernel as mk
-    from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
-    from vllm.model_executor.layers.quantization.utils import quant_utils
-
-    _fake_rocm_arch(monkeypatch, "gfx942")
-    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
-    monkeypatch.setattr(rocm_aiter_ops, "_FMOE_ENABLED", True)
-    experts = getattr(rocm_aiter_moe, experts_name)
-    keys = [
-        getattr(quant_utils, k) if k else None for k in (weight_key, activation_key)
-    ]
-    moe_config = make_dummy_moe_config(num_experts=16, hidden_dim=5120)
-
-    def is_supported() -> tuple[bool, str | None]:
-        return experts.is_supported_config(
-            experts, moe_config, *keys, mk.FusedMoEActivationFormat.Standard
-        )
-
-    assert is_supported() == (True, None)
-    moe_config.apply_router_weight_on_input = True
-    reason = "kernel does not support apply_router_weight_on_input"
-    assert is_supported() == (False, reason)
+    args, kwargs = fused_moe.call_args
+    assert kwargs["doweight_stage1"] is False
+    torch.testing.assert_close(args[3], torch.ones(num_tokens, 1))
 
 
 @pytest.mark.parametrize(

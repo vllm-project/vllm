@@ -761,11 +761,6 @@ class FusedMoEExperts(ABC):
             return False, _make_reason("LoRA")
         elif moe_config.has_bias and not cls._supports_expert_bias():
             return False, _make_reason("expert bias")
-        elif (
-            moe_config.apply_router_weight_on_input
-            and not cls._supports_router_weight_on_input()
-        ):
-            return False, _make_reason("apply_router_weight_on_input")
         elif reason := check_activation_quant_fallback(
             cls.__name__, activation_key, executed_key
         ):
@@ -888,11 +883,6 @@ class FusedMoEExperts(ABC):
     def _supports_expert_bias() -> bool:
         """Whether the kernel applies the experts' w13/w2 biases."""
         return False
-
-    @staticmethod
-    def _supports_router_weight_on_input() -> bool:
-        """Whether the kernel applies the router weights to the input."""
-        return True
 
     @staticmethod
     def _supports_batch_invariance() -> bool:
