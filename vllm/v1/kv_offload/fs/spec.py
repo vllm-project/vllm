@@ -9,6 +9,7 @@ from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    KVCacheAccess,
     OffloadingManager,
     OffloadingParent,
     OffloadingSpec,
@@ -35,6 +36,11 @@ class FSOffloadingSpec(OffloadingSpec):
             | FSWorkerFactory.extra_config_keys
             | worker_cls.extra_config_keys
         )
+
+    @classmethod
+    @override
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        return FSWorkerFactory.kv_cache_access(extra_config)
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
