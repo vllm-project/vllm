@@ -136,12 +136,15 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 
 def _decode_add_request(
     decoder: MsgpackDecoder, data_frames: Sequence[bytestr]
-) -> EngineCoreRequest | None:
+) -> EngineCoreRequest | RequestError:
     try:
         return decoder.decode(data_frames)
-    except Exception:
-        logger.exception("Failed to deserialize ADD request.")
-        return None
+    except Exception as e:
+        message = "Failed to deserialize ADD request."
+        logger.exception(message)
+        if isinstance(e, msgspec.ValidationError):
+            return RequestError(code="validation_error", message=str(e))
+        return RequestError(code="internal_error", message=message)
 
 
 def _recover_add_request_metadata(
@@ -2437,8 +2440,8 @@ class EngineCoreProc(EngineCore):
                     request: Any
                     if request_type == EngineCoreRequestType.ADD:
                         req = _decode_add_request(add_request_decoder, data_frames)
-                        if req is None:
-                            self._handle_add_decode_error(data_frames)
+                        if isinstance(req, RequestError):
+                            self._handle_add_decode_error(data_frames, req)
                             continue
                         try:
                             request = self.preprocess_add_request(req)
@@ -2604,20 +2607,16 @@ class EngineCoreProc(EngineCore):
         )
         self._send_error_outputs_to_client([request.request_id], request.client_index)
 
-    def _handle_add_decode_error(self, data_frames: Sequence[bytestr]) -> None:
-        """Return an error for an ADD request whose typed payload is invalid."""
+    def _handle_add_decode_error(
+        self, data_frames: Sequence[bytestr], error: RequestError
+    ) -> None:
+        """Report a decode failure when the request can still be identified."""
         if metadata := _recover_add_request_metadata(
             data_frames, len(self.addresses.outputs)
         ):
             request_id, client_index = metadata
             self._send_finish_outputs_to_client(
-                [request_id],
-                client_index,
-                FinishReason.ERROR,
-                RequestError(
-                    code="validation_error",
-                    message="Failed to deserialize ADD request.",
-                ),
+                [request_id], client_index, FinishReason.ERROR, error
             )
 
     def _handle_request_validation_error(
