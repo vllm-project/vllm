@@ -291,10 +291,11 @@ class ActiveKVConnector(KVConnector):
             self.kv_connector.wait_for_save()
         transfer_results = self.kv_connector.get_transfer_results(finished_req_ids)
         output = self._build_transfer_output(transfer_results)
-        if not defer_finalize:
-            output.kv_connector_worker_meta = (
-                self.kv_connector.build_connector_worker_meta()
-            )
+        # Keep the metadata on the results it describes: with polling, they
+        # may be held for an earlier pending output to take.
+        output.kv_connector_worker_meta = (
+            self.kv_connector.build_connector_worker_meta()
+        )
         kv_checksums = self._checksum(transfer_results, finished_req_ids, output)
         if self._polls:
             self._hold_transfer_results(output, kv_checksums)
@@ -324,9 +325,12 @@ class ActiveKVConnector(KVConnector):
             # wait_for_save() can complete work (e.g. a store job that a
             # non-writer rank acknowledges) whose worker metadata belongs to
             # this step's output.
-            output.kv_connector_worker_meta = (
-                self.kv_connector.build_connector_worker_meta()
-            )
+            meta = self.kv_connector.build_connector_worker_meta()
+            if meta is not None:
+                existing = output.kv_connector_worker_meta
+                output.kv_connector_worker_meta = (
+                    meta if existing is None else existing.aggregate(meta)
+                )
         self.kv_connector.clear_connector_metadata()
 
     def _checksum(
