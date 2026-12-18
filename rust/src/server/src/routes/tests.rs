@@ -14268,6 +14268,15 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
         .expect("create shm cache"),
     );
     cache.set_n_readers(1);
+    let metrics = vllm_metrics::Metrics::new();
+    cache.set_metrics(metrics.mm_cache.resolve("model", 0));
+    let logged_hit_rate = || {
+        let recent = metrics.mm_cache.recent.get_or_create_owned(&vllm_metrics::EngineLabels {
+            model_name: "model".to_string(),
+            engine: 0,
+        });
+        vllm_metrics::CachingMetrics::hit_rate_percent([&recent])
+    };
     let item: MmKwargsItem = [(
         "image_grid_thw".to_string(),
         MmFieldElem {
@@ -14303,6 +14312,8 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
         "item should be stored in shm"
     );
     assert!(cache.is_cached("mm-hash-0"));
+    cache.pins().record_lookups(2, 1);
+    assert_eq!(logged_hit_rate(), Some(50.0));
 
     let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
         default_ready_response(),
@@ -14350,6 +14361,7 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert!(!cache.is_cached("mm-hash-0"), "shm cache should be cleared");
     assert!(cached_replacement.upgrade().is_none());
+    assert_eq!(logged_hit_rate(), None);
     engine_task.await.expect("mock engine task");
 }
 

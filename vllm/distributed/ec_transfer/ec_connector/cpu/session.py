@@ -131,11 +131,15 @@ class ConsumerXfer:
     # transfer may still write into this xfer's blocks until it finishes.
     _released_handle: Any | None = field(default=None, init=False)
 
+    def matches_block_count(self, ack: XferAck) -> bool:
+        indices = ack.src_block_indices
+        return isinstance(indices, list) and len(indices) == len(self.block_indices)
+
     def handle_ack(
         self, ack: XferAck, agent_name: str, now: float | None = None
     ) -> bool:
         """Issue the NIXL READ on an OK XferAck. Returns False on any NACK."""
-        if ack.status != XferStatus.OK:
+        if ack.status != XferStatus.OK or not self.matches_block_count(ack):
             return False
         # notif_msg encodes session_id, per-attempt request_id, and mm_hash so
         # the producer settles only the exact grant that authorized this READ.
@@ -148,6 +152,7 @@ class ConsumerXfer:
             ack.src_block_indices,
             notif_msg=notif_msg,
             deadline=self.lease_deadline,
+            peer_addr=self.addr,
         )
         if handle is None:
             return False
@@ -194,6 +199,9 @@ class ConsumerXfer:
             handle = self.transfer_handle
             self.data.release_xfer_handle(handle)
             self.transfer_handle = None
+            if self.data.xfer_in_flight(handle):
+                self.quarantine_released(handle)
+                return XferState.QUARANTINED
             # Re-check the monotonic clock after observing DONE so a slow
             # check_xfer_state() call cannot cross the producer pin lease.
             if max(now, time.monotonic()) >= self.lease_deadline:
@@ -740,6 +748,17 @@ class ConsumerSession:
             )
             del self._xfers[ack.mm_hash]
             self._retryable.add(ack.mm_hash)
+            return
+
+        if not xfer.matches_block_count(ack):
+            logger.warning("EC consumer: block count mismatch mm_hash=%s", ack.mm_hash)
+            del self._xfers[ack.mm_hash]
+            self._tombstoned.add(ack.mm_hash)
+            return
+
+        if not self._data.can_submit_read(self._addr):
+            del self._xfers[ack.mm_hash]
+            self._tombstoned.add(ack.mm_hash)
             return
 
         try:
