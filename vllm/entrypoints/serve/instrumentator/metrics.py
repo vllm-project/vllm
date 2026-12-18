@@ -72,7 +72,9 @@ def attach_router(app: FastAPI):
             "/server_info",
         ],
         registry=registry,
-    ).add().instrument(app).expose(app, response_class=PrometheusResponse)
+    ).add().instrument(app).expose(
+        app, should_gzip=True, response_class=PrometheusResponse
+    )
 
     # Add prometheus asgi middleware to route /metrics requests
     metrics_route = Mount("/metrics", make_asgi_app(registry=registry))

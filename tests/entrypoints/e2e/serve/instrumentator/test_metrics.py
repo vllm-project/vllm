@@ -1,19 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import gzip
 import time
+import urllib.request
 from http import HTTPStatus
 
 import openai
 import pytest
 import pytest_asyncio
 import requests
+from fastapi import FastAPI
 from prometheus_client.parser import text_string_to_metric_families
 from transformers import AutoTokenizer
 
 from tests.conftest import LocalAssetServer
 from tests.utils import RemoteOpenAIServer
 from vllm import version
+from vllm.entrypoints.serve.instrumentator.metrics import attach_router
 
 MODELS = {
     "text": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
@@ -73,6 +77,87 @@ def server(model_key, default_server_args, request):
 async def client(server):
     async with server.get_async_client() as cl:
         yield cl
+
+
+def test_metrics_gzip(server):
+    """Prometheus scrapes with `Accept-Encoding: gzip`."""
+    request = urllib.request.Request(
+        server.url_for("metrics"), headers={"Accept-Encoding": "gzip"}
+    )
+    # urllib leaves the body compressed, unlike requests.
+    with urllib.request.urlopen(request) as response:
+        assert response.status == HTTPStatus.OK
+        assert response.headers.get("Content-Encoding") == "gzip"
+        body = response.read()
+
+    text = gzip.decompress(body).decode()
+    assert "# HELP vllm:" in text
+
+
+async def _asgi_get(app, path: str, accept_encoding: str | None):
+    headers = []
+    if accept_encoding is not None:
+        headers.append((b"accept-encoding", accept_encoding.encode()))
+    messages = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    await app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "root_path": "",
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 1234),
+            "server": ("testserver", 80),
+        },
+        receive,
+        send,
+    )
+
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    body = b"".join(
+        m.get("body", b"") for m in messages if m["type"] == "http.response.body"
+    )
+    return start, body
+
+
+def _content_encodings(start) -> list[bytes]:
+    return [v for name, v in start["headers"] if name.lower() == b"content-encoding"]
+
+
+@pytest.mark.asyncio
+async def test_metrics_gzip_single_layer():
+    app = FastAPI()
+    attach_router(app)
+
+    for path in ("/metrics", "/metrics/"):
+        start, body = await _asgi_get(app, path, "gzip")
+        assert start["status"] == HTTPStatus.OK
+        assert _content_encodings(start) == [b"gzip"], path
+        text = gzip.decompress(body)
+        assert not text.startswith(b"\x1f\x8b"), path
+
+
+@pytest.mark.asyncio
+async def test_metrics_identity_without_accept_encoding():
+    app = FastAPI()
+    attach_router(app)
+
+    start, body = await _asgi_get(app, "/metrics", None)
+    assert start["status"] == HTTPStatus.OK
+    assert _content_encodings(start) == []
+    assert not body.startswith(b"\x1f\x8b")
 
 
 _PROMPT = "Hello my name is Robert and I love magic"
