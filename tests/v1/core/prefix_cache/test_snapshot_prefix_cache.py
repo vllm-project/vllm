@@ -58,7 +58,12 @@ from vllm.v1.core.snapshot_prefix_cache import (
     SnapshotNode,
     _holders,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    PrefixLookupGroup,
+    prefix_lookup_groups,
+)
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -124,6 +129,26 @@ def _dflash_group() -> KVCacheGroup:
             num_speculative_tokens=3,
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("group", "hit", "length", "expected"),
+    [
+        (_fa_group(), 64, 80, (0, 4)),
+        (_mamba_group(block_size=32), 48, 80, (1, 2)),
+        (_swa_group(window=33), 64, 80, (2, 4)),
+        (_swa_group(window=1), 64, 80, (4, 4)),
+        (_swa_group(window=33, extra_retained_tokens=1), 64, 80, (1, 4)),
+        (_chunked_group(), 64, 80, (4, 4)),
+        (_chunked_group(), 80, 96, (4, 5)),
+        (_dflash_group(), 64, 80, (2, 4)),
+        (_dflash_group(), 64, 103, (4, 4)),
+        (_dflash_group(), 56, 100, (4, 4)),
+    ],
+)
+def test_required_context_block_range(group, hit, length, expected):
+    (lookup,) = prefix_lookup_groups([group])
+    assert lookup.get_required_context_block_range(hit, length) == expected
 
 
 def _sparse_swa_group() -> KVCacheGroup:
@@ -2583,7 +2608,16 @@ def test_cache_runs_on_a_two_class_pool():
     snapshots, and the pool evicts the snapshots holding the class it is
     short of."""
     pool = _TwoClassPool(num_kv=2, num_states=2, hash_block_size=BS)
-    cache = SnapshotCache(pool, (BS, BS), [0], [1], granularity=BS)
+    group = PrefixLookupGroup(_mamba_group().manager_config, BS, [1])
+    cache = SnapshotCache(
+        pool,
+        (BS, BS),
+        [0],
+        {1: group},
+        granularity=BS,
+        pending_group_ids=[1],
+        tail_groups={},
+    )
     pool.cache = cache
     request = _request(list(range(48)))
     keys = [
