@@ -6,6 +6,7 @@ Requires nixl_ep FT hardware; gated behind `has_nixl_ep()`.
 """
 
 import contextlib
+import json
 import os
 import threading
 import time
@@ -45,12 +46,15 @@ SCALE_DOWN_DEADLINE_S = 20
 # Patches ``gpu.dp_utils.sync_cudagraph_and_dp_padding`` (or, with
 # ``target=async_eplb``, the async EPLB worker between two layer transfers, or
 # with ``target=async_eplb_apply``, the apply of a layer on the main thread) to
-# raise on ``rank`` once armed (via /collective_rpc). Gated on
+# raise on ``rank`` once armed (via /collective_rpc). With ``hold=<path>``, the
+# engine core of ``rank`` creates that file when its dummy batch fails, and
+# reports the fault only once a request is queued. Gated on
 # VLLM_FT_TEST_INJECT_FAULT.
 _FAULT_INJECT_SITECUSTOMIZE = """\
 import builtins
 import os
 import sys
+import time
 
 _SPEC = os.environ.get("VLLM_FT_TEST_INJECT_FAULT")
 _MODULE = "vllm.v1.worker.gpu.dp_utils"
@@ -58,15 +62,38 @@ _ATTR = "sync_cudagraph_and_dp_padding"
 _WORKER_MODULE = "vllm.v1.worker.gpu_worker"
 _EPLB_MODULE = "vllm.distributed.eplb.async_worker"
 _EPLB_STATE_MODULE = "vllm.distributed.eplb.eplb_state"
+_CORE_MODULE = "vllm.v1.engine.core"
 
 if _SPEC:
     _f = dict(kv.split("=", 1) for kv in _SPEC.split(","))
     _RANK = int(_f["rank"])
     _ARMED = [False]
     _TARGET = _f.get("target", "dp_sync")
+    _HOLD = _f.get("hold")
 
     def _arm():
         _ARMED[0] = True
+
+    def _patch_core(m):
+        _orig_dummy = m.EngineCoreProc.execute_dummy_batch
+
+        def _held_dummy(self):
+            try:
+                return _orig_dummy(self)
+            except Exception:
+                if getattr(self, "dp_rank", None) == _RANK:
+                    open(_HOLD, "w").close()
+                    q = self.input_queue
+                    deadline = time.monotonic() + 60
+                    while time.monotonic() < deadline:
+                        with q.mutex:
+                            types = [t for t, _ in q.queue]
+                        if m.EngineCoreRequestType.ADD in types:
+                            break
+                        time.sleep(0.01)
+                raise
+
+        m.EngineCoreProc.execute_dummy_batch = _held_dummy
 
     def _patch(m):
         import inspect
@@ -144,6 +171,15 @@ if _SPEC:
         ):
             s._ft_patched = True
             _patch_eplb_apply(s)
+        c = sys.modules.get(_CORE_MODULE)
+        if (
+            _HOLD
+            and c is not None
+            and hasattr(c, "EngineCoreProc")
+            and not getattr(c, "_ft_patched", False)
+        ):
+            c._ft_patched = True
+            _patch_core(c)
         # Expose arming to /collective_rpc via a Worker method.
         w = sys.modules.get(_WORKER_MODULE)
         if (
@@ -160,7 +196,7 @@ if _SPEC:
 
 
 def _install_fault_injection(
-    monkeypatch, tmp_path, rank: int, target: str = "dp_sync"
+    monkeypatch, tmp_path, rank: int, target: str = "dp_sync", hold=None
 ) -> None:
     """Install a sitecustomize that raises on `rank` once armed.
 
@@ -175,7 +211,8 @@ def _install_fault_injection(
         "PYTHONPATH",
         str(site_dir) + (os.pathsep + existing if existing else ""),
     )
-    monkeypatch.setenv("VLLM_FT_TEST_INJECT_FAULT", f"rank={rank},target={target}")
+    spec = f"rank={rank},target={target}" + (f",hold={hold}" if hold else "")
+    monkeypatch.setenv("VLLM_FT_TEST_INJECT_FAULT", spec)
     monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "1")
 
 
@@ -629,6 +666,55 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
             f"(diff: {recovered_accuracy - initial_accuracy:+.3f})\n"
             f"  Tolerance:   {ACCURACY_TOL:.3f}"
         )
+
+
+@pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
+@multi_gpu_test(num_gpus=2)
+def test_retry_reenables_kv_connector_after_dummy_batch_fault(monkeypatch, tmp_path):
+    """A dummy batch disables the KV connector until it ends, so a fault in it
+    leaves the connector disabled. After retry, the rank must save KV again.
+    """
+    held = tmp_path / "held"
+    _install_fault_injection(monkeypatch, tmp_path, rank=1, hold=held)
+    kv_dir = tmp_path / "kv"
+    kv_dir.mkdir()
+    kv_transfer_config = json.dumps(
+        {
+            "kv_connector": "ExampleConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"shared_storage_path": str(kv_dir)},
+        }
+    )
+    with _ft_manager(["--kv-transfer-config", kv_transfer_config]) as servers:
+        servers_by_rank = _servers_by_rank(servers, 2)
+        engines = list(servers_by_rank.values())
+        _assert_serving_and_healthy(engines)
+        saved = set(kv_dir.iterdir())
+        _arm_ft_injection(engines)
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            # Only rank 0 serves, so the fault hits rank 1 in a dummy batch.
+            with _driving(servers_by_rank[0]):
+                deadline = time.time() + FAULT_DETECTION_DEADLINE_S
+                while not held.exists():
+                    assert time.time() < deadline, "rank 1 did not fault"
+                    time.sleep(0.1)
+                # Rank 1 reports the fault once this request is queued, so the
+                # request runs first after retry: a dummy batch first would
+                # re-enable the connector itself.
+                served = ex.submit(
+                    servers_by_rank[1].get_client().completions.create,
+                    model=MODEL_NAME,
+                    prompt="The quick brown fox jumps over the lazy dog. " * 50,
+                    max_tokens=1,
+                    timeout=120.0,
+                )
+                faulted = _wait_for_engines(engines, "status", {"unhealthy"})
+                assert all(faulted), faulted
+            round_id = str(uuid.uuid4())
+            for server in engines:
+                _apply_ft(server, "retry", request_id=round_id)
+            served.result()
+        assert set(kv_dir.iterdir()) - saved, "rank 1 saved no KV after retry"
 
 
 @pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")

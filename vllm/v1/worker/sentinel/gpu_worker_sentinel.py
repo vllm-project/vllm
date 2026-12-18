@@ -367,5 +367,7 @@ class WorkerSentinel:
     def _clean_worker_state(self):
         model_runner = self.worker.model_runner
         model_runner.execute_model_state = None
+        # A fault in a dummy run skips the connector re-enable at its end.
+        model_runner.kv_connector.set_disabled(False)
         for req_id in list(model_runner.req_states.req_id_to_index):
             model_runner._remove_request(req_id)
