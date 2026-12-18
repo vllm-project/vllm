@@ -915,51 +915,16 @@ class MaskedConvSequential(nn.Sequential):
         lengths: torch.Tensor,
         lengths_cpu: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        x = x.unsqueeze(1)  # (batch, 1, time, features)
-        if lengths_cpu is not None:
-            return self._forward_host_lengths(x, lengths, lengths_cpu)
-        current_lengths = lengths.clone().float()
-        mask = self._create_mask(x, current_lengths.long())
-
-        # Process through each layer with mask propagation
-        for layer in self:
-            # Apply current mask before layer
-            x = self.apply_channel_mask(x, mask)
-
-            # Apply layer
-            x = layer(x)
-
-            # Update lengths for stride operations with proper padding
-            if hasattr(layer, "stride") and layer.stride != (1, 1):
-                if hasattr(layer, "_left_padding"):
-                    padding = (
-                        layer._left_padding,
-                        layer._right_padding,
-                    )  # CausalConv2D
-                else:
-                    padding = layer.padding
-                current_lengths = self.calculate_conv_output_size(
-                    current_lengths, layer.kernel_size[0], layer.stride[0], padding
-                )
-                mask = self._create_mask(x, current_lengths.long())
-
-        # Final masking
-        x = self.apply_channel_mask(x, mask)
-        return x, current_lengths.long()
-
-    def _forward_host_lengths(
-        self, x: torch.Tensor, lengths: torch.Tensor, lengths_cpu: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`forward` with host-side lengths: the same output, cheaper.
-
-        The layers run channels-last, where the padded frames of a clip are
+        """The layers run channels-last, where the padded frames of a clip are
         one contiguous block, zeroed in place instead of multiplied by a mask.
         Only layers that mix frames (time kernel > 1) need zeros at the
         padding; activations and 1x1 convolutions leave the valid frames as
         they are, so they are not masked before. The output is masked once.
+        Without `lengths_cpu` (CUDA graphs), the padding is zeroed by a mask
+        built from the device lengths.
         """
-        x = x.contiguous(memory_format=torch.channels_last)
-        current_lengths = lengths_cpu.clone().float()
+        x = x.unsqueeze(1).contiguous(memory_format=torch.channels_last)
+        current_lengths = (lengths if lengths_cpu is None else lengths_cpu).float()
         for layer in self:
             if isinstance(layer, nn.Conv2d):
                 if layer.kernel_size[0] > 1:
@@ -1013,11 +978,15 @@ class MaskedConvSequential(nn.Sequential):
         return layer(x)
 
     @staticmethod
-    def _zero_padding(x: torch.Tensor, lengths_cpu: torch.Tensor) -> None:
+    def _zero_padding(x: torch.Tensor, lengths: torch.Tensor) -> None:
         """Zero the frames of `x` (batch, C, time, F) past each clip's
-        host-side length."""
+        length, by a mask if the lengths are on the device (no host sync)."""
         time = x.shape[2]
-        for i, length in enumerate(lengths_cpu.long().tolist()):
+        if not lengths.is_cpu:
+            pad = torch.arange(time, device=x.device) >= lengths.unsqueeze(1)
+            x.masked_fill_(pad[:, None, :, None], 0.0)
+            return
+        for i, length in enumerate(lengths.long().tolist()):
             if length < time:
                 x[i, :, max(length, 0) :].zero_()
 
@@ -1035,28 +1004,6 @@ class MaskedConvSequential(nn.Sequential):
                     current_lengths, layer.kernel_size[0], layer.stride[0], padding
                 )
         return current_lengths.long()
-
-    def _create_mask(self, tensor: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-        """Create broadcastable mask from per-sample lengths.
-
-        Returns a (B, 1, T, 1) mask that broadcasts over channels and
-        features without materializing a full (B, C, T, F) tensor.
-        """
-        batch_size, channels, time, features = tensor.shape
-        time_mask = torch.arange(time, device=tensor.device).expand(
-            batch_size, time
-        ) < lengths.unsqueeze(1)
-        return time_mask.to(tensor.dtype).unsqueeze(1).unsqueeze(-1)
-
-    def apply_channel_mask(
-        self, tensor: torch.Tensor, mask: torch.Tensor
-    ) -> torch.Tensor:
-        """Apply mask in-place via broadcasting.
-
-        tensor: (B, C, T, F),  mask: (B, 1, T, 1)
-        """
-        tensor.mul_(mask)
-        return tensor
 
     def calculate_conv_output_size(
         self,
