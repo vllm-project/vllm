@@ -306,7 +306,7 @@ else:
     raise AssertionError("configured stop-string limit was not enforced")
 """
 
-    subprocess.run([sys.executable, "-c", code], check=True, env=env)
+    subprocess.run([sys.executable, "-P", "-c", code], check=True, env=env)
 
 
 # --- Stop token ids: duplicates are deduplicated in order ------------------
