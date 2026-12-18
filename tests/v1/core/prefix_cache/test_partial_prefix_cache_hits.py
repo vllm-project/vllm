@@ -658,6 +658,44 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
     assert num_computed == 112
 
 
+def test_detached_sub_block_checkpoint_outlives_earlier_table_state():
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=16,
+        full_block_size=16,
+        mamba_block_size=32,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=16,
+    )
+    manager.coordinator.retention_interval = None
+    request = make_request("producer", list(range(120)), 16, sha256)
+    pool = manager.block_pool
+
+    for end in (96, 120):
+        manager.new_step_starts()
+        assert (
+            manager.allocate_slots(request, end - request.num_computed_tokens)
+            is not None
+        )
+        checkpoints, step_retained = manager.take_mamba_prefill_checkpoints()
+        pool.free_blocks(step_retained)
+        request.num_computed_tokens = end
+
+    table = manager.get_blocks(request.request_id).blocks[1]
+    earlier = table[2]
+    offset, checkpoint_id = checkpoints[1][request.request_id]
+    later = pool.blocks[checkpoint_id]
+    assert offset == 16
+    assert earlier.block_hash_num_tokens == 96
+    assert later.block_hash_num_tokens == 112
+    assert later not in table
+
+    manager.free(request)
+
+    queue = pool.free_block_queue.get_all_free_blocks()
+    assert queue.index(earlier) < queue.index(later)
+
+
 def _resume_mid_block(retention_interval, prompt_len):
     """A 100-token prompt caches state@96, mid Mamba block 1 (block 64); a
     request extending it to `prompt_len` hits there."""

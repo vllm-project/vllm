@@ -2861,16 +2861,24 @@ class MambaManager(SingleTypeKVCacheManager):
         blocks = super().pop_blocks_for_free(request_id)
         if not self.prefix_caching:
             return blocks
-        # (table index, block); a block's state covers its index's tokens. The
-        # base class drops the leading null slots, so offset the indices back
-        # to absolute table positions, in which the retained one is given.
+        # (token position of the block's state, block). A cached block records
+        # its exact position in its hash; an unhashed table block holds the
+        # state at the end of its slot. The base class drops the leading null
+        # slots, so offset the slots back to absolute table positions.
         num_trimmed = num_table_slots - len(blocks)
-        entries = [(num_trimmed + i, block) for i, block in enumerate(blocks)]
+        entries = [
+            (
+                block.block_hash_num_tokens or (num_trimmed + i + 1) * self.block_size,
+                block,
+            )
+            for i, block in enumerate(blocks)
+        ]
         if retained is not None:
             # The retained checkpoint's extra reference goes back with the
-            # request's blocks, under the same fence, at the position of its
-            # state, in the table (next to its slot) or detached.
-            entries.append((retained[0] // self.block_size - 1, retained[1]))
+            # request's blocks, under the same fence, at the token position of
+            # its state, in the table (next to its slot) or detached, possibly
+            # inside a block.
+            entries.append(retained)
         # Unlike attention blocks, Mamba states are self-contained: a later
         # state is reusable without the earlier ones. Return them latest first,
         # so that the caller's reverse-order free evicts earlier states first
