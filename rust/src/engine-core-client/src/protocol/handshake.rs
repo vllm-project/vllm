@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
-pub use crate::prompt_block_hasher::PrefixHashConfig;
 use serde::{Deserialize, Serialize};
 
+pub use crate::prompt_block_hasher::PrefixHashConfig;
 use crate::protocol::dtype::ModelDtype;
 use crate::protocol::task::{EngineTask, PoolingTask};
 

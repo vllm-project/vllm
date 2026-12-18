@@ -3,13 +3,13 @@
 
 use std::collections::HashMap;
 
-use crate::prompt_block_hasher::{PrefixHashConfig, PromptBlockHasher};
-use crate::protocol::request::BlockHash;
 use serde::Deserialize;
 
-use crate::prompt_block_hasher::{SHA256_CBOR_NONE_HASH, SHA256_NONE_HASH};
+use crate::prompt_block_hasher::{
+    PrefixHashConfig, PromptBlockHasher, SHA256_CBOR_NONE_HASH, SHA256_NONE_HASH,
+};
 use crate::protocol::lora::LoraRequest;
-use crate::protocol::request::EngineCoreRequest;
+use crate::protocol::request::{BlockHash, EngineCoreRequest};
 
 fn hasher(hash_algo: &str, block_size: u64, lookahead: u64) -> PromptBlockHasher {
     let none_hash = match hash_algo {

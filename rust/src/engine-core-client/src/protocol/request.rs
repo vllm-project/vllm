@@ -3,13 +3,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::prompt_block_hasher::{HashRequest, LoraKey};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_default::DefaultFromSerde;
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 use serde_with::serde_as;
 
+use crate::prompt_block_hasher::{HashRequest, LoraKey};
 use crate::protocol::kv_hints::KvHintsEnvelope;
 use crate::protocol::multimodal::MmFeatures;
 use crate::protocol::pooling::EngineCorePoolingParams;

@@ -6,7 +6,6 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::prompt_block_hasher::PromptBlockHasher;
 use futures::future::join_all;
 use itertools::Itertools;
 use serde::Serialize;

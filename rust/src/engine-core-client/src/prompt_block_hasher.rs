@@ -17,9 +17,10 @@
 
 use std::borrow::Cow;
 
-use crate::protocol::request::BlockHash;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::protocol::request::BlockHash;
 
 /// What the frontend needs to compute prompt block hashes itself, reported
 /// only when the engine hashes request blocks.
