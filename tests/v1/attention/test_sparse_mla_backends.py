@@ -133,6 +133,7 @@ from vllm.v1.hisparse import runtime as hisparse_runtime
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
+    HiSparseForwardState,
     HiSparseRuntime,
     HiSparseSlotInvalidator,
     ResolvedHiSparseConfig,
@@ -2110,6 +2111,11 @@ class _StubHiSparseCacheHandle(HiSparseCacheHandle):
     """
 
     def __init__(self, **attrs: Any) -> None:
+        forward = {
+            name: attrs.pop(name)
+            for name in HiSparseForwardState.__dataclass_fields__.keys() & attrs.keys()
+        }
+        self._forwards = {None: HiSparseForwardState(**forward)}
         for name, value in attrs.items():
             setattr(self, name, value)
 
@@ -3453,6 +3459,75 @@ def test_hisparse_speculative_rows_resolve_host_misses_consistently(
 
 
 @requires_hisparse_ops
+def test_hisparse_microbatches_resolve_their_own_requests(monkeypatch):
+    """Each DBO microbatch numbers its requests from zero over tables and swap
+    rows the whole step shares.
+
+    The second microbatch read the first one's block tables and request state,
+    and resolved into its swap rows, so both attended to the wrong KV.
+    """
+    import threading
+
+    from vllm.v1.worker import ubatching
+
+    device = torch.device(DEVICE_TYPE)
+    block_size, row_width, top_k = 64, 64, 2
+    kv_pool = torch.randn((3, block_size, row_width), dtype=torch.float32).pin_memory()
+    flat_pool = kv_pool.reshape(-1, row_width)
+    runtime = _make_hisparse_runtime(
+        top_k=top_k,
+        device_buffer_size=2 * top_k,
+        max_num_reqs=2,
+        row_width=row_width,
+        block_size=block_size,
+        max_swap_rows=2,
+    )
+    runtime.bind_host_cache(kv_pool)
+    cache = HiSparseCacheHandle(runtime)
+    cache.all_context_pages_on_device = False
+    block_table = torch.tensor([[1], [2]], dtype=torch.int32, device=device)
+    topk = torch.tensor([[3, 7]], dtype=torch.int32, device=device)
+    monkeypatch.setattr(
+        ubatching,
+        "_CURRENT_CONTEXTS",
+        [SimpleNamespace(id=i, token_offset=i, request_offset=i) for i in range(2)],
+    )
+
+    hot_indices = []
+    for ubatch_id in range(2):
+        monkeypatch.setitem(
+            ubatching._THREAD_ID_TO_CONTEXT, threading.get_ident(), ubatch_id
+        )
+        cache.prepare_group_for_batch(
+            SimpleNamespace(
+                num_actual_tokens=1,
+                num_decode_tokens=1,
+                num_reqs=1,
+                max_query_len=1,
+                req_id_per_token=torch.zeros(1, dtype=torch.int32, device=device),
+            )
+        )
+        result = cache.resolve_residency(
+            req_id_per_token=torch.zeros(1, dtype=torch.int32, device=device),
+            block_table=block_table,
+            logical_topk_indices=topk.clone(),
+            block_size=block_size,
+            num_valid_rows=_valid_rows(1),
+        )
+        assert isinstance(result, torch.Tensor)
+        hot_indices.append(result)
+    torch.accelerator.synchronize()
+
+    hot_rows = runtime.hot.attention_cache.reshape(-1, row_width)
+    for request, indices in enumerate(hot_indices):
+        host_rows = block_table[request, 0].item() * block_size + topk[0].cpu()
+        torch.testing.assert_close(
+            hot_rows[indices[0].to(torch.long)].cpu(),
+            flat_pool[host_rows.to(torch.long)],
+        )
+
+
+@requires_hisparse_ops
 def test_hisparse_speculative_rows_count_a_shared_load_once():
     """A host row two verification rows select loads once; the reuse is a hit."""
     device = torch.device(DEVICE_TYPE)
@@ -3965,8 +4040,9 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
         leader.prepare_group_for_batch(metadata)
         for cache in caches:
             assert cache.view is not None
-            assert cache.prefetch_decode_group and not cache.decode_batch
-            assert cache.host_mirror_required
+            assert cache.forward.prefetch_decode_group
+            assert not cache.forward.decode_batch
+            assert cache.forward.host_mirror_required
         assert leader.view is not None
         leader.view.cache[1, :query_len].copy_(current_rows[0])
         leader_result = leader.resolve_residency(
@@ -3976,9 +4052,10 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
             block_size=block_size,
             num_valid_rows=valid_rows,
         )
-        assert follower.runtime._swap_staged
+        assert follower.runtime._swap_staged[None]
         assert (
-            follower.runtime._layer_ready_event is not leader.runtime._layer_ready_event
+            follower.runtime._layer_ready_events[None]
+            is not leader.runtime._layer_ready_events[None]
         )
         # The follower produces its current KV after the leader starts prefetch.
         assert follower.view is not None
@@ -4012,13 +4089,13 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
         )
         torch.testing.assert_close(selected[physical[:, 2].to(torch.long)], current)
         assert torch.all(physical[:, 3] == -1)
-    assert not follower.runtime._swap_staged
+    assert not follower.runtime._swap_staged[None]
     metadata.num_decode_tokens = 2
     leader.prepare_group_for_batch(metadata)
-    assert all(not cache.prefetch_decode_group for cache in caches)
-    assert all(cache.host_mirror_required for cache in caches)
+    assert all(not cache.forward.prefetch_decode_group for cache in caches)
+    assert all(cache.forward.host_mirror_required for cache in caches)
     leader.prepare_group_for_batch(None)
-    assert all(not cache.prefetch_decode_group for cache in caches)
+    assert all(not cache.forward.prefetch_decode_group for cache in caches)
 
 
 @requires_hisparse_ops
@@ -4212,8 +4289,7 @@ def test_hisparse_kv_update_writes_device_cache():
     slots = torch.tensor([3, 7, -1], dtype=torch.int64, device=device)
     kv_c = torch.randn(8, row_width - 2, device=device)
     k_pe = torch.randn(8, 1, 2, device=device)
-    cache_handle.num_actual_tokens = slots.numel()
-    cache_handle.decode_batch = False
+    cache_handle._forwards[None] = HiSparseForwardState(num_actual_tokens=slots.numel())
     attention_cache = torch.zeros_like(cache_handle.view.cache)
     impl = object.__new__(FlashMLASparseImpl)
     layer = SimpleNamespace(
@@ -4228,7 +4304,7 @@ def test_hisparse_kv_update_writes_device_cache():
         k_pe,
         attention_cache,
         slots,
-        SimpleNamespace(num_decode_tokens=0),
+        SimpleNamespace(num_decode_tokens=0, pcp_partitioned=False),
         "auto",
         torch.tensor(1.0, device=device),
     )
@@ -4427,7 +4503,9 @@ def test_hisparse_newest_write_and_recycled_slot_invalidation():
     kv_c = torch.randn(3, row_width - 2, device=device)
     k_pe = torch.randn(3, 1, 2, device=device)
     cache_handle.runtime.bind_host_cache(kv_pool)
-    cache_handle.num_actual_tokens = slot_mapping.numel()
+    cache_handle._forwards[None] = HiSparseForwardState(
+        num_actual_tokens=slot_mapping.numel()
+    )
     ops.concat_and_cache_mla(
         kv_c[:1],
         k_pe[:1, 0],
@@ -5524,6 +5602,7 @@ def test_hisparse_mixed_single_token_batch_is_not_decode_only():
             eager_host_mirror=True,
             max_swap_rows=4,
         ),
+        _forwards={},
     )
     metadata = SimpleNamespace(
         num_decode_tokens=1,
@@ -5535,7 +5614,7 @@ def test_hisparse_mixed_single_token_batch_is_not_decode_only():
 
     HiSparseCacheHandle._prepare_for_batch(cache, metadata)
 
-    assert not cache.decode_batch
+    assert not cache._forwards[None].decode_batch
 
 
 def _fa4_impl(topk_indices_buffer, **fields):
@@ -6740,6 +6819,30 @@ def test_sparse_mla_common_impl_resolves_buffer_lazily():
     assert isinstance(SparseMLACommonImpl.topk_indices_buffer, property), (
         "topk_indices_buffer must stay a lazily-resolved property"
     )
+
+
+@pytest.mark.parametrize("ubatch_rows", [False, True])
+def test_topk_buffer_microbatch_rows_follow_opt_in(monkeypatch, ubatch_rows):
+    """Under DBO only models that opt in, and so also write through this
+    property, see their microbatch's rows; others keep the whole buffer."""
+    from vllm.model_executor.layers.attention import sparse_mla_attention
+
+    buffer = torch.arange(8, dtype=torch.int32).view(8, 1)
+    impl = object.__new__(FlashInferMLASparseImpl)
+    impl.init_topk_indices_buffer(None, buffer)
+    impl._ubatch_topk_rows = SparseMLAIndexGroupBuilder(
+        buffer, ubatch_rows=ubatch_rows
+    ).ubatch_rows
+    monkeypatch.setattr(
+        sparse_mla_attention,
+        "dbo_current_ubatch_context",
+        lambda: SimpleNamespace(token_offset=3, request_offset=1),
+    )
+
+    rows = impl.topk_indices_buffer
+
+    assert rows is not None
+    assert rows.data_ptr() == buffer[3 if ubatch_rows else 0].data_ptr()
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm model implementation")
