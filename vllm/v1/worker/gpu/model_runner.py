@@ -2036,7 +2036,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     and self.vllm_config.speculative_config is None
                     and not self.vllm_config.cache_config.enable_prefix_caching):
                 idx = batch_req_state.idx_mapping_np
-                from q4_prompt_qsa import MAX_CANONICAL_TOKENS
+                from vllm.qwen4_alignment.q4_prompt_qsa import MAX_CANONICAL_TOKENS
                 prompt_lengths = self.req_states.prompt_len.np[idx]
                 computed = self.req_states.num_computed_tokens_np[idx]
                 wide_end = prompt_lengths // 512 * 512
@@ -2073,7 +2073,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                              + batch_req_state.num_scheduled_tokens)
                 q4_eager_bound = int(host_ends.max())
                 if not self.vllm_config.cache_config.enable_prefix_caching:
-                    from q4_phase_gdn import prefix_length
+                    from vllm.qwen4_alignment.q4_phase_gdn import prefix_length
                     idx = batch_req_state.idx_mapping_np
                     hc_segments = tuple(
                         (int(end) - int(count), int(count), int(prompt))
@@ -2082,7 +2082,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                     q4_segments = tuple((start, count, prefix_length(prompt)) for start, count, prompt in hc_segments)
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
-                from q4_decode_classes import route
+                from vllm.qwen4_alignment.q4_decode_classes import route
                 batch_desc = route(self, batch_desc, batch_req_state, num_toks, dummy_run)
 
             if (not getattr(self, "_q4_sparse_graph_seen", False) and not dummy_run
@@ -2252,7 +2252,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                         for groups in attn_groups
                     ]
-                from q4_decode_classes import prepare_for_graph
+                from vllm.qwen4_alignment.q4_decode_classes import prepare_for_graph
                 attn_metadata = prepare_for_graph(self, batch_desc,
                     input_batch,
                     batch_desc.cg_mode,
@@ -2433,7 +2433,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         if q4_segments is None:
                             model_output = self.model(**model_inputs)
                         else:
-                            from q4_prompt_textgr import scheduled_rows
+                            from vllm.qwen4_alignment.q4_prompt_textgr import scheduled_rows
                             token = scheduled_rows.set(hc_segments)
                             try:
                                 model_output = self.model(**model_inputs)

@@ -549,7 +549,7 @@ class CudaGraphManager:
                     for desc in descs:
                         # Prepare inputs and get forward function
                         forward_fn = create_forward_fn(desc)
-                        from q4_decode_classes import capture_forward
+                        from vllm.qwen4_alignment.q4_decode_classes import capture_forward
                         if desc in to_warm or desc.q4_dense_graph or desc.q4_long_graph:
                             self._warmup_for_capture(lambda mode: capture_forward(self, desc, forward_fn, mode))
                             if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:

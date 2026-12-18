@@ -785,7 +785,7 @@ class GroupCoordinator:
             if (self.world_size == 4 and input_.dtype == torch.bfloat16 and input_.ndim == 2
                     and input_.shape[1] == 2048 and 6144 <= input_.shape[0] <= 8192
                     and getattr(self.device_communicator, "quantized_ar", None) is None):
-                from q4_tp_pairwise import gather_pairwise
+                from vllm.qwen4_alignment.q4_tp_pairwise import gather_pairwise
                 out = gather_pairwise(input_, self.device_group)
             elif self.world_size == 4 and input_.dtype == torch.bfloat16 and input_.ndim == 2 and input_.shape[1] == 2048 and input_.shape[0] > 1024:
                 # Keep each BF16 TP4 collective within the measured pairwise reduction range.
