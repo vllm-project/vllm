@@ -141,6 +141,7 @@ class ECCPUScheduler:
         # Quarantined READs whose producer went down: polled until they settle,
         # then their blocks are freed.
         self._orphaned_xfers: list[Any] = []
+        self._quarantined_blocks: dict[str, int] = {}
         self._in_flight: set[str] = set()
         self._in_flight_readers: dict[str, set[str]] = {}
         self._tombstones: dict[str, set[str]] = {}
@@ -197,6 +198,7 @@ class ECCPUScheduler:
                 block_size_bytes=self._region.block_size_bytes,
                 total_size_bytes=self._region.num_blocks
                 * self._region.block_size_bytes,
+                region=self._region.blocks,
             )
         if name == "moriio":
             from vllm import envs
@@ -515,6 +517,8 @@ class ECCPUScheduler:
                         self._check_remote_failure(
                             request.request_id, mm_hash, since, now
                         )
+                    if mm_hash not in self._in_flight:
+                        self._check_read_quarantine(mm_hash)
                 if entry is not None:
                     required[mm_hash] = len(entry.block_ids)
                 else:
@@ -794,6 +798,7 @@ class ECCPUScheduler:
         if mm_hash in self._step_completed:
             return False
 
+        self._check_read_quarantine(mm_hash)
         if entry is not None:
             # Present but not ready and not being fetched: its blocks are
             # held by a quarantined/settling DMA and cannot be reused.
@@ -813,6 +818,17 @@ class ECCPUScheduler:
             self._in_flight.add(mm_hash)
             self._in_flight_readers.setdefault(mm_hash, set()).add(request.request_id)
         return False
+
+    def _check_read_quarantine(self, mm_hash: str) -> None:
+        if mm_hash in self._quarantined_blocks:
+            raise _RemoteUnavailable("the previous remote read is still quarantined")
+        quarantined_blocks = sum(self._quarantined_blocks.values())
+        # Leave room for local work when failed READs retain cache blocks.
+        if 2 * quarantined_blocks >= self._region.num_blocks:
+            raise _RemoteUnavailable(
+                f"remote reads are paused while {quarantined_blocks} of "
+                f"{self._region.num_blocks} cache blocks are quarantined"
+            )
 
     def _clear_remote_wait(self, request_id: str, mm_hash: str) -> None:
         clocks = self._deferred_since.get(mm_hash)
@@ -1010,10 +1026,16 @@ class ECCPUScheduler:
             self._in_flight.discard(mm_hash)
             if readers := self._in_flight_readers.pop(mm_hash, None):
                 self._tombstones.setdefault(mm_hash, set()).update(readers)
-            logger.debug(
-                "EC consumer: NIXL xfer mm_hash=%s quarantined; DMA still running",
-                mm_hash,
-            )
+            entry = self._cache.get(mm_hash)
+            if entry is not None:
+                self._quarantined_blocks[mm_hash] = len(entry.block_ids)
+                logger.warning(
+                    "EC consumer: READ mm_hash=%s quarantined; %d of %d cache "
+                    "blocks quarantined",
+                    mm_hash,
+                    sum(self._quarantined_blocks.values()),
+                    self._region.num_blocks,
+                )
         for mm_hash in r.retryable:
             # Release this attempt's blocks, retaining the request wait budget.
             self._in_flight.discard(mm_hash)
@@ -1024,6 +1046,7 @@ class ECCPUScheduler:
                 mm_hash,
             )
         for mm_hash, _block_indices in r.settled:
+            self._quarantined_blocks.pop(mm_hash, None)
             self._cache.discard(mm_hash)
             logger.debug(
                 "EC consumer: quarantined NIXL xfer mm_hash=%s settled", mm_hash
@@ -1047,6 +1070,7 @@ class ECCPUScheduler:
         pending = []
         for xfer in self._orphaned_xfers:
             if xfer.poll(now) == XferState.SETTLED:
+                self._quarantined_blocks.pop(xfer.mm_hash, None)
                 self._cache.discard(xfer.mm_hash)
                 logger.debug(
                     "EC consumer: orphaned NIXL xfer mm_hash=%s settled", xfer.mm_hash
@@ -1422,5 +1446,11 @@ class ECCPUScheduler:
             try:
                 self._region_in_use = self._data.region_in_use()
             except Exception:
-                logger.debug("ec: region_in_use check failed", exc_info=True)
+                # Fail closed: if we cannot confirm the region is idle, keep it
+                # mapped until exit so an in-flight RDMA write cannot fault.
+                self._region_in_use = True
+                logger.warning(
+                    "ec: region_in_use check failed; keeping region mapped",
+                    exc_info=True,
+                )
             self._data = None
