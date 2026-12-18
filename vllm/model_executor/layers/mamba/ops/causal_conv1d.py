@@ -837,8 +837,9 @@ def _causal_conv1d_update_kernel(
     if IS_VARLEN:
         query_start_index = tl.load(query_start_loc_ptr + idx_seq).to(tl.int64)
         query_end_index = tl.load(query_start_loc_ptr + (idx_seq + 1)).to(tl.int64)
-        # revise state_len and seqlen
-        state_len = state_len - (seqlen - (query_end_index - query_start_index))
+        # revise state_len (speculative decoding only) and seqlen
+        if IS_SPEC_DECODING:
+            state_len = state_len - (seqlen - (query_end_index - query_start_index))
         seqlen = query_end_index - query_start_index
         x_offset = query_start_index * stride_x_token
         o_offset = query_start_index * stride_o_token
