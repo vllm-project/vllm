@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{PromptCacheUsage, RequestTimestamps, TokenUsage, WeightVersionSpan};
-use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs};
+use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs};
 
 use crate::FinishReason;
 
@@ -211,6 +211,10 @@ pub enum ChatEvent {
         /// attributions counts 0, such as a separator a parser inserts or
         /// replayed text.
         token_count: usize,
+        /// Sampled logprobs of the tokens whose text this delta first shows,
+        /// in generation order, when the request sets
+        /// [`ChatRequest::attach_logprobs_to_blocks`](crate::ChatRequest::attach_logprobs_to_blocks).
+        logprobs: Vec<DecodedPositionLogprobs>,
     },
     /// Per-decoded-update sample metadata: logprobs and/or output token IDs.
     /// Follows the content and tool-call deltas of its update, including

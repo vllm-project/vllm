@@ -1130,6 +1130,7 @@ mod tests {
                 kind: AssistantBlockKind::Text,
                 delta: "hi".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1237,6 +1238,7 @@ mod tests {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1302,6 +1304,7 @@ mod tests {
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -1366,12 +1369,14 @@ mod tests {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::BlockDelta {
                 index: 1,
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -1429,6 +1434,7 @@ mod tests {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1443,6 +1449,7 @@ mod tests {
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1532,6 +1539,7 @@ mod tests {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1564,6 +1572,7 @@ mod tests {
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1725,6 +1734,7 @@ mod tests {
                 kind: AssistantBlockKind::Text,
                 delta: "hi".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: None,
@@ -1799,6 +1809,7 @@ mod tests {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
                 token_count: 2,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: None,
@@ -1810,6 +1821,7 @@ mod tests {
                 delta: "answer".to_string(),
                 // The text delta's count must not go into reasoning usage.
                 token_count: 1,
+                logprobs: Vec::new(),
             }),
             // Flushes the text chunk with the running counts, before `Done`
             // replaces them with the final ones.
@@ -1896,6 +1908,7 @@ mod tests {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
                 token_count: 2,
+                logprobs: Vec::new(),
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -1972,6 +1985,7 @@ mod tests {
                     kind: AssistantBlockKind::Text,
                     delta: "answer".to_string(),
                     token_count: 0,
+                    logprobs: Vec::new(),
                 }),
                 Ok(ChatEvent::Done {
                     message: Default::default(),

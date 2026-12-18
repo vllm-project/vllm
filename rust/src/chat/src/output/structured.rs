@@ -10,7 +10,7 @@
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{StreamExt as _, pin_mut};
-use vllm_text::DecodedLogprobs;
+use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs};
 
 use super::{AssistantEvent, AssistantEventStream};
 use crate::Result;
@@ -82,10 +82,11 @@ impl StructuredEventState {
         kind: AssistantBlockKind,
         delta: String,
         token_count: usize,
+        logprobs: Vec<DecodedPositionLogprobs>,
     ) -> Result<Vec<ChatEvent>> {
         let mut events = Vec::new();
         self.close_open_tool_call(&mut events);
-        self.push_text_delta(kind, delta, token_count, &mut events);
+        self.push_text_delta(kind, delta, token_count, logprobs, &mut events);
         Ok(events)
     }
 
@@ -160,6 +161,7 @@ impl StructuredEventState {
         kind: AssistantBlockKind,
         delta: String,
         token_count: usize,
+        logprobs: Vec<DecodedPositionLogprobs>,
         events: &mut Vec<ChatEvent>,
     ) {
         if delta.is_empty() {
@@ -175,6 +177,7 @@ impl StructuredEventState {
                     kind,
                     delta,
                     token_count,
+                    logprobs,
                 });
             }
             // Otherwise, close the currently open block (if any) and start a
@@ -193,6 +196,7 @@ impl StructuredEventState {
                     kind,
                     delta,
                     token_count,
+                    logprobs,
                 });
             }
         }
@@ -276,8 +280,9 @@ pub(crate) async fn structured_chat_event_stream(
                 kind,
                 delta,
                 token_count,
+                logprobs,
             } => {
-                for next in state.process_text_delta(kind, delta, token_count)? {
+                for next in state.process_text_delta(kind, delta, token_count, logprobs)? {
                     y.yield_ok(next).await;
                 }
             }
@@ -462,6 +467,7 @@ mod tests {
                 kind: AssistantBlockKind::Text,
                 delta: "before".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(AssistantEvent::ToolCallStart {
                 id: "call_1".to_string(),
@@ -527,6 +533,7 @@ mod tests {
                 kind: AssistantBlockKind::Text,
                 delta: "done".to_string(),
                 token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(AssistantEvent::Done {
                 usage: ChatTokenUsage::from(vllm_llm::TokenUsage {
@@ -654,6 +661,7 @@ mod tests {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
                 token_count: 3,
+                logprobs: Vec::new(),
             }),
             Ok(AssistantEvent::Done {
                 usage: ChatTokenUsage {

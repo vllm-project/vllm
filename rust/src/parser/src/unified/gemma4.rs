@@ -1330,6 +1330,7 @@ mod tests {
             text: text.to_string(),
             attributions: [TokenAttribution {
                 token_id,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -1341,6 +1342,7 @@ mod tests {
             text: String::new(),
             attributions: [TokenAttribution {
                 token_id,
+                position: 0,
                 anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
             }]
             .into_iter()

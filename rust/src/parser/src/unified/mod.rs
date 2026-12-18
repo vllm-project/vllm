@@ -187,6 +187,7 @@ mod tests {
             text: "think".to_string(),
             attributions: [TokenAttribution {
                 token_id: 1,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -196,6 +197,7 @@ mod tests {
             text: "ing".to_string(),
             attributions: [TokenAttribution {
                 token_id: 2,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -206,6 +208,7 @@ mod tests {
             text: String::new(),
             attributions: [TokenAttribution {
                 token_id: 3,
+                position: 0,
                 anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
             }]
             .into_iter()
@@ -219,14 +222,17 @@ mod tests {
                 attributions: [
                     TokenAttribution {
                         token_id: 1,
+                        position: 0,
                         anchor: TokenAnchor::Visible { byte_offset: 0 },
                     },
                     TokenAttribution {
                         token_id: 2,
+                        position: 0,
                         anchor: TokenAnchor::Visible { byte_offset: 5 },
                     },
                     TokenAttribution {
                         token_id: 3,
+                        position: 0,
                         anchor: TokenAnchor::ZeroWidth { byte_offset: 8 },
                     },
                 ]

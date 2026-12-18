@@ -288,6 +288,7 @@ pub(crate) fn prepare_responses_request(
         session_id,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: false,
+        attach_logprobs_to_blocks: false,
     };
 
     let meta = ResponseMeta {
