@@ -116,6 +116,30 @@ class RDNA3Mxfp4Experts(mk.FusedMoEExpertsModular):
         )
 
     @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        deinterleave = layer.moe_config.activation == MoEActivation.SWIGLUOAI
+        w13, w13_scale = repack_experts_rdna3(
+            w13_weight.data, w13_weight_scale.data, deinterleave=deinterleave
+        )
+        w2, w2_scale = repack_experts_rdna3(
+            w2_weight.data, w2_weight_scale.data, deinterleave=False
+        )
+        if deinterleave and w13_bias is not None:
+            w13_bias = torch.cat(
+                [w13_bias.data[:, ::2], w13_bias.data[:, 1::2]], dim=1
+            ).contiguous()
+        return w13, w2, w13_scale, w2_scale, w13_bias, w2_bias
+
+    @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
 

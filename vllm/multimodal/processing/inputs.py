@@ -16,6 +16,15 @@ _HF_MODALITY_PROCESSOR_KWARGS = {
     "audio": "audio_kwargs",
 }
 
+# `media_io_kwargs` keys that affect how each modality is decoded. Video
+# frames sent as a `video/jpeg` frame list are decoded with the image
+# options, so those also apply to video items.
+_MODALITY_MEDIA_IO_KWARGS = {
+    "image": ("image",),
+    "video": ("video", "image"),
+    "audio": ("audio",),
+}
+
 # Domain tags for multimodal cache keys. Content-addressed digests and
 # caller-chosen UUIDs share one string keyspace downstream
 # (MultiModalProcessorCache, EncoderCacheManager, prefix-cache block keys),
@@ -25,8 +34,10 @@ _HF_MODALITY_PROCESSOR_KWARGS = {
 _MM_HASH_TAG_CONTENT = "content:"
 _MM_HASH_TAG_UUID = "uuid:"
 
+EPD_VIDEO_PARTITION_KEY = "_epd_video_partition"
 
-@dataclass
+
+@dataclass(slots=True)
 class ProcessorInputs:
     """Represents the keyword arguments to
     [`vllm.multimodal.processing.BaseMultiModalProcessor.apply`][].
@@ -39,6 +50,7 @@ class ProcessorInputs:
     media_io_kwargs: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
 
     cache: BaseMultiModalProcessorCache | None = None
+    mm_hashes_override: MultiModalHashes | None = None
 
     def get_mm_hashes(
         self,
@@ -56,12 +68,11 @@ class ProcessorInputs:
             # modality-scoped options out of unrelated entries, while
             # retaining flat processor kwargs because they are shared by HF.
             if modality in _HF_MODALITY_PROCESSOR_KWARGS:
-                modality_media_io_kwargs = self.media_io_kwargs.get(modality, {})
-                media_io_kwargs = (
-                    {modality: modality_media_io_kwargs}
-                    if modality_media_io_kwargs
-                    else {}
-                )
+                media_io_kwargs = {
+                    key: self.media_io_kwargs[key]
+                    for key in _MODALITY_MEDIA_IO_KWARGS[modality]
+                    if self.media_io_kwargs.get(key)
+                }
                 scoped_key = _HF_MODALITY_PROCESSOR_KWARGS[modality]
                 mm_processor_kwargs = {
                     key: value

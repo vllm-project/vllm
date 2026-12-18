@@ -48,7 +48,7 @@ from vllm.utils.import_utils import (
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class TestMoEQuantConfig:
     quant_dtype: torch.dtype | str | None
     per_out_ch_quant: bool
@@ -61,7 +61,7 @@ class TestMoEQuantConfig:
     weight_dtype: torch.dtype | str | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class PrepareFinalizeInfo:
     activation_format: mk.FusedMoEActivationFormat
     supported_dtypes: list[torch.dtype | str]
@@ -70,7 +70,7 @@ class PrepareFinalizeInfo:
     supports_apply_weight_on_input: bool = True
 
 
-@dataclass
+@dataclass(slots=True)
 class ExpertInfo:
     activation_format: mk.FusedMoEActivationFormat
     supported_dtypes: list[torch.dtype | str]
@@ -301,10 +301,6 @@ if has_flashinfer_cutlass_fused_moe() and current_platform.has_device_capability
         blocked_quantization_support=True,
         # Note: this is a hack to get it to run for now
     )
-else:
-    # None sentinels stand in for the class names when the backend is unavailable.
-    FlashInferCutlassMoEPrepareAndFinalize = None
-    FlashInferExperts = None  # type: ignore[misc]
 
 if (
     has_flashinfer_nvlink_one_sided()

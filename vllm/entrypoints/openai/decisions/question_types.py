@@ -10,7 +10,8 @@ probabilities.
 import math
 import string
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 
@@ -23,25 +24,32 @@ class StructuredDecisionError(ValueError):
 LABELS = tuple(string.ascii_uppercase)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Option:
     name: str
     description: str | None = None
 
+    @property
+    def text(self) -> str:
+        return f"{self.name} - {self.description}" if self.description else self.name
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class Question:
     id: str
     type: "QuestionType"
     instructions: str
     options: tuple[Option, ...]
     labels: tuple[str, ...]
+    #: The request's instructions and criteria as sent. Holds dicts, so it is
+    #: left out of equality and hashing.
+    raw: tuple[Any, Any] | None = field(default=None, compare=False, repr=False)
 
 
 class QuestionType(ABC):
     name: ClassVar[str]
-    #: The labels of a question's options, in option order.
-    label_set: ClassVar[tuple[str, ...]] = LABELS
+    #: Strategies can supply the labels their checkpoint was trained with.
+    label_set: tuple[str, ...] = LABELS
     reply_instruction: ClassVar[str] = "Answer with the letter of one option only."
 
     @abstractmethod
@@ -56,11 +64,7 @@ class QuestionType(ABC):
         `label_mass` is the labels' total probability over the vocabulary."""
 
     def reply_line(self, label: str, option: Option) -> str:
-        return (
-            f"{label}: {option.name} - {option.description}"
-            if option.description
-            else f"{label}: {option.name}"
-        )
+        return f"{label}: {option.text}"
 
     def body(self, question: Question) -> str:
         """The options and the reply instruction, after the question's heading."""
@@ -89,12 +93,15 @@ def register_question_type(cls: type[QuestionType]) -> type[QuestionType]:
     return cls
 
 
-def get_question_type(name: str) -> QuestionType:
+def get_question_type(
+    name: str, question_types: Mapping[str, QuestionType] | None = None
+) -> QuestionType:
+    available = QUESTION_TYPES if question_types is None else question_types
     try:
-        return QUESTION_TYPES[name]
+        return available[name]
     except KeyError:
         raise StructuredDecisionError(
-            f"unknown question type {name!r}; supported: {sorted(QUESTION_TYPES)}"
+            f"unknown question type {name!r}; supported: {sorted(available)}"
         ) from None
 
 
@@ -105,10 +112,11 @@ def build_question(
     criteria: Any,
     max_options: int,
     labeled: bool = True,
+    question_types: Mapping[str, QuestionType] | None = None,
 ) -> Question:
     if not qid:
         raise StructuredDecisionError("question ids must be non-empty")
-    qtype = get_question_type(type_name)
+    qtype = get_question_type(type_name, question_types)
     options = qtype.parse_options(qid, criteria)
     if not options:
         raise StructuredDecisionError(f"question {qid!r}: needs at least one option")
@@ -120,6 +128,7 @@ def build_question(
         raise StructuredDecisionError(
             f"question {qid!r}: at most {limit} options for this model"
         )
+    raw_instructions = instructions
     if not isinstance(instructions, str):
         instructions = "" if instructions is None else str(instructions)
     return Question(
@@ -128,6 +137,7 @@ def build_question(
         instructions=instructions,
         options=tuple(options),
         labels=qtype.label_set[: len(options)],
+        raw=(raw_instructions, criteria),
     )
 
 

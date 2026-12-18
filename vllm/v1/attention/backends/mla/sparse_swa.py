@@ -226,6 +226,8 @@ class DeepseekSparseSWAMetadata:
     # PCP cache writes use the gathered slots; queries use rank-local slots.
     cache_slot_mapping: torch.Tensor | None = None
     cache_positions: torch.Tensor | None = None
+    # See CommonAttentionMetadata.pcp_partitioned.
+    pcp_partitioned: bool = False
 
     # Number of decode/prefill requests/tokens (batch is reordered: decodes first)
     num_decodes: int = 0
@@ -349,7 +351,7 @@ class DeepseekSparseSWAMetadata:
 class ComputePrefillMetadataKernel(
     VllmTritonJitKernel["ComputePrefillMetadataKernel.CompileKey"]
 ):
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         block_size: int
 
@@ -761,6 +763,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             query_start_loc_cpu=query_start_loc_cpu,
             block_table=block_table,
             slot_mapping=slot_mapping,
+            pcp_partitioned=common_attn_metadata.pcp_partitioned,
             is_valid_token=is_valid_token,
             token_to_req_indices=token_to_req_indices,
             decode_swa_indices=decode_swa_indices[:num_decode_tokens],
@@ -1142,7 +1145,7 @@ def _compute_swa_indices_and_lens_kernel(
 class ComputeSWAIndicesAndLensKernel(
     VllmTritonJitKernel["ComputeSWAIndicesAndLensKernel.CompileKey"]
 ):
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         window_size: int
         index_width: int
@@ -1241,7 +1244,7 @@ class ComputeSWAIndicesAndLensKernel(
 class ComputeDSparkNoncausalSWAIndicesKernel(
     VllmTritonJitKernel["ComputeDSparkNoncausalSWAIndicesKernel.CompileKey"]
 ):
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         window_size: int
         index_width: int

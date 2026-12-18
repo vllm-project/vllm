@@ -8,15 +8,18 @@
 
 #include <cstdint>
 
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 
 #include "qdq_mxfp4_rdna3.cuh"
+#include "torch_utils.h"
 
 #if defined(__HIPCC__) && defined(__gfx1100__)
   #define __HIP__RDNA3__
@@ -48,12 +51,15 @@ __host__ __device__ static inline int compute_mxfp4_k_split(int size_k) {
 using v16fp16 = _Float16 __attribute__((ext_vector_type(16)));
 using v16bf16 = __bf16 __attribute__((ext_vector_type(16)));
 using v8fp32 = float __attribute__((ext_vector_type(8)));
+// The bf16 WMMA builtin takes its operands as 16 x i16.
+using v16i16 = short __attribute__((ext_vector_type(16)));
 
 __device__ __forceinline__ v8fp32 wmma_mma(v16fp16 a, v16fp16 b, v8fp32 c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 }
 __device__ __forceinline__ v8fp32 wmma_mma(v16bf16 a, v16bf16 b, v8fp32 c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+      __builtin_bit_cast(v16i16, a), __builtin_bit_cast(v16i16, b), c);
 }
 
 template <typename T>
@@ -944,48 +950,51 @@ void launch_gemm_mxfp4_scalar(const T* a, const uint32_t* b_q,
 //   c              [M, N]        same dtype as a
 //
 // Requirements: N % 16 == 0, K % 32 == 0.
-torch::Tensor mxfp4_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
-                               torch::Tensor b_scales_e8m0) {
-  TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_scales_e8m0.is_cuda(),
+torch::stable::Tensor mxfp4_gemm_rdna3(torch::stable::Tensor a,
+                                       torch::stable::Tensor b_q_weight,
+                                       torch::stable::Tensor b_scales_e8m0) {
+  STD_TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(b_scales_e8m0.is_cuda(),
               "b_scales_e8m0 must be a CUDA/HIP tensor");
-  TORCH_CHECK(a.dim() == 2, "a must be 2D [M, K]");
-  TORCH_CHECK(b_q_weight.dim() == 2, "b_q_weight must be 2D [K/8, N]");
-  TORCH_CHECK(
-      a.scalar_type() == torch::kHalf || a.scalar_type() == torch::kBFloat16,
+  STD_TORCH_CHECK(a.dim() == 2, "a must be 2D [M, K]");
+  STD_TORCH_CHECK(b_q_weight.dim() == 2, "b_q_weight must be 2D [K/8, N]");
+  STD_TORCH_CHECK(
+      a.scalar_type() == torch::headeronly::ScalarType::Half || a.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "a must be half or bfloat16");
-  TORCH_CHECK(b_q_weight.scalar_type() == torch::kUInt32 ||
-                  b_q_weight.scalar_type() == torch::kInt32,
+  STD_TORCH_CHECK(b_q_weight.scalar_type() == torch::headeronly::ScalarType::UInt32 ||
+                  b_q_weight.scalar_type() == torch::headeronly::ScalarType::Int,
               "b_q_weight must be (u)int32");
-  TORCH_CHECK(b_scales_e8m0.scalar_type() == torch::kUInt8,
+  STD_TORCH_CHECK(b_scales_e8m0.scalar_type() == torch::headeronly::ScalarType::Byte,
               "b_scales_e8m0 must be uint8 (E8M0)");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       b_q_weight.device() == a.device() && b_scales_e8m0.device() == a.device(),
       "all tensors must be on the same device");
-  TORCH_CHECK(a.is_contiguous() && b_q_weight.is_contiguous() &&
+  STD_TORCH_CHECK(a.is_contiguous() && b_q_weight.is_contiguous() &&
                   b_scales_e8m0.is_contiguous(),
               "all tensors must be contiguous");
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
-  auto stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      a.get_device_index());
+  auto stream = get_current_cuda_stream(a.get_device_index());
 
   int size_m = (int)a.size(0);
   int size_k = (int)a.size(1);
   int size_n = (int)b_q_weight.size(1);
   int groups = (int)b_scales_e8m0.size(0);
 
-  TORCH_CHECK(b_q_weight.size(0) * 8 == size_k,
+  STD_TORCH_CHECK(b_q_weight.size(0) * 8 == size_k,
               "b_q_weight first dim must be K/8");
-  TORCH_CHECK(b_scales_e8m0.size(1) == size_n,
+  STD_TORCH_CHECK(b_scales_e8m0.size(1) == size_n,
               "b_scales_e8m0 last dim must be N");
-  TORCH_CHECK(groups * 32 == size_k, "E8M0 group count must be K/32");
-  TORCH_CHECK(size_n % 16 == 0, "WMMA path requires N % 16 == 0");
-  TORCH_CHECK(size_k % 32 == 0, "MXFP4 path requires K % 32 == 0");
+  STD_TORCH_CHECK(groups * 32 == size_k, "E8M0 group count must be K/32");
+  STD_TORCH_CHECK(size_n % 16 == 0, "WMMA path requires N % 16 == 0");
+  STD_TORCH_CHECK(size_k % 32 == 0, "MXFP4 path requires K % 32 == 0");
 
-  auto opts = torch::TensorOptions().dtype(a.dtype()).device(a.device());
   // Zero-init: K-split (gridDim.z > 1) accumulates atomically into c.
-  at::Tensor c = torch::zeros({size_m, size_n}, opts);
+  torch::stable::Tensor c = torch::stable::empty(
+      {size_m, size_n}, a.scalar_type(), std::nullopt, a.device());
+  torch::stable::zero_(c);
 
   // M=1 (single-token decode) -> scalar GEMV; M>=2 (batched decode / prefill)
   // -> WMMA. The scalar path is O(M) per weight read, so it degrades fast with
@@ -994,12 +1003,12 @@ torch::Tensor mxfp4_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
   // The LUT decode made the scalar GEMV fast enough to beat the WMMA 16-tile up
   // to M~8 (1.3-1.6x at M=4/8 on gfx1100); above that the matrix engine wins.
   const bool use_scalar = size_m <= 8;
-  if (a.scalar_type() == torch::kHalf) {
+  if (a.scalar_type() == torch::headeronly::ScalarType::Half) {
     namespace mx = vllm::mxfp4_rdna3_wmma;
-    auto* ap = (const half*)a.data_ptr();
-    auto* bq = (const uint32_t*)b_q_weight.data_ptr();
-    auto* bs = (const uint8_t*)b_scales_e8m0.data_ptr();
-    auto* cp = (half*)c.data_ptr();
+    auto* ap = (const half*)a.const_data_ptr();
+    auto* bq = (const uint32_t*)b_q_weight.const_data_ptr();
+    auto* bs = (const uint8_t*)b_scales_e8m0.const_data_ptr();
+    auto* cp = (half*)c.mutable_data_ptr();
     if (use_scalar)
       mx::launch_gemm_mxfp4_scalar<half>(ap, bq, bs, cp, size_m, size_n, size_k,
                                          groups, stream);
@@ -1009,10 +1018,10 @@ torch::Tensor mxfp4_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
   } else {
     using bf16_t = vllm::mxfp4_rdna3_wmma::bf16_t;
     namespace mx = vllm::mxfp4_rdna3_wmma;
-    auto* ap = (const bf16_t*)a.data_ptr();
-    auto* bq = (const uint32_t*)b_q_weight.data_ptr();
-    auto* bs = (const uint8_t*)b_scales_e8m0.data_ptr();
-    auto* cp = (bf16_t*)c.data_ptr();
+    auto* ap = (const bf16_t*)a.const_data_ptr();
+    auto* bq = (const uint32_t*)b_q_weight.const_data_ptr();
+    auto* bs = (const uint8_t*)b_scales_e8m0.const_data_ptr();
+    auto* cp = (bf16_t*)c.mutable_data_ptr();
     if (use_scalar)
       mx::launch_gemm_mxfp4_scalar<bf16_t>(ap, bq, bs, cp, size_m, size_n,
                                            size_k, groups, stream);

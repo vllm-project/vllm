@@ -2,15 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6, MIT License,
 # Copyright (C) 2026, Advanced Micro Devices, Inc.:
-# atom/mono/device/sync.py
+# atom/mono/device/sync.py; `_spin_first` from 0d1da623 kernels/mailbox.py
 """The tagged mailbox: hand-offs between the CTAs of one GPU (device scope) and
 between GPUs (system scope), every address a named region (`Addr`)."""
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import cast
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -36,12 +38,27 @@ def _spin(load_all, pending):
     return v
 
 
+@traced
+def _spin_first(load_all, pending, between):
+    """`_spin` with `between()` issued after the first pass: vmcnt counts in
+    issue order, so the first check waits for the first pass alone.
+    -> (values, `between()`'s result)."""
+    v = load_all()
+    # scheduling barriers: no load moves across `between`
+    llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
+    extra = between()
+    llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
+    if pending(v):
+        v = _spin(load_all, pending)
+    return v, extra
+
+
 class Space(Enum):
     SCRATCH = "scratch"  # this GPU's memory: device-scope hand-off between CTAs
     PEER = "peer"  # a peer-symmetric region: system-scope hand-off between GPUs
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Addr:
     """A mailbox region's address: the region's name and space, and the traced
     address. The space sets the hand-off's scope: device for SCRATCH, system for
@@ -80,14 +97,53 @@ class Mailbox:
 
     def __init__(self, tag):
         self.tag = tag
+        # (zone Int64 base address, local copy Int32, {region: logical byte offset})
+        self.dual = None
+
+    def enable_dual(self, zone, local, offs):
+        """Per-IOD dual-copy regions (ATOM numa/dual): `offs` region -> its byte
+        offset in the dual zone's logical space (< 1 MiB, one 2 MiB page at
+        `zone`). Logical byte x lives at zone + (x >> 13) * 16 KiB + copy * 8 KiB
+        + x % 8 KiB: copy 0 on the even 8 KiB runs, copy 1 on the odd ones, one
+        of them homed on each I/O die. A put writes both copies (same tag); a
+        poll reads the copy `local` (the one homed on the polling CTA's die)."""
+        self.dual = (zone, local, dict(offs))
+
+    def _dx(self, a):
+        """The logical byte offset of dual region `a`, or None."""
+        if self.dual is None or a.space is not Space.SCRATCH:
+            return None
+        return self.dual[2].get(a.region)
+
+    def _didx(self, x0, w, copy):
+        """Element (4 B word) index in the dual zone of the region word `w`
+        (traced Int32) of copy `copy` (0 / 1 / traced)."""
+        x = fx.Int32(x0) + w * fx.Int32(4)
+        return (
+            ((x >> fx.Int32(13)) << fx.Int32(12))
+            + (fx.Int32(copy) << fx.Int32(11))
+            + ((x & fx.Int32(8191)) >> fx.Int32(2))
+        )
+
+    def _store(self, a, w, vec, cm):
+        """Store `vec` at word index `w` of region `a`: both copies if dual."""
+        x0 = self._dx(a)
+        if const_expr(x0 is None):
+            bo.buffer_store(vec, rsrc(a.value), w, cache_modifier=cm)
+        else:
+            dual = cast(tuple, self.dual)  # set whenever `x0` is not None
+            for c in range_constexpr(2):
+                bo.buffer_store(
+                    vec, rsrc(dual[0]), self._didx(x0, w, c), cache_modifier=cm
+                )
 
     def put(self, a, i, v):
         bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
-        bo.buffer_store(
-            fx.Vector.from_elements([bits, self.tag], fx.Int32),
-            rsrc(a.value),
+        self._store(
+            a,
             i * 2,
-            cache_modifier=_SCOPE_CM[a.space],
+            fx.Vector.from_elements([bits, self.tag], fx.Int32),
+            _SCOPE_CM[a.space],
         )
 
     def put_bf(self, a, i, vs):
@@ -96,12 +152,7 @@ class Mailbox:
         words = []
         for j in range_constexpr(len(vs) // 2):
             words += [bf16_pair(vs[2 * j], vs[2 * j + 1]).bitcast(fx.Int32), self.tag]
-        bo.buffer_store(
-            fx.Vector.from_elements(words, fx.Int32),
-            rsrc(a.value),
-            i,
-            cache_modifier=_SCOPE_CM[a.space],
-        )
+        self._store(a, i, fx.Vector.from_elements(words, fx.Int32), _SCOPE_CM[a.space])
 
     def put_words(self, a, i, words):
         """Raw 32-bit words (1 or 2) at pairs i.. as (word, tag). Integer payloads
@@ -110,19 +161,18 @@ class Mailbox:
         vals = []
         for w in words:
             vals += [fx.Int32(w), self.tag]
-        bo.buffer_store(
-            fx.Vector.from_elements(vals, fx.Int32),
-            rsrc(a.value),
-            i * 2,
-            cache_modifier=_SCOPE_CM[a.space],
+        self._store(
+            a, i * 2, fx.Vector.from_elements(vals, fx.Int32), _SCOPE_CM[a.space]
         )
 
-    def poll(self, specs, batch=POLL_MAX, mixed=False):
+    def poll(self, specs, batch=POLL_MAX, mixed=False, between=None):
         """Batched poll of pairs `specs` = [(Addr, pair index, npairs in {1, 2})],
         all of one space.
 
         All pairs are re-loaded together while any tag is stale, so a batch costs
-        one round trip after its last producer lands. Returns the value words."""
+        one round trip after its last producer lands. Returns the value words
+        (with `between`, also its result: `_spin_first`)."""
+        assert between is None or 0 < len(specs) <= batch
         if const_expr(len(specs) == 0):
             return []
         if const_expr(len(specs) > batch):
@@ -133,15 +183,22 @@ class Mailbox:
         assert mixed or len(spaces) == 1, f"one poll batch spans {spaces}"
         cms = [_SCOPE_CM[a.space] for a, _, _ in specs]
         bases = [a.value for a, _, _ in specs]
+        x0s = [self._dx(a) for a, _, _ in specs]
         tag = self.tag
 
         def load_all():
             words = []
-            for b, cm, (_, i, n) in zip(bases, cms, specs):
+            for b, cm, x0, (_, i, n) in zip(bases, cms, x0s, specs):
+                if const_expr(x0 is None):
+                    rs_, at_ = rsrc(b), fx.Int32(i) * 2
+                else:
+                    dual = cast(tuple, self.dual)  # set whenever `x0` is not None
+                    rs_ = rsrc(dual[0])
+                    at_ = self._didx(x0, fx.Int32(i) * 2, dual[1])
                 w = fx.Vector(
                     bo.buffer_load(
-                        rsrc(b),
-                        fx.Int32(i) * 2,
+                        rs_,
+                        at_,
                         vec_width=2 * n,
                         dtype=T.i32,
                         cache_modifier=cm,
@@ -158,12 +215,78 @@ class Mailbox:
                 bad = bad | (v[e] != tag)
             return bad
 
-        v = _spin(load_all, pending)
+        if const_expr(between is not None):
+            v, extra = _spin_first(load_all, pending, between)
+        else:
+            v = _spin(load_all, pending)
         outs, e = [], 0
         for _, _, n in specs:
             outs.append([v[e + 2 * q] for q in range(n)])
             e += 2 * n
+        if const_expr(between is not None):
+            return outs, extra
         return outs
+
+
+# ---------------------------------------------------------------- tag-free words
+# A peer all-gather of bf16 pairs through the mailbox sends a tag word with every
+# 32-bit payload. Where a region is all zero whenever a launch starts, the tag is
+# not needed: a word is stored bitwise inverted (0 = not written yet), a consumer
+# polls until none of its words is 0, then writes 0 back.
+# - 0 stands for the payload 0xFFFFFFFF, two bf16 with every bit set (NaNs with an
+#   all-ones payload), which no bf16 sum or rounding of these values produces. Were
+#   one to occur, the consumer would spin: a hang, never a wrong value.
+# - Every word a launch writes is read, and reset, by that launch on the rank
+#   holding it, and the parity double buffer (`layer`) orders the reset before the
+#   next same-parity launch's writes, as it does the tags of the tagged regions.
+def dense_put(a, i, words):
+    """Words (1 or 2) at word `i` of tag-free region `a`, inverted, system scope."""
+    enc = [fx.Int32(w) ^ fx.Int32(-1) for w in words]
+    v = enc[0] if len(enc) == 1 else fx.Vector.from_elements(enc, fx.Int32)
+    bo.buffer_store(v, rsrc(a.value), i, cache_modifier=CM_SYS)
+
+
+def dense_poll(specs, batch=POLL_MAX):
+    """`Mailbox.poll` of tag-free words: specs = [(Addr, word index, nwords in
+    {1, 2})]. Re-loads all until none is 0 (one round trip after the last
+    producer lands), zeroes the words read, and returns them decoded."""
+    if const_expr(len(specs) == 0):
+        return []
+    if const_expr(len(specs) > batch):
+        return dense_poll(specs[:batch], batch) + dense_poll(specs[batch:], batch)
+    nw = sum(n for _, _, n in specs)
+
+    def load_all():
+        words = []
+        for a, i, n in specs:
+            r = bo.buffer_load(
+                rsrc(a.value),
+                fx.Int32(i),
+                vec_width=n,
+                dtype=T.i32,
+                cache_modifier=CM_SYS,
+            )
+            words += [fx.Int32(r)] if n == 1 else [fx.Vector(r)[e] for e in range(n)]
+        return fx.Vector.from_elements(words, fx.Int32)
+
+    def pending(v):
+        bad = v[0] == fx.Int32(0)
+        for e in range_constexpr(1, nw):
+            bad = bad | (v[e] == fx.Int32(0))
+        return bad
+
+    v = _spin(load_all, pending)
+    outs, e = [], 0
+    for a, i, n in specs:
+        zero = (
+            fx.Int32(0)
+            if n == 1
+            else fx.Vector.from_elements([fx.Int32(0)] * n, fx.Int32)
+        )
+        bo.buffer_store(zero, rsrc(a.value), i, cache_modifier=CM_SYS)
+        outs.append([v[e + q] ^ fx.Int32(-1) for q in range(n)])
+        e += n
+    return outs
 
 
 @traced

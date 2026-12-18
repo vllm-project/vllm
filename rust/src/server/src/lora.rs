@@ -5,15 +5,21 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use anyhow::Context as _;
 use indexmap::IndexMap;
+use itertools::Itertools as _;
 use thiserror::Error;
 use thiserror_ext::Macro;
 use tokio::sync::{Mutex, RwLock};
+use tracing::info;
 use vllm_engine_core_client::EngineCoreClient;
+use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
+use vllm_engine_core_client::protocol::multimodal::MmModality;
 
-use crate::config::LoraModulePath;
+use crate::config::{DefaultMmLoras, LoraModulePath};
 use crate::model_names::ServedModelNames;
+use crate::state::AppState;
 
 const RUNTIME_LORA_ALLOWED_PATH_PREFIXES_ENV: &str = "VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES";
 
@@ -143,8 +149,11 @@ pub(crate) struct LoraManager {
     adapters: RwLock<IndexMap<String, LoadedLora>>,
     /// Monotonic adapter id allocator. LoRA ids are one-indexed.
     id_counter: AtomicU64,
-    /// Serialize dynamic LoRA registry updates around engine utility calls.
-    update_lock: Mutex<()>,
+    /// Serialize updates and remember potentially inconsistent DP adapter slots.
+    update_lock: Mutex<bool>,
+    /// Modalities whose `--default-mm-loras` adapter, registered under the
+    /// modality's name, serves chat requests that name no adapter.
+    default_mm_modalities: Vec<MmModality>,
 }
 
 #[derive(Debug, Error)]
@@ -177,6 +186,10 @@ pub(crate) enum LoadLoraError {
 pub(crate) enum UnloadLoraError {
     #[error(transparent)]
     Disabled(#[from] LoraDisabledError),
+    #[error(
+        "Data-parallel LoRA adapters cannot be unloaded. Restart the engine to release adapter slots."
+    )]
+    StaticDataParallel,
     #[error("LoRA adapter `{lora_name}` is not loaded")]
     NotFound { lora_name: String },
     #[error(
@@ -193,8 +206,15 @@ pub(crate) enum UnloadLoraError {
         #[source]
         source: vllm_engine_core_client::Error,
     },
-    #[error("engine rejected removal of LoRA adapter `{lora_name}` with id {lora_int_id}")]
-    NotRemoved { lora_name: String, lora_int_id: u64 },
+}
+
+/// Whether adapter slots must stay identical and resident across DP ranks,
+/// like Python's static `DPLoRAManager` mode. Engines report DP > 1 only
+/// for coordinated (MoE) DP; dense DP ranks are independent and report 1.
+/// The engine's own config check already refuses runtime updating and
+/// `max_cpu_loras != max_loras`, like Python's `resolve_dp_lora_mode`.
+fn uses_static_dp_lora(ready: &EngineCoreReadyResponse) -> bool {
+    ready.supports_lora && ready.effective_data_parallel_size > 1
 }
 
 /// Check an adapter's name and path, and that its name does not shadow a
@@ -217,13 +237,75 @@ pub(crate) fn check_lora_module(
     Ok(())
 }
 
+/// Load the operator-configured static LoRA adapters before serving, failing
+/// startup on any error like Python's `init_static_loras` does. Like Python's
+/// `process_lora_modules`, each `--default-mm-loras` adapter is served under
+/// its modality's name after the `--lora-modules` adapters.
+pub(crate) async fn load_static_loras(
+    state: &AppState,
+    lora_modules: &[LoraModulePath],
+    default_mm_loras: &DefaultMmLoras,
+) -> anyhow::Result<()> {
+    // Python refuses external and hybrid load balancing in its config check,
+    // but `vllm-rs serve` runs them on internal-LB engines, so check here that
+    // this frontend reaches every rank whose adapter slots it keeps equal.
+    let client = state.engine_core_client();
+    let ready = client.ready_response();
+    anyhow::ensure!(
+        !uses_static_dp_lora(ready)
+            || client.engine_count() as u64 == ready.effective_data_parallel_size,
+        "Data-parallel LoRA requires internal load balancing. External/hybrid load \
+         balancing is not supported."
+    );
+    load_lora_modules(state, lora_modules, "--lora-modules").await?;
+    let default_mm_loras = (default_mm_loras.iter())
+        .map(|(modality, path)| LoraModulePath {
+            name: modality.as_str().to_string(),
+            path: path.clone(),
+            base_model_name: None,
+            is_3d_lora_weight: false,
+        })
+        .collect::<Vec<_>>();
+    load_lora_modules(state, &default_mm_loras, "--default-mm-loras").await
+}
+
+async fn load_lora_modules(
+    state: &AppState,
+    modules: &[LoraModulePath],
+    source_arg: &str,
+) -> anyhow::Result<()> {
+    for module in modules {
+        let request = state.load_static_lora(module).await.with_context(|| {
+            format!(
+                "failed to load LoRA adapter `{}` from {source_arg}",
+                module.name
+            )
+        })?;
+        info!(
+            lora_name = %request.lora_name,
+            lora_int_id = request.lora_int_id,
+            lora_path = %request.lora_path,
+            "loaded static LoRA adapter"
+        );
+    }
+    Ok(())
+}
+
 impl LoraManager {
     pub fn new() -> Self {
         Self {
             adapters: RwLock::new(IndexMap::new()),
             id_counter: AtomicU64::new(0),
-            update_lock: Mutex::new(()),
+            update_lock: Mutex::new(false),
+            default_mm_modalities: Vec::new(),
         }
+    }
+
+    /// Set the modalities whose `--default-mm-loras` adapter serves chat
+    /// requests that name no adapter.
+    pub fn with_default_mm_modalities(mut self, modalities: Vec<MmModality>) -> Self {
+        self.default_mm_modalities = modalities;
+        self
     }
 
     /// Snapshot loaded LoRA adapters in load order.
@@ -231,17 +313,37 @@ impl LoraManager {
         self.adapters.read().await.values().cloned().collect()
     }
 
-    /// Resolve the requested model against one consistent LoRA registry
-    /// snapshot.
+    /// Resolve `model_name` to an adapter against one consistent LoRA registry
+    /// snapshot; a request that names none falls back to the default adapter
+    /// of the media modality it carries.
+    ///
+    /// Like Python, the fallback applies only when exactly one configured
+    /// modality matches, since a request runs at most one adapter.
     pub async fn resolve_model(
         &self,
         base_model_names: ServedModelNames,
         model_name: Option<&str>,
+        media_modalities: impl IntoIterator<Item = MmModality>,
     ) -> LoraModelResolution {
         let adapters = self.adapters.read().await;
-        let model_names = base_model_names.with_names(adapters.keys().cloned());
-        let lora_request =
-            model_name.and_then(|name| adapters.get(name)).map(LoadedLora::to_request);
+        let model_names = base_model_names.with_adapter_names(adapters.keys().cloned());
+        let lora_request = model_name
+            .and_then(|name| adapters.get(name))
+            .or_else(|| {
+                // `media_modalities` may walk the whole request, so leave it
+                // untouched unless a default is configured.
+                if self.default_mm_modalities.is_empty() {
+                    return None;
+                }
+                media_modalities
+                    .into_iter()
+                    .filter(|modality| self.default_mm_modalities.contains(modality))
+                    .unique()
+                    .filter_map(|modality| adapters.get(modality.as_str()))
+                    .exactly_one()
+                    .ok()
+            })
+            .map(LoadedLora::to_request);
 
         LoraModelResolution {
             model_names,
@@ -292,13 +394,31 @@ impl LoraManager {
             base_model_name,
             is_3d_lora_weight,
         } = module;
-        let _guard = self.update_lock.lock().await;
+        let mut load_failed = self.update_lock.lock().await;
         let adapters = self.adapters.read().await;
         let existing_lora_int_id = adapters.get(&lora_name).map(|adapter| adapter.lora_int_id);
         if !load_inplace && existing_lora_int_id.is_some() {
             return Err(LoadLoraError::AlreadyLoaded { lora_name });
         }
-
+        let ready = engine_core_client.ready_response();
+        let static_dp = uses_static_dp_lora(ready);
+        if static_dp {
+            if load_inplace {
+                bail_invalid_adapter!("Data-parallel LoRA does not support load_inplace.");
+            }
+            if *load_failed {
+                bail_invalid_adapter!(
+                    "A previous LoRA load may have left DP ranks out of sync. \
+                     Restart the engine before loading another adapter."
+                );
+            }
+            if adapters.len() >= ready.max_loras as usize {
+                bail_invalid_adapter!(
+                    "Data-parallel LoRA GPU slots are full (max_loras={}).",
+                    ready.max_loras
+                );
+            }
+        }
         let lora_int_id = existing_lora_int_id
             .unwrap_or_else(|| self.id_counter.fetch_add(1, Ordering::Relaxed) + 1);
         let adapter = LoadedLora {
@@ -314,16 +434,28 @@ impl LoraManager {
             load_inplace,
             ..adapter.to_request()
         };
-        let loaded = engine_core_client.add_lora(&lora_request).await.map_err(|source| {
-            LoadLoraError::Engine {
-                lora_name: lora_name.clone(),
-                source,
-            }
+        // Stays set if the reconciliation below cannot list the ranks' adapters.
+        *load_failed = static_dp;
+        let loaded = engine_core_client.add_lora(&lora_request).await;
+        if static_dp && !matches!(&loaded, Ok(true)) {
+            let ranks = engine_core_client
+                .call_utility::<Vec<u64>, _>("list_loras", ())
+                .await
+                .map_err(|source| LoadLoraError::Engine {
+                    lora_name: lora_name.clone(),
+                    source,
+                })?;
+            *load_failed = ranks.iter().any(|ids| ids.contains(&lora_int_id));
+        }
+        let loaded = loaded.map_err(|source| LoadLoraError::Engine {
+            lora_name: lora_name.clone(),
+            source,
         })?;
         if !loaded {
             return Err(LoadLoraError::NotLoaded { lora_name });
         }
         self.adapters.write().await.insert(lora_name, adapter.clone());
+        *load_failed = false;
         Ok(adapter)
     }
 
@@ -335,6 +467,9 @@ impl LoraManager {
         lora_name: &str,
         requested_lora_int_id: Option<u64>,
     ) -> Result<LoadedLora, UnloadLoraError> {
+        if uses_static_dp_lora(engine_core_client.ready_response()) {
+            return Err(UnloadLoraError::StaticDataParallel);
+        }
         let _guard = self.update_lock.lock().await;
         let adapter = self.adapters.read().await.get(lora_name).cloned().ok_or_else(|| {
             UnloadLoraError::NotFound {
@@ -352,19 +487,15 @@ impl LoraManager {
             });
         }
 
-        let removed =
-            engine_core_client.remove_lora(adapter.lora_int_id).await.map_err(|source| {
-                UnloadLoraError::Engine {
-                    lora_name: adapter.lora_name.clone(),
-                    source,
-                }
-            })?;
-        if !removed {
-            return Err(UnloadLoraError::NotRemoved {
-                lora_name: adapter.lora_name,
-                lora_int_id: adapter.lora_int_id,
-            });
-        }
+        // Engines only cache adapters: a generate request carries the adapter path, and an
+        // engine loads it on demand. `false` means an engine no longer has it cached (e.g. its
+        // LRU cache evicted it), which is the state unloading wants, so only errors fail here.
+        engine_core_client.remove_lora(adapter.lora_int_id).await.map_err(|source| {
+            UnloadLoraError::Engine {
+                lora_name: adapter.lora_name.clone(),
+                source,
+            }
+        })?;
 
         Ok(self.adapters.write().await.shift_remove(lora_name).unwrap_or(adapter))
     }
@@ -375,6 +506,8 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    use vllm_engine_core_client::protocol::multimodal::MmModality;
 
     use super::{LoadedLora, LoraManager, LoraPathAccessError, validate_lora_path_access};
     use crate::model_names::ServedModelNames;
@@ -407,16 +540,65 @@ mod tests {
         );
         let base = ServedModelNames::new(vec!["base".to_string()]).with_accept_any(true);
 
-        let resolution = manager.resolve_model(base.clone(), Some("adapter-a")).await;
+        let resolution = manager.resolve_model(base.clone(), Some("adapter-a"), []).await;
         assert_eq!(
             resolution.lora_request.expect("adapter selected").lora_name,
             "adapter-a"
         );
 
-        let resolution = manager.resolve_model(base, Some("unknown")).await;
+        let resolution = manager.resolve_model(base, Some("unknown"), []).await;
         assert!(resolution.lora_request.is_none());
         assert!(resolution.model_names.accepts(Some("unknown")));
         assert_eq!(resolution.model_names.primary(), "base");
+    }
+
+    /// A request that names no adapter takes the default adapter of its one
+    /// configured media modality; a named adapter wins, and two matching
+    /// defaults leave the base model.
+    #[tokio::test]
+    async fn resolve_model_falls_back_to_the_one_matching_default_mm_lora() {
+        let manager = LoraManager::new()
+            .with_default_mm_modalities(vec![MmModality::Audio, MmModality::Image]);
+        for (lora_int_id, lora_name) in (1..).zip(["audio", "image", "video", "adapter-a"]) {
+            manager.adapters.write().await.insert(
+                lora_name.to_string(),
+                LoadedLora {
+                    lora_name: lora_name.to_string(),
+                    lora_int_id,
+                    lora_path: format!("org/{lora_name}"),
+                    base_model_name: None,
+                    is_3d_lora_weight: false,
+                },
+            );
+        }
+        let resolve = |model: &'static str, modalities: &'static [MmModality]| {
+            let manager = &manager;
+            async move {
+                let base = ServedModelNames::new(vec!["base".to_string()]);
+                let resolution =
+                    manager.resolve_model(base, Some(model), modalities.iter().copied()).await;
+                resolution.lora_request.map(|request| request.lora_name)
+            }
+        };
+
+        assert_eq!(
+            resolve("base", &[MmModality::Audio]).await.as_deref(),
+            Some("audio")
+        );
+        // `video` is loaded but is not a configured default.
+        assert_eq!(
+            resolve("base", &[MmModality::Image, MmModality::Video]).await.as_deref(),
+            Some("image")
+        );
+        assert_eq!(
+            resolve("base", &[MmModality::Audio, MmModality::Image]).await,
+            None
+        );
+        assert_eq!(resolve("base", &[]).await, None);
+        assert_eq!(
+            resolve("adapter-a", &[MmModality::Audio]).await.as_deref(),
+            Some("adapter-a")
+        );
     }
 
     #[test]
