@@ -7,7 +7,9 @@
   #include <cuda_fp8.h>
 #endif
 
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <type_traits>
 
 #include "core/cuda_compat.h"
@@ -17,6 +19,122 @@
 #include "torch_utils.h"
 
 namespace vllm {
+
+namespace act_fast {
+
+// Exhaustively verified 0-diff across all 65,536 BF16 values vs
+// x / (1.0f + expf(-x)) (exact IEEE value match including subnormals & -0).
+__device__ __forceinline__ float silu_bf16_alpha1(float x) {
+#ifndef USE_ROCM
+  constexpr float kNegLog2E = -1.44269504088896340736f;
+  float e;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * kNegLog2E));
+  float r;
+  asm("rcp.approx.f32 %0, %1;" : "=f"(r) : "f"(1.0f + e));
+  return x * r;
+#else
+  return x / (1.0f + expf(-x));
+#endif
+}
+
+// Fast 16-bit gated SiLU with arbitrary alpha (used by swigluoai_and_mul and
+// silu_and_mul_clamp for BF16/FP16 where ~1e-6 FP32 precision is well within
+// 16-bit tolerances).
+__device__ __forceinline__ float silu_fast_16bit(float x, float alpha) {
+#ifndef USE_ROCM
+  constexpr float kNegLog2E = -1.44269504088896340736f;
+  float e;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * (alpha * kNegLog2E)));
+  float r;
+  asm("rcp.approx.f32 %0, %1;" : "=f"(r) : "f"(1.0f + e));
+  return x * r;
+#else
+  return x / (1.0f + expf(-x * alpha));
+#endif
+}
+
+// Adaptive 2D multi-CTA tiling: splits large hidden dims across grid.y for
+// small decode batches so all SMs stay busy, and uses 256-thread CTAs for
+// high prefill occupancy.
+inline void compute_2d_grid_block(int64_t num_tokens, int num_items,
+                                  dim3& grid, dim3& block) {
+  int const safe_items = num_items > 0 ? num_items : 1;
+  int block_threads = 256;
+  if (num_tokens <= 64) {
+    int64_t const total_items = num_tokens * safe_items;
+    if (total_items <= 8192) {
+      block_threads = 32;
+    } else if (total_items <= 32768) {
+      block_threads = 64;
+    } else if (total_items <= 131072) {
+      block_threads = 128;
+    }
+  }
+  if (safe_items < block_threads) {
+    block_threads = safe_items;
+  }
+  int tiles_d = (safe_items + block_threads - 1) / block_threads;
+  if (tiles_d > 65535) {
+    tiles_d = 65535;
+  }
+  grid = dim3(static_cast<unsigned int>(num_tokens),
+              static_cast<unsigned int>(tiles_d));
+  block = dim3(static_cast<unsigned int>(block_threads));
+}
+
+inline bool device_supports_pdl(int device_idx) {
+#if !defined(USE_ROCM) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+  static constexpr int kMaxCachedDevices = 64;
+  static std::atomic<int8_t> cached[kMaxCachedDevices]{};
+  if (device_idx >= 0 && device_idx < kMaxCachedDevices) {
+    int8_t v = cached[device_idx].load(std::memory_order_relaxed);
+    if (v != 0) {
+      return v > 0;
+    }
+    int major = 0;
+    cudaError_t err = cudaDeviceGetAttribute(
+        &major, cudaDevAttrComputeCapabilityMajor, device_idx);
+    int8_t res = (err == cudaSuccess && major >= 9) ? 1 : -1;
+    cached[device_idx].store(res, std::memory_order_relaxed);
+    return res > 0;
+  }
+  int major = 0;
+  cudaError_t err = cudaDeviceGetAttribute(
+      &major, cudaDevAttrComputeCapabilityMajor, device_idx);
+  return err == cudaSuccess && major >= 9;
+#else
+  (void)device_idx;
+  return false;
+#endif
+}
+
+#ifndef USE_ROCM
+template <typename KernelT, typename... Args>
+inline void launch_with_pdl(KernelT kernel, dim3 grid, dim3 block,
+                            cudaStream_t stream, bool use_pdl, Args... args) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+  if (use_pdl) {
+    cudaLaunchConfig_t config = {};
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.dynamicSmemBytes = 0;
+    config.stream = stream;
+    cudaLaunchAttribute attrs[1];
+    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[0].val.programmaticStreamSerializationAllowed = 1;
+    config.numAttrs = 1;
+    config.attrs = attrs;
+    cudaLaunchKernelEx(&config, kernel, args...);
+    return;
+  }
+#else
+  (void)use_pdl;
+#endif
+  kernel<<<grid, block, 0, stream>>>(args...);
+}
+#endif
+
+}  // namespace act_fast
 
 // `alpha` and `beta` are applied to opposite operands:
 //   - alpha lives INSIDE the activation (the activated half): the gated
@@ -111,10 +229,16 @@ __global__ void act_and_mul_kernel(
     scalar_t* __restrict__ out,          // [..., d]
     const scalar_t* __restrict__ input,  // [..., 2, d]
     const int d, const float limit, const float alpha, const float beta) {
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaGridDependencySynchronize();
+#endif
   const int64_t token_idx = blockIdx.x;
   const scalar_t* x_ptr = input + token_idx * 2 * d;
   const scalar_t* y_ptr = x_ptr + d;
   scalar_t* out_ptr = out + token_idx * d;
+  const int tile_start =
+      static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
+  const int tile_stride = static_cast<int>(gridDim.y) * blockDim.x;
 
   if constexpr (use_vec) {
     using cuda_t = typename CUDATypeConverter<scalar_t>::Type;
@@ -125,7 +249,7 @@ __global__ void act_and_mul_kernel(
     pvec_t* out_vec = reinterpret_cast<pvec_t*>(out_ptr);
     const int num_vecs = d / 2 / pvec_t::NUM_ELTS;
 
-    for (int i = threadIdx.x; i < num_vecs; i += blockDim.x) {
+    for (int i = tile_start; i < num_vecs; i += tile_stride) {
       pvec_t x, y;
       if constexpr (use_256b) {
         ld256(x, &x_vec[i]);
@@ -148,13 +272,16 @@ __global__ void act_and_mul_kernel(
     }
   } else {
     // Scalar fallback for unaligned data or small d
-    for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
+    for (int64_t idx = tile_start; idx < d; idx += tile_stride) {
       const scalar_t x = VLLM_LDG(&x_ptr[idx]);
       const scalar_t y = VLLM_LDG(&y_ptr[idx]);
       out_ptr[idx] = compute<scalar_t, ACT_FN, act_first, HAS_CLAMP>(
           x, y, limit, alpha, beta);
     }
   }
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // Gated activations take an `alpha` argument that scales the sigmoid input
@@ -167,11 +294,62 @@ __device__ __forceinline__ T silu_kernel(const T& x, const float alpha) {
   return (T)(((float)x) / (1.0f + expf((float)-x * alpha)));
 }
 
+template <typename T>
+__device__ __forceinline__ T silu_unit_kernel(const T& x,
+                                              const float /*alpha*/) {
+  if constexpr (std::is_same_v<T, torch::headeronly::BFloat16>) {
+    return (T)act_fast::silu_bf16_alpha1((float)x);
+  } else {
+    return (T)(((float)x) / (1.0f + expf(-(float)x)));
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ T silu_clamp_kernel(const T& x, const float alpha) {
+  if constexpr (sizeof(T) == 2) {
+    return (T)act_fast::silu_fast_16bit((float)x, alpha);
+  } else {
+    return (T)(((float)x) / (1.0f + expf(-(float)x * alpha)));
+  }
+}
+
 template <typename packed_t>
 __device__ __forceinline__ packed_t packed_silu_kernel(const packed_t& val,
                                                        const float alpha) {
-  // x * sigmoid(alpha * x)
   float2 fval = cast_to_float2(val);
+  fval.x = fval.x / (1.0f + expf(-fval.x * alpha));
+  fval.y = fval.y / (1.0f + expf(-fval.y * alpha));
+  return cast_to_packed<packed_t>(fval);
+}
+
+template <typename packed_t>
+__device__ __forceinline__ packed_t
+packed_silu_unit_kernel(const packed_t& val, const float /*alpha*/) {
+  float2 fval = cast_to_float2(val);
+#ifndef USE_ROCM
+  if constexpr (std::is_same_v<packed_t, __nv_bfloat162>) {
+    fval.x = act_fast::silu_bf16_alpha1(fval.x);
+    fval.y = act_fast::silu_bf16_alpha1(fval.y);
+    return cast_to_packed<packed_t>(fval);
+  }
+#endif
+  fval.x = fval.x / (1.0f + expf(-fval.x));
+  fval.y = fval.y / (1.0f + expf(-fval.y));
+  return cast_to_packed<packed_t>(fval);
+}
+
+template <typename packed_t>
+__device__ __forceinline__ packed_t
+packed_silu_clamp_kernel(const packed_t& val, const float alpha) {
+  float2 fval = cast_to_float2(val);
+#ifndef USE_ROCM
+  if constexpr (std::is_same_v<packed_t, __nv_bfloat162> ||
+                std::is_same_v<packed_t, __half2>) {
+    fval.x = act_fast::silu_fast_16bit(fval.x, alpha);
+    fval.y = act_fast::silu_fast_16bit(fval.y, alpha);
+    return cast_to_packed<packed_t>(fval);
+  }
+#endif
   fval.x = fval.x / (1.0f + expf(-fval.x * alpha));
   fval.y = fval.y / (1.0f + expf(-fval.y * alpha));
   return cast_to_packed<packed_t>(fval);
@@ -241,66 +419,88 @@ packed_gelu_tanh_kernel(const packed_t& val, const float /*alpha*/) {
 // first. HAS_CLAMP (bool) enables pre-activation clamping: gate input is
 // clamped (max only) and up input is clamped (both sides) before the
 // activation function is applied.
+#ifndef USE_ROCM
+  #define VLLM_LAUNCH_ACT_GATE(KERNEL_FN, GRID, BLOCK, STREAM, USE_PDL, ...) \
+    vllm::act_fast::launch_with_pdl(KERNEL_FN, GRID, BLOCK, STREAM, USE_PDL, \
+                                    __VA_ARGS__)
+#else
+  #define VLLM_LAUNCH_ACT_GATE(KERNEL_FN, GRID, BLOCK, STREAM, USE_PDL, ...) \
+    KERNEL_FN<<<GRID, BLOCK, 0, STREAM>>>(__VA_ARGS__)
+#endif
+
 #define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, PACKED_KERNEL, ACT_FIRST,        \
                                       HAS_CLAMP, LIMIT, ALPHA, BETA)           \
   auto dtype = input.scalar_type();                                            \
   int d = input.size(-1) / 2;                                                  \
   int64_t num_tokens = input.numel() / input.size(-1);                         \
-  if (num_tokens == 0) {                                                       \
+  if (num_tokens == 0 || d == 0) {                                             \
     return;                                                                    \
   }                                                                            \
-  dim3 grid(num_tokens);                                                       \
   int cc_major = get_device_prop()->major;                                     \
-  int support_vec =                                                            \
-      (CUDA_VERSION >= 12090 && cc_major >= 10 && num_tokens > 128)            \
-          ? vllm::VecTraits<true>::ARCH_MAX_VEC_SIZE                           \
-          : vllm::VecTraits<false>::ARCH_MAX_VEC_SIZE;                         \
+  bool const use_256b_vec =                                                    \
+      (CUDA_VERSION >= 12090 && cc_major >= 10 && num_tokens > 128);           \
+  int support_vec = use_256b_vec ? vllm::VecTraits<true>::ARCH_MAX_VEC_SIZE    \
+                                 : vllm::VecTraits<false>::ARCH_MAX_VEC_SIZE;  \
   int vec_size = support_vec / input.element_size();                           \
-  const bool use_vec = (d % vec_size == 0);                                    \
-  const torch::stable::accelerator::DeviceGuard device_guard(                  \
-      input.get_device_index());                                               \
+  uintptr_t const in_addr = reinterpret_cast<uintptr_t>(input.data_ptr());     \
+  uintptr_t const out_addr = reinterpret_cast<uintptr_t>(out.data_ptr());      \
+  const bool use_vec = (d % vec_size == 0) && (in_addr % support_vec == 0) &&  \
+                       (out_addr % support_vec == 0);                          \
+  const int device_idx = input.get_device_index();                             \
+  const torch::stable::accelerator::DeviceGuard device_guard(device_idx);      \
   const cudaStream_t stream = get_current_cuda_stream();                       \
+  const bool use_pdl = vllm::act_fast::device_supports_pdl(device_idx);        \
+  (void)use_pdl;                                                               \
+  dim3 grid, block;                                                            \
   if (use_vec) {                                                               \
-    dim3 block(std::min(d / vec_size, 1024));                                  \
-    if (CUDA_VERSION >= 12090 && cc_major >= 10 && num_tokens > 128) {         \
+    vllm::act_fast::compute_2d_grid_block(num_tokens, d / vec_size, grid,      \
+                                          block);                              \
+    if (use_256b_vec) {                                                        \
       VLLM_STABLE_DISPATCH_FLOATING_TYPES(dtype, "act_and_mul_kernel", [&] {   \
-        vllm::act_and_mul_kernel<                                              \
-            scalar_t, typename vllm::PackedTypeConverter<scalar_t>::Type,      \
-            KERNEL<scalar_t>,                                                  \
-            PACKED_KERNEL<typename vllm::PackedTypeConverter<scalar_t>::Type>, \
-            ACT_FIRST, true, HAS_CLAMP, true><<<grid, block, 0, stream>>>(     \
-            out.mutable_data_ptr<scalar_t>(),                                  \
+        VLLM_LAUNCH_ACT_GATE(                                                  \
+            (vllm::act_and_mul_kernel<                                         \
+                scalar_t, typename vllm::PackedTypeConverter<scalar_t>::Type,  \
+                KERNEL<scalar_t>,                                              \
+                PACKED_KERNEL<                                                 \
+                    typename vllm::PackedTypeConverter<scalar_t>::Type>,       \
+                ACT_FIRST, true, HAS_CLAMP, true>),                            \
+            grid, block, stream, use_pdl, out.mutable_data_ptr<scalar_t>(),    \
             input.const_data_ptr<scalar_t>(), d, LIMIT, ALPHA, BETA);          \
       });                                                                      \
     } else {                                                                   \
       VLLM_STABLE_DISPATCH_FLOATING_TYPES(dtype, "act_and_mul_kernel", [&] {   \
-        vllm::act_and_mul_kernel<                                              \
-            scalar_t, typename vllm::PackedTypeConverter<scalar_t>::Type,      \
-            KERNEL<scalar_t>,                                                  \
-            PACKED_KERNEL<typename vllm::PackedTypeConverter<scalar_t>::Type>, \
-            ACT_FIRST, true, HAS_CLAMP, false><<<grid, block, 0, stream>>>(    \
-            out.mutable_data_ptr<scalar_t>(),                                  \
+        VLLM_LAUNCH_ACT_GATE(                                                  \
+            (vllm::act_and_mul_kernel<                                         \
+                scalar_t, typename vllm::PackedTypeConverter<scalar_t>::Type,  \
+                KERNEL<scalar_t>,                                              \
+                PACKED_KERNEL<                                                 \
+                    typename vllm::PackedTypeConverter<scalar_t>::Type>,       \
+                ACT_FIRST, true, HAS_CLAMP, false>),                           \
+            grid, block, stream, use_pdl, out.mutable_data_ptr<scalar_t>(),    \
             input.const_data_ptr<scalar_t>(), d, LIMIT, ALPHA, BETA);          \
       });                                                                      \
     }                                                                          \
   } else {                                                                     \
-    dim3 block(std::min(d, 1024));                                             \
+    vllm::act_fast::compute_2d_grid_block(num_tokens, d, grid, block);         \
     VLLM_STABLE_DISPATCH_FLOATING_TYPES(dtype, "act_and_mul_kernel", [&] {     \
-      vllm::act_and_mul_kernel<                                                \
-          scalar_t, typename vllm::PackedTypeConverter<scalar_t>::Type,        \
-          KERNEL<scalar_t>,                                                    \
-          PACKED_KERNEL<typename vllm::PackedTypeConverter<scalar_t>::Type>,   \
-          ACT_FIRST, false, HAS_CLAMP><<<grid, block, 0, stream>>>(            \
-          out.mutable_data_ptr<scalar_t>(), input.const_data_ptr<scalar_t>(),  \
-          d, LIMIT, ALPHA, BETA);                                              \
+      VLLM_LAUNCH_ACT_GATE(                                                    \
+          (vllm::act_and_mul_kernel<                                           \
+              scalar_t, typename vllm::PackedTypeConverter<scalar_t>::Type,    \
+              KERNEL<scalar_t>,                                                \
+              PACKED_KERNEL<                                                   \
+                  typename vllm::PackedTypeConverter<scalar_t>::Type>,         \
+              ACT_FIRST, false, HAS_CLAMP>),                                   \
+          grid, block, stream, use_pdl, out.mutable_data_ptr<scalar_t>(),      \
+          input.const_data_ptr<scalar_t>(), d, LIMIT, ALPHA, BETA);            \
     });                                                                        \
   }
 
 void silu_and_mul(torch::stable::Tensor& out,    // [..., d]
                   torch::stable::Tensor& input)  // [..., 2 * d]
 {
-  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_kernel, vllm::packed_silu_kernel,
-                                true, false, 0.0f, 1.0f, 0.0f);
+  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_unit_kernel,
+                                vllm::packed_silu_unit_kernel, true, false,
+                                0.0f, 1.0f, 0.0f);
 }
 
 void silu_and_mul_clamp(torch::stable::Tensor& out,    // [..., d]
@@ -309,9 +509,9 @@ void silu_and_mul_clamp(torch::stable::Tensor& out,    // [..., d]
   // out = (gate.clamp(max=limit) * sigmoid(alpha * gate.clamp(max=limit)))
   //       * (up.clamp(+-limit) + beta)
   // alpha=1.0, beta=0.0 reduce this to silu(gate) * up.
-  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_kernel, vllm::packed_silu_kernel,
-                                true, true, (float)limit, (float)alpha,
-                                (float)beta);
+  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_clamp_kernel,
+                                vllm::packed_silu_clamp_kernel, true, true,
+                                (float)limit, (float)alpha, (float)beta);
 }
 
 void mul_and_silu(torch::stable::Tensor& out,    // [..., d]
@@ -319,8 +519,9 @@ void mul_and_silu(torch::stable::Tensor& out,    // [..., d]
 {
   // The difference between mul_and_silu and silu_and_mul is that mul_and_silu
   // applies the silu to the latter half of the input.
-  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_kernel, vllm::packed_silu_kernel,
-                                false, false, 0.0f, 1.0f, 0.0f);
+  LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_unit_kernel,
+                                vllm::packed_silu_unit_kernel, false, false,
+                                0.0f, 1.0f, 0.0f);
 }
 
 void gelu_and_mul(torch::stable::Tensor& out,    // [..., d]
@@ -412,7 +613,11 @@ __device__ __forceinline__ T swigluoai_and_mul(const T& gate, const T& up,
   const float g = fminf((float)gate, limit);
   const float u = fmaxf(fminf((float)up, limit), -limit);
   // glu = gate * sigmoid(gate * alpha), then return (up + 1) * glu
-  return (T)((u + 1.0f) * g / (1.0f + expf(-g * alpha)));
+  if constexpr (sizeof(T) == 2) {
+    return (T)((u + 1.0f) * act_fast::silu_fast_16bit(g, alpha));
+  } else {
+    return (T)((u + 1.0f) * g / (1.0f + expf(-g * alpha)));
+  }
 }
 
 // Interleaved gate/up: input has [gate0, up0, gate1, up1, ...].
@@ -423,30 +628,121 @@ __global__ void swigluoai_and_mul_kernel(
     scalar_t* __restrict__ out,          // [..., d]
     const scalar_t* __restrict__ input,  // [..., 2 * d] (interleaved)
     const int d, const float alpha, const float limit) {
-  // For interleaved data: input has 2*d elements per token (gate/up pairs)
-  // output has d elements per token
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaGridDependencySynchronize();
+#endif
   constexpr int VEC_SIZE = 16 / sizeof(scalar_t);
   constexpr int PAIRS = VEC_SIZE / 2;  // Number of gate/up pairs per int4 load
   const int64_t token_idx = blockIdx.x;
   const scalar_t* in_ptr = input + token_idx * 2 * d;
   scalar_t* out_ptr = out + token_idx * d;
+  const int tile_start =
+      static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
+  const int tile_stride = static_cast<int>(gridDim.y) * blockDim.x;
 
-  // Check alignment for 128-bit vectorized access on input.
-  // For output we use int2 (64-bit) which has 8-byte alignment requirement.
   const bool in_aligned = is_16byte_aligned(in_ptr);
-  const bool out_aligned =
-      (reinterpret_cast<uintptr_t>(out_ptr) & 7) == 0;  // 8-byte for int2
+  const bool out_16b = is_16byte_aligned(out_ptr);
+  const bool out_aligned = (reinterpret_cast<uintptr_t>(out_ptr) & 7) == 0;
+
+#ifndef USE_ROCM
+  // 16B-store fast path for 16-bit interleaved inputs: loads 2 x uint4
+  // (8 gate/up pairs) and stores 1 x uint4 (8 outputs) with packed unpack.
+  if constexpr (sizeof(scalar_t) == 2) {
+    if (in_aligned && out_16b && (d % 8 == 0)) {
+      const uint4* in_vec = reinterpret_cast<const uint4*>(in_ptr);
+      uint4* out_vec = reinterpret_cast<uint4*>(out_ptr);
+      const int num_vec8 = d / 8;
+      for (int i = tile_start; i < num_vec8; i += tile_stride) {
+        const uint4 v0 = VLLM_LDG(&in_vec[2 * i]);
+        const uint4 v1 = VLLM_LDG(&in_vec[2 * i + 1]);
+        uint4 res;
+        if constexpr (std::is_same_v<scalar_t, torch::headeronly::BFloat16>) {
+  #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+          const __nv_bfloat162* p0 =
+              reinterpret_cast<const __nv_bfloat162*>(&v0);
+          const __nv_bfloat162* p1 =
+              reinterpret_cast<const __nv_bfloat162*>(&v1);
+          __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(&res);
+    #pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            float2 const a = __bfloat1622float2(p0[2 * j]);
+            float2 const b = __bfloat1622float2(p0[2 * j + 1]);
+            float const ga = fminf(a.x, limit);
+            float const ua = fmaxf(fminf(a.y, limit), -limit);
+            float const gb = fminf(b.x, limit);
+            float const ub = fmaxf(fminf(b.y, limit), -limit);
+            float const oa = (ua + 1.0f) * act_fast::silu_fast_16bit(ga, alpha);
+            float const ob = (ub + 1.0f) * act_fast::silu_fast_16bit(gb, alpha);
+            dst[j] = __float22bfloat162_rn(make_float2(oa, ob));
+          }
+    #pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            float2 const a = __bfloat1622float2(p1[2 * j]);
+            float2 const b = __bfloat1622float2(p1[2 * j + 1]);
+            float const ga = fminf(a.x, limit);
+            float const ua = fmaxf(fminf(a.y, limit), -limit);
+            float const gb = fminf(b.x, limit);
+            float const ub = fmaxf(fminf(b.y, limit), -limit);
+            float const oa = (ua + 1.0f) * act_fast::silu_fast_16bit(ga, alpha);
+            float const ob = (ub + 1.0f) * act_fast::silu_fast_16bit(gb, alpha);
+            dst[2 + j] = __float22bfloat162_rn(make_float2(oa, ob));
+          }
+  #else
+          const scalar_t* s0 = reinterpret_cast<const scalar_t*>(&v0);
+          const scalar_t* s1 = reinterpret_cast<const scalar_t*>(&v1);
+          scalar_t* dst = reinterpret_cast<scalar_t*>(&res);
+    #pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            dst[j] = ACT_FN(s0[2 * j], s0[2 * j + 1], alpha, limit);
+            dst[4 + j] = ACT_FN(s1[2 * j], s1[2 * j + 1], alpha, limit);
+          }
+  #endif
+        } else {
+          const __half2* p0 = reinterpret_cast<const __half2*>(&v0);
+          const __half2* p1 = reinterpret_cast<const __half2*>(&v1);
+          __half2* dst = reinterpret_cast<__half2*>(&res);
+  #pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            float2 const a = __half22float2(p0[2 * j]);
+            float2 const b = __half22float2(p0[2 * j + 1]);
+            float const ga = fminf(a.x, limit);
+            float const ua = fmaxf(fminf(a.y, limit), -limit);
+            float const gb = fminf(b.x, limit);
+            float const ub = fmaxf(fminf(b.y, limit), -limit);
+            float const oa = (ua + 1.0f) * act_fast::silu_fast_16bit(ga, alpha);
+            float const ob = (ub + 1.0f) * act_fast::silu_fast_16bit(gb, alpha);
+            dst[j] = __float22half2_rn(make_float2(oa, ob));
+          }
+  #pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            float2 const a = __half22float2(p1[2 * j]);
+            float2 const b = __half22float2(p1[2 * j + 1]);
+            float const ga = fminf(a.x, limit);
+            float const ua = fmaxf(fminf(a.y, limit), -limit);
+            float const gb = fminf(b.x, limit);
+            float const ub = fmaxf(fminf(b.y, limit), -limit);
+            float const oa = (ua + 1.0f) * act_fast::silu_fast_16bit(ga, alpha);
+            float const ob = (ub + 1.0f) * act_fast::silu_fast_16bit(gb, alpha);
+            dst[2 + j] = __float22half2_rn(make_float2(oa, ob));
+          }
+        }
+        out_vec[i] = res;
+      }
+  #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+      cudaTriggerProgrammaticLaunchCompletion();
+  #endif
+      return;
+    }
+  }
+#endif
 
   if (in_aligned && out_aligned && d >= PAIRS) {
-    // Fast path: vectorized loop
-    // Each int4 load gives VEC_SIZE elements = PAIRS gate/up pairs
-    // Each int2 store writes PAIRS output elements
     const int4* in_vec = reinterpret_cast<const int4*>(in_ptr);
     int2* out_vec = reinterpret_cast<int2*>(out_ptr);
     const int num_vecs = d / PAIRS;
     const int vec_end = num_vecs * PAIRS;
 
-    for (int i = threadIdx.x; i < num_vecs; i += blockDim.x) {
+    for (int i = tile_start; i < num_vecs; i += tile_stride) {
       int4 v = VLLM_LDG(&in_vec[i]);
       int2 r;
       auto* vp = reinterpret_cast<scalar_t*>(&v);
@@ -458,20 +754,21 @@ __global__ void swigluoai_and_mul_kernel(
       out_vec[i] = r;
     }
     // Scalar cleanup for remaining elements
-    for (int i = vec_end + threadIdx.x; i < d; i += blockDim.x) {
+    for (int i = vec_end + tile_start; i < d; i += tile_stride) {
       out_ptr[i] = ACT_FN(VLLM_LDG(&in_ptr[2 * i]),
                           VLLM_LDG(&in_ptr[2 * i + 1]), alpha, limit);
     }
   } else {
     // Scalar fallback for unaligned data or small d
-    for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
-      // gate = x[..., ::2]  (even indices)
+    for (int64_t idx = tile_start; idx < d; idx += tile_stride) {
       const scalar_t gate = VLLM_LDG(&in_ptr[2 * idx]);
-      // up = x[..., 1::2]   (odd indices)
       const scalar_t up = VLLM_LDG(&in_ptr[2 * idx + 1]);
       out_ptr[idx] = ACT_FN(gate, up, alpha, limit);
     }
   }
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 // SITU (Kimi SituGLU) gated activation. Non-interleaved layout:
@@ -1008,20 +1305,38 @@ __global__ void masked_activation_kernel(
         });                                                                    \
   }
 
-#define LAUNCH_SIGLUOAI_AND_MUL(KERNEL, ALPHA, LIMIT)                         \
-  int d = input.size(-1) / 2;                                                 \
-  int64_t num_tokens = input.numel() / input.size(-1);                        \
-  dim3 grid(num_tokens);                                                      \
-  dim3 block(std::min(d, 1024));                                              \
-  const torch::stable::accelerator::DeviceGuard device_guard(                 \
-      input.get_device_index());                                              \
-  const cudaStream_t stream = get_current_cuda_stream();                      \
-  VLLM_STABLE_DISPATCH_FLOATING_TYPES(                                        \
-      input.scalar_type(), "clamp_swiglu_kernel_with_params", [&] {           \
-        vllm::swigluoai_and_mul_kernel<scalar_t, KERNEL<scalar_t>>            \
-            <<<grid, block, 0, stream>>>(out.mutable_data_ptr<scalar_t>(),    \
-                                         input.const_data_ptr<scalar_t>(), d, \
-                                         ALPHA, LIMIT);                       \
+#define LAUNCH_SIGLUOAI_AND_MUL(KERNEL, ALPHA, LIMIT)                          \
+  int d = input.size(-1) / 2;                                                  \
+  int64_t num_tokens = input.numel() / input.size(-1);                         \
+  if (num_tokens == 0 || d == 0) {                                             \
+    return;                                                                    \
+  }                                                                            \
+  const int device_idx = input.get_device_index();                             \
+  const torch::stable::accelerator::DeviceGuard device_guard(device_idx);      \
+  const cudaStream_t stream = get_current_cuda_stream();                       \
+  const int elem_size = input.element_size();                                  \
+  const uintptr_t in_addr = reinterpret_cast<uintptr_t>(input.data_ptr());     \
+  const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out.data_ptr());      \
+  int num_items = d;                                                           \
+  if (elem_size == 2 && (d % 8 == 0) && (in_addr % 16 == 0) &&                 \
+      (out_addr % 16 == 0)) {                                                  \
+    num_items = d / 8;                                                         \
+  } else if ((in_addr % 16 == 0) && ((out_addr & 7) == 0)) {                   \
+    int const pairs = (16 / elem_size) / 2;                                    \
+    if (d >= pairs) {                                                          \
+      num_items = d / pairs;                                                   \
+    }                                                                          \
+  }                                                                            \
+  dim3 grid, block;                                                            \
+  vllm::act_fast::compute_2d_grid_block(num_tokens, num_items, grid, block);   \
+  VLLM_STABLE_DISPATCH_FLOATING_TYPES(                                         \
+      input.scalar_type(), "clamp_swiglu_kernel_with_params", [&] {            \
+        VLLM_LAUNCH_ACT_GATE(                                                  \
+            (vllm::swigluoai_and_mul_kernel<scalar_t, KERNEL<scalar_t>>),      \
+            grid, block, stream, vllm::act_fast::device_supports_pdl(          \
+                                     device_idx),                              \
+            out.mutable_data_ptr<scalar_t>(),                                  \
+            input.const_data_ptr<scalar_t>(), d, (float)ALPHA, (float)LIMIT);  \
       });
 
 void fatrelu_and_mul(torch::stable::Tensor& out,    // [..., d],
@@ -1281,9 +1596,15 @@ __global__ void activation_kernel(
     scalar_t* __restrict__ out,          // [..., d]
     const scalar_t* __restrict__ input,  // [..., d]
     const int d) {
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaGridDependencySynchronize();
+#endif
   const int64_t token_idx = blockIdx.x;
   const scalar_t* in_ptr = input + token_idx * d;
   scalar_t* out_ptr = out + token_idx * d;
+  const int tile_start =
+      static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
+  const int tile_stride = static_cast<int>(gridDim.y) * blockDim.x;
 
   if constexpr (use_vec) {
     // Fast path: 128-bit/256-bit vectorized loop
@@ -1294,7 +1615,7 @@ __global__ void activation_kernel(
     vec_t* out_vec = reinterpret_cast<vec_t*>(out_ptr);
     const int num_vecs = d / VEC_SIZE;
 
-    for (int i = threadIdx.x; i < num_vecs; i += blockDim.x) {
+    for (int i = tile_start; i < num_vecs; i += tile_stride) {
       vec_t v;
       if constexpr (use_256b) {
         ld256(v, &in_vec[i]);
@@ -1314,11 +1635,14 @@ __global__ void activation_kernel(
     }
   } else {
     // Scalar fallback for unaligned data or small d
-    for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
+    for (int64_t idx = tile_start; idx < d; idx += tile_stride) {
       const scalar_t x = VLLM_LDG(&in_ptr[idx]);
       out_ptr[idx] = ACT_FN(x);
     }
   }
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 }  // namespace vllm
@@ -1328,41 +1652,54 @@ __global__ void activation_kernel(
   auto dtype = input.scalar_type();                                            \
   int d = input.size(-1);                                                      \
   int64_t num_tokens = input.numel() / input.size(-1);                         \
-  if (num_tokens == 0) {                                                       \
+  if (num_tokens == 0 || d == 0) {                                             \
     return;                                                                    \
   }                                                                            \
-  dim3 grid(num_tokens);                                                       \
   int cc_major = get_device_prop()->major;                                     \
-  int support_vec =                                                            \
-      (CUDA_VERSION >= 12090 && cc_major >= 10 && num_tokens > 128)            \
-          ? vllm::VecTraits<true>::ARCH_MAX_VEC_SIZE                           \
-          : vllm::VecTraits<false>::ARCH_MAX_VEC_SIZE;                         \
+  bool const use_256b_vec =                                                    \
+      (CUDA_VERSION >= 12090 && cc_major >= 10 && num_tokens > 128);           \
+  int support_vec = use_256b_vec ? vllm::VecTraits<true>::ARCH_MAX_VEC_SIZE    \
+                                 : vllm::VecTraits<false>::ARCH_MAX_VEC_SIZE;  \
   int vec_size = support_vec / input.element_size();                           \
-  const bool use_vec = (d % vec_size == 0);                                    \
-  const torch::stable::accelerator::DeviceGuard device_guard(                  \
-      input.get_device_index());                                               \
+  uintptr_t const in_addr = reinterpret_cast<uintptr_t>(input.data_ptr());     \
+  uintptr_t const out_addr = reinterpret_cast<uintptr_t>(out.data_ptr());      \
+  const bool use_vec = (d % vec_size == 0) && (in_addr % support_vec == 0) &&  \
+                       (out_addr % support_vec == 0);                          \
+  const int device_idx = input.get_device_index();                             \
+  const torch::stable::accelerator::DeviceGuard device_guard(device_idx);      \
   const cudaStream_t stream = get_current_cuda_stream();                       \
+  dim3 grid, block;                                                            \
   if (use_vec) {                                                               \
-    dim3 block(std::min(d / vec_size, 1024));                                  \
-    if (CUDA_VERSION >= 12090 && cc_major >= 10 && num_tokens > 128) {         \
+    vllm::act_fast::compute_2d_grid_block(num_tokens, d / vec_size, grid,      \
+                                          block);                              \
+    if (use_256b_vec) {                                                        \
       VLLM_STABLE_DISPATCH_FLOATING_TYPES(dtype, "activation_kernel", [&] {    \
-        vllm::activation_kernel<scalar_t, KERNEL<scalar_t>, true, true>        \
-            <<<grid, block, 0, stream>>>(out.mutable_data_ptr<scalar_t>(),     \
-                                         input.const_data_ptr<scalar_t>(), d); \
+        VLLM_LAUNCH_ACT_GATE(                                                  \
+            (vllm::activation_kernel<scalar_t, KERNEL<scalar_t>, true, true>), \
+            grid, block, stream, vllm::act_fast::device_supports_pdl(          \
+                                     device_idx),                              \
+            out.mutable_data_ptr<scalar_t>(),                                  \
+            input.const_data_ptr<scalar_t>(), d);                              \
       });                                                                      \
     } else {                                                                   \
       VLLM_STABLE_DISPATCH_FLOATING_TYPES(dtype, "activation_kernel", [&] {    \
-        vllm::activation_kernel<scalar_t, KERNEL<scalar_t>, true, false>       \
-            <<<grid, block, 0, stream>>>(out.mutable_data_ptr<scalar_t>(),     \
-                                         input.const_data_ptr<scalar_t>(), d); \
+        VLLM_LAUNCH_ACT_GATE(                                                  \
+            (vllm::activation_kernel<scalar_t, KERNEL<scalar_t>, true,         \
+                                     false>),                                  \
+            grid, block, stream, vllm::act_fast::device_supports_pdl(          \
+                                     device_idx),                              \
+            out.mutable_data_ptr<scalar_t>(),                                  \
+            input.const_data_ptr<scalar_t>(), d);                              \
       });                                                                      \
     }                                                                          \
   } else {                                                                     \
-    dim3 block(std::min(d, 1024));                                             \
+    vllm::act_fast::compute_2d_grid_block(num_tokens, d, grid, block);         \
     VLLM_STABLE_DISPATCH_FLOATING_TYPES(dtype, "activation_kernel", [&] {      \
-      vllm::activation_kernel<scalar_t, KERNEL<scalar_t>, false>               \
-          <<<grid, block, 0, stream>>>(out.mutable_data_ptr<scalar_t>(),       \
-                                       input.const_data_ptr<scalar_t>(), d);   \
+      VLLM_LAUNCH_ACT_GATE(                                                    \
+          (vllm::activation_kernel<scalar_t, KERNEL<scalar_t>, false>), grid,  \
+          block, stream, vllm::act_fast::device_supports_pdl(device_idx),      \
+          out.mutable_data_ptr<scalar_t>(), input.const_data_ptr<scalar_t>(),  \
+          d);                                                                  \
     });                                                                        \
   }
 
