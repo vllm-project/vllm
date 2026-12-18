@@ -13,9 +13,8 @@ from transformers import PreTrainedConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
-from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
@@ -60,9 +59,6 @@ from vllm.models.mistral.mistral_large5.amd.indexer import (
 )
 from vllm.models.mistral.mistral_large5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.amd.moe import MistralLatentMoE
-from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
-    ML5_MXFP4_MOE_METHODS,
-)
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -137,32 +133,6 @@ def quantize_weight_to_mxfp8(
     finfo = torch.finfo(MXFP8_VALUE_DTYPE)
     qweight = scaled.clamp(finfo.min, finfo.max).to(MXFP8_VALUE_DTYPE)
     return qweight, e8m0
-
-
-def dequantize_fp8_weight_to_bf16(
-    weight: torch.Tensor, scale: torch.Tensor
-) -> torch.Tensor:
-    """Dequantize an FP8 weight + block/tensor scale (FP32 or E8M0) to BF16."""
-    if (
-        weight.device.type == "cpu"
-        and current_platform.is_rocm()
-        and torch.cuda.is_initialized()
-    ):
-        device = torch.device("cuda", current_platform.current_device())
-        weight = weight.to(device, non_blocking=True)
-        scale = scale.to(device, non_blocking=True)
-    elif scale.device != weight.device:
-        scale = scale.to(weight.device, non_blocking=True)
-    if scale.dtype == torch.uint8:
-        scale_f32 = (scale.to(torch.int32) << 23).view(torch.float32)
-    else:
-        scale_f32 = scale.float()
-    if scale_f32.ndim == 0 or scale_f32.numel() == 1:
-        return (weight.float() * scale_f32).to(torch.bfloat16)
-    m, n = scale_f32.shape
-    bm, bn = weight.shape[0] // m, weight.shape[1] // n
-    deq = weight.float().view(m, bm, n, bn) * scale_f32.view(m, 1, n, 1)
-    return deq.reshape_as(weight).to(torch.bfloat16)
 
 
 def _make_empty_wide_residual_intermediate_tensors_factory(
@@ -493,162 +463,54 @@ class MistralLarge5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCachi
         )
 
 
-def _linear_precision_sets_for_module(
-    root: nn.Module,
-    packed_modules_mapping: dict[str, list[str]],
-) -> tuple[set[str], set[str], set[str], set[str]]:
-    """Classify checkpoint-expanded layer paths by target weight precision."""
-    mxfp8_linears: set[str] = set()
-    bf16_linears: set[str] = set()
-    mxfp8_moe_prefixes: set[str] = set()
-    mxfp4_moe_prefixes: set[str] = set()
-    for name, module in root.named_modules():
-        if isinstance(module, LinearBase):
-            parent, dot, leaf = name.rpartition(".")
-            shards = packed_modules_mapping.get(leaf, [leaf])
-            expanded = [f"{parent}{dot}{shard}" for shard in shards]
-            if isinstance(module.quant_method, UnquantizedLinearMethod):
-                bf16_linears.update(expanded)
-            elif hasattr(module, "weight") and module.weight.dtype == MXFP8_VALUE_DTYPE:
-                mxfp8_linears.update(expanded)
-        elif isinstance(module, RoutedExperts) and isinstance(
-            getattr(module, "quant_method", None),
-            ML5_MXFP4_MOE_METHODS,
-        ):
-            mxfp4_moe_prefixes.add(f"{name}.")
-            if name.endswith(".routed_experts"):
-                mxfp4_moe_prefixes.add(name.removesuffix("routed_experts"))
-        elif (
-            hasattr(module, "w13_weight")
-            and module.w13_weight.dtype == MXFP8_VALUE_DTYPE
-        ):
-            mxfp8_moe_prefixes.add(f"{name}.")
-            if name.endswith(".routed_experts"):
-                mxfp8_moe_prefixes.add(name.removesuffix("routed_experts"))
-    return mxfp8_linears, mxfp8_moe_prefixes, mxfp4_moe_prefixes, bf16_linears
-
-
 def prepare_ml5_weights(
     root: nn.Module,
     packed_modules_mapping: dict[str, list[str]],
     weights: Iterable[tuple[str, torch.Tensor]],
     map_name: Callable[[str], str | None],
 ) -> Iterable[tuple[str, torch.Tensor]]:
-    """Convert BF16 + FP32 `qscale_weight` pairs on the fly with CPU staging."""
-    (
-        mxfp8_linears,
-        mxfp8_moe_prefixes,
-        mxfp4_moe_prefixes,
-        bf16_linears,
-    ) = _linear_precision_sets_for_module(root, packed_modules_mapping)
-    mxfp8_moe_prefix_tuple = tuple(mxfp8_moe_prefixes)
-    mxfp4_moe_prefix_tuple = tuple(mxfp4_moe_prefixes)
+    """Map weights and convert published BF16 + scale pairs for MXFP8 linears."""
+    mxfp8_linears: set[str] = set()
+    for name, module in root.named_modules():
+        if isinstance(module, LinearBase) and module.weight.dtype == MXFP8_VALUE_DTYPE:
+            parent, dot, leaf = name.rpartition(".")
+            shards = packed_modules_mapping.get(leaf, [leaf])
+            mxfp8_linears.update(f"{parent}{dot}{shard}" for shard in shards)
 
-    pending_bf16: dict[str, torch.Tensor] = {}
-    pending_scales: dict[str, torch.Tensor] = {}
-    already_fp8: set[str] = set()
-    already_bf16: set[str] = set()
-    pending_bf16_fp8_weights: dict[str, torch.Tensor] = {}
-    pending_bf16_scales: dict[str, torch.Tensor] = {}
-
+    pending: dict[str, tuple[str, torch.Tensor]] = {}
     for raw_name, tensor in weights:
         mapped_name = map_name(raw_name)
         if mapped_name is None:
             continue
 
         layer, _, leaf = mapped_name.rpartition(".")
-        is_mxfp8_target = layer in mxfp8_linears or (
-            bool(mxfp8_moe_prefix_tuple) and layer.startswith(mxfp8_moe_prefix_tuple)
-        )
-
-        if is_mxfp8_target:
-            if leaf == "qscale_act":
-                continue
-            if leaf == "qscale_weight":
-                if layer in pending_bf16:
-                    bf16_w = pending_bf16.pop(layer)
-                    qweight, qscale = quantize_weight_to_mxfp8(bf16_w, tensor)
-                    yield f"{layer}.weight", qweight
-                    yield f"{layer}.weight_scale", qscale
-                elif layer in already_fp8:
-                    already_fp8.remove(layer)
-                    yield f"{layer}.weight_scale", mxfp8_scale_exponents(tensor)
-                else:
-                    pending_scales[layer] = (
-                        mxfp8_scale_exponents(tensor).detach().to("cpu", copy=True)
-                    )
-                continue
-            if leaf == "weight":
-                if tensor.dtype == MXFP8_VALUE_DTYPE:
-                    yield mapped_name, tensor
-                    if layer in pending_scales:
-                        yield f"{layer}.weight_scale", pending_scales.pop(layer)
-                    else:
-                        already_fp8.add(layer)
-                else:
-                    if layer in pending_scales:
-                        scale = pending_scales.pop(layer)
-                        qweight, qscale = quantize_weight_to_mxfp8(tensor, scale)
-                        yield mapped_name, qweight
-                        yield f"{layer}.weight_scale", qscale
-                    else:
-                        pending_bf16[layer] = tensor.detach().to("cpu", copy=True)
-                continue
+        if layer not in mxfp8_linears or leaf not in ("weight", "qscale_weight"):
             yield mapped_name, tensor
             continue
-
-        is_mxfp4_moe_target = bool(mxfp4_moe_prefix_tuple) and layer.startswith(
-            mxfp4_moe_prefix_tuple
-        )
-        if is_mxfp4_moe_target:
-            if leaf in ("qscale_act", "qscale_weight"):
-                continue
-            yield mapped_name, tensor
+        previous = pending.pop(layer, None)
+        if previous is None:
+            # The loader may reuse the tensor's backing storage.
+            pending[layer] = (leaf, tensor.detach().to("cpu", copy=True))
             continue
+        prev_leaf, prev_tensor = previous
+        if prev_leaf == leaf:
+            raise ValueError(f"Duplicate MXFP8 checkpoint tensor: {mapped_name}")
+        weight, scale = (
+            (tensor, prev_tensor)
+            if leaf == "weight"
+            else (
+                prev_tensor,
+                tensor,
+            )
+        )
+        if weight.dtype != torch.bfloat16:
+            raise ValueError(f"Expected BF16 checkpoint weight for MXFP8 layer {layer}")
+        qweight, qscale = quantize_weight_to_mxfp8(weight, scale)
+        yield f"{layer}.weight", qweight
+        yield f"{layer}.weight_scale", qscale
 
-        if layer in bf16_linears:
-            if leaf == "qscale_act":
-                continue
-            if leaf in ("qscale_weight", "weight_scale"):
-                if layer in already_bf16:
-                    continue
-                if layer in pending_bf16_fp8_weights:
-                    fp8_w = pending_bf16_fp8_weights.pop(layer)
-                    yield (
-                        f"{layer}.weight",
-                        dequantize_fp8_weight_to_bf16(fp8_w, tensor),
-                    )
-                else:
-                    pending_bf16_scales[layer] = tensor.detach().to("cpu", copy=True)
-                continue
-            if leaf == "weight":
-                if tensor.dtype == MXFP8_VALUE_DTYPE:
-                    if layer in pending_bf16_scales:
-                        scale = pending_bf16_scales.pop(layer)
-                        yield (
-                            f"{layer}.weight",
-                            dequantize_fp8_weight_to_bf16(tensor, scale),
-                        )
-                    else:
-                        pending_bf16_fp8_weights[layer] = tensor.detach().to(
-                            "cpu", copy=True
-                        )
-                    continue
-                pending_bf16_scales.pop(layer, None)
-                already_bf16.add(layer)
-                yield mapped_name, tensor
-                continue
-
-        yield mapped_name, tensor
-
-    assert not pending_bf16, (
-        f"MXFP8 target layers missing qscale_weight: {sorted(pending_bf16)[:8]}"
-    )
-    assert not pending_scales, (
-        f"MXFP8 qscale_weight missing paired weight: {sorted(pending_scales)[:8]}"
-    )
-    assert not pending_bf16_fp8_weights, (
-        f"Unpaired FP8 weights on BF16 layers: {sorted(pending_bf16_fp8_weights)[:8]}"
+    assert not pending, (
+        f"MXFP8 layers missing a weight or qscale_weight: {sorted(pending)[:8]}"
     )
 
 

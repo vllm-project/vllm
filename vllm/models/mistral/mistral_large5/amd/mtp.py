@@ -33,9 +33,6 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
-from vllm.models.mistral.mistral_large5.amd.fp8_scales import (
-    exclude_ml5_draft_latent_projections_without_fp8_scales,
-)
 from vllm.models.mistral.mistral_large5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.amd.model import (
     _map_ml5_layer_subname,
@@ -333,14 +330,6 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         draft_quant_config = get_draft_quant_config(vllm_config)
         if draft_quant_config is not None:
             configure_quant_config(draft_quant_config, type(self))
-            draft_load_config = (
-                speculative_config.draft_load_config or vllm_config.load_config
-            )
-            exclude_ml5_draft_latent_projections_without_fp8_scales(
-                draft_quant_config,
-                draft_model_config,
-                str(draft_load_config.load_format),
-            )
 
         self.config = draft_hf_config
         self.quant_config = draft_quant_config

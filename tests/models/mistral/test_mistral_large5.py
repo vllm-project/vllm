@@ -1018,21 +1018,18 @@ def test_ml5_quantization_config(
 
 
 @pytest.mark.parametrize("rocm", [False, True])
-@pytest.mark.parametrize("has_scales", [False, True])
-def test_ml5_preview_checkpoint_quantization(
-    monkeypatch: pytest.MonkeyPatch, rocm: bool, has_scales: bool
+@pytest.mark.parametrize(
+    ("make_params", "mxfp8_linears"),
+    [(_ml5_nano_params, True), (_ml5_flash_params, False)],
+)
+def test_ml5_published_checkpoint_quantization(
+    monkeypatch: pytest.MonkeyPatch, rocm: bool, make_params: Any, mxfp8_linears: bool
 ):
     from vllm.transformers_utils import config as config_mod
 
-    # Some previews carry this same quantization declaration even when the
-    # header shows that only the packed experts are quantized.
-    params = _ml5_nano_params()
+    params = make_params()
     params["dtype"] = "bfloat16"
     params["max_position_embeddings"] = params["max_seq_len"]
-    params["quantization"]["quantize_indexer_q_projection"] = True
-    metadata = {"layers.0.attention.wq.weight": {"dtype": "BF16"}}
-    if has_scales:
-        metadata["layers.0.attention.wq.qscale_weight"] = {"dtype": "F32"}
     monkeypatch.setattr(current_platform, "is_rocm", lambda: rocm)
     monkeypatch.setattr(
         config_mod, "_download_mistral_config_file", lambda *_args: params
@@ -1040,22 +1037,31 @@ def test_ml5_preview_checkpoint_quantization(
     monkeypatch.setattr(
         config_mod.PreTrainedConfig, "get_config_dict", lambda *_a, **_kw: ({}, {})
     )
+
+    def unexpected_header_read(*_args, **_kwargs):
+        pytest.fail("ML5 quantization must not require reading checkpoint headers")
+
     monkeypatch.setattr(
-        config_mod, "get_safetensors_params_metadata", lambda *_a, **_kw: metadata
+        config_mod, "get_safetensors_params_metadata", unexpected_header_read
     )
 
     _, config = config_mod.MistralConfigParser().parse("checkpoint", False)
     expected = {
         "quant_method": "mistral_large5",
-        "mxfp8_linears": has_scales or not rocm,
+        "mxfp8_linears": mxfp8_linears,
     }
-    if rocm and has_scales:
-        expected["quantize_indexer_q_projection"] = True
     assert config.quantization_config == expected
     assert config.text_config.quantization_config == expected
 
 
-def test_prepare_ml5_weights_pairs_weights_with_scales():
+@pytest.mark.parametrize("backend", ["amd", "nvidia"])
+def test_prepare_ml5_weights_pairs_weights_with_scales(backend):
+    prepare_weights = prepare_ml5_weights
+    if backend == "amd":
+        from vllm.models.mistral.mistral_large5.amd.model import (
+            prepare_ml5_weights as prepare_weights,
+        )
+
     class _DummyLinear(LinearBase):
         def __init__(self, dtype: torch.dtype) -> None:
             torch.nn.Module.__init__(self)
@@ -1079,7 +1085,7 @@ def test_prepare_ml5_weights_pairs_weights_with_scales():
         ("wk.weight", weight),
         ("wq.qscale_weight", scale),
     ]
-    out = dict(prepare_ml5_weights(root, packed, stream, lambda n: n))
+    out = dict(prepare_weights(root, packed, stream, lambda n: n))
     assert out.pop("bf16_proj.weight") is weight
     assert set(out) == {
         f"{name}.{leaf}" for name in ("wq", "wk") for leaf in ("weight", "weight_scale")
@@ -1093,7 +1099,7 @@ def test_prepare_ml5_weights_pairs_weights_with_scales():
         )
 
     with pytest.raises(AssertionError, match="wq"):
-        dict(prepare_ml5_weights(root, packed, stream[:1], lambda n: n))
+        dict(prepare_weights(root, packed, stream[:1], lambda n: n))
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")

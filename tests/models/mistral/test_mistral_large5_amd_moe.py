@@ -1,21 +1,120 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tests.kernels.moe.utils import make_dummy_moe_config
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (
+    RocmTritonMxfp4Mxfp8Experts,
+    _validate_pair,
+)
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    Mxfp4MoeBackend,
+    make_mxfp4_moe_kernel,
+    make_mxfp4_moe_quant_config,
+    mxfp4_round_up_hidden_size_and_intermediate_size,
+    select_mxfp4_moe_backend,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.layers.quantization import get_quantization_config
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.models.mistral.mistral_large5.amd import mlp
 from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
 from vllm.models.mistral.mistral_large5.amd.moe import sigmoid_bias_routing
 from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
-    MistralMxfp4TritonExperts,
+    MistralMxfp4Mxfp8MoEMethod,
     _checked_weight_loader,
-    _validate_pair,
-    fused_mxfp4_experts,
 )
+from vllm.models.mistral.mistral_large5.quant_config import MistralLarge5QuantConfig
+from vllm.platforms import current_platform
+
+BACKEND = Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8
+
+
+def _clamped_moe_config(*, hidden=96, intermediate=96):
+    moe = make_dummy_moe_config(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=hidden,
+        intermediate_size=intermediate,
+        activation=MoEActivation.CLAMPED_RELU2_NO_MUL,
+    )
+    return replace(moe, activation_clamped_relu2_limit=16.0)
+
+
+@pytest.fixture
+def mock_gfx950(monkeypatch):
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(
+        RocmTritonMxfp4Mxfp8Experts,
+        "_supports_current_device",
+        staticmethod(lambda: True),
+    )
+
+
+@pytest.mark.parametrize("backend", ["auto", "triton"])
+def test_shared_config_selects_packed_gfx950_experts(mock_gfx950, backend):
+    config = MistralLarge5QuantConfig.from_config({"mxfp8_linears": True})
+    layer = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.moe_config = replace(_clamped_moe_config(), moe_backend=backend)
+    method = config.get_quant_method(layer, "model.layers.0.mlp.experts")
+    assert isinstance(method, MistralMxfp4Mxfp8MoEMethod)
+    assert (method.mxfp4_backend, method.experts_cls) == (
+        BACKEND,
+        RocmTritonMxfp4Mxfp8Experts,
+    )
+    assert mxfp4_round_up_hidden_size_and_intermediate_size(BACKEND, 96, 192) == (
+        96,
+        192,
+    )
+
+
+def test_mistral_large5_uses_shared_quant_registry():
+    assert get_quantization_config("mistral_large5") is MistralLarge5QuantConfig
+
+
+def test_oracle_auto_checks_gfx950(mock_gfx950, monkeypatch):
+    monkeypatch.setattr(
+        RocmTritonMxfp4Mxfp8Experts,
+        "_supports_current_device",
+        staticmethod(lambda: False),
+    )
+    with pytest.raises(NotImplementedError, match="current device"):
+        select_mxfp4_moe_backend(_clamped_moe_config(), activation_key=kMxfp8Dynamic)
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"moe_backend": "emulation"}, "moe_backend='emulation'"),
+        ({"moe_backend": "triton", "has_bias": True}, "expert bias"),
+        ({"moe_backend": "triton", "is_lora_enabled": True}, "LoRA"),
+        ({"moe_backend": "triton", "in_dtype": torch.float16}, "requires BF16"),
+        ({"moe_backend": "triton", "intermediate_size": 80}, "32-element MX blocks"),
+        ({"moe_backend": "triton", "activation_clamped_relu2_limit": None}, "limit"),
+    ],
+)
+def test_oracle_rejects_unsupported_packed_config(mock_gfx950, changes, reason):
+    with pytest.raises(ValueError, match=reason):
+        select_mxfp4_moe_backend(
+            replace(_clamped_moe_config(), **changes), activation_key=kMxfp8Dynamic
+        )
+
+
+def test_mxfp4_kernel_creation_runs_standard_validation(mock_gfx950):
+    scale = torch.empty(4, 96, 3, dtype=torch.uint8)
+    quant = make_mxfp4_moe_quant_config(BACKEND, scale, scale)
+    assert quant is not None
+    with pytest.raises(ValueError, match="parallel config"):
+        moe = _clamped_moe_config()
+        moe.moe_parallel_config = replace(moe.moe_parallel_config, use_ep=True)
+        make_mxfp4_moe_kernel(quant, moe, RocmTritonMxfp4Mxfp8Experts, BACKEND)
 
 
 @pytest.mark.parametrize("round_clamp", [False, True])
@@ -33,9 +132,17 @@ def test_tanh_clamped_squared_relu(round_clamp):
 
 
 @pytest.mark.parametrize("bias_space", ["logit", "score"])
-def test_router_bias_selects_but_does_not_weight(bias_space):
-    logits = torch.tensor([[2.0, 0.0, -2.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
-    bias = torch.tensor([0.0, 0.0, 0.6])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_router_bias_selects_but_does_not_weight(bias_space, device):
+    if device == "cuda":
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_rocm():
+            pytest.skip("requires ROCm")
+    logits = torch.tensor(
+        [[2.0, 0.0, -2.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]], device=device
+    )
+    bias = torch.tensor([0.0, 0.0, 0.6], device=device)
     weights, ids = sigmoid_bias_routing(
         logits,
         logits,
@@ -44,9 +151,11 @@ def test_router_bias_selects_but_does_not_weight(bias_space):
         router_biases=bias,
         bias_space=bias_space,
         routed_scale=2.5,
-        is_padding=torch.tensor([False, False, True]),
+        is_padding=torch.tensor([False, False, True], device=device),
     )
-    expected = torch.tensor([[0, 1 if bias_space == "logit" else 2], [2, 0]])
+    expected = torch.tensor(
+        [[0, 1 if bias_space == "logit" else 2], [2, 0]], device=device
+    )
     torch.testing.assert_close(ids[:2].long(), expected)
     scores = logits[:2].sigmoid().gather(-1, expected)
     torch.testing.assert_close(weights[:2], 2.5 * scores / scores.sum(-1, keepdim=True))
@@ -144,7 +253,7 @@ def test_packed_loader_keeps_e8m0_codes_and_rejects_short_scale():
             return return_success
 
     base = Loader()
-    load = _checked_weight_loader(base.copy, tp_size=4, packed=True)
+    load = _checked_weight_loader(base.copy, tp_size=4)
     param = torch.empty(1, 96, 3, dtype=torch.uint8)
     expected = (120 + torch.arange(12, dtype=torch.uint8)).repeat(96, 1)
     scale = expected.view(torch.float8_e8m0fnu)
@@ -157,8 +266,8 @@ def test_packed_loader_keeps_e8m0_codes_and_rejects_short_scale():
 
 @pytest.mark.parametrize("tp", [2, 4])
 @pytest.mark.parametrize("tokens", [3, 73])
-def test_native_mxfp4_gfx950_matches_tp_sharded_reference(tp, tokens):
-    if not MistralMxfp4TritonExperts._supports_current_device():
+def test_native_mxfp4_gfx950_matches_tp_sharded_reference(workspace_init, tp, tokens):
+    if not RocmTritonMxfp4Mxfp8Experts._supports_current_device():
         pytest.skip("native MXFP4 experts require ROCm gfx950")
 
     from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
@@ -188,6 +297,9 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(tp, tokens):
         return dequant_mxfp8_to_bf16(*mxfp8_e4m3_quantize(a)).float()
 
     x_qdq = qdq(x)
+    moe = _clamped_moe_config(hidden=h, intermediate=full_i // tp)
+    backend, experts = select_mxfp4_moe_backend(moe, activation_key=kMxfp8Dynamic)
+    assert backend == BACKEND
     tp_actual, tp_expected = [], []
     for rank in range(tp):
         start, stop = rank * (full_i // tp), (rank + 1) * (full_i // tp)
@@ -195,7 +307,21 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(tp, tokens):
         a1 = s1[:, start:stop, :].contiguous()
         q2 = w2[:, :, start // 2 : stop // 2].contiguous()
         a2 = s2[:, :, start // 32 : stop // 32].contiguous()
-        actual = fused_mxfp4_experts(x, q1, a1, q2, a2, ids, weights, 16.0)
+        quant = make_mxfp4_moe_quant_config(backend, a1, a2)
+        assert quant is not None
+        kernel = make_mxfp4_moe_kernel(quant, moe, experts, backend)
+        actual = kernel.apply(
+            x,
+            q1,
+            q2,
+            weights,
+            ids,
+            activation=moe.activation,
+            global_num_experts=e,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+        assert isinstance(actual, torch.Tensor)
         dense1 = dequantize_mxfp4_e8m0(q1, a1, torch.bfloat16).float()
         dense2 = dequantize_mxfp4_e8m0(q2, a2, torch.bfloat16).float()
         mapped = ids.clamp_min(0).long()

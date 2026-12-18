@@ -6,13 +6,18 @@ import argparse
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (
+    RocmTritonMxfp4Mxfp8Experts,
+)
 
 from .common import Config
 from .mk_objects import (
     MK_ALL_PREPARE_FINALIZE_TYPES,
     MK_FUSED_EXPERT_TYPES,
     MK_SINGLE_GPU_PREPARE_FINALIZE_TYPES,
+    TestMoEQuantConfig,
 )
 
 
@@ -135,7 +140,19 @@ def make_config(args: argparse.Namespace) -> Config:
     _validate_args(args)
 
     quant_config = None
-    if args.quant_dtype is not None:
+    activation = MoEActivation.SILU
+    if args.experts_type is RocmTritonMxfp4Mxfp8Experts:
+        assert args.pf_type in MK_SINGLE_GPU_PREPARE_FINALIZE_TYPES
+        assert args.world_size == 1, "gfx950 packed experts require one rank"
+        assert (
+            args.quant_dtype is None
+            and args.block_shape is None
+            and not args.per_token_quantized_activations
+            and not args.per_channel_quantized_weights
+        ), "gfx950 packed experts have a fixed MXFP4/MXFP8 quantization scheme"
+        quant_config = TestMoEQuantConfig("mxfp8", False, False, None, "mxfp4")
+        activation = MoEActivation.CLAMPED_RELU2_NO_MUL
+    elif args.quant_dtype is not None:
         quant_config = FusedMoEQuantConfig.make(
             quant_dtype=args.quant_dtype,
             per_act_token_quant=args.per_token_quantized_activations,
@@ -154,5 +171,6 @@ def make_config(args: argparse.Namespace) -> Config:
         prepare_finalize_type=args.pf_type,
         fused_experts_type=args.experts_type,
         world_size=args.world_size,
+        activation=activation,
         torch_trace_dir_path=args.torch_trace_dir_path,
     )

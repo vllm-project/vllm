@@ -118,17 +118,6 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     if quantization not in QUANTIZATION_METHODS:
         raise ValueError(f"Invalid quantization method: {quantization}")
 
-    if (
-        quantization == "mistral_large5"
-        and current_platform.is_rocm()
-        and quantization not in _CUSTOMIZED_METHOD_TO_QUANT_CONFIG
-    ):
-        from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
-            MistralLarge5RocmQuantConfig,
-        )
-
-        return MistralLarge5RocmQuantConfig
-
     # lazy import to avoid triggering `torch.compile` too early
     from vllm.config.quantization import _ONLINE_SHORTHANDS
     from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig

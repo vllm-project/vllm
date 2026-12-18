@@ -435,15 +435,6 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
             "quant_method": "mistral_large5",
             "mxfp8_linears": bool(quantization),
         }
-        # ROCm's ModelOpt linear loader also supports previews whose indexer
-        # query projection is quantized.
-        if quantization:
-            from vllm.platforms import current_platform
-
-            if current_platform.is_rocm() and quantization.get(
-                "quantize_indexer_q_projection", False
-            ):
-                config["quantization_config"]["quantize_indexer_q_projection"] = True
     elif quantization:
         raise ValueError(
             "Quantized MistralLarge5 checkpoints need packed MXFP4 routed experts."

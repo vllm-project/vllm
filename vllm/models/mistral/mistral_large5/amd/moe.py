@@ -12,28 +12,15 @@ from transformers import PreTrainedConfig
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, RoutedScaleMode
-from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
-from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
-    FusedMoEMethodBase,
-)
-from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
-    UnquantizedMoeBackend,
-)
-from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
-from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
-    UnquantizedFusedMoEMethod,
+from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk import (
+    sigmoid_bias_flat_topk,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.base_config import resolve_quant_method
-from vllm.models.mistral.mistral_large5.amd.mlp import (
-    ClampedReLU2FeedForward,
-    clamped_relu2,
-)
+from vllm.models.mistral.mistral_large5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.amd.wide_residual import WideResidualReadout
 
 RouterBiasSpace = Literal["logit", "score"]
@@ -57,6 +44,31 @@ def sigmoid_bias_routing(
     if bias_space not in ("logit", "score"):
         raise ValueError(f"Unknown ML5 router bias space: {bias_space}")
 
+    if is_padding is None:
+        is_padding = get_moe_padding_mask(gating_output.shape[0])
+    if (
+        gating_output.is_cuda
+        and gating_output.dtype == torch.float32
+        and gating_output.stride(-1) == 1
+        and router_biases is not None
+        and router_biases.is_contiguous()
+        and (is_padding is None or is_padding.is_contiguous())
+    ):
+        shape = (gating_output.shape[0], topk)
+        weights = torch.empty(shape, device=gating_output.device, dtype=torch.float32)
+        ids = torch.empty(shape, device=gating_output.device, dtype=torch.int32)
+        sigmoid_bias_flat_topk(
+            gating_output,
+            router_biases,
+            weights,
+            ids,
+            need_renorm=True,
+            routed_scaling_factor=routed_scale,
+            bias_on_logits=bias_space == "logit",
+            is_padding=is_padding,
+        )
+        return weights, ids
+
     logits = gating_output.float()
     scores = logits.sigmoid()
     if router_biases is None:
@@ -70,71 +82,10 @@ def sigmoid_bias_routing(
     weights = scores.gather(-1, ids)
     weights = weights / weights.sum(dim=-1, keepdim=True) * routed_scale
     ids = ids.to(torch.int32)
-    if is_padding is None:
-        is_padding = get_moe_padding_mask(gating_output.shape[0])
     if is_padding is not None:
         weights = weights.masked_fill(is_padding[:, None], 0.0)
         ids = ids.masked_fill(is_padding[:, None], -1)
     return weights.contiguous(), ids.contiguous()
-
-
-class ClampedReLU2TritonExperts(TritonExperts):
-    """BF16 routed experts when the model is loaded without MXFP4."""
-
-    @staticmethod
-    def _supports_activation(activation: MoEActivation) -> bool:
-        return (
-            activation == MoEActivation.CLAMPED_RELU2_NO_MUL
-            or TritonExperts._supports_activation(activation)
-        )
-
-    def activation(
-        self,
-        activation: MoEActivation,
-        output: torch.Tensor,
-        input: torch.Tensor,
-        **kwargs,
-    ) -> None:
-        if activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
-            clamp = self.moe_config.activation_clamped_relu2_limit
-            assert clamp is not None
-            output.copy_(clamped_relu2(input, clamp, round_clamp=True))
-        else:
-            super().activation(activation, output, input, **kwargs)
-
-
-class ClampedReLU2UnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
-    def __init__(self, moe: FusedMoEConfig) -> None:
-        cls = ClampedReLU2TritonExperts
-        supported, reason = cls.is_supported_config(
-            cls, moe, None, None, moe.activation_format
-        )
-        if not supported or moe.moe_backend not in ("auto", "triton"):
-            raise NotImplementedError(
-                f"ROCm ML5 BF16 experts require Triton: {reason or moe.moe_backend}"
-            )
-        FusedMoEMethodBase.__init__(self, moe)
-        self.unquantized_backend = UnquantizedMoeBackend.TRITON
-        self.experts_cls = cls
-        self.supports_pre_processed_weights = True
-
-
-class ClampedReLU2RoutedExperts(RoutedExperts):
-    def _get_quant_method(
-        self,
-        prefix: str,
-        quant_config: QuantizationConfig | None,
-        moe_config: FusedMoEConfig,
-    ) -> FusedMoEMethodBase:
-        method = (
-            resolve_quant_method(quant_config, self, prefix)
-            if quant_config is not None
-            else None
-        )
-        if method is None or isinstance(method, UnquantizedFusedMoEMethod):
-            return ClampedReLU2UnquantizedFusedMoEMethod(moe_config)
-        assert isinstance(method, FusedMoEMethodBase)
-        return method
 
 
 class MistralLatentMoE(nn.Module):
@@ -183,7 +134,7 @@ class MistralLatentMoE(nn.Module):
             hidden_size,
             latent_size,
             bias=False,
-            quant_config=quant_config,
+            quant_config=None,
             prefix=f"{prefix}.routed_expert_down_proj",
         )
         self.routed_expert_norm = RMSNorm(latent_size, eps=config.rms_norm_eps)
@@ -191,7 +142,7 @@ class MistralLatentMoE(nn.Module):
             latent_size,
             hidden_size,
             bias=False,
-            quant_config=quant_config,
+            quant_config=None,
             prefix=f"{prefix}.routed_expert_up_proj",
         )
 
@@ -228,7 +179,6 @@ class MistralLatentMoE(nn.Module):
             ckpt_names=("w1", "w2", None),
             routed_scale_mode=RoutedScaleMode.ROUTER,
             router_logits_dtype=torch.float32,
-            routed_experts_cls=ClampedReLU2RoutedExperts,
             # The latent norm is nonlinear; it must see the sum of all TP shards.
             reduce_results=True,
         )

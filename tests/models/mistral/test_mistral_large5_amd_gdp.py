@@ -114,6 +114,8 @@ def test_prefill_packed_householder(updates: int, qk_heads: int) -> None:
         *inputs,
         initial_state,
         torch.tensor(offsets, device="cuda", dtype=torch.int32),
+        query_lens_cpu=[1, 5, 0, 67, 0],
+        first_prefill=1,
     )
 
     ref_output, ref_state = [], []

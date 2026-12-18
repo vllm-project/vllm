@@ -34,7 +34,8 @@ def _pack_candidates_kernel(
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    row, col = offsets // k, offsets % k
+    # A long-context logits workspace can exceed 2**31 elements.
+    row, col = (offsets // k).to(tl.int64), offsets % k
     mask = row < rows
     local = tl.load(
         indices + row * indices_stride0 + col * indices_stride1,
@@ -106,7 +107,7 @@ def _decode_selected_candidates(
     OCOL: tl.constexpr,
     B: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * B + tl.arange(0, B)
     keys = tl.load(Keys + row * KS + col, col < Count, other=-9223372036854775808)
     ids = 0xFFFFFFFF - (keys & 0xFFFFFFFF)

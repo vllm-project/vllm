@@ -2097,12 +2097,8 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
         is_rocm = current_platform.is_rocm()
         if is_rocm:
             from vllm.models.mistral.mistral_large5.amd import verify_device
-            from vllm.models.mistral.mistral_large5.amd.fp8_scales import (
-                exclude_ml5_modules_without_fp8_scales,
-            )
 
-            verify_device()
-            exclude_ml5_modules_without_fp8_scales(vllm_config)
+            verify_device(vllm_config)
 
         # Use the checked-in MoE tactic tables unless the user asked for autotuning.
         kernel_config = vllm_config.kernel_config

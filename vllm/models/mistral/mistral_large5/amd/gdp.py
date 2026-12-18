@@ -93,12 +93,20 @@ def _expand_householder_updates(
 
 @tensor_cache
 def _prefill_chunks(
-    cu_seqlens: torch.Tensor, updates: int
+    cu_seqlens: torch.Tensor,
+    updates: int,
+    query_lens_cpu: list[int] | None = None,
+    first_prefill: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # FLA infers sequence IDs from nonempty chunks; supply explicit IDs to
     # preserve them even if a packed batch has an empty sequence.
-    with gpu_sync_allowed():
-        lengths = cu_seqlens.diff().tolist()
+    if query_lens_cpu is None:
+        with gpu_sync_allowed():
+            lengths = cu_seqlens.diff().tolist()
+    else:
+        num_prefills = cu_seqlens.numel() - 1
+        lengths = query_lens_cpu[first_prefill : first_prefill + num_prefills]
+        assert len(lengths) == num_prefills
     indices = [
         (seq, chunk)
         for seq, length in enumerate(lengths)
@@ -116,6 +124,9 @@ def gated_delta_net_prefill(
     beta: torch.Tensor,
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
+    *,
+    query_lens_cpu: list[int] | None = None,
+    first_prefill: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return packed token outputs and FP32 final states in [seq, head, V, K].
 
@@ -126,7 +137,9 @@ def gated_delta_net_prefill(
     if not tokens:
         return q.new_empty(0, heads, value_dim), initial_state.float()
     q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
-    step_starts, chunk_indices = _prefill_chunks(cu_seqlens, updates)
+    step_starts, chunk_indices = _prefill_chunks(
+        cu_seqlens, updates, query_lens_cpu, first_prefill
+    )
     output, final_state = chunk_gated_delta_rule(
         q=q,
         k=k,
@@ -215,7 +228,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             self.hidden_size,
             [*qkv_dims, self.output_dim],
             bias=False,
-            quant_config=self.quant_config,
+            quant_config=None,
             prefix=f"{prefix}.wqkv_gate",
         )
         self.w_decay_beta = MergedColumnParallelLinear(
@@ -230,7 +243,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             bias=False,
             input_is_parallel=True,
             reduce_results=reduce_results,
-            quant_config=self.quant_config,
+            quant_config=None,
             prefix=f"{prefix}.o_proj",
         )
         self.conv1d = MergedColumnParallelLinear(
@@ -426,8 +439,17 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             mixed_conv[num_decodes - first_conv : prefill_end - first_conv]
         )
         g, beta = self._gates(gate_logits[num_decodes:prefill_end])
+        assert metadata.non_spec_query_lens_cpu is not None
         result, final_state = gated_delta_net_prefill(
-            q, k, v, g, beta, initial_state, prefill_starts
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            prefill_starts,
+            query_lens_cpu=metadata.non_spec_query_lens_cpu,
+            first_prefill=metadata.num_decodes,
         )
         output[num_decodes:prefill_end] = result
         ssm_state[prefill_slots] = final_state.to(ssm_state.dtype)

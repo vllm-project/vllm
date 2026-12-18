@@ -134,6 +134,7 @@ class Mxfp4MoeBackend(Enum):
     # Triton
     TRITON = "TRITON"
     TRITON_UNFUSED = "TRITON_UNFUSED"
+    ROCM_TRITON_MXFP4_MXFP8 = "ROCM_TRITON_MXFP4_MXFP8"
     # XPU
     XPU = "XPU"
     # CPU
@@ -242,6 +243,13 @@ def backend_to_kernel_cls(
         )
 
         return [CutlassExpertsMxfp4]
+
+    elif backend == Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (  # noqa: E501
+            RocmTritonMxfp4Mxfp8Experts,
+        )
+
+        return [RocmTritonMxfp4Mxfp8Experts]
 
     elif backend == Mxfp4MoeBackend.TRITON:
         from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe import (  # noqa: E501
@@ -396,7 +404,10 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "flashinfer_moe_ep_mega_deep_gemm": [
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM
         ],
-        "triton": [Mxfp4MoeBackend.TRITON],
+        "triton": [
+            Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8,
+            Mxfp4MoeBackend.TRITON,
+        ],
         "triton_unfused": [Mxfp4MoeBackend.TRITON_UNFUSED],
         "humming": [Mxfp4MoeBackend.HUMMING],
         "marlin": [Mxfp4MoeBackend.MARLIN],
@@ -510,6 +521,7 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
         # TODO: Use the real activation key once selection can preserve priority.
         return None
     if backend in (
+        Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
@@ -852,11 +864,24 @@ def select_mxfp4_moe_backend(
     requested_activation_key = _resolve_activation_key(activation_key)
 
     activation_format = config.activation_format
+    rocm_clamped_relu2 = (
+        current_platform.is_rocm()
+        and config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+    )
+    rocm_packed_backend = Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8
 
     if runner_backend != "auto":
         requested_backends = _get_requested_backends(
             runner_backend, requested_activation_key
         )
+        if rocm_clamped_relu2:
+            requested_backends = [
+                b for b in requested_backends if b == rocm_packed_backend
+            ]
+        else:
+            requested_backends = [
+                b for b in requested_backends if b != rocm_packed_backend
+            ]
         if activation_format.is_batched:
             requested_backends = [
                 Mxfp4MoeBackend.BATCHED_MARLIN if b == Mxfp4MoeBackend.MARLIN else b
@@ -895,9 +920,16 @@ def select_mxfp4_moe_backend(
         raise last_error
 
     # Select kernels in order of backend.
-    AVAILABLE_BACKENDS = _filter_by_activation(
-        _get_priority_backends_for_gpt_oss(), requested_activation_key
-    )
+    if rocm_clamped_relu2:
+        # This path supports only native MXFP8; do not silently substitute
+        # another activation format for an explicit user override.
+        AVAILABLE_BACKENDS = (
+            [rocm_packed_backend] if requested_activation_key == kMxfp8Dynamic else []
+        )
+    else:
+        AVAILABLE_BACKENDS = _filter_by_activation(
+            _get_priority_backends_for_gpt_oss(), requested_activation_key
+        )
     if (
         prefer_native_bf16
         and requested_activation_key == kMxfp4Dynamic
@@ -1025,6 +1057,9 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     activation: MoEActivation | None = None,
 ) -> tuple[int, int]:
     """Round up hidden_size and intermediate_size based on backend requirements."""
+    if backend == Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8:
+        # The kernel consumes checkpoint rows and masks its GEMM tile tails.
+        return hidden_size, intermediate_size
     if backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel takes the model's dimensions and validates them itself.
         return hidden_size, intermediate_size
@@ -1909,6 +1944,12 @@ def make_mxfp4_moe_quant_config(
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
+    if mxfp4_backend == Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8:
+        return mxfp4_mxfp8_moe_quant_config(
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            is_scale_swizzled=False,
+        )
     if mxfp4_backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,

@@ -11,7 +11,6 @@ from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.distributed.parallel_state import get_dcp_group
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
@@ -43,10 +42,8 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
-    triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.registry import register_backend
-from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -116,7 +113,7 @@ class MistralSparseMQABackend(AttentionBackend):
 
     @classmethod
     def supports_kv_connector(cls) -> bool:
-        return True
+        return False
 
 
 register_backend("MISTRAL_SPARSE_MQA_AMD")(MistralSparseMQABackend)
@@ -128,8 +125,6 @@ class SparseMQAMetadata(AttentionMetadata):
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     token_to_req: torch.Tensor
-    seq_lens: torch.Tensor
-    query_start_loc: torch.Tensor
 
 
 class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
@@ -144,7 +139,6 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         self.token_to_req_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
@@ -158,14 +152,11 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         fast_build: bool = False,
     ) -> SparseMQAMetadata:
         cm = common_attn_metadata
-        assert self.dcp_size == 1 or cm.dcp_local_seq_lens is not None
         return SparseMQAMetadata(
             cm.num_actual_tokens,
             cm.block_table_tensor,
             cm.slot_mapping,
             cm.token_to_req_indices(self.token_to_req_buffer),
-            cm.seq_lens,
-            cm.query_start_loc,
         )
 
     def update_block_table(
@@ -182,9 +173,6 @@ class _SparseMQAAttentionLayer(AttentionLayer, Protocol):
 
 
 class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
-    supports_dcp: bool = True
-    can_return_lse_for_decode: bool = True
-
     def __init__(
         self,
         num_heads: int,
@@ -210,6 +198,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             raise NotImplementedError(
                 "AMD sparse MQA requires decoder attention without PCP"
             )
+        if self.dcp_world_size > 1:
+            raise NotImplementedError("AMD sparse MQA does not support DCP")
         if num_kv_heads != 1 or head_size != HEAD_SIZE:
             raise NotImplementedError("AMD sparse MQA requires one KV head of size 256")
         if kv_cache_dtype not in MistralSparseMQABackend.supported_kv_cache_dtypes:
@@ -227,27 +217,10 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         self.kernel = (
             triton_sparse_mqa_fp8_fwd if self.is_fp8 else triton_sparse_mqa_fwd
         )
-        vllm_config = get_current_vllm_config()
         if self.is_fp8:
-            config = vllm_config.model_config.hf_text_config
+            config = get_current_vllm_config().model_config.hf_text_config
             self.fp8_kv_cache_scale_floor = float(
                 getattr(config, "dsa_fp8_kv_cache_scale_floor", 0.0)
-            )
-        if self.dcp_world_size > 1:
-            self.cp_kv_cache_interleave_size = (
-                vllm_config.parallel_config.cp_kv_cache_interleave_size
-            )
-            self.dcp_manager = MLADCPManager(
-                vllm_config=vllm_config,
-                device=get_dcp_group().device,
-                num_heads=num_heads,
-                query_head_dim=head_size,
-                output_head_dim=head_size,
-                query_dtype=torch.bfloat16,
-                output_dtype=torch.bfloat16,
-                padded_num_heads=None,
-                is_lse_base_on_e=True,
-                use_pcp=False,
             )
 
     def do_kv_cache_update(
@@ -292,55 +265,23 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         topk = cast(_SparseMQAAttentionLayer, layer).topk_indices_buffer[:tokens]
         page_size = kv_cache.shape[2]
         rows, block_stride = flat_kv_row_view(kv_cache[:, 0], page_size)
-        args = (
+        indices, counts = triton_convert_req_index_to_global_index(
             attn_metadata.token_to_req[:tokens],
             attn_metadata.block_table,
             topk,
+            BLOCK_SIZE=page_size,
+            BLOCK_STRIDE_ROWS=block_stride,
+            NUM_TOPK_TOKENS=topk.shape[1],
+            return_valid_counts=True,
         )
-        if self.dcp_world_size > 1:
-            indices, counts = triton_filter_and_convert_dcp_index(
-                *args,
-                dcp_size=self.dcp_world_size,
-                dcp_rank=self.dcp_rank,
-                cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
-                BLOCK_SIZE=page_size,
-                BLOCK_STRIDE_ROWS=block_stride,
-                NUM_TOPK_TOKENS=topk.shape[1],
-                return_valid_counts=True,
-            )
-            assert self.dcp_manager.query_gather is not None
-            query = self.dcp_manager.query_gather(query.contiguous())
-            partial, _, lse = self.kernel(
-                query,
-                rows.unsqueeze(1),
-                indices.unsqueeze(1),
-                self.scale,
-                topk_length=counts,
-            )
-            output.copy_(
-                self.dcp_manager.combine(
-                    partial,
-                    lse,
-                    seq_lens=attn_metadata.seq_lens,
-                    query_start_loc=attn_metadata.query_start_loc,
-                )
-            )
-        else:
-            indices, counts = triton_convert_req_index_to_global_index(
-                *args,
-                BLOCK_SIZE=page_size,
-                BLOCK_STRIDE_ROWS=block_stride,
-                NUM_TOPK_TOKENS=topk.shape[1],
-                return_valid_counts=True,
-            )
-            self.kernel(
-                query,
-                rows.unsqueeze(1),
-                indices.unsqueeze(1),
-                self.scale,
-                topk_length=counts,
-                out=output,
-            )
+        self.kernel(
+            query,
+            rows.unsqueeze(1),
+            indices.unsqueeze(1),
+            self.scale,
+            topk_length=counts,
+            out=output,
+        )
         return output
 
 
