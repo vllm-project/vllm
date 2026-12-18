@@ -1025,14 +1025,14 @@ def test_capture_gets_the_memory_warmup_committed(vmm, vllm_runner, monkeypatch)
 
 
 @requires_vmm_device
-def test_startup_warmups_write_their_kv_to_the_null_block(
+def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
     vmm, vllm_runner, monkeypatch
 ):
-    """Blocks for warmup_kernels' max_num_seqs requests (e.g. hybrid models'
-    speculative Mamba blocks) could take nearly all the blocks warmup may
-    commit, leaving the sizing steps' transients no room. Neither warmup
-    commits any: both write their KV to the null block, which is zeroed again
-    for serving."""
+    """warmup_kernels can commit nearly all the blocks warmup may commit (e.g.
+    hybrid models' speculative Mamba blocks for max_num_seqs requests). They
+    are released before the sizing steps, whose transients would otherwise not
+    fit beside them; the steps write their KV to the null block, which is
+    zeroed again for serving, and commit none."""
     from vllm.v1.worker import gpu_worker
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -1080,11 +1080,8 @@ def test_startup_warmups_write_their_kv_to_the_null_block(
         enforce_eager=True,
     ):
         pass
-    assert committed == {
-        "kernel warmup": 1,
-        "sizing warmup": 1,
-        "after sizing warmup": 1,
-    }
+    assert committed["kernel warmup"] > 1
+    assert committed["sizing warmup"] == committed["after sizing warmup"] == 1
     assert null_block_has_kv == [True, False]
 
 

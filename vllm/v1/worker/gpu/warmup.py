@@ -740,9 +740,22 @@ def _warmup_kernels(
         model_runner.scheduler_config.max_num_seqs,
         max(prompt_len, decode_query_len),
     )
+    # The KV-block zeroing kernel is driven by the scheduler's
+    # new_block_ids_to_zero, so none of the steps below reach it.
+    if model_runner.kv_block_zeroer is not None:
+        model_runner.kv_block_zeroer.warmup(model_runner.kv_cache_config.num_blocks)
+
     if any(decode_block_counts) and not blocks.writes_to_null_block:
         # Encoder-only models allocate no KV blocks, so this cap doesn't apply.
-        num_reqs = min(num_reqs, max(1, blocks.num_reqs_fitting(decode_block_counts)))
+        num_reqs = min(num_reqs, blocks.num_reqs_fitting(decode_block_counts))
+        if num_reqs < 1:
+            # The committable blocks agree across ranks, so all ranks skip.
+            logger.warning_once(
+                "Skipping kernel warmup: the KV cache blocks warmup may commit "
+                "cannot hold one request (%s blocks per KV cache group).",
+                tuple(decode_block_counts),
+            )
+            return
         blocks.ensure(num_reqs, decode_block_counts)
 
     req_ids = [f"_warmup_{i}_" for i in range(num_reqs)]
@@ -762,11 +775,6 @@ def _warmup_kernels(
             else SamplingParams.for_sampler_warmup()
         )
         pooling_params = None
-
-    # The KV-block zeroing kernel is driven by the scheduler's
-    # new_block_ids_to_zero, so none of the steps below reach it.
-    if model_runner.kv_block_zeroer is not None:
-        model_runner.kv_block_zeroer.warmup(model_runner.kv_cache_config.num_blocks)
 
     # Step 1: Prefill all requests with 1 + decode_query_len prompt tokens each.
     new_reqs = [

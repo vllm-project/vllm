@@ -1223,22 +1223,24 @@ class Worker(WorkerBase):
         # cuda graph capture.
         kernel_warmup(self)
 
-        # A workspace resize after capture frees what the graphs point at, so
-        # these warmup steps run before it.
+        # An extensible KV cache is sized from the peak of these full-batch
+        # steps, so they also run when JIT warmup is off (enforce_eager).
+        if (
+            self.vllm_config.kernel_config.enable_jit_warmup
+            or self.cache_config.enable_extensible_kv_cache
+        ):
+            # A workspace resize after capture frees what the graphs point at.
+            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
         if self.cache_config.enable_extensible_kv_cache:
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
-            # The blocks kernel_warmup committed hold garbage: release them, so
-            # the steps below and capture run beside only the null block.
+            # The blocks warmup_kernels committed hold garbage and can take
+            # nearly all the memory warmup may commit: release them, so the
+            # sizing steps and capture run beside only the null block.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
-            # Blocks committed for the steps' requests would take the memory
-            # the sizing steps measure, so their KV goes to the null block. The
-            # cache is sized from these steps' peak, so they run even when JIT
-            # warmup is off (enforce_eager).
+            # Blocks committed for the steps' prompts would take the memory they
+            # measure, so their KV goes to the null block.
             with preserve_serving_state(self.model_runner):
-                warmup_kernels(
-                    self.model_runner, self.execute_model, self.sample_tokens
-                )
                 run_kv_cache_sizing_warmup(
                     self.model_runner, self.execute_model, self.sample_tokens
                 )
@@ -1250,8 +1252,6 @@ class Worker(WorkerBase):
             # NaN would still propagate: remap it to drop the steps' KV.
             kv_cache.release_physical()
             kv_cache.recommit()
-        elif self.vllm_config.kernel_config.enable_jit_warmup:
-            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:

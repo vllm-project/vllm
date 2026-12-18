@@ -879,6 +879,28 @@ def test_warmup_block_ids_stay_in_their_pool(
     assert min(pool0_ids) > 0 and max(pool0_ids) < 1024
 
 
+# 2 blocks fit no kernel warmup request; 9 fit one.
+@pytest.mark.parametrize("num_committable_blocks", [2, 9])
+def test_kernel_warmup_never_shares_a_block_between_groups_of_a_pool(
+    num_committable_blocks, monkeypatch
+):
+    """Groups in one pool share KV tensors, so must not share a block."""
+    runner = _make_runner(
+        [_attention_group(), _mamba_group(enable_prefix_caching=False)],
+        NUM_SPEC_STEPS,
+    )
+    runner.extensible_kv_cache = _StubExtensibleCache(num_committable_blocks)
+    outputs: list[SchedulerOutput] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
+
+    block_ids = sum(_block_ids_per_group(outputs, num_groups=2), [])
+    assert len(set(block_ids)) == len(block_ids)
+    assert all(0 < i < num_committable_blocks for i in block_ids)
+    assert bool(block_ids) == (num_committable_blocks == 9)
+
+
 def test_kernel_warmup_uses_the_null_block_while_writes_go_there(monkeypatch):
     """With writes on the null block, kernel warmup runs max_num_seqs requests
     there and commits nothing, however few blocks each pool holds."""
