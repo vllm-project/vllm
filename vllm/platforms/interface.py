@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
     from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.utils.mem_utils import MemoryProfilingResult
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
@@ -1332,6 +1333,21 @@ class Platform:
         from vllm.utils.mem_utils import device_memory_info
 
         return device_memory_info(device)[0]
+
+    @classmethod
+    def correct_profile_memory(cls, profile_result: "MemoryProfilingResult") -> None:
+        """Correct a profile result in place where the platform's free-memory
+        reading still counts freed allocations as used (e.g. a driver-side
+        reuse cache). No-op by default.
+        """
+        return None
+
+    @classmethod
+    def correct_cudagraph_memory_estimate(cls, estimate: int) -> int:
+        """Correct a graph-capture memory estimate measured as a drop in free
+        memory where the platform's free-memory reading lags behind frees.
+        """
+        return estimate
 
     @classmethod
     def get_punica_wrapper(cls) -> str:

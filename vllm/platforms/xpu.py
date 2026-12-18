@@ -23,6 +23,7 @@ from vllm.v1.attention.backends.registry import (
 )
 
 from . import interface as platform_interface
+from . import xpu_device_memory
 from .interface import DeviceCapability, Platform, PlatformEnum
 
 if TYPE_CHECKING:
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.utils.mem_utils import MemoryProfilingResult
     from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
     VllmConfig = None
@@ -391,6 +393,14 @@ class XPUPlatformBase(Platform):
     def get_device_total_memory(cls, device_id: int = 0) -> int:
         device_props = torch.xpu.get_device_properties(device_id)
         return device_props.total_memory
+
+    @classmethod
+    def correct_profile_memory(cls, profile_result: "MemoryProfilingResult") -> None:
+        xpu_device_memory.correct_profile_memory(profile_result)
+
+    @classmethod
+    def correct_cudagraph_memory_estimate(cls, estimate: int) -> int:
+        return xpu_device_memory.correct_cudagraph_memory_estimate(estimate)
 
     @classmethod
     def inference_mode(cls):
