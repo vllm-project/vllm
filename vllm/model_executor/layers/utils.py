@@ -14,6 +14,7 @@ from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import (
     flashinfer_bf16_mm,
     is_flashinfer_bf16_gemm_supported,
@@ -485,6 +486,116 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     return False
 
 
+@triton.jit
+def _gfx12_prefill_mm_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_bn,
+    stride_cm,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    """C[M, N] = A[M, K] @ B[N, K]^T, bf16/fp16 in, fp32 accumulate (WMMA)."""
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    width = GROUP_M * num_pid_n
+    group_id = pid // width
+    first_m = group_id * GROUP_M
+    group_size = min(num_pid_m - first_m, GROUP_M)
+    pid_m = first_m + ((pid % width) % group_size)
+    pid_n = (pid % width) // group_size
+
+    rm = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
+    rn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N
+    rm = tl.max_contiguous(tl.multiple_of(rm, BLOCK_M), BLOCK_M)
+    rn = tl.max_contiguous(tl.multiple_of(rn, BLOCK_N), BLOCK_N)
+    rk = tl.arange(0, BLOCK_K)
+    a_ptrs = a_ptr + rm[:, None] * stride_am + rk[None, :]
+    b_ptrs = b_ptr + rn[None, :] * stride_bn + rk[:, None]
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
+        if EVEN_K:
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+        else:
+            k_left = K - k * BLOCK_K
+            a = tl.load(a_ptrs, mask=rk[None, :] < k_left, other=0.0)
+            b = tl.load(b_ptrs, mask=rk[:, None] < k_left, other=0.0)
+        acc += tl.dot(a, b)
+        a_ptrs += BLOCK_K
+        b_ptrs += BLOCK_K
+
+    c = acc.to(c_ptr.dtype.element_ty)
+    om = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    on = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    c_ptrs = c_ptr + om[:, None] * stride_cm + on[None, :]
+    tl.store(c_ptrs, c, mask=(om[:, None] < M) & (on[None, :] < N))
+
+
+def _use_gfx12_prefill_mm(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, n: int, m: int
+) -> bool:
+    """Compute-bound medium-batch prefill GEMMs on gfx1201.
+
+    For 256 < n <= 512 tokens with narrow outputs (m <= 8192) or 256 < n <= 384
+    with wide outputs (m <= 32768), the 128x128 WMMA Triton kernel avoids
+    suboptimal hipBLASLt heuristic picks on gfx1201.
+    """
+    from vllm.platforms.rocm import on_gfx1201
+
+    return (
+        on_gfx1201()
+        and bias is None
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and weight.dtype == x.dtype
+        and x.dim() == 2
+        and x.stride(1) == 1
+        and weight.stride(1) == 1
+        and 256 < n <= 512
+        and m >= 1024
+        and (m <= 8192 or (n <= 384 and m <= 32768))
+        and weight.shape[1] >= 1024
+        and max(n, m) * max(weight.stride(0), x.stride(0)) < 1 << 31
+    )
+
+
+def _gfx12_prefill_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    M, K = x.shape
+    N = weight.shape[0]
+    out = torch.empty((M, N), device=x.device, dtype=x.dtype)
+    BLOCK_M, BLOCK_N, BLOCK_K = 128, 128, 64
+    grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
+    _gfx12_prefill_mm_kernel[grid](
+        x,
+        weight,
+        out,
+        M,
+        N,
+        K,
+        x.stride(0),
+        weight.stride(0),
+        out.stride(0),
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        GROUP_M=8,
+        EVEN_K=(K % BLOCK_K == 0),
+        num_warps=4,
+        num_stages=1,
+        waves_per_eu=2,
+    )
+    return out
+
+
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -602,6 +713,9 @@ def rocm_unquantized_gemm_impl(
         x_view = x.reshape(-1, x.size(-1)).contiguous()
         out = ops.LLMM1(weight, x_view, 4)
         return out.reshape(*x.shape[:-1], weight.shape[0])
+
+    if _use_gfx12_prefill_mm(x, weight, bias, n, m):
+        return _gfx12_prefill_mm(x, weight)
 
     # AITER's gfx950 FlyDSL A16W16 kernel addresses C with int32 offsets and
     # reads A/B through 4 GiB buffer descriptors (ROCm/aiter#6853).
