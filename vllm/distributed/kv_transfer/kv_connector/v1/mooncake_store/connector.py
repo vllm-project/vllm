@@ -26,6 +26,9 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
     KVConnectorKVEvents,
 )
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    SupportsStorePlanner,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -124,7 +127,7 @@ class MooncakeStoreKVEvents(KVConnectorKVEvents):
         return f"<MooncakeStoreKVEvents events={self.get_all_events()}>"
 
 
-class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
+class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA, SupportsStorePlanner):
     """KV connector using MooncakeDistributedStore as shared KV pool."""
 
     @classmethod

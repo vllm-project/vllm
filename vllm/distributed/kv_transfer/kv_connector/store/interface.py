@@ -165,3 +165,22 @@ class StoreLoadBackend(ABC):
         """Drop the request's lookup state: its load is planned, another
         source loads its tokens, or it finished. Keys that `prepare_load` kept
         stay kept. Repeated calls are safe."""
+
+
+class SupportsStorePlanner(ABC):
+    """A V1 connector whose KV store side `StoreLoadPlanner` plans.
+
+    An internal interface, not a stable API for out-of-tree connectors.
+    """
+
+    @property
+    @abstractmethod
+    def store_load_backend(self) -> StoreLoadBackend | None:
+        """The store side of this connector's scheduler role, or None. Core
+        plans its loads for the requests the connector loads nothing for."""
+
+    @property
+    def loads_planned_by_core(self) -> bool:
+        """Whether core plans every load this connector runs, through its
+        `store_load_backend`, rather than the connector's own lookup."""
+        return False

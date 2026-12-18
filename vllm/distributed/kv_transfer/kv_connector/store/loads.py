@@ -233,7 +233,7 @@ class StoreLoadPlanner:
     """Plans a request's loads from one store with core's prefix-cache rules.
 
     Held by the scheduler for the connector's store side
-    (`KVConnectorBase_V1.store_load_backend`).
+    (`SupportsStorePlanner.store_load_backend`).
     """
 
     def __init__(

@@ -25,6 +25,9 @@ from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumScheduler
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    SupportsStorePlanner,
+)
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
@@ -428,7 +431,10 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
-            if (store := self.connector.store_load_backend) is not None:
+            if (
+                isinstance(self.connector, SupportsStorePlanner)
+                and (store := self.connector.store_load_backend) is not None
+            ):
                 self.store_loads = StoreLoadPlanner(
                     store, self.kv_cache_config, self.vllm_config
                 )

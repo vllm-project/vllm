@@ -32,6 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     LookupResult,
     StoreLoadBackend,
     StoreLoadJob,
+    SupportsStorePlanner,
 )
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -811,7 +812,7 @@ KVConnectorFactory.register_connector(
 )
 
 
-class MockStoreKVConnector(MockKVConnector):
+class MockStoreKVConnector(MockKVConnector, SupportsStorePlanner):
     """A MockKVConnector with a KV store side."""
 
     def __init__(self, *args, **kwargs):

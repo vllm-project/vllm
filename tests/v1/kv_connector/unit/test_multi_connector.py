@@ -23,6 +23,9 @@ from tests.v1.kv_connector.unit.utils import (
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    SupportsStorePlanner,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -90,7 +93,6 @@ class MockConnector(KVConnectorBase_V1):
             cls._supports_divergent_local_hybrid_hits
         )
         mock.supports_transfer_polling = False
-        mock.store_load_backend = None
         # Override just build_kv_connector_stats
         mock.build_kv_connector_stats = cls.build_kv_connector_stats
         mock.get_kv_connector_stats.return_value = None
@@ -349,7 +351,7 @@ def test_cache_hit_sources_delegate_to_selected_connector(mc: MultiConnector):
     )
 
 
-class RangeTransport(KVConnectorBase_V1, SupportsHMA):
+class RangeTransport(KVConnectorBase_V1, SupportsHMA, SupportsStorePlanner):
     """Deterministic external transport; MultiConnector itself is real."""
 
     def __init__(self, config, role, kv_cache_config):
@@ -366,6 +368,10 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     @property
     def load_range_alignment(self):
         return self.options.get("alignment")
+
+    @property
+    def store_load_backend(self):
+        return None
 
     @property
     def loads_planned_by_core(self):
@@ -2203,8 +2209,6 @@ def test_multi_connector_overrides_all_base_methods(mc):
         "update_state_after_alloc_for_range",
         # MultiConnector coordinates range loaders, but is not itself one.
         "get_loadable_window_group_ids",
-        # MultiConnector plans its own loads; core plans only a store child's.
-        "loads_planned_by_core",
     }
 
     assert not mc.supports_load_range
