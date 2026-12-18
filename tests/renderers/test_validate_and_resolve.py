@@ -60,6 +60,7 @@ def _make_chat_params(
     chat_template_content_format: str = "auto",
     chat_template_kwargs: dict | None = None,
     reasoning_effort: str | None = None,
+    media_io_kwargs: dict | None = None,
     mm_processor_kwargs: dict | None = None,
 ) -> RawChatParams:
     return RawChatParams(
@@ -69,6 +70,7 @@ def _make_chat_params(
             chat_template_kwargs if chat_template_kwargs is not None else {}
         ),
         reasoning_effort=reasoning_effort,
+        media_io_kwargs=media_io_kwargs,
         mm_processor_kwargs=mm_processor_kwargs,
     )
 
@@ -359,24 +361,54 @@ class TestValidateRequestChatTemplateKwargsServerOwned:
 # ============================================================================
 
 
-def test_resolve_filters_startup_only_video_options(make_renderer) -> None:
-    request = RawChatParams(
-        media_io_kwargs={"video": {"num_frames": 8, "max_width": 512}}
-    )
-    resolved = _call_resolve(make_renderer(), request, template_kwargs={"tools": []})
+class TestResolveChatParamsMediaIOKwargs:
+    """Filter startup-only video options regardless of other defaults."""
 
-    assert resolved.media_io_kwargs == {"video": {"num_frames": 8}}
-    assert request.media_io_kwargs == {"video": {"num_frames": 8, "max_width": 512}}
+    @pytest.mark.parametrize("media_io_kwargs", [None, {}])
+    def test_empty_media_io_kwargs_resolve_to_none(
+        self, make_renderer, media_io_kwargs
+    ) -> None:
+        request = _make_chat_params(media_io_kwargs=media_io_kwargs)
+        assert _call_resolve(make_renderer(), request).media_io_kwargs is None
+
+    @pytest.mark.parametrize(
+        "defaults",
+        [
+            {},
+            {"template_kwargs": {"tools": []}},
+            {"mm_processor_kwargs": {"crop": True}},
+        ],
+        ids=["none", "template", "processor"],
+    )
+    def test_video_request_drops_only_startup_options(
+        self, make_renderer, defaults
+    ) -> None:
+        request = _make_chat_params(
+            media_io_kwargs={"video": {"num_frames": 8, "max_width": 512}}
+        )
+        resolved = _call_resolve(make_renderer(), request, **defaults)
+
+        assert resolved.media_io_kwargs == {"video": {"num_frames": 8}}
+        assert request.media_io_kwargs == {"video": {"num_frames": 8, "max_width": 512}}
 
 
 class TestResolveChatParamsReasoningEffort:
-    def test_effort_only_in_template_kwargs(self, make_renderer) -> None:
-        request = _make_chat_params(reasoning_effort="high")
+    """Top-level effort takes precedence and is resolved into template kwargs."""
+
+    @pytest.mark.parametrize(("effort", "expected"), [(None, "low"), ("high", "high")])
+    def test_top_level_effort_overrides_template_effort_when_set(
+        self, make_renderer, effort: str | None, expected: str
+    ) -> None:
+        request = _make_chat_params(
+            reasoning_effort=effort,
+            chat_template_kwargs={"reasoning_effort": "low"},
+        )
         resolved = _call_resolve(make_renderer(), request)
 
-        assert resolved.get_apply_chat_template_kwargs()["reasoning_effort"] == "high"
+        kwargs = resolved.get_apply_chat_template_kwargs()
+        assert kwargs["reasoning_effort"] == expected
         assert not hasattr(resolved, "reasoning_effort")
-        assert request.reasoning_effort == "high"
+        assert request.reasoning_effort == effort
 
 
 class TestResolveChatParamsTemplate:

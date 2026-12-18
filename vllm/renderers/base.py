@@ -666,9 +666,6 @@ class BaseRenderer(ABC, Generic[_T]):
         if template_defaults:
             kwargs = template_defaults | kwargs
 
-        media_io_kwargs = chat_params.media_io_kwargs
-        if template_defaults or mm_processor_kwargs:
-            media_io_kwargs = merge_media_io_kwargs(None, media_io_kwargs)
         resolved_mm_kwargs = chat_params.mm_processor_kwargs
         if mm_processor_kwargs:
             resolved_mm_kwargs = recursively_merge_kwargs(
@@ -679,7 +676,7 @@ class BaseRenderer(ABC, Generic[_T]):
             chat_template=template,
             chat_template_content_format=content_format,
             chat_template_kwargs=kwargs,
-            media_io_kwargs=media_io_kwargs,
+            media_io_kwargs=merge_media_io_kwargs(None, chat_params.media_io_kwargs),
             mm_processor_kwargs=resolved_mm_kwargs,
             tool_choice=chat_params.tool_choice,
             parallel_tool_calls=chat_params.parallel_tool_calls,
