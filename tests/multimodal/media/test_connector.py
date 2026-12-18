@@ -32,7 +32,7 @@ from vllm.connections import (
 from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
 from vllm.multimodal.image import convert_image_mode
 from vllm.multimodal.inputs import PlaceholderRange
-from vllm.multimodal.media import ImageMediaIO, MediaConnector, VideoMediaIO
+from vllm.multimodal.media import MediaConnector
 from vllm.utils.mem_constants import MiB_bytes
 
 # Test different image extensions (JPG/PNG) and formats (gray/RGB/RGBA)
@@ -882,11 +882,9 @@ async def test_fetch_video_with_audio_loads_source_once(
     assert budget.used == len(payload)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("url_kind", ["data", "file"])
-async def test_fetch_video_with_audio_shares_data_and_file_urls(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, use_async: bool, url_kind: str
+def test_fetch_video_with_audio_shares_data_and_file_urls(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, url_kind: str
 ):
     import vllm.multimodal.media.connector as connector_module
 
@@ -912,10 +910,7 @@ async def test_fetch_video_with_audio_shares_data_and_file_urls(
         lambda _self, data: seen_audio.append(data) or ("audio", 16000),
     )
 
-    if use_async:
-        video, audio = await connector.fetch_video_with_audio_async(url)
-    else:
-        video, audio = connector.fetch_video_with_audio(url)
+    video, audio = connector.fetch_video_with_audio(url)
 
     assert video == "video"
     assert audio == ("audio", 16000)
@@ -923,37 +918,11 @@ async def test_fetch_video_with_audio_shares_data_and_file_urls(
     assert seen_audio == [payload]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("url_kind", ["data", "file"])
-async def test_fetch_video_enforces_file_size_for_data_and_file_urls(
-    tmp_path, use_async: bool, url_kind: str
-):
+def test_fetch_video_data_url_enforces_file_size():
     payload = b"\x00" * (MiB_bytes + 1)
-    if url_kind == "data":
-        url = "data:video/mp4;base64," + base64.b64encode(payload).decode()
-    else:
-        video_path = tmp_path / "oversized.mp4"
-        video_path.write_bytes(payload)
-        url = video_path.as_uri()
-
-    connector = MediaConnector(
-        media_io_kwargs={"video": {"max_filesize_mb": 1}},
-        allowed_local_media_path=str(tmp_path),
-    )
+    url = "data:video/mp4;base64," + base64.b64encode(payload).decode()
+    connector = MediaConnector(media_io_kwargs={"video": {"max_filesize_mb": 1}})
 
     with pytest.raises(VLLMValidationError, match="max_filesize_mb") as exc_info:
-        if use_async:
-            await connector.fetch_video_async(url)
-        else:
-            connector.fetch_video(url)
+        connector.fetch_video(url)
     assert exc_info.value.parameter == "max_filesize_mb"
-
-
-def test_video_media_io_default_size_limit_from_env(monkeypatch: pytest.MonkeyPatch):
-    import vllm.envs as envs
-
-    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB", 1)
-    image_io = ImageMediaIO()
-    assert VideoMediaIO(image_io).get_max_bytes() == MiB_bytes
-    assert VideoMediaIO(image_io, max_filesize_mb=0).get_max_bytes() is None

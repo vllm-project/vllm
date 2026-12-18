@@ -515,6 +515,13 @@ class MediaConnector:
             "image_url",
         )
 
+    @staticmethod
+    def _max_bytes(media_ios: tuple[MediaIO[Any], ...]) -> int | None:
+        limits = [
+            limit for io in media_ios if (limit := io.get_max_bytes()) is not None
+        ]
+        return max(limits) if limits else None
+
     def _assert_url_in_allowed_media_domains(self, url_spec: Url) -> None:
         if (
             self.allowed_media_domains
@@ -621,13 +628,10 @@ class MediaConnector:
 
         if url_spec.scheme and url_spec.scheme.startswith("http"):
             self._assert_url_in_allowed_media_domains(url_spec)
-            limits = [
-                limit for io in media_ios if (limit := io.get_max_bytes()) is not None
-            ]
             data = self._load_http_bytes(
                 url,
                 url_spec,
-                max_bytes=max(limits) if limits else None,
+                max_bytes=self._max_bytes(media_ios),
                 fetch_timeout=fetch_timeout,
                 request_field=self._request_field_for(media_ios[0]),
             )
@@ -652,29 +656,22 @@ class MediaConnector:
         fetch_timeout: int | None = None,
     ) -> list[Any]:
         loop = asyncio.get_running_loop()
-        url_spec = None if url[:5].lower() == "data:" else parse_url(url)
-
-        if (
-            url_spec is not None
-            and url_spec.scheme
-            and url_spec.scheme.startswith("http")
-        ):
-            self._assert_url_in_allowed_media_domains(url_spec)
-            limits = [
-                limit for io in media_ios if (limit := io.get_max_bytes()) is not None
-            ]
-            data = await self._load_http_bytes_async(
-                url,
-                url_spec,
-                max_bytes=max(limits) if limits else None,
-                fetch_timeout=fetch_timeout,
-                request_field=self._request_field_for(media_ios[0]),
-            )
-            futures = [
-                loop.run_in_executor(global_thread_pool, io.load_bytes, data)
-                for io in media_ios
-            ]
-            return list(await asyncio.gather(*futures))
+        if url[:5].lower() != "data:":
+            url_spec = parse_url(url)
+            if url_spec.scheme and url_spec.scheme.startswith("http"):
+                self._assert_url_in_allowed_media_domains(url_spec)
+                data = await self._load_http_bytes_async(
+                    url,
+                    url_spec,
+                    max_bytes=self._max_bytes(media_ios),
+                    fetch_timeout=fetch_timeout,
+                    request_field=self._request_field_for(media_ios[0]),
+                )
+                futures = [
+                    loop.run_in_executor(global_thread_pool, io.load_bytes, data)
+                    for io in media_ios
+                ]
+                return list(await asyncio.gather(*futures))
 
         future = loop.run_in_executor(
             global_thread_pool,
@@ -699,7 +696,7 @@ class MediaConnector:
         video_io_defaults: dict[str, Any] | None = None,
     ) -> VideoMediaIO:
         image_io = self._image_io(image_mode)
-        video_io_kwargs = {
+        video_io_kwargs: dict[str, Any] = {
             **(video_io_defaults or {}),
             **self.media_io_kwargs.get("video", {}),
         }

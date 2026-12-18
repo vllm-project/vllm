@@ -4,7 +4,7 @@ import asyncio
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
 from typing import TYPE_CHECKING, Any, Final
 
 import torch
@@ -64,29 +64,6 @@ def _loads_audio_from_video(
     if (mm_config := model_config.multimodal_config) is not None:
         kwargs = mm_config.merge_mm_processor_kwargs(kwargs)
     return bool(get_load_audio_from_video(kwargs))
-
-
-class _SharedVideoAudioFetch:
-    """Await one video-and-audio fetch from two video/audio placeholders."""
-
-    def __init__(self, coro_factory: Callable[[], Awaitable[tuple[Any, Any]]]) -> None:
-        self._coro_factory = coro_factory
-        self._task: asyncio.Task[tuple[Any, Any]] | None = None
-
-    def _start(self) -> asyncio.Task[tuple[Any, Any]]:
-        if self._task is None:
-            self._task = asyncio.ensure_future(self._coro_factory())
-        return self._task
-
-    async def _part(self, index: int, uuid: str | None) -> tuple[Any, str | None]:
-        result = await self._start()
-        return result[index], uuid
-
-    async def video(self, uuid: str | None) -> tuple[Any, str | None]:
-        return await self._part(0, uuid)
-
-    async def audio(self, uuid: str | None) -> tuple[Any, str | None]:
-        return await self._part(1, uuid)
 
 
 class BaseMultiModalContentParser(ABC):
@@ -310,39 +287,32 @@ class MultiModalContentParser(BaseMultiModalContentParser):
 
     def parse_video(self, video_url: str | None, uuid: str | None = None) -> None:
         self._tracker._validate_add("video")
-        audio_url = (
-            video_url
-            if video_url
-            and _loads_audio_from_video(
-                self._tracker.model_config, self._mm_processor_kwargs
-            )
-            else None
-        )
-        if audio_url is not None:
+        if video_url and _loads_audio_from_video(
+            self._tracker.model_config, self._mm_processor_kwargs
+        ):
             self._tracker._validate_add("audio")
             video, audio = self._connector.fetch_video_with_audio(
                 video_url,
                 video_processor=self._tracker.video_processor_name,
                 video_io_defaults=self._tracker.video_io_defaults,
             )
-        else:
-            video = (
-                self._connector.fetch_video(
-                    video_url=video_url,
-                    video_processor=self._tracker.video_processor_name,
-                    video_io_defaults=self._tracker.video_io_defaults,
-                )
-                if video_url
-                else None
-            )
-            audio = None
-
-        placeholder = self._tracker.add("video", (video, uuid))
-        self._add_placeholder("video", placeholder)
-
-        if audio_url is not None:
+            placeholder = self._tracker.add("video", (video, uuid))
+            self._add_placeholder("video", placeholder)
             audio_placeholder = self._tracker.add("audio", (audio, uuid))
             self._add_placeholder("audio", audio_placeholder)
+            return
+
+        video = (
+            self._connector.fetch_video(
+                video_url=video_url,
+                video_processor=self._tracker.video_processor_name,
+                video_io_defaults=self._tracker.video_io_defaults,
+            )
+            if video_url
+            else None
+        )
+        placeholder = self._tracker.add("video", (video, uuid))
+        self._add_placeholder("video", placeholder)
 
     def parse_video_embeds(
         self,
@@ -566,17 +536,21 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
         if video_url and _loads_audio_from_video(
             self._tracker.model_config, self._mm_processor_kwargs
         ):
-            shared = _SharedVideoAudioFetch(
-                partial(
-                    self._connector.fetch_video_with_audio_async,
-                    video_url,
-                    video_processor=self._tracker.video_processor_name,
-                    video_io_defaults=self._tracker.video_io_defaults,
-                )
+            fetch = partial(
+                self._connector.fetch_video_with_audio_async,
+                video_url,
+                video_processor=self._tracker.video_processor_name,
+                video_io_defaults=self._tracker.video_io_defaults,
             )
-            video_placeholder = self._tracker.add("video", partial(shared.video, uuid))
+            # Both placeholders await one task, so the video is fetched once.
+            shared = cache(lambda: asyncio.ensure_future(fetch()))
+
+            async def part(index: int) -> tuple[Any, str | None]:
+                return (await shared())[index], uuid
+
+            video_placeholder = self._tracker.add("video", partial(part, 0))
             self._add_placeholder("video", video_placeholder)
-            audio_placeholder = self._tracker.add("audio", partial(shared.audio, uuid))
+            audio_placeholder = self._tracker.add("audio", partial(part, 1))
             self._add_placeholder("audio", audio_placeholder)
             return
 
