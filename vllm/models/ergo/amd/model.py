@@ -99,6 +99,16 @@ def ulysses_prefill_enabled(vllm_config: VllmConfig) -> bool:
     return True
 
 
+def ulysses_min_tokens(vllm_config: VllmConfig) -> int:
+    """The smallest token-sharded step that runs Ulysses attention (default 0:
+    every one); smaller ones all-gather and reduce-scatter around attention."""
+    extra = vllm_config.additional_config
+    value = extra.get("ulysses_min_tokens", 0) if isinstance(extra, dict) else 0
+    if not isinstance(value, int) or value < 0:
+        raise ValueError(f"ulysses_min_tokens must be an int >= 0, got {value!r}.")
+    return value
+
+
 class ErgoDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -258,8 +268,10 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 )
         self.sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
         self.ulysses_prefill = ulysses_prefill_enabled(vllm_config)
+        min_tokens = ulysses_min_tokens(vllm_config)
         for layer in self.layers:
             layer.attention.ulysses = self.ulysses_prefill
+            layer.attention.ulysses_min_tokens = min_tokens
         self.vocab_table = None
         self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
         if self.use_vocab_table and not replicated_vocab_table_enabled():

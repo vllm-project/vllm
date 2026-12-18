@@ -175,27 +175,27 @@ def test_fused_ep_prefill_config_gating(monkeypatch):
     assert not fused_ep_prefill_enabled(_dummy_vllm_config(ergo_fused_ep_prefill=True))
 
 
-_reduce_scatters = [0]
+_reduce_scatters = {"attention": 0, "moe": 0}
 
 
 def _count_reduce_scatters(model) -> None:
     """Counts this worker's `sp_reduce_scatter_fp32` calls in Ergo's attention and
-    MoE from here on."""
+    in its MoE from here on."""
     from vllm.models.ergo.amd import attention, moe
 
-    _reduce_scatters[0] = 0
-    for module in (attention, moe):
+    for name, module in (("attention", attention), ("moe", moe)):
+        _reduce_scatters[name] = 0
         reduce_scatter = module.sp_reduce_scatter_fp32
 
-        def counted(x: torch.Tensor, reduce_scatter=reduce_scatter) -> torch.Tensor:
-            _reduce_scatters[0] += 1
+        def counted(x: torch.Tensor, name=name, reduce_scatter=reduce_scatter):
+            _reduce_scatters[name] += 1
             return reduce_scatter(x)
 
         module.sp_reduce_scatter_fp32 = counted
 
 
-def _num_reduce_scatters(model) -> int:
-    return _reduce_scatters[0]
+def _num_reduce_scatters(model) -> dict[str, int]:
+    return dict(_reduce_scatters)
 
 
 def _ulysses_weights_built(model) -> bool:
@@ -229,7 +229,8 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
     the all-reduced residual stream, including a five-token prompt run alone,
     which leaves rank 1 a padding row. The sharded decode steps, with and
     without Ulysses attention, decode the same captured in CUDA graphs as run
-    eagerly, and a weight reload refills the Ulysses weights."""
+    eagerly, a weight reload refills the Ulysses weights, and steps below
+    `ulysses_min_tokens` keep the all-gather and reduce-scatter."""
     # `apply_model` sends a function to the workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
@@ -250,13 +251,14 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
     graphs = dict(compilation_config={"cudagraph_capture_sizes": [len(prompts)]})
     outputs, first, decoded = {}, {}, {}
     arms = {
-        "all_reduce": (0, True, "off"),
-        "sharded": (1, True, "off"),
-        "ulysses": (1, True, "full"),
-        "graphs": (1, False, "off"),
-        "ulysses_graphs": (1, False, "full"),
+        "all_reduce": (0, True, "off", 0),
+        "sharded": (1, True, "off", 0),
+        "ulysses": (1, True, "full", 0),
+        "ulysses_below_min": (1, True, "full", 1 << 20),
+        "graphs": (1, False, "off", 0),
+        "ulysses_graphs": (1, False, "full", 0),
     }
-    for arm, (min_tokens, eager, ulysses) in arms.items():
+    for arm, (min_tokens, eager, ulysses, ulysses_min) in arms.items():
         monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", str(min_tokens))
         with vllm_runner(
             str(tmp_path),
@@ -264,13 +266,16 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
             enable_expert_parallel=True,
             # Eager forwards run in Python, so the counts below see them.
             enforce_eager=eager,
-            additional_config={"ulysses_prefill": ulysses},
+            additional_config={
+                "ulysses_prefill": ulysses,
+                "ulysses_min_tokens": ulysses_min,
+            },
             **args,
             **({} if eager else graphs),
         ) as llm:
             built = llm.llm.apply_model(_ulysses_weights_built)
             assert built == [ulysses == "full"] * 2, built
-            if min_tokens:
+            if min_tokens and not ulysses_min:
                 decoded[ulysses, eager] = _greedy(llm.llm.generate(prompts, greedy))
             if not eager:
                 continue
@@ -280,12 +285,15 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
             first[arm] = (out.token_ids[0], out.logprobs[0][out.token_ids[0]])
             calls = llm.llm.apply_model(_num_reduce_scatters)
             assert len(calls) == 2, calls
-            assert all((n > 0) is (min_tokens > 0) for n in calls), calls
-            if ulysses == "full":
+            attention_sharded = min_tokens > 0 and (ulysses == "off" or ulysses_min > 0)
+            for n in calls:
+                assert (n["moe"] > 0) is (min_tokens > 0), calls
+                assert (n["attention"] > 0) is attention_sharded, calls
+            if ulysses == "full" and not ulysses_min:
                 refilled = llm.llm.collective_rpc(_reload_refills_ulysses_weights)
                 assert refilled == [True] * 2, refilled
     ref_token, ref = first["all_reduce"]
-    for arm in ("sharded", "ulysses"):
+    for arm in ("sharded", "ulysses", "ulysses_below_min"):
         _assert_close(outputs["all_reduce"], outputs[arm])
         assert first[arm][0] == ref_token, first
         _assert_close(

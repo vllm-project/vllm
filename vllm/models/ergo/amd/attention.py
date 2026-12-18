@@ -107,6 +107,7 @@ class ErgoAttention(nn.Module):
         self.akr = ErgoAttentionKernels(self, is_local)
         # Set by `ErgoModel` for `ulysses_prefill`.
         self.ulysses = False
+        self.ulysses_min_tokens = 0
         self.ulysses_weights: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def process_weights_after_loading(self) -> None:
@@ -135,9 +136,13 @@ class ErgoAttention(nn.Module):
     ) -> torch.Tensor:
         """With `sequence_parallel`, `x` and the output hold the current rank's
         `sp_shard` rows."""
-        if sequence_parallel and self.ulysses_weights is not None:
+        num_tokens = positions.shape[0]
+        if (
+            sequence_parallel
+            and self.ulysses_weights is not None
+            and num_tokens >= self.ulysses_min_tokens
+        ):
             qkv_weight, o_weight = self.ulysses_weights
-            num_tokens = positions.shape[0]
             qkv = _to_heads(torch.ops.vllm.rocm_unquantized_gemm(x, qkv_weight))
             qkv = qkv[:num_tokens]
             self.qk_norm_rope(qkv, positions)
@@ -146,7 +151,7 @@ class ErgoAttention(nn.Module):
                 _to_tokens(self.attn(q, k, v), x.shape[0]), o_weight
             )
         if sequence_parallel:
-            x = sp_all_gather(x)[: positions.shape[0]]
+            x = sp_all_gather(x)[:num_tokens]
         output = self.akr.wo_proj(self, self.core(positions, x))
         return sp_reduce_scatter_fp32(output) if sequence_parallel else output
 
