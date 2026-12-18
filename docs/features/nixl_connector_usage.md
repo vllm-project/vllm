@@ -327,6 +327,13 @@ python examples/disaggregated/disaggregated_serving/disagg_proxy_multiturn.py \
 
 Include a `conversation_id` field in the request body to enable cross-turn KV reuse. Without it, the proxy cannot link turns and falls back to full recomputation.
 
+!!! warning "Verify the token prefix before reusing KV"
+    Check that the next rendered prompt starts with the exact token IDs covered
+    by D's export. Qwen3's chat template can drop an empty `<think>` block
+    when rendering a previous turn, even if you set `enable_thinking=False`
+    and replay the full assistant response. If you cannot verify the prefix,
+    omit `conversation_id` for that turn or use a new ID to skip the remote read.
+
 ```bash
 # Turn 1
 curl http://localhost:8000/v1/chat/completions \
@@ -339,7 +346,7 @@ curl http://localhost:8000/v1/chat/completions \
     ]
   }'
 
-# Turn 2 — same conversation_id triggers bidirectional KV pull
+# Turn 2 — replace the example reply and verify the token prefix before reuse
 curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
@@ -408,7 +415,7 @@ unacknowledged blocks when their TTL expires.
     thinking tokens. If the client strips thinking traces from the conversation
     history before sending the next turn, the prompt P receives will be missing
     tokens from the middle of what D generated. The block-alignment logic assumes
-    P's prompt is a prefix of D's sequence, so pulling KV blocks from D in this
+    D's exported sequence is a prefix of P's prompt, so pulling KV blocks in this
     case transfers cache computed for the wrong token positions, producing
     incorrect results.
 

@@ -1869,12 +1869,22 @@ def test_host_pull_batches_shared_rows(host_save_step, first, second, expected):
 @pytest.mark.parametrize(
     "host_save_step", [("LBHNC", 16), ("BLHNC", 32), ("LBNHC", 16)], indirect=True
 )
-@pytest.mark.parametrize("blocks", [[2, 1], [3, 1]])
-def test_host_pull_copies_only_requested_ranges(host_save_step, blocks):
+@pytest.mark.parametrize(
+    "blocks,runs", [([2, 1], [(1, 2)]), ([3, 1], [(1, 1), (3, 1)])]
+)
+def test_host_pull_copies_only_requested_ranges(host_save_step, blocks, runs):
+    import torch
+
     from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 
     connector, views, host = host_save_step
     connector.set_host_xfer_buffer_ops(copy_kv_blocks)
+    copies = []
+    copy_ = torch.Tensor.copy_
+
+    def record_copy(dst, src, *args, **kwargs):
+        copies.append((dst.data_ptr(), len(dst)))
+        return copy_(dst, src, *args, **kwargs)
 
     def swap(*args):
         pytest.fail("Host staging should copy runs without gather or scatter")
@@ -1883,13 +1893,23 @@ def test_host_pull_copies_only_requested_ranges(host_save_step, blocks):
     for i, block in enumerate(blocks):
         meta.add_new_req_to_save(str(i), ([block],), {})
     connector.bind_connector_metadata(meta)
-    with patch(
-        "vllm.distributed.kv_transfer.kv_connector.utils.current_platform",
-        swap_out_blocks_to_host=swap,
+    with (
+        patch.object(torch.Tensor, "copy_", new=record_copy),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.utils.current_platform",
+            swap_out_blocks_to_host=swap,
+        ),
     ):
         connector.wait_for_save()
+    rows = len(next(iter(host.values()))) // 4
+    # With one kernel row per block, both blocks fit in one copy batch.
+    if rows == 1:
+        assert sorted(copies) == sorted(
+            (dst[start].data_ptr(), count)
+            for dst in host.values()
+            for start, count in runs
+        )
     for name, src in views.items():
-        rows = len(src) // 4
         for i in range(4):
             span = slice(i * rows, (i + 1) * rows)
             if i in blocks:
