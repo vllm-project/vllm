@@ -56,6 +56,7 @@ pub struct KVCacheCoordinator {
     pub(crate) empty_groups: Vec<BlockTable>,
     lookup_groups: Vec<LookupGroup>,
     prefix_probe_group_ids: Vec<usize>,
+    block_table_version: u64,
 }
 
 impl KVCacheCoordinator {
@@ -196,7 +197,16 @@ impl KVCacheCoordinator {
             empty_groups,
             lookup_groups,
             prefix_probe_group_ids,
+            block_table_version: 0,
         })
+    }
+
+    pub fn block_table_version(&self) -> u64 {
+        self.block_table_version
+    }
+
+    fn bump_block_table_version(&mut self) {
+        self.block_table_version = self.block_table_version.wrapping_add(1);
     }
 
     pub fn req_ids(&self) -> &ReqIdInterner {
@@ -528,6 +538,7 @@ impl KVCacheCoordinator {
                 )?;
             }
         }
+        self.bump_block_table_version();
         Ok(())
     }
 
@@ -607,6 +618,7 @@ impl KVCacheCoordinator {
                 )?;
             }
         }
+        self.bump_block_table_version();
         Ok(req_id)
     }
 
@@ -641,6 +653,7 @@ impl KVCacheCoordinator {
                 })[group_id] = tbl;
             }
         }
+        self.bump_block_table_version();
         Ok((req_id, new_groups))
     }
 
@@ -835,6 +848,7 @@ impl KVCacheCoordinator {
         }
         // Only unmap and recycle ReqId after all managers have succeeded.
         self.req_ids.remove(request_id);
+        self.bump_block_table_version();
         Ok(())
     }
 
@@ -868,6 +882,7 @@ impl KVCacheCoordinator {
         }
         // Only unmap and recycle ReqId after all managers have succeeded.
         self.req_ids.remove(request_id);
+        self.bump_block_table_version();
         Ok(popped)
     }
 

@@ -294,7 +294,7 @@ impl MambaManager {
                     let prev = self.tips.insert(hh.clone(), Some(Box::new([]))).flatten();
                     self.tips.insert(tip_hash, Some(hh));
                     if let Some(prev_hash) = prev
-                        && self.tips.remove(&prev_hash).is_some()
+                        && self.tips.remove(&prev_hash).flatten().is_some()
                     {
                         to_deprioritize = pool.find_cached(&prev_hash, self.group_id);
                     }

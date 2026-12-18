@@ -376,6 +376,7 @@ impl PrefixCacheManager for SlidingWindowManager {
         self.prefix_cacheable.then_some(LookupKey::SlidingWindow {
             block_size: self.block_size,
             window_size: self.window_size,
+            extra_retained_tokens: self.extra_retained_tokens,
         })
     }
 

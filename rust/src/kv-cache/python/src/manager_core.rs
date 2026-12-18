@@ -867,6 +867,10 @@ impl KVCacheManagerCore {
         self.coordinator.req_ids().len()
     }
 
+    fn request_ids(&self) -> Vec<String> {
+        self.coordinator.req_ids().request_ids()
+    }
+
     fn get_num_cached_blocks(&self, request_id: &str, group_id: usize) -> Option<usize> {
         self.coordinator.get_num_cached_blocks(request_id, group_id)
     }
@@ -898,6 +902,29 @@ impl KVCacheManagerCore {
             .map(|k| (k.group_id, PyBytes::new(py, &k.block_hash).unbind()));
         let num_tokens = self.coordinator.pool.hash_num_tokens(block_id);
         (ref_cnt, cache_key, num_tokens)
+    }
+
+    fn get_secondary_block_hashes<'py>(
+        &self,
+        py: Python<'py>,
+        block_id: u32,
+    ) -> Vec<(usize, Bound<'py, PyBytes>)> {
+        self.coordinator
+            .pool
+            .secondary_cache_keys(block_id)
+            .iter()
+            .map(|k| (k.group_id, PyBytes::new(py, &k.block_hash)))
+            .collect()
+    }
+
+    #[pyo3(signature = (cursor=None))]
+    fn next_free_block_id(&self, cursor: Option<u32>) -> Option<u32> {
+        self.coordinator.pool.next_free_block_id(cursor)
+    }
+
+    #[getter]
+    fn block_table_version(&self) -> u64 {
+        self.coordinator.block_table_version()
     }
 
     #[pyo3(signature = (

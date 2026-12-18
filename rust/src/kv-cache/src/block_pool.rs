@@ -615,6 +615,10 @@ impl BlockPool {
         self.blocks.get(block_id as usize).and_then(|state| state.cache_key.as_ref())
     }
 
+    pub fn secondary_cache_keys(&self, block_id: u32) -> &[CacheKey] {
+        self.secondary_cache_keys.get(&block_id).map_or(&[], Vec::as_slice)
+    }
+
     pub(crate) fn hash_clear_epoch(&self, block_id: u32) -> u32 {
         self.blocks.get(block_id as usize).map_or(0, |state| state.hash_clear_epoch)
     }
@@ -666,6 +670,13 @@ impl BlockPool {
 
     pub fn num_free_blocks(&self) -> usize {
         self.num_free_blocks
+    }
+
+    pub fn next_free_block_id(&self, cursor: Option<u32>) -> Option<u32> {
+        match cursor {
+            None => self.free_head,
+            Some(block_id) => self.blocks.get(block_id as usize).and_then(|state| state.next_free),
+        }
     }
 
     pub fn free_queue_block_ids(&self) -> Vec<u32> {

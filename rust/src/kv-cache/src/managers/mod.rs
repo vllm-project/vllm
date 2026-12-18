@@ -206,6 +206,7 @@ pub(crate) enum LookupKey {
     SlidingWindow {
         block_size: usize,
         window_size: usize,
+        extra_retained_tokens: usize,
     },
     DFlashSlidingWindow {
         block_size: usize,

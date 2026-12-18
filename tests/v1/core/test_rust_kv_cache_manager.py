@@ -4453,3 +4453,279 @@ def test_rust_evict_uncomputed_event_order_and_watcher_reset_order():
         return fired_alloc, fired_reset
 
     assert run_watcher_order(RustKVCacheManager) == run_watcher_order(KVCacheManager)
+
+
+@pytest.mark.cpu_test
+def test_rust_swa_lookup_distinguishes_extra_retained_tokens():
+    """SWA groups with identical block_size/sliding_window but different
+    extra_retained_tokens must not share a lookup group."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    bs = 16
+
+    def make_cfg() -> KVCacheConfig:
+        spec = AttentionSpec(
+            block_size=bs, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+        return KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["full"], spec),
+                new_kv_cache_group(
+                    ["swa0"],
+                    SlidingWindowManager.layer_config(
+                        spec, sliding_window=32, extra_retained_tokens=0
+                    ),
+                ),
+                new_kv_cache_group(
+                    ["swa16"],
+                    SlidingWindowManager.layer_config(
+                        spec, sliding_window=32, extra_retained_tokens=16
+                    ),
+                ),
+            ],
+        )
+
+    def run(mgr_cls: type[Any]):
+        mgr = mgr_cls(
+            kv_cache_config=make_cfg(),
+            max_model_len=256,
+            scheduler_block_size=bs,
+            hash_block_size=bs,
+            enable_caching=True,
+        )
+        tokens = list(range(96))
+        req = make_request("r1", tokens, bs, sha256)
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(req, 80) is not None
+        req.num_computed_tokens = 80
+        req.status = RequestStatus.FINISHED_STOPPED
+        # Evict block index 2 (tokens [32, 48)) from swa16 (group 2):
+        # swa0 (extra=0) needs 2 blocks ([48, 80)), swa16 (extra=16) needs 3 ([32, 80)).
+        swa16_blocks = mgr.get_block_ids("r1")[2]
+        mgr.free(req)
+        mgr.evict_blocks({swa16_blocks[2]})
+
+        probe = make_request("r2", tokens, bs, sha256)
+        blocks, hit_tokens, bnd = mgr.get_computed_blocks(probe)
+        return hit_tokens, bnd, blocks.get_block_ids()
+
+    py_res = run(KVCacheManager)
+    rs_res = run(RustKVCacheManager)
+    assert py_res[0] == 32
+    assert rs_res == py_res
+
+
+@pytest.mark.cpu_test
+def test_rust_mamba_tips_recomputed_prefix_eviction_parity():
+    """Recomputing an evicted root prefix with skip_reading_prefix_cache=True
+    must not trigger premature deprioritization on a later continuation."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    bs = 16
+
+    def make_cfg() -> KVCacheConfig:
+        return KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(
+                    ["attn"],
+                    AttentionSpec(
+                        block_size=bs, num_kv_heads=1, head_size=1, dtype=torch.float32
+                    ),
+                ),
+                new_kv_cache_group(
+                    ["mamba"],
+                    MambaManager.layer_config(
+                        MambaSpec(
+                            block_size=bs, shapes=((1, 1),), dtypes=(torch.float32,)
+                        ),
+                        enable_prefix_caching=True,
+                    ),
+                ),
+            ],
+        )
+
+    def run(mgr_cls: type[Any]):
+        mgr = mgr_cls(
+            kv_cache_config=make_cfg(),
+            max_model_len=256,
+            scheduler_block_size=bs,
+            hash_block_size=bs,
+            enable_caching=True,
+        )
+        toks_a = list(range(16))
+        toks_b = list(range(32))
+        toks_c = list(range(48))
+
+        def finish_req(
+            rid: str, toks: list[int], *, skip_read: bool = False
+        ) -> list[int]:
+            req = make_request(rid, toks, bs, sha256)
+            req.skip_reading_prefix_cache = skip_read
+            mgr.new_step_starts()
+            comp, hit, bnd = mgr.get_computed_blocks(req)
+            req.shared_prefix_boundary = bnd
+            assert (
+                mgr.allocate_slots(
+                    req,
+                    len(toks) - hit,
+                    num_new_computed_tokens=hit,
+                    new_computed_blocks=comp,
+                )
+                is not None
+            )
+            req.num_computed_tokens = len(toks)
+            req.status = RequestStatus.FINISHED_STOPPED
+            mamba_ids = mgr.get_block_ids(rid)[1]
+            mgr.free(req)
+            return mamba_ids
+
+        # 1. Establish A, then extend A -> B.
+        mamba_a = finish_req("a1", toks_a)
+        finish_req("b1", toks_b)
+        # 2. Evict A's cached Mamba block and recompute A with prefix reads disabled.
+        mgr.evict_blocks({mamba_a[-1]})
+        finish_req("a2", toks_a, skip_read=True)
+        # 3. Extend B -> C; newly recomputed A must NOT be deprioritized.
+        finish_req("c1", toks_c)
+        return [
+            b.block_id for b in mgr.block_pool.free_block_queue.get_all_free_blocks()
+        ]
+
+    assert run(RustKVCacheManager) == run(KVCacheManager)
+
+
+@pytest.mark.cpu_test
+def test_rust_block_pool_offload_compat_and_live_per_group_blocks():
+    """Verify iter_blocks_after(), cached_block_hashes_by_block, and O(G*B)
+    per-group caching on _LiveRequestKVCacheBlocks.blocks."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    hash_bs = 16
+    mamba_bs = 64
+
+    def make_cfg() -> KVCacheConfig:
+        return KVCacheConfig(
+            num_blocks=32,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(
+                    ["attn"],
+                    AttentionSpec(
+                        block_size=hash_bs,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                ),
+                new_kv_cache_group(
+                    ["mamba"],
+                    MambaManager.layer_config(
+                        MambaSpec(
+                            block_size=mamba_bs,
+                            shapes=((1, 1),),
+                            dtypes=(torch.float32,),
+                        ),
+                        enable_prefix_caching=True,
+                        num_prefill_checkpoint_blocks=1,
+                        prefill_checkpoint_alignment=hash_bs,
+                    ),
+                ),
+            ],
+        )
+
+    def run_offload_probes(mgr_cls: type[Any]):
+        mgr = mgr_cls(
+            kv_cache_config=make_cfg(),
+            max_model_len=256,
+            scheduler_block_size=mamba_bs,
+            hash_block_size=hash_bs,
+            enable_caching=True,
+        )
+        # 1. Free-queue iter_blocks_after(None) and iter_blocks_after(cursor).
+        all_free = list(mgr.block_pool.free_block_queue.iter_blocks_after(None))
+        mid = all_free[5]
+        after_mid = list(mgr.block_pool.free_block_queue.iter_blocks_after(mid))
+        assert [b.block_id for b in after_mid] == [b.block_id for b in all_free[6:]]
+
+        # 2. Secondary block hashes via partial Mamba prefix caching.
+        req = make_request("r_sec", list(range(48)), hash_bs, sha256)
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(req, 16) is not None
+        req.num_computed_tokens = 16
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(req, 16) is not None
+        req.num_computed_tokens = 32
+        sec_map = {
+            bid: frozenset(mgr.block_pool.cached_block_hashes_by_block.get(bid, ()))
+            for grp in mgr.get_block_ids("r_sec")
+            for bid in grp
+            if bid != 0
+        }
+        return [b.block_id for b in all_free], sec_map
+
+    assert run_offload_probes(RustKVCacheManager) == run_offload_probes(KVCacheManager)
+
+    # 3. _LiveRequestKVCacheBlocks.blocks avoids re-exporting all groups on
+    #    repeated group/element indexing, while still updating after mutations.
+    rs_mgr = RustKVCacheManager(
+        kv_cache_config=make_cfg(),
+        max_model_len=256,
+        scheduler_block_size=mamba_bs,
+        hash_block_size=hash_bs,
+        enable_caching=True,
+    )
+    req = make_request("r_live", list(range(128)), hash_bs, sha256)
+    rs_mgr.new_step_starts()
+    assert rs_mgr.allocate_slots(req, 64) is not None
+    req.num_computed_tokens = 64
+    live = rs_mgr.get_blocks("r_live")
+    ver_before = rs_mgr._core.block_table_version
+
+    # Access both groups and all elements multiple times without mutation.
+    g0 = live.blocks[0]
+    g1 = live.blocks[1]
+    ids_g0 = [g0[i].block_id for i in range(len(g0))]
+    ids_g1 = [g1[i].block_id for i in range(len(g1))]
+    assert rs_mgr._core.block_table_version == ver_before
+    assert len(ids_g0) == 4 and len(ids_g1) == 1
+
+    # Mutate via second allocate_slots -> live view immediately observes growth.
+    rs_mgr.new_step_starts()
+    assert rs_mgr.allocate_slots(req, 32) is not None
+    assert rs_mgr._core.block_table_version != ver_before
+    assert len(live.blocks[0]) == 6
+    assert [b.block_id for b in live.blocks[0]] == rs_mgr.get_block_ids("r_live")[0]
+
+
+@pytest.mark.cpu_test
+def test_rust_auto_mode_falls_back_when_extension_missing(monkeypatch):
+    """VLLM_USE_RUST_KV_CACHE_MANAGER=auto must fall back cleanly to Python
+    KVCacheManager if vllm._rust_kv_cache is unavailable, while forced=1 raises."""
+    import vllm.v1.core.rust_kv_cache_manager as rkvm
+
+    monkeypatch.setattr(rkvm, "_RUST_IMPORT_ERROR", ImportError("missing test ext"))
+    cfg = make_kv_cache_config(16, 32)
+    assert rkvm.RustKVCacheManager.is_supported(cfg) is False
+
+    mgr_auto = rkvm.create_rust_kv_cache_manager(
+        kv_cache_config=cfg,
+        max_model_len=256,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    assert type(mgr_auto) is KVCacheManager
+
+    with pytest.raises(ImportError, match="vllm._rust_kv_cache"):
+        rkvm.RustKVCacheManager(
+            kv_cache_config=cfg,
+            max_model_len=256,
+            scheduler_block_size=16,
+            hash_block_size=16,
+        )

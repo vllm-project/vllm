@@ -58,6 +58,10 @@ impl ReqIdInterner {
     pub fn is_empty(&self) -> bool {
         self.str_to_id.is_empty()
     }
+
+    pub fn request_ids(&self) -> Vec<String> {
+        self.str_to_id.keys().cloned().collect()
+    }
 }
 
 pub(crate) fn reusable_prefix_length(

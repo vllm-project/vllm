@@ -3,8 +3,8 @@
 """Python orchestration for the self-contained Rust KV cache engine."""
 
 from array import array
-from collections.abc import Callable, Iterable, Sequence
-from typing import Any, Literal, overload
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -58,15 +58,25 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
-try:
+if TYPE_CHECKING:
     from vllm._rust_kv_cache import KVCacheManagerCore as _NativeKVCacheManagerCore
     from vllm._rust_kv_cache import ManagerConfig as _NativeManagerConfig
     from vllm._rust_kv_cache import NativeBlockView as _NativeBlockView
-except ImportError as exc:  # pragma: no cover - depends on the build configuration.
-    raise ImportError(
-        "VLLM_USE_RUST_KV_CACHE_MANAGER requires the vllm._rust_kv_cache "
-        "extension. Build it with `./tools/build_rust.sh`."
-    ) from exc
+
+    _RUST_IMPORT_ERROR: ImportError | None = None
+else:
+    _RUST_IMPORT_ERROR = None
+    try:
+        from vllm._rust_kv_cache import (
+            KVCacheManagerCore as _NativeKVCacheManagerCore,
+        )
+        from vllm._rust_kv_cache import ManagerConfig as _NativeManagerConfig
+        from vllm._rust_kv_cache import NativeBlockView as _NativeBlockView
+    except ImportError as exc:  # pragma: no cover - optional Rust extension build.
+        _RUST_IMPORT_ERROR = exc
+        _NativeKVCacheManagerCore = None
+        _NativeManagerConfig = None
+        _NativeBlockView = None
 
 logger = init_logger(__name__)
 
@@ -344,6 +354,18 @@ class _ReqToBlocksProxy:
     def __len__(self) -> int:
         return self._manager._core.num_requests()
 
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._manager._core.request_ids())
+
+    def keys(self) -> list[str]:
+        return self._manager._core.request_ids()
+
+    def values(self) -> list[Sequence[KVCacheBlock]]:
+        return [self[rid] for rid in self._manager._core.request_ids()]
+
+    def items(self) -> list[tuple[str, Sequence[KVCacheBlock]]]:
+        return [(rid, self[rid]) for rid in self._manager._core.request_ids()]
+
 
 class _NumCachedBlockProxy:
     """Lazy mapping proxy exposing a group's per-request cached block counts."""
@@ -393,6 +415,43 @@ class _FreeBlockQueueProxy:
     def get_all_free_blocks(self) -> list[KVCacheBlock]:
         blocks = self._manager.block_pool.blocks
         return [blocks[bid] for bid in self._manager._core.free_queue_block_ids()]
+
+    def iter_blocks_after(self, cursor: KVCacheBlock | None) -> Iterator[KVCacheBlock]:
+        core = self._manager._core
+        blocks = self._manager.block_pool.blocks
+        curr = core.next_free_block_id(None if cursor is None else cursor.block_id)
+        while curr is not None:
+            yield blocks[curr]
+            curr = core.next_free_block_id(curr)
+
+
+class _SecondaryBlockHashesProxy:
+    """Read-only mapping view over secondary prefix hashes per block ID."""
+
+    def __init__(self, core: _NativeKVCacheManagerCore) -> None:
+        self._core = core
+
+    def get(
+        self, block_id: int, default: Any = None
+    ) -> set[BlockHashWithGroupId] | Any:
+        raw_keys = self._core.get_secondary_block_hashes(block_id)
+        if not raw_keys:
+            return default
+        return {
+            make_block_hash_with_group_id(BlockHash(raw_hash), group_id)
+            for group_id, raw_hash in raw_keys
+        }
+
+    def __getitem__(self, block_id: int) -> set[BlockHashWithGroupId]:
+        hashes = self.get(block_id)
+        if hashes is None:
+            raise KeyError(block_id)
+        return hashes
+
+    def __contains__(self, block_id: object) -> bool:
+        return isinstance(block_id, int) and bool(
+            self._core.get_secondary_block_hashes(block_id)
+        )
 
 
 def _init_group_descriptor(
@@ -636,6 +695,7 @@ class _BlockPoolFacade:
         self.blocks = _LazyBlockList(manager._core, num_gpu_blocks)
         self.null_block = self.blocks[0]
         self.free_block_queue = _FreeBlockQueueProxy(manager)
+        self.cached_block_hashes_by_block = _SecondaryBlockHashesProxy(manager._core)
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
@@ -964,6 +1024,53 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
         )
 
 
+class _LiveGroupBlockSequence(Sequence[KVCacheBlock]):
+    """Live per-group block sequence refreshed only when block tables mutate."""
+
+    def __init__(
+        self,
+        core: _NativeKVCacheManagerCore,
+        request_id: str,
+        group_id: int,
+        block_lookup: Sequence[KVCacheBlock],
+    ) -> None:
+        self._core = core
+        self._request_id = request_id
+        self._group_id = group_id
+        self._block_lookup = block_lookup
+        self._cached_version = -1
+        self._cached_ids: list[int] = []
+
+    def _ids(self) -> list[int]:
+        ver = self._core.block_table_version
+        if ver != self._cached_version:
+            self._cached_ids = (
+                self._core.get_group_block_ids(self._request_id, self._group_id) or []
+            )
+            self._cached_version = ver
+        return self._cached_ids
+
+    @overload
+    def __getitem__(self, index: int) -> KVCacheBlock: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[KVCacheBlock]: ...
+
+    def __getitem__(self, index: int | slice) -> KVCacheBlock | Sequence[KVCacheBlock]:
+        ids = self._ids()
+        if isinstance(index, slice):
+            return _BlockIdSequence(ids[index], self._block_lookup)
+        return self._block_lookup[ids[index]]
+
+    def __iter__(self) -> Iterator[KVCacheBlock]:
+        lookup = self._block_lookup
+        for bid in self._ids():
+            yield lookup[bid]
+
+    def __len__(self) -> int:
+        return len(self._ids())
+
+
 class _LiveRequestKVCacheBlocks(KVCacheBlockIds):
     """Live view over a request's block tables in the Rust coordinator."""
 
@@ -978,15 +1085,15 @@ class _LiveRequestKVCacheBlocks(KVCacheBlockIds):
         self._request_id = request_id
         self._num_groups = num_groups
         self._block_lookup = block_lookup
-        self._blocks_view: tuple[Sequence[KVCacheBlock], ...] | None = None
+        self._blocks_view: tuple[Sequence[KVCacheBlock], ...] | None = tuple(
+            _LiveGroupBlockSequence(core, request_id, gid, block_lookup)
+            for gid in range(num_groups)
+        )
 
     @property
     def blocks(self) -> tuple[Sequence[KVCacheBlock], ...]:
-        if self._blocks_view is not None:
-            return self._blocks_view
-        raw, lens = self._core.export_request_blocks(self._request_id)
-        groups = _unpack_to_arrays(raw, lens)
-        return tuple(_BlockIdSequence(group, self._block_lookup) for group in groups)
+        assert self._blocks_view is not None
+        return self._blocks_view
 
     @blocks.setter
     def blocks(self, value: tuple[Sequence[KVCacheBlock], ...]) -> None:
@@ -1078,6 +1185,8 @@ class RustKVCacheManager:
     ) -> bool:
         """Whether this config is supported natively without Python fallback."""
         del enable_kv_cache_events
+        if _RUST_IMPORT_ERROR is not None:
+            return False
         groups = kv_cache_config.kv_cache_groups
         return not any(g.host_resident for g in groups) and all(
             g.manager_cls in _SUPPORTED_MANAGER_CLASSES for g in groups
@@ -1099,6 +1208,11 @@ class RustKVCacheManager:
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
     ) -> None:
+        if _RUST_IMPORT_ERROR is not None:
+            raise ImportError(
+                "VLLM_USE_RUST_KV_CACHE_MANAGER requires the vllm._rust_kv_cache "
+                "extension. Build it with `./tools/build_rust.sh`."
+            ) from _RUST_IMPORT_ERROR
         if max_in_flight_tokens is None:
             max_in_flight_tokens = max_model_len
 
@@ -1901,7 +2015,13 @@ def create_rust_kv_cache_manager(
     **kwargs: Any,
 ) -> RustKVCacheManager | KVCacheManager:
     """Construct the unified native KV cache manager, falling back cleanly to
-    Python `KVCacheManager` for unsupported groups."""
+    Python `KVCacheManager` when the Rust extension or layout is unsupported."""
+    if _RUST_IMPORT_ERROR is not None:
+        logger.warning_once(
+            "VLLM_USE_RUST_KV_CACHE_MANAGER=auto falling back to Python "
+            "KVCacheManager (vllm._rust_kv_cache extension is unavailable)."
+        )
+        return KVCacheManager(**kwargs)
     kv_cache_config: KVCacheConfig = kwargs["kv_cache_config"]
     enable_kv_cache_events = bool(kwargs.get("enable_kv_cache_events", False))
     if not RustKVCacheManager.is_supported(
