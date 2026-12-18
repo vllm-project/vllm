@@ -73,8 +73,11 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                         node.key, gid
                     )
             assert offset == len(node.state)
-        assert (node in cache.lru) + (node in cache.deprioritized) == (
-            cache._eligible(node)
+        assert (node in cache.eviction.lru) + (
+            node in cache.eviction.deprioritized
+        ) == (
+            not node.pins
+            and (not node.children or (cache.hybrid and node.state is not None))
         )
     pool = cache.pool
     assert hasattr(pool, "blocks") and isinstance(pool.blocks, list)
@@ -91,9 +94,13 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         if not queued:
             idle.add(block.block_id)
     assert idle == {block.block_id for block in pool.iter_cached_idle_blocks()}
-    assert cache.layout.pending_group_ids or not (cache.deprioritized or cache.tips)
-    assert all(node.alive for node in (*cache.lru, *cache.deprioritized))
-    uses = [node.last_use for node in cache.lru]
+    assert cache.layout.pending_group_ids or not (
+        cache.eviction.deprioritized or cache.tips
+    )
+    assert all(
+        node.alive for node in (*cache.eviction.lru, *cache.eviction.deprioritized)
+    )
+    uses = [node.last_use for node in cache.eviction.lru]
     assert uses == sorted(uses), "LRU out of recency order"
     pins = Counter(rs.tip for rs in cache.reqs.values() if rs.tip is not None)
     for node in cache.nodes.values():
