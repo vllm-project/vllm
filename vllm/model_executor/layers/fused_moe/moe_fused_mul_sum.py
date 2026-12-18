@@ -24,6 +24,7 @@ def moe_fused_mul_sum_kernel(
     top_k: tl.constexpr,
     hidden_size: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    num_experts: tl.constexpr = None,
 ):
     # One CTA owns one token's output row. Resolve which slots to sum once per
     # row (the decision is invariant over hidden tiles); the `if take` branch is
@@ -45,6 +46,8 @@ def moe_fused_mul_sum_kernel(
         for n in tl.static_range(top_k):
             id_val = tl.load(top_ids_ptr + pid_m * top_k + n)
             valid = id_val >= 0
+            if num_experts is not None:
+                valid = valid & (id_val < num_experts)
             any_valid += valid.to(tl.int32)
             take = valid
             if has_expert_map:
@@ -102,6 +105,8 @@ def moe_fused_mul_sum(
     topk_ids: torch.Tensor | None = None,
     expert_map: torch.Tensor | None = None,
     num_valid_tokens: torch.Tensor | None = None,
+    *,
+    num_experts: int | None = None,
 ) -> torch.Tensor:
     """Fused kernel for MoE (Mixture of Experts) to perform weighted summation
     of expert outputs.
@@ -128,6 +133,8 @@ def moe_fused_mul_sum(
             provided, rows past it are left untouched, so the static cudagraph
             grid never sums stale padding rows. Pass the token count, not
             token*top_k.
+        num_experts: Optional exclusive upper bound on routed IDs. Pass
+            the count used for alignment when it skips out-of-range IDs.
 
     Returns:
         The fused weighted sum of expert outputs.
@@ -151,6 +158,9 @@ def moe_fused_mul_sum(
     assert expert_map is None or topk_ids is not None, (
         "topk_ids is required to interpret expert_map"
     )
+    if num_experts is not None:
+        assert topk_ids is not None and num_experts > 0
+        assert expert_map is None or num_experts == expert_map.numel()
     if topk_ids is not None:
         assert topk_ids.shape == (num_tokens, top_k)
         assert topk_ids.is_contiguous()
@@ -177,6 +187,7 @@ def moe_fused_mul_sum(
             top_k,
             hidden_size,
             BLOCK_K,
+            num_experts=num_experts,
             num_warps=num_warps,
             num_stages=num_stages,
         )
