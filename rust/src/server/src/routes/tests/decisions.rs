@@ -692,6 +692,7 @@ async fn decision_reads_run_on_the_requested_data_parallel_rank() {
                 data_parallel_rank: 1,
                 ..default_ready_response()
             },
+            Default::default(),
             chatml_backend(true),
             None,
             with_probed_decisions,
@@ -764,4 +765,66 @@ async fn decision_read_stream_errors_are_classified() {
         json["error"]["message"],
         "the remote engine rejected the request"
     );
+}
+
+/// A decision or scoring request takes one engine request per question or
+/// item, all admitted together: over the request limit, none of them reaches
+/// the engine; below the token limit, all of them do, even though their
+/// prompts together exceed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn fan_out_routes_admit_their_engine_requests_together() {
+    let predicate = json!({"type": "predicate", "instructions": "Q?"});
+    let noul = json!({"type": "noul", "instructions": "Q?"});
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    let mut results = Vec::new();
+    for (uri, over_limit, fitting) in [
+        (
+            "/v1/decisions",
+            json!({"model": model, "input": "x", "questions": [&predicate, &predicate, &predicate]}),
+            json!({"model": model, "input": "x", "questions": [&predicate, &predicate]}),
+        ),
+        (
+            "/v1/systemone",
+            json!({"state": "x", "questions": {"a": &noul, "b": &noul, "c": &noul}}),
+            json!({"state": "x", "questions": {"a": &noul, "b": &noul}, "request_id": "fitting"}),
+        ),
+        (
+            "/generative_scoring",
+            json!({"query": "Q:", "items": ["a", "b", "c"], "label_token_ids": [89, 78]}),
+            json!({"query": "Q:", "items": ["a", "b"], "label_token_ids": [89, 78],
+                   "request_id": "fitting"}),
+        ),
+    ] {
+        let requests = Arc::default();
+        let (state, engine_task) = test_admin_state_on_engine(
+            b"engine-fan-out-admission".to_vec(),
+            default_ready_response(),
+            crate::AdmissionLimits {
+                max_num_queued_reqs: Some(2),
+                max_num_queued_tokens: Some(1),
+            },
+            chatml_backend(true),
+            None,
+            with_probed_decisions,
+            generative_scoring_script(vec![vec![-0.1, -2.5]; 2], Arc::clone(&requests)),
+        )
+        .await;
+        let mut app = build_router(state);
+        let (over_limit, _) = post(&mut app, uri, Some("over-limit"), over_limit).await;
+        let (fitting, _) = post(&mut app, uri, Some("fitting"), fitting).await;
+        engine_task.finish().await;
+        let engine_requests: Vec<_> = (requests.lock().unwrap().iter())
+            .map(|request| request.request_id.clone())
+            .collect();
+        results.push(format!(
+            "{uri}: over-limit={}, fitting={}, engine requests {engine_requests:?}",
+            over_limit.as_u16(),
+            fitting.as_u16()
+        ));
+    }
+    expect_test::expect![[r#"
+        /v1/decisions: over-limit=503, fitting=200, engine requests ["decision-fitting-0", "decision-fitting-1"]
+        /v1/systemone: over-limit=503, fitting=200, engine requests ["decision-fitting-0", "decision-fitting-1"]
+        /generative_scoring: over-limit=503, fitting=200, engine requests ["generative-scoring-fitting-0", "generative-scoring-fitting-1"]"#]].assert_eq(&results.join("\n"));
 }

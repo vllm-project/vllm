@@ -56,40 +56,122 @@ impl Admission {
         }
     }
 
-    /// Admit `n` engine requests sharing a prompt of `prompt_len` tokens,
-    /// returning one guard per request.
-    pub(crate) fn admit(&self, n: u32, prompt_len: u64) -> Result<Vec<AdmissionGuard>> {
+    /// Admit `n` engine requests, returning a permit for their request slots.
+    ///
+    /// Both limits are checked here and nowhere else, so a request that fans
+    /// out into several engine requests admits them all at once or none of
+    /// them. Their prompts are not needed yet: the token limit compares only
+    /// the current backlog, and each prompt joins it when the permit is
+    /// handed to [`Self::take`] at submission.
+    pub(crate) fn admit(&self, n: usize) -> Result<AdmissionPermit> {
         let counters = &self.counters;
-        let n = u64::from(n);
+        let n = n as u64;
 
         // Reserve the request slots in one step, so that concurrent admissions
         // never exceed the limit together.
         let max_reqs = self.limits.max_num_queued_reqs;
         (counters.requests)
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |requests| {
-                let requests = requests + n;
+                let requests = requests.checked_add(n)?;
                 max_reqs.is_none_or(|max| requests <= max).then_some(requests)
             })
             .map_err(|_| {
                 self.rejections.queued_reqs.inc();
                 Error::QueueFull
             })?;
+        // Dropped with a token rejection below, freeing the slots.
+        let permit = AdmissionPermit {
+            counters: Some(counters.clone()),
+            slots: n,
+        };
 
         if let Some(max) = self.limits.max_num_queued_tokens
             && counters.prefill_tokens.load(Ordering::Acquire) >= max
         {
-            counters.requests.fetch_sub(n, Ordering::AcqRel);
             self.rejections.queued_tokens.inc();
             return Err(Error::PrefillBacklogFull);
         }
-        counters.prefill_tokens.fetch_add(n * prompt_len, Ordering::AcqRel);
+        Ok(permit)
+    }
 
-        Ok((0..n)
+    /// Hand the slots of `permit` to `n` engine requests sharing a prompt of
+    /// `prompt_len` tokens, which join the prefill backlog. Returns one guard
+    /// per request.
+    ///
+    /// # Panics
+    ///
+    /// If `permit` was not admitted here for exactly `n` requests, which is a
+    /// bug in the caller.
+    pub(crate) fn take(
+        &self,
+        mut permit: AdmissionPermit,
+        n: u32,
+        prompt_len: u64,
+    ) -> Vec<AdmissionGuard> {
+        assert!(
+            (permit.counters.as_ref())
+                .is_some_and(|counters| Arc::ptr_eq(counters, &self.counters)),
+            "admission permit from another Llm"
+        );
+        let n = u64::from(n);
+        assert_eq!(
+            permit.slots, n,
+            "admission permit for a different number of requests"
+        );
+        // The guards own the slots from here on.
+        permit.slots = 0;
+
+        self.counters.prefill_tokens.fetch_add(n * prompt_len, Ordering::AcqRel);
+        (0..n)
             .map(|_| AdmissionGuard {
-                counters: counters.clone(),
+                counters: self.counters.clone(),
                 prefill_tokens: prompt_len,
             })
-            .collect())
+            .collect()
+    }
+}
+
+/// Request slots admitted under the queue limits and not yet handed to an
+/// engine request. [`crate::Llm::admit`] returns one, and
+/// [`crate::Llm::generate_n`] takes one holding exactly its `n` slots; a
+/// request that fans out splits them off with [`Self::split`]. Slots never
+/// handed over are freed when the permit drops.
+#[derive(Debug)]
+#[must_use = "dropping a permit frees its request slots"]
+pub struct AdmissionPermit {
+    /// `None` for an `Llm` without frontend admission limits.
+    counters: Option<Arc<Counters>>,
+    slots: u64,
+}
+
+impl AdmissionPermit {
+    /// A permit that counts nowhere, for an `Llm` without admission limits.
+    pub(crate) fn unmetered(slots: usize) -> Self {
+        Self {
+            counters: None,
+            slots: slots as u64,
+        }
+    }
+
+    /// Split `n` slots off into a new permit, or return `None` if this one
+    /// holds fewer.
+    pub fn split(&mut self, n: usize) -> Option<Self> {
+        let n = n as u64;
+        self.slots = self.slots.checked_sub(n)?;
+        Some(Self {
+            counters: self.counters.clone(),
+            slots: n,
+        })
+    }
+}
+
+impl Drop for AdmissionPermit {
+    fn drop(&mut self) {
+        if let Some(counters) = &self.counters
+            && self.slots > 0
+        {
+            counters.requests.fetch_sub(self.slots, Ordering::AcqRel);
+        }
     }
 }
 
@@ -165,10 +247,21 @@ mod tests {
         )
     }
 
+    /// Admit `n` requests sharing a prompt of `prompt_len` tokens and hand
+    /// them their slots at once, as a request with `n` samples does.
+    fn admit_and_take(
+        admission: &Admission,
+        n: u32,
+        prompt_len: u64,
+    ) -> Result<Vec<AdmissionGuard>> {
+        let permit = admission.admit(n as usize)?;
+        Ok(admission.take(permit, n, prompt_len))
+    }
+
     #[test]
     fn unlimited_admission_still_counts() {
         let admission = with_limits(None, None);
-        let guards = admission.admit(3, 10).unwrap();
+        let guards = admit_and_take(&admission, 3, 10).unwrap();
         assert_eq!(counts(&admission), (3, 30));
         drop(guards);
         assert_eq!(counts(&admission), (0, 0));
@@ -177,28 +270,34 @@ mod tests {
     #[test]
     fn request_limit_counts_every_sample() {
         let admission = with_limits(Some(3), None);
-        let first = admission.admit(2, 1).unwrap();
-        assert!(matches!(admission.admit(2, 1), Err(Error::QueueFull)));
-        let second = admission.admit(1, 1).unwrap();
-        assert!(matches!(admission.admit(1, 1), Err(Error::QueueFull)));
+        let first = admit_and_take(&admission, 2, 1).unwrap();
+        assert!(matches!(
+            admit_and_take(&admission, 2, 1),
+            Err(Error::QueueFull)
+        ));
+        let second = admit_and_take(&admission, 1, 1).unwrap();
+        assert!(matches!(
+            admit_and_take(&admission, 1, 1),
+            Err(Error::QueueFull)
+        ));
         assert_eq!(counts(&admission), (3, 3));
         // A rejection counts once, whatever its number of samples.
         assert_eq!(rejections(&admission), (2, 0));
 
         drop(first);
-        assert!(admission.admit(2, 1).is_ok());
+        assert!(admit_and_take(&admission, 2, 1).is_ok());
         drop(second);
     }
 
     #[test]
     fn token_limit_rejects_once_the_backlog_reaches_it() {
         let admission = with_limits(None, Some(10));
-        let mut first = admission.admit(1, 6).unwrap();
+        let mut first = admit_and_take(&admission, 1, 6).unwrap();
         // Below the limit, a request is admitted even if its own prompt
         // takes the backlog past it.
-        let second = admission.admit(1, 6).unwrap();
+        let second = admit_and_take(&admission, 1, 6).unwrap();
         assert!(matches!(
-            admission.admit(1, 1),
+            admit_and_take(&admission, 1, 1),
             Err(Error::PrefillBacklogFull)
         ));
         // A rejection takes no request slot.
@@ -207,14 +306,14 @@ mod tests {
 
         first[0].observe_output(&EngineCoreOutput::default());
         assert_eq!(counts(&admission), (2, 6));
-        assert!(admission.admit(1, 1).is_ok());
+        assert!(admit_and_take(&admission, 1, 1).is_ok());
         drop(second);
     }
 
     #[test]
     fn outputs_end_prefill_once_and_drop_frees_the_slot() {
         let admission = with_limits(Some(1), Some(10));
-        let mut guard = admission.admit(1, 4).unwrap().pop().unwrap();
+        let mut guard = admit_and_take(&admission, 1, 4).unwrap().pop().unwrap();
         guard.observe_output(&EngineCoreOutput::default());
         guard.observe_output(&EngineCoreOutput::default());
         assert_eq!(counts(&admission), (1, 0));
@@ -227,10 +326,68 @@ mod tests {
         let admission = with_limits(Some(8), None);
         let admitted: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> =
-                (0..32).map(|_| scope.spawn(|| admission.admit(1, 1).ok())).collect();
+                (0..32).map(|_| scope.spawn(|| admit_and_take(&admission, 1, 1).ok())).collect();
             handles.into_iter().filter_map(|handle| handle.join().unwrap()).collect()
         });
         assert_eq!(admitted.len(), 8);
         assert_eq!(counts(&admission), (8, 8));
+    }
+
+    #[test]
+    fn a_permit_holds_its_slots_until_handed_over_or_dropped() {
+        let admission = with_limits(Some(4), None);
+        let mut permit = admission.admit(3).unwrap();
+        // Admitted slots count before any prompt joins the backlog.
+        assert_eq!(counts(&admission), (3, 0));
+        assert!(permit.split(4).is_none());
+
+        let guards = admission.take(permit.split(1).unwrap(), 1, 5);
+        assert_eq!(counts(&admission), (3, 5));
+        // Slots never handed over are freed with the permit.
+        drop(permit);
+        assert_eq!(counts(&admission), (1, 5));
+        drop(guards);
+        assert_eq!(counts(&admission), (0, 0));
+    }
+
+    #[test]
+    fn a_group_is_admitted_whole_or_not_at_all() {
+        let admission = with_limits(Some(4), Some(10));
+        let first = admit_and_take(&admission, 3, 1).unwrap();
+        // One slot is left, so a group of two takes none.
+        assert!(matches!(admission.admit(2), Err(Error::QueueFull)));
+        assert_eq!(counts(&admission), (3, 3));
+        drop(first);
+
+        // The backlog is checked once for the whole group, so its prompts may
+        // take the backlog past the limit together, like the samples of one
+        // request.
+        let mut group = admission.admit(3).unwrap();
+        let guards: Vec<_> = [6, 6, 6]
+            .into_iter()
+            .flat_map(|prompt_len| admission.take(group.split(1).unwrap(), 1, prompt_len))
+            .collect();
+        assert_eq!(counts(&admission), (3, 18));
+        // A token rejection frees the slot it reserved.
+        assert!(matches!(admission.admit(1), Err(Error::PrefillBacklogFull)));
+        assert_eq!(counts(&admission), (3, 18));
+        assert_eq!(rejections(&admission), (1, 1));
+
+        drop((group, guards));
+        assert_eq!(counts(&admission), (0, 0));
+    }
+
+    #[test]
+    fn concurrent_groups_never_split_the_last_slots() {
+        let admission = with_limits(Some(6), None);
+        let admitted: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> =
+                (0..16).map(|_| scope.spawn(|| admission.admit(4).ok())).collect();
+            handles.into_iter().filter_map(|handle| handle.join().unwrap()).collect()
+        });
+        // Six slots fit one group of four; every other group takes none.
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(counts(&admission), (4, 0));
+        assert_eq!(rejections(&admission), (15, 0));
     }
 }
