@@ -327,7 +327,7 @@ class FusedEpProbe:
     route, since the last check."""
 
     _calls: int = 0
-    _unrouted: int = 0
+    _unrouted: torch.Tensor | int = 0
     _counted: bool = False
 
     def fused_ep_layers(self) -> bool:
@@ -340,7 +340,9 @@ class FusedEpProbe:
 
             def counted(self, x, topk_weights, topk_ids, eps):
                 FusedEpProbe._calls += 1
-                FusedEpProbe._unrouted += int((topk_ids < 0).all(1).sum())
+                # kept on the device: the forward may not sync
+                unrouted = (topk_ids < 0).all(1).sum()
+                FusedEpProbe._unrouted = FusedEpProbe._unrouted + unrouted
                 return call(self, x, topk_weights, topk_ids, eps)
 
             AkrFusedEp.__call__ = counted
@@ -350,7 +352,7 @@ class FusedEpProbe:
         return bool(layers) and all(m.akr_fused_ep is not None for m in layers)
 
     def fused_ep_calls(self) -> tuple[int, int]:
-        return FusedEpProbe._calls, FusedEpProbe._unrouted
+        return FusedEpProbe._calls, int(FusedEpProbe._unrouted)
 
 
 # Ergo's released layout (MXFP4 experts, 256 experts: 32 a rank at EP8, the
