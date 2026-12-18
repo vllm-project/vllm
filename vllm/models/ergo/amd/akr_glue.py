@@ -43,8 +43,9 @@ ROUTES = AmdKernelsRoutes(
     ),
 )
 
-# The largest step the boundary routes serve: the fused kernel takes up to
-# 32768 rows; its measured row tables (the entry's blockers) end at 16384.
+# The most rows one boundary call takes (`ops.norm.AllReduceBoundary` runs a
+# larger step in slices): the fused kernel takes up to 32768 rows; its
+# measured row tables (the entry's blockers) end at 16384.
 MAX_ROWS = 16384
 
 
