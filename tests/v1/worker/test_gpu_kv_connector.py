@@ -649,6 +649,20 @@ def test_next_output_names_a_lost_outputs_report(
     assert report.invalid_block_ids == {7}
 
 
+def test_sync_load_failure_alone_reaches_its_step(
+    monkeypatch: pytest.MonkeyPatch, closing: ExitStack
+):
+    """A failed sync load is reported even when it is the step's only result."""
+    connector, channel = _connector_with_channel(
+        monkeypatch, closing, KVConnectorTransferResults(failed_sync_recving={"sync"})
+    )
+    connector.pre_forward(_scheduler_output(True, has_pending_kv_transfers=True))
+    output = ModelRunnerOutput.with_kv_conn_output_only(connector.post_forward(set()))
+
+    kv_output = channel.add_reports(output).kv_connector_output
+    assert kv_output is not None and kv_output.failed_sync_recving == {"sync"}
+
+
 def test_poll_error_fails_next_step(
     monkeypatch: pytest.MonkeyPatch, closing: ExitStack
 ):
@@ -720,11 +734,8 @@ def test_outputs_not_wrapped_when_disabled_or_not_polling(
     assert connector.wrap_output(output) is output
 
 
-def test_connector_reads_old_kv_before_block_reuse(
-    vllm_runner, monkeypatch: pytest.MonkeyPatch, tmp_path
-):
+def test_connector_reads_old_kv_before_block_reuse(vllm_runner, tmp_path):
     """Reassigning a KV block must preserve a connector's pending read."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     result_path = tmp_path / "reuse_checked"
     config = KVTransferConfig(
         kv_connector="DeferredReadConnector",

@@ -262,6 +262,8 @@ class KVConnectorOutput:
     # added this step. The scheduler forwards it in kv_transfer_params so a
     # decode instance without the multimodal inputs can still place its tokens.
     mrope_position_deltas: dict[str, int] | None = None
+    # Requests whose synchronous load failed this step, reported by any worker.
+    failed_sync_recving: set[str] = field(default_factory=set)
     # Configuration describing how many finished sending/receiving
     # notifications should be expected for each request. This allows
     # handshake-based connectors like Nixl to update the KVOutputAggregator.
@@ -283,6 +285,7 @@ class KVConnectorOutput:
             and not self.kv_cache_events
             and not self.invalid_block_ids
             and not self.failed_recving
+            and not self.failed_sync_recving
             and not self.kv_connector_worker_meta
             and not self.mrope_position_deltas
             and not self.kv_report_fence
@@ -301,6 +304,7 @@ class KVConnectorOutput:
                 self.finished_recving or set()
             )
         self.failed_recving |= other.failed_recving
+        self.failed_sync_recving |= other.failed_sync_recving
         self.invalid_block_ids |= other.invalid_block_ids
         if (meta := other.kv_connector_worker_meta) is not None:
             own = self.kv_connector_worker_meta
@@ -363,7 +367,8 @@ class ModelRunnerOutput:
     # req_id -> num_nans_in_logits
     num_nans_in_logits: dict[str, int] | None = None
 
-    # information related to cudagraph execution
+    # The step's CUDA graph mode and padding. Always set for real steps: it is
+    # a few ints, and feeds the always-on Prometheus metrics.
     cudagraph_stats: CUDAGraphStat | None = None
 
     # Draft tokens per request that came out of the drafter, in req_ids order.
