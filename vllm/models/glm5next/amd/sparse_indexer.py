@@ -44,6 +44,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    _GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
     _decode_logits_workspace,
     _max_decode_logits_rows,
 )
@@ -789,11 +790,6 @@ class SparseAttnIndexerKpool(CustomOp):
                 and cfg is not None
                 and topk_tokens // index_kpool in AITER_TOPK_TOKENS
             ):
-                from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-                    _GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
-                    _max_decode_logits_rows,
-                )
-
                 _GFX942_FLYDSL_DECODE_TOP_K_KERNEL.register_warmup(
                     topk_tokens=topk_tokens // index_kpool,
                     compress_ratio=index_kpool,

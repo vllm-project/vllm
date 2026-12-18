@@ -127,7 +127,7 @@ def test_kpool_aiter_topk_warmup_matches_decode_shape(
     )
 
     text_cfg = Glm5NextTextConfig(index_kpool=index_kpool)
-    max_num_seqs, num_spec, max_model_len = 64, 3, 262_144
+    max_num_seqs, num_spec, max_model_len = 512, 3, 262_144
     max_pool_len = max_model_len // index_kpool
     cfg = VllmConfig(
         scheduler_config=SchedulerConfig(
