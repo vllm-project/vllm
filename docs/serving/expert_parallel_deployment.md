@@ -175,6 +175,14 @@ Behavior:
 - Draft and MTP expert layers use the target's `--moe-backend` unless `--speculative-config` sets `moe_backend` and the speculative method applies it; DSpark does not, so its drafts always use the target's. For example, with DeepSeek-V4.1-Flash-NVFP4 and `--speculative-config '{"method": "dspark", ...}'`, both the target's NVFP4 experts and the draft's MXFP4 experts run on this backend.
 - Not supported on SM107 with this backend: EPLB, and reloading weights (`reload_weights`). The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
 
+### FlashInfer MegaMoE on Hopper
+
+`--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel` runs FlashInfer's CuTeDSL MegaMoE on Hopper (SM90) GPUs for block-FP8, MXFP4 and NVFP4 expert checkpoints, with FP8 activations. There is nothing to configure.
+
+- The megakernel's token buffers hold 64, 256 and 1024 tokens with `flashinfer-python` 0.7.4; a FlashInfer that provides capacities for the layer replaces them.
+- With sequence-parallel MoE and EP over the TP group, each rank's buffers hold `max_num_batched_tokens / tensor_parallel_size` rows.
+- EPLB is not supported with MXFP4 or NVFP4 experts.
+
 ## Multi-Node Deployment
 
 For multi-node deployment, use the DeepEP communication kernel with one of two modes (see [Backend Selection Guide](#backend-selection-guide) above).
