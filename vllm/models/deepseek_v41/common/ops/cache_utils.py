@@ -735,6 +735,7 @@ def compute_global_topk_indices_and_lens(
     block_table: torch.Tensor,
     block_size: int,
     is_valid_token: torch.Tensor,
+    block_span: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map local topk indices to global KV cache slots and count valid entries.
 
@@ -742,10 +743,15 @@ def compute_global_topk_indices_and_lens(
     1. Block-table lookup (local index → global slot id)
     2. Valid-entry counting (topk_lens per token)
     3. Masking padding tokens to length 0
+
+    When `block_span` differs from `block_size` (inline-scale caches with padded
+    interleaved pages), global slot ids use `block * block_span + offset` so the
+    kernel addresses whole-cache row indices directly.
     """
     num_tokens = topk_indices.shape[0]
     global_topk_indices = torch.empty_like(topk_indices)
     topk_lens = torch.empty(num_tokens, dtype=torch.int32, device=topk_indices.device)
+    span = block_size if block_span is None else block_span
     _compute_global_topk_indices_and_lens_kernel[(num_tokens,)](
         global_topk_indices,
         global_topk_indices.stride(0),
@@ -757,6 +763,7 @@ def compute_global_topk_indices_and_lens(
         block_table,
         block_table.stride(0),
         block_size,
+        span,
         is_valid_token,
         TRITON_BLOCK_SIZE=1024,
     )
@@ -775,6 +782,7 @@ def _compute_global_topk_indices_and_lens_kernel(
     block_table_ptr,
     block_table_stride: tl.constexpr,
     block_size: tl.constexpr,
+    block_span: tl.constexpr,
     is_valid_token_ptr,
     TRITON_BLOCK_SIZE: tl.constexpr,
 ):
@@ -801,7 +809,7 @@ def _compute_global_topk_indices_and_lens_kernel(
         )
         block_offsets = local_idx % block_size
 
-        slot_ids = block_numbers * block_size + block_offsets
+        slot_ids = block_numbers * block_span + block_offsets
         slot_ids = tl.where(is_valid, slot_ids, -1)
         tl.store(
             global_topk_indices_ptr + token_idx * global_topk_indices_stride + offset,
@@ -812,6 +820,56 @@ def _compute_global_topk_indices_and_lens_kernel(
 
     # Zero out length for padding tokens.
     tl.store(topk_lens_ptr + token_idx, tl.where(is_valid_token, count, 0))
+
+
+@triton.jit
+def _remap_packed_sparse_indices_kernel(
+    in_ptr,
+    out_ptr,
+    row_stride: tl.constexpr,
+    width: tl.constexpr,
+    block_size: tl.constexpr,
+    block_span: tl.constexpr,
+    TRITON_BLOCK_SIZE: tl.constexpr,
+):
+    row_idx = tl.program_id(0)
+    for i in range(0, width, TRITON_BLOCK_SIZE):
+        offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
+        mask = offset < width
+        values = tl.load(
+            in_ptr + row_idx * row_stride + offset,
+            mask=mask,
+            other=-1,
+        )
+        values = remap_flashinfer_index(values, block_size, block_span)
+        tl.store(
+            out_ptr + row_idx * row_stride + offset,
+            values,
+            mask=mask,
+        )
+
+
+def remap_packed_sparse_indices(
+    indices: torch.Tensor,
+    block_size: int,
+    block_span: int,
+) -> torch.Tensor:
+    """Remap paged slot ids from `block * block_size + off` to
+    `block * block_span + off`, preserving negative sentinels."""
+    if block_span == block_size or indices.numel() == 0:
+        return indices
+    indices_2d = indices.contiguous().view(-1, indices.shape[-1])
+    out = torch.empty_like(indices_2d)
+    _remap_packed_sparse_indices_kernel[(indices_2d.shape[0],)](
+        indices_2d,
+        out,
+        indices_2d.stride(0),
+        indices_2d.shape[1],
+        block_size,
+        block_span,
+        TRITON_BLOCK_SIZE=1024,
+    )
+    return out.view_as(indices)
 
 
 # FlashMLA sparse prefill asserts `params.topk % B_TOPK == 0` (see
