@@ -673,10 +673,8 @@ fn admits_only_string(parameters: &Value, key: &str) -> bool {
 /// Types the schema of parameter `key` admits; empty when unconstrained.
 fn parameter_types(parameters: &Value, key: &str) -> Vec<JsonType> {
     let root = SchemaRoot::new(parameters);
-    root.resolved()
-        .get("properties")
-        .and_then(|properties| properties.get(key))
-        .or_else(|| root.resolved().get("additionalProperties"))
+    root.object()
+        .property(key)
         .and_then(|schema| schema_types(root, schema))
         .unwrap_or_default()
 }
