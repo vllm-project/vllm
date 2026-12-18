@@ -476,8 +476,9 @@ fn content(value: &ChatContent, message_index: usize) -> Value {
 /// (`hf::developer`), a leading run of system and developer messages that
 /// includes a developer message becomes one system message, and later
 /// developer messages become system messages in place, except that an empty
-/// one, whose tools if any are listed up front, writes no turn. Media parts
-/// keep the indices of the message they came from.
+/// one, whose tools if any are listed up front, writes no turn. Neither does
+/// a message that only declares tools, wherever it is. Media parts keep the
+/// indices of the message they came from.
 pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
     let leading = messages
         .iter()
@@ -489,8 +490,9 @@ pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
         })
         .count();
     let writes_turn = |(index, message): &(usize, &ChatMessage)| {
-        *index < leading
-            || !matches!(message, ChatMessage::Developer { content, .. } if content.is_empty())
+        !message.only_declares_tools()
+            && (*index < leading
+                || !matches!(message, ChatMessage::Developer { content, .. } if content.is_empty()))
     };
     let mut values: Vec<Value> = messages.iter().enumerate().filter(writes_turn).map(|(index, message)| match message {
         ChatMessage::System { content: value } | ChatMessage::Developer { content: value, .. } => json!({"role": "system", "content": content(value, index)}),
@@ -517,14 +519,15 @@ pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
             message
         }
     }).collect();
-    if messages[..leading]
+    let leading: Vec<_> = messages[..leading]
         .iter()
-        .any(|message| matches!(message, ChatMessage::Developer { .. }))
-    {
+        .filter(|message| !message.only_declares_tools())
+        .collect();
+    if leading.iter().any(|message| matches!(message, ChatMessage::Developer { .. })) {
         // Empty messages add nothing, as in `ChatContent::append`.
-        let content = messages
+        let content = leading
             .iter()
-            .zip(values.drain(..leading))
+            .zip(values.drain(..leading.len()))
             .filter(|(message, _)| {
                 !matches!(
                     message,

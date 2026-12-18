@@ -464,6 +464,39 @@ fn empty_developer_messages_merge_like_existing_hf_renderer() {
     }
 }
 
+/// A message that only declares tools writes no turn when it opens the
+/// conversation either: its tools are listed up front, as request tools are.
+#[test]
+fn leading_tools_only_developer_message_writes_no_turn() {
+    let up_front = ChatRequest {
+        messages: vec![ChatMessage::user("Hi")],
+        ..tool_request(0)
+    };
+    let tools = up_front.tool_context.initial_tools().to_vec();
+    let messages = vec![
+        ChatMessage::developer("", Some(tools)),
+        ChatMessage::user("Hi"),
+    ];
+    let declaring = ChatRequest {
+        tool_context: ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap(),
+        messages,
+        ..ChatRequest::for_test()
+    };
+
+    let native = Glm5NextChatRenderer::default().render(&declaring).unwrap();
+    for (name, template) in CHECKPOINT_TEMPLATES {
+        assert_eq!(
+            native.prompt,
+            hf_renderer(template).render(&declaring).unwrap().prompt,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        native.prompt,
+        Glm5NextChatRenderer::default().render(&up_front).unwrap().prompt
+    );
+}
+
 /// A later developer message without content writes no turn. With tools it is
 /// a mid-conversation declaration: the tools are listed up front, and the
 /// tool results around it stay one run.
