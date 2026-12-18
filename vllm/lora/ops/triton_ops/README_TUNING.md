@@ -59,23 +59,11 @@ The `gpu_name` can be automatically detected by calling `torch.cuda.get_device_n
 Optimal kernel configuration files are saved as JSON files with the structure `config_data[max_loras][num_slices][m][k][n][i]`,
 where `i` is an optional dimension in the `fused_moe_lora` configuration, representing the intermediate size of the MoE layer.
 
-### Packaged Configs
+### Default Configs
 
-When `VLLM_TUNED_CONFIG_FOLDER` has no file for a dense shrink / expand op,
-vLLM looks in `vllm/lora/ops/triton_ops/configs/` for a file with the same
-name. A packaged entry is used only when `num_slices`, `k` and `n` match the
-call exactly; any other shape keeps the built-in default. The built-in default
-is also kept in batch-invariant mode, for the `kernel` split-K reduction, for
-the FP8 ops, and for expand inputs other than the fp32 shrink output, since
-the packaged entries were not tuned for those.
-
-The shipped H100 files cover the Qwen3-8B shapes at rank 16 with one and four
-adapters. They come from a search over a fixed grid, timed with CUDA graphs: a
-candidate is kept only if its output matches the default config, and the three
-fastest are re-timed against the default (alternating, 4 rounds); an entry
-keeps the default unless the best of them is at least 2 % faster, so a win
-inside that margin is not shipped. Batches stop at 256: larger batches reuse
-the 256 entry. With the default CUDA graph sizes, graph capture compiles the
-variants these entries use, so prefill showed no Triton JIT warning on live
-requests in our 32 served test rounds (H100). With other capture sizes a
-first-use compile can still happen.
+Without tuned files, the dense shrink / expand kernels use a built-in
+default. For a max LoRA rank <= 16 (`--max-lora-rank`, 16 by default) on
+SM90, SM100 and SM103 that default is a formula fitted to tuned H100 tables
+and checked on B200 and B300 (`_small_rank_lora_config` in `utils.py`);
+larger ranks and other GPUs use fixed tiles. Files in
+`VLLM_TUNED_CONFIG_FOLDER` replace this default for the ops they cover.

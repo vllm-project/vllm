@@ -276,11 +276,13 @@ def _lora_expand_fp8(
         rank=K,
         num_slices=NUM_SLICES,
         add_inputs=add_inputs,
-        allow_packaged=False,  # packaged configs are tuned for 16-bit inputs
     )
     BLOCK_M = kernel_config["block_m"]
     BLOCK_N = kernel_config["block_n"]
     BLOCK_K = kernel_config["block_k"]
+    assert BLOCK_K is not None
+    # FP8 tl.dot needs K >= 32.
+    BLOCK_K = max(32, BLOCK_K)
     NUM_WARPS = kernel_config["num_warps"]
     NUM_CTAS = kernel_config.get("num_ctas", 1)
     NUM_STAGES = kernel_config["num_stages"]
