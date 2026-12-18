@@ -349,6 +349,7 @@ def prepare_nvfp4_moe_layer_for_flashinfer_bi(
     )
 
     num_experts = w13.shape[0]
+    _zero_gated_padding(layer.moe_config, w13, w2)
     enable_eplb = layer.moe_config.moe_parallel_config.enable_eplb
     if layer.activation == MoEActivation.SWIGLUOAI:
         w13 = torch.cat([w13[:, 0::2], w13[:, 1::2]], dim=1)
