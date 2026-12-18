@@ -12,9 +12,9 @@ use std::collections::HashMap;
 
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
-    Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort, StringOrArray,
-    ToolChoiceValue, ToolReference, VllmXargs, default_true, deserialize_request_top_k,
-    deserialize_text_or_list,
+    Function, FunctionChoice, HostedToolReference, ImageDetail, InputAudio, ReasoningEffort,
+    StringOrArray, ToolChoiceValue, ToolReference, VllmXargs, default_true,
+    deserialize_request_top_k, deserialize_text_or_list,
 };
 use itertools::Either;
 use serde::de::{self, Deserializer};
@@ -137,7 +137,7 @@ pub enum ServiceTier {
 /// [`ResponsesResponse`], so they need no per-field plumbing in between.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ResponseEchoFields {
-    /// Accepted without built-in tools, which it would limit.
+    /// Only echoed: it limits hosted tool calls, and hosted tools never run.
     #[serde(default)]
     pub max_tool_calls: Option<u32>,
     /// Size-checked in validation.
@@ -200,9 +200,7 @@ pub enum PromptCacheTtl {
 /// One Responses API tool.
 ///
 /// The function tool is the chat-completions [`Function`] flattened next to
-/// `type`. Built-in tool types (web search, code interpreter, MCP, ...) are
-/// rejected during deserialization because this frontend has no built-in
-/// tool executor.
+/// `type`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponsesTool {
@@ -213,6 +211,25 @@ pub enum ResponsesTool {
     /// A tool search the client runs. The model sees it as a `tool_search`
     /// function; see `tools.rs`.
     ToolSearch(ToolSearchTool),
+    // Hosted tools. This frontend has no tool server to run them, so like
+    // Python without `--tool-server` they are only echoed and the model never
+    // sees them.
+    ApplyPatch(HostedTool),
+    CodeInterpreter(HostedTool),
+    Computer(HostedTool),
+    ComputerUsePreview(HostedTool),
+    FileSearch(HostedTool),
+    ImageGeneration(HostedTool),
+    LocalShell(HostedTool),
+    Mcp(HostedTool),
+    ProgrammaticToolCalling(HostedTool),
+    Shell(HostedTool),
+    WebSearch(HostedTool),
+    #[serde(rename = "web_search_2025_08_26")]
+    WebSearch20250826(HostedTool),
+    WebSearchPreview(HostedTool),
+    #[serde(rename = "web_search_preview_2025_03_11")]
+    WebSearchPreview20250311(HostedTool),
 }
 
 /// Responses API `tool_search` tool: the model searches for tools to load,
@@ -238,6 +255,11 @@ pub enum ToolSearchExecution {
     Client,
 }
 
+/// The configuration of a hosted tool, echoed as sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HostedTool(pub serde_json::Map<String, Value>);
+
 /// Responses API `namespace` tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceTool {
@@ -261,12 +283,35 @@ pub enum NamespacedTool {
 ///
 /// Mirrors the chat-completions [`ToolChoice`](crate::routes::openai::utils::types::ToolChoice),
 /// except that object choices are flat: `{"type": "function", "name": ...}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ResponseToolChoice {
     /// `none` / `auto` / `required`.
     Value(ToolChoiceValue),
     Object(ResponseToolChoiceObject),
+    /// A hosted tool such as `{"type": "web_search_preview"}`. It never runs
+    /// here, so like Python without a tool server the model gets no tool to
+    /// call, and the choice is echoed as sent.
+    Hosted(HostedToolReference),
+}
+
+impl<'de> Deserialize<'de> for ResponseToolChoice {
+    /// Dispatches on the JSON shape and `type`, so an invalid choice gets the
+    /// error of the form it was meant as.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let choice = if value.is_string() {
+            ToolChoiceValue::deserialize(value).map(Self::Value)
+        } else if matches!(
+            value.get("type").and_then(Value::as_str),
+            Some("function" | "allowed_tools")
+        ) {
+            ResponseToolChoiceObject::deserialize(value).map(Self::Object)
+        } else {
+            HostedToolReference::deserialize(value).map(Self::Hosted)
+        };
+        choice.map_err(de::Error::custom)
+    }
 }
 
 /// Object form of [`ResponseToolChoice`].
@@ -288,8 +333,8 @@ pub enum ResponseToolChoiceObject {
 ///
 /// `background`, `store=true` retention, and `previous_response_id` require
 /// server-side state, which this stateless frontend does not provide; see
-/// `validate.rs`. `max_tool_calls` limits built-in tool calls only, so with
-/// function tools alone it is accepted and echoed.
+/// `validate.rs`. Hosted tools are accepted and echoed but never run, so
+/// `max_tool_calls`, which limits them, is only echoed.
 /// `reasoning.encrypted_content`, `reasoning.summary`, and `text.verbosity`
 /// are accepted for Codex/Python compatibility, without generating encrypted
 /// state, summaries, or applying a verbosity policy. Other `include` values
@@ -898,6 +943,37 @@ mod tests {
         assert_eq!(request.model.as_deref(), Some("test-model"));
     }
 
+    /// An invalid tool choice gets the error of the form it was meant as.
+    #[test]
+    fn tool_choice_errors_name_the_unknown_type() {
+        let error = |tool_choice: Value| {
+            serde_json::from_value::<ResponsesRequest>(json!({
+                "input": "hello",
+                "tool_choice": tool_choice,
+            }))
+            .unwrap_err()
+            .to_string()
+        };
+
+        let allowed_custom = error(json!({
+            "type": "allowed_tools",
+            "mode": "auto",
+            "tools": [{"type": "custom", "name": "grep"}]
+        }));
+        let custom = error(json!({"type": "custom", "name": "grep"}));
+        let function = error(json!({"type": "function"}));
+        let value = error(json!("sometimes"));
+
+        let unknown_hosted = expect![[
+            r#"unknown variant `custom`, expected one of `apply_patch`, `code_interpreter`, `computer`, `computer_use`, `computer_use_preview`, `file_search`, `image_generation`, `local_shell`, `mcp`, `programmatic_tool_calling`, `shell`, `web_search`, `web_search_2025_08_26`, `web_search_preview`, `web_search_preview_2025_03_11`"#
+        ]];
+        unknown_hosted.assert_eq(&allowed_custom);
+        unknown_hosted.assert_eq(&custom);
+        expect!["missing field `name`"].assert_eq(&function);
+        expect!["unknown variant `sometimes`, expected one of `auto`, `required`, `none`"]
+            .assert_eq(&value);
+    }
+
     #[test]
     fn request_normalizes_top_k_disable_values() {
         for (top_k, expected) in [
@@ -990,8 +1066,8 @@ mod tests {
                 "missing field `name`",
             ),
             (
-                json!([{"type": "web_search"}]),
-                "unknown variant `web_search`",
+                json!([{"type": "unknown_tool"}]),
+                "unknown variant `unknown_tool`",
             ),
         ] {
             let error = serde_json::from_value::<ResponsesRequest>(json!({

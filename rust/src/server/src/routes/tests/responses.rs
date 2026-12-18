@@ -578,6 +578,56 @@ async fn responses_accepts_output_presentation_controls() {
     assert_eq!(json["status"], "completed");
 }
 
+/// Hosted tools and the `include` values for their outputs are accepted and
+/// echoed as sent, as Python does without a tool server; unknown tool types
+/// are still rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_echoes_hosted_tools_without_running_them() {
+    let (app, engine_task) = test_app_with_engine_handle().await;
+    let response = responses_call(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "hello",
+            "tools": [{"type": "web_search_preview"}, {"type": "unknown_tool"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+    let message = json["error"]["message"].as_str().expect("error message");
+    assert!(
+        message.contains("tools.1.type") && message.contains("unknown_tool"),
+        "{message}"
+    );
+
+    let hosted_tools = json!([
+        {"type": "web_search", "search_context_size": "low"},
+        {"type": "mcp", "server_label": "docs", "server_url": "https://example.com/mcp"},
+        {"type": "code_interpreter", "container": {"type": "auto"}},
+        {"type": "file_search", "vector_store_ids": ["vs_1"]},
+        {"type": "local_shell"},
+        {"type": "apply_patch"},
+    ]);
+    let json = responses_stream_terminal(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "hello",
+            "tools": hosted_tools,
+            "include": ["code_interpreter_call.outputs", "file_search_call.results"]
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["status"], "completed");
+    assert_eq!(json["tools"], hosted_tools);
+    // No tool the model can call, so the choice resolves as without tools.
+    assert_eq!(json["tool_choice"], "none");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_auto_truncation_reaches_engine() {
@@ -1636,25 +1686,6 @@ async fn responses_store_dependent_features_are_rejected() {
             .expect("call app");
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
     }
-
-    // Built-in tool types are rejected: only function tools are supported.
-    let response = responses_call(
-        &app,
-        json!({
-            "model": "Qwen/Qwen1.5-0.5B-Chat",
-            "input": "hello",
-            "tools": [{"type": "web_search_preview"}]
-        }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
-    let message = json["error"]["message"].as_str().expect("error message");
-    assert!(
-        message.contains("tools.0.type") && message.contains("web_search_preview"),
-        "{message}"
-    );
 
     // store=true executes normally (store-off Python parity).
     let json = responses_stream_terminal(

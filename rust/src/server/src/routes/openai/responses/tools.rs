@@ -106,6 +106,8 @@ fn merge_declared_tool(tools: &mut Vec<ResponsesTool>, declared: ResponsesTool) 
                 })),
             }
         }
+        // Hosted tools have no name to merge on.
+        hosted => tools.push(hosted),
     }
 }
 
@@ -209,6 +211,21 @@ impl ResponsesToolNames {
                     self.tool_search = true;
                     chat_tools.push(tool_search_function(tool_search));
                 }
+                // Hosted tools never run here, so the model is not shown them.
+                ResponsesTool::ApplyPatch(_)
+                | ResponsesTool::CodeInterpreter(_)
+                | ResponsesTool::Computer(_)
+                | ResponsesTool::ComputerUsePreview(_)
+                | ResponsesTool::FileSearch(_)
+                | ResponsesTool::ImageGeneration(_)
+                | ResponsesTool::LocalShell(_)
+                | ResponsesTool::Mcp(_)
+                | ResponsesTool::ProgrammaticToolCalling(_)
+                | ResponsesTool::Shell(_)
+                | ResponsesTool::WebSearch(_)
+                | ResponsesTool::WebSearch20250826(_)
+                | ResponsesTool::WebSearchPreview(_)
+                | ResponsesTool::WebSearchPreview20250311(_) => {}
             }
         }
         chat_tools
@@ -258,7 +275,7 @@ impl ResponsesToolNames {
             .into_iter()
             .filter_map(|tool| match tool {
                 ResponsesTool::Namespace(namespace) => Some(namespace),
-                ResponsesTool::Function(_) | ResponsesTool::ToolSearch(_) => None,
+                _ => None,
             })
             .flat_map(|namespace| {
                 namespace
@@ -554,6 +571,7 @@ mod tests {
                 &request_tools(json!([
                     namespace("gh", &["open_pr", "close_pr"]),
                     {"type": "function", "name": "jira_search"},
+                    {"type": "web_search"},
                 ])),
                 &declared_shown,
             )
@@ -636,6 +654,7 @@ mod tests {
                         .join(", ")
                 ),
                 ResponsesTool::ToolSearch(_) => "tool_search".to_string(),
+                hosted => format!("{hosted:?}"),
             })
             .collect()
     }
