@@ -10,8 +10,8 @@ _snapshot_install_started=$(date +%s)
 code=0
 trap 'code=$?; echo "[TIMING] snapshot runtime install: $(( $(date +%s) - _snapshot_install_started )) s (exit $code)"' EXIT
 
-readonly CRIU_VERSION="4.2.1"
-readonly CRIU_SOURCE_SHA256="feffdf4638125ebb12d2434754f80a1d7bbba85a3e6bee98c216f88fb99a5d96"
+readonly CRIU_VERSION="4.3.1"
+readonly CRIU_SOURCE_SHA256="76656dc287aa2e101141052e746cb3816314d9640b973e210505fce85fb42de2"
 readonly DYNAMO_CHECKPOINT_HELPER_COMMIT="fdf25efad60f696a73393caf341c527a93d84190"
 readonly DYNAMO_CHECKPOINT_HELPER_SHA256="7b8ea21baecb1da729202c32e0fecbbbafb789d65e5c1c0649ea253ad09b8f82"
 readonly DYNAMO_LICENSE_SHA256="aeeca3d74a13b91d17ab9211c407b8d94a77bf8d9e5750c467818d3066b8adcf"
@@ -33,6 +33,7 @@ snapshot_build_deps=(
     protobuf-compiler
     python3-protobuf
     libgnutls28-dev
+    liblz4-dev
     libnftables-dev
     uuid-dev
 )
@@ -44,6 +45,7 @@ snapshot_runtime_deps=(
     libnl-route-3-200
     libprotobuf-c1
     libgnutls30t64
+    liblz4-1
     libnftables1
     iproute2
     iptables
@@ -97,13 +99,16 @@ install -D -m 0644 "${snapshot_build_dir}/cuda-checkpoint.c" \
 install -D -m 0644 "${snapshot_build_dir}/DYNAMO-LICENSE" \
     /usr/share/doc/cuda-checkpoint-helper/LICENSE
 
-criu --version
+apt-get purge -y --auto-remove "${snapshot_build_deps[@]}"
+
+criu --version | grep -Fx "Version: ${CRIU_VERSION}"
+criu --help | grep -F -- "--plugin-option"
+criu --help | grep -F -- "--compress"
 ln -s /usr/local/cuda/lib64/stubs/libcuda.so \
     "${snapshot_build_dir}/libcuda.so.1"
 LD_LIBRARY_PATH="${snapshot_build_dir}" \
     cuda-checkpoint --help | grep -q -- "--action"
 test -x /usr/local/lib/criu/cuda_plugin.so
 
-apt-get purge -y --auto-remove "${snapshot_build_deps[@]}"
 rm -rf "${snapshot_build_dir}"
 rm -rf /var/lib/apt/lists/*
