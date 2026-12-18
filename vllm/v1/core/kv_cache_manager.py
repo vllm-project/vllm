@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+from array import array
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
@@ -75,6 +76,7 @@ class KVCacheBlocks:
         allow_none: Literal[False] = False,
         *,
         group_ids: Sequence[int] | None = None,
+        packed: Literal[False] = False,
     ) -> tuple[list[int], ...]: ...
 
     @overload
@@ -83,22 +85,34 @@ class KVCacheBlocks:
         allow_none: Literal[True] = True,
         *,
         group_ids: Sequence[int] | None = None,
+        packed: Literal[False] = False,
     ) -> tuple[list[int], ...] | None: ...
+
+    @overload
+    def get_block_ids(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+        packed: Literal[True],
+    ) -> "tuple[array[int], ...]": ...
 
     def get_block_ids(
         self,
         allow_none: bool = False,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[list[int], ...] | None:
+        packed: bool = False,
+    ) -> "tuple[list[int], ...] | tuple[array[int], ...] | None":
         """Converts the KVCacheBlocks instance to block_ids.
 
         Args:
             allow_none: Return None when every selected group is empty.
             group_ids: KV cache groups to include. Includes all groups by default.
+            packed: Return int32 arrays instead of lists.
 
         Returns:
-            tuple[list[int], ...]: A tuple of lists where:
+            A tuple of lists (or arrays) where:
                 - the outer tuple corresponds to KV cache groups
                 - each inner list contains the block_ids of the blocks in that
                   group
@@ -111,7 +125,8 @@ class KVCacheBlocks:
         )
         if allow_none and all(len(group) == 0 for group in groups):
             return None
-        return tuple([blk.block_id for blk in group] for group in groups)
+        block_ids = tuple([blk.block_id for blk in group] for group in groups)
+        return tuple(array("i", ids) for ids in block_ids) if packed else block_ids
 
     def get_unhashed_block_ids(self) -> list[int]:
         """Get block_ids of unhashed blocks from KVCacheBlocks instance."""
@@ -858,6 +873,12 @@ class KVCacheManager:
 
         """
         self.block_pool.evict_blocks(block_ids)
+
+    def evict_uncomputed_blocks(
+        self, request_id: str, num_computed_tokens: int
+    ) -> None:
+        """Evict cached blocks for `request_id` past `num_computed_tokens`."""
+        self.coordinator.evict_uncomputed_blocks(request_id, num_computed_tokens)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF

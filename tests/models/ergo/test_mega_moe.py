@@ -12,7 +12,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from tests.utils import multi_gpu_marks, multi_gpu_test, spawn_new_process_for_each_test
+from tests.utils import create_new_process_for_each_test, multi_gpu_marks
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.inputs import TokensPrompt
@@ -72,7 +72,22 @@ SAMPLING_PARAMS = SamplingParams(
 )
 
 
-@spawn_new_process_for_each_test
+def _spawned(f):
+    """The test in a fresh interpreter, free of earlier tests' CUDA."""
+    return create_new_process_for_each_test("spawn")(f)
+
+
+def _spawned_multi_gpu_test(num_gpus: int):
+    def wrapper(f):
+        f = _spawned(f)
+        for mark in reversed(multi_gpu_marks(num_gpus=num_gpus)):
+            f = mark(f)
+        return f
+
+    return wrapper
+
+
+@_spawned
 def _require_relu2_mega_moe(sm: int) -> None:
     """Keep the pytest process free of CUDA contexts."""
     from vllm.utils.deep_gemm import is_deep_gemm_supported
@@ -291,7 +306,7 @@ def _assert_close(
 @pytest.mark.parametrize(
     "tp_size", [1, pytest.param(2, marks=multi_gpu_marks(num_gpus=2))]
 )
-@spawn_new_process_for_each_test
+@_spawned
 def test_mega_moe_matches_deep_gemm_experts(
     vllm_runner, tmp_path: Path, monkeypatch, tp_size, quantization_config, max_gap
 ):
@@ -326,7 +341,7 @@ def test_mega_moe_matches_deep_gemm_experts(
 
 
 @pytest.mark.usefixtures("sm100_relu2_mega_moe")
-@multi_gpu_test(num_gpus=2, method="spawn")
+@_spawned_multi_gpu_test(num_gpus=2)
 def test_gemm_rs_fuses_wo(vllm_runner, tmp_path: Path, monkeypatch):
     """Under TP with `VLLM_ENABLE_GEMM_RS=1`, attention's `wo` runs fused with
     the reduce-scatter on steps of at least 768 rows and matches the unfused
@@ -416,7 +431,7 @@ def _dp_prompt_logprobs(
 
 
 @pytest.mark.usefixtures("sm100_relu2_mega_moe")
-@multi_gpu_test(num_gpus=4, method="spawn")
+@_spawned_multi_gpu_test(num_gpus=4)
 def test_mega_moe_dp_tp_eplb_matches_deep_gemm_experts(tmp_path: Path, monkeypatch):
     """DP2 x TP2 EP4 with EPLB replicas and idle DP ranks: MegaMoE with the
     token-sharded residual scores prompts like DeepGEMM FusedMoE."""
@@ -434,7 +449,7 @@ def test_mega_moe_dp_tp_eplb_matches_deep_gemm_experts(tmp_path: Path, monkeypat
 @pytest.mark.parametrize(
     "tp_size", [1, pytest.param(2, marks=multi_gpu_marks(num_gpus=2))]
 )
-@spawn_new_process_for_each_test
+@_spawned
 def test_sm90_mxfp4_mega_moe_matches_reference(
     vllm_runner, tmp_path: Path, monkeypatch, tp_size
 ):
