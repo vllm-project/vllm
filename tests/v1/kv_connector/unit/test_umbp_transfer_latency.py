@@ -5,12 +5,18 @@ lifecycle through the interval payload to the Prometheus histograms."""
 
 import threading
 from concurrent.futures import Executor, Future
+from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from prometheus_client import REGISTRY, Counter, Gauge, Histogram
 
+from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorLogging
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiKVConnectorStats,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.connector import (
     UMBPStoreConnector,
 )
@@ -462,3 +468,185 @@ def test_time_is_not_read_when_a_job_has_no_timestamps():
         "load_failed": 0,
         "load_num_bytes": 16,
     }
+
+
+# --------------------------------------------------------------------------
+# Merging payloads across intervals
+# --------------------------------------------------------------------------
+
+
+def _step_payload(step: int, samples: int = 2) -> dict[str, Any]:
+    """One engine step's payload, with distinguishable sample values."""
+    stats = UMBPStoreConnectorStats()
+    stats.record(
+        "load",
+        submitted=samples,
+        completed=samples,
+        num_bytes=16 * samples,
+        queue_seconds=tuple(step + i / 1000 for i in range(samples)),
+        execution_seconds=tuple(step + 0.5 + i / 1000 for i in range(samples)),
+    )
+    stats.record("store", submitted=1, completed=1, num_bytes=32)
+    return stats.to_dict()
+
+
+def _one_sample(tag: float) -> UMBPStoreConnectorStats:
+    """Stats carrying a single, identifiable queueing sample."""
+    stats = UMBPStoreConnectorStats()
+    stats.record("load", submitted=1, completed=1, num_bytes=1, queue_seconds=(tag,))
+    return stats
+
+
+def _logging(connector: str = "UMBPStoreConnector") -> KVConnectorLogging:
+    return KVConnectorLogging(
+        KVTransferConfig(kv_connector=connector, kv_role="kv_both")
+    )
+
+
+def test_repeated_aggregation_keeps_counters_and_samples_exact():
+    """Merging step by step must total the same as merging the steps at once."""
+    payloads = [_step_payload(step) for step in range(50)]
+
+    accumulator = UMBPStoreConnector.build_kv_connector_stats(payloads[0])
+    assert accumulator is not None
+    for payload in payloads[1:]:
+        stats = UMBPStoreConnector.build_kv_connector_stats(payload)
+        assert stats is not None
+        accumulator = accumulator.aggregate(stats)
+
+    expected = UMBPStoreConnectorStats()
+    for payload in payloads:
+        for operation, values in payload.items():
+            expected.record(operation, **values)
+
+    assert accumulator.data == expected.data
+    assert accumulator.reduce() == expected.reduce()
+    assert accumulator.data["load"]["completed"] == 100
+    assert len(accumulator.data["load"]["queue_seconds"]) == 100
+
+
+def test_aggregate_does_not_share_sample_lists_with_either_operand():
+    left = UMBPStoreConnectorStats()
+    left.record("load", completed=1, queue_seconds=(0.1,))
+    right = UMBPStoreConnectorStats()
+    right.record("load", completed=1, queue_seconds=(0.2,))
+
+    merged = left.aggregate(right)
+    merged.record("load", completed=1, queue_seconds=(0.3,))
+
+    assert merged.data["load"]["queue_seconds"] == [0.1, 0.2, 0.3]
+    assert left.data["load"]["queue_seconds"] == [0.1]
+    assert right.data["load"]["queue_seconds"] == [0.2]
+    assert merged.data["load"] is not left.data["load"]
+    assert merged.data["load"] is not right.data["load"]
+
+
+def test_the_histogram_and_the_log_line_agree_on_the_samples():
+    """`LoggingStatLogger` observes a step's payload before
+    `PrometheusStatLogger` does, and the payload outlives both; neither may
+    lose or duplicate a sample because of the other."""
+    unregister_vllm_metrics()
+    prom_metrics = _build_prom_metrics({0: [TEST_MODEL, "0"]})
+    logging = _logging()
+
+    payloads = []
+    for step in range(8):
+        payload = _step_payload(step)
+        payloads.append(payload)
+        logging.observe(payload)
+        prom_metrics.observe(payload, engine_idx=0)
+
+    assert _sample("vllm:umbp_transfer_queue_time_seconds_count") == 16
+    assert logging.transfer_stats_accumulator is not None
+    assert logging.transfer_stats_accumulator.reduce()["load_queue_count"] == 16
+
+    # A consumer that kept the payloads, as `last_scheduler_stats` does, still
+    # sees each step exactly once after the interval has been accumulated.
+    unregister_vllm_metrics()
+    replay = _build_prom_metrics({0: [TEST_MODEL, "0"]})
+    for payload in payloads:
+        replay.observe(payload, engine_idx=0)
+
+    assert _sample("vllm:umbp_transfer_queue_time_seconds_count") == 16
+
+
+def test_each_logging_interval_starts_from_empty():
+    logging = _logging()
+    for step in range(5):
+        logging.observe(_step_payload(step))
+    logging.log(log_fn=lambda *args: None)
+
+    assert logging.transfer_stats_accumulator is None
+
+    logging.observe(_step_payload(99))
+
+    accumulator = logging.transfer_stats_accumulator
+    assert accumulator is not None
+    assert accumulator.reduce()["load_queue_count"] == 2
+
+
+def test_aggregate_accepts_payloads_without_duration_fields():
+    """A payload from a worker that predates the timing keys still merges."""
+    legacy = UMBPStoreConnectorStats(
+        {"load": {"submitted": 2, "completed": 2, "num_bytes": 64}}
+    )
+    timed = UMBPStoreConnectorStats()
+    timed.record("load", completed=1, queue_seconds=(0.25,))
+
+    merged = legacy.aggregate(timed).aggregate(
+        UMBPStoreConnectorStats({"store": {"completed": 1}})
+    )
+
+    assert merged.reduce() == {
+        "load_submitted": 2,
+        "load_completed": 3,
+        "load_failed": 0,
+        "load_num_bytes": 64,
+        "load_queue_count": 1,
+        "load_queue_avg_ms": 250.0,
+        "load_queue_p90_ms": 250.0,
+        "store_submitted": 0,
+        "store_completed": 1,
+        "store_failed": 0,
+        "store_num_bytes": 0,
+    }
+    assert legacy.data == {"load": {"submitted": 2, "completed": 2, "num_bytes": 64}}
+
+
+def test_multi_connector_aggregation_accumulates_the_nested_stats():
+    """UMBP stats nested under a MultiConnector go through the same path, and
+    the per-connector isinstance check there must keep holding."""
+    stats = [
+        MultiKVConnectorStats(
+            data={"UMBPStoreConnector": UMBPStoreConnectorStats(_step_payload(step))}
+        )
+        for step in range(6)
+    ]
+
+    merged = stats[0]
+    for other in stats[1:]:
+        merged = merged.aggregate(other)
+
+    assert isinstance(merged, MultiKVConnectorStats)
+    nested = merged["UMBPStoreConnector"]
+    assert type(nested) is UMBPStoreConnectorStats
+    assert nested.reduce()["load_queue_count"] == 12
+    assert nested.reduce()["load_completed"] == 12
+    assert merged.reduce() == {"UMBPStoreConnector": nested.reduce()}
+
+
+def test_aggregate_never_modifies_a_merge_result():
+    """`aggregate` is non-destructive whatever its operands are, so a merge
+    result stays usable as the left operand of two independent merges. The
+    result is also what `to_dict()` publishes, uncopied, to the exporter."""
+    first, second = _one_sample(1), _one_sample(2)
+    merged = first.aggregate(second)
+    merged_before = deepcopy(merged.data)
+
+    result_a = merged.aggregate(_one_sample(3))
+    result_b = merged.aggregate(_one_sample(4))
+
+    assert merged.data == merged_before
+    assert result_a is not result_b
+    assert result_a.data["load"]["queue_seconds"] == [1.0, 2.0, 3.0]
+    assert result_b.data["load"]["queue_seconds"] == [1.0, 2.0, 4.0]
