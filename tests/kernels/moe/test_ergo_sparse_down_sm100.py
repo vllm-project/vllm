@@ -24,6 +24,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
 from vllm.models.ergo.nvidia.ops.sparse_down_sm100 import (
     ErgoSparseDown,
     sparse_down_supported,
+    w2_to_e4m3,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -188,3 +189,22 @@ def test_sparse_down_matches_trtllm(num_tokens: int):
     # Above one token, split K ranges add FP32 partials atomically, so runs can
     # differ by one BF16 rounding.
     assert rel(out_graph, layer.sparse(x2, w2, ids2)) <= 1e-3
+
+
+@pytest.mark.parametrize("spread, exact", [(14, True), (15, False)])
+@torch.inference_mode()
+def test_w2_to_e4m3_exact_within_14_binades(spread: int, exact: bool):
+    gen = torch.Generator(device="cuda").manual_seed(spread)
+    w, s = mxfp4(1, H, K, gen)
+    s.fill_(120)
+    s[..., 0] += spread
+    w8, _, inexact = w2_to_e4m3(w, s)
+    assert (inexact == 0) == exact
+    if exact:
+        table = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")
+        table = torch.cat((table, -table))
+        codes = torch.stack((w[0] & 15, w[0] >> 4), -1).flatten(-2).long()
+        ref = table[codes] * torch.exp2(s[0].float() - 127).repeat_interleave(32, 1)
+        col = s[0].float().amax(1, keepdim=True) - 6
+        got = w8[0].view(torch.float8_e4m3fn).float().t() * torch.exp2(col - 127)
+        assert torch.equal(got, ref)

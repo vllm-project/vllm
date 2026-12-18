@@ -33,6 +33,9 @@ _FUSED_MAX_TOKENS = 1
 _HOOK_ENV = "FI_ERGO_GEMM2_HOOK"
 _TRTLLM_MODULE = "fused_moe_trtllm_sm100"
 _E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+# Binades between a W2 column's largest MXFP4 group scale and its E4M3 column
+# scale. 6 is the most that keeps E2M1's largest value (6) within E4M3 (448).
+_COL_SCALE_HEADROOM = 6
 
 
 def sparse_down_supported() -> bool:
@@ -108,13 +111,13 @@ def w2_to_e4m3(
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Checkpoint MXFP4 W2 `[E, N, K / 2]` (low nibble = even k) with E8M0
     scales `[E, N, K / 32]` -> E4M3 `[E, K, N]` with one E8M0 per (expert,
-    column), its largest group scale, in the kernels' layout. Values whose
-    group scale sits more than 8 binades below the column's are rounded;
-    returns how many."""
+    column), its largest group scale minus `_COL_SCALE_HEADROOM`, in the
+    kernels' layout. Values whose group scale sits more than 14 binades below
+    the column's largest are rounded; returns how many."""
     num_experts = w2.shape[0]
     table = torch.tensor(_E2M1 + [-v for v in _E2M1], device=w2.device)
     scale = w2_scale.int()
-    col_scale = scale.amax(2)
+    col_scale = (scale.amax(2) - _COL_SCALE_HEADROOM).clamp_min(0)
     w8 = torch.empty(num_experts, _K, _N, dtype=torch.uint8, device=w2.device)
     inexact = 0
     for e in range(num_experts):
