@@ -3,6 +3,7 @@
 
 import asyncio
 import importlib.util
+import queue
 import threading
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,7 +22,11 @@ from vllm.renderers.hf import HfRenderer, _ensure_prompt_embeds_placeholder_toke
 from vllm.renderers.inkling import InklingRenderer
 from vllm.renderers.inkling_encoding import SPECIAL_TOKEN_SPELLINGS
 from vllm.renderers.kimi_k3 import KimiK3Renderer
-from vllm.tokenizers.hf import ThreadSafeHFTokenizerMixin, get_cached_tokenizer
+from vllm.tokenizers.hf import (
+    ThreadSafeHFTokenizerMixin,
+    get_cached_tokenizer,
+    maybe_make_thread_pool,
+)
 
 RENDERERS = [
     HfRenderer,
@@ -135,6 +140,18 @@ def test_concurrent_truncation_is_per_request(renderer_cls, interleaved_truncati
     assert all(event.is_set() for event in interleaved_truncation)
     assert len(short_out["prompt_token_ids"]) == SHORT
     assert len(long_out["prompt_token_ids"]) == LONG
+
+
+def test_borrowed_tokenizer_returned_after_error():
+    pooled = maybe_make_thread_pool(_tokenizer(), copies=1)
+    assert isinstance(pooled, ThreadSafeHFTokenizerMixin)
+    with (
+        pytest.raises(queue.Empty, match="consumer"),
+        pooled.borrow_tokenizer() as first,
+    ):
+        raise queue.Empty("consumer")
+    with pooled.borrow_tokenizer() as second:
+        assert second is first
 
 
 @pytest.mark.parametrize("renderer_cls", RENDERERS)
