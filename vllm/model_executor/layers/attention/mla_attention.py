@@ -3079,7 +3079,10 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 - query_start_loc_cpu[reqs_start:num_reqs]
             )
             context_lens_cpu = torch.empty(
-                num_prefills, dtype=seq_lens_cpu.dtype, pin_memory=PIN_MEMORY
+                num_prefills,
+                dtype=seq_lens_cpu.dtype,
+                device="cpu",
+                pin_memory=PIN_MEMORY,
             )
             torch.subtract(
                 seq_lens_cpu[reqs_start:num_reqs],
