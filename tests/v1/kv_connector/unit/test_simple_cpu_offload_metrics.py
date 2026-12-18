@@ -29,6 +29,8 @@ from vllm.v1.simple_kv_offload.manager import (
     TransferMeta,
 )
 from vllm.v1.simple_kv_offload.metrics import (
+    BLOCK_AGE_BUCKETS,
+    BLOCK_TTFD_BUCKETS,
     INFO_LABELS,
     OUTCOME_TO_FIELD,
     MetricName,
@@ -42,6 +44,13 @@ LOAD_BLOCKS = MetricName.LOAD_BLOCKS
 USED_BLOCKS = MetricName.USED_BLOCKS
 PENDING_STORE_BLOCKS = MetricName.PENDING_STORE_BLOCKS
 INFO = MetricName.INFO
+RESIDENT_BLOCKS = MetricName.RESIDENT_BLOCKS
+USABLE_BLOCKS = MetricName.USABLE_BLOCKS
+RESIDENT_PERC = MetricName.RESIDENT_PERC
+BLOCK_LIFETIME = MetricName.BLOCK_LIFETIME
+BLOCK_IDLE_BEFORE_EVICT = MetricName.BLOCK_IDLE_BEFORE_EVICT
+BLOCK_TIME_TO_FIRST_DEMAND = MetricName.BLOCK_TIME_TO_FIRST_DEMAND
+BLOCK_EVICTIONS = MetricName.BLOCK_EVICTIONS
 
 
 class _FakeMetric:
@@ -168,6 +177,30 @@ def test_stats_reduce_and_reset() -> None:
     assert stats.is_empty()
 
 
+def test_stats_histogram_aggregate_and_reduce() -> None:
+    left = SimpleCPUOffloadStats()
+    left.observe_histogram(BLOCK_LIFETIME, 1.5)
+    left.observe_histogram(BLOCK_LIFETIME, 2.5)
+    left.increase_counter(BLOCK_EVICTIONS, 1, ("false",))
+
+    right = SimpleCPUOffloadStats()
+    right.observe_histogram(BLOCK_LIFETIME, 4.0)
+    right.increase_counter(BLOCK_EVICTIONS, 2, ("true",))
+    right.set_gauge(RESIDENT_PERC, 0.5)
+
+    left.aggregate(right)
+    assert _values(left, BLOCK_LIFETIME) == {(): [1.5, 2.5, 4.0]}
+    assert _values(left, BLOCK_EVICTIONS) == {("false",): 1, ("true",): 2}
+    assert _values(left, RESIDENT_PERC) == {(): 0.5}
+
+    reduced = left.reduce()
+    assert reduced[f"{BLOCK_LIFETIME}_count"] == 3
+    assert reduced[f"{BLOCK_LIFETIME}_sum"] == 8.0
+    assert reduced[f"{BLOCK_EVICTIONS}:{('false',)}"] == 1
+    assert reduced[f"{BLOCK_EVICTIONS}:{('true',)}"] == 2
+    assert reduced[RESIDENT_PERC] == 0.5
+
+
 def test_outcome_labels_match_boundary_store_stats_fields() -> None:
     """Every outcome label maps 1:1 to a BoundaryStoreStats counter field."""
     boundary_fields = {
@@ -185,22 +218,24 @@ def test_outcome_labels_match_boundary_store_stats_fields() -> None:
 def test_prom_metrics_registers_tier1_metrics() -> None:
     prom = _make_prom_metrics()
     defs = prom._defs
-    assert set(defs) == {
+    expected_names = {
         SAVE_OUTCOMES,
         LOAD_BLOCKS,
         USED_BLOCKS,
         PENDING_STORE_BLOCKS,
         INFO,
+        RESIDENT_BLOCKS,
+        USABLE_BLOCKS,
+        RESIDENT_PERC,
+        BLOCK_LIFETIME,
+        BLOCK_IDLE_BEFORE_EVICT,
+        BLOCK_TIME_TO_FIRST_DEMAND,
+        BLOCK_EVICTIONS,
     }
+    assert set(defs) == expected_names
     # The prom class registers literal names (required by the docs
     # generator); they must stay in sync with the emission-side constants.
-    assert {m.kwargs["name"] for m in defs.values()} == {
-        SAVE_OUTCOMES,
-        LOAD_BLOCKS,
-        USED_BLOCKS,
-        PENDING_STORE_BLOCKS,
-        INFO,
-    }
+    assert {m.kwargs["name"] for m in defs.values()} == expected_names
     for metric in defs.values():
         assert metric.kwargs["documentation"]
         assert metric.kwargs["labelnames"][:2] == ["model_name", "engine"]
@@ -217,10 +252,27 @@ def test_prom_metrics_registers_tier1_metrics() -> None:
         *INFO_LABELS,
     ]
     assert defs[USED_BLOCKS].kwargs["labelnames"] == ["model_name", "engine"]
+    assert defs[BLOCK_EVICTIONS].kwargs["labelnames"] == [
+        "model_name",
+        "engine",
+        "ever_used",
+    ]
+    assert defs[BLOCK_LIFETIME].kwargs["buckets"] == list(BLOCK_AGE_BUCKETS)
+    assert defs[BLOCK_IDLE_BEFORE_EVICT].kwargs["buckets"] == list(BLOCK_AGE_BUCKETS)
+    assert defs[BLOCK_TIME_TO_FIRST_DEMAND].kwargs["buckets"] == list(
+        BLOCK_TTFD_BUCKETS
+    )
 
     # mostrecent: multiprocess scrapes expose one series per label set, not
     # one pid-tagged series per writer process.
-    for gauge in (USED_BLOCKS, PENDING_STORE_BLOCKS, INFO):
+    for gauge in (
+        USED_BLOCKS,
+        PENDING_STORE_BLOCKS,
+        INFO,
+        RESIDENT_BLOCKS,
+        USABLE_BLOCKS,
+        RESIDENT_PERC,
+    ):
         assert defs[gauge].kwargs["multiprocess_mode"] == "mostrecent"
 
 
@@ -234,6 +286,13 @@ def test_prom_metrics_observe_routes_each_series() -> None:
                 USED_BLOCKS: _MetricType.GAUGE,
                 PENDING_STORE_BLOCKS: _MetricType.GAUGE,
                 INFO: _MetricType.GAUGE,
+                RESIDENT_BLOCKS: _MetricType.GAUGE,
+                USABLE_BLOCKS: _MetricType.GAUGE,
+                RESIDENT_PERC: _MetricType.GAUGE,
+                BLOCK_LIFETIME: _MetricType.HISTOGRAM,
+                BLOCK_IDLE_BEFORE_EVICT: _MetricType.HISTOGRAM,
+                BLOCK_TIME_TO_FIRST_DEMAND: _MetricType.HISTOGRAM,
+                BLOCK_EVICTIONS: _MetricType.COUNTER,
             },
             data={
                 SAVE_OUTCOMES: {("stored",): 3},
@@ -241,6 +300,13 @@ def test_prom_metrics_observe_routes_each_series() -> None:
                 USED_BLOCKS: {(): 5},
                 PENDING_STORE_BLOCKS: {(): 1},
                 INFO: {("cpu", "false", "false", "64"): 1},
+                RESIDENT_BLOCKS: {(): 4},
+                USABLE_BLOCKS: {(): 63},
+                RESIDENT_PERC: {(): 4 / 63},
+                BLOCK_LIFETIME: {(): [30.0, 45.0]},
+                BLOCK_IDLE_BEFORE_EVICT: {(): [20.0]},
+                BLOCK_TIME_TO_FIRST_DEMAND: {(): [10.0]},
+                BLOCK_EVICTIONS: {("true",): 1, ("false",): 2},
             },
         )
     )
@@ -250,6 +316,19 @@ def test_prom_metrics_observe_routes_each_series() -> None:
     assert prom._metrics[(0, USED_BLOCKS, ())].set_values == [5]
     assert prom._metrics[(0, PENDING_STORE_BLOCKS, ())].set_values == [1]
     assert prom._metrics[(0, INFO, ("cpu", "false", "false", "64"))].set_values == [1]
+    assert prom._metrics[(0, RESIDENT_BLOCKS, ())].set_values == [4]
+    assert prom._metrics[(0, USABLE_BLOCKS, ())].set_values == [63]
+    assert prom._metrics[(0, RESIDENT_PERC, ())].set_values == [4 / 63]
+    assert prom._metrics[(0, BLOCK_LIFETIME, ())].observed == [30.0, 45.0]
+    assert prom._metrics[(0, BLOCK_IDLE_BEFORE_EVICT, ())].observed == [20.0]
+    assert prom._metrics[(0, BLOCK_TIME_TO_FIRST_DEMAND, ())].observed == [10.0]
+    assert prom._metrics[(0, BLOCK_EVICTIONS, ("true",))].increments == [1]
+    assert prom._metrics[(0, BLOCK_EVICTIONS, ("false",))].increments == [2]
+    assert prom._metrics[(0, BLOCK_EVICTIONS, ("true",))].labelvalues == (
+        "model",
+        "0",
+        "true",
+    )
     assert prom._metrics[(0, SAVE_OUTCOMES, ("stored",))].labelvalues == (
         "model",
         "0",
