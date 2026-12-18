@@ -76,6 +76,9 @@ The Transcriptions API supports uploading audio files in various formats includi
 - `language`: The language code (e.g., "en", "zh") (optional; required by
   `nvidia/canary-1b-v2`, which cannot detect the language)
 - `prompt`: Optional text to guide the transcription style (optional)
+- `transcript_mode`: The transcript style, for models that support it (optional):
+  `verbatim` keeps disfluencies such as fillers and repetitions, `clean` removes
+  them. Cohere ASR v2 checkpoints support it, with `verbatim` as the default.
 - `response_format`: Format of the response ("json", "text", "verbose_json", or
   "diarized_json") (optional)
 - `temperature`: Sampling temperature between 0 and 1 (optional)
@@ -239,13 +242,15 @@ Audio must be sent as base64-encoded PCM16 audio at 16kHz sample rate, mono chan
 9. Optionally, client sends input_audio_buffer.commit with final=True
     to signal audio input is finished. Useful when streaming audio files
 
+After the server receives SIGINT or SIGTERM, it accepts each new connection and closes it at once with WebSocket close code 1001 (Going Away) and reason `Server shutting down`, without sending `session.created`. Sessions opened before the signal stay connected, but the engine aborts requests that reach it after its shutdown begins.
+
 ### Client → Server Events
 
 | Event | Description |
 | ----- | ----------- |
 | `input_audio_buffer.append` | Send base64-encoded audio chunk: `{"type": "input_audio_buffer.append", "audio": "<base64>"}` |
 | `input_audio_buffer.commit` | Trigger transcription processing or end: `{"type": "input_audio_buffer.commit", "final": bool}` |
-| `session.update` | Configure session: `{"type": "session.update", "model": "model-name"}` |
+| `session.update` | Configure session: `{"type": "session.update", "model": "model-name", "language": "en", "prompt": "..."}`. `language` and `prompt` are optional and work as in the Transcriptions API for Qwen3-ASR; Voxtral Realtime accepts them but does not use them. Each `session.update` replaces both, and they apply from the next `input_audio_buffer.commit`. |
 
 ### Server → Client Events
 

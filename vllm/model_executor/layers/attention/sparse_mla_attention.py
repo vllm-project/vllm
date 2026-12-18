@@ -65,6 +65,7 @@ from vllm.v1.hisparse.runtime import (
     hisparse_staging_block_capacity,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.worker.ubatching import dbo_current_ubatch_context
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -606,6 +607,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                         seq_lens_cpu[num_decodes : num_decodes + num_prefills],
                         self.kv_cache_spec.block_size,
                     ),
+                    first_request=num_decodes,
                 )
                 if chunked_context is not None:
                     block_table = staging_plan.block_table
@@ -901,6 +903,8 @@ class SharedTopkIndicesBuffer:
 
     _indexer: object | None = None
     _topk_indices_buffer: torch.Tensor | None = None
+    # Under DBO, resolve to the calling microbatch's rows of the buffer.
+    _ubatch_topk_rows: bool = False
 
     def init_topk_indices_buffer(
         self,
@@ -913,8 +917,13 @@ class SharedTopkIndicesBuffer:
     @property
     def topk_indices_buffer(self) -> torch.Tensor | None:
         if self._indexer is not None:
-            return self._indexer.topk_indices_buffer  # type: ignore[attr-defined]
-        return self._topk_indices_buffer
+            buffer = self._indexer.topk_indices_buffer  # type: ignore[attr-defined]
+        else:
+            buffer = self._topk_indices_buffer
+        ubatch = dbo_current_ubatch_context() if self._ubatch_topk_rows else None
+        if buffer is None or ubatch is None:
+            return buffer
+        return buffer[ubatch.token_offset :]
 
     @topk_indices_buffer.setter
     def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
@@ -980,6 +989,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         if index_group_builder is None and self.topk_indices_buffer is not None:
             index_group_builder = SparseMLAIndexGroupBuilder(self.topk_indices_buffer)
         if index_group_builder is not None:
+            self._ubatch_topk_rows = index_group_builder.ubatch_rows
             vllm_config = get_current_vllm_config()
             self.index_group, self.index_group_index = (
                 index_group_builder.register_layer(
@@ -1026,7 +1036,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         self.use_shardq = (
             self.supports_shardq
             and vllm_config.attention_config.sparse_mla_shard_q
-            and vllm_config.attention_config.hisparse_config is None
             and parallel_config.tensor_parallel_size > 1
             and (
                 dcp_size == 1
@@ -1103,18 +1112,12 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     NUM_TOPK_TOKENS=topk.shape[1],
                     return_valid_counts=True,
                 )
-            # A mixed ShardQ step's decode tokens take the index group's
-            # conversion, so its token-sharded ones convert here.
-            elif (
-                topk_start
-                or attn_metadata.kv_gathered
-                or (
-                    self.group_conversion_decode_only
-                    and not (
-                        index_group is not None
-                        and index_group.num_layers > 1
-                        and num_decode_tokens >= num_tokens
-                    )
+            elif attn_metadata.kv_gathered or (
+                self.group_conversion_decode_only
+                and not (
+                    index_group is not None
+                    and index_group.num_layers > 1
+                    and num_decode_tokens >= num_tokens
                 )
             ):
                 physical_topk, valid_counts = triton_convert_req_index_to_global_index(
@@ -1150,7 +1153,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         )
         if (
             num_decode_tokens >= num_tokens
-            or index_group.cache(layer_index).all_context_pages_resident
+            or index_group.cache(layer_index).all_context_pages_on_device
         ):
             physical_topk, valid_counts = index_group.convert_logical_to_physical_topk(
                 layer_index,

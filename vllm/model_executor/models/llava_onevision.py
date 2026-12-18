@@ -7,8 +7,6 @@ from typing import Annotated, Literal, Protocol, TypeAlias, TypedDict
 
 import torch
 import torch.nn as nn
-import transformers
-from packaging.version import Version
 from transformers import BatchFeature, LlavaOnevisionConfig, LlavaOnevisionProcessor
 from transformers.image_processing_utils import get_size_dict
 from transformers.image_transforms import get_size_with_aspect_ratio
@@ -62,10 +60,6 @@ from .utils import (
 
 # For profile run
 _MAX_FRAMES_PER_VIDEO = 16
-
-# Before 5.18, Transformers sampled an explicit frame count with a float-step
-# `arange`, which can return one more index than requested.
-_FLOAT_STEP_FRAME_SAMPLING = Version(transformers.__version__) < Version("5.18.0.dev0")
 
 
 class LlavaOnevisionVideoPixelInputs(TensorSchema):
@@ -133,6 +127,7 @@ LlavaOnevisionImageInputs: TypeAlias = (
 
 class LlavaOnevisionLikeConfig(LlavaNextLikeConfig, Protocol):
     video_token_index: int
+    vision_aspect_ratio: str
 
 
 class LlavaOnevisionInputsByModality(TypedDict, total=False):
@@ -185,12 +180,17 @@ class LlavaOnevisionProcessingInfo(LlavaNextProcessingInfo):
         unpadded_features = current_height * current_width
         newline_features = current_height
 
-        ratio = math.sqrt(current_height * current_width / (9 * npatches**2))
-        if ratio > 1.1:
-            height_factor = int(current_height // ratio)
-            width_factor = int(current_width // ratio)
-            unpadded_features = height_factor * width_factor
-            newline_features = height_factor
+        vision_aspect_ratio = self.get_hf_config().vision_aspect_ratio
+        if vision_aspect_ratio.startswith("anyres_max_"):
+            max_num_patches = int(vision_aspect_ratio.removeprefix("anyres_max_"))
+            ratio = math.sqrt(
+                current_height * current_width / (max_num_patches * npatches**2)
+            )
+            if ratio > 1.1:
+                height_factor = int(current_height // ratio)
+                width_factor = int(current_width // ratio)
+                unpadded_features = height_factor * width_factor
+                newline_features = height_factor
 
         return (unpadded_features, newline_features)
 
@@ -443,11 +443,6 @@ class LlavaOnevisionMultiModalProcessor(
                     if None not in (fps, metadata.fps) and num_frames is None:
                         num_frames = max(1, int(frame_count / metadata.fps * fps))
                     if num_frames is not None:
-                        if _FLOAT_STEP_FRAME_SAMPLING and 0 < num_frames <= frame_count:
-                            # Length of `torch.arange(0, total, total / num_frames)`.
-                            num_frames = math.ceil(
-                                frame_count / (frame_count / num_frames)
-                            )
                         frame_count = min(num_frames, frame_count)
                 except (ArithmeticError, AttributeError, IndexError, TypeError) as exc:
                     raise ValueError("Invalid video sampling settings.") from exc
@@ -720,7 +715,6 @@ class LlavaOnevisionForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         patch_embeddings: torch.Tensor,
         *,
         image_newline=None,
-        vision_aspect_ratio="anyres_max_9",
         strategy: str,
     ) -> torch.Tensor:
         if strategy == "flat":
@@ -767,20 +761,22 @@ class LlavaOnevisionForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     other_patch_embeds = unpad_image(
                         other_patch_embeds, (orig_height, orig_width)
                     )
-                    max_num_patches = int(
-                        vision_aspect_ratio.removeprefix("anyres_max_")
-                    )
-                    channels, curr_height, curr_width = other_patch_embeds.shape
-                    ratio = math.sqrt(
-                        curr_height * curr_width / (max_num_patches * height**2)
-                    )
-                    if ratio > 1.1:
-                        other_patch_embeds = other_patch_embeds[None]
-                        other_patch_embeds = nn.functional.interpolate(
-                            other_patch_embeds,
-                            [int(curr_height // ratio), int(curr_width // ratio)],
-                            mode="bilinear",
-                        )[0]
+                    vision_aspect_ratio = self.config.vision_aspect_ratio
+                    if vision_aspect_ratio.startswith("anyres_max_"):
+                        max_num_patches = int(
+                            vision_aspect_ratio.removeprefix("anyres_max_")
+                        )
+                        channels, curr_height, curr_width = other_patch_embeds.shape
+                        ratio = math.sqrt(
+                            curr_height * curr_width / (max_num_patches * height**2)
+                        )
+                        if ratio > 1.1:
+                            other_patch_embeds = other_patch_embeds[None]
+                            other_patch_embeds = nn.functional.interpolate(
+                                other_patch_embeds,
+                                [int(curr_height // ratio), int(curr_width // ratio)],
+                                mode="bilinear",
+                            )[0]
                     if image_newline is not None:
                         other_patch_embeds = torch.cat(
                             (
