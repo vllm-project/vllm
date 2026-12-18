@@ -13,7 +13,7 @@ use vllm_chat::{
     ChatLlm, ChatMessage, ChatRenderer, ChatRequest, ChatRequestProcessor, ChatRole,
     ChatTextBackend, ChatTool, ChatToolChoice, DefaultChatOutputProcessor, DynChatOutputProcessor,
     DynChatRenderer, FinishReason, GenerationPromptMode, ModelRegistry,
-    NewChatOutputProcessorOptions, ParserSelection, RenderedPrompt, ResolvedParsers,
+    NewChatOutputProcessorOptions, OperatorRole, ParserSelection, RenderedPrompt, ResolvedParsers,
     ResolvedToolContext, SamplingParams, register_builtin_models,
 };
 use vllm_engine_core_client::protocol::logprobs::{
@@ -1569,7 +1569,11 @@ async fn processor_excludes_request_tools_for_tool_choice_none_when_configured()
         let mut request = sample_request("exclude-tools");
         request.messages.insert(
             0,
-            ChatMessage::developer("Dynamic tools.", Some(vec![tool("lookup")])),
+            ChatMessage::tool_declaration_with_text(
+                vec![tool("lookup")],
+                OperatorRole::Developer,
+                "Dynamic tools.",
+            ),
         );
         request.tool_context = ResolvedToolContext::new(
             &request.messages,

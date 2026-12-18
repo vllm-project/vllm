@@ -470,7 +470,7 @@ fn convert_input(
                             strip_system_billing_headers(&mut content);
                             ChatMessage::system(content)
                         }
-                        ResponseInputRole::Developer => ChatMessage::developer(content, None),
+                        ResponseInputRole::Developer => ChatMessage::developer(content),
                         _ => ChatMessage::user(content),
                     });
                 }

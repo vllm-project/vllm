@@ -24,7 +24,7 @@ use super::{
     TemplateContent, TemplateContentPart, TemplateMessage, TemplateTool, TemplateToolCall,
     TemplateToolDefinition, TemplateToolFunction,
 };
-use crate::request::{ChatContent, ChatContentPart, ChatMessage};
+use crate::request::{ChatContent, ChatContentPart, ChatMessage, OperatorRole, OperatorText};
 
 /// Chat template content format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -272,15 +272,23 @@ impl ContentCapabilities {
                 Some(renders_media) => renders_media,
                 None => self.typed_user,
             },
-            ChatMessage::System { content } => {
-                self.typed_system && self.renders_media(content) != Some(false)
-            }
+            ChatMessage::System { content }
+            | ChatMessage::ToolDeclaration {
+                text:
+                    Some(OperatorText {
+                        role: OperatorRole::System,
+                        content,
+                    }),
+                ..
+            } => self.typed_system && self.renders_media(content) != Some(false),
             ChatMessage::Assistant { .. } => self.typed_assistant,
             ChatMessage::ToolResponse { content, .. } => {
                 self.typed_tool && self.renders_media(content) != Some(false)
             }
             // Not probed: how the template handles these roles is unknown.
-            ChatMessage::Developer { .. } | ChatMessage::Custom { .. } => false,
+            ChatMessage::Developer { .. }
+            | ChatMessage::ToolDeclaration { .. }
+            | ChatMessage::Custom { .. } => false,
         }
     }
 
@@ -617,10 +625,7 @@ mod tests {
                     ChatMessage::tool_response(vec![image()], "call00000"),
                 ],
             ),
-            (
-                "developer_user",
-                vec![ChatMessage::developer("d", None), user()],
-            ),
+            ("developer_user", vec![ChatMessage::developer("d"), user()]),
         ];
 
         let header = capabilities.iter().map(|(name, _)| format!(" {name:11}"));
@@ -717,7 +722,7 @@ mod tests {
             (
                 "parts_only_unprobed_role",
                 PARTS_ONLY,
-                vec![ChatMessage::developer("d", None), ChatMessage::user("u")],
+                vec![ChatMessage::developer("d"), ChatMessage::user("u")],
             ),
             // Qwen3-ASR: text is dropped, audio becomes audio tokens.
             (

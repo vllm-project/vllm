@@ -7,7 +7,7 @@ use itertools::Itertools as _;
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart,
     ChatMessage as VllmChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice,
-    GenerationPromptMode, ResolvedToolContext, SamplingParams,
+    GenerationPromptMode, OperatorRole, ResolvedToolContext, SamplingParams,
 };
 use vllm_text::BeamSearchParams;
 
@@ -360,10 +360,17 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
             content,
             tools,
             name: _,
-        } => Ok(VllmChatMessage::developer(
-            convert_content(content)?,
-            convert_message_tools(tools)?,
-        )),
+        } => {
+            let content = convert_content(content)?;
+            Ok(match convert_message_tools(tools)? {
+                Some(tools) => VllmChatMessage::tool_declaration_with_text(
+                    tools,
+                    OperatorRole::Developer,
+                    content,
+                ),
+                None => VllmChatMessage::developer(content),
+            })
+        }
         ChatMessage::Custom { role, content } => {
             Ok(VllmChatMessage::custom(role, convert_content(content)?))
         }
@@ -526,7 +533,7 @@ mod tests {
     use vllm_chat::{
         AllowedToolsMode, AssistantContentBlock, AssistantToolCall, ChatContentPart,
         ChatMessage as VllmChatMessage, ChatRenderer, ChatTool as VllmChatTool, ChatToolChoice,
-        GenerationPromptMode, InputAudioFormat, KimiK3ChatRenderer, KimiK3Variant,
+        GenerationPromptMode, InputAudioFormat, KimiK3ChatRenderer, KimiK3Variant, OperatorRole,
         SamplingParams as VllmSamplingParams,
     };
     use vllm_text::{
@@ -1292,9 +1299,8 @@ mod tests {
 
         assert_eq!(
             prepared.chat_request.messages,
-            vec![VllmChatMessage::developer(
-                "hello",
-                Some(vec![VllmChatTool {
+            vec![VllmChatMessage::tool_declaration_with_text(
+                vec![VllmChatTool {
                     name: "get_weather".to_string(),
                     description: Some("Get weather".to_string()),
                     parameters: json!({
@@ -1303,7 +1309,9 @@ mod tests {
                     }),
                     strict: Some(true),
                     defer_loading: None,
-                }]),
+                }],
+                OperatorRole::Developer,
+                "hello"
             )]
         );
     }
@@ -1416,10 +1424,9 @@ mod tests {
 
         assert_eq!(
             prepared.chat_request.messages,
-            vec![VllmChatMessage::developer(
-                vec![ChatContentPart::image_url("https://example.com/image.png")],
-                None,
-            )]
+            vec![VllmChatMessage::developer(vec![
+                ChatContentPart::image_url("https://example.com/image.png")
+            ])]
         );
     }
 
