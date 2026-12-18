@@ -571,7 +571,7 @@ def test_hybrid_victim_with_children_drops_only_its_state():
     _run(scheduler, _request(prompt))
     n1, n2 = sorted(cache.nodes.values(), key=lambda n: n.position)
     assert (n1.position, n2.position, n2.parent) == (32, 64, n1)
-    assert list(cache.lru) == [n1, n2]
+    assert list(cache.eviction.lru) == [n1, n2]
     assert n1.state is not None
     (state,) = n1.state
 
@@ -702,7 +702,15 @@ def test_hybrid_state_is_ranked_by_its_own_uses():
     (s,) = (n for n in cache.nodes.values() if n.parent is None)
     assert s.position == 32 and len(s.children) == 3
     labels[s] = "s"
-    assert [labels[n] for n in cache.lru] == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
+    assert [labels[n] for n in cache.eviction.lru] == [
+        "s",
+        "a1",
+        "a2",
+        "b1",
+        "b2",
+        "c1",
+        "c2",
+    ]
     order = _eviction_order(scheduler, labels)
     assert order == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
 
@@ -756,7 +764,7 @@ def test_superseded_turn_goes_first(layout: str):
             node = _turn(scheduler, list(range(base, base + end)))
             labels[node] = f"{name}{turn + 1}"
     if layout != "mamba":
-        assert not cache.deprioritized and not cache.tips
+        assert not cache.eviction.deprioritized and not cache.tips
     order = _eviction_order(scheduler, labels)
     assert (
         order
@@ -780,7 +788,7 @@ def test_fork_point_is_not_deprioritized():
     labels[_turn(scheduler, x[:53])] = "x2"
     labels[_turn(scheduler, a + [2] * 21)] = "y2"
     labels[_turn(scheduler, x)] = "x3"
-    assert not cache.deprioritized
+    assert not cache.eviction.deprioritized
     assert _eviction_order(scheduler, labels) == ["b", "a1", "y2", "x2", "x3"]
 
 
@@ -806,7 +814,7 @@ def test_unfinished_turn_supersedes_nothing(preempted: bool):
     else:
         scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     check_cache(cache)
-    assert cache.tips == tips and not cache.deprioritized
+    assert cache.tips == tips and not cache.eviction.deprioritized
     _drain(scheduler)
 
 
@@ -1167,10 +1175,10 @@ def test_a_lookup_that_composes_a_window_hit_keeps_the_eviction_order():
     _run(scheduler, _request(prompt))
     _run(scheduler, _request(prompt[:40]))
     cache = _cache(scheduler)
-    before = list(cache.lru)
+    before = list(cache.eviction.lru)
     assert _hit(scheduler, prompt[:48] + [1]) == 48
     (composed,) = (n for n in cache.nodes.values() if n.position == 48)
-    assert list(cache.lru) == [composed, *before]
+    assert list(cache.eviction.lru) == [composed, *before]
     check_cache(cache)
 
 
@@ -1292,7 +1300,7 @@ def test_pinned_tip_states_go_last():
     assert tip.position == 32 and tip.state is not None
     # The hit's states are retired: idle, still cached, held by the tip.
     assert all(b.ref_cnt == 0 and b.cache_ref_cnt == 1 for b in tip.state)
-    (other,) = cache.lru
+    (other,) = cache.eviction.lru
 
     held = _pop_uncached(scheduler)
     held += pool.get_new_blocks(1)
@@ -1300,7 +1308,7 @@ def test_pinned_tip_states_go_last():
     assert not other.alive and tip.state is not None
 
     held += _pop_uncached(scheduler)
-    assert not cache.lru
+    assert not cache.eviction.lru
     # Invalidating the first state drops the tip's state, both blocks.
     num_free = pool.get_num_free_blocks()
     held += pool.get_new_blocks(2)
@@ -1344,11 +1352,15 @@ def test_shared_window_blocks_are_reclaimed():
     _run(scheduler, _request(prompt))
     _run(scheduler, _request(prompt[:96] + list(range(500, 533))))
     n96, n112, n128 = sorted(cache.nodes.values(), key=lambda n: n.position)
-    assert list(cache.lru) == [n96, n112, n128]
-    readers = [b for n in cache.lru for b in n.blocks[0]]
-    readers += [b for n in cache.lru for b in n.state or () if b.cache_ref_cnt == 1]
+    assert list(cache.eviction.lru) == [n96, n112, n128]
+    readers = [b for n in cache.eviction.lru for b in n.blocks[0]]
+    readers += [
+        b for n in cache.eviction.lru for b in n.state or () if b.cache_ref_cnt == 1
+    ]
     pool.touch(readers)
-    shared = {b.block_id for n in cache.lru for b in n.state or () if not b.ref_cnt}
+    shared = {
+        b.block_id for n in cache.eviction.lru for b in n.state or () if not b.ref_cnt
+    }
     assert shared and all(pool.blocks[i].cache_ref_cnt > 1 for i in shared)
 
     held = _pop_uncached(scheduler)
@@ -1994,7 +2006,7 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
     check_cache(cache)
     _drain(scheduler)
     assert scheduler.reset_prefix_cache()
-    assert not cache.nodes and not cache.lru
+    assert not cache.nodes and not cache.eviction.lru
     assert not any(
         b.cache_ref_cnt for b in scheduler.kv_cache_manager.block_pool.blocks
     )
@@ -2324,12 +2336,12 @@ def test_async_load_extends_the_local_hit(hybrid: bool, mode: str):
         cache = _cache(scheduler)
         hit = cache.nodes[request.block_hashes[1]]
         assert _hit(scheduler, tokens) == 32
-        assert hit.pins == 0 and hit in cache.lru
+        assert hit.pins == 0 and hit in cache.eviction.lru
         assert all(b.ref_cnt == 0 for b in hit.all_blocks())
     _start_load(scheduler, request, 32)
     if mode == "snapshot":
         assert cache.reqs[request.request_id].tip is hit
-        assert hit.pins == 1 and hit not in cache.lru
+        assert hit.pins == 1 and hit not in cache.eviction.lru
     # All but one free block: the pinned hit (and its retired state, handed
     # out last) survives.
     held = pool.get_new_blocks(pool.get_num_free_blocks() - 1)

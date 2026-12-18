@@ -65,12 +65,10 @@ class EvictionSource(Protocol):
         """`copy` takes over `block`'s keys and holds."""
         ...
 
-    def kept_keys(self, block: KVCacheBlock) -> Mapping[BlockHashWithGroupId, int]:
-        """The keys of a released `block` that holders still need."""
-        ...
-
-    def rekey_kept_keys(self, block: KVCacheBlock) -> set[BlockHashWithGroupId]:
-        """The keys a held `block` keeps when it grows a longer key."""
+    def kept_keys(
+        self, block: KVCacheBlock, *, rekey: bool = False
+    ) -> Mapping[BlockHashWithGroupId, int]:
+        """Keys still needed after release or after extending the block."""
         ...
 
     def clear(self) -> None:
@@ -729,13 +727,13 @@ class BlockPool:
         """`_remove_cached_block_hashes` for a block the eviction source
         holds, which then repairs or drops its holders. Re-keyed to a longer
         prefix (`rekey`), the block may keep the keys its holders resume from
-        (`rekey_kept_keys`); then no holder loses one and the source is not
+        (`kept_keys`); then no holder loses one and the source is not
         called, so a key the source itself adds (`cache_partial_block`) never
         calls back into it."""
         source = self.eviction_source
         assert source is not None and block.block_hash is not None
         primary = block.block_hash
-        keep = source.rekey_kept_keys(block) if rekey else set()
+        keep = set(source.kept_keys(block, rekey=True)) if rekey else set()
         keys = [primary, *self.cached_block_hashes_by_block.pop(block.block_id, ())]
         removed = [
             key
