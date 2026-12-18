@@ -729,7 +729,9 @@ class DeepseekV41ModelState(DefaultModelState):
             # Capture reuses the runtime path on a dummy batch, so the graph reads
             # the buffers a real step fills.
             num_reqs = min(desc.num_tokens, input_buffers.max_num_reqs)
-            dummy_batch = InputBatch.make_dummy(num_reqs, desc.num_tokens, input_buffers)
+            dummy_batch = InputBatch.make_dummy(
+                num_reqs, desc.num_tokens, input_buffers
+            )
             if pcp_manager is not None:
                 dummy_batch = replace(dummy_batch, pcp=PCPBatchMetadata())
             self._prepare_replay_batch(
