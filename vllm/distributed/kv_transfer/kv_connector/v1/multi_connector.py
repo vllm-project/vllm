@@ -35,9 +35,12 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     FullAttentionManager,
+    MambaManager,
     SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import prefix_lookup_groups
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -275,6 +278,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
+        if self._range_load and (
+            sum(
+                issubclass(lookup.manager_cls, FullAttentionManager)
+                for lookup in prefix_lookup_groups(
+                    self._kv_cache_config.kv_cache_groups
+                )
+            )
+            > 1
+        ):
+            # Every load range starts at the one local hit that core reports
+            # for all full-attention groups.
+            return False
         return bool(self._connectors) and all(
             c.supports_divergent_local_hybrid_hits for c in self._connectors
         )
@@ -308,6 +323,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         parent: "KVTransferConfig", child: dict[str, Any]
     ) -> "KVTransferConfig":
         cfg: dict[str, Any] = {"engine_id": parent.engine_id, **child}
+        if parent.kv_connector_extra_config.get("load_policy") == "range_aware":
+            # Another child's range may complete this child's prefix hit,
+            # including the windows at its end.
+            cfg["kv_connector_extra_config"] = {
+                **child.get("kv_connector_extra_config", {}),
+                "range_aware_load": True,
+            }
         return KVTransferConfig(**cfg)
 
     @classmethod
@@ -684,8 +706,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             if issubclass(g.manager_cls, FullAttentionManager)
         }
         windows = set(range(len(groups))) - full
-        if any(
-            not issubclass(groups[i].manager_cls, SlidingWindowManager) for i in windows
+        # Like a window, a Mamba state or a ring buffer is restored whole at the
+        # end of the prefix, so it needs a full-attention range to end.
+        states = {
+            i
+            for i in windows
+            if issubclass(groups[i].manager_cls, (MambaManager, CircularBufferManager))
+        }
+        if (states and not full) or any(
+            not issubclass(groups[i].manager_cls, SlidingWindowManager)
+            for i in windows - states
         ):
             return None
         if any(
@@ -751,7 +781,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 if group_id in windows
                 or not issubclass(
                     self._kv_cache_config.kv_cache_groups[group_id].manager_cls,
-                    SlidingWindowManager,
+                    (SlidingWindowManager, MambaManager, CircularBufferManager),
                 )
             )
         return RequestLoadPlan(
@@ -876,18 +906,29 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         matches: list[tuple[int, bool]],
         num_computed_tokens: int,
     ) -> tuple[int, bool]:
-        """Fall back to the connector with the longest complete prefix."""
-        chosen = max(range(len(matches)), key=lambda i: matches[i][0])
-        toks, load_async = matches[chosen]
-        if toks > 0:
-            self._load_plans[request.request_id] = self._single_load_plan(
-                request,
-                chosen,
-                num_computed_tokens,
-                num_computed_tokens + toks,
-                tuple(is_async for _, is_async in matches),
+        """Fall back to the connector with the longest complete prefix,
+        preferring loads that restore every prefix-cacheable group."""
+        hits = [i for i, (toks, _) in enumerate(matches) if toks > 0]
+        if not hits:
+            return 0, False
+        required = set(self._kv_cache_config.prefix_cacheable_group_ids)
+        complete = [
+            i
+            for i in hits
+            if required.issubset(
+                self._connectors[i].get_loaded_kv_cache_group_ids(request)
             )
-        return (toks, load_async) if toks > 0 else (0, False)
+        ]
+        chosen = max(complete or hits, key=lambda i: matches[i][0])
+        toks, load_async = matches[chosen]
+        self._load_plans[request.request_id] = self._single_load_plan(
+            request,
+            chosen,
+            num_computed_tokens,
+            num_computed_tokens + toks,
+            tuple(is_async for _, is_async in matches),
+        )
+        return toks, load_async
 
     def get_external_cache_hit_sources(
         self,
