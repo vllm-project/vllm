@@ -16,13 +16,16 @@ import io
 import json
 import logging
 import math
+import os
 import random
+import stat
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
@@ -1460,14 +1463,19 @@ class TimedTrace(BenchmarkDataset):
         self.load_data()
 
     def load_data(self) -> None:
-        # check if the file is there
+        # Validate the path eagerly, but defer reading trace rows to sample()
+        # so large JSONL traces are streamed up to num_requests.
         if self.dataset_path is None:
             raise ValueError("dataset_path must be provided for loading data.")
 
-        # load and we will do transformation once we have the Tokenizer available
-        # this is jsonl data format
-        with open(self.dataset_path) as f:
-            self.data = f.readlines()
+        st = os.stat(self.dataset_path)
+        if stat.S_ISFIFO(st.st_mode):
+            if not os.access(self.dataset_path, os.R_OK):
+                raise PermissionError(f"Permission denied: '{self.dataset_path}'")
+        else:
+            with open(self.dataset_path):
+                pass
+        self.data = None
 
     def _sample_token(
         self, num_tokens: int, tokenizer: TokenizerLike, seed: int | None = None
@@ -1536,59 +1544,66 @@ class TimedTrace(BenchmarkDataset):
     ) -> list[SampleRequest]:
         samples: list[SampleRequest] = []
         assert tokenizer is not None, "Tokenizer must be provided, now is Null"
-        assert self.data is not None, "Data must be loaded before sampling"
+        if self.data is None and self.dataset_path is None:
+            raise AssertionError("Data must be loaded before sampling")
+        if num_requests <= 0:
+            return samples
 
-        for ind, entry in enumerate(self.data):
-            if len(samples) >= num_requests:
-                break
+        with ExitStack() as stack:
+            if self.data is not None:
+                lines = self.data
+            else:
+                assert self.dataset_path is not None
+                lines = stack.enter_context(open(self.dataset_path))
 
-            # now we create the SampleRequest with timing info
-            entry = json.loads(entry.strip())
-            input_length = entry.get(self.label_input_length)
-            if input_length is None:
-                raise ValueError(
-                    f"Input length field '{self.label_input_length}' "
-                    f"not found in trace entry. "
-                    f"Available fields: {list(entry.keys())}. "
-                    f"Use --label-input-length to specify the correct "
-                    f"field name."
+            for ind, entry in enumerate(islice(lines, num_requests)):
+                # now we create the SampleRequest with timing info
+                entry = json.loads(entry.strip())
+                input_length = entry.get(self.label_input_length)
+                if input_length is None:
+                    raise ValueError(
+                        f"Input length field '{self.label_input_length}' "
+                        f"not found in trace entry. "
+                        f"Available fields: {list(entry.keys())}. "
+                        f"Use --label-input-length to specify the correct "
+                        f"field name."
+                    )
+                new_output_len = entry.get(self.label_output_length)
+                if new_output_len is None:
+                    raise ValueError(
+                        f"Output length field '{self.label_output_length}' "
+                        f"not found in trace entry. "
+                        f"Available fields: {list(entry.keys())}. "
+                        f"Use --label-output-length to specify the correct "
+                        f"field name."
+                    )
+                prompt_ids = self._expand_prompt(
+                    entry.get(self.label_hash_ids, []), input_length, tokenizer
                 )
-            new_output_len = entry.get(self.label_output_length)
-            if new_output_len is None:
-                raise ValueError(
-                    f"Output length field '{self.label_output_length}' "
-                    f"not found in trace entry. "
-                    f"Available fields: {list(entry.keys())}. "
-                    f"Use --label-output-length to specify the correct "
-                    f"field name."
-                )
-            prompt_ids = self._expand_prompt(
-                entry.get(self.label_hash_ids, []), input_length, tokenizer
-            )
 
-            # Get timestamp with proper error handling
-            ts_value = entry.get(self.label_ts)
-            if ts_value is None:
-                raise ValueError(
-                    f"Timestamp field '{self.label_ts}' not found in trace entry. "
-                    f"Available fields: {list(entry.keys())}. "
-                    f"Use --label-timestamp to specify the correct field name."
-                )
-            timestamp = float(ts_value) * self.sec_multiplier
+                # Get timestamp with proper error handling
+                ts_value = entry.get(self.label_ts)
+                if ts_value is None:
+                    raise ValueError(
+                        f"Timestamp field '{self.label_ts}' not found in trace entry. "
+                        f"Available fields: {list(entry.keys())}. "
+                        f"Use --label-timestamp to specify the correct field name."
+                    )
+                timestamp = float(ts_value) * self.sec_multiplier
 
-            prompt_len = len(prompt_ids)
+                prompt_len = len(prompt_ids)
 
-            samples.append(
-                SampleRequest(
-                    prompt=prompt_ids,
-                    prompt_len=prompt_len,
-                    expected_output_len=new_output_len,
-                    lora_request=None,
-                    multi_modal_data=None,
-                    request_id=request_id_prefix + str(ind),
-                    timestamp=timestamp,
+                samples.append(
+                    SampleRequest(
+                        prompt=prompt_ids,
+                        prompt_len=prompt_len,
+                        expected_output_len=new_output_len,
+                        lora_request=None,
+                        multi_modal_data=None,
+                        request_id=request_id_prefix + str(ind),
+                        timestamp=timestamp,
+                    )
                 )
-            )
         return samples
 
 
