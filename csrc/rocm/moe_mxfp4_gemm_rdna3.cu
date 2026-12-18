@@ -611,7 +611,7 @@ void dispatch_moe_gemm_mxfp4(
     int expert_scales_stride, bool mul_topk_weight, int output_topk,
     const T* bias, cudaStream_t stream) {
   STD_TORCH_CHECK(bias == nullptr || block_size_m >= 32,
-              "moe_mxfp4_gemm_rdna3: bias needs block_size_m >= 32");
+                  "moe_mxfp4_gemm_rdna3: bias needs block_size_m >= 32");
   auto L = [&](auto bsm) {
     launch_moe_gemm_mxfp4<T, decltype(bsm)::value>(
         a, c, b_q_weight, b_scales_e8m0, topk_weights, sorted_token_ids,
@@ -647,8 +647,8 @@ void dispatch_moe_gemm_mxfp4(
           mul_topk_weight, output_topk, bias, stream);
       break;
     default:
-      STD_TORCH_CHECK(false,
-                  "moe_mxfp4_gemm_rdna3: block_size_m must be 1/2/4/8/32/64");
+      STD_TORCH_CHECK(
+          false, "moe_mxfp4_gemm_rdna3: block_size_m must be 1/2/4/8/32/64");
   }
 }
 
@@ -666,36 +666,41 @@ void dispatch_moe_gemm_mxfp4(
 //   expert_ids             [num_blocks]             int32
 //   num_tokens_post_padded [1]                      int32
 // ---------------------------------------------------------------------------
-void moe_mxfp4_gemm_rdna3(
-    torch::stable::Tensor a, torch::stable::Tensor c,
-    torch::stable::Tensor b_q_weight, torch::stable::Tensor b_scales_e8m0,
-    torch::stable::Tensor topk_weights, torch::stable::Tensor sorted_token_ids,
-    torch::stable::Tensor expert_ids,
-    torch::stable::Tensor num_tokens_post_padded, int64_t top_k,
-                          int64_t block_size_m, bool mul_topk_weight,
-                          int64_t output_topk,
+void moe_mxfp4_gemm_rdna3(torch::stable::Tensor a, torch::stable::Tensor c,
+                          torch::stable::Tensor b_q_weight,
+                          torch::stable::Tensor b_scales_e8m0,
+                          torch::stable::Tensor topk_weights,
+                          torch::stable::Tensor sorted_token_ids,
+                          torch::stable::Tensor expert_ids,
+                          torch::stable::Tensor num_tokens_post_padded,
+                          int64_t top_k, int64_t block_size_m,
+                          bool mul_topk_weight, int64_t output_topk,
                           const std::optional<torch::stable::Tensor>& bias) {
   STD_TORCH_CHECK(a.is_cuda() && c.is_cuda() && b_q_weight.is_cuda(),
-              "tensors must be CUDA/HIP");
+                  "tensors must be CUDA/HIP");
   STD_TORCH_CHECK(a.dim() == 2 && c.dim() == 2, "a and c must be 2D");
   STD_TORCH_CHECK(b_q_weight.dim() == 3, "b_q_weight must be [E, K/8, N]");
-  STD_TORCH_CHECK(b_scales_e8m0.dim() == 3, "b_scales_e8m0 must be [E, K/32, N]");
+  STD_TORCH_CHECK(b_scales_e8m0.dim() == 3,
+                  "b_scales_e8m0 must be [E, K/32, N]");
   STD_TORCH_CHECK(
-      a.scalar_type() == torch::headeronly::ScalarType::Half || a.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+      a.scalar_type() == torch::headeronly::ScalarType::Half ||
+          a.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "a must be half or bfloat16");
-  STD_TORCH_CHECK(b_scales_e8m0.scalar_type() == torch::headeronly::ScalarType::Byte,
-              "b_scales_e8m0 must be uint8 (E8M0)");
+  STD_TORCH_CHECK(
+      b_scales_e8m0.scalar_type() == torch::headeronly::ScalarType::Byte,
+      "b_scales_e8m0 must be uint8 (E8M0)");
   for (const torch::stable::Tensor* t :
        {&c, &b_q_weight, &b_scales_e8m0, &topk_weights, &sorted_token_ids,
         &expert_ids, &num_tokens_post_padded}) {
     STD_TORCH_CHECK(t->numel() == 0 || t->device() == a.device(),
-                "all tensors must be on the same device");
+                    "all tensors must be on the same device");
   }
   STD_TORCH_CHECK(a.is_contiguous() && c.is_contiguous() &&
-                  b_q_weight.is_contiguous() && b_scales_e8m0.is_contiguous(),
-              "a, c and the weights must be contiguous");
+                      b_q_weight.is_contiguous() &&
+                      b_scales_e8m0.is_contiguous(),
+                  "a, c and the weights must be contiguous");
   STD_TORCH_CHECK(b_q_weight.size(2) % 4 == 0,
-              "N must be a multiple of 4 (vector loads, packed atomics)");
+                  "N must be a multiple of 4 (vector loads, packed atomics)");
   STD_TORCH_CHECK(block_size_m > 0, "block_size_m must be positive");
   if (bias) {
     STD_TORCH_CHECK(
@@ -718,10 +723,11 @@ void moe_mxfp4_gemm_rdna3(
       (int)(b_scales_e8m0.size(1) * b_scales_e8m0.size(2));
   int num_token_blocks = (int)(sorted_token_ids.size(0) / block_size_m);
   STD_TORCH_CHECK(expert_ids.size(0) >= num_token_blocks,
-              "expert_ids must have one entry per token block");
+                  "expert_ids must have one entry per token block");
 
-  const float* topk_w_ptr =
-      (topk_weights.numel() > 0) ? topk_weights.const_data_ptr<float>() : nullptr;
+  const float* topk_w_ptr = (topk_weights.numel() > 0)
+                                ? topk_weights.const_data_ptr<float>()
+                                : nullptr;
 
   using bf16_t = vllm::moe_mxfp4_rdna3::bf16_t;
   const uint32_t* bq = (const uint32_t*)b_q_weight.const_data_ptr();
@@ -732,16 +738,16 @@ void moe_mxfp4_gemm_rdna3(
 
   if (a.scalar_type() == torch::headeronly::ScalarType::Half) {
     vllm::moe_mxfp4_rdna3::dispatch_moe_gemm_mxfp4<half>(
-        (const half*)a.const_data_ptr(), (half*)c.mutable_data_ptr(), bq, bs, topk_w_ptr, sti,
-        eid, ntp, num_token_blocks, size_m, size_n, size_k, groups, (int)top_k,
-        (int)block_size_m, expert_weight_stride, expert_scales_stride,
-        mul_topk_weight, (int)output_topk,
+        (const half*)a.const_data_ptr(), (half*)c.mutable_data_ptr(), bq, bs,
+        topk_w_ptr, sti, eid, ntp, num_token_blocks, size_m, size_n, size_k,
+        groups, (int)top_k, (int)block_size_m, expert_weight_stride,
+        expert_scales_stride, mul_topk_weight, (int)output_topk,
         bias ? (const half*)bias->const_data_ptr() : nullptr, stream);
   } else {
     vllm::moe_mxfp4_rdna3::dispatch_moe_gemm_mxfp4<bf16_t>(
-        (const bf16_t*)a.const_data_ptr(), (bf16_t*)c.mutable_data_ptr(), bq, bs, topk_w_ptr,
-        sti, eid, ntp, num_token_blocks, size_m, size_n, size_k, groups,
-        (int)top_k, (int)block_size_m, expert_weight_stride,
+        (const bf16_t*)a.const_data_ptr(), (bf16_t*)c.mutable_data_ptr(), bq,
+        bs, topk_w_ptr, sti, eid, ntp, num_token_blocks, size_m, size_n, size_k,
+        groups, (int)top_k, (int)block_size_m, expert_weight_stride,
         expert_scales_stride, mul_topk_weight, (int)output_topk,
         bias ? (const bf16_t*)bias->const_data_ptr() : nullptr, stream);
   }

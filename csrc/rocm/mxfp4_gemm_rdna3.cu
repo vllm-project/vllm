@@ -956,23 +956,26 @@ torch::stable::Tensor mxfp4_gemm_rdna3(torch::stable::Tensor a,
   STD_TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
   STD_TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
   STD_TORCH_CHECK(b_scales_e8m0.is_cuda(),
-              "b_scales_e8m0 must be a CUDA/HIP tensor");
+                  "b_scales_e8m0 must be a CUDA/HIP tensor");
   STD_TORCH_CHECK(a.dim() == 2, "a must be 2D [M, K]");
   STD_TORCH_CHECK(b_q_weight.dim() == 2, "b_q_weight must be 2D [K/8, N]");
   STD_TORCH_CHECK(
-      a.scalar_type() == torch::headeronly::ScalarType::Half || a.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+      a.scalar_type() == torch::headeronly::ScalarType::Half ||
+          a.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "a must be half or bfloat16");
-  STD_TORCH_CHECK(b_q_weight.scalar_type() == torch::headeronly::ScalarType::UInt32 ||
-                  b_q_weight.scalar_type() == torch::headeronly::ScalarType::Int,
-              "b_q_weight must be (u)int32");
-  STD_TORCH_CHECK(b_scales_e8m0.scalar_type() == torch::headeronly::ScalarType::Byte,
-              "b_scales_e8m0 must be uint8 (E8M0)");
+  STD_TORCH_CHECK(
+      b_q_weight.scalar_type() == torch::headeronly::ScalarType::UInt32 ||
+          b_q_weight.scalar_type() == torch::headeronly::ScalarType::Int,
+      "b_q_weight must be (u)int32");
+  STD_TORCH_CHECK(
+      b_scales_e8m0.scalar_type() == torch::headeronly::ScalarType::Byte,
+      "b_scales_e8m0 must be uint8 (E8M0)");
   STD_TORCH_CHECK(
       b_q_weight.device() == a.device() && b_scales_e8m0.device() == a.device(),
       "all tensors must be on the same device");
   STD_TORCH_CHECK(a.is_contiguous() && b_q_weight.is_contiguous() &&
-                  b_scales_e8m0.is_contiguous(),
-              "all tensors must be contiguous");
+                      b_scales_e8m0.is_contiguous(),
+                  "all tensors must be contiguous");
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       a.get_device_index());
@@ -984,9 +987,9 @@ torch::stable::Tensor mxfp4_gemm_rdna3(torch::stable::Tensor a,
   int groups = (int)b_scales_e8m0.size(0);
 
   STD_TORCH_CHECK(b_q_weight.size(0) * 8 == size_k,
-              "b_q_weight first dim must be K/8");
+                  "b_q_weight first dim must be K/8");
   STD_TORCH_CHECK(b_scales_e8m0.size(1) == size_n,
-              "b_scales_e8m0 last dim must be N");
+                  "b_scales_e8m0 last dim must be N");
   STD_TORCH_CHECK(groups * 32 == size_k, "E8M0 group count must be K/32");
   STD_TORCH_CHECK(size_n % 16 == 0, "WMMA path requires N % 16 == 0");
   STD_TORCH_CHECK(size_k % 32 == 0, "MXFP4 path requires K % 32 == 0");
