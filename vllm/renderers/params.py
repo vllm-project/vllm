@@ -174,52 +174,30 @@ class ChatParams(_BaseChatParams):
     """Effective chat parameters without injecting defaults into template kwargs."""
 
     @classmethod
-    def from_params(
+    def from_raw(
         cls,
-        params: RawChatParams | Self,
+        params: RawChatParams,
         *,
         default_chat_template_kwargs: dict[str, Any] | None = None,
-        default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
         default_mm_processor_kwargs: dict[str, Any] | None = None,
         **overrides: Any,
     ) -> Self:
-        has_defaults = bool(
-            default_chat_template_kwargs
-            or default_media_io_kwargs
-            or default_mm_processor_kwargs
-        )
-        if not has_defaults and not overrides and isinstance(params, cls):
-            return params
-
         for name in _CHAT_PARAM_FIELDS:
             if name not in overrides:
                 overrides[name] = getattr(params, name)
 
-        if has_defaults:
+        if default_chat_template_kwargs or default_mm_processor_kwargs:
             overrides["chat_template_kwargs"] = merge_kwargs(
                 default_chat_template_kwargs, overrides["chat_template_kwargs"]
             )
             overrides["media_io_kwargs"] = merge_media_io_kwargs(
-                default_media_io_kwargs, overrides["media_io_kwargs"]
+                None, overrides["media_io_kwargs"]
             )
         if default_mm_processor_kwargs:
             overrides["mm_processor_kwargs"] = recursively_merge_kwargs(
                 default_mm_processor_kwargs, overrides["mm_processor_kwargs"]
             )
         return cls(**overrides)
-
-    def with_defaults(
-        self,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
-        default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
-        default_mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> Self:
-        return self.from_params(
-            self,
-            default_chat_template_kwargs=default_chat_template_kwargs,
-            default_media_io_kwargs=default_media_io_kwargs,
-            default_mm_processor_kwargs=default_mm_processor_kwargs,
-        )
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""

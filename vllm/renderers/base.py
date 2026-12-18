@@ -663,7 +663,7 @@ class BaseRenderer(ABC, Generic[_T]):
             kwargs.setdefault("enable_thinking", effort != "none")
         if template_kwargs:
             defaults = merge_kwargs(defaults, template_kwargs)
-        return ChatParams.from_params(
+        return ChatParams.from_raw(
             chat_params,
             chat_template=template,
             chat_template_content_format=content_format,

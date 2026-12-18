@@ -359,15 +359,14 @@ class TestValidateRequestChatTemplateKwargsServerOwned:
 # ============================================================================
 
 
-def test_chat_params_with_defaults_preserves_explicit_media_options() -> None:
-    params = ChatParams(media_io_kwargs={"image": {"mode": "RGB"}})
-    assert params.with_defaults() is params
-
-    merged = params.with_defaults(
-        default_media_io_kwargs={"image": {"mode": "L", "timeout": 5}}
+def test_resolve_filters_startup_only_video_options(make_renderer) -> None:
+    request = RawChatParams(
+        media_io_kwargs={"video": {"num_frames": 8, "max_width": 512}}
     )
-    assert merged.media_io_kwargs == {"image": {"mode": "RGB", "timeout": 5}}
-    assert params.media_io_kwargs == {"image": {"mode": "RGB"}}
+    resolved = _call_resolve(make_renderer(), request, template_kwargs={"tools": []})
+
+    assert resolved.media_io_kwargs == {"video": {"num_frames": 8}}
+    assert request.media_io_kwargs == {"video": {"num_frames": 8, "max_width": 512}}
 
 
 class TestResolveChatParamsReasoningEffort:
