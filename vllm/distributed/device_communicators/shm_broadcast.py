@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copyreg
+import errno
 import functools
 import io
+import math
 import os
 import pickle
 import shutil
@@ -16,7 +18,6 @@ from dataclasses import dataclass, field
 from multiprocessing import shared_memory
 from pickle import PickleBuffer
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -33,6 +34,11 @@ from zmq import (
 )
 
 import vllm.envs as envs
+from vllm.distributed.device_communicators.shm_event_queue import (
+    EventQueue,
+    futex_selected,
+)
+from vllm.distributed.device_communicators.shm_utils import attach_shared_memory
 from vllm.distributed.utils import StatelessProcessGroup, sched_yield
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -59,6 +65,21 @@ if envs.VLLM_USE_SPINLOOP_EXT:
 SPINLOOP_TIMEOUT_SECONDS = 0.1
 # How long MessageQueue.spin_until_readable() sleeps on a remote reader's socket.
 REMOTE_POLL_WAIT_MS = 1
+
+# Doorbell waits on futex-mode queues use futex_waitv(2) (Linux >= 5.16). It is
+# cleared on the first ENOSYS/EPERM; output waits then keep the yielding spin.
+_FUTEX_WAITV_USABLE = True
+
+
+def _disable_futex_waitv(error: OSError) -> None:
+    global _FUTEX_WAITV_USABLE
+    _FUTEX_WAITV_USABLE = False
+    logger.info_once(
+        "futex_waitv is unavailable (%s); output waits keep the yielding spin",
+        errno.errorcode.get(error.errno or 0, error.errno),
+        scope="process",
+    )
+
 
 if TYPE_CHECKING:
     from _typeshed import SizedBuffer
@@ -358,26 +379,19 @@ class ShmRingBuffer:
         else:
             # we are opening an existing buffer
             self.is_creator = False
-            # fix to https://stackoverflow.com/q/62748654/9191338
-            # Python incorrectly tracks shared memory even if it is not
-            # created by the process. The following patch is a workaround.
-            with patch(
-                "multiprocessing.resource_tracker.register",
-                lambda *args, **kwargs: None,
-            ):
-                try:
-                    self.shared_memory = shared_memory.SharedMemory(name=name)
-                    # See https://docs.python.org/3/library/multiprocessing.shared_memory.html
-                    # Some platforms allocate memory based on page size,
-                    # so the shared memory block size may be larger or equal
-                    # to the requested size. The size parameter is ignored
-                    # when attaching to an existing block.
-                    assert self.shared_memory.size >= self.total_bytes_of_buffer
-                except FileNotFoundError:
-                    # we might deserialize the object in a different node
-                    # in this case, this object is not used,
-                    # and we should suppress the error
-                    pass
+            try:
+                self.shared_memory = attach_shared_memory(name)
+                # See https://docs.python.org/3/library/multiprocessing.shared_memory.html
+                # Some platforms allocate memory based on page size,
+                # so the shared memory block size may be larger or equal
+                # to the requested size. The size parameter is ignored
+                # when attaching to an existing block.
+                assert self.shared_memory.size >= self.total_bytes_of_buffer
+            except FileNotFoundError:
+                # we might deserialize the object in a different node
+                # in this case, this object is not used,
+                # and we should suppress the error
+                pass
 
     def handle(self):
         return (
@@ -399,21 +413,18 @@ class ShmRingBuffer:
             if self.is_creator:
                 self.shared_memory.unlink()
 
-    @contextmanager
-    def get_data(self, current_idx: int):
+    # Slot views are memoryviews: a with block releases the view.
+    def get_data(self, current_idx: int) -> memoryview:
         start = self.data_offset + current_idx * self.max_chunk_bytes
         end = start + self.max_chunk_bytes
         assert self.shared_memory.buf is not None, "Buffer has been closed"
-        with self.shared_memory.buf[start:end] as buf:
-            yield buf
+        return self.shared_memory.buf[start:end]
 
-    @contextmanager
-    def get_metadata(self, current_idx: int):
+    def get_metadata(self, current_idx: int) -> memoryview:
         start = self.metadata_offset + current_idx * self.metadata_size
         end = start + self.metadata_size
         assert self.shared_memory.buf is not None, "Buffer has been closed"
-        with self.shared_memory.buf[start:end] as buf:
-            yield buf
+        return self.shared_memory.buf[start:end]
 
 
 def _rebuild_tensor(buf: Any, shape: tuple[int, ...], dtype_str: str) -> torch.Tensor:
@@ -487,6 +498,7 @@ class Handle:
     remote_subscribe_addr: str | None = None
     remote_addr_ipv6: bool = False
     tensor_arena_handle: tuple[int, int, int, str] | None = None
+    event_handle: tuple[str, int, int] | None = None
 
 
 def _close_zmq(context: zmq.Context, sockets: list[zmq.Socket]) -> None:
@@ -516,6 +528,13 @@ class MessageQueue:
         n_remote_reader = n_reader - n_local_reader
         self.n_remote_reader = n_remote_reader
         self.shutting_down = False
+        # Before the ZMQ context, so that a failure here leaves nothing to close.
+        self._event_queue = (
+            EventQueue.create(n_local_reader, max_chunks)
+            if n_local_reader > 0 and futex_selected()
+            else None
+        )
+        self._read_linger: tuple[int, float] | None = None
         context = Context()
 
         self.tensor_arena: ShmTensorArena | None = None
@@ -549,10 +568,14 @@ class MessageQueue:
             self.current_idx = 0
 
             # Create the notification side of the SpinCondition
-            local_notify_addr = get_open_zmq_ipc_path()
-            self._spin_condition = SpinCondition(
-                is_reader=False, context=context, notify_address=local_notify_addr
-            )
+            if self._event_queue is not None:
+                local_notify_addr = None
+                self._spin_condition = None
+            else:
+                local_notify_addr = get_open_zmq_ipc_path()
+                self._spin_condition = SpinCondition(
+                    is_reader=False, context=context, notify_address=local_notify_addr
+                )
         else:
             self.buffer = None
             local_subscribe_addr = None
@@ -589,6 +612,7 @@ class MessageQueue:
         self._pending_overflow = False
 
         self.handle = Handle(
+            event_handle=self._event_queue.handle if self._event_queue else None,
             local_reader_ranks=local_reader_ranks,
             buffer_handle=self.buffer.handle() if self.buffer is not None else None,
             local_subscribe_addr=local_subscribe_addr,
@@ -628,6 +652,13 @@ class MessageQueue:
         self.handle = handle
         self._is_writer = False
 
+        # Before the ZMQ context, so that a failure here leaves nothing to close.
+        self._event_queue = None
+        if handle.event_handle is not None and rank in handle.local_reader_ranks:
+            self._event_queue = EventQueue.attach(
+                handle.event_handle, handle.local_reader_ranks.index(rank)
+            )
+        self._read_linger = None
         context = Context()
 
         self.tensor_arena = None
@@ -663,10 +694,15 @@ class MessageQueue:
             self.local_socket.connect(socket_addr)
 
             self.remote_socket = None
-            assert isinstance(handle.local_notify_addr, str)
-            self._spin_condition = SpinCondition(
-                is_reader=True, context=context, notify_address=handle.local_notify_addr
-            )
+            if self._event_queue is not None:
+                self._spin_condition = None
+            else:
+                assert isinstance(handle.local_notify_addr, str)
+                self._spin_condition = SpinCondition(
+                    is_reader=True,
+                    context=context,
+                    notify_address=handle.local_notify_addr,
+                )
         else:
             self.buffer = None
             self.current_idx = -1
@@ -723,16 +759,77 @@ class MessageQueue:
             recv = self.remote_socket.recv()
             assert recv == b"READY"
 
+    def set_read_linger(self, linger: tuple[int, float] | None) -> None:
+        """Arm (or clear with None) this local reader's linger, `(count,
+        every_ms)`: its first `count` waits of each read are capped at
+        `every_ms` (shm_event_queue.parse_read_linger). Only a local reader of a
+        futex queue lingers; otherwise this is a logged no-op."""
+        if linger is not None and (
+            not self._is_local_reader or self._event_queue is None
+        ):
+            logger.info("Read linger not armed: not a local reader of a futex queue")
+            return
+        self._read_linger = linger
+        if linger is not None:
+            logger.info(
+                "Read linger armed: up to %d waits of %.1f ms per read", *linger
+            )
+
     def shutdown(self):
         """If this is an idle reader, wakes it up so it can clean up and shut
         down"""
         self.shutting_down = True
+        if self._event_queue is not None:
+            self._event_queue.cancel()
         if self._spin_condition is not None:
             self._spin_condition.cancel()
+
+    def _event_acquire(
+        self,
+        timeout: float | None,
+        should_warn: bool,
+        linger: tuple[int, float] | None = None,
+    ) -> int:
+        """The next slot's index on the futex backend. A timeout <= 0 is one look,
+        as on the stock path, and an infinite one has no deadline. A reader's
+        `linger` (shm_event_queue.parse_read_linger) caps its first `count` parks
+        at `every_ms` each; the endpoint runs them inside its own wait, and a
+        publication ends them at once."""
+        assert self._event_queue is not None
+        if timeout is not None and math.isnan(timeout):
+            raise ValueError("queue timeout must not be NaN")
+        count, every_s = (0, 0.0) if linger is None else (linger[0], linger[1] / 1000)
+        wait = self.ReadTimeoutWithWarnings(
+            None if timeout == math.inf else timeout,
+            should_warn and VLLM_RINGBUFFER_WARNING_INTERVAL > 0,
+        )
+        while True:
+            try:
+                return self._event_queue.acquire(wait.timeout_s(), count, every_s)
+            except TimeoutError:
+                # The linger slices this read has not used go to the next wait.
+                count = self._event_queue.endpoint.linger_left()
+                if wait.should_warn():
+                    logger.info(
+                        LONG_WAIT_TIME_LOG_MSG, VLLM_RINGBUFFER_WARNING_INTERVAL
+                    )
+                if wait.expired():
+                    raise
 
     @contextmanager
     def acquire_write(self, timeout: float | None = None):
         assert self._is_writer, "Only writers can acquire write"
+        if self._event_queue is not None:
+            assert self.buffer is not None
+            index = self._event_acquire(timeout, True)
+            commit = False
+            try:
+                with self.buffer.get_data(index) as buf:
+                    yield buf
+                commit = True
+            finally:
+                self._event_queue.release(commit)
+            return
         start_time = time.monotonic()
         n_warning = 1
         while True:
@@ -833,6 +930,20 @@ class MessageQueue:
                 raise TimeoutError
             return min(wait_ms, time_left_ms)
 
+        def timeout_s(self) -> float | None:
+            """The next wait in seconds on the futex backend, which needs no
+            recheck: the warning interval, cut to the deadline; None to wait for
+            the next message. Endpoint.acquire() takes at most 1e9 s."""
+            wait_ms = self.warning_wait_time_ms
+            wait_s = None if wait_ms is None else wait_ms / 1000
+            if self.timeout is not None:
+                remaining = max(0.0, self.deadline - time.monotonic())
+                wait_s = remaining if wait_s is None else min(wait_s, remaining)
+            return None if wait_s is None else min(wait_s, 1e9)
+
+        def expired(self) -> bool:
+            return self.timeout is not None and time.monotonic() >= self.deadline
+
         def should_warn(self) -> bool:
             """Returns true if it's time to log a warning for a timeout that is not
             indefinite"""
@@ -870,6 +981,7 @@ class MessageQueue:
         # for readers, `self.current_idx` is the next block to read
         # if this block is not ready,
         # we need to wait until it is written
+        assert self._spin_condition is not None
         self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
 
         if self.shutting_down:
@@ -887,32 +999,60 @@ class MessageQueue:
         written_flag = metadata_buffer[0]
         return bool(written_flag) and not read_flag
 
+    @property
+    def is_remote_reader(self) -> bool:
+        """Whether this handle reads from another node, over ZMQ."""
+        return self._is_remote_reader
+
     def readable(self) -> bool:
-        """Non-blocking check for whether a message is ready to be dequeued.
-        Raises RuntimeError if the queue has been shut down."""
+        """Non-blocking check for whether a message is ready to be dequeued, or on
+        the futex backend whether the writer has closed (the dequeue then raises
+        BrokenPipeError). Raises RuntimeError if the queue has been shut down."""
         if self.shutting_down:
             raise RuntimeError("cancelled")
         if self._is_local_reader:
             if self._pending_overflow:
                 return bool(self.local_socket.poll(timeout=0))
+            if self._event_queue is not None:
+                return self._event_queue.readable()
             with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
                 return self._is_readable(metadata_buffer)
         if self._is_remote_reader:
             return bool(self.remote_socket.poll(timeout=0))
         raise RuntimeError("Only readers can check readability")
 
-    def spin_until_readable(self, pending: Sized, deadline: float) -> None:
-        """Spin until a message is ready to be dequeued, `pending` is non-empty or
+    def spin_until_readable(
+        self, pending: Sized, deadline: float, doorbell: Any = None
+    ) -> None:
+        """Wait until a message is ready to be dequeued, `pending` is non-empty or
         time.monotonic() reaches `deadline`. Callers must recheck readable().
 
         Iterations are kept minimal, since each holds the GIL until it yields. A
         remote reader instead sleeps briefly on its socket, without the GIL.
+
+        `doorbell` (a vllm._shm_wait.Doorbell, see shm_doorbell) must be rung by
+        the producer of `pending` after every append. With it, a futex-mode local
+        reader parks without the GIL until a message is published, the doorbell
+        rings or the deadline passes, and a remote reader waits on its socket and
+        the doorbell's eventfd together, instead of spinning or waking every
+        millisecond.
         """
+        if doorbell is not None and self._wait_with_doorbell(
+            pending, deadline, doorbell
+        ):
+            return
         if self._is_remote_reader:
             self.remote_socket.poll(timeout=REMOTE_POLL_WAIT_MS)
             return
         if self._pending_overflow:
             self.local_socket.poll(timeout=REMOTE_POLL_WAIT_MS)
+            return
+        if self._event_queue is not None:
+            # An active-output wait: it must also see the caller's pending work.
+            while not pending and time.monotonic() < deadline:
+                if self.readable():
+                    return
+                sched_yield()
             return
         read_flag_idx = self.local_reader_rank + 1
         monotonic = time.monotonic
@@ -923,6 +1063,60 @@ class MessageQueue:
                     return
                 sched_yield()
 
+    def _wait_with_doorbell(self, pending: Sized, deadline: float, doorbell) -> bool:
+        """spin_until_readable() with a doorbell. False if this queue cannot park
+        on it here, so the caller keeps the doorbell-less wait."""
+        # Read the doorbell BEFORE checking `pending`: an append after the check
+        # rings it, so the wait below cannot miss that input.
+        seen = doorbell.value()
+        if pending:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        if self._is_remote_reader:
+            poller = self._remote_doorbell_poller(doorbell)
+            if poller is None:
+                return False
+            from vllm.distributed.device_communicators.shm_doorbell import (
+                poll_with_doorbell,
+            )
+
+            poll_with_doorbell(poller, doorbell, seen, math.ceil(remaining * 1000))
+            return True
+        if self._pending_overflow:
+            # The owed overflow payload comes on the local socket, which the
+            # park below does not watch: keep the doorbell-less socket wait.
+            return False
+        if self._event_queue is None or not _FUTEX_WAITV_USABLE:
+            return False
+        if self.shutting_down:
+            raise RuntimeError("cancelled")
+        try:
+            self._event_queue.endpoint.wait_readable(doorbell, seen, remaining)
+        except OSError as e:
+            if e.errno not in (errno.ENOSYS, errno.EPERM):
+                raise
+            _disable_futex_waitv(e)
+            return False
+        return True
+
+    def _remote_doorbell_poller(self, doorbell) -> zmq.Poller | None:
+        """A poller over the remote socket and the doorbell's eventfd, built once
+        per doorbell. None if the doorbell has no eventfd."""
+        cached = getattr(self, "_doorbell_poller", None)
+        if cached is not None and cached[0] is doorbell:
+            return cached[1]
+        try:
+            fd = doorbell.fileno()
+        except ValueError:
+            return None
+        poller = zmq.Poller()
+        poller.register(self.remote_socket, zmq.POLLIN)
+        poller.register(fd, zmq.POLLIN)
+        self._doorbell_poller = (doorbell, poller)
+        return poller
+
     @contextmanager
     def acquire_read(
         self,
@@ -930,6 +1124,16 @@ class MessageQueue:
         indefinite: bool = False,
     ):
         assert self._is_local_reader, "Only readers can acquire read"
+        if self._event_queue is not None:
+            assert self.buffer is not None
+            index = self._event_acquire(timeout, not indefinite, self._read_linger)
+            try:
+                with self.buffer.get_data(index) as buf:
+                    yield buf
+            finally:
+                self._event_queue.release(True)
+            return
+        assert self._spin_condition is not None
         read_timeout = self.ReadTimeoutWithWarnings(
             timeout=timeout, should_warn=not indefinite
         )
@@ -1017,7 +1221,8 @@ class MessageQueue:
                         buf[offset:buf_offset] = to_bytes_big(buf_len, 4)
                         buf[buf_offset : (offset := buf_offset + buf_len)] = buffer
 
-            self._spin_condition.notify()
+            if self._spin_condition is not None:
+                self._spin_condition.notify()
 
         if self.n_remote_reader > 0:
             self.remote_socket.send_multipart(all_buffers, copy=False)

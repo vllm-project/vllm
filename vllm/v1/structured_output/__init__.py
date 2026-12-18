@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import multiprocessing
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
 from typing import TYPE_CHECKING, NamedTuple
@@ -70,6 +70,9 @@ class StructuredOutputManager:
             vllm_config.parallel_config.distributed_executor_backend
             != "external_launcher"
         )
+        # Called from the compiling thread when an asynchronous compilation ends,
+        # so an engine core with nothing else to do can sleep until then.
+        self.grammar_ready_callback: Callable[[], None] | None = None
 
         self._grammar_bitmask: torch.Tensor | None = None
         self._full_mask = torch.tensor(-1, dtype=torch.int32)
@@ -175,6 +178,8 @@ class StructuredOutputManager:
         grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
         if self._use_async_grammar_compilation:
             grammar = self.executor.submit(self._create_grammar, request, backend)
+            if (ready_callback := self.grammar_ready_callback) is not None:
+                grammar.add_done_callback(lambda _: ready_callback())
         else:
             try:
                 grammar = self._create_grammar(request, backend)
