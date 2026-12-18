@@ -1734,6 +1734,7 @@ class Engram(nn.Module):
         use_sequence_parallel: bool,
         prefix: str,
         prefetch_stream: torch.cuda.Stream | None = None,
+        embed_tokens: ParallelEngramEmbedding | None = None,
     ) -> None:
         super().__init__()
         # Layers sharing one stream serialize their offloaded lookups, so they
@@ -1748,8 +1749,10 @@ class Engram(nn.Module):
 
         # Named ``embed_tokens`` so the checkpoint's ``engram.embed.weight``
         # survives the mapper's ``embed.weight`` -> ``embed_tokens.weight``
-        # suffix rule.
-        self.embed_tokens = self._create_embedding(layout, layer_hash_index)
+        # suffix rule. A model may pass a table it created beforehand.
+        if embed_tokens is None:
+            embed_tokens = self._create_embedding(layout, layer_hash_index)
+        self.embed_tokens = embed_tokens
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = self._create_wkv(
             n_hash_cols * layout.head_dim, quant_config, f"{prefix}.wkv"
