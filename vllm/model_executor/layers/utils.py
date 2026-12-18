@@ -495,7 +495,14 @@ def rocm_unquantized_gemm_impl(
 
         return linear_batch_invariant(x, weight, bias)
 
-    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
+    from vllm.platforms.rocm import (
+        on_gfx1x,
+        on_gfx9,
+        on_gfx11,
+        on_gfx950,
+        on_gfx1151,
+        on_rdna4,
+    )
 
     n = x.numel() // x.size(-1)
     m = weight.shape[0]
@@ -556,6 +563,33 @@ def rocm_unquantized_gemm_impl(
     if use_skinny_n5to8:
         x_view = x.reshape(-1, x.size(-1)).contiguous()
         out = ops.swmmac_gemm(x_view, weight, m, cu_count, bias)
+        return out.reshape(*x.shape[:-1], out.shape[-1])
+
+    use_skinny_gfx11_wmma = (
+        envs.VLLM_ROCM_USE_SKINNY_GEMM
+        and on_gfx1151()
+        and x.is_cuda
+        and weight.is_cuda
+        and x.device == weight.device
+        and x.dtype in [torch.float16, torch.bfloat16]
+        and x.dtype == weight.dtype
+        and 6 <= n <= 16
+        and k > 0
+        and k % 16 == 0
+        and weight.stride(1) == 1
+        and weight.stride(0) % 8 == 0
+        and (x.data_ptr() & 15) == 0
+        and (weight.data_ptr() & 15) == 0
+        and (
+            bias is None
+            or (bias.is_cuda and bias.device == x.device and bias.is_contiguous())
+        )
+        and swmmac_bias_compatible
+    )
+
+    if use_skinny_gfx11_wmma:
+        x_view = x.reshape(-1, x.size(-1)).contiguous()
+        out = ops.wmma_skinny_gemm(x_view, weight, cu_count, bias)
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
     skinny_gemm_enabled = (

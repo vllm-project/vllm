@@ -97,6 +97,15 @@ inline bool on_gfx1x() {
   return result;
 }
 
+inline bool on_gfx11() {
+  static const bool result = [] {
+    const auto* dprops = get_device_prop();
+    const std::string device_arch = dprops->gcnArchName;
+    return device_arch.find("gfx11") != std::string::npos;
+  }();
+  return result;
+}
+
 inline bool on_gfx12() {
   static const bool result = [] {
     const auto* dprops = get_device_prop();
@@ -1000,6 +1009,412 @@ __global__ void __launch_bounds__(WV_PER_GROUP* THREADS_PER_WAVE)
     swmmacGemmSplitK(const int, const int, const int, const int, const int,
                      const scalar_t*, const scalar_t*, const scalar_t*,
                      scalar_t*) {
+  UNREACHABLE_CODE;
+}
+
+#endif
+
+#if defined(__GFX11__)
+
+template <typename scalar_t>
+struct gfx11_wmma_traits;
+
+template <>
+struct gfx11_wmma_traits<__hip_bfloat16> {
+  using frag_t = swmmac_i16x16;
+
+  __device__ __forceinline__ static swmmac_f32x8 mma(const frag_t a,
+                                                     const frag_t b,
+                                                     const swmmac_f32x8 acc) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+  }
+
+  __device__ __forceinline__ static float to_float(const __hip_bfloat16 value) {
+    return __bfloat162float(value);
+  }
+
+  __device__ __forceinline__ static __hip_bfloat16 from_float(
+      const float value) {
+    return __float2bfloat16(value);
+  }
+};
+
+template <>
+struct gfx11_wmma_traits<half> {
+  using frag_t = swmmac_f16x16;
+
+  __device__ __forceinline__ static swmmac_f32x8 mma(const frag_t a,
+                                                     const frag_t b,
+                                                     const swmmac_f32x8 acc) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+  }
+
+  __device__ __forceinline__ static float to_float(const half value) {
+    return __half2float(value);
+  }
+
+  __device__ __forceinline__ static half from_float(const float value) {
+    return __float2half(value);
+  }
+};
+
+__device__ __forceinline__ int gfx11_wmma_bias_index(const int row,
+                                                     const int col,
+                                                     const int Bx,
+                                                     const int By) {
+  return (By == 1 ? 0 : row) * Bx + (Bx == 1 ? 0 : col);
+}
+
+// Wave-independent K_TILE=64 GFX11 WMMA skinny GEMM (N in [1, 16]).
+// Each Wave32 owns a 16-row tile of W [M, K] and streams 128-byte coalesced
+// rows into per-wave padded LDS with K-phase staggering and no block syncs.
+template <typename scalar_t, int M_WAVES, bool HAS_BIAS>
+__global__ void __launch_bounds__(32 * M_WAVES)
+    wmmaSkinnyK64Indep(const scalar_t* __restrict__ W,
+                       const scalar_t* __restrict__ X,
+                       const scalar_t* __restrict__ BIAS,
+                       scalar_t* __restrict__ C, const int M, const int K,
+                       const int N, const int K_w, const int Bx, const int By) {
+  using traits = gfx11_wmma_traits<scalar_t>;
+  using frag_t = typename traits::frag_t;
+
+  constexpr int K_PAD = 72;  // 64 + 8 padding avoids LDS bank conflicts.
+  __shared__ __align__(16) scalar_t w_lds[M_WAVES][16][K_PAD];
+  __shared__ __align__(16) scalar_t x_lds[M_WAVES][16][K_PAD];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const int r = lane & 15;
+  const int ld_col = (lane & 7) << 3;
+  const int ld_r0 = lane >> 3;
+
+  const int mt = static_cast<int>(blockIdx.x) * M_WAVES + wid;
+  const int m_base = mt << 4;
+  if (m_base >= M) return;
+
+  swmmac_f32x8 acc{};
+  const int num_ktiles = K >> 6;
+  const int k_rem = K & 63;
+
+  auto load_tile = [&](const int kt, swmmac_i32x4 w_reg[4],
+                       swmmac_i32x4 x_reg[4]) {
+    const int k_off = (kt << 6) + ld_col;
+  #pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+      const int row = m_base + ld_r0 + (rr << 2);
+      w_reg[rr] = (row < M)
+                      ? __builtin_nontemporal_load(
+                            reinterpret_cast<const swmmac_i32x4*>(
+                                W + static_cast<size_t>(row) * K_w + k_off))
+                      : swmmac_i32x4{0, 0, 0, 0};
+    }
+  #pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+      const int b = ld_r0 + (rr << 2);
+      x_reg[rr] = (b < N) ? *reinterpret_cast<const swmmac_i32x4*>(
+                                X + static_cast<size_t>(b) * K + k_off)
+                          : swmmac_i32x4{0, 0, 0, 0};
+    }
+  };
+
+  auto store_lds = [&](const swmmac_i32x4 w_reg[4],
+                       const swmmac_i32x4 x_reg[4]) {
+  #pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+      const int lr = ld_r0 + (rr << 2);
+      *reinterpret_cast<swmmac_i32x4*>(&w_lds[wid][lr][ld_col]) = w_reg[rr];
+      *reinterpret_cast<swmmac_i32x4*>(&x_lds[wid][lr][ld_col]) = x_reg[rr];
+    }
+  };
+
+  auto compute_lds = [&]() {
+    __builtin_amdgcn_wave_barrier();
+  #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const int ks = s << 4;
+      frag_t xf, wf;
+      const auto* xp =
+          reinterpret_cast<const swmmac_i32x4*>(&x_lds[wid][r][ks]);
+      const auto* wp =
+          reinterpret_cast<const swmmac_i32x4*>(&w_lds[wid][r][ks]);
+      auto* xd = reinterpret_cast<swmmac_i32x4*>(&xf);
+      auto* wd = reinterpret_cast<swmmac_i32x4*>(&wf);
+      xd[0] = xp[0];
+      xd[1] = xp[1];
+      wd[0] = wp[0];
+      wd[1] = wp[1];
+      acc = traits::mma(xf, wf, acc);
+    }
+    __builtin_amdgcn_wave_barrier();
+  };
+
+  if (num_ktiles > 0) {
+    int kt = mt % num_ktiles;
+    swmmac_i32x4 w_reg[4], x_reg[4];
+    load_tile(kt, w_reg, x_reg);
+    for (int step = 0; step < num_ktiles - 1; ++step) {
+      int kt_next = kt + 1;
+      if (kt_next == num_ktiles) kt_next = 0;
+      store_lds(w_reg, x_reg);
+      swmmac_i32x4 w_next[4], x_next[4];
+      load_tile(kt_next, w_next, x_next);
+      compute_lds();
+  #pragma unroll
+      for (int rr = 0; rr < 4; ++rr) {
+        w_reg[rr] = w_next[rr];
+        x_reg[rr] = x_next[rr];
+      }
+      kt = kt_next;
+    }
+    store_lds(w_reg, x_reg);
+    compute_lds();
+  }
+
+  if (k_rem > 0) {
+    const int k_base = num_ktiles << 6;
+    const bool k_in = (ld_col < k_rem);
+  #pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+      const int lr = ld_r0 + (rr << 2);
+      const int row = m_base + lr;
+      *reinterpret_cast<swmmac_i32x4*>(&w_lds[wid][lr][ld_col]) =
+          (k_in && row < M)
+              ? __builtin_nontemporal_load(
+                    reinterpret_cast<const swmmac_i32x4*>(
+                        W + static_cast<size_t>(row) * K_w + k_base + ld_col))
+              : swmmac_i32x4{0, 0, 0, 0};
+      *reinterpret_cast<swmmac_i32x4*>(&x_lds[wid][lr][ld_col]) =
+          (k_in && lr < N)
+              ? *reinterpret_cast<const swmmac_i32x4*>(
+                    X + static_cast<size_t>(lr) * K + k_base + ld_col)
+              : swmmac_i32x4{0, 0, 0, 0};
+    }
+    __builtin_amdgcn_wave_barrier();
+    const int n_subs = k_rem >> 4;
+    for (int s = 0; s < n_subs; ++s) {
+      const int ks = s << 4;
+      frag_t xf, wf;
+      const auto* xp =
+          reinterpret_cast<const swmmac_i32x4*>(&x_lds[wid][r][ks]);
+      const auto* wp =
+          reinterpret_cast<const swmmac_i32x4*>(&w_lds[wid][r][ks]);
+      auto* xd = reinterpret_cast<swmmac_i32x4*>(&xf);
+      auto* wd = reinterpret_cast<swmmac_i32x4*>(&wf);
+      xd[0] = xp[0];
+      xd[1] = xp[1];
+      wd[0] = wp[0];
+      wd[1] = wp[1];
+      acc = traits::mma(xf, wf, acc);
+    }
+  }
+
+  const int g_row = m_base + r;
+  if (g_row < M) {
+  #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int b = 2 * i + (lane >> 4);
+      if (b < N) {
+        float val = acc[i];
+        if constexpr (HAS_BIAS) {
+          val +=
+              traits::to_float(BIAS[gfx11_wmma_bias_index(b, g_row, Bx, By)]);
+        }
+        C[static_cast<size_t>(b) * M + g_row] = traits::from_float(val);
+      }
+    }
+  }
+}
+
+// Cooperative NWAVES-wave K_TILE=256 GFX11 WMMA skinny GEMM (N in [1, 16]).
+// Each wave reads full 512-byte contiguous segments (32 lanes x 16B) with
+// K-phase staggering to prevent power-of-2 DRAM/MALL channel conflicts.
+template <typename scalar_t, int NWAVES, bool HAS_BIAS>
+__global__ void __launch_bounds__(32 * NWAVES)
+    wmmaSkinnyK256Coop(const scalar_t* __restrict__ W,
+                       const scalar_t* __restrict__ X,
+                       const scalar_t* __restrict__ BIAS,
+                       scalar_t* __restrict__ C, const int M, const int K,
+                       const int N, const int K_w, const int Bx, const int By) {
+  static_assert(NWAVES == 4 || NWAVES == 8);
+  using traits = gfx11_wmma_traits<scalar_t>;
+  using frag_t = typename traits::frag_t;
+
+  constexpr int K_PAD = 264;
+  constexpr int ROWS_PER_WAVE = 16 / NWAVES;
+  constexpr int SUBS_PER_WAVE = 16 / NWAVES;
+
+  __shared__ __align__(16) scalar_t x_lds[16][K_PAD];
+  __shared__ __align__(16) scalar_t w_lds[16][K_PAD];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const int r = lane & 15;
+  const int k_col = lane << 3;
+
+  const int num_ktiles = K >> 8;
+  const int k_rem = K & 255;
+  const int mt = static_cast<int>(blockIdx.x);
+  const int m_base = mt << 4;
+  if (m_base >= M) return;
+
+  swmmac_f32x8 acc{};
+
+  auto load_tile = [&](const int kt, swmmac_i32x4 w_reg[ROWS_PER_WAVE],
+                       swmmac_i32x4 x_reg[ROWS_PER_WAVE]) {
+    const int k_off = (kt << 8) + k_col;
+  #pragma unroll
+    for (int i = 0; i < ROWS_PER_WAVE; ++i) {
+      const int lr = wid * ROWS_PER_WAVE + i;
+      const int gr = m_base + lr;
+      w_reg[i] = (gr < M) ? __builtin_nontemporal_load(
+                                reinterpret_cast<const swmmac_i32x4*>(
+                                    W + static_cast<size_t>(gr) * K_w + k_off))
+                          : swmmac_i32x4{0, 0, 0, 0};
+      x_reg[i] = (lr < N) ? *reinterpret_cast<const swmmac_i32x4*>(
+                                X + static_cast<size_t>(lr) * K + k_off)
+                          : swmmac_i32x4{0, 0, 0, 0};
+    }
+  };
+
+  auto store_lds = [&](const swmmac_i32x4 w_reg[ROWS_PER_WAVE],
+                       const swmmac_i32x4 x_reg[ROWS_PER_WAVE]) {
+  #pragma unroll
+    for (int i = 0; i < ROWS_PER_WAVE; ++i) {
+      const int lr = wid * ROWS_PER_WAVE + i;
+      *reinterpret_cast<swmmac_i32x4*>(&w_lds[lr][k_col]) = w_reg[i];
+      *reinterpret_cast<swmmac_i32x4*>(&x_lds[lr][k_col]) = x_reg[i];
+    }
+  };
+
+  auto compute_lds = [&]() {
+    const int sub0 = wid * SUBS_PER_WAVE;
+  #pragma unroll
+    for (int s = 0; s < SUBS_PER_WAVE; ++s) {
+      const int ks = (sub0 + s) << 4;
+      frag_t xf, wf;
+      const auto* xp = reinterpret_cast<const swmmac_i32x4*>(&x_lds[r][ks]);
+      const auto* wp = reinterpret_cast<const swmmac_i32x4*>(&w_lds[r][ks]);
+      auto* xd = reinterpret_cast<swmmac_i32x4*>(&xf);
+      auto* wd = reinterpret_cast<swmmac_i32x4*>(&wf);
+      xd[0] = xp[0];
+      xd[1] = xp[1];
+      wd[0] = wp[0];
+      wd[1] = wp[1];
+      acc = traits::mma(xf, wf, acc);
+    }
+  };
+
+  if (num_ktiles > 0) {
+    int kt = mt % num_ktiles;
+    swmmac_i32x4 w_reg[ROWS_PER_WAVE], x_reg[ROWS_PER_WAVE];
+    load_tile(kt, w_reg, x_reg);
+    for (int step = 0; step < num_ktiles - 1; ++step) {
+      int kt_next = kt + 1;
+      if (kt_next == num_ktiles) kt_next = 0;
+      store_lds(w_reg, x_reg);
+      __syncthreads();
+      swmmac_i32x4 w_next[ROWS_PER_WAVE], x_next[ROWS_PER_WAVE];
+      load_tile(kt_next, w_next, x_next);
+      compute_lds();
+      __syncthreads();
+  #pragma unroll
+      for (int i = 0; i < ROWS_PER_WAVE; ++i) {
+        w_reg[i] = w_next[i];
+        x_reg[i] = x_next[i];
+      }
+      kt = kt_next;
+    }
+    store_lds(w_reg, x_reg);
+    __syncthreads();
+    compute_lds();
+    __syncthreads();
+  }
+
+  if (k_rem > 0) {
+    const int k_base = num_ktiles << 8;
+    const bool k_in = (k_col < k_rem);
+  #pragma unroll
+    for (int i = 0; i < ROWS_PER_WAVE; ++i) {
+      const int lr = wid * ROWS_PER_WAVE + i;
+      const int gr = m_base + lr;
+      *reinterpret_cast<swmmac_i32x4*>(&w_lds[lr][k_col]) =
+          (k_in && gr < M)
+              ? __builtin_nontemporal_load(
+                    reinterpret_cast<const swmmac_i32x4*>(
+                        W + static_cast<size_t>(gr) * K_w + k_base + k_col))
+              : swmmac_i32x4{0, 0, 0, 0};
+      *reinterpret_cast<swmmac_i32x4*>(&x_lds[lr][k_col]) =
+          (k_in && lr < N)
+              ? *reinterpret_cast<const swmmac_i32x4*>(
+                    X + static_cast<size_t>(lr) * K + k_base + k_col)
+              : swmmac_i32x4{0, 0, 0, 0};
+    }
+    __syncthreads();
+    const int n_subs = k_rem >> 4;
+    for (int s = wid; s < n_subs; s += NWAVES) {
+      const int ks = s << 4;
+      frag_t xf, wf;
+      const auto* xp = reinterpret_cast<const swmmac_i32x4*>(&x_lds[r][ks]);
+      const auto* wp = reinterpret_cast<const swmmac_i32x4*>(&w_lds[r][ks]);
+      auto* xd = reinterpret_cast<swmmac_i32x4*>(&xf);
+      auto* wd = reinterpret_cast<swmmac_i32x4*>(&wf);
+      xd[0] = xp[0];
+      xd[1] = xp[1];
+      wd[0] = wp[0];
+      wd[1] = wp[1];
+      acc = traits::mma(xf, wf, acc);
+    }
+    __syncthreads();
+  }
+
+  // Reuse w_lds for inter-wave reduction (NWAVES <= 8 => <= 8 KiB < 8.45 KiB).
+  auto* red = reinterpret_cast<float*>(&w_lds[0][0]);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    red[(wid * 8 + i) * 32 + lane] = acc[i];
+  }
+  __syncthreads();
+
+  if (wid == 0) {
+    const int g_row = m_base + r;
+    if (g_row < M) {
+  #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int b = 2 * i + (lane >> 4);
+        if (b < N) {
+          float val = red[i * 32 + lane];
+  #pragma unroll
+          for (int w = 1; w < NWAVES; ++w) {
+            val += red[(w * 8 + i) * 32 + lane];
+          }
+          if constexpr (HAS_BIAS) {
+            val +=
+                traits::to_float(BIAS[gfx11_wmma_bias_index(b, g_row, Bx, By)]);
+          }
+          C[static_cast<size_t>(b) * M + g_row] = traits::from_float(val);
+        }
+      }
+    }
+  }
+}
+
+#else
+
+template <typename scalar_t, int M_WAVES, bool HAS_BIAS>
+__global__ void __launch_bounds__(32 * M_WAVES)
+    wmmaSkinnyK64Indep(const scalar_t*, const scalar_t*, const scalar_t*,
+                       scalar_t*, const int, const int, const int, const int,
+                       const int, const int) {
+  UNREACHABLE_CODE;
+}
+
+template <typename scalar_t, int NWAVES, bool HAS_BIAS>
+__global__ void __launch_bounds__(32 * NWAVES)
+    wmmaSkinnyK256Coop(const scalar_t*, const scalar_t*, const scalar_t*,
+                       scalar_t*, const int, const int, const int, const int,
+                       const int, const int) {
   UNREACHABLE_CODE;
 }
 

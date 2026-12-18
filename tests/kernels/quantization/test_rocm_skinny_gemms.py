@@ -12,7 +12,13 @@ from vllm.model_executor.kernels.linear.fp8.rocm import (
     ROCmFp8LinearKernel,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import on_gfx950, on_mi3xx, on_rdna4
+from vllm.platforms.rocm import (
+    on_gfx11,
+    on_gfx950,
+    on_gfx1151,
+    on_mi3xx,
+    on_rdna4,
+)
 from vllm.utils.platform_utils import num_compute_units
 
 # Global per-test cleanup costs more than the tests themselves.
@@ -158,6 +164,26 @@ NKM_FACTORS_WVSPLITKRC_LARGE_K = [
     # Keep 24 K-shards (batched readback) within the DPX budget of 128 CUs.
     (128, 12288, 64),
     (32, 12288, 128),
+]
+
+NKM_FACTORS_WMMA_GFX11 = [
+    # Small / unaligned M and K (exercises k64_indep + tail)
+    (6, 16, 1),
+    (7, 48, 13),
+    (8, 80, 129),
+    (11, 240, 255),
+    (16, 1056, 2816),
+    # K >= 1024, M <= 512 (exercises k256_coop NWAVES=8)
+    (6, 2816, 128),
+    (12, 4096, 512),
+    (16, 2816, 128),
+    # K >= 2048 aligned, larger M (exercises k256_coop NWAVES=4)
+    (6, 2816, 2112),
+    (8, 2048, 2816),
+    (12, 4096, 4096),
+    (16, 2816, 5120),
+    # Long K (exercises k256_coop NWAVES=8)
+    (16, 10752, 5376),
 ]
 
 NKM_FACTORS_SWMMAC = [
@@ -490,6 +516,75 @@ def test_rocm_swmmac_gemm_kernel(n, k, m, bias_mode, dtype, seed):
     out = ops.swmmac_gemm(A.view(-1, A.size(-1)), B, B.shape[0], cu_count, BIAS)
 
     torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("n,k,m", NKM_FACTORS_WMMA_GFX11)
+@pytest.mark.parametrize("bias_mode", BIAS_MODES)
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("strided_b", [False, True])
+@pytest.mark.skipif(
+    not (current_platform.is_rocm() and on_gfx11()),
+    reason="only supported on gfx11",
+)
+@torch.inference_mode()
+def test_rocm_wmma_skinny_gemm_kernel(n, k, m, bias_mode, dtype, strided_b):
+    torch.manual_seed(0)
+    cu_count = num_compute_units()
+
+    xavier = math.sqrt(2 / k)
+    A = (torch.rand(n, k, dtype=dtype, device="cuda") * 2 - 1) * xavier
+    if strided_b:
+        B_full = (torch.rand(m, k + 16, dtype=dtype, device="cuda") * 2 - 1) * xavier
+        B = B_full[:, :k]
+    else:
+        B = (torch.rand(m, k, dtype=dtype, device="cuda") * 2 - 1) * xavier
+
+    BIAS = None
+    if bias_mode == 1:
+        BIAS = torch.rand(m, dtype=dtype, device="cuda") * 2 - 1
+    elif bias_mode == 2:
+        BIAS = torch.rand(n, m, dtype=dtype, device="cuda") * 2 - 1
+
+    ref_out = torch.nn.functional.linear(A, B, BIAS)
+    out = ops.wmma_skinny_gemm(A, B, cu_count, BIAS)
+
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_rocm() and on_gfx1151()),
+    reason="only dispatched by default on gfx1151",
+)
+@torch.inference_mode()
+def test_rocm_wmma_skinny_gemm_dispatch(monkeypatch):
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+
+    called = []
+    orig = ops.wmma_skinny_gemm
+
+    def spy(*args, **kwargs):
+        called.append(args[0].shape[0])
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "wmma_skinny_gemm", spy)
+
+    for n in (5, 6, 12, 16, 17):
+        x = torch.randn(n, 2816, dtype=torch.bfloat16, device="cuda") * 0.05
+        w = torch.randn(2112, 2816, dtype=torch.bfloat16, device="cuda") * 0.05
+        out = rocm_unquantized_gemm_impl(x, w, None)
+        ref = torch.nn.functional.linear(x, w, None)
+        torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+    # Unaligned weight pointer must fall back cleanly instead of failing checks.
+    x_ok = torch.randn(8, 2816, dtype=torch.bfloat16, device="cuda") * 0.05
+    w_unaligned = (torch.randn(2112, 2817, dtype=torch.bfloat16, device="cuda") * 0.05)[
+        :, 1:
+    ]
+    out_fb = rocm_unquantized_gemm_impl(x_ok, w_unaligned, None)
+    ref_fb = torch.nn.functional.linear(x_ok, w_unaligned, None)
+    torch.testing.assert_close(out_fb, ref_fb, atol=2e-2, rtol=2e-2)
+
+    assert called == [6, 12, 16]
 
 
 @pytest.mark.parametrize("n,k,m", NKM_FACTORS_WVSPLITK_FP8)

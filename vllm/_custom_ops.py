@@ -2164,6 +2164,15 @@ def swmmac_gemm(
     return torch.ops._rocm_C.swmmacGEMM(a, b, bias, logical_m, cu_count)
 
 
+def wmma_skinny_gemm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    cu_count: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.wmmaSkinnyGEMM(a, b, bias, cu_count)
+
+
 # moe
 def moe_sum(
     input: torch.Tensor,
