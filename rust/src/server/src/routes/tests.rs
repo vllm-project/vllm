@@ -1487,14 +1487,6 @@ async fn unimplemented_python_routes_return_not_implemented() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn unimplemented_dev_mode_routes_return_not_implemented() {
-    let (app, _engine_task) = test_dev_mode_app_with_ready(default_ready_response()).await;
-
-    assert_route_not_supported(&app, "POST", "/stage_weights", "/stage_weights").await;
-}
-
 /// Engine script for `/generative_scoring`: receive one add request per
 /// item, answer item `i` with `label_logprobs[i][j]` for its label `j`, and
 /// hand the requests, in item order, to `requests`.

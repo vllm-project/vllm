@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::VecDeque;
+use std::sync::Arc;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use rmpv::Value;
@@ -493,7 +496,7 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
     let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
         boxed_test_future(async move {
             let mut calls = Vec::new();
-            for _ in 0..11 {
+            for _ in 0..15 {
                 let utility = recv_engine_message(dealer).await;
                 assert_eq!(utility[0].as_ref(), &[0x03]);
                 let payload = decode_value(&utility[1]).expect("decode utility");
@@ -504,6 +507,8 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
                 calls.push(format!("{} {args}", array[2].as_str().expect("method")));
                 let result = if array[2] == Value::from("get_weight_version") {
                     utility_result_value("step-2")
+                } else if array[3][0] == Value::from("staging_status") {
+                    utility_result_value(vec![(true, None::<String>), (true, None)])
                 } else if array[2] == Value::from("collective_rpc") {
                     utility_result_value(vec![(), ()])
                 } else {
@@ -514,11 +519,15 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
             expect_test::expect![[r#"
                 [
                     "collective_rpc [\"init_weight_transfer_engine\",null,[],{\"init_info\":{\"master_address\":\"127.0.0.1\",\"master_port\":29500,\"rank_offset\":1,\"world_size\":3}}]",
+                    "collective_rpc [\"stage_weights\",null,[],{\"update_info\":[{\"rank\":0,\"ipc_handles_pickled\":\"opaque-handle-0\"},{\"rank\":1,\"ipc_handles_pickled\":\"opaque-handle-1\"}]}]",
+                    "collective_rpc [\"staging_status\",null,[],{}]",
+                    "collective_rpc [\"staging_status\",null,[],{}]",
                     "collective_rpc [\"start_weight_update\",null,[],{}]",
                     "collective_rpc [\"update_weights\",null,[],{\"update_info\":{\"names\":[\"model.embed_tokens.weight\"],\"dtype_names\":[\"bfloat16\"],\"shapes\":[[32,16]],\"is_checkpoint_format\":true}}]",
                     "collective_rpc [\"update_weights\",null,[],{\"update_info\":[{\"rank\":0,\"ipc_handles_pickled\":\"opaque-handle-0\"},{\"rank\":1,\"ipc_handles_pickled\":\"opaque-handle-1\"}]}]",
                     "collective_rpc [\"finish_weight_update\",null,[],{}]",
                     "set_weight_version [\"step-1\"]",
+                    "collective_rpc [\"staging_status\",null,[],{}]",
                     "collective_rpc [\"start_draft_weight_update\",null,[],{}]",
                     "collective_rpc [\"finish_weight_update\",null,[],{}]",
                     "set_weight_version [\"step-2\"]",
@@ -539,6 +548,14 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
             Some(json!({
                 "init_info": {"master_address": "127.0.0.1", "master_port": 29500,
                     "rank_offset": 1, "world_size": 3}
+            })),
+        ),
+        (
+            "POST",
+            "/stage_weights",
+            Some(json!({
+                "update_info": [{"rank": 0, "ipc_handles_pickled": "opaque-handle-0"},
+                    {"rank": 1, "ipc_handles_pickled": "opaque-handle-1"}]
             })),
         ),
         ("POST", "/start_weight_update", None),
@@ -594,7 +611,12 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
     }
     engine_task.await.expect("mock engine task");
     let metrics_after = METRICS.render().unwrap();
-    for (operation, count) in [("update", 2.0), ("finish", 2.0), ("shutdown", 1.0)] {
+    for (operation, count) in [
+        ("stage", 1.0),
+        ("update", 2.0),
+        ("finish", 2.0),
+        ("shutdown", 1.0),
+    ] {
         assert_eq!(
             metric_delta(
                 &metrics_before,
@@ -616,6 +638,7 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
     expect_test::expect![[r#"
         [
             "{\"message\":\"Weight transfer initialized\"}",
+            "{\"message\":\"Weights staged\"}",
             "{\"message\":\"Weight update started\"}",
             "{\"message\":\"Weights updated\"}",
             "{\"message\":\"Weights updated\"}",
@@ -628,6 +651,93 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
         ]
     "#]]
     .assert_debug_eq(&responses);
+}
+
+/// The wait before `/start_weight_update` polls until every worker has
+/// finished staging, and `/stage_weights` polls the same way. A failed stage
+/// fails both, and the start then starts no worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_update_start_waits_for_staging_and_fails_after_a_failed_stage() {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let script_calls = calls.clone();
+    let (mut app, engine_task) = test_admin_app_with_engine_script(move |dealer, push| {
+        boxed_test_future(async move {
+            let failed: Vec<(bool, Option<String>)> = vec![
+                (true, Some("RuntimeError('stage failed')".to_string())),
+                (true, None),
+            ];
+            let mut staging_statuses = VecDeque::from([
+                // The start finds a stage still in flight on one worker.
+                vec![(false, None), (true, None)],
+                vec![(true, None), (true, None)],
+                // `/stage_weights` polls until its stage fails on one worker.
+                vec![(false, None), (true, None)],
+                failed.clone(),
+                // The next start sees the failed stage.
+                failed,
+            ]);
+            loop {
+                let utility = recv_engine_message(dealer).await;
+                let payload = decode_value(&utility[1]).expect("decode utility");
+                let array = payload.as_array().expect("utility array");
+                assert_eq!(array[2], Value::from("collective_rpc"));
+                let worker_method = array[3][0].as_str().expect("worker method").to_string();
+                let result = if worker_method == "staging_status" {
+                    utility_result_value(staging_statuses.pop_front().expect("staging status"))
+                } else {
+                    utility_result_value(vec![(), ()])
+                };
+                script_calls.lock().unwrap().push(worker_method);
+                send_outputs(
+                    push,
+                    utility_outputs(array[1].as_u64().expect("call id"), result),
+                )
+                .await;
+            }
+        })
+    })
+    .await;
+
+    let update_info = json!({"names": ["model.embed_tokens.weight"],
+        "dtype_names": ["bfloat16"], "shapes": [[32, 16]]});
+    let mut responses = Vec::new();
+    for (uri, body) in [
+        // Staging that `/stage_weights` does not wait for.
+        (
+            "/collective_rpc",
+            json!({"method": "stage_weights", "kwargs": {"update_info": update_info}}),
+        ),
+        ("/start_weight_update", json!({})),
+        ("/finish_weight_update", json!({})),
+        ("/stage_weights", json!({"update_info": update_info})),
+        ("/start_weight_update", json!({})),
+    ] {
+        let (status, body) = post_json(&mut app, uri, body).await;
+        responses.push(format!("{uri}: {status} {body}"));
+    }
+    engine_task.abort_and_join().await;
+
+    expect_test::expect![[r#"
+        /collective_rpc: 200 OK {"results":[null,null]}
+        /start_weight_update: 200 OK {"message":"Weight update started"}
+        /finish_weight_update: 200 OK {"message":"Weight update finished"}
+        /stage_weights: 500 Internal Server Error {"error":{"message":"failed to call stage_weights: stage_weights failed on 1 worker(s): RuntimeError('stage failed'). Call stage_weights again before the next update.","type":"InternalServerError","param":null,"code":500}}
+        /start_weight_update: 500 Internal Server Error {"error":{"message":"failed to call start_weight_update: stage_weights failed on 1 worker(s): RuntimeError('stage failed'). Call stage_weights again before the next update.","type":"InternalServerError","param":null,"code":500}}"#]].assert_eq(&responses.join("\n"));
+    expect_test::expect![[r#"
+        [
+            "stage_weights",
+            "staging_status",
+            "staging_status",
+            "start_weight_update",
+            "finish_weight_update",
+            "stage_weights",
+            "staging_status",
+            "staging_status",
+            "staging_status",
+        ]
+    "#]]
+    .assert_debug_eq(&calls.lock().unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -652,6 +762,8 @@ async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
         ("/update_weights", r#"{"update_info":null}"#),
         ("/update_weights", r#"{"update_info":1}"#),
         ("/update_weights", r#"{"update_info":[{},null]}"#),
+        ("/stage_weights", "{}"),
+        ("/stage_weights", r#"{"update_info":1}"#),
         ("/finish_weight_update", "{"),
         ("/finish_weight_update", r#"{"weight_version":1}"#),
         ("/finish_weight_update", r#"{"model":"invalid"}"#),
@@ -673,7 +785,7 @@ async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}: {body}");
     }
     let metrics_after = METRICS.render().unwrap();
-    for operation in ["init", "update", "finish"] {
+    for operation in ["init", "stage", "update", "finish"] {
         assert_eq!(
             metric_delta(
                 &metrics_before,

@@ -25,7 +25,7 @@ use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::EngineCoreReadyResponse;
 use crate::protocol::lora::LoraRequest;
 use crate::protocol::request::EngineCoreRequest;
-use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel};
+use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel, StagingStatus};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
 
@@ -39,6 +39,11 @@ mod stream;
 pub use health::NotReady;
 pub use state::RequestObserver;
 pub use stream::{EngineCoreOutputStream, EngineCoreStreamDelivery, EngineCoreStreamOutput};
+
+/// How often [`EngineCoreClient::wait_for_staging`] polls the workers, as
+/// Python's `_STAGING_POLL_INTERVAL_S`: each poll costs the engines a step of
+/// async-scheduling overlap.
+const STAGING_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// How the frontend acquires its request/response transport with Python
 /// `EngineCoreProc`s.
@@ -1015,8 +1020,60 @@ impl EngineCoreClient {
         Ok(())
     }
 
-    /// Start a weight update for the base model.
+    /// Stage the next weight version on every worker while the engines keep
+    /// serving, and return once every worker has finished staging.
+    pub async fn stage_weights(&self, update_info: JsonValue) -> Result<()> {
+        self.collective_rpc(
+            "stage_weights",
+            None,
+            Vec::<JsonValue>::new(),
+            BTreeMap::from([("update_info".to_string(), update_info)]),
+        )
+        .await?;
+        self.wait_for_staging().await
+    }
+
+    /// Wait until every worker has finished its last `stage_weights`, failing
+    /// with [`Error::StagingFailed`] if any worker's stage failed.
+    ///
+    /// Workers cannot hold an RPC reply open without stalling model execution,
+    /// so this polls their `staging_status`, which reports done when nothing
+    /// was staged.
+    async fn wait_for_staging(&self) -> Result<()> {
+        loop {
+            // A status read, so no readiness recheck as `collective_rpc` does.
+            let per_engine: Vec<Vec<StagingStatus>> = self
+                .call_utility(
+                    "collective_rpc",
+                    (
+                        "staging_status",
+                        None::<f64>,
+                        Vec::<JsonValue>::new(),
+                        BTreeMap::<String, JsonValue>::new(),
+                    ),
+                )
+                .await?;
+            let statuses = per_engine.into_iter().flatten().collect_vec();
+            if statuses.iter().all(|status| status.done) {
+                let errors = statuses.into_iter().filter_map(|status| status.error).collect_vec();
+                return match errors.first() {
+                    None => Ok(()),
+                    Some(first_error) => Err(Error::StagingFailed {
+                        failed_workers: errors.len(),
+                        first_error: first_error.clone(),
+                    }),
+                };
+            }
+            tokio::time::sleep(STAGING_POLL_INTERVAL).await;
+        }
+    }
+
+    /// Start a weight update for the base model, once staging has finished.
+    ///
+    /// Staging is checked on every worker first, so a failed stage fails the
+    /// call before any worker starts.
     pub async fn start_weight_update(&self) -> Result<()> {
+        self.wait_for_staging().await?;
         self.collective_rpc_with(
             self.inner.readiness().withdraw_until_recheck(),
             "start_weight_update",
@@ -1028,8 +1085,10 @@ impl EngineCoreClient {
         Ok(())
     }
 
-    /// Start a weight update for the speculative draft model.
+    /// Start a weight update for the speculative draft model, once staging has
+    /// finished, as [`Self::start_weight_update`].
     pub async fn start_draft_weight_update(&self) -> Result<()> {
+        self.wait_for_staging().await?;
         self.collective_rpc_with(
             self.inner.readiness().withdraw_until_recheck(),
             "start_draft_weight_update",
