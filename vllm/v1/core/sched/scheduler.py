@@ -677,13 +677,16 @@ class Scheduler(SchedulerInterface):
             return num_new_tokens
 
         block_size = self.cache_config.block_size
+        cache_block_size = (
+            block_size if self.mamba_partial_cache_hit else self.block_size
+        )
         ckpt_block_size = (
             self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
         )
         last_cache_position = get_reusable_prefix_length(
             request.num_tokens,
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
-            alignment_tokens=block_size,
+            alignment_tokens=cache_block_size,
         )
 
         end = start + num_new_tokens
@@ -732,7 +735,7 @@ class Scheduler(SchedulerInterface):
         # Floored to the block grid: a sub-block junction's state is not
         # separately cacheable, and a chunk starting mid-block must still stop
         # at the block boundary.
-        block_floored = junction // block_size * block_size
+        block_floored = junction // cache_block_size * cache_block_size
         # Past the prompt the manager writes nothing, so fall back to the
         # block-floored stop rather than dropping it: a resumed request replaying
         # output tokens can still observe a junction there.
