@@ -164,6 +164,40 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   us per layer, M = 1..48, TP2 / TP4; then e2e (AgentX, InferenceX#3690
   recipe).
 
+### gfx942 at TP8: the cases that need eight MI300X
+
+CI's MI300 nodes have 1, 2 and 4 GPUs, so its gfx942 steps
+(`.buildkite/test_areas/monokernels.yaml`) skip every TP8 case, and with them
+what the ranks of the fast build (`MonoBuild.fast`) exchange. Run the two
+files on eight MI300X before changing this directory:
+
+```bash
+pytest -v -s tests/models/test_dsv41_mono_numerics.py
+pytest -v -s tests/models/test_dsv41_mono_layers.py
+```
+
+They give `11 passed, 8 skipped` and `12 passed, 12 skipped` there (the skips
+are gfx950's cases), in about 16 and 35 minutes with a cold JIT cache. A node
+of fewer GPUs skips these eleven as "needs 8 GPUs":
+
+- `test_mono_fast_build_matches_main_942`: the fast build against the
+  256-CTA kernels on the same steps, digest by digest on every rank: every
+  output of the whole layer and of the FFN launches, the window cache and
+  the scratch before its roundings, so also the attention all-reduce over
+  the eight ranks. It is skipped, not passed, where the GPUs are not MI300X.
+  `DSV41_MONO_EXACT_INPUTS=300` runs 300 inputs a step shape in place of 4
+  (about 12 minutes).
+- `test_mono_decode_942_replays[8]`: K2 and two FFN launches at three step
+  widths alternating in one graph on one peer buffer, the hand-offs between
+  the ranks.
+- `test_largestep_hook_matches_moe[*-TP8-inter288]` (four cases): the
+  large-step MoE on the layer's weight copies against vLLM's MoE.
+- `test_mono_decode_matches_the_model[auto-8-8]`, `[auto-8-42]`, `[auto-8-48]`
+  and `[auto-8-96]`: a five-layer model's decode steps of 8, 42, 48 and 96
+  rows with `--monokernel` on and off.
+- `test_largestep_in_padded_cuda_graphs[TP8-45req-padded-to-48]`: the
+  large-step block in padded CUDA graphs against eager steps.
+
 ## Step glue and fused LM head (gfx950; `amd/model_state.py`, `glue.py`, `lm_head/`)
 
 `DeepseekV41RocmModelState` (the model's own `get_model_state_cls`) attaches
