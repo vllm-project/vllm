@@ -92,6 +92,74 @@ def _get_write_geometry_key(kv_cache: torch.Tensor) -> WriteGeometryKey:
     return (tuple(kv_cache.shape), tuple(kv_cache.stride()), kv_cache.dtype)
 
 
+class WriteCoverageError(MoRIIOError):
+    """WRITE coverage is invalid before any RDMA operation is submitted."""
+
+
+def _validate_write_block_counts(
+    local_blocks: list[int], remote_blocks: list[int], has_mamba: bool
+) -> None:
+    extra_blocks = len(remote_blocks) - len(local_blocks)
+    if extra_blocks != 0 and not (has_mamba and extra_blocks == 1):
+        raise WriteCoverageError(
+            "WRITE source and destination block counts do not match: "
+            f"{len(local_blocks)} != {len(remote_blocks)}"
+        )
+
+
+def validate_write_allocation(
+    task: WriteTask,
+    allocation: RemoteAllocInfo,
+    has_mamba: bool,
+    mamba_groups: frozenset[int] = frozenset(),
+    dcp_groups: dict[int, int] | None = None,
+) -> None:
+    """Reject incomplete WRITE coverage before any layer submits a transfer."""
+    local_tokens = task.num_prompt_tokens
+    remote_tokens = allocation.num_prompt_tokens
+    if (
+        type(local_tokens) is not int
+        or type(remote_tokens) is not int
+        or local_tokens <= 0
+        or local_tokens != remote_tokens
+    ):
+        raise WriteCoverageError(
+            "WRITE prompt token counts are missing or do not match: "
+            f"prefill={local_tokens}, decode={remote_tokens}. "
+            "Both peers must support WRITE token coverage validation."
+        )
+    if task.prompt_fingerprint is not None and (
+        allocation.prompt_fingerprint != task.prompt_fingerprint
+    ):
+        raise WriteCoverageError("WRITE prompt content does not match")
+    remote_blocks = allocation.block_ids
+    if remote_blocks is None or len(task.local_block_ids) != len(remote_blocks):
+        raise WriteCoverageError(
+            "WRITE source and destination cache groups do not match"
+        )
+    for group, (local, remote) in enumerate(
+        zip(task.local_block_ids, remote_blocks, strict=True)
+    ):
+        if group in mamba_groups:
+            if len(local) != 1 or len(remote) != 1:
+                raise WriteCoverageError(
+                    "WRITE requires one Mamba state slot per group"
+                )
+        else:
+            dcp_size = (dcp_groups or {}).get(group, 1)
+            if dcp_size > 1:
+                # DCP packs several producer blocks into each consumer block;
+                # unused destination capacity can include lookahead slots.
+                needed = (len(local) + dcp_size - 1) // dcp_size
+                if len(remote) < needed:
+                    raise WriteCoverageError(
+                        f"WRITE DCP destination needs {needed} blocks, "
+                        f"but allocated {len(remote)}"
+                    )
+            else:
+                _validate_write_block_counts(local, remote, has_mamba)
+
+
 class MoRIIOWriter:
     """Handles write operations for KV cache transfers.
 
@@ -329,15 +397,16 @@ class MoRIIOWriter:
                 # )
                 continue
 
-            # Execute the task
-            try:
-                self._execute_write_task(task)
-            except Exception:
-                logger.exception(
-                    "Write task failed for request %s, marking done",
-                    task.request_id,
-                )
-                self._mark_request_done(task.transfer_id)
+            self._try_execute_write_task(task)
+
+    def _try_execute_write_task(self, task: WriteTask) -> None:
+        try:
+            self._execute_write_task(task)
+        except Exception as exc:
+            logger.exception("Write task failed for request %s", task.request_id)
+            self._mark_request_done(task.transfer_id)
+            if isinstance(exc, WriteCoverageError):
+                self._notify_write_failed(task, str(exc))
 
     def _process_deferred_tasks(self) -> None:
         """Process tasks that were previously deferred."""
@@ -355,31 +424,25 @@ class MoRIIOWriter:
                 self._clear_transfer_state(task.transfer_id, task.transfer_state)
                 continue
             if self._is_remote_ready(task):
-                try:
-                    self._execute_write_task(task)
-                except Exception:
-                    logger.exception(
-                        "Deferred write task failed for request %s, marking done",
-                        task.request_id,
-                    )
-                    self._mark_request_done(task.transfer_id)
+                self._try_execute_write_task(task)
             elif (
                 now - task.enqueue_time > defer_timeout
                 and self.worker.moriio_wrapper.fail_unallocated_write(task.transfer_id)
             ):
-                self._notify_write_failed(task, now - task.enqueue_time)
+                self._notify_write_failed(
+                    task, f"timed out after {now - task.enqueue_time:.1f}s"
+                )
             else:
                 still_deferred.append(task)
 
         self._deferred_tasks = still_deferred
 
-    def _notify_write_failed(self, task: WriteTask, age: float) -> None:
+    def _notify_write_failed(self, task: WriteTask, reason: str) -> None:
         self._clear_transfer_state(task.transfer_id)
         logger.error(
-            "Deferred write task for request %s timed out after %.1fs waiting "
-            "for remote blocks",
+            "WRITE transfer failed for request %s: %s",
             task.request_id,
-            age,
+            reason,
         )
         self._send_write_failed(task)
 
@@ -523,6 +586,15 @@ class MoRIIOWriter:
             )
             return
 
+        mamba_groups = (
+            frozenset(
+                group
+                for layer, group in getattr(self.worker, "layer_to_group", {}).items()
+                if self.worker._is_mamba_layer(layer)
+            )
+            if self.worker._has_mamba
+            else frozenset()
+        )
         is_mamba = self.worker._is_mamba_layer(task.layer_name)
         layer_mapping = task.tp_mapping
         if task.tp_mapping is not None and not is_mamba:
@@ -561,6 +633,27 @@ class MoRIIOWriter:
             self._send_write_failed(task, request_info.decode_dp_rank)
             return
 
+        # Validate every target before submitting any layer's transfer.
+        prepared_targets = []
+        for target, target_engine_id in zip(targets, engine_ids):
+            sessions, remote_moriio_meta = self.worker._get_built_session(
+                target_engine_id
+            )
+            dcp_groups = {}
+            dcp_size = remote_moriio_meta.dcp_size or 1
+            if dcp_size > 1 and self.worker.dcp_size == 1:
+                dcp_groups = {
+                    self.worker.layer_to_group[layer]: dcp_size
+                    for layer, spec in self.worker.layer_to_spec.items()
+                    if spec.dcp_sharded
+                }
+            validate_write_allocation(
+                task, request_info, self.worker._has_mamba, mamba_groups, dcp_groups
+            )
+            prepared_targets.append(
+                (target, target_engine_id, sessions, remote_moriio_meta)
+            )
+
         # Wait for CUDA event
         # The attention computation of the current layer cannot
         # overlap with the kv transfer task,
@@ -568,11 +661,7 @@ class MoRIIOWriter:
         # This event is used to synchronize the kv transfer and computation tasks.
         task.event.synchronize()
 
-        for target, target_engine_id in zip(targets, engine_ids):
-            # Get or create sessions
-            sessions, remote_moriio_meta = self.worker._get_built_session(
-                target_engine_id
-            )
+        for target, target_engine_id, sessions, remote_moriio_meta in prepared_targets:
             if is_mamba:
                 plans = self._prepare_mamba_transfer_plans(
                     task, request_info, target, remote_moriio_meta, target_engine_id
@@ -650,6 +739,10 @@ class MoRIIOWriter:
             if self.worker._has_mamba:
                 # D can reserve a tail block for the token recomputed locally.
                 remote_blocks = remote_blocks[: len(local_blocks)]
+            if not dcp_write:
+                _validate_write_block_counts(
+                    local_blocks, remote_blocks, self.worker._has_mamba
+                )
             runs = None
             if dcp_write:
                 block_size = self.worker.layer_to_spec[task.layer_name].block_size
@@ -1385,6 +1478,8 @@ class MoRIIOWrapper:
                 ),
                 num_skip_blocks=int(data.get("num_skip_blocks", 0)),
                 decode_dp_rank=decode_dp_rank,
+                num_prompt_tokens=data.get("num_prompt_tokens"),
+                prompt_fingerprint=data.get("prompt_fingerprint"),
             )
 
     def _handle_write_done_message(self, data: dict):
