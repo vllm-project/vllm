@@ -774,9 +774,6 @@ class HiSparseRuntime:
         self.host_pool: HiSparseHostPool | None = None
         self.request_state_indices: torch.Tensor | None = None
         self.device_group_index = -1
-        self._layer_ready_event: torch.Event | None = None
-        self._swap_staged = False
-        self._swap_step = 0
         self.layer_hot_cache: LayerHotCache | None = None
         self._layer_pool_plan: tuple[torch.Tensor, ...] | None = None
         self._layer_owners: torch.Tensor | None = None
