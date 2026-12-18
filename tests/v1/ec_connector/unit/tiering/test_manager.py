@@ -314,7 +314,7 @@ def test_shutdown_drains_prefetch_and_releases_ready_reservations():
 
 
 @pytest.fixture
-def indexed_scheduler(tmp_path, request, monkeypatch):
+def indexed_scheduler(tmp_path, request):
     """Real local config, mmap, index, executor and scheduler."""
     from transformers import LlamaConfig
 
@@ -329,7 +329,6 @@ def indexed_scheduler(tmp_path, request, monkeypatch):
         ECTieringScheduler,
     )
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model_path = tmp_path / "model"
     LlamaConfig(
         architectures=["LlamaForCausalLM"],
