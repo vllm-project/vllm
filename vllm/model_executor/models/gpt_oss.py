@@ -41,6 +41,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.ep_weight_filter import get_linear_expert_range
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     make_attention_sink,
@@ -1321,9 +1322,8 @@ class GptOssModel(nn.Module, EagleModelMixin):
         ep_rank = get_ep_group().rank_in_group
         num_experts = self.config.num_local_experts
         # Same split as `determine_expert_map`: the first ranks take the remainder.
-        experts_per_rank, remainder = divmod(num_experts, ep_size)
-        ep_rank_start = ep_rank * experts_per_rank + min(ep_rank, remainder)
-        ep_rank_end = ep_rank_start + experts_per_rank + (ep_rank < remainder)
+        local_experts = get_linear_expert_range(num_experts, ep_size, ep_rank)
+        ep_rank_start, ep_rank_end = local_experts.start, local_experts.stop
 
         quant_method = (
             self.config.quantization_config["quant_method"]
