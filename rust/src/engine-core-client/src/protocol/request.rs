@@ -143,6 +143,12 @@ pub struct EngineCoreRequest {
     pub block_hashes: Option<Vec<BlockHash>>,
 }
 
+/// A prefix-cache block hash, carried as msgpack bin like Python `bytes`.
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BlockHash(#[serde_as(as = "serde_with::Bytes")] pub Vec<u8>);
+
 impl<'a> From<&'a lora::LoraRequest> for LoraKey<'a> {
     fn from(lora: &'a lora::LoraRequest) -> Self {
         Self {
