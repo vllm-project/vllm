@@ -48,6 +48,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from .conformer_encoder import ConformerEncoder
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsMultiModal,
     SupportsTranscription,
     _require_is_multimodal,
@@ -309,7 +310,7 @@ class FireRedASR2MultiModalProcessor(
     dummy_inputs=FireRedASR2DummyInputsBuilder,
 )
 class FireRedASR2ForConditionalGeneration(
-    nn.Module, SupportsTranscription, SupportsMultiModal
+    nn.Module, SupportsTranscription, SupportsMultiModal, SupportsEagle3
 ):
     packed_modules_mapping = {
         "self_attn.qkv_proj": [
