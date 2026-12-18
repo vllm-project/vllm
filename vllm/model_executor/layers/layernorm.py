@@ -122,6 +122,8 @@ class RMSNorm(CustomOp):
                 residual=residual,
             )
 
+        # VLLM_COMPILE sets global IR priority to "native" for Inductor;
+        # eager enforce_enable callers (e.g. ViTs) invoke vllm_c directly.
         if self._enforce_enable and self.variance_size_override is None:
             if residual is None:
                 op = ir.ops.rms_norm
