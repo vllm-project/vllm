@@ -37,7 +37,7 @@ from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.platforms import current_platform
 
-from ..utils import _SPAWN_CHILD_ENV, multi_gpu_test
+from ..utils import multi_gpu_test
 from .registry import (
     _TEXT_GENERATION_EXAMPLE_MODELS,
     HF_EXAMPLE_MODELS,
@@ -127,16 +127,13 @@ def _sparse_mla_supported() -> bool:
 # to every process that runs the model.
 inductor_config._config["deterministic"].env_value_force = True
 
-# A spawned test child reads the cache its pytest parent filled.
-if os.environ.get(_SPAWN_CHILD_ENV) != "1":
-    ModelRegistry.fill_model_info_cache()
 # Examples that need remote code are left out until a CI run shows their status.
 PP_ARCHS = sorted(
     arch
     for arch, example in _TEXT_GENERATION_EXAMPLE_MODELS.items()
     if not example.trust_remote_code
     and (info := ModelRegistry._try_inspect_model_cls(arch))
-    and info.supports_pp
+    and "pp" in info.features
 )
 
 

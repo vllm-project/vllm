@@ -844,7 +844,9 @@ def report_usage_stats(
     )
 
     if model_config.using_transformers_backend():
-        backend_cls = model_config._model_info.architecture
+        backend_cls = model_config.registry.class_name(
+            model_config._architecture, model_config
+        )
         # Show what was wrapped e.g. TransformersForCausalLM(Starcoder2ForCausalLM)
         architecture = f"{backend_cls}({model_config.architectures[0]})"
     else:

@@ -48,7 +48,6 @@ CHECK_STRINGS = {
             # pickle
             "vllm/multimodal/hasher.py",
             "vllm/transformers_utils/config.py",
-            "vllm/model_executor/models/registry.py",
             "vllm/compilation/caching.py",
             "vllm/env_override.py",
             "vllm/compilation/piecewise_backend.py",

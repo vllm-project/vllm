@@ -27,11 +27,13 @@ vLLM's plugin system uses the standard Python `entry_points` mechanism. This mec
     # inside `vllm_add_dummy_model/__init__.py` file
     def register():
         from vllm import ModelRegistry
+        from vllm.models.model_info import ModelInfo
 
         if "MyLlava" not in ModelRegistry.get_supported_archs():
             ModelRegistry.register_model(
                 "MyLlava",
                 "vllm_add_dummy_model.my_llava:MyLlava",
+                model_info=ModelInfo(features={"multimodal", "pp"}),
             )
     ```
 

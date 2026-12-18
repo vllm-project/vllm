@@ -324,9 +324,9 @@ def _extract_tuple_dict_entries(
         if not matched:
             continue
         for val in node.value.values:
-            if not (isinstance(val, ast.Tuple) and len(val.elts) == 2):
+            if not (isinstance(val, ast.Tuple) and len(val.elts) >= 2):
                 continue
-            e0, e1 = val.elts
+            e0, e1 = val.elts[:2]
             if (
                 isinstance(e0, ast.Constant)
                 and isinstance(e1, ast.Constant)

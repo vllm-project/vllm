@@ -97,7 +97,7 @@ def lookup_model_facts(args: argparse.Namespace) -> ModelFacts:
     supports_mm = model_config.supports_multimodal_inputs
     return ModelFacts(
         runner_type=model_config.runner_type,
-        supports_transcription=model_config._model_info.supports_transcription,
+        supports_transcription="transcription" in model_config._model_info.tasks,
         supports_multimodal_inputs=supports_mm,
         requires_rust_frontend=(
             supports_mm and MULTIMODAL_REGISTRY.requires_rust_frontend(model_config)
