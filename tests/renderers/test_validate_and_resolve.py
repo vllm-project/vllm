@@ -12,7 +12,7 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from vllm.renderers.hf import HfRenderer
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import ChatParams, RawChatParams
 from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
 
 # ============================================================================
@@ -61,8 +61,8 @@ def _make_chat_params(
     chat_template_kwargs: dict | None = None,
     reasoning_effort: str | None = None,
     mm_processor_kwargs: dict | None = None,
-) -> ChatParams:
-    return ChatParams(
+) -> RawChatParams:
+    return RawChatParams(
         chat_template=chat_template,
         chat_template_content_format=chat_template_content_format,  # type: ignore[arg-type]
         chat_template_kwargs=(
@@ -100,7 +100,7 @@ def _call_validate_request_mm_kwargs(
 
 
 def _call_resolve(
-    renderer: HfRenderer, chat_params: ChatParams, **kwargs
+    renderer: HfRenderer, chat_params: RawChatParams, **kwargs
 ) -> ChatParams:
     return renderer.resolve_chat_params(chat_params, **kwargs)
 
@@ -359,13 +359,14 @@ class TestValidateRequestChatTemplateKwargsServerOwned:
 # ============================================================================
 
 
-class TestResolveChatParamsReasoningEffortCleanup:
-    """`reasoning_effort` is folded into kwargs and cleared afterwards."""
+class TestResolveChatParamsReasoningEffort:
+    def test_effort_only_in_template_kwargs(self, make_renderer) -> None:
+        request = _make_chat_params(reasoning_effort="high")
+        resolved = _call_resolve(make_renderer(), request)
 
-    def test_top_level_field_cleared(self, make_renderer) -> None:
-        renderer = make_renderer()
-        resolved = _call_resolve(renderer, _make_chat_params(reasoning_effort="high"))
-        assert resolved.reasoning_effort is None
+        assert resolved.get_apply_chat_template_kwargs()["reasoning_effort"] == "high"
+        assert not hasattr(resolved, "reasoning_effort")
+        assert request.reasoning_effort == "high"
 
 
 class TestResolveChatParamsTemplate:
@@ -429,6 +430,40 @@ class TestResolveChatParamsContentFormat:
 
 class TestResolveChatParamsTemplateKwargs:
     """Request kwargs override resolver kwargs and config defaults when set."""
+
+    def test_implicit_flags_do_not_change_template_kwargs(self, make_renderer) -> None:
+        resolved = _call_resolve(make_renderer(), RawChatParams())
+
+        assert isinstance(resolved, ChatParams)
+        assert resolved.add_generation_prompt is True
+        assert resolved.continue_final_message is False
+        kwargs = resolved.get_apply_chat_template_kwargs()
+        assert "add_generation_prompt" not in kwargs
+        assert "continue_final_message" not in kwargs
+
+    def test_flags_use_merged_kwargs(self, make_renderer) -> None:
+        renderer = make_renderer(
+            chat_template_config=_make_config(
+                default_chat_template_kwargs={
+                    "add_generation_prompt": True,
+                    "continue_final_message": True,
+                }
+            )
+        )
+        request = RawChatParams(
+            chat_template_kwargs={
+                "add_generation_prompt": False,
+                "continue_final_message": None,
+            }
+        )
+        resolved = _call_resolve(renderer, request)
+
+        assert resolved.add_generation_prompt is False
+        assert resolved.continue_final_message is True
+        kwargs = resolved.get_apply_chat_template_kwargs()
+        assert kwargs["add_generation_prompt"] is False
+        assert kwargs["continue_final_message"] is True
+        assert request.chat_template_kwargs["continue_final_message"] is None
 
     def test_template_kwargs_merged_into_defaults(self, make_renderer) -> None:
         renderer = make_renderer(

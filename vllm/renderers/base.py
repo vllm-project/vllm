@@ -67,7 +67,13 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import ChatParams, TokenizeParams, filter_unset_kwargs, merge_kwargs
+from .params import (
+    ChatParams,
+    RawChatParams,
+    TokenizeParams,
+    filter_unset_kwargs,
+    merge_kwargs,
+)
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
@@ -631,7 +637,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
     def resolve_chat_params(
         self,
-        chat_params: ChatParams,
+        chat_params: RawChatParams,
         *,
         template_config: "ChatTemplateConfig | None" = None,
         template_kwargs: dict[str, Any] | None = None,
@@ -642,36 +648,27 @@ class BaseRenderer(ABC, Generic[_T]):
         # Entrypoints pass request kwargs through. The renderer filters out
         # None and "auto" before merging defaults. Even without defaults,
         # drop these keys so templates and parsers see the same kwargs.
-        chat_params = replace(
-            chat_params,
-            chat_template_kwargs=filter_unset_kwargs(chat_params.chat_template_kwargs),
-        )
+        kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
         effort = chat_params.reasoning_effort
-        if config is not None:
-            effort = config.resolve_reasoning_effort(effort)
-        if effort is not None:
-            kwargs = merge_kwargs(
-                chat_params.chat_template_kwargs, {"reasoning_effort": effort}
-            )
-            kwargs.setdefault("enable_thinking", effort != "none")
-            chat_params = replace(
-                chat_params, chat_template_kwargs=kwargs, reasoning_effort=None
-            )
+        template = chat_params.chat_template
+        content_format = chat_params.chat_template_content_format
         defaults = None
         if config is not None:
+            effort = config.resolve_reasoning_effort(effort)
+            template = template or config.chat_template
+            content_format = config.resolve_content_format(content_format)
             defaults = config.default_chat_template_kwargs
-            chat_params = replace(
-                chat_params,
-                chat_template=chat_params.chat_template or config.chat_template,
-                chat_template_content_format=config.resolve_content_format(
-                    chat_params.chat_template_content_format
-                ),
-            )
+        if effort is not None:
+            kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
+            kwargs.setdefault("enable_thinking", effort != "none")
         if template_kwargs:
             defaults = merge_kwargs(defaults, template_kwargs)
-        return chat_params.with_defaults(
-            defaults, default_mm_processor_kwargs=mm_processor_kwargs
-        )
+        return ChatParams.from_raw(
+            chat_params,
+            chat_template=template,
+            chat_template_content_format=content_format,
+            chat_template_kwargs=kwargs,
+        ).with_defaults(defaults, default_mm_processor_kwargs=mm_processor_kwargs)
 
     def validate_chat_template(
         self,
@@ -1669,12 +1666,17 @@ class BaseRenderer(ABC, Generic[_T]):
         if overrides := prompt_extras.pop("media_io_kwargs", None):
             media_io_kwargs = merge_media_io_kwargs(media_io_kwargs, overrides)
 
+        tokenize = self.tokenize_in_chat_template
+        kwargs = chat_params.chat_template_kwargs
+        if (
+            media_io_kwargs is chat_params.media_io_kwargs
+            and kwargs.get("tokenize") is tokenize
+        ):
+            return chat_params
+
         return replace(
             chat_params,
-            chat_template_kwargs={
-                **chat_params.chat_template_kwargs,
-                "tokenize": self.tokenize_in_chat_template,
-            },
+            chat_template_kwargs={**kwargs, "tokenize": tokenize},
             media_io_kwargs=media_io_kwargs,
         )
 

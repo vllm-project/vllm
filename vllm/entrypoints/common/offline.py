@@ -21,7 +21,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer, ChatParams, merge_kwargs
+from vllm.renderers import BaseRenderer, ChatParams, RawChatParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
@@ -189,7 +189,7 @@ class OfflineInferenceMixin:
         )
 
         return self.renderer.resolve_chat_params(
-            ChatParams(
+            RawChatParams(
                 chat_template=chat_template,
                 chat_template_content_format=chat_template_content_format,
                 chat_template_kwargs=kwargs,
@@ -205,9 +205,10 @@ class OfflineInferenceMixin:
     ) -> Sequence[EngineInput]:
         """Render conversations with the resolved chat parameters."""
         renderer = self.renderer
-        if chat_params is None:
-            chat_params = self._resolve_chat_params()
-        mm_processor_kwargs = chat_params.mm_processor_kwargs
+        renderer_chat_params = (
+            self._resolve_chat_params() if chat_params is None else chat_params
+        )
+        mm_processor_kwargs = renderer_chat_params.mm_processor_kwargs
         # The chat template is responsible for emitting BOS/EOS, so do not let
         # the tokenizer add them again unless the caller asks for it. This
         # matches the online chat API (`ChatCompletionRequest.add_special_tokens`
@@ -226,7 +227,7 @@ class OfflineInferenceMixin:
 
         _, engine_inputs = renderer.render_chat(
             conversations,
-            chat_params,
+            renderer_chat_params,
             tok_params,
             prompt_extras=prompt_extras,
         )
@@ -399,7 +400,7 @@ class OfflineInferenceMixin:
         seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_convs))
         seq_priority = self._priority_to_seq(priority, len(seq_convs))
 
-        chat_params = self._resolve_chat_params(
+        renderer_chat_params = self._resolve_chat_params(
             chat_template=chat_template,
             chat_template_content_format=chat_template_content_format,
             chat_template_kwargs=chat_template_kwargs,
@@ -414,13 +415,15 @@ class OfflineInferenceMixin:
         # <|channel>, <|tool_call>, <|"|>), automatically set
         # skip_special_tokens=False so these tokens are preserved in
         # output.text for downstream parsing.
-        kwargs = chat_params.chat_template_kwargs
+        kwargs = renderer_chat_params.chat_template_kwargs
         if kwargs.get("enable_thinking") or kwargs.get("tools"):
             seq_params = self._adjust_params_for_parsing(seq_params)
 
         return self._render_and_add_requests(
             prompts=(
-                self._preprocess_chat([conv], chat_params, tokenization_kwargs)[0]
+                self._preprocess_chat(
+                    [conv], renderer_chat_params, tokenization_kwargs
+                )[0]
                 for conv in maybe_tqdm(
                     seq_convs,
                     use_tqdm=use_tqdm,

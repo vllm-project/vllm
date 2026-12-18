@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, get_args, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast, get_args, overload
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
@@ -130,7 +130,7 @@ def recursively_merge_kwargs(
 
 
 @dataclass(frozen=True, slots=True)
-class ChatParams:
+class _BaseChatParams:
     """Configuration to control how to parse chat messages."""
 
     chat_template: str | None = None
@@ -157,15 +157,35 @@ class ChatParams:
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
 
+
+@dataclass(frozen=True, slots=True)
+class RawChatParams(_BaseChatParams):
+    """Request parameters before applying renderer defaults."""
+
     reasoning_effort: str | None = None
     """Raw request-level reasoning effort, resolved before rendering."""
+
+
+_CHAT_PARAM_FIELDS = tuple(f.name for f in fields(_BaseChatParams) if f.init)
+
+
+@dataclass(frozen=True, slots=True)
+class ChatParams(_BaseChatParams):
+    """Effective chat parameters without injecting defaults into template kwargs."""
+
+    @classmethod
+    def from_raw(cls, params: RawChatParams, **overrides: Any) -> Self:
+        for name in _CHAT_PARAM_FIELDS:
+            if name not in overrides:
+                overrides[name] = getattr(params, name)
+        return cls(**overrides)
 
     def with_defaults(
         self,
         default_chat_template_kwargs: dict[str, Any] | None = None,
         default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
         default_mm_processor_kwargs: dict[str, Any] | None = None,
-    ):
+    ) -> Self:
         if (
             not default_chat_template_kwargs
             and not default_media_io_kwargs
@@ -200,6 +220,14 @@ class ChatParams:
         )
         kwargs["return_dict"] = False
         return kwargs
+
+    @property
+    def add_generation_prompt(self) -> bool:
+        return bool(self.chat_template_kwargs.get("add_generation_prompt", True))
+
+    @property
+    def continue_final_message(self) -> bool:
+        return bool(self.chat_template_kwargs.get("continue_final_message", False))
 
 
 @dataclass(frozen=True, slots=True)

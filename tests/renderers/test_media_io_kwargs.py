@@ -472,7 +472,23 @@ class TestChatPath:
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
     def test_request_kwargs_merged_into_chat_params(self, is_async):
         r = self._run(REQ_KW, is_async=is_async)
-        assert r._chat_params_seen[-1].media_io_kwargs == REQ_KW
+        params = r._chat_params_seen[-1]
+        assert params.media_io_kwargs == REQ_KW
+        assert params.chat_template_kwargs == {"tokenize": False}
+
+    def test_reuse_prepared_params_until_media_changes(self):
+        renderer = _StubRenderer()
+        params = ChatParams(chat_template_kwargs={"tokenize": False})
+        conversations = [[{"role": "user", "content": "hi"}]]
+
+        renderer.render_chat(conversations, params, object())
+        assert renderer._chat_params_seen[-1] is params
+
+        renderer.render_chat(
+            conversations, params, object(), prompt_extras={"media_io_kwargs": REQ_KW}
+        )
+        assert renderer._chat_params_seen[-1].media_io_kwargs == REQ_KW
+        assert params.media_io_kwargs is None
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
     def test_request_overrides_chat_defaults(self, monkeypatch, is_async):

@@ -10,7 +10,7 @@ from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer, ChatParams
+from vllm.renderers import BaseRenderer, ChatParams, RawChatParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
@@ -84,7 +84,9 @@ class PoolingIOProcessor:
         requests: Sequence[AnyRenderParam]
 
         if isinstance(request, PoolingChatLikeRequest):
-            chat_params = self._resolve_chat_params(request.build_chat_params())
+            renderer_chat_params = self._resolve_chat_params(
+                request.build_chat_params()
+            )
             num_requests = 1
             chat_tok_params = request.build_tok_params(
                 self.model_config, self.renderer.default_chat_tok_params
@@ -99,7 +101,7 @@ class PoolingIOProcessor:
             requests = [
                 EncodeChatRenderParams(
                     conversations=request.messages,
-                    chat_params=chat_params,
+                    chat_params=renderer_chat_params,
                     tok_params=chat_tok_params,
                     prompt_extras=ctx.prompt_extras,
                     params=params_seq[i],
@@ -302,7 +304,7 @@ class PoolingIOProcessor:
             is not None
         )
 
-    def _resolve_chat_params(self, chat_params: ChatParams) -> ChatParams:
+    def _resolve_chat_params(self, chat_params: RawChatParams) -> ChatParams:
         renderer = self.renderer
         config = self.chat_template_config
         renderer.validate_chat_template(
