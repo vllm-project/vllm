@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use xgrammar_structural_tag::format::{EndBoundary, Format, JsonSchemaFormat, TokenFormat};
 
 pub use crate::schema::JsonType;
-use crate::schema::{self, OptionSource, SchemaOption, SchemaRoot};
+use crate::schema::{self, AdditionalProperties, OptionSource, SchemaOption, SchemaRoot};
 
 /// The schema accepting any value.
 static ANY_SCHEMA: Value = Value::Bool(true);
@@ -142,6 +142,36 @@ impl ValueOption<'_> {
             OptionSource::Any => text(),
         })
     }
+}
+
+/// A value whose text carries no type marker: string options as raw text that
+/// ends before any of `terminators`, every other option as JSON, or `None`
+/// when none of `options` can be rendered.
+///
+/// When the schema constrains nothing there (every option takes any value of
+/// its type, a string among them) and `terminators` are all among the
+/// request's excludes, the value is the raw text alone: the JSON options then
+/// exclude the same substrings, so their text is a subset of the raw text.
+pub fn untyped_value(options: &[ValueOption<'_>], terminators: &[&str]) -> Option<Format> {
+    let excludes = &options.first()?.cx.options.excludes;
+    let unconstrained = options.iter().all(|option| matches!(option.source, OptionSource::Any));
+    let same_excludes = terminators
+        .iter()
+        .all(|terminator| excludes.iter().any(|exclude| exclude == terminator));
+    if unconstrained
+        && same_excludes
+        && let Some(string) = options.iter().find(|option| option.ty == JsonType::String)
+    {
+        return string.raw_string(terminators);
+    }
+    let values = options
+        .iter()
+        .filter_map(|option| match option.ty {
+            JsonType::String => option.raw_string(terminators),
+            _ => Some(option.json()),
+        })
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then(|| one_of(values))
 }
 
 /// Request options that also apply to nested JSON schema regions.
@@ -261,47 +291,25 @@ pub fn parameters(
     let parameter =
         |key: ParameterKey<'_>, schema: &Value| syntax.parameter(key, &cx.value_options(schema));
 
-    match cx.root.resolved() {
-        Value::Object(schema) => {
-            let additional = match schema.get("additionalProperties") {
-                Some(Value::Bool(false)) => None,
-                Some(additional) => parameter(ParameterKey::Free, additional),
-                // Strict schemas allow no undeclared properties, and a schema
-                // without declared properties allows any.
-                None if schema.contains_key("properties") => None,
-                None => parameter(ParameterKey::Free, &ANY_SCHEMA),
-            };
-            let required = schema
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|required| required.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-                .unwrap_or_default();
-            let declared = schema
-                .get("properties")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flatten()
-                .filter_map(|(key, schema)| {
-                    Some(Parameter {
-                        key: key.clone(),
-                        format: parameter(ParameterKey::Declared(key), schema)?,
-                        required: required.contains(&key.as_str()),
-                    })
-                })
-                .collect();
-            Parameters {
-                declared,
-                additional,
-            }
-        }
-        Value::Bool(false) => Parameters {
-            declared: vec![],
-            additional: None,
-        },
-        _ => Parameters {
-            declared: vec![],
-            additional: parameter(ParameterKey::Free, &ANY_SCHEMA),
-        },
+    let object = cx.root.object();
+    let additional = match object.additional {
+        AdditionalProperties::Forbidden => None,
+        AdditionalProperties::Any => parameter(ParameterKey::Free, &ANY_SCHEMA),
+        AdditionalProperties::Schema(schema) => parameter(ParameterKey::Free, schema),
+    };
+    let declared = object
+        .properties()
+        .filter_map(|(key, schema)| {
+            Some(Parameter {
+                key: key.clone(),
+                format: parameter(ParameterKey::Declared(key), schema)?,
+                required: object.is_required(key),
+            })
+        })
+        .collect();
+    Parameters {
+        declared,
+        additional,
     }
 }
 
@@ -461,15 +469,8 @@ mod tests {
         }
 
         fn parameter(&self, key: ParameterKey<'_>, options: &[ValueOption<'_>]) -> Option<Format> {
-            let values = options
-                .iter()
-                .filter_map(|option| match option.ty {
-                    JsonType::String => option.raw_string(&["</parameter>"]),
-                    _ => Some(option.json()),
-                })
-                .collect::<Vec<_>>();
-            (!values.is_empty())
-                .then(|| key.tag("<parameter=", ">", one_of(values), "</parameter>"))
+            let value = untyped_value(options, &["</parameter>"])?;
+            Some(key.tag("<parameter=", ">", value, "</parameter>"))
         }
     }
 
@@ -828,6 +829,73 @@ mod tests {
                         `</parameter>`
                       `\n`
             "#]],
+        );
+    }
+
+    #[test]
+    fn untyped_values_collapse_to_raw_text_only_when_it_covers_every_option() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "any": {},
+                "id": { "anyOf": [{ "type": "string" }, { "type": "integer" }] },
+                "nothing": { "type": "unknown", "nullable": true }
+            },
+            "required": ["any", "id", "nothing"]
+        });
+        // The terminator is among the excludes, so the JSON options exclude
+        // it too.
+        check_with(
+            schema.clone(),
+            &Untyped,
+            &ArgumentOptions {
+                excludes: vec!["</parameter>".to_string()],
+                ..Default::default()
+            },
+            expect![[r#"
+                sequence
+                  `\n`
+                  sequence
+                    tag `<parameter=any>` text excluding [`</parameter>`, `</parameter>`] `</parameter>`
+                    `\n`
+                  sequence
+                    tag `<parameter=id>` .. `</parameter>`
+                      or
+                        text excluding [`</parameter>`, `</parameter>`]
+                        json(integer) excluding [`</parameter>`]
+                    `\n`
+                  sequence
+                    tag `<parameter=nothing>` json(null) excluding [`</parameter>`] `</parameter>`
+                    `\n`
+            "#]],
+        );
+        // JSON options may contain the terminator, which the raw text excludes.
+        check(
+            schema,
+            &Untyped,
+            expect![[r#"
+            sequence
+              `\n`
+              sequence
+                tag `<parameter=any>` .. `</parameter>`
+                  or
+                    text excluding [`</parameter>`]
+                    json(number)
+                    json(boolean)
+                    json(null)
+                    json({ ... })
+                    json(any[])
+                `\n`
+              sequence
+                tag `<parameter=id>` .. `</parameter>`
+                  or
+                    text excluding [`</parameter>`]
+                    json(integer)
+                `\n`
+              sequence
+                tag `<parameter=nothing>` json(null) `</parameter>`
+                `\n`
+        "#]],
         );
     }
 

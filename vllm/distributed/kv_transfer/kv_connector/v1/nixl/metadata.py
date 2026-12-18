@@ -5,6 +5,8 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+from huggingface_hub import ResolvedRevision
+
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
@@ -33,6 +35,10 @@ PUSH_REG_NOTIF_PREFIX = b"PUSH_REG:"
 
 # Lease renewal notification, D worker -> P worker: HB_NOTIF_PREFIX + "req1,req2".
 HB_NOTIF_PREFIX = "HB:"
+# Push-mode WRITE completion notif carrying the producer's KV checksums:
+# KV_CHECKSUM_NOTIF_PREFIX + msgpack((request_id, tp_size, checksums)).
+# Without checksums the notif is "request_id:tp_size".
+KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #
 # NIXL Connector Version
 #
@@ -71,8 +77,9 @@ HB_NOTIF_PREFIX = "HB:"
 #      physical_blocks_per_group, and layer_num_kv_heads with each layer's
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
+#  20: Push WRITE completion notifs can carry KV checksums
 #
-NIXL_CONNECTOR_VERSION: int = 19
+NIXL_CONNECTOR_VERSION: int = 20
 
 
 @dataclass(slots=True)
@@ -154,7 +161,7 @@ def _get_speculative_compatibility_factors(
     return {
         "method": speculative_config.method,
         "model": draft_model_config.model,
-        "revision": draft_model_config.revision,
+        "revision": _revision_compat_factor(draft_model_config.revision),
         "code_revision": draft_model_config.code_revision,
         "parallel_drafting": speculative_config.parallel_drafting,
         "kv_cache_dtype": str(kv_cache_dtype),
@@ -164,19 +171,27 @@ def _get_speculative_compatibility_factors(
     }
 
 
-def compute_nixl_compatibility_hash(
+def _revision_compat_factor(revision: str | None) -> str | None:
+    """Hash the resolved commit only when `--revision` was explicitly passed."""
+    if isinstance(revision, ResolvedRevision):
+        return revision.resolved if revision.initial is not None else None
+    return revision
+
+
+def get_nixl_compatibility_factors(
     vllm_config: VllmConfig,
     attn_backend_name: str,
     transfer_mode: str = "pull",
-) -> str:
-    """Compute compatibility hash for NIXL KV transfer.
+) -> dict[str, Any]:
+    """Return the factors hashed by `compute_nixl_compatibility_hash`.
 
     Hash only the factors that affect whether two NIXL instances can
     successfully transfer KV cache data.
 
     Factors included:
     - vLLM version and NIXL connector version
-    - Model architecture (name, dtype, KV heads, layers)
+    - Model identity (name, and resolved revision when pinned with `--revision`)
+    - Model architecture (dtype, KV heads, layers)
     - KV cache format (dtype, sliding window)
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
@@ -195,11 +210,10 @@ def compute_nixl_compatibility_hash(
     time to be more or less permissive.
 
     Returns:
-        SHA-256 hex digest
+        The factors, keyed by name.
 
     """
     from vllm import __version__ as vllm_version
-    from vllm.config.utils import hash_factors
 
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
@@ -211,6 +225,7 @@ def compute_nixl_compatibility_hash(
         "nixl_connector_version": NIXL_CONNECTOR_VERSION,
         # Model architecture - affects KV cache shape
         "model": model_config.model,
+        "revision": _revision_compat_factor(model_config.revision),
         "dtype": str(model_config.dtype),
         "num_kv_heads": model_config.get_total_num_kv_heads(),
         "head_size": model_config.get_head_size(),
@@ -218,6 +233,7 @@ def compute_nixl_compatibility_hash(
         # Attention backend and KV cache dtype affect memory layout
         "attn_backend_name": attn_backend_name,
         "cache_dtype": str(cache_config.cache_dtype),
+        "sliding_window_cache_dtype": str(cache_config.sliding_window_cache_dtype),
         "is_hma_enabled": is_hma_enabled,
         "speculative_config": _get_speculative_compatibility_factors(vllm_config),
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
@@ -233,18 +249,29 @@ def compute_nixl_compatibility_hash(
         and kv_transfer_config.get_from_extra_config("mamba_checkpoint_backoff", False)
     ):
         factors["mamba_checkpoint_backoff"] = True
+    return factors
 
-    compat_hash = hash_factors(factors)
-    logger.debug(
-        "NIXL compatibility hash: %s (model=%s, dtype=%s, num_kv_heads=%d, "
-        "cache_dtype=%s, attn_backend=%s)",
-        compat_hash,
-        factors["model"],
-        factors["dtype"],
-        factors["num_kv_heads"],
-        factors["cache_dtype"],
-        attn_backend_name,
+
+def compute_nixl_compatibility_hash(
+    vllm_config: VllmConfig,
+    attn_backend_name: str,
+    transfer_mode: str = "pull",
+) -> str:
+    """Compute compatibility hash for NIXL KV transfer.
+
+    See `get_nixl_compatibility_factors` for the factors hashed.
+
+    Returns:
+        SHA-256 hex digest
+
+    """
+    from vllm.config.utils import hash_factors
+
+    factors = get_nixl_compatibility_factors(
+        vllm_config, attn_backend_name, transfer_mode=transfer_mode
     )
+    compat_hash = hash_factors(factors)
+    logger.debug("NIXL compatibility hash: %s, factors: %s", compat_hash, factors)
     return compat_hash
 
 
@@ -323,6 +350,9 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # transfer_id) to be matched against pending D registrations on the
         # P worker.
         self.push_finished_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
+        # Push mode (P side): KV checksums of push_finished_blocks requests,
+        # sent to D on the WRITE completion notif.
+        self.push_finished_kv_checksums: dict[ReqId, bytes] = {}
 
     def _add_new_req(
         self,

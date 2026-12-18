@@ -148,6 +148,10 @@ class XPUPlatformBase(Platform):
     ]
 
     @classmethod
+    def get_hisparse_backend_cls(cls) -> str | None:
+        return "vllm.v1.hisparse.backend.XPUHiSparseBackend"
+
+    @classmethod
     def import_kernels(cls) -> None:
         # Do not import vllm._C
         with contextlib.suppress(ImportError):
@@ -435,6 +439,10 @@ class XPUPlatformBase(Platform):
                     "Use an unquantized KV cache dtype or disable "
                     "VLLM_BATCH_INVARIANT."
                 )
+
+        cache_config = vllm_config.cache_config
+        if cache_config.enable_extensible_kv_cache is None:
+            cache_config.enable_extensible_kv_cache = False
 
         compilation_config = vllm_config.compilation_config
         if compilation_config.compile_sizes is None:
@@ -756,6 +764,12 @@ class XPUPlatformBase(Platform):
     @classmethod
     def use_custom_op_collectives(cls) -> bool:
         return True
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(
+        cls, cpu_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.ops._C.get_xpu_view_from_cpu_tensor(cpu_tensor)
 
 
 # Level Zero Sysman (pyzes) backed XPU platform.
