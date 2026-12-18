@@ -7,7 +7,7 @@ manager and receive buffer on CPU (transport faked) and check that a request
 finishing before it is scheduled gives its receive-buffer slots back, without
 dropping anything a live request needs.
 
-The buffer holds exactly two embeddings, so a third successful push means an
+The default buffer holds exactly two embeddings, so a third successful push means an
 earlier slot was reclaimed.
 """
 
@@ -412,14 +412,42 @@ def test_late_report_does_not_settle_a_newer_load_of_the_same_image(ec):
     assert not ec.sched.ensure_cache_available(second, 0)
 
 
+@pytest.mark.parametrize("shard_count", [1, 2])
 @pytest.mark.parametrize("encoded_first", [True, False])
 def test_image_without_a_slot_does_not_fail_the_rest_of_its_batch(
-    ec, monkeypatch, request, encoded_first
+    ec, monkeypatch, request, encoded_first, shard_count
 ):
-    ec.worker._control_port = port = get_open_port()
-    ec.worker.start_services()
+    cfg = config_mod.MooncakeECConfig.from_vllm_config(None)
+    consumers = [ec]
+    if shard_count == 2:
+        # Only the second shard runs out of space for h3.
+        larger = replace(cfg, pool_size=3 * SLOT)
+        monkeypatch.setattr(
+            config_mod.MooncakeECConfig,
+            "from_vllm_config",
+            classmethod(lambda c, v: larger),
+        )
+        worker = worker_mod.ECMooncakeWorker(SimpleNamespace(model_config=None))
+        request.addfinalizer(worker.close)
+        consumers.insert(0, _Env(None, worker))
+        destinations = {}
+        reserve = worker._reserve_push_destination
+
+        def track_destination(payload):
+            reply = reserve(payload)
+            destinations[payload["transfer_id"]] = reply["dst_ptr"]
+            return reply
+
+        monkeypatch.setattr(worker, "_reserve_push_destination", track_destination)
+
+    for consumer in consumers:
+        consumer.worker._control_port = get_open_port()
+        consumer.worker.start_services()
+    first = consumers[0].worker
+    first._control_server.peer_ports = [c.worker._control_port for c in consumers]
+    addr = f"tcp://127.0.0.1:{first._control_port}"
     cfg = replace(
-        config_mod.MooncakeECConfig.from_vllm_config(None),
+        cfg,
         is_producer=True,
         is_consumer=False,
         control_timeout_ms=10_000,
@@ -434,7 +462,7 @@ def test_image_without_a_slot_does_not_fail_the_rest_of_its_batch(
     metadata = ECMooncakeConnectorMetadata(
         pushes=[
             ECMooncakePushSpec(
-                mm_hash, NBYTES, SHAPE, "bfloat16", f"tcp://127.0.0.1:{port}", tid
+                mm_hash, NBYTES, SHAPE, "bfloat16", addr, tid, request_id=f"req-{tid}"
             )
             for mm_hash, tid in items
         ]
@@ -452,14 +480,23 @@ def test_image_without_a_slot_does_not_fail_the_rest_of_its_batch(
         assert time.monotonic() < deadline
         time.sleep(0.001)
 
-    ec.load(
-        ECMooncakeConnectorMetadata(
-            loads=[
-                ECMooncakeLoadSpec(mm_hash, NBYTES, SHAPE, "bfloat16", tid)
-                for mm_hash, tid in items[1:]
-            ]
-        )
+    if shard_count == 2:
+        # Before loading h1 and h2, the only available slot must be the
+        # one released after the other shard rejected h3.
+        assert first._reservations.status("t4") is None
+        probe = consumers[0].reserve("probe", "new-image")
+        assert probe is not None and probe.allocation is not None
+        assert probe.allocation.tensor.data_ptr() == destinations["t4"]
+        first._reservations.cancel("probe", probe.reservation_id, abandon=True)
+
+    loads = ECMooncakeConnectorMetadata(
+        loads=[
+            ECMooncakeLoadSpec(mm_hash, NBYTES, SHAPE, "bfloat16", tid)
+            for mm_hash, tid in items[1:]
+        ]
     )
-    assert ec.encoder_cache.keys() == {"h1", "h2"}
-    for mm_hash, tensor in ec.encoder_cache.items():
-        assert torch.equal(tensor, images[mm_hash])
+    for consumer in consumers:
+        consumer.load(loads)
+        assert consumer.encoder_cache.keys() == {"h1", "h2"}
+        for mm_hash, tensor in consumer.encoder_cache.items():
+            assert torch.equal(tensor, images[mm_hash])
