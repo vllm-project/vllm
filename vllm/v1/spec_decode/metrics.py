@@ -132,6 +132,7 @@ class SpecDecodingLogging:
 
         # Conventionally, mean acceptance length includes the bonus token
         mean_acceptance_length = 1 + (num_accepted_tokens / num_drafts)
+        mean_draft_length = num_draft_tokens / num_drafts
 
         # Over the drafts that reached each position: a draft can be shorter
         # than num_speculative_tokens, e.g. under dynamic speculative decoding.
@@ -149,6 +150,7 @@ class SpecDecodingLogging:
         log_fn(
             "SpecDecoding metrics: "
             "Mean acceptance length: %.2f, "
+            "Mean draft length: %.2f, "
             "Accepted throughput: %.2f tokens/s, "
             "Drafted throughput: %.2f tokens/s, "
             "Accepted: %d tokens, "
@@ -157,6 +159,7 @@ class SpecDecodingLogging:
             "Per-position acceptance rate: %s, "
             "Avg Draft acceptance rate: %.1f%%",
             mean_acceptance_length,
+            mean_draft_length,
             accepted_throughput,
             draft_throughput,
             num_accepted_tokens,
@@ -219,6 +222,12 @@ class SpecDecodingProm:
       1 + (
       rate(vllm:spec_decode_num_accepted_tokens_total[$interval]) /
       rate(vllm:spec_decode_num_drafts_total[$interval]))
+
+    The mean draft length, which is below num_speculative_tokens when drafts
+    are shortened (e.g. by draft_early_exit), can be calculated using:
+
+      rate(vllm:spec_decode_num_draft_tokens_total[$interval]) /
+      rate(vllm:spec_decode_num_drafts_total[$interval])
 
     A per-position acceptance rate vector can be computed using
 

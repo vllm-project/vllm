@@ -267,7 +267,7 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 | Outcome | Meaning |
 | --- | --- |
 | `applied` | The action covered the key: a retain's lease holds it, or an invalidate drops it now or once its transfers finish. |
-| `not_cached` | The key is not in the CPU cache or is already invalidated. |
+| `not_cached` | The chunk is absent or already invalidated. A request-scoped invalidate also counts a replaced chunk here and leaves its replacement intact. |
 | `lease_limit` | A new `cpu.retain` lease hit the active lease limit. |
 | `retained` | A `cpu.invalidate` left the key cached because another live lease still retains it. |
 

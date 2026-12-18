@@ -1181,6 +1181,53 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(second, other) is None
         assert self.manager.commit_hits(second[:2], other) is not None
 
+    def test_refused_recommit_drops_the_plans_queued_promotions(self, manager_setup):
+        """A refused re-commit drops the promotions the plan queued, so their
+        room is free for another request."""
+        first, more = to_keys(range(3)), to_keys(range(3, 9))
+        for key in [*first, *more]:
+            self.secondary_tier1.chunks[key] = True
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+
+        assert self.manager.commit_hits(first, _CTX) is not None
+        assert self.manager.commit_hits([*first, *more], _CTX) is None
+        assert self.manager.commit_hits(more[:5], other) is not None
+
+    def test_shrinking_recommit_drops_the_promotions_of_dropped_keys(
+        self, manager_setup
+    ):
+        """A re-commit that drops keys drops their queued promotions too."""
+        first, more = to_keys(range(3)), to_keys(range(3, 8))
+        for key in [*first, *more]:
+            self.secondary_tier1.chunks[key] = True
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+
+        assert self.manager.commit_hits(first, _CTX) is not None
+        assert self.manager.commit_hits(more[:2], _CTX) is not None
+        assert self.manager.commit_hits(more[2:], other) is not None
+
+    def test_refused_recommit_keeps_a_promotion_another_plan_waits_on(
+        self, manager_setup
+    ):
+        """A promotion another request's plan reuses stays queued when the
+        request that queued it drops it."""
+        first, more = to_keys(range(3)), to_keys(range(3, 9))
+        for key in [*first, *more]:
+            self.secondary_tier1.chunks[key] = True
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+
+        assert self.manager.commit_hits(first, _CTX) is not None
+        assert self.manager.commit_hits(first[:1], other) is not None
+        assert self.manager.commit_hits([*first, *more], _CTX) is None
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.lookup(first[0], other) is not LookupResult.MISS
+
     def test_store_of_a_queued_promotion_holds_its_room(self, manager_setup):
         """A store that writes keys queued for promotion holds their slots,
         so admission does not count that room twice."""
