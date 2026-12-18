@@ -38,6 +38,27 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 logger = init_logger(__name__)
 
 
+@contextmanager
+def preserve_serving_state(model_runner: GPUModelRunner) -> Generator[None]:
+    """Keep a warmup out of the request pool and the KV cache."""
+    # After the drain only parked streaming sessions still hold a slot, and
+    # those are re-added from NewRequestData on their next chunk.
+    _remove_all_requests(model_runner)
+    model_runner.block_tables.redirect_writes_to_null_block = True
+    try:
+        yield
+    finally:
+        _remove_all_requests(model_runner)
+        model_runner.block_tables.redirect_writes_to_null_block = False
+        if model_runner.kv_block_zeroer is not None:
+            model_runner.kv_block_zeroer.zero_block_ids([0])
+
+
+def _remove_all_requests(model_runner: GPUModelRunner) -> None:
+    for req_id in list(model_runner.req_states.req_id_to_index):
+        model_runner._remove_request(req_id)
+
+
 def _reserved_block_count(
     num_tokens: int,
     group: KVCacheGroup,
@@ -160,6 +181,9 @@ class _WarmupBlockIds:
             kv_cache_config.pool_num_blocks(pool_id) for pool_id in range(1, num_pools)
         ]
         self._num_allocated = [0] * num_pools
+        self.writes_to_null_block = (
+            model_runner.block_tables.redirect_writes_to_null_block
+        )
 
     def _blocks_per_pool(self, block_counts: Sequence[int]) -> list[int]:
         per_pool = [0] * len(self._capacities)
@@ -181,7 +205,10 @@ class _WarmupBlockIds:
         )
 
     def ensure(self, num_reqs: int, block_counts: Sequence[int]) -> None:
-        """Commit the extensible KV cache blocks `num_reqs` requests address."""
+        """Commit the extensible KV cache blocks `num_reqs` requests address:
+        none while their writes go to the null block."""
+        if self.writes_to_null_block:
+            return
         num_blocks = 1 + num_reqs * self._blocks_per_pool(block_counts)[0]
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
 
@@ -720,11 +747,7 @@ def _warmup_kernels(
         model_runner.scheduler_config.max_num_seqs,
         max(prompt_len, decode_query_len),
     )
-    block_tables = getattr(model_runner, "block_tables", None)
-    null_blocks = block_tables is not None and (
-        block_tables.redirect_writes_to_null_block
-    )
-    if any(decode_block_counts) and not null_blocks:
+    if any(decode_block_counts) and not blocks.writes_to_null_block:
         # Encoder-only models allocate no KV blocks, so this cap doesn't apply.
         num_reqs = min(num_reqs, max(1, blocks.num_reqs_fitting(decode_block_counts)))
         blocks.ensure(num_reqs, decode_block_counts)
