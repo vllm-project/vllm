@@ -149,7 +149,7 @@ def test_speculators_model(vllm_runner, example_prompts, monkeypatch, config):
 
 
 @pytest.mark.slow_test
-@large_gpu_mark(min_gb=40)
+@large_gpu_mark(min_gb=24)
 @pytest.mark.parametrize("config", SPECULATOR_CONFIGS)
 def test_speculators_correctness(monkeypatch, config):
     """E2E correctness test via the speculators auto-detect path.
