@@ -1401,20 +1401,20 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         if self.kv_cache_dtype == "fp8_ds_mla":
             # The fp8_ds_mla branch of forward_mqa routes to aiter's Triton
             # sparse_mla_fwd, which reads the fp8_dsv32_mla layout on gfx950
-            # and, in gfx942's native fnuz, on gfx942.
+            # and, in gfx942's native fnuz, on gfx942. On gfx1250-strict (A0),
+            # AITER supports 512+64 geometry without attention sinks.
             from vllm.platforms.rocm import get_cdna_version, on_gfx1250
 
             if get_cdna_version() not in (3, 4):
                 a0_supported = False
                 if on_gfx1250():
-                    try:
-                        from aiter.ops.triton.attention.sparse_mla import (
-                            is_gfx1250_strict_fp8_ds_mla_supported,
-                        )
-                    except ImportError:
-                        pass  # Older AITER builds do not expose this capability.
-                    else:
-                        a0_supported = is_gfx1250_strict_fp8_ds_mla_supported()
+                    from aiter.ops.triton.attention import sparse_mla
+
+                    # Older AITER builds do not expose this capability.
+                    capability = getattr(
+                        sparse_mla, "is_gfx1250_strict_fp8_ds_mla_supported", None
+                    )
+                    a0_supported = capability is not None and capability()
                 if not a0_supported:
                     raise NotImplementedError(
                         "ROCM_AITER_MLA_SPARSE with kv_cache_dtype=fp8_ds_mla "
