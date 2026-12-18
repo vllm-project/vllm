@@ -9,9 +9,9 @@ incoming request length, so their blocks are checked at lookup.
 A node is keyed by the request's block hash at its position, so a request
 matches the deepest node among its own block hashes.
 
-The cache tracks which nodes hold a block. The pool tracks whether any do
-(`cache_held`) separately from active request references (`ref_cnt`). An idle
-held block counts toward available capacity but stays off the free queue.
+Each node adds one cache reference per block it stores. Inherited blocks
+stay with the parent. The pool tracks active request references separately.
+An idle held block counts toward available capacity but stays off the free queue.
 When the queue runs short, the pool asks the cache to evict snapshots.
 A hybrid node can give up its state and keep shared KV for its children.
 
@@ -30,7 +30,6 @@ repairs the node from another cached copy or drops it and its subtree.
 import itertools
 from collections import OrderedDict
 from collections.abc import (
-    Callable,
     Iterable,
     Iterator,
     Mapping,
@@ -111,7 +110,6 @@ class SnapshotNode:
         "pins",
         "alive",
         "last_use",
-        "canon",
     )
 
     def __init__(
@@ -128,7 +126,7 @@ class SnapshotNode:
         # Per KV cache group, the blocks overlapping `[parent.position,
         # position)`; with hits finer than a block, the first one can also be
         # the parent's last. For a tail group, those of them it has cached.
-        # Empty for window and scratch groups. Like `owner`, hidden from the
+        # Empty for window and scratch groups. Hidden from the
         # cyclic GC: they hold only blocks.
         for group in blocks:
             gc_untrack(group)
@@ -145,9 +143,6 @@ class SnapshotNode:
         # Clock value of the last touch: a full-attention release through
         # it, or its unpin.
         self.last_use = 0
-        # Bit `gid`: the full blocks in this group were the pool's first
-        # copies at lookup. They stay first while held.
-        self.canon = 0
         gc_untrack(self)
 
     def chain(self) -> list["SnapshotNode"]:
@@ -177,8 +172,7 @@ class _ReqState:
 
 class SnapshotCachePool(Protocol):
     """The pool surface `SnapshotCache` uses: reads of the physical copies
-    of a key and of the idle blocks it holds, `retain_cache_held` when a first
-    snapshot holds a block, and one write, a key inside a block (`_cover`).
+    of a key and of idle blocks, and one write, a key inside a block (`_cover`).
     `BlockPool` implements it; the cache in turn is the pool's
     `EvictionSource`."""
 
@@ -193,8 +187,6 @@ class SnapshotCachePool(Protocol):
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock] | None: ...
 
-    def is_block_unmaterialized(self, block: KVCacheBlock) -> bool: ...
-
     def cache_partial_block(
         self,
         request: Request,
@@ -204,17 +196,10 @@ class SnapshotCachePool(Protocol):
         block_size: int,
     ) -> BlockHashWithGroupId | None: ...
 
-    def retain_cache_held(self, block: KVCacheBlock) -> None: ...
-
     def iter_cached_idle_blocks(self) -> Iterator[KVCacheBlock]: ...
 
 
 _Holder = tuple["SnapshotNode", int]
-
-
-def _holders(value: "_Holder | list[_Holder]") -> "Sequence[_Holder]":
-    """An `owner` value as a sequence: one holder is stored bare."""
-    return value if isinstance(value, list) else (value,)
 
 
 class SnapshotCache:
@@ -272,12 +257,6 @@ class SnapshotCache:
         # Window-only layouts: snapshots composed at lookup (`_compose`).
         self.composable = self.hybrid and not self.pending_group_ids
         self.nodes: dict[BlockHash, SnapshotNode] = {}
-        # block_id -> [(node, group id)] for every block live nodes hold: one
-        # entry for a prefix or state block, several for a shared window block
-        # or a composed snapshot's prefix block. The lists and entries are
-        # hidden from the cyclic GC: no node refers back to them. A single
-        # holder is stored bare (the common case); `_holders` reads either.
-        self.owner: dict[int, _Holder | list[_Holder]] = {}
         # Eviction candidates, least recently used first (by `last_use`).
         self.lru: OrderedDict[SnapshotNode, None] = OrderedDict()
         # Hybrid: superseded candidates, evicted before `lru` in FIFO order.
@@ -295,8 +274,6 @@ class SnapshotCache:
         # With hits inside a block: per block still held, the groups of
         # `_released` that trim it in this call.
         self._trims: dict[int, list[list[KVCacheBlock]]] = {}
-        # Whether this call held again a block it had released.
-        self._reheld = False
 
     def _key(self, block_hashes: Sequence[BlockHash], position: int) -> BlockHash:
         return block_hashes[position // self.hash_block_size - 1]
@@ -337,69 +314,22 @@ class SnapshotCache:
             and node.blocks[gid][-1] is block
         )
 
-    def _needed_key(
-        self, node: SnapshotNode, gid: int, block: KVCacheBlock
-    ) -> tuple[BlockHashWithGroupId, int]:
-        """The key of `block` that `node` resumes from, and its tokens."""
-        if self._keyed_at_node(node, gid, block):
-            return make_block_hash_with_group_id(node.key, gid), node.position
-        assert block.block_hash is not None and block.block_hash_num_tokens is not None
-        return block.block_hash, block.block_hash_num_tokens
-
     def kept_keys(self, block: KVCacheBlock) -> dict[BlockHashWithGroupId, int]:
-        """The keys of `block` to keep while nodes hold it: those they resume
-        from, and its full-block key (a duplicate of a resumable prefix, as
-        block mode keeps it). Empty if no node holds it."""
-        entries = self.owner.get(block.block_id)
-        if entries is None:
-            return {}
-        keep = dict(self._needed_key(n, gid, block) for n, gid in _holders(entries))
+        """A partial KV key belongs to the snapshot ending at that boundary."""
         assert block.block_hash is not None and block.block_hash_num_tokens
+        gid = get_group_id(block.block_hash)
+        keep = {}
+        if gid in self.kv_group_ids:
+            for key in self._keys(block):
+                node = self.nodes.get(get_block_hash(key))
+                if node is not None and node.blocks[gid][-1] is block:
+                    keep[key] = node.position
         if (
-            block.block_hash_num_tokens
-            % self.block_sizes[get_group_id(block.block_hash)]
+            gid not in self.kv_group_ids
+            or not block.block_hash_num_tokens % self.block_sizes[gid]
         ):
-            return keep
-        keep[block.block_hash] = block.block_hash_num_tokens
+            keep[block.block_hash] = block.block_hash_num_tokens
         return keep
-
-    def _own(
-        self, node: SnapshotNode, gid: int, blocks: Iterable[KVCacheBlock]
-    ) -> None:
-        entry = gc_untrack((node, gid))
-        owner = self.owner
-        for block in blocks:
-            entries = owner.get(block.block_id)
-            if entries is None:
-                assert block.ref_cnt
-                owner[block.block_id] = entry
-                self._hold(block)
-            elif isinstance(entries, list):
-                entries.append(entry)
-            else:
-                owner[block.block_id] = gc_untrack([entries, entry])
-
-    def _hold(self, block: KVCacheBlock) -> None:
-        """A first node holds `block`."""
-        if block.cache_held:
-            # It lost its last hold earlier in this call (`_take_released`).
-            self._reheld = True
-        else:
-            self.pool.retain_cache_held(block)
-
-    def _disown(self, node: SnapshotNode, block: KVCacheBlock) -> bool:
-        """Drop `node`'s holds on `block`; True if they were its last."""
-        entries = self.owner.get(block.block_id)
-        if isinstance(entries, list):
-            entries[:] = [entry for entry in entries if entry[0] is not node]
-            if entries:
-                if len(entries) == 1:
-                    self.owner[block.block_id] = entries[0]
-                return False
-        elif entries is None or entries[0] is not node:
-            return False
-        del self.owner[block.block_id]
-        return True
 
     def _eligible(self, node: SnapshotNode) -> bool:
         if not node.alive or node.pins:
@@ -431,25 +361,21 @@ class SnapshotCache:
         node = self._find_snapshot(block_hashes, limit, num_request_tokens)
         position = node.position if node is not None else 0
         extra = 0
-        tails: dict[int, KVCacheBlock] = {}
         if self.allow_partial_hash_hits:
             # A new partial key can refer to KV this step has not written yet.
             # Only retry below it if it actually ends the shared prefix.
             while True:
                 end = limit
                 for gid in self.kv_group_ids:
-                    end, tail = self._extend_hit(block_hashes, gid, position, end)
+                    end = self._extend_hit(block_hashes, gid, position, end)
                     if gid == self.kv_group_ids[0]:
                         extra = end - position
-                    if tail is not None:
-                        tails[gid] = tail
                 if not end or not self._covered_this_step(block_hashes, end):
                     break
                 limit = end - 1
                 if limit < position:
                     node = self._find_snapshot(block_hashes, limit, num_request_tokens)
                     position = node.position if node is not None else 0
-                tails.clear()
         elif self.hybrid or self.tail_groups:
             # Block mode's shared-prefix junction: full-attention KV cached past
             # the hit (by another branch), so the request saves a state (or the
@@ -467,7 +393,7 @@ class SnapshotCache:
                 if composed is not None:
                     node, position = composed, composed.position
             extra = round_down(end, self.scheduler_block_size) - position
-        blocks = self._hit_blocks(node, block_hashes, num_request_tokens, tails)
+        blocks = self._hit_blocks(node, block_hashes, num_request_tokens)
         return blocks, position, extra
 
     def _extend_hit(
@@ -476,46 +402,27 @@ class SnapshotCache:
         gid: int,
         position: int,
         limit: int,
-    ) -> tuple[int, KVCacheBlock | None]:
-        """Find shared KV beyond a matched snapshot for the next fork.
-        If the hit ends inside a block, use the longest matching copy of
-        that block, as block mode does for copy-on-write.
-        """
-        pool = self.pool
+    ) -> int:
+        """Find a possible fork beyond the hit without replacing its blocks."""
         bs = self.block_sizes[gid]
-        hbs = pool.hash_block_size
+        hbs = self.hash_block_size
         end = position
-        tail = None
-        partial = position % bs
         for p in range(round_down(position, bs) + bs, limit + 1, bs):
-            cached = pool.get_cached_block(block_hashes[p // hbs - 1], [gid])
-            if not cached:
+            if not self.pool.get_cached_block(block_hashes[p // hbs - 1], [gid]):
                 break
-            if partial and end == position:
-                tail = cached[0]
             end = p
         # Only the first missing full block can have a matching partial key.
         top = min(limit, round_down(end, bs) + bs - hbs)
         for i in range(top // hbs, end // hbs, -1):
-            cached = pool.get_cached_block(block_hashes[i - 1], [gid])
-            if cached:
-                if partial and end == position:
-                    tail = cached[0]
-                end = i * hbs
-                break
-        if partial and (tail is None or pool.is_block_unmaterialized(tail)):
-            cached = pool.get_cached_block(block_hashes[position // hbs - 1], [gid])
-            assert cached is not None
-            if tail is None or not pool.is_block_unmaterialized(cached[0]):
-                tail = cached[0]
-        return end, tail
+            if self.pool.get_cached_block(block_hashes[i - 1], [gid]):
+                return i * hbs
+        return end
 
     def _hit_blocks(
         self,
         node: SnapshotNode | None,
         block_hashes: list[BlockHash],
         num_request_tokens: int,
-        tails: dict[int, KVCacheBlock],
     ) -> tuple[list[KVCacheBlock], ...]:
         """Assemble the request's block tables from the matched chain."""
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in self.block_sizes]
@@ -523,49 +430,31 @@ class SnapshotCache:
             return tuple(hit_blocks)
         position = node.position
         chain = node.chain()
-        if not self.hybrid:
-            for gid in self.kv_group_ids:
-                hit_blocks[gid] = [b for n in chain for b in n.blocks[gid]]
-        else:
-            # Hybrid roots can overlap (a junction root inside an older
-            # root's delta): take the copies block mode would, so running
-            # requests share them.
-            get_one_block = self.pool.cached_block_hash_to_block.get_one_block
-            for gid in self.kv_group_ids:
-                # The chain holds a copy of each block below the hit, cached
-                # under the request's key there: take the pool's copy by it.
-                bit = 1 << gid
-                out = hit_blocks[gid]
-                bs = self.block_sizes[gid]
-                for n in chain:
-                    # A child starts with its own copy of a partial parent
-                    # block. Take only complete blocks from each ancestor.
-                    blocks = n.blocks[gid]
-                    if n.position % bs:
-                        blocks = blocks[:-1]
-                    if n.canon & bit:
-                        out.extend(blocks)
-                        continue
-                    same = True
-                    for block in blocks:
-                        assert block.block_hash is not None
-                        cached = get_one_block(block.block_hash)
-                        assert cached is not None
-                        same = same and cached is block
-                        out.append(cached)
-                    if same:
-                        n.canon |= bit
-                assert len(out) == position // bs
-                if position % bs:
-                    out.append(tails[gid])
-        for groups in (self.state_groups, self.tail_groups):
-            for gid, group in groups.items():
-                start, end = group.get_required_context_block_range(
-                    position, num_request_tokens
-                )
-                hit_blocks[gid] = self._window_hit(
-                    block_hashes, gid, position, start, end
-                )
+        for gid in self.kv_group_ids:
+            bs = self.block_sizes[gid]
+            out = hit_blocks[gid]
+            for ancestor in chain:
+                # The child supplies its own copy of a partial parent block.
+                blocks = ancestor.blocks[gid]
+                if ancestor is not node and ancestor.position % bs:
+                    blocks = blocks[:-1]
+                out.extend(blocks)
+
+        if node.state is not None:
+            offset = 0
+            for gid, group in self.state_groups.items():
+                start, end = group.get_required_context_block_range(position, position)
+                size = end - start
+                hit_blocks[gid] = [self.pool.null_block] * start + node.state[
+                    offset : offset + size
+                ]
+                offset += size
+        # Only draft windows depend on the new request's length.
+        for gid, group in self.tail_groups.items():
+            start, end = group.get_required_context_block_range(
+                position, num_request_tokens
+            )
+            hit_blocks[gid] = self._window_hit(block_hashes, gid, position, start, end)
         return tuple(hit_blocks)
 
     def _window_hit(
@@ -630,7 +519,7 @@ class SnapshotCache:
         """The pool's copy of `key` if a snapshot holds it (a block cached by
         a running request alone is its own to commit)."""
         copy = self.pool.cached_block_hash_to_block.get_one_block(key)
-        return copy if copy is not None and copy.block_id in self.owner else None
+        return copy if copy is not None and copy.cache_ref_cnt else None
 
     def _compose(
         self,
@@ -962,15 +851,15 @@ class SnapshotCache:
                 if (
                     block.block_hash is not None
                     and block.block_hash not in held
-                    and block.block_id not in self.owner
+                    and not block.cache_ref_cnt
                 ):
                     node.blocks[gid].append(block)
-                    self._own(node, gid, (block,))
+                    block.cache_ref_cnt += 1
 
     def _attach_state(self, node: SnapshotNode, window: list[KVCacheBlock]) -> None:
         node.state = gc_untrack(window)
-        for gid, blocks in self._windows(node).items():
-            self._own(node, gid, blocks)
+        for block in window:
+            block.cache_ref_cnt += 1
 
     def _uncovered(
         self,
@@ -1071,14 +960,7 @@ class SnapshotCache:
                     return None
                 # A block starting before `start` is the request's own block
                 # at its tip's tail, which only tails may hold.
-                if b.block_id in self.owner and not (
-                    k == first
-                    and start % bs
-                    and all(
-                        self._keyed_at_node(n, g, b)
-                        for n, g in _holders(self.owner[b.block_id])
-                    )
-                ):
+                if b.cache_ref_cnt and not (k == first and start % bs):
                     return None
             blocks[gid] = delta
         return blocks
@@ -1095,7 +977,8 @@ class SnapshotCache:
         """Register a snapshot and its holds. Only a request supplies tail blocks."""
         node = SnapshotNode(key, parent, end, tuple(blocks))
         for gid in self.kv_group_ids:
-            self._own(node, gid, blocks[gid])
+            for block in blocks[gid]:
+                block.cache_ref_cnt += 1
         if tables is not None:
             self._adopt_tails(node, tables)
         if window is not None:
@@ -1212,32 +1095,17 @@ class SnapshotCache:
         return self._take_released()
 
     def _pick_victim(self) -> SnapshotNode | None:
-        """Prefer the first snapshot that frees a block on its own.
-
-        Otherwise start with the first shared block whose holders can all
-        be evicted. Dropping them one at a time will eventually free it.
-        """
+        """Prefer a snapshot that releases an idle block on its own."""
         shared = None
         for node in self.get_eviction_candidates():
-            # An internal node can give up only its state.
             blocks = node.state if self.hybrid and node.children else node.all_blocks()
             assert blocks is not None
             for block in blocks:
                 if block.ref_cnt:
                     continue
-                entries = self.owner.get(block.block_id)
-                if not isinstance(entries, list):
-                    # A single holder is stored as a (node, group) pair.
-                    assert entries is None or entries[0] is node
+                if block.cache_ref_cnt == 1:
                     return node
-                for holder, _ in entries:
-                    if holder is not node:
-                        break
-                else:
-                    return node
-                if shared is None and all(
-                    n in self.deprioritized or n in self.lru for n, _ in entries
-                ):
+                if shared is None:
                     shared = node
         return shared
 
@@ -1263,35 +1131,20 @@ class SnapshotCache:
         """Release the `num_blocks` held blocks that went idle first, as if a
         connector evicted them: their holders move to another cached copy or
         are dropped."""
-        owner = self.owner
-        held = (b for b in self.pool.iter_cached_idle_blocks() if b.block_id in owner)
-        get_blocks = self.pool.cached_block_hash_to_block.get_blocks
-
-        def copy_of(key: BlockHashWithGroupId) -> KVCacheBlock | None:
-            # The first copy that keeps its keys: an idle block this call
-            # released loses them.
-            return next(
-                (c for c in get_blocks(key) if c.ref_cnt or c.block_id in owner), None
-            )
-
-        for block in list(itertools.islice(held, num_blocks)):
-            if block.block_id in owner:
-                assert block.block_hash is not None
-                self._unhold(block, block.block_hash, copy_of)
+        held = (b for b in self.pool.iter_cached_idle_blocks() if b.cache_ref_cnt)
+        lost = {}
+        for block in itertools.islice(held, num_blocks):
+            assert block.block_hash is not None
+            lost[block.block_id] = block.block_hash
+        self._invalidate(lost)
 
     def _take_released(self) -> list[list[KVCacheBlock]]:
         released, self._released = self._released, []
         self._trims.clear()
-        if self._reheld:
-            self._reheld = False
-            if not self.sub_block:
-                # With hits inside a block, the pool trims a block held again.
-                owner = self.owner
-                released = [[b for b in g if b.block_id not in owner] for g in released]
         return released
 
-    def _reclaim(self, node: SnapshotNode, blocks: Sequence[KVCacheBlock]) -> int:
-        """Drop `node`'s holds on `blocks`; return how many idle blocks lost
+    def _reclaim(self, blocks: Sequence[KVCacheBlock]) -> int:
+        """Drop one reference per block. Return how many idle blocks lost
         their last hold. Every block that lost its last hold is released to
         the pool; a block a request holds stays cached for it, and its
         release uncaches it if no node takes it. With hits inside a block, a
@@ -1300,11 +1153,13 @@ class SnapshotCache:
         released: list[KVCacheBlock] = []
         num_released = 0
         for block in blocks:
-            if self._disown(node, block):
+            assert block.cache_ref_cnt > 0
+            block.cache_ref_cnt -= 1
+            if not block.cache_ref_cnt:
                 if not block.ref_cnt:
                     num_released += 1
                 self._untrim(block)
-            elif self.sub_block and block.block_id in self.owner:
+            elif self.sub_block:
                 self._trims.setdefault(block.block_id, []).append(released)
             else:
                 continue
@@ -1323,7 +1178,7 @@ class SnapshotCache:
         assert node.state is not None
         state, node.state = node.state, None
         self._remove_from_eviction_queues(node)
-        moved = self._reclaim(node, state)
+        moved = self._reclaim(state)
         if not node.children and not node.pins:
             moved += self._remove(node)
         return moved
@@ -1356,7 +1211,7 @@ class SnapshotCache:
         node.alive = False
         del self.nodes[node.key]
         self._remove_from_eviction_queues(node)
-        return self._reclaim(node, node.all_blocks())
+        return self._reclaim(node.all_blocks())
 
     def _rehome(
         self,
@@ -1366,18 +1221,14 @@ class SnapshotCache:
     ) -> None:
         """Make `entries` hold `copy` in place of `block`."""
         for node, gid in entries:
-            node.canon = 0
             blocks = node.state if gid in self.state_groups else node.blocks[gid]
             assert blocks is not None
             blocks[blocks.index(block)] = copy
-        owner = self.owner
-        assert copy.block_id not in owner
-        self._hold(copy)
-        if len(entries) == 1:
-            owner[copy.block_id] = gc_untrack(entries[0])
-            return
-        held = owner[copy.block_id] = untracked_list()
-        held.extend(map(gc_untrack, entries))
+        copy.cache_ref_cnt += len(entries)
+        block.cache_ref_cnt -= len(entries)
+        if not block.cache_ref_cnt:
+            self._untrim(block)
+            self._released.append([block])
 
     def rehome(
         self, block: KVCacheBlock, copy: KVCacheBlock
@@ -1389,22 +1240,30 @@ class SnapshotCache:
             `[[block]]`: it lost every hold (`evict`).
 
         """
-        entries = _holders(self.owner.pop(block.block_id))
+        # A copied tail is keyed at the position of each snapshot using it.
+        entries = []
+        for key in self._keys(block):
+            node = self.nodes.get(get_block_hash(key))
+            if node is not None:
+                gid = get_group_id(key)
+                blocks = node.state if gid in self.state_groups else node.blocks[gid]
+                if blocks and block in blocks:
+                    entries.append((node, gid))
+        assert len(entries) == block.cache_ref_cnt
         self._rehome(entries, block, copy)
-        self._released.append([block])
         return self._take_released()
 
     def rekey_kept_keys(self, block: KVCacheBlock) -> set[BlockHashWithGroupId]:
         """The keys `block` keeps when it grows a longer key: with hits inside
         a block, those its full-attention holders resume from (it still holds
         their KV)."""
-        if not self.sub_block:
+        assert block.block_hash is not None
+        if (
+            not self.sub_block
+            or get_group_id(block.block_hash) not in self.kv_group_ids
+        ):
             return set()
-        return {
-            self._needed_key(node, gid, block)[0]
-            for node, gid in _holders(self.owner[block.block_id])
-            if gid in self.kv_group_ids
-        }
+        return set(self.kept_keys(block))
 
     def on_uncached(
         self, block: KVCacheBlock, key: BlockHashWithGroupId
@@ -1418,52 +1277,56 @@ class SnapshotCache:
             and lost every hold.
 
         """
-        get_one_block = self.pool.cached_block_hash_to_block.get_one_block
-        self._unhold(block, key, get_one_block)
+        self._invalidate({block.block_id: key})
         return self._take_released()
 
-    def _unhold(
-        self,
-        block: KVCacheBlock,
-        key: BlockHashWithGroupId,
-        copy_of: Callable[[BlockHashWithGroupId], KVCacheBlock | None],
-    ) -> None:
-        """Move each holder of `block` to the copy `copy_of` gives of the key
-        it resumes from (`key` unless keyed at the holder), or drop it."""
-        by_key: dict[BlockHashWithGroupId, list[tuple[SnapshotNode, int]]] = {}
-        for node, gid in _holders(self.owner.pop(block.block_id)):
-            needed = (
-                make_block_hash_with_group_id(node.key, gid)
-                if self._keyed_at_node(node, gid, block)
-                else key
+    def _invalidate(self, lost: dict[int, BlockHashWithGroupId]) -> None:
+        """Only forced eviction needs to find owners. Scan once for the batch."""
+        affected: dict[tuple[int, BlockHashWithGroupId], list[_Holder]] = {}
+        for node in self.nodes.values():
+            for block in node.all_blocks():
+                key = lost.get(block.block_id)
+                if key is None:
+                    continue
+                gid = get_group_id(key)
+                if self._keyed_at_node(node, gid, block):
+                    key = make_block_hash_with_group_id(node.key, gid)
+                affected.setdefault((block.block_id, key), []).append((node, gid))
+
+        for (block_id, key), entries in affected.items():
+            # An earlier loss can already have invalidated the whole branch.
+            entries = [
+                (node, gid)
+                for node, gid in entries
+                if node.alive
+                and (gid not in self.state_groups or node.state is not None)
+            ]
+            if not entries:
+                continue
+            block = self.pool.blocks[block_id]
+            # Only an active copy is guaranteed to survive the eviction batch.
+            copies = self.pool.cached_block_hash_to_block.get_blocks(key)
+            copy = next(
+                (
+                    b
+                    for b in copies
+                    if b.ref_cnt
+                    and b is not block
+                    and not b.cache_ref_cnt
+                    and (b.block_hash == key or self.sub_block)
+                ),
+                None,
             )
-            by_key.setdefault(needed, []).append((node, gid))
-        self._untrim(block)
-        self._released.append([block])
-        for needed, group in by_key.items():
-            # An earlier key's `_remove` may have dropped these nodes.
-            group = [(node, gid) for node, gid in group if node.alive]
-            if not group:
+            if copy is not None:
+                self._rehome(entries, block, copy)
                 continue
-            copy = copy_of(needed)
-            if (
-                copy is not None
-                and copy.ref_cnt
-                and copy.block_id not in self.owner
-                and (copy.block_hash == needed or self.sub_block)
-            ):
-                # Another cached copy of the same block: keep the nodes.
-                self._rehome(group, block, copy)
-                continue
-            for node, gid in group:
+            for node, gid in entries:
                 if not node.alive:
                     continue
                 if gid in self.tail_groups:
-                    # Lookups check these in the pool.
                     node.blocks[gid].remove(block)
+                    self._reclaim((block,))
                 elif gid in self.state_groups:
-                    assert node.state is not None
-                    node.state.remove(block)
                     self._drop_state(node)
                 else:
                     self._remove(node)
@@ -1473,7 +1336,6 @@ class SnapshotCache:
         for node in self.nodes.values():
             node.alive = False
         self.nodes.clear()
-        self.owner.clear()
         self.lru.clear()
         self.deprioritized.clear()
         self.tips.clear()
@@ -1649,7 +1511,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         g = self.snapshot_cache.alignment
         for block in blocks:
             key = block.block_hash
-            if key is None or block.cache_held:
+            if key is None or block.cache_ref_cnt:
                 continue
             pos = block.block_hash_num_tokens
             assert pos is not None
@@ -1689,7 +1551,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                     block.block_id
                     for window in states.values()
                     for block in window
-                    if not block.cache_held
+                    if not block.cache_ref_cnt
                 ]
             )
 
@@ -1794,7 +1656,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             for i, block in enumerate(tables[gid]):
                 if (
                     block.block_hash is not None
-                    and not block.cache_held
+                    and not block.cache_ref_cnt
                     and block.ref_cnt == 1
                     and (
                         i >= hit_length // bs
@@ -1804,7 +1666,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                     pool.evict_blocks((block.block_id,))
                 elif (
                     cache.sub_block
-                    and block.cache_held
+                    and block.cache_ref_cnt
                     and (
                         block.block_hash_num_tokens != (i + 1) * bs
                         or block.block_id in pool.cached_block_hashes_by_block

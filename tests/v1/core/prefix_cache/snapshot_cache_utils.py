@@ -10,12 +10,13 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     make_block_hash_with_group_id,
 )
-from vllm.v1.core.snapshot_prefix_cache import SnapshotCache, _holders
+from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 
 
 def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     """Assert the cache invariants. With `quiescent`, also that no request
     is running: every cached block is held by a node (no dead KV)."""
+    holds: Counter[int] = Counter()
     g = cache.alignment
     for key, node in cache.nodes.items():
         assert node.alive and node.key == key
@@ -34,11 +35,7 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
             first = start // bs
             assert len(node.blocks[gid]) == cdiv(node.position, bs) - first
             for k, block in enumerate(node.blocks[gid], first):
-                entries = _holders(cache.owner[block.block_id])
-                if cache.sub_block or cache.composable:
-                    assert (node, gid) in entries
-                else:
-                    assert list(entries) == [(node, gid)]
+                holds[block.block_id] += 1
                 assert block.block_hash is not None
                 assert get_group_id(block.block_hash) == gid
                 if (k + 1) * bs <= node.position:
@@ -52,7 +49,7 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                 assert get_block_hash(last.block_hash) == node.key
         for gid in cache.tail_groups:
             for block in node.blocks[gid]:
-                assert (node, gid) in _holders(cache.owner[block.block_id])
+                holds[block.block_id] += 1
                 assert block.block_hash is not None
                 assert get_group_id(block.block_hash) == gid
                 assert block.block_hash_num_tokens is not None
@@ -63,7 +60,7 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
             )
             for gid, window in cache._windows(node).items():
                 for block in window:
-                    assert (node, gid) in _holders(cache.owner[block.block_id])
+                    holds[block.block_id] += 1
                     assert block.block_hash is not None
                     assert get_group_id(block.block_hash) == gid
                 if gid in cache.pending_group_ids:
@@ -78,22 +75,16 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     pool = cache.pool
     idle = set()
     for block in pool.blocks:
-        assert block.cache_held == (block.block_id in cache.owner)
+        assert block.cache_ref_cnt == holds[block.block_id]
         if block.ref_cnt or block.is_null:
             continue
         # An idle block is queued (uncached) or held, never both.
         queued = block.prev_free_block is not None
-        assert queued != block.cache_held, f"lost block: {block}"
+        assert queued != bool(block.cache_ref_cnt), f"lost block: {block}"
         assert not queued or block.block_hash is None, f"queued cached: {block}"
         if not queued:
             idle.add(block.block_id)
     assert idle == {block.block_id for block in pool.iter_cached_idle_blocks()}
-    for block_id, entries in cache.owner.items():
-        assert entries
-        assert not isinstance(entries, list) or len(entries) > 1
-        for node, _ in _holders(entries):
-            assert node.alive and cache.nodes[node.key] is node
-            assert any(b.block_id == block_id for b in node.all_blocks())
     assert cache.pending_group_ids or not (cache.deprioritized or cache.tips)
     assert all(node.alive for node in (*cache.lru, *cache.deprioritized))
     uses = [node.last_use for node in cache.lru]
@@ -105,7 +96,7 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         assert not cache.reqs
         for block in cache.pool.blocks:
             if block.block_hash is not None:
-                assert block.block_id in cache.owner, f"dead KV: {block}"
+                assert block.cache_ref_cnt, f"dead KV: {block}"
                 if cache.sub_block:
                     keep = cache.kept_keys(block)
                     assert set(cache._keys(block)) <= keep.keys(), f"dead key: {block}"

@@ -82,7 +82,7 @@ def _check_no_dead_kv(llm: LLM) -> int:
     coordinator = scheduler.kv_cache_manager.coordinator
     assert isinstance(coordinator, SnapshotKVCacheCoordinator)
     check_cache(coordinator.snapshot_cache, quiescent=True)
-    return len(coordinator.snapshot_cache.owner)
+    return sum(b.cache_ref_cnt > 0 for b in coordinator.block_pool.blocks)
 
 
 def test_snapshot_mode_matches_block_mode(vllm_runner, monkeypatch):

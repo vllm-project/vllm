@@ -42,8 +42,8 @@ Released = list[list[KVCacheBlock]]
 
 class EvictionSource(Protocol):
     """A prefix cache that holds blocks of a `BlockPool` beyond the requests
-    using them (`KVCacheBlock.cache_held`) and decides which to give back. Each
-    call changes only its own state and returns the holds it dropped; the pool
+    using them (`KVCacheBlock.cache_ref_cnt`) and decides which to give back. Each
+    call updates snapshot references and returns the affected blocks. The pool
     applies them (`release_cache_held`) after the call returns."""
 
     sub_block: bool
@@ -695,7 +695,7 @@ class BlockPool:
         # A block only has secondary hashes alongside a primary one.
         if block.block_hash is None:
             return []
-        if block.cache_held:
+        if block.cache_ref_cnt:
             return self._uncache_held_block(block, rekey)
 
         block_hashes = [block.block_hash]
@@ -819,7 +819,7 @@ class BlockPool:
         """
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
-        if src_block.cache_held:
+        if src_block.cache_ref_cnt:
             assert self.eviction_source is not None
             self.release_cache_held(self.eviction_source.rehome(src_block, dst_block))
         num_tokens = src_block.block_hash_num_tokens
@@ -889,10 +889,6 @@ class BlockPool:
                 "eviction source's holds"
             )
 
-    def retain_cache_held(self, block: KVCacheBlock) -> None:
-        """The eviction source holds `block`, which a request uses."""
-        block.cache_held = True
-
     def release_cache_held(self, released: Released) -> None:
         """Apply the holds the eviction source dropped: each group, in order,
         its blocks that lost their last hold no longer held, the idle ones
@@ -904,10 +900,10 @@ class BlockPool:
         for group in released:
             recycled = []
             for block in group:
-                if sub_block and (keep := source.kept_keys(block)):
-                    self.retain_block_hashes(block, keep)
+                if block.cache_ref_cnt:
+                    if sub_block:
+                        self.retain_block_hashes(block, source.kept_keys(block))
                     continue
-                block.cache_held = False
                 if block.ref_cnt:
                     continue
                 if block.block_hash is not None:
@@ -1016,7 +1012,7 @@ class BlockPool:
             if block.is_null:
                 continue
             if block.ref_cnt == 0:
-                if block.cache_held:
+                if block.cache_ref_cnt:
                     del self._cached_idle_blocks[block.block_id]
                 else:
                     self.free_block_queue.remove(block)
@@ -1085,7 +1081,7 @@ class BlockPool:
             block.ref_cnt -= 1
             if block.ref_cnt:
                 continue
-            if block.cache_held:
+            if block.cache_ref_cnt:
                 self._cached_idle_blocks[block.block_id] = block
                 continue
             if block.block_hash is not None:
@@ -1147,6 +1143,7 @@ class BlockPool:
         # Remove all hashes from all blocks.
         for block in self.blocks:
             block.reset_hash()
+            block.cache_ref_cnt = 0
         self.free_block_queue.reset_cached_head()
         if self.eviction_source is not None:
             self.eviction_source.clear()
