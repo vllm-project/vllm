@@ -3510,27 +3510,21 @@ def test_draft_eplb_rejects_invalid_explicit_count(
 
 
 @pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize(
-    ("initial_placement", "error"),
-    [
-        (None, r"Set eplb_config\.num_redundant_experts to 2"),
-        ("covariance", "requires zero redundancy"),
-    ],
-)
-def test_target_eplb_validation_suggests_valid_layout(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    initial_placement: str | None,
-    error: str,
+def test_target_eplb_validation_suggests_lowest_valid_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 6)
-    target_parallel_config = _eplb_parallel_config(
-        0, initial_placement=initial_placement
-    )
+    target_parallel_config = _eplb_parallel_config(num_redundant_experts=0)
 
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(
+        ValueError, match=r"Set eplb_config\.num_redundant_experts to 2"
+    ):
         target_model_config.verify_with_parallel_config(target_parallel_config)
+
+    covariance = _eplb_parallel_config(0, initial_placement="covariance")
+    with pytest.raises(ValueError, match="requires zero redundancy"):
+        target_model_config.verify_with_parallel_config(covariance)
 
 
 def _write_deepseek_v41_config(path: Path) -> ModelConfig:

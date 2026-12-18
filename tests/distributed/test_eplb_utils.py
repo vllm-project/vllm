@@ -891,15 +891,6 @@ def test_covariance_starts_with_renumbered_experts(monkeypatch, rebalance):
     assert model_state.physical_to_logical_map.tolist() == [[0, 1, 2, 3]] * 2
 
 
-def test_target_placement_does_not_apply_to_draft(monkeypatch):
-    initial = torch.tensor([[3, 0, 1, 2, 3, 1], [0, 2, 0, 1, 3, 0]])
-    state, _ = _add_planned_model(monkeypatch, initial, initial_placement="plan.npz")
-    draft = _EplbTestModelConfig("draft")
-    state.add_model(_EplbTestModel(4, 0), draft, is_draft=True)
-    draft_state = state.model_states[hash_config_cached(draft)]
-    assert draft_state.physical_to_logical_map.tolist() == [[0, 1, 2, 3]]
-
-
 def test_static_placement_never_records_or_moves(monkeypatch):
     """rebalance=False: no communicator or transfer buffer, no load recorded,
     no rearrangement however many steps run."""

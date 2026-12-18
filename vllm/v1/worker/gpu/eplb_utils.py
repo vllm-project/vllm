@@ -156,7 +156,6 @@ class EPLBController:
             draft_moe_model,
             draft_model_config,
             model_name=eplb_draft_model_name(draft_model_config),
-            is_draft=True,
         )
         speculator.set_eplb_state(self.state)
         self._has_registered_models = True
