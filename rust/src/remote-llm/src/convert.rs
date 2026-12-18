@@ -10,6 +10,8 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
 use vllm_llm::{Error as LlmError, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob};
 use vllm_proto as pb;
+use vllm_proto::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson;
+use vllm_proto::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson;
 
 /// Encode an already lowered token request for a remote generation RPC.
 pub(crate) fn to_grpc_request(
@@ -33,6 +35,17 @@ pub(crate) fn to_grpc_request(
             )
         });
     let logprob_token_ids = sampling_params.logprob_token_ids.filter(|ids| !ids.is_empty());
+    let mut extra_args = sampling_params.extra_args.unwrap_or_default();
+    let kv = pb::KvCacheParameters {
+        cache_salt: request.cache_salt.unwrap_or_default(),
+        bypass_prefix_cache: sampling_params.skip_reading_prefix_cache.unwrap_or(false),
+        kv_transfer_params_encoding: extra_args
+            .remove("kv_transfer_params")
+            .map(|params| KvTransferParamsJson(params.to_string())),
+        ec_transfer_params_encoding: extra_args
+            .remove("ec_transfer_params")
+            .map(|params| EcTransferParamsJson(params.to_string())),
+    };
     Ok(pb::GenerateRequest {
         request_id: rpc_request_id.to_string(),
         prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
@@ -100,15 +113,13 @@ pub(crate) fn to_grpc_request(
             prompt_candidates: candidates_to_proto(sampling_params.prompt_logprobs, None),
             prompt_media: false,
         }),
+        extra_args_json: (!extra_args.is_empty())
+            .then(|| Value::Object(extra_args.into_iter().collect()).to_string()),
         priority: request.priority,
         session_id: request.session_id,
         stream_interval: sampling_params.stream_interval.map(NonZeroU32::get),
         watermarking: Some(sampling_params.watermarking),
-        kv: Some(pb::KvCacheParameters {
-            cache_salt: request.cache_salt.unwrap_or_default(),
-            bypass_prefix_cache: sampling_params.skip_reading_prefix_cache.unwrap_or(false),
-            ..Default::default()
-        }),
+        kv: Some(kv),
         engine_reasoning_gate: (request.reasoning_ended.is_some() || kwargs.is_some()).then_some(
             pb::EngineReasoningGate {
                 reasoning_ended: request.reasoning_ended,
@@ -290,6 +301,54 @@ mod tests {
         assert_eq!(
             encode(Some(stop_strings)),
             (vec!["ll".to_string()], Some(true), Some(false))
+        );
+    }
+
+    #[test]
+    fn transfer_params_use_dedicated_grpc_fields() {
+        let kv = json!({"remote_block_ids": [u64::MAX]});
+        let ec = json!({"remote_mm_hashes": ["image-1"]});
+        for custom in [None, Some(json!({"scale": 1.0}))] {
+            let mut args = HashMap::from([
+                ("kv_transfer_params".to_owned(), kv.clone()),
+                ("ec_transfer_params".to_owned(), ec.clone()),
+            ]);
+            if let Some(value) = &custom {
+                args.insert("custom".to_owned(), value.clone());
+            }
+            let mut request = base_request();
+            request.sampling_params.extra_args = Some(args);
+
+            let grpc = to_grpc_request(Uuid::nil(), request).unwrap();
+            let cache = grpc.kv.unwrap();
+            assert_eq!(
+                cache.kv_transfer_params_encoding,
+                Some(KvTransferParamsJson(kv.to_string()))
+            );
+            assert_eq!(
+                cache.ec_transfer_params_encoding,
+                Some(EcTransferParamsJson(ec.to_string()))
+            );
+            assert_eq!(
+                grpc.extra_args_json,
+                custom.map(|value| json!({"custom": value}).to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn ec_transfer_params_do_not_require_kv_transfer_params() {
+        let ec = json!({"do_remote_encode": true});
+        let mut request = base_request();
+        request.sampling_params.extra_args = Some(HashMap::from([(
+            "ec_transfer_params".to_owned(),
+            ec.clone(),
+        )]));
+
+        let grpc = to_grpc_request(Uuid::nil(), request).unwrap();
+        assert_eq!(
+            grpc.kv.unwrap().ec_transfer_params_encoding,
+            Some(EcTransferParamsJson(ec.to_string()))
         );
     }
 
