@@ -469,8 +469,16 @@ def test_compressed_slot_mapping_warmup_includes_index_kpool():
         ),
     )
 
-    keys = CompressedSlotMappingKernel().get_warmup_keys(config)
+    kernel = CompressedSlotMappingKernel()
+    keys = kernel.get_warmup_keys(config)
     assert {(key.compress_ratio, key.block_size) for key in keys} == {(32, 2)}
+    assert {
+        (
+            key.input_variant.is_aligned("slot_mapping"),
+            kernel.warmup_inputs(key)["slot_mapping"].aligned,
+        )
+        for key in keys
+    } == {(True, True), (False, False)}
 
 
 @requires_accelerator

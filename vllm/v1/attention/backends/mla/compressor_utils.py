@@ -8,6 +8,7 @@ import torch
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher, zip_inputs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
+    TritonPointerInputVariant,
     TritonWarmupTensor,
     VllmTritonJitKernel,
     triton_scalar_specialization_rep,
@@ -40,6 +41,7 @@ class CompressedSlotMappingKernel(
         block_size: int
         dcp_world_size: int
         cp_interleave: int
+        input_variant: TritonPointerInputVariant
 
     @staticmethod
     @triton.jit(do_not_specialize=["block_table_stride"])
@@ -113,6 +115,7 @@ class CompressedSlotMappingKernel(
         block_size: int,
         dcp_world_size: int,
         cp_interleave: int,
+        input_variant: TritonPointerInputVariant,
     ) -> CompileKey:
         return self.CompileKey(
             compress_ratio=compress_ratio,
@@ -120,6 +123,7 @@ class CompressedSlotMappingKernel(
             block_size=triton_scalar_specialization_rep(block_size),
             dcp_world_size=triton_scalar_specialization_rep(dcp_world_size),
             cp_interleave=triton_scalar_specialization_rep(cp_interleave),
+            input_variant=input_variant,
         )
 
     def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
@@ -145,14 +149,20 @@ class CompressedSlotMappingKernel(
                     )
                     for ratio in compress_ratios
                 )
-            )
+            ),
+            # PCP slices the gathered slot_mapping at a per-rank token offset,
+            # so a view can start one int64 element past a 16-byte boundary.
+            input_variant=(
+                TritonPointerInputVariant.from_alignment(slot_mapping=True),
+                TritonPointerInputVariant.from_alignment(slot_mapping=False),
+            ),
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
         int32_ptr = TritonWarmupTensor(torch.int32)
         return dict(
             compressed_slot_mapping=TritonWarmupTensor(torch.int64),
-            slot_mapping=TritonWarmupTensor(torch.int64),
+            slot_mapping=compile_key.input_variant.pointer("slot_mapping", torch.int64),
             query_start_loc=int32_ptr,
             seq_lens=int32_ptr,
             block_table=int32_ptr,
