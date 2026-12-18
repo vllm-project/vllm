@@ -1167,3 +1167,116 @@ async fn log_outputs_logs_messages_tool_calls_and_stream_deltas() {
         INFO message=generated response stream="delta" output="[tool_calls: {\"city\":\"Paris\"}]" finish_reason="tool_use"
         INFO message=generated response stream="complete" output="[tool_calls: get_weather({\"city\":\"Paris\"})]" finish_reason="tool_use""#]].assert_eq(&logs.join("\n---\n"));
 }
+
+/// The template prints the up-front list, which holds every tool, then each
+/// message with the tools it carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_attach_added_tools_to_their_system_message() {
+    let backend = hf_chat_backend(concat!(
+        "{% macro names(tools) %}{% for t in tools or [] %}{{ t.function.name }}",
+        "{% if t.function.description %}({{ t.function.description }}){% endif %}",
+        "{% if t.function.defer_loading %}?{% endif %},{% endfor %}{% endmacro %}",
+        "{{ names(tools) }}|{% for m in messages %}",
+        "{{ 'system' if m.role == 'developer' else m.role }}:{{ m.content }}[{{ names(m.tools) }}];",
+        "{% endfor %}",
+    ))
+    .await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_owned(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_owned()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend, None, None),
+        lora_modules: Vec::new(),
+    }));
+
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let reference = |name: &str| {
+        json!({"type": "tool_addition", "cache_control": {"type": "ephemeral"},
+            "tool": {"type": "tool_reference", "name": name}})
+    };
+    let definition = |name: &str, description: &str| {
+        json!({"type": "tool_addition", "tool": {"type": "tool_definition", "definition":
+            {"name": name, "description": description, "input_schema": {}}}})
+    };
+    for (first, second, expected) in [
+        // A deferred tool named by reference is loaded at the message.
+        (
+            json!([text("New."), reference("search")]),
+            json!("Go."),
+            "get_weather,search,|user:Hi[];system:New.[search,];system:Go.[];",
+        ),
+        // A tool given by value, next to one by reference, without text.
+        (
+            json!([definition("lookup", "v1"), reference("search")]),
+            json!("Go."),
+            "get_weather,lookup(v1),search,|user:Hi[];system:[lookup(v1),search,];system:Go.[];",
+        ),
+        // Naming a loaded tool changes nothing.
+        (
+            json!([reference("get_weather")]),
+            json!([text("Go."), reference("get_weather")]),
+            "get_weather,search?,|user:Hi[];system:Go.[];",
+        ),
+        // The latest definition of a name wins, wherever the earlier one was.
+        (
+            json!([definition("lookup", "v1")]),
+            json!([definition("lookup", "v2"), definition("get_weather", "v2")]),
+            "search?,lookup(v2),get_weather(v2),|user:Hi[];system:[lookup(v2),get_weather(v2),];",
+        ),
+    ] {
+        let body = json!({"model": "render-model", "max_tokens": 1,
+            "tools": [weather_tool(), {"name": "search", "input_schema": {}, "defer_loading": true}],
+            "tool_choice": {"type": "none"},
+            "messages": [{"role": "user", "content": "Hi"},
+                {"role": "system", "content": first}, {"role": "system", "content": second}]});
+        let (status, rendered) = post_json(&mut app, "/v1/messages/render", body).await;
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        let rendered: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+        assert_eq!(
+            fake_chat_tokenizer().decode(&rendered, false).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_reject_invalid_tool_changes() {
+    let (mut app, _engine_task) = test_app().await;
+    let reference = json!({"type": "tool_reference", "name": "unknown"});
+    let definition = json!({"type": "tool_definition", "definition": weather_tool()});
+    for (role, block, expected_error) in [
+        (
+            "system",
+            json!({"type": "tool_addition", "tool": {"type": "tool_reference"}}),
+            "missing field `name`",
+        ),
+        (
+            "system",
+            json!({"type": "tool_addition", "tool": reference}),
+            "'unknown', which is not declared",
+        ),
+        (
+            "system",
+            json!({"type": "tool_removal", "tool": reference}),
+            "unknown variant `tool_removal`",
+        ),
+        (
+            "user",
+            json!({"type": "tool_addition", "tool": definition}),
+            "unknown variant `tool_addition`",
+        ),
+    ] {
+        let mut body = messages_request();
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": role, "content": [block]}));
+        let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains(expected_error), "{message}");
+    }
+}

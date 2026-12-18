@@ -18,7 +18,7 @@ use crate::error::{Error, Result, ext_value_decode};
 use crate::protocol::logprobs::{MaybeWireLogprobs, WireLogprobs};
 use crate::protocol::sampling_mask::MaybeWireSamplingMask;
 use crate::protocol::stats::{PrefillStats, SchedulerStats};
-use crate::protocol::tensor::WireNdArray;
+use crate::protocol::tensor::{WireNdArray, WireTensor};
 use crate::protocol::{OpaqueValue, decode_msgpack, encode_msgpack};
 
 /// The stop reason associated with a finished output.
@@ -102,7 +102,7 @@ pub struct EngineCoreOutput {
     #[serde(default)]
     pub new_prompt_logprobs_tensors: Option<MaybeWireLogprobs>,
     #[serde(default)]
-    pub pooling_output: Option<Box<OpaqueValue>>,
+    pub pooling_output: Option<Box<WireTensor>>,
     #[serde(default)]
     pub finish_reason: Option<EngineCoreFinishReason>,
     #[serde(default)]
@@ -179,7 +179,8 @@ pub struct AuxObject {
 /// as a map (named fields).
 ///
 /// Original Python definition: `RequestError` in `vllm/outputs.py`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{message}")]
 pub struct RequestError {
     pub code: String,
     pub message: String,
@@ -270,6 +271,9 @@ impl EngineCoreOutput {
         if let Some(value) = &mut self.routed_experts {
             value.extract_aux_frame(aux_frames, threshold);
         }
+        if let Some(value) = &mut self.pooling_output {
+            value.extract_aux_frame(aux_frames, threshold);
+        }
     }
 
     /// Resolve all wire-format fields in-place by looking up aux frames and
@@ -290,6 +294,11 @@ impl EngineCoreOutput {
             value
                 .resolve_aux_frame(frames)
                 .map_err(|message| ext_value_decode!("routed_experts: {message}"))?;
+        }
+        if let Some(value) = self.pooling_output.as_mut() {
+            value
+                .resolve_aux_frame(frames)
+                .map_err(|message| ext_value_decode!("pooling_output: {message}"))?;
         }
         Ok(())
     }
@@ -683,6 +692,30 @@ mod tests {
                 new_token_ids: vec![42],
                 ..Default::default()
             }]
+        );
+    }
+
+    #[test]
+    fn engine_core_outputs_roundtrip_pooling_tensor_through_aux_frame() {
+        let outputs = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            outputs: vec![EngineCoreOutput {
+                request_id: "embed-1".into(),
+                pooling_output: Some(Box::new(
+                    WireTensor::from_f32(vec![2], vec![0.25, -0.5]).unwrap(),
+                )),
+                finish_reason: Some(EngineCoreFinishReason::Stop),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let frames = outputs.into_frames(1).unwrap();
+        assert_eq!(frames.len(), 2);
+        let decoded = EngineCoreOutputs::from_frames(&frames).unwrap();
+        let output = &decoded.as_request_batch().unwrap().outputs[0];
+        assert_eq!(
+            output.pooling_output.as_ref().unwrap().to_f32_vec().unwrap(),
+            vec![0.25, -0.5]
         );
     }
 

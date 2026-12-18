@@ -20,6 +20,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
     _wait_for_file_size,
 )
+from vllm.utils import host_memory
 
 
 def _make_region(num_blocks: int = 8, block_size_bytes: int = 64) -> ECSharedRegion:
@@ -343,14 +344,12 @@ def test_pin_memory_success_sets_flag(region):
     """When cudaHostRegister returns 0, _is_pinned flips to True
     and cleanup will correspondingly call cudaHostUnregister."""
     fake_cudart = MagicMock()
-    success = MagicMock()
-    success.value = 0
-    fake_cudart.cudaHostRegister.return_value = success
-    fake_cudart.cudaHostUnregister.return_value = success
+    fake_cudart.cudaHostRegister.return_value = 0
+    fake_cudart.cudaHostUnregister.return_value = 0
 
     with (
         patch("torch.cuda.is_available", return_value=True),
-        patch("torch.cuda.cudart", return_value=fake_cudart),
+        patch.object(host_memory, "_cudart", return_value=fake_cudart),
     ):
         region.pin_memory()
         assert region._is_pinned is True
@@ -361,20 +360,20 @@ def test_pin_memory_success_sets_flag(region):
 
 def test_pin_memory_failure_leaves_flag_false():
     """If cudaHostRegister fails (non-zero), don't pretend it succeeded —
-    cleanup must NOT call cudaHostUnregister on memory we never registered."""
+    cleanup must NOT call cudaHostUnregister on memory we never registered,
+    and the pending error is cleared for the next kernel launch check."""
     r = _make_region()
     try:
         fake_cudart = MagicMock()
-        fail = MagicMock()
-        fail.value = 1  # non-zero == error
-        fake_cudart.cudaHostRegister.return_value = fail
+        fake_cudart.cudaHostRegister.return_value = 1  # non-zero == error
 
         with (
             patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.cudart", return_value=fake_cudart),
+            patch.object(host_memory, "_cudart", return_value=fake_cudart),
         ):
             r.pin_memory()
             assert r._is_pinned is False
+            fake_cudart.cudaGetLastError.assert_called_once_with()
             # Now run cleanup and verify cudaHostUnregister was NOT called.
             r.cleanup()
             fake_cudart.cudaHostUnregister.assert_not_called()
@@ -395,3 +394,25 @@ def test_pin_memory_noop_without_cuda(region):
 def test_cleanup_is_idempotent(region):
     region.cleanup()
     region.cleanup()  # fixture calls a third time — must not raise
+
+
+def test_cleanup_keep_mapping_retains_mmap_across_gc():
+    import gc
+    import weakref
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region as esr
+
+    r = _make_region()
+    path = r._mmap_path
+    mmap_ref = weakref.ref(r._mmap_obj)
+    try:
+        r.cleanup(keep_mapping=True)
+        assert not os.path.exists(path)
+        del r
+        gc.collect()
+        assert mmap_ref() is not None
+    finally:
+        for kept in list(esr._KEPT_MAPPINGS):
+            if mmap_ref() is not None and kept._mmap_obj is mmap_ref():
+                esr._KEPT_MAPPINGS.remove(kept)
+                kept.cleanup(keep_mapping=False)

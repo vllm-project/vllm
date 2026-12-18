@@ -655,20 +655,29 @@ class MiniMaxVLProcessor(ProcessorMixin):
                     frame_seqlen = video_grid_thw[index][1:].prod() // merge_length
 
                     video_placeholder = ""
+                    fps = metadata.fps
+                    frames_indices = metadata.frames_indices
                     for frame_idx in range(grid_t):
+                        # A clip whose source fps is unknown reports fps=0.0,
+                        # which would divide by zero here; NaN/inf fps would
+                        # render garbage labels. The vLLM prompt-update path
+                        # skips timestamps in the same cases.
                         if (
-                            metadata.fps is not None
-                            and metadata.frames_indices is not None
+                            fps is not None
+                            and math.isfinite(fps)
+                            and fps > 0
+                            and frames_indices is not None
+                            and len(frames_indices) > 0
                         ):
                             ts = (
-                                metadata.frames_indices[
+                                frames_indices[
                                     min(
                                         frame_idx
                                         * self.video_processor.temporal_patch_size,
-                                        len(metadata.frames_indices) - 1,
+                                        len(frames_indices) - 1,
                                     )
                                 ]
-                                / metadata.fps
+                                / fps
                             )
                             video_placeholder += f"]<]{ts:.1f} seconds[>["
                         video_placeholder += (

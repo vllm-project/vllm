@@ -18,7 +18,10 @@ use super::{
     DEFAULT_SYSTEM_PROMPT, ErgoChatRenderer, FUNCTION_END, FUNCTION_START, INTERACTION_END,
     INTERACTION_START, REASONING_END, REASONING_START,
 };
-use crate::request::{ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode};
+use crate::renderer::test_utils::tool_search_request;
+use crate::request::{
+    ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantToolCall, ChatRenderer, EffortValue};
 
 const C0: u32 = 256;
@@ -162,7 +165,7 @@ fn tools_join_the_first_system_turn() {
         ChatMessage::system("second"),
         ChatMessage::user("hi"),
     ]);
-    request.tool_context.effective_tools = vec![
+    let tools = vec![
         ChatTool {
             name: "get_weather".to_string(),
             description: None,
@@ -182,6 +185,7 @@ fn tools_join_the_first_system_turn() {
             defer_loading: None,
         },
     ];
+    request.tool_context = ResolvedToolContext::new(&request.messages, tools, None, true).unwrap();
     expect![[r#"
         System<ctrl0>be brief
         The tool definition is:
@@ -197,13 +201,14 @@ fn tools_join_the_first_system_turn() {
 
 fn tool_payload(parameters: Value) -> crate::error::Result<String> {
     let mut req = request(vec![ChatMessage::system("s"), ChatMessage::user("u")]);
-    req.tool_context.effective_tools = vec![ChatTool {
+    let tools = vec![ChatTool {
         name: "f".to_string(),
         description: Some("café 列表".to_string()),
         parameters,
         strict: Some(true),
         defer_loading: None,
     }];
+    req.tool_context = ResolvedToolContext::new(&req.messages, tools, None, true).unwrap();
     let renderer = ErgoChatRenderer::new(tokenizer(), HashMap::new()).unwrap();
     let Prompt::TokenIds(ids) = renderer.render(&req)?.prompt else {
         panic!("Ergo renders token IDs");
@@ -394,7 +399,6 @@ fn text_matches_non_special_added_tokens() {
 /// and encodes like `ErgoTokenizer` (SentencePiece), including the tab-run
 /// and HTML pieces.
 #[tokio::test]
-#[serial_test::file_serial(hf_ergo)]
 async fn real_tokenizer_never_encodes_text_to_control_tokens() {
     let files = ResolvedModelFiles::new("Amazon-FMR/Ergo", None)
         .await
@@ -529,4 +533,16 @@ async fn rendered_prompt_drives_the_ergo_output_parser() {
         run(false, &encode("brown")).await,
         (None, "brown".to_string(), vec![])
     );
+}
+
+/// Ergo has no form of a tool reference: a tool search result is written as
+/// the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let prompt = render_text(&tool_search_request(&["get_weather", "get_time"]));
+    let result = prompt.split_once("CodeExecutor<ctrl0>").unwrap().1;
+    let result = result.split_once("<ctrl100>").unwrap().0;
+    expect![[r#"
+        {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}"#]].assert_eq(result);
 }

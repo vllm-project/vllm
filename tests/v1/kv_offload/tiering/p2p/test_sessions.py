@@ -31,6 +31,8 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.tiering.base import ClaimResult
 from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
+from vllm.v1.kv_offload.tiering.p2p.data.base import ConnectCompatField
+from vllm.v1.kv_offload.tiering.p2p.data.nixl import UCX_ERROR_HANDLING_MODE_KEY
 from vllm.v1.kv_offload.tiering.p2p.session import (
     LoadResult,
     P2PSession,
@@ -84,6 +86,7 @@ class FakeDataTransport:
         block_len: int = 4096,
         config_fingerprint: str = "",
         defer_registration: bool = False,
+        ucx_error_handling_mode: str = "peer",
     ) -> None:
         # When True, add_remote_peer_async parks the registration until
         # complete_registrations() resolves it, standing in for the real
@@ -94,6 +97,13 @@ class FakeDataTransport:
         self._num_blocks = num_blocks
         self._block_len = block_len
         self._config_fingerprint = config_fingerprint
+        # The connect-compat field the session must advertise and validate,
+        # as NixlTransport does (see DataTransport.connect_compat_fields).
+        self.connect_compat_fields = {
+            UCX_ERROR_HANDLING_MODE_KEY: ConnectCompatField(
+                ucx_error_handling_mode, "peer"
+            )
+        }
         self._remote_peers: dict[str, dict] = {}
         self._transfers: dict[int, tuple] = {}
         self._next_id = 0
@@ -249,6 +259,7 @@ def _peer_connect_msg(
     block_len: int = 4096,
     fingerprint: str | None = None,
     hash_seed: str = _DEFAULT_HASH_SEED,
+    ucx_err_mode: str | None = None,
 ) -> dict:
     """Build a ConnectMsg as if the peer sent it."""
     msg = {
@@ -262,6 +273,8 @@ def _peer_connect_msg(
     }
     if fingerprint is not None:
         msg[ConnectMsg.CONFIG_FINGERPRINT] = fingerprint
+    if ucx_err_mode is not None:
+        msg[ConnectMsg.TRANSPORT_COMPAT] = {UCX_ERROR_HANDLING_MODE_KEY: ucx_err_mode}
     return msg
 
 
@@ -292,6 +305,8 @@ class FakeParent:
         self.retry: set[OffloadKey] = set(retry or ())
         # Keys the primary refuses to take when claimed.
         self.rejected: set[OffloadKey] = set(rejected or ())
+        # Pending keys whose promotion stopped landing (a failed transfer).
+        self.not_landing: set[OffloadKey] = set()
         self._next_job_id: int = 1000
         self.calls: list[tuple] = []
         self.demands: list[list[OffloadKey]] = []
@@ -340,6 +355,9 @@ class FakeParent:
                 req_context=ctx,
             )
         return ClaimResult(job, pending, missing, rejected)
+
+    def is_landing(self, key: OffloadKey, ctx: ReqContext) -> bool:
+        return key in self.pending and key not in self.not_landing
 
     def on_request_finished(self, ctx: ReqContext) -> None:
         self.calls.append(("on_request_finished", ctx.req_id))
@@ -624,6 +642,69 @@ class TestConnectHandshake:
         """Session advertises its own PYTHONHASHSEED in the ConnectMsg."""
         _, conn, _ = _make_session(local_hash_seed="777")
         assert conn._sent[0][ConnectMsg.HASH_SEED] == "777"
+
+    def test_ucx_mode_advertised_in_connect_msg(self):
+        """Session advertises the transport's UCX error handling mode."""
+        transport = FakeDataTransport(ucx_error_handling_mode="none")
+        _, conn, _ = _make_session(transport=transport)
+        assert conn._sent[0][ConnectMsg.TRANSPORT_COMPAT] == {
+            UCX_ERROR_HANDLING_MODE_KEY: "none"
+        }
+
+    def test_ucx_mode_mismatch_marks_dead(self):
+        """Mismatched UCX error handling modes reject the peer.
+
+        UCX wireup rejects mismatched modes (UCS_ERR_UNSUPPORTED,
+        "asymmetric endpoint configuration") on every transport, so the
+        handshake must catch it first with a message naming the knob.
+        """
+        session, conn, transport = _make_session()  # local default "peer"
+        conn.enqueue(_peer_connect_msg(ucx_err_mode="none"))  # mismatch
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert not session.alive
+        assert not any(m[TYPE_KEY] == ConnectAckMsg.TYPE for m in conn._sent)
+
+    def test_ucx_mode_mismatch_explicit_local_marks_dead(self):
+        """A locally-configured mode also rejects an unset remote peer.
+
+        Absent field means UCX's default "peer", so configuring "none" on
+        one peer only is a mismatch, not a silent fallback.
+        """
+        transport = FakeDataTransport(ucx_error_handling_mode="none")
+        session, conn, _ = _make_session(transport=transport)
+        conn.enqueue(_peer_connect_msg())  # no mode field → "peer"
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert not session.alive
+
+    def test_ucx_mode_match_succeeds(self):
+        """Matching UCX error handling modes register the peer and ack."""
+        transport = FakeDataTransport(ucx_error_handling_mode="none")
+        session, conn, _ = _make_session(transport=transport)
+        conn.enqueue(_peer_connect_msg(ucx_err_mode="none"))
+        session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert session.alive
+        assert any(m[TYPE_KEY] == ConnectAckMsg.TYPE for m in conn._sent)
+
+    def test_missing_ucx_mode_allowed_with_default_local(self):
+        """A peer predating the field interoperates with an unset local mode."""
+        session, conn, transport = _make_session()  # local default "peer"
+        conn.enqueue(_peer_connect_msg())  # no mode field
+        session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert session.alive
+
+    def test_non_dict_transport_compat_marks_dead(self):
+        """A non-dict TRANSPORT_COMPAT is a protocol violation."""
+        session, conn, transport = _make_session()
+        msg = _peer_connect_msg()
+        msg[ConnectMsg.TRANSPORT_COMPAT] = ["peer"]
+        conn.enqueue(msg)
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert not session.alive
 
 
 # ---------------------------------------------------------------------------
@@ -1004,6 +1085,16 @@ class TestClientFlows:
         session.poll()
         assert _client_load(session, "req-p2p").aborted_at is not None
         assert _client_load(session, "req-pd").aborted_at is None
+
+    def test_take_resolved_lookups_drains(self):
+        """A response offers each newly resolved request to the manager once."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.register_lookup("req-p2p", b"k")
+        session._client.on_lookup_resp("req-p2p", [b"k"], [True])
+
+        assert session.take_resolved_lookups() == ["req-p2p"]
+        assert session.take_resolved_lookups() == []
 
     def test_load_abort_ack_timeout_surfaces_failure(self):
         """A load timeout fails the load at once, with its blocks held: the
@@ -1925,10 +2016,11 @@ class TestServerLookupHandling:
 
         # No LookupRespMsg yet — hB and hD are still pending.
         assert _lookup_resps(conn, sent_before) == []
-        # HIT is still pinned immediately so the eventual FetchMsg matches.
+        # HIT is pinned immediately so the eventual FetchMsg matches, and the
+        # pending key is claimed in the same call so its promotion starts.
         cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
         assert len(cs_calls) == 1
-        assert cs_calls[0][1] == (b"hA",)
+        assert cs_calls[0][1] == (b"hA", b"hB")
         # Lookup is parked; on_request_finished not yet called.
         assert all(c[0] != "on_request_finished" for c in cb.calls)
         assert len(_srv_lookups(session)) == 1
@@ -1936,9 +2028,9 @@ class TestServerLookupHandling:
     def test_pending_resolves_then_aggregate_response_fires(self):
         """A HIT_PENDING key that becomes HIT on a later poll releases
         the deferred aggregate response: one LookupRespMsg carrying
-        both keys in wire order, and one claim_hits call per
-        HIT (the second HIT is pinned when it resolves, not when the
-        response goes out)."""
+        both keys in wire order. The first claim covers hA and the
+        then-pending hB; the second pins hB once it is readable, not when
+        the response goes out."""
         cb = FakeParent(stored={OffloadKey(b"hA"): 1}, pending={OffloadKey(b"hB")})
         session, conn, _ = _make_session()
         _activate(session, conn)
@@ -1964,7 +2056,7 @@ class TestServerLookupHandling:
 
         cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
         assert len(cs_calls) == 2
-        assert cs_calls[0][1] == (b"hA",)
+        assert cs_calls[0][1] == (b"hA", b"hB")
         assert cs_calls[1][1] == (b"hB",)
         # on_request_finished fires once after the aggregate resolve.
         assert sum(1 for c in cb.calls if c[0] == "on_request_finished") == 1
@@ -2096,8 +2188,95 @@ class TestServerLookupHandling:
         assert len(resps) == 1
         assert resps[0][LookupRespMsg.KEYS] == [b"hA"]
         assert resps[0][LookupRespMsg.HITS] == [False]
-        assert all(c[0] != "claim_hits" for c in cb.calls)
+        # The pending key is claimed once; while its promotion is landing it is
+        # not claimed again. Nothing is pinned, so no store job.
+        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
+        assert [c[1] for c in cs_calls] == [(b"hA",)]
+        assert _srv_outbound(session, "req-1") is None
         assert sum(1 for c in cb.calls if c[0] == "on_request_finished") == 1
+
+    def test_pending_key_is_claimed_again_once_it_stops_landing(self):
+        """A pending key whose promotion stopped landing (its transfer failed,
+        the copy is still on the tier) is claimed again on the next serve."""
+        key = OffloadKey(b"hA")
+        cb = FakeParent(pending={key})
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+
+        _send_lookup(conn, "req-1", [b"hA"])
+        session.poll()
+        _serve(session, cb)
+        _serve(session, cb)
+        assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(b"hA",)]
+
+        cb.not_landing.add(key)
+        _serve(session, cb)
+
+        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
+        assert [c[1] for c in cs_calls] == [(b"hA",), (b"hA",)]
+
+    def test_pending_key_pinned_by_the_claim_is_answered(self):
+        """A key pending at lookup but readable by claim time is pinned by the
+        claim and answered at once, not claimed again on every serve."""
+        key = OffloadKey(b"hA")
+
+        class ReadyAtClaim(FakeParent):
+            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
+                return LookupResult.HIT_PENDING
+
+        cb = ReadyAtClaim(stored={key: 3})
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+
+        sent_before = len(conn._sent)
+        _send_lookup(conn, "req-1", [b"hA"])
+        session.poll()
+        _serve(session, cb)
+        _serve(session, cb)
+
+        resps = _lookup_resps(conn, sent_before)
+        assert [r[LookupRespMsg.HITS] for r in resps] == [[True]]
+        assert sum(call[0] == "claim_hits" for call in cb.calls) == 1
+        assert b"hA" in _srv_outbound(session, "req-1").available
+
+    def test_rejected_claim_resolves_miss_immediately(self):
+        """A pending key the producer's primary cannot take resolves MISS at
+        once, instead of parking the consumer until the lookup deadline."""
+        key = OffloadKey(b"hA")
+        cb = FakeParent(pending={key}, rejected={key})
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+
+        sent_before = len(conn._sent)
+        _send_lookup(conn, "req-1", [b"hA"])
+        session.poll()
+        _serve(session, cb)
+
+        resps = _lookup_resps(conn, sent_before)
+        assert len(resps) == 1
+        assert resps[0][LookupRespMsg.KEYS] == [b"hA"]
+        assert resps[0][LookupRespMsg.HITS] == [False]
+
+    def test_retry_then_pending_claims_the_key(self):
+        """A key that starts as RETRY and converges to a secondary copy is
+        claimed even though it was already parked as pending."""
+        key = OffloadKey(b"hA")
+        cb = FakeParent(retry={key})
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+
+        _send_lookup(conn, "req-1", [b"hA"])
+        session.poll()
+        _serve(session, cb)
+        assert all(c[0] != "claim_hits" for c in cb.calls)
+
+        # The probe converges: the copy is present, not readable.
+        cb.retry.discard(key)
+        cb.pending.add(key)
+        _serve(session, cb)
+
+        cs_calls = [c for c in cb.calls if c[0] == "claim_hits"]
+        assert [c[1] for c in cs_calls] == [(b"hA",)]
 
     def test_finish_request_called_per_lookup_msg_not_per_kv_request_id(self):
         """Two LookupMsgs for the same kv_request_id get distinct ctxs
