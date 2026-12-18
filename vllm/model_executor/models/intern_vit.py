@@ -326,9 +326,7 @@ class InternVisionEncoderLayer(nn.Module):
             normed, residual = self.norm2(attn_out * self.ls1, residual=residual)
 
         mlp_out = self.mlp(normed)
-        if residual_scale is not None or residual is not None:
-            return mlp_out, residual, self.ls2
-        return residual + mlp_out * self.ls2
+        return mlp_out, residual, self.ls2
 
 
 class InternVisionEncoder(nn.Module):

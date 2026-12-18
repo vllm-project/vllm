@@ -14,15 +14,6 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 
-def _resolve_max_seqlen(max_seqlen: int | torch.Tensor | None, default: int) -> int:
-    if max_seqlen is None:
-        return default
-    if isinstance(max_seqlen, int):
-        return max_seqlen
-    with gpu_sync_allowed():
-        return int(max_seqlen.item())
-
-
 def vit_flash_attn_wrapper(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -32,7 +23,7 @@ def vit_flash_attn_wrapper(
     fa_version: int | None,
     scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: int | torch.Tensor | None = None,
+    max_seqlen: torch.Tensor | None = None,
 ) -> torch.Tensor:
     kwargs: dict[str, Any] = {}
     if is_rocm_aiter:
@@ -52,7 +43,12 @@ def vit_flash_attn_wrapper(
         cu_seqlens = torch.arange(
             0, (batch_size + 1) * q_len, step=q_len, dtype=torch.int32, device=q.device
         )
-    max_seqlen_int = _resolve_max_seqlen(max_seqlen, q_len)
+    if max_seqlen is None:
+        max_seqlen_int = q_len
+    else:
+        # `flash_attn_varlen_func` needs a Python int for kernel launch bounds.
+        with gpu_sync_allowed():
+            max_seqlen_int = int(max_seqlen.item())
 
     q, k, v = (einops.rearrange(x, "b s ... -> (b s) ...") for x in [q, k, v])
     supports_out = not current_platform.is_rocm()
@@ -94,7 +90,7 @@ def vit_aiter_fp8_attn_wrapper(
     output_dtype: torch.dtype,
     scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: int | torch.Tensor | None = None,
+    max_seqlen: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return rocm_aiter_ops.fp8_attn_wrapper(
         q,
@@ -118,7 +114,7 @@ def vit_triton_attn_wrapper(
     batch_size: int,
     scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: int | torch.Tensor | None = None,
+    max_seqlen: torch.Tensor | None = None,
     sequence_lengths: torch.Tensor | None = None,
 ) -> torch.Tensor:
     from vllm.v1.attention.ops.triton_prefill_attention import context_attention_fwd
@@ -128,7 +124,12 @@ def vit_triton_attn_wrapper(
         cu_seqlens = torch.arange(
             0, (batch_size + 1) * q_len, step=q_len, dtype=torch.int32, device=q.device
         )
-    max_seqlen_int = _resolve_max_seqlen(max_seqlen, q_len)
+    if max_seqlen is None:
+        max_seqlen_int = q_len
+    else:
+        # `context_attention_fwd` needs a Python int.
+        with gpu_sync_allowed():
+            max_seqlen_int = int(max_seqlen.item())
 
     q, k, v = (einops.rearrange(x, "b s ... -> (b s) ...") for x in [q, k, v])
     output = torch.empty_like(q, memory_format=torch.contiguous_format)
@@ -218,7 +219,7 @@ def vit_flashinfer_wrapper(
     scale: float,
     workspace_buffer: torch.Tensor,
     cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: int | torch.Tensor | None = None,
+    max_seqlen: torch.Tensor | None = None,
     sequence_lengths: torch.Tensor | None = None,
     q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
@@ -245,7 +246,10 @@ def vit_flashinfer_wrapper(
     batch_offsets_qko = cu_seqlens[:cu_seqlength].view(-1, 1, 1, 1)
     batch_offsets_v = cu_seqlens[cu_seqlength:].view(-1, 1, 1, 1)
     sequence_lengths = sequence_lengths.view(-1, 1, 1, 1)
-    max_seqlen_int = _resolve_max_seqlen(max_seqlen, 0)
+    # `cudnn_batch_prefill_with_kv_cache` needs Python ints for the
+    # max-token-per-seq bounds.
+    with gpu_sync_allowed():
+        max_seqlen_int = int(max_seqlen.item())
 
     output_buffer = torch.empty_like(
         q,

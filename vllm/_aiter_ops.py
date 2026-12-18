@@ -2240,7 +2240,7 @@ def _rocm_aiter_fp8_attn_impl(
     output_dtype: torch.dtype,
     scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: int | torch.Tensor | None = None,
+    max_seqlen: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run AITER FP8 attention for fixed or packed inputs."""
     from aiter import flash_attn_varlen_fp8_pertensor_func
@@ -2250,12 +2250,7 @@ def _rocm_aiter_fp8_attn_impl(
         cu_seqlens = torch.arange(
             0, (batch_size + 1) * q_len, step=q_len, dtype=torch.int32, device=q.device
         )
-    if max_seqlen is None:
-        max_seqlen_value = q_len
-    elif isinstance(max_seqlen, int):
-        max_seqlen_value = max_seqlen
-    else:
-        max_seqlen_value = max_seqlen.item()
+    max_seqlen_value = q_len if max_seqlen is None else max_seqlen.item()
 
     q, k, v = (x.flatten(0, 1) for x in (q, k, v))
     output = flash_attn_varlen_fp8_pertensor_func(
@@ -5712,7 +5707,7 @@ class rocm_aiter_ops:
         output_dtype: torch.dtype,
         scale: float | None = None,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: int | torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return _rocm_aiter_fp8_attn_impl(
             q,
