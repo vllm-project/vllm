@@ -398,6 +398,9 @@ def test_pin_memory_xpu(region, ok):
     ):
         region.pin_memory()
         assert region._is_pinned is ok
+        fake_ops_c.xpu_host_register.assert_called_once_with(
+            region._blocks_ptr, region._blocks_nbytes
+        )
         region.cleanup()
         if ok:
             fake_ops_c.xpu_host_unregister.assert_called_once_with(region._blocks_ptr)
