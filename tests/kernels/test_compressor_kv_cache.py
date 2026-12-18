@@ -37,7 +37,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.mla.compressor_utils import (
     get_dspark_swa_index_width,
 )
-from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+from vllm.v1.attention.ops.rocm_aiter_indexer import (
     cp_gather_indexer_k_quant_cache_triton,
     indexer_k_quant_and_cache_triton,
 )
@@ -2006,7 +2006,7 @@ def _on_gfx950() -> bool:
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only dispatch")
 def test_cp_gather_despecialized_kernel_is_gfx950_only(monkeypatch):
-    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+    from vllm.v1.attention.ops import rocm_aiter_indexer as mod
 
     class FakeKernel:
         def __init__(self):
@@ -2057,7 +2057,7 @@ def test_cp_gather_despecialized_kernel_is_gfx950_only(monkeypatch):
 @pytest.mark.parametrize("layout", ["NORMAL", "SHUFFLE"])
 @torch.inference_mode()
 def test_cp_gather_compiles_once_across_chunk_shapes(monkeypatch, layout):
-    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+    from vllm.v1.attention.ops import rocm_aiter_indexer as mod
 
     # The gfx942 kernel is plain Triton, so it also runs on gfx950.
     monkeypatch.setattr(mod, "_ON_GFX950", False)

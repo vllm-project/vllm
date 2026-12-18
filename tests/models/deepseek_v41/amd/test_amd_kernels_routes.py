@@ -338,7 +338,7 @@ def test_wo_a_wo_b_chain_matches_stock(vllm_config, m):
     """The `wo_b` route through `akr_mla.wo_a_wo_b` (wo_a's bf16 output, then
     the dense entry) against the stock chain; None, having launched nothing,
     below 769 rows."""
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_mxfp8_wo_a_bmm
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import rocm_mxfp8_wo_a_bmm
 
     layer, wo_a, wo_b = _attn(vllm_config, 7)
     qx = _codes(torch.randn(m, 8 * 4096, device="cuda", dtype=torch.bfloat16))
@@ -365,7 +365,7 @@ def test_grouped_wo_a_matches_stock(vllm_config, m):
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
         dequant_mxfp8_to_bf16,
     )
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_mxfp8_wo_a_bmm
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import rocm_mxfp8_wo_a_bmm
 
     layer, wo_a, _ = _attn(vllm_config, 4)
     assert akr_mla.wo_a_rows_ok(layer, m)

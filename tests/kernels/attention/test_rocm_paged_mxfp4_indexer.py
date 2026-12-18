@@ -42,7 +42,7 @@ from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
     plan_gather_launches,
     plan_prefill_chunks,
 )
-from vllm.v1.attention.ops import rocm_aiter_mla_sparse
+from vllm.v1.attention.ops import rocm_aiter_indexer
 from vllm.v1.attention.ops import rocm_paged_mxfp4_indexer as ops
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
@@ -210,7 +210,7 @@ def _forward_context(monkeypatch, metadata):
         no_compile_layers={"indexer": types.SimpleNamespace(gather_shardq_topk=True)},
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
-    for module in (ops, rocm_aiter_mla_sparse):
+    for module in (ops, rocm_aiter_indexer):
         monkeypatch.setattr(module, "get_forward_context", lambda: context)
 
 
@@ -905,7 +905,7 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
             return ref[len(gathered) - 1][torch.from_numpy(token_ids).to(DEVICE)]
 
         group = types.SimpleNamespace(rank_in_group=rank, all_gatherv=all_gatherv)
-        monkeypatch.setattr(rocm_aiter_mla_sparse, "get_tp_group", lambda g=group: g)
+        monkeypatch.setattr(rocm_aiter_indexer, "get_tp_group", lambda g=group: g)
         pool = torch.randint(0, 200, ref_pool.shape, dtype=torch.int32, device=DEVICE)
         outs = layers(tokens, pool)
         assert len(gathered) == 3

@@ -73,6 +73,7 @@ steps:
       - tests/kernels/test_top_k_per_row.py
       - vllm/model_executor/layers/indexer_topk.py
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+      - vllm/v1/attention/ops/rocm_aiter_indexer.py
       - tests/kernels/test_concat_mla_q.py
       - tests/kernels/test_rocm_fp32_router_gemm.py
       - vllm/model_executor/layers/fused_moe/router/gate_linear.py
@@ -184,6 +185,7 @@ steps:
       - csrc/attention/dsa/topk/topk_histogram_4096_overflow.cuh
       - vllm/model_executor/layers/indexer_topk.py
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+      - vllm/v1/attention/ops/rocm_aiter_indexer.py
       - tests/kernels/test_top_k_per_row.py
       - vllm/platforms/rocm.py
       commands:
@@ -652,6 +654,8 @@ steps:
       - vllm/models/deepseek_v41/sparse_mla.py
       - vllm/v1/attention/backends/mla/rocm_aiter_mla.py
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+      - vllm/v1/attention/ops/rocm_aiter_indexer.py
+      - vllm/models/deepseek_v4/amd/inv_rope_wo_a.py
       - vllm/v1/attention/selector.py
       - vllm/platforms/rocm.py
       - vllm/_aiter_ops.py
@@ -886,6 +890,7 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/kernels/linear/
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+      - vllm/v1/attention/ops/rocm_aiter_indexer.py
       - tests/kernels/moe/test_rocm_aiter_moe.py
       - tests/kernels/moe/test_block_fp8.py
       - tests/kernels/quant_utils.py

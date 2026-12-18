@@ -223,9 +223,7 @@ def test_candidate_top_k_matches_mask_and_top_k(
         _select_candidate_blocks,
     )
     from vllm.models.deepseek_v41.amd.ops import topk
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        _apply_candidate_mask_strided,
-    )
+    from vllm.v1.attention.ops.rocm_aiter_indexer import apply_candidate_mask_strided
 
     gen = torch.Generator(device="cuda").manual_seed(length + reqs + len(layout))
     rows = reqs * next_n
@@ -241,7 +239,7 @@ def test_candidate_top_k_matches_mask_and_top_k(
     masked = x.clone()
     ref = torch.full((rows, 512), -7, dtype=torch.int32, device="cuda")
     got = torch.full_like(ref, -7)
-    _apply_candidate_mask_strided(
+    apply_candidate_mask_strided(
         masked, torch.zeros_like(visible), visible, cand, BLOCK
     )
     ops.top_k_per_row_decode(

@@ -75,7 +75,7 @@ def test_unpaged_mqa_logits_preserves_intervals_and_scale_layout(
     import aiter.mqa_logits as aiter_mqa_logits
 
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+    from vllm.v1.attention.ops import rocm_aiter_indexer as mod
 
     assert rocm_aiter_ops.is_enabled(), "AITER is required on gfx950"
     torch.manual_seed(42)
@@ -719,9 +719,7 @@ def test_sparse_attn_decode_bf16_matches_reference(
     nope_dim: int, rope_dim: int, out_dim: int, num_splits: int, with_sink: bool
 ) -> None:
     """Check BF16 sparse decode across padded widths and split counts."""
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        rocm_sparse_attn_decode_bf16,
-    )
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_sparse_attn_decode_bf16
 
     device = torch.device("cuda")
     set_random_seed(0)
@@ -1529,7 +1527,7 @@ def test_sparse_attn_decode_reduce_inverse_rope_epilogue(adaptive_splits: bool) 
     lands on `nope_head_dim // 2`; the NoPE lanes therefore have to come
     back untouched, not merely close.
     """
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _fused_inverse_rope_gptj
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import _fused_inverse_rope_gptj
 
     device = torch.device("cuda")
     torch.manual_seed(7)
@@ -1609,9 +1607,7 @@ def test_inverse_rope_mxfp8_rows() -> None:
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
         _mxfp8_e4m3_quantize_torch,
     )
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        rocm_inverse_rope_mxfp8_rows,
-    )
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import rocm_inverse_rope_mxfp8_rows
 
     device = torch.device("cuda")
     torch.manual_seed(5)
@@ -1706,7 +1702,7 @@ def test_rocm_mxfp8_wo_a_bmm(
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
         _mxfp8_e4m3_quantize_torch,
     )
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_mxfp8_wo_a_bmm
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import rocm_mxfp8_wo_a_bmm
 
     device = torch.device("cuda")
     torch.manual_seed(3)
@@ -2511,7 +2507,7 @@ class _FakeWoA(torch.nn.Module):
 def test_fused_inverse_rope_gptj_matches_rotary_native(
     num_tokens: int, num_heads: int, pos_dtype: torch.dtype, default_vllm_config
 ) -> None:
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _fused_inverse_rope_gptj
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import _fused_inverse_rope_gptj
 
     device = torch.device("cuda")
     torch.manual_seed(0)
@@ -2538,7 +2534,7 @@ def test_fused_inverse_rope_gptj_matches_rotary_native(
 
 @torch.inference_mode()
 def test_fused_inverse_rope_gptj_empty(default_vllm_config) -> None:
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _fused_inverse_rope_gptj
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import _fused_inverse_rope_gptj
 
     device = torch.device("cuda")
     rotary_emb = _make_dsv4_rotary(device)
@@ -2554,7 +2550,7 @@ def test_fused_inverse_rope_gptj_empty(default_vllm_config) -> None:
 
 @torch.inference_mode()
 def test_rocm_inv_rope_einsum_matches_rotary_native(default_vllm_config) -> None:
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_inv_rope_einsum
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import rocm_inv_rope_einsum
 
     device = torch.device("cuda")
     torch.manual_seed(2)
@@ -2593,7 +2589,7 @@ def test_rocm_inv_rope_einsum_matches_rotary_native(default_vllm_config) -> None
 
 @torch.inference_mode()
 def test_get_cached_wo_a_bf16_plain_caches() -> None:
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _get_cached_wo_a_bf16
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import _get_cached_wo_a_bf16
 
     device = torch.device("cuda")
     torch.manual_seed(4)
@@ -2622,7 +2618,7 @@ def test_get_cached_wo_a_bf16_plain_caches() -> None:
 def test_get_cached_wo_a_bf16_dequantized_ignores_retained_scale(
     scale_attr: str,
 ) -> None:
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _get_cached_wo_a_bf16
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import _get_cached_wo_a_bf16
 
     device = torch.device("cuda")
     torch.manual_seed(6)
@@ -2644,7 +2640,7 @@ def test_get_cached_wo_a_bf16_dequantized_ignores_retained_scale(
 
 @torch.inference_mode()
 def test_get_cached_wo_a_bf16_fp8_blockscale_caches() -> None:
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _get_cached_wo_a_bf16
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import _get_cached_wo_a_bf16
 
     device = torch.device("cuda")
     torch.manual_seed(5)
@@ -2694,7 +2690,7 @@ def test_fp8_paged_mqa_logits_triton_matches_torch_ref() -> None:
     Compare only valid key positions: the kernel skips the -inf pad that
     the torch ref writes past seq_len.
     """
-    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+    from vllm.v1.attention.ops import rocm_aiter_indexer as mod
     from vllm.v1.worker.workspace import init_workspace_manager
 
     device = torch.device("cuda")
@@ -2756,21 +2752,19 @@ def test_fp8_paged_mqa_logits_triton_matches_torch_ref() -> None:
 
 
 def test_indexer_k_is_c4a_block_flat_gate() -> None:
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        _indexer_k_is_c4a_block_flat,
-    )
+    from vllm.v1.attention.ops.rocm_aiter_indexer import indexer_k_is_c4a_block_flat
 
-    assert not _indexer_k_is_c4a_block_flat(1)
-    assert not _indexer_k_is_c4a_block_flat(2)
-    assert _indexer_k_is_c4a_block_flat(4)
-    assert not _indexer_k_is_c4a_block_flat(128)
+    assert not indexer_k_is_c4a_block_flat(1)
+    assert not indexer_k_is_c4a_block_flat(2)
+    assert indexer_k_is_c4a_block_flat(4)
+    assert not indexer_k_is_c4a_block_flat(128)
 
 
 @requires_split_decode_arch
 @torch.inference_mode()
 def test_paged_mqa_logits_gate_v41_shuffle_vs_c4a_flat() -> None:
     """Ratio 1/2 stay on AITER; ratio 4 takes Triton."""
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
         fp8_paged_mqa_logits_torch,
         indexer_k_quant_and_cache_triton,
         rocm_fp8_paged_mqa_logits,
@@ -3090,7 +3084,7 @@ def test_indexer_insert_gather_merged_cache_normal_layout() -> None:
     The insert wrapper auto-selects SHUFFLE when block_size > 1, which would
     scramble the block-flat merged layout.
     """
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
         FP8_DTYPE,
         cp_gather_indexer_k_quant_cache_triton,
         indexer_k_quant_and_cache_triton,
@@ -3182,7 +3176,7 @@ def test_indexer_insert_gather_merged_cache_normal_layout() -> None:
 @torch.inference_mode()
 def test_indexer_insert_default_layout_unchanged() -> None:
     """Without cache_layout, a standalone block_size>1 cache stays SHUFFLE."""
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
         indexer_k_quant_and_cache_triton,
     )
 

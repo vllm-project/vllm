@@ -401,7 +401,7 @@ vllm/v1/attention/ops/flashmla.py:unused-variable:flash_attn_varlen_kvpacked_fun
 vllm/v1/attention/ops/flashmla.py:unused-variable:flash_attn_varlen_qkvpacked_func
 vllm/v1/attention/ops/flydsl_kernels/tq_decode.py:unused-variable:MFMA_K_BF16_PV
 vllm/v1/attention/ops/flydsl_kernels/tq_decode.py:unused-variable:MFMA_M
-vllm/v1/attention/ops/rocm_aiter_mla_sparse.py:unused-variable:_ON_GFX1151
+vllm/v1/attention/ops/rocm_aiter_indexer.py:unused-variable:_ON_GFX1151
 vllm/v1/attention/ops/turboquant_soa/triton_turboquant_decode.py:unused-function:triton_turboquant_decode_attention
 vllm/v1/attention/ops/turboquant_soa/triton_turboquant_decode_v2.py:unused-function:_get_layout
 vllm/v1/attention/ops/turboquant_soa/triton_turboquant_decode_v2.py:unused-function:_get_pair_lut

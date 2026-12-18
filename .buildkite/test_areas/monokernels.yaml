@@ -120,6 +120,8 @@ steps:
   - docker/Dockerfile.rocm_base
   - vllm/models/deepseek_v41/amd/
   - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+  - vllm/v1/attention/ops/rocm_aiter_indexer.py
+  - vllm/models/deepseek_v4/amd/inv_rope_wo_a.py
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
   - tests/kernels/models/amd/dsv41_largestep_reference.py
@@ -142,6 +144,7 @@ steps:
   - vllm/models/deepseek_v41/amd/
   - vllm/model_executor/layers/sparse_attn_indexer.py
   - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+  - vllm/v1/attention/ops/rocm_aiter_indexer.py
   - vllm/v1/worker/gpu/spec_decode/dspark/
   - tests/kernels/models/amd/test_dsv41_gfx942_topk.py
   - tests/kernels/models/amd/test_dsv41_gfx942_cand_logits.py
@@ -206,6 +209,8 @@ steps:
   - vllm/v1/attention/backends/mla/sparse_swa.py
   - vllm/v1/attention/backends/mla/compressor_utils.py
   - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+  - vllm/v1/attention/ops/rocm_aiter_indexer.py
+  - vllm/models/deepseek_v4/amd/inv_rope_wo_a.py
   - vllm/v1/worker/gpu/spec_decode/dspark/
   - vllm/v1/worker/gpu/spec_decode/draft_logits.py
   - tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py

@@ -1038,7 +1038,7 @@ def test_rocm_mxfp8_linear_flydsl_matches_triton(flydsl, n, k, m):
 @torch.inference_mode()
 def test_rocm_mxfp8_wo_a_flydsl_matches_triton(flydsl, m):
     """wo_a (G=8) on AITER's batched GEMMs agrees with the Triton BMM."""
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_mxfp8_wo_a_bmm
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import rocm_mxfp8_wo_a_bmm
 
     n_groups, rank, group_dim = 8, 1024, 4096
     _require_tuned(rank, group_dim, n_groups)
