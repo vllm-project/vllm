@@ -9,6 +9,7 @@ import pytest
 from transformers import GPT2Config
 
 from vllm.config import ModelConfig, VllmConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from vllm.renderers.hf import HfRenderer
@@ -363,6 +364,19 @@ class TestValidateRequestChatTemplateKwargsServerOwned:
 
 class TestResolveChatParamsMediaIOKwargs:
     """Filter startup-only video options regardless of other defaults."""
+
+    def test_configured_gpu_backend_survives_request(self, make_renderer) -> None:
+        renderer = make_renderer()
+        renderer.model_config.multimodal_config = MultiModalConfig(
+            media_io_kwargs={"video": {"backend": "deepstream", "pool_size": 2}}
+        )
+        request = _make_chat_params(
+            media_io_kwargs={"video": {"backend": "deepstream", "pool_size": 4}}
+        )
+        resolved = _call_resolve(renderer, request)
+        assert resolved.media_io_kwargs == {
+            "video": {"backend": "deepstream", "pool_size": 2}
+        }
 
     @pytest.mark.parametrize("media_io_kwargs", [None, {}])
     def test_empty_media_io_kwargs_resolve_to_none(
