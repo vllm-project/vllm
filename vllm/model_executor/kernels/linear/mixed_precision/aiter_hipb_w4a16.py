@@ -108,7 +108,10 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
         scalar_types.uint4b8,  # symmetric GPTQ (bias=8)
         scalar_types.uint4,  # asymmetric (zero_points)
     ]
-    SUPPORTED_GROUP_SIZES = (32, 64, 128)
+    SUPPORTED_GROUP_SIZES = (-1, 32, 64, 128)
+    # hipBLASLt has no per-channel W4A16 kernel: per-channel weights run as
+    # this group size with the channel's scale repeated across the groups.
+    PER_CHANNEL_GROUP_SIZE = 128
     # The first failure of AITER's support query (e.g. its JIT build), so the
     # remaining layers do not retry it.
     _probe_error: str | None = None
@@ -155,9 +158,12 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
                     f"supported: {cls.SUPPORTED_GROUP_SIZES}"
                 ),
             )
+        if config.group_size == -1 and config.zero_points:
+            return False, "per-channel (group_size=-1) weights must be symmetric"
         K, N = config.partition_weight_shape
-        if K % config.group_size != 0:
-            return False, f"K={K} must be divisible by group_size={config.group_size}"
+        group_size = cls._kernel_group_size(config.group_size)
+        if K % group_size != 0:
+            return False, f"K={K} must be divisible by group_size={group_size}"
         # A dense prefill copy beats this kernel for prefill (and
         # wvSplitK_int4_g for decode), so it keeps the layer on RDNAHybrid.
         vllm_config = get_current_vllm_config_or_none()
@@ -179,7 +185,7 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
                 config.act_type,
                 N,
                 K,
-                config.group_size,
+                group_size,
                 config.zero_points,
                 2 * weight_row_bytes(K),
                 _batch_buckets(),
@@ -204,8 +210,15 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
             )
         return True, None
 
+    @classmethod
+    def _kernel_group_size(cls, group_size: int) -> int:
+        return cls.PER_CHANNEL_GROUP_SIZE if group_size == -1 else group_size
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         c = self.config
+        num_groups = c.partition_weight_shape[0] // self._kernel_group_size(
+            c.group_size
+        )
         self._transform_param(
             layer,
             self.w_q_name,
@@ -214,9 +227,11 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
         self._transform_param(
             layer,
             self.w_s_name,
-            lambda x: permute_param_layout_(
-                x, input_dim=1, output_dim=0
-            ).data.contiguous(),
+            lambda x: (
+                permute_param_layout_(x, input_dim=1, output_dim=0)
+                .data.expand(-1, num_groups)
+                .contiguous()
+            ),
         )
         if c.zero_points:
             self._transform_param(
@@ -248,7 +263,7 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
             x.reshape(-1, x.shape[-1]),
             w_q,
             getattr(layer, self.w_s_name),
-            c.group_size,
+            self._kernel_group_size(c.group_size),
             c.zero_points,
             bias,
         )
