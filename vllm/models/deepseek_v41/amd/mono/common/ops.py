@@ -256,17 +256,34 @@ def load_ptr64(table, i):
     return (fx.Int64(uniform(pw[1])) << 32) | fx.Int64(fx.Uint32(uniform(pw[0])))
 
 
+def fmax(a, b):
+    """`fx.max` with the no-NaN fast-math flag: where the values are finite the
+    NaN-propagating form (arith.maximumf) costs a v_cmp_o_f32 + v_cndmask pair
+    per op, this the hardware's single v_max_f32."""
+    return fx.max(a, b, fastmath="nnan")
+
+
+def fmin(a, b):
+    """`fmax` of the minimum."""
+    return fx.min(a, b, fastmath="nnan")
+
+
 def bf16_round(a):
-    return fx.Float32(fx.Float32(a).to(fx.BFloat16))
+    """RNE to bf16 precision in f32 bits: (b + 0x7FFF + ((b >> 16) & 1)) with
+    the low 16 bits dropped - bit-identical to truncf-to-bf16-then-extend for
+    finite input, and cheaper than the emulated convert the backend emits."""
+    b = fx.Float32(a).bitcast(fx.Int32)
+    r = (b + fx.Int32(0x7FFF) + ((b >> 16) & fx.Int32(1))) & fx.Int32(-65536)
+    return r.bitcast(fx.Float32)
 
 
 def bf16_pair(a, b):
-    """Two f32 -> one f32-typed word holding (bf16(a), bf16(b))."""
-    return (
-        fx.Vector.from_elements([a, b], fx.Float32)
-        .to(fx.BFloat16)
-        .bitcast(fx.Float32)[0]
-    )
+    """Two f32 -> one f32-typed word holding (bf16(a), bf16(b)): the two RNE
+    rounds in f32 bits, then the halves joined (bit-identical to the vector
+    truncf path for finite input)."""
+    lo = (bf16_round(a).bitcast(fx.Int32) >> 16) & fx.Int32(0xFFFF)
+    hi = bf16_round(b).bitcast(fx.Int32) & fx.Int32(-65536)
+    return (lo | hi).bitcast(fx.Float32)
 
 
 def bf_lo(w):
