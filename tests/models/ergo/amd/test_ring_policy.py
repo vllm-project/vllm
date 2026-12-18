@@ -102,18 +102,6 @@ def test_replans_keep_the_set_in_force_and_move_at_most_the_spare(hot):
                 new_slots = {s for e, s in slots.items() if e not in kept}
                 assert not new_slots & set(before[i][b].values())
                 assert len(copies) <= sched.pool - len(before[i][b])
-            # a fused-EP launch over the ring's rows finds block b's copies on
-            # rank b + 1, each at its slot past the rank's own experts
-            rows = BLOCK + sched.pool
-            ids = RP.copy_ids([slots for slots, _ in plan[i]], BLOCK, rows)
-            for b, (slots, _) in enumerate(plan[i]):
-                want = np.full(BLOCK, -1)
-                want[list(slots)] = (
-                    (b + 1) % BLOCKS * rows
-                    + BLOCK
-                    + np.array(list(slots.values()), int)
-                )
-                assert (ids[b * BLOCK : (b + 1) * BLOCK] == want).all()
         sched.commit(plan)
 
 

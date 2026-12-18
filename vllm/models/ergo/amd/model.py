@@ -345,18 +345,21 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
 
     def process_weights_after_loading(self) -> None:
         self._prepare_boundaries()
-        if self.use_vocab_table:
-            self._prepare_vocab_table()
-        if self.ring_copies and self.ring is None:
-            self._prepare_ring()
         moes = [
             (i, layer.feed_forward)
             for i, layer in enumerate(self.layers)
             if isinstance(layer.feed_forward, ErgoMoE)
         ]
+        if self.plan.fused_ep_min is None:
+            for _, moe in moes:
+                moe.release_fused_ep()
+        if self.use_vocab_table:
+            self._prepare_vocab_table()
+        if self.ring_copies and self.ring is None:
+            self._prepare_ring()
         for i, moe in moes:
             moe.prepare_fused_ep(self.ring, i)
-        if self.plan.fused_ep_min is None:
+        if self.plan.fused_ep_min is None:  # the route declined after the ring
             for _, moe in moes:
                 moe.release_fused_ep()
 

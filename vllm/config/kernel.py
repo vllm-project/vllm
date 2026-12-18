@@ -519,13 +519,14 @@ class KernelConfig:
     """Ergo on ROCm with expert parallelism (TP8): every rank also holds copies
     of up to this many routed experts of the previous rank's block (H), and each
     step runs a picked expert with a copy on whichever holder evens out the
-    ranks' expert work (a ring placement; the paths that support it, at
-    present `monokernel` and the amd_kernels `moe_experts` route). Below the
-    block size (32) the copied experts follow the traffic (re-chosen every
-    1000 steps); at 32 they are the whole block.
+    ranks' expert work (a ring placement; the paths that run it, at present
+    `monokernel` and the amd_kernels `moe_experts` route; on that placement,
+    below 32 copies, `amd_kernels.ergo_fused_ep_prefill` also sends routes of
+    copied experts to their copies from 256 rows a rank). Below the block size
+    (32) the copied experts follow the traffic (re-chosen every 1000 steps); at
+    32 they are the whole block.
     Memory against speed: the copies take H + 1 slots (32 at H >= 31), each
-    one expert of every MoE layer, from the KV cache. Not with
-    `amd_kernels.ergo_fused_ep_prefill`. 0: off."""
+    one expert of every MoE layer, from the KV cache. 0: off."""
 
     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see

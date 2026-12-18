@@ -643,11 +643,25 @@ class AkrExperts:
 # Below this many rows a rank, moving routes to copies saves less than the
 # copies' extra weight reads cost.
 RING_ROUTES_MIN_ROWS = 256
-# A fused-EP launch's routes at most: its MAX_TOKENS rows a rank x top-8.
+# The planner's routes a launch (one workgroup): fused-EP launches on the ring
+# take at most this many rows a rank x top-k.
 _RING_ROUTES_IDS = 8192
 
 
-@triton.jit(do_not_specialize=["num_ids", "layer", "min_ids"])
+@triton.jit(do_not_specialize=["num_ids"])
+def _ring_home_kernel(
+    ids_ptr, out_ptr, num_ids, rows, EXPERTS: tl.constexpr, BLOCK: tl.constexpr
+):
+    """Every route at its own expert's row of a launch on the ring's storage."""
+    offs = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+    e = tl.load(ids_ptr + offs, mask=offs < num_ids, other=-1)
+    routed = (e >= 0) & (e < EXPERTS)
+    es = tl.where(routed, e, 0)
+    home = es // BLOCK * rows + es % BLOCK
+    tl.store(out_ptr + offs, tl.where(routed, home, -1), mask=offs < num_ids)
+
+
+@triton.jit(do_not_specialize=["num_ids", "layer"])
 def _ring_routes_kernel(
     ids_ptr,
     out_ptr,
@@ -656,7 +670,6 @@ def _ring_routes_kernel(
     phase_ptr,
     layer,
     rows,
-    min_ids,
     EXPERTS: tl.constexpr,
     BLOCK: tl.constexpr,
     RANKS: tl.constexpr,
@@ -695,7 +708,6 @@ def _ring_routes_kernel(
         hi = tl.where(fits, mid, hi)
         lo = tl.where(fits, lo, mid + 1)
     moves = tl.maximum(tl.max(arc - span * lo, axis=1), 0)
-    moves = tl.where(num_ids >= min_ids, moves, 0)
     # block b's copied experts take its moves, hottest first (ties: lower index)
     i = tl.arange(0, BLOCK)
     ci, cj = c[:, :, None], c[:, None, :]
@@ -721,15 +733,23 @@ def ring_routes(topk_ids: torch.Tensor, ring: Any, layer: int) -> torch.Tensor:
     launch on `ring`'s storage (`mono.ring.RingPool`; `block + slots` experts a
     rank, its own then its copies): at their own rows, except that from
     `RING_ROUTES_MIN_ROWS` rows the rank sends routes of copied experts to the
-    copies so that its routes are balanced over the ranks, by the same flow as
-    the ring's plan over each block's routes. The ranks plan on their own
-    counts: the sum of balanced loads is balanced, and either holder of an
-    expert computes the same output."""
+    copies so that its routes are balanced over the ranks, by the min-max flow
+    formula of the ring's plan (`ring_policy.plan`) over each block's routes,
+    the hottest copied experts first. The ranks plan on their own counts: the
+    sum of balanced loads is balanced, and either holder of an expert computes
+    the same output."""
     from .. import ring_policy as RP
 
     ids = topk_ids.reshape(-1)
     assert ids.numel() <= _RING_ROUTES_IDS, ids.shape
     out = torch.empty_like(ids)
+    rows = ring.block + ring.slots
+    if topk_ids.shape[0] < RING_ROUTES_MIN_ROWS:
+        grid = (triton.cdiv(ids.numel(), 1024),)
+        _ring_home_kernel[grid](
+            ids, out, ids.numel(), rows, EXPERTS=RP.EXPERTS, BLOCK=ring.block
+        )
+        return out.view(topk_ids.shape)
     _ring_routes_kernel[(1,)](
         ids,
         out,
@@ -737,8 +757,7 @@ def ring_routes(topk_ids: torch.Tensor, ring: Any, layer: int) -> torch.Tensor:
         ring.copies,
         ring.tables[RP.T_PHASE :],
         layer,
-        ring.block + ring.slots,
-        RING_ROUTES_MIN_ROWS * topk_ids.shape[1],
+        rows,
         EXPERTS=RP.EXPERTS,
         BLOCK=ring.block,
         RANKS=ring.world,
@@ -780,7 +799,8 @@ class AkrFusedEp:
     ) -> "AkrFusedEp | None":
         """With `ring` (`mono.ring.RingPool`), on its storage: MoE layer
         `layer`'s experts and copy slots, the routes balanced over the copies
-        (`ring_routes`), when the kernel takes that many experts a rank."""
+        (`ring_routes`), when the ring is not the full one and the kernel takes
+        that many experts a rank."""
         from amd_kernels.moe import (
             prepare_relu2_norm_expert_parallel,
             relu2_norm_expert_parallel_blocker,
@@ -801,7 +821,7 @@ class AkrFusedEp:
             hidden=moe.hidden_size, inter=moe.moe_intermediate_size, top_k=moe.top_k
         )
         if ring is not None and (
-            ring.static  # (the full ring: more experts a rank than any launch takes)
+            ring.static  # (the full ring has no copy table: its copies never move)
             or relu2_norm_expert_parallel_blocker(
                 ep.rank_in_group,
                 ep.world_size,
@@ -836,8 +856,6 @@ class AkrFusedEp:
         mod = importlib.import_module(type(rt).__module__)
         layout = {}
         if moe.relu2_row_skip:
-            import inspect
-
             if (
                 "w2_rows"
                 not in inspect.signature(mod.ExpertWeights.from_shuffled).parameters
@@ -858,13 +876,19 @@ class AkrFusedEp:
             norm_rows = ext["enorm"].view(epr, -1)
         weights = mod.ExpertWeights.from_shuffled(*w, **layout)
         max_tokens = int(getattr(mod, "MAX_TOKENS", 1024))
+        if ring is not None:
+            # a launch's routes fit one planner launch
+            max_tokens = min(max_tokens, _RING_ROUTES_IDS // moe.top_k)
         # every rank's experts (and copies) in launch order
         norm_scale = ep.all_gather(norm_rows.contiguous(), dim=0).contiguous()
         if ring is not None:
             ring.norm_tables[layer] = norm_scale
-            ring_routes(
-                torch.zeros(1, moe.top_k, dtype=torch.int32, device=dev), ring, layer
-            )
+            for n in (1, RING_ROUTES_MIN_ROWS):  # compile both launches
+                ring_routes(
+                    torch.zeros(n, moe.top_k, dtype=torch.int32, device=dev),
+                    ring,
+                    layer,
+                )
         if first:
             rt.warm_up(weights, fp8_return=False)
             logger.info_once(
@@ -965,6 +989,7 @@ def _replicated_gemm(
 ) -> torch.Tensor:
     """`x @ w.T`; with `relu2` (MXFP8 `w` only), of ReLU²(x), applied in the
     activation quant."""
+    assert not relu2 or isinstance(w, tuple)
     if not isinstance(w, tuple):
         return torch.ops.vllm.rocm_unquantized_gemm(x, w, None)
     from vllm._aiter_ops import rocm_aiter_ops
