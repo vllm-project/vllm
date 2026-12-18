@@ -2262,11 +2262,17 @@ def test_async_load_extends_the_local_hit(hybrid: bool, mode: str):
     _run(scheduler, _request(prompt))
     tokens = prompt[:32] + list(range(500, 569))
     request = _request(tokens, max_tokens=2)
-    _start_load(scheduler, request, 32)
     if mode == "snapshot":
+        # A scheduling probe must not pin the hit or acquire any blocks.
         cache = _cache(scheduler)
         hit = cache.nodes[request.block_hashes[1]]
+        assert _hit(scheduler, tokens) == 32
+        assert hit.pins == 0 and hit in cache.lru
+        assert all(b.ref_cnt == 0 for b in hit.all_blocks())
+    _start_load(scheduler, request, 32)
+    if mode == "snapshot":
         assert cache.reqs[request.request_id].tip is hit
+        assert hit.pins == 1 and hit not in cache.lru
     # All but one free block: the pinned hit (and its retired state, handed
     # out last) survives.
     held = pool.get_new_blocks(pool.get_num_free_blocks() - 1)
@@ -2284,7 +2290,8 @@ def test_async_load_extends_the_local_hit(hybrid: bool, mode: str):
         _step(scheduler)
     if mode == "snapshot":
         cache.check(quiescent=True)
-        # The request's chain grew from its hit through the loaded tokens.
+        # Ending the request gives up the pin, not the reusable prefix.
+        assert request.request_id not in cache.reqs and hit.pins == 0
         chain = cache.nodes[request.block_hashes[5]].chain()
         assert hit in chain
         assert [n.position for n in chain] == (
@@ -2376,10 +2383,10 @@ def test_failed_async_load(
 
 NUM_PRESSURE_BLOCKS = 32
 _CACHE_CALLS = (
-    "pin_hit",
+    "accept_hit",
     "commit",
     "keep_tail",
-    "release",
+    "finish_request",
     "compose",
     "evict",
     "evict_node",
@@ -2521,7 +2528,7 @@ def test_rejected_commit_adds_no_key():
     assert not cache.reqs[request.request_id].committing
     assert tail.block_hash is None
     assert len(pool.cached_block_hash_to_block) == num_keys
-    pool.release_cache_held(cache.release(request))
+    pool.release_cache_held(cache.finish_request(request))
     pool.free_blocks([tail, state])
     cache.check(quiescent=True)
 
@@ -2630,7 +2637,7 @@ def test_cache_runs_on_a_two_class_pool():
         for i in range(2)
     }
     pool.release(cache.commit(request, (kv, []), 2 * BS, states))
-    pool.release(cache.release(request))
+    pool.release(cache.finish_request(request))
     pool.free([*kv, *(s for (s,) in states.values())])
     cache.check(quiescent=True)
     first, second = sorted(cache.nodes.values(), key=lambda n: n.position)

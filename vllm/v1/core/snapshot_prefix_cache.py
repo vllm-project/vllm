@@ -215,7 +215,13 @@ def _holders(value: "_Holder | list[_Holder]") -> "Sequence[_Holder]":
 
 
 class SnapshotCache:
-    """Snapshot nodes over the blocks of one pool."""
+    """Track reusable prefixes independently of request block tables.
+
+    A lookup may only be a probe. accept_hit() records the prefix a request
+    actually uses. commit() advances its tip as new snapshots become available.
+    finish_request() drops the request's pin, leaving reusable snapshots cached.
+    Pins affect eviction order. They do not increment block reference counts.
+    """
 
     def __init__(
         self,
@@ -519,26 +525,26 @@ class SnapshotCache:
             out.extend(reversed(window))
         return out
 
-    # Pin and commit.
+    # Request lifecycle.
 
-    def pin_hit(
+    def accept_hit(
         self,
         request_id: str,
         hit: Sequence[Sequence[KVCacheBlock]],
         position: int,
     ) -> None:
-        """Pin the node a new request's local hit (`hit`, per group) ends at,
-        unless the request is pinned already."""
+        """Record an accepted local hit before external allocation can evict it.
+
+        A connector can truncate the hit below a complete snapshot. Keep the
+        local hit length for rollback even when there is no node to pin.
+        """
         if request_id in self.reqs:
             return
         rs = self.reqs[request_id] = _ReqState(position)
-        # None: a hybrid hit truncated below its windows (a connector load
-        # covers the rest); `commit` anchors the request's first snapshot.
-        if (node := self._hit_node(hit, position)) is not None:
-            self._move_pin(rs, node)
+        self._set_tip(rs, self._hit_node(hit, position))
 
-    def num_hit(self, request_id: str) -> int:
-        """Tokens of the request's local prefix-cache hit."""
+    def local_hit_length(self, request_id: str) -> int:
+        """Length borrowed from the cache, which rollback must preserve."""
         rs = self.reqs.get(request_id)
         return rs.num_hit if rs is not None else 0
 
@@ -571,15 +577,25 @@ class SnapshotCache:
                 return None
         return node
 
-    def _move_pin(self, rs: _ReqState, node: SnapshotNode) -> None:
+    def _set_tip(self, rs: _ReqState, node: SnapshotNode | None) -> None:
+        """Move the request's single pin. Only unpinned tips rejoin the LRU."""
         old = rs.tip
         if old is node:
             return
-        node.pins += 1
-        self._pop_candidate(node)
+        if node is not None:
+            node.pins += 1
+            self._pop_candidate(node)
         rs.tip = node
-        if old is not None:
-            self._unpin(old)
+        if old is None:
+            return
+        old.pins -= 1
+        if not old.alive or old.pins:
+            return
+        if self.hybrid and old.state is None and not old.children:
+            self._remove(old)
+        elif self.eligible(old):
+            self._touch(old)
+            self.lru[old] = None
 
     def _pop_candidate(self, node: SnapshotNode) -> None:
         self.lru.pop(node, None)
@@ -590,16 +606,6 @@ class SnapshotCache:
         node.last_use = self.clock
         if node in self.lru:
             self.lru.move_to_end(node)
-
-    def _unpin(self, node: SnapshotNode) -> None:
-        node.pins -= 1
-        if not node.alive or node.pins:
-            return
-        if self.hybrid and node.state is None and not node.children:
-            self._remove(node)
-        elif self.eligible(node):
-            self._touch(node)
-            self.lru[node] = None
 
     def _table_window(
         self,
@@ -671,8 +677,8 @@ class SnapshotCache:
         tables: Sequence[list[KVCacheBlock]],
         num_cached_tokens: int,
         states: Mapping[tuple[int, int], list[KVCacheBlock]],
-    ) -> list[list[KVCacheBlock]]:
-        """Add the snapshots the request has hashed beyond its tip.
+    ) -> Released:
+        """Index complete snapshots and move the request's tip to the latest one.
 
         Args:
             request: The request.
@@ -682,7 +688,7 @@ class SnapshotCache:
                 commit, as windows by (group id, position).
 
         Returns:
-            The blocks moving the request's pin released (`evict`).
+            Cache holds for the pool to release after the tip moves.
 
         """
         rs = self.reqs.get(request.request_id)
@@ -752,7 +758,7 @@ class SnapshotCache:
                     # request's path, whose blocks other requests hold.
                     anchor = self._deepest_on_path(request.block_hashes, p)
                     if anchor is not None:
-                        self._move_pin(rs, anchor)
+                        self._set_tip(rs, anchor)
                         tip, pos0 = anchor, anchor.position
                 delta = self._delta(pos0, p, tables)
                 if delta is None:
@@ -769,10 +775,10 @@ class SnapshotCache:
                     # A leaf passed on the way gets a child or the pin.
                     self._pop_candidate(node)
             if self.hybrid:
-                self._move_pin(rs, node)
+                self._set_tip(rs, node)
             tip, pos0 = node, p
-        if tip is not None:
-            self._move_pin(rs, tip)
+        if not self.hybrid and tip is not None:
+            self._set_tip(rs, tip)
         return self._take_released()
 
     def _adopt_tails(
@@ -961,16 +967,13 @@ class SnapshotCache:
             self._touch(node)
             self.lru[node] = None
 
-    # Release.
+    def finish_request(self, request: Request) -> Released:
+        """End this request's use of the cache, including on abort or preemption.
 
-    def release(self, request: Request) -> list[list[KVCacheBlock]]:
-        """Unpin the request's tip and return the blocks that released
-        (`evict`). Full attention first touches the whole chain, newest at
-        the tip, as block mode refreshes every block a finished request held:
-        a node keeps that recency until it becomes a leaf. A hybrid state is
-        touched only when its pin is released (a deeper commit or this
-        release), as block mode refreshes only the state blocks a request
-        held."""
+        Full attention refreshes the whole chain. Hybrid snapshots become
+        eviction candidates as the last request moves off each tip.
+        The managers release the request's block references separately.
+        """
         rs = self.reqs.pop(request.request_id, None)
         if rs is None:
             return []
@@ -986,7 +989,7 @@ class SnapshotCache:
                 clock += 1
                 node.last_use = clock
             self.clock = clock
-        self._unpin(rs.tip)
+        self._set_tip(rs, None)
         return self._take_released()
 
     def _deprioritize_superseded_state(self, request: Request, rs: _ReqState) -> None:
@@ -1742,8 +1745,8 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             request_id in manager.num_cached_block
             for manager in self.single_type_managers
         ):
-            # Pin before super: its external allocation may make room.
-            self.snapshot_cache.pin_hit(
+            # Accept before the base coordinator allocates external blocks.
+            self.snapshot_cache.accept_hit(
                 request_id, new_computed_blocks, num_local_computed_tokens
             )
         super().allocate_new_computed_blocks(
@@ -1755,17 +1758,14 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             skip_zeroing_group_ids,
         )
 
-    def _new_states(
+    def _collect_states(
         self,
         request: Request,
         gid: int,
         blocks: Iterable[KVCacheBlock],
         states: dict[tuple[int, int], list[KVCacheBlock]],
     ) -> None:
-        """Add to `states`, as windows by (group id, position), those of the
-        request's group-`gid` `blocks` that its last call may have hashed:
-        keyed at a position of the snapshot grid on its path, and held by no
-        snapshot yet."""
+        """Keep unowned states keyed to this request at a snapshot boundary."""
         hashes = request.block_hashes
         hbs = self.block_pool.hash_block_size
         g = self.snapshot_cache.g
@@ -1788,8 +1788,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         tables: Sequence[list[KVCacheBlock]],
         states: Mapping[tuple[int, int], list[KVCacheBlock]],
     ) -> None:
-        """Commit the request's snapshots; `tables`: its blocks, `states`: its
-        new pending-group blocks (`_new_states`)."""
+        """Publish snapshots before discarding hashes the cache did not adopt."""
         cache = self.snapshot_cache
         pool = self.block_pool
         rid = request.request_id
@@ -1813,19 +1812,18 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             )
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
-        # A Mamba manager hashes the request's states in its table from its
-        # first uncached block on, and this step's detached prefill
-        # checkpoint before that (`prepare_prefill_checkpoint`).
         rid = request.request_id
-        firsts = [m.num_cached_block.get(rid, 0) for _, m in self.state_managers]
+        # Capture the candidates before hashing. Only adopt matching keys after
+        # every group has registered its blocks.
+        candidates = [
+            (gid, manager.get_state_block_candidates(rid))
+            for gid, manager in self.state_managers
+        ]
         super().cache_blocks(request, num_computed_tokens)
         states: dict[tuple[int, int], list[KVCacheBlock]] = {}
-        for (gid, manager), first in zip(self.state_managers, firsts):
-            if (checkpoint := manager.pending_prefill_checkpoint(rid)) is not None:
-                self._new_states(request, gid, (checkpoint,), states)
-            blocks = manager.req_to_blocks.get(rid)
-            if blocks and first < len(blocks):
-                self._new_states(request, gid, blocks[first:], states)
+        for gid, blocks in candidates:
+            if blocks:
+                self._collect_states(request, gid, blocks, states)
         if (
             self.state_managers
             and not states
@@ -1860,27 +1858,35 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 materialized=True,
             )
 
-    def _release(self, request: Request) -> None:
-        """Index the request's last snapshots and drop the rest of what it
-        hashed, before its blocks return to the pool."""
+    def _finish_request(self, request: Request) -> None:
+        """Finish cache bookkeeping while the managers still hold the blocks."""
         cache = self.snapshot_cache
-        pool = self.block_pool
         tables = self.get_blocks(request.request_id)
-        # Tokens of the request's local hit. Another request hashed these
-        # blocks and wrote their KV, so they are never rolled back, and that
-        # request may still commit them.
-        num_hit = cache.num_hit(request.request_id)
+        hit_length = cache.local_hit_length(request.request_id)
+        self._rollback_uncomputed_blocks(request, tables, hit_length)
+        self._commit_final_snapshot(request, tables)
+        self._discard_unused_hashes(tables, hit_length)
+        self.block_pool.release_cache_held(cache.finish_request(request))
+
+    def _rollback_uncomputed_blocks(
+        self, request: Request, tables: Sequence[list[KVCacheBlock]], hit_length: int
+    ) -> None:
         # Blocks this request hashed for a step that never ran (preempted
         # inside the scheduling step that cached them) hold no KV. A failed
         # async load frees the request at 0 computed tokens; its hit stays.
-        for gid in cache.cacheable_group_ids:
-            for block in tables[gid][num_hit // self.group_block_sizes[gid] :]:
+        for gid in self.snapshot_cache.cacheable_group_ids:
+            for block in tables[gid][hit_length // self.group_block_sizes[gid] :]:
                 if (
                     block.block_hash is not None
                     and block.block_hash_num_tokens is not None
                     and block.block_hash_num_tokens > request.num_computed_tokens
                 ):
-                    pool.evict_blocks((block.block_id,))
+                    self.block_pool.evict_blocks((block.block_id,))
+
+    def _commit_final_snapshot(
+        self, request: Request, tables: Sequence[list[KVCacheBlock]]
+    ) -> None:
+        cache = self.snapshot_cache
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
         # `MambaManager.cache_blocks_on_free` hashes the state at the last
@@ -1892,12 +1898,18 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         for gid in cache.pending_group_ids:
             idx = boundary // self.group_block_sizes[gid] - 1
             if 0 <= idx < len(tables[gid]):
-                self._new_states(request, gid, (tables[gid][idx],), states)
+                self._collect_states(request, gid, (tables[gid][idx],), states)
         self._commit(request, tables, states)
         if self.kv_tail_unit < self.scheduler_block_size:
             cache.keep_tail(
                 request, tables, round_down(processed, self.kv_tail_unit), boundary
             )
+
+    def _discard_unused_hashes(
+        self, tables: Sequence[list[KVCacheBlock]], hit_length: int
+    ) -> None:
+        cache = self.snapshot_cache
+        pool = self.block_pool
         # Open tails, duplicate copies and states no snapshot uses. In the hit,
         # only blocks left with a partial-tail key (their node was dropped):
         # no snapshot can own them. A block another request holds is
@@ -1910,7 +1922,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                     and not block.cache_held
                     and block.ref_cnt == 1
                     and (
-                        i >= num_hit // bs
+                        i >= hit_length // bs
                         or block.block_hash_num_tokens != (i + 1) * bs
                     )
                 ):
@@ -1926,15 +1938,14 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                     # A held block always keeps its full key. Only partial
                     # or additional keys can need trimming.
                     pool.retain_block_hashes(block, cache.kept_keys(block))
-        pool.release_cache_held(cache.release(request))
 
     def free(self, request: Request) -> None:
-        self._release(request)
+        self._finish_request(request)
         for manager in self.single_type_managers:
             manager.free(request.request_id)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        self._release(request)
+        self._finish_request(request)
         blocks: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
