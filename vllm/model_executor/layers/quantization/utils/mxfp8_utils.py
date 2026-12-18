@@ -120,7 +120,10 @@ def _mxfp8_quant_triton_kernel():
     into one launch. Each program handles `[BLOCK_M, BLOCK_K]`, i.e.
     BLOCK_K / 32 MX blocks of BLOCK_M rows, so rows are read in long runs.
     With DEQUANT the E4M3 values are scaled back and stored in the output
-    dtype instead, and no scales are written.
+    dtype instead, and no scales are written. With RELU2 the block is first
+    replaced by ReLU² of it as the `relu_squared` op computes it (fp32, one
+    rounding to the input dtype, NaN to 0), so the codes equal the quant of
+    that op's output.
     """
     from vllm.triton_utils import tl, triton
 
@@ -144,6 +147,7 @@ def _mxfp8_quant_triton_kernel():
         FP8_MAX: tl.constexpr,
         TINY: tl.constexpr,
         DEQUANT: tl.constexpr,
+        RELU2: tl.constexpr,
     ):
         offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_k = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -154,6 +158,9 @@ def _mxfp8_quant_triton_kernel():
             mask=mask,
             other=0.0,
         ).to(tl.float32)
+        if RELU2:
+            x = tl.where(x > 0, x, 0.0)
+            x = (x * x).to(x_ptr.dtype.element_ty).to(tl.float32)
         x = tl.reshape(x, (BLOCK_M, BLOCK_K // 32, 32))
         # Mirror _mxfp8_e4m3_quantize_torch: the scale has to put the block amax
         # at the top of the e4m3 range rather than at 1.0, or small elements of
@@ -196,8 +203,10 @@ _MXFP8_QUANT_KERNEL = None
 
 def _mxfp8_e4m3_quantize_triton(
     x: torch.Tensor,
+    relu2: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused 2D MXFP8 quant (non-swizzled, row-major [M, K//32] scales)."""
+    """Fused 2D MXFP8 quant (non-swizzled, row-major [M, K//32] scales); with
+    `relu2`, of ReLU²(x) (bf16 `x`)."""
     from vllm.triton_utils import triton
 
     global _MXFP8_QUANT_KERNEL
@@ -229,6 +238,7 @@ def _mxfp8_e4m3_quantize_triton(
         FP8_MAX=float(torch.finfo(MXFP8_VALUE_DTYPE).max),
         TINY=float(torch.finfo(torch.float32).tiny),
         DEQUANT=False,
+        RELU2=relu2,
         num_warps=2,
     )
     return xq, scales
@@ -275,6 +285,7 @@ def mxfp8_e4m3_quant_dequant(
         FP8_MAX=float(torch.finfo(MXFP8_VALUE_DTYPE).max),
         TINY=float(torch.finfo(torch.float32).tiny),
         DEQUANT=True,
+        RELU2=False,
         num_warps=2,
     )
     return out
@@ -335,6 +346,23 @@ def mxfp8_e4m3_quantize(
     if not torch.compiler.is_compiling():
         return _mxfp8_e4m3_quantize_impl(x, is_sf_swizzled_layout, alignment)
     return torch.ops.vllm.mxfp8_quantize(x, is_sf_swizzled_layout, alignment)
+
+
+def mxfp8_e4m3_quantize_relu2(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """`mxfp8_e4m3_quantize` of `relu_squared(x)` (ReLU² in fp32, rounded to
+    `x`'s dtype once, NaN to 0), in one launch for 2D BF16 rows on ROCm."""
+    from vllm.platforms import current_platform
+
+    if (
+        current_platform.is_rocm()
+        and x.ndim == 2
+        and x.dtype == torch.bfloat16
+        and x.shape[-1] % MXFP8_BLOCK_SIZE == 0
+        and _flashinfer_mxfp8_quantize() is None
+    ):
+        return _mxfp8_e4m3_quantize_triton(x, relu2=True)
+    xf = x.float()
+    return mxfp8_e4m3_quantize(torch.where(xf > 0, xf * xf, 0.0).to(x.dtype))
 
 
 def dequant_mxfp8_to_bf16(x: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:

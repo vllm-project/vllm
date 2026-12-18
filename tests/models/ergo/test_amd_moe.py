@@ -428,13 +428,17 @@ def test_sp_reduce_scatter_fp32_rounds_once(monkeypatch, tp_size: int, aiter: bo
 def test_replicated_shared_expert_mxfp8_matches_bf16(monkeypatch, num_rows: int):
     """The replicated prefill shared expert (`moe_fused_ep`): its MXFP8 copy
     (weights and activations) stays close to an FP32 reference, and the BF16
-    copy closer, on Ergo's shared-expert shape."""
+    copy closer, on Ergo's shared-expert shape; Ergo's ReLU² folded into the
+    down projection's quant gives the output of the unfused path."""
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
     from vllm._aiter_ops import rocm_aiter_ops
 
     rocm_aiter_ops.refresh_env_variables()
     import vllm.model_executor.layers.utils  # noqa: F401  (registers the GEMM op)
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.activation import ReLUSquaredActivation
+    from vllm.model_executor.layers.quantization.utils import mxfp8_utils
     from vllm.models.ergo.amd.ops import moe as ops_moe
 
     # One rank: the TP all-gather of the weights is the identity.
@@ -465,6 +469,21 @@ def test_replicated_shared_expert_mxfp8_matches_bf16(monkeypatch, num_rows: int)
     assert mx is not None and mx.up_mxfp8 is not None
     assert bf is not None and bf.up_bf16 is not None
     mx_err, bf_err = rel_err(mx(x, act)), rel_err(bf(x, act))
+    with set_current_vllm_config(VllmConfig()):
+        relu2 = ReLUSquaredActivation()
+    fused_quant_calls = []
+    quantize_relu2 = mxfp8_utils.mxfp8_e4m3_quantize_relu2
+
+    def spy(t: torch.Tensor):
+        fused_quant_calls.append(t.shape)
+        return quantize_relu2(t)
+
+    monkeypatch.setattr(mxfp8_utils, "mxfp8_e4m3_quantize_relu2", spy)
+    fused = mx(x, relu2)
+    unfused = mx(x, lambda t: relu2(t))
+    # Each side took its own path, so the comparison below is not vacuous.
+    assert len(fused_quant_calls) == 1, fused_quant_calls
+    torch.testing.assert_close(fused, unfused, atol=0, rtol=0)
     print(f"shared expert relative error: MXFP8 {mx_err:.4f}, BF16 {bf_err:.4f}")
     # Random weights: MXFP8 measures ~5.8% on gfx950, BF16 ~0.5%; a broken
     # quantize or shuffle path is near 100%.
