@@ -532,9 +532,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
 
     def expert_storage_moved(self) -> None:
         """The routed experts' tensors now view new storage (the ring
-        placement): rebuild the routes' views of them."""
-        experts = self.experts.routed_experts.quant_method.moe_kernel.fused_experts
+        placement): rebuild the experts route's views of them."""
         if self.akr_experts is not None:
+            quant_method = self.experts.routed_experts.quant_method
+            experts = quant_method.moe_kernel.fused_experts
             self.akr_experts = AkrExperts.prepare(
                 self, experts, None, relaid=self.relu2_row_skip
             )

@@ -517,8 +517,8 @@ class FusedEpProbe:
 
     def ring_row_layout(self) -> bool:
         """Whether the experts run on the ring placement and every fused-EP
-        layer reads w2 in the row layout on the ring's storage (routes balanced
-        over its copies)."""
+        layer reads w2 in the row layout on the ring's storage, copies
+        included (`ring_routes`)."""
         from vllm.models.ergo.amd.moe import ErgoMoE
 
         model = self.model_runner.model  # ty: ignore[missing-attribute]
