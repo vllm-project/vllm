@@ -141,14 +141,13 @@ class _ConfigResolver:
 
     def inactive(
         self, key: str, *, source: str = _EXTRA, raw: Any = ConfigMarker.UNSET
-    ) -> Any:
+    ) -> None:
         assert key not in self._sources and key not in self._inactive
         self._inactive.add(key)
         if source == _EXTRA:
             raw = self.extra.get(key, ConfigMarker.UNSET)
         if raw is not ConfigMarker.UNSET:
             self.record(key, ConfigSource(source, _scalar(raw)))
-        return raw
 
     def tent_overrides(self, *, active: bool) -> Any:
         # Only the adapter consumes and validates the opaque subtree.
@@ -253,7 +252,6 @@ def resolve_connector_config(kv: KVTransferConfig) -> MooncakeConnectorConfig:
 class _PendingWorkerConfig:
     resolver: _ConfigResolver
     num_workers: int | None
-    num_sender_tasks: int
     mooncake_protocol: str
 
 
@@ -262,22 +260,13 @@ def begin_worker_config(
 ) -> _PendingWorkerConfig:
     """Resolve pool sizing and protocol before the worker's VMM check."""
     r = _ConfigResolver(extra)
-    default_workers = 10
     if uses_worker_pool:
-        workers = r.resolve("num_workers", default_workers)
+        workers = r.resolve("num_workers", 10)
     else:
-        raw = r.inactive("num_workers")
-        workers = default_workers if raw is ConfigMarker.UNSET else raw
-    # Extra tasks keep the pool busy while others await events.
-    # Preserve the arithmetic check even on decoders without a pool.
-    tasks = workers * 2
+        r.inactive("num_workers")
+        workers = None
     protocol = r.resolve("mooncake_protocol", _DEFAULT_PROTOCOL)
-    return _PendingWorkerConfig(
-        r,
-        workers if uses_worker_pool else None,
-        tasks if uses_worker_pool else 0,
-        protocol,
-    )
+    return _PendingWorkerConfig(r, workers, protocol)
 
 
 def resolve_worker_config(
