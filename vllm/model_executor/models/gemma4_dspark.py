@@ -13,7 +13,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.model_executor.layers.draft_vocab import DraftVocab
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
+from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -28,6 +28,7 @@ from .qwen3_dflash import (
     DFlashQwen3Model,
     _dflash_layer_causal,
     _reads_raw_weights,
+    dflash_context_fc,
 )
 from .qwen3_dspark import (
     DSparkConfidenceHead,
@@ -170,13 +171,11 @@ class Gemma4DSparkModel(DFlashQwen3Model):
             torch.tensor(config.hidden_size**0.5, dtype=vllm_config.model_config.dtype),
             persistent=False,
         )
-        self.fc = ReplicatedLinear(
+        self.fc = dflash_context_fc(
             config.hidden_size * len(self.target_layer_ids),
             config.hidden_size,
-            bias=False,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=maybe_prefix(prefix, "fc"),
+            quant_config,
+            maybe_prefix(prefix, "fc"),
         )
         self.hidden_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.layers = nn.ModuleList(

@@ -4,6 +4,7 @@
 import copy
 import getpass
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -139,6 +140,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
         "MistralLarge4ForCausalLM",
+        "MistralLarge5ForCausalLM",
+        "MistralLarge5ForConditionalGeneration",
+        "MistralLarge5MTP",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
         "Qwen4ExpForCausalLM",
@@ -192,6 +196,8 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | _QWEN3_5_ARCHITECTURES
     if current_platform.is_xpu():
         return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES | _QWEN3_5_ARCHITECTURES
+    if current_platform.is_cpu():
+        return frozenset()
     return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
 
 
@@ -339,6 +345,7 @@ OPTIMIZATION_LEVEL_00 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": False,
+        "enable_triton_autotune": False,
     },
 }
 OPTIMIZATION_LEVEL_01 = {
@@ -360,6 +367,7 @@ OPTIMIZATION_LEVEL_01 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": True,
+        "enable_triton_autotune": False,
     },
 }
 OPTIMIZATION_LEVEL_02 = {
@@ -381,6 +389,7 @@ OPTIMIZATION_LEVEL_02 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": True,
+        "enable_triton_autotune": False,
     },
 }
 OPTIMIZATION_LEVEL_03 = {
@@ -402,6 +411,7 @@ OPTIMIZATION_LEVEL_03 = {
     },
     "kernel_config": {
         "enable_flashinfer_autotune": True,
+        "enable_triton_autotune": False,
     },
 }
 
@@ -576,7 +586,9 @@ class VllmConfig:
     shutdown_timeout: int = Field(default=0, ge=0)
     """Shutdown grace period for in-flight requests. Shutdown will be delayed for
     up to this amount of time to allow already-running requests to complete. Any
-    remaining requests are aborted once the timeout is reached.
+    remaining requests are aborted once the timeout is reached. The process can
+    take several more seconds to exit, so set any external kill timeout (such as
+    Kubernetes `terminationGracePeriodSeconds`) at least 10 seconds higher.
     """
 
     def compile_factors(self, include_version: bool = True) -> CompileFactors:
@@ -1420,6 +1432,9 @@ class VllmConfig:
         """Reject configurations unsupported by enabled auxiliary outputs."""
         if not self.aux_output_config.enabled:
             return
+        if self.model_config.runner_type == "draft":
+            self.aux_output_config = AuxOutputConfig()
+            return
         if self.model_config.runner_type != "generate":
             raise ValueError("AuxOutput Connector only supports generate runners.")
         if (
@@ -2243,6 +2258,14 @@ class VllmConfig:
                     "HiSparse requires --scheduler-reserve-full-isl; remove "
                     "--no-scheduler-reserve-full-isl."
                 )
+            if self.parallel_config.use_ubatching:
+                # Prefill steps stage host rows per step, not per microbatch,
+                # so only decode steps are microbatched.
+                logger.warning_once(
+                    "HiSparse microbatches only decode steps; ignoring "
+                    "dbo_prefill_token_threshold."
+                )
+                self.parallel_config.dbo_prefill_token_threshold = sys.maxsize
             if (
                 self.model_config is not None
                 and not hasattr(self.model_config.hf_text_config, "index_topk")
@@ -3684,6 +3707,10 @@ class VllmConfig:
                 "it sizes the KV cache from measured memory, which "
                 "num_gpu_blocks_override overrides"
             )
+        elif cache_config.kv_cache_host_pinned:
+            unsupported = (
+                "kv_cache_host_pinned backs its KV cache with registered host memory"
+            )
         elif self.parallel_config.enable_elastic_ep:
             unsupported = (
                 "elastic EP scale-up skips warmup and reuses the profiled KV "
@@ -4130,20 +4157,66 @@ class VllmConfig:
 
     @model_validator(mode="after")
     def validate_nvfp4_kv_cache_with_mla(self) -> "VllmConfig":
-        if self.model_config is None:
+        if self.model_config is None or not self.model_config.use_mla:
             return self
-        # The ds_mla layouts are MLA-only by construction; the plain nvfp4
-        # layout (head_size//2 + head_size//16) does not apply to MLA.
+        cache_dtype = self.cache_config.cache_dtype
+        spec_config = self.speculative_config
+        draft_dtype = spec_config.kv_cache_dtype if spec_config else None
+        draft_model_config = spec_config.draft_model_config if spec_config else None
+        # Draft loaders rebuild this config with the draft's kv_cache_dtype as
+        # cache_dtype but keep the target's model config, so check that dtype
+        # against the draft model.
+        cache_model_config = (
+            draft_model_config
+            if draft_model_config is not None and cache_dtype == draft_dtype
+            else self.model_config
+        )
+        # The ds_mla layouts are MLA-only by construction and plain nvfp4 is
+        # the dense (FlashInfer MLA) layout; the other nvfp4 layouts
+        # (head_size//2 + head_size//16) do not apply to MLA.
+        sparse_mla = (
+            getattr(cache_model_config.hf_text_config, "index_topk", None) is not None
+        )
         if (
-            self.cache_config.cache_dtype.startswith("nvfp4")
-            and not self.cache_config.cache_dtype.endswith("_ds_mla")
-            and self.model_config.use_mla
+            cache_model_config.use_mla
+            and cache_dtype.startswith("nvfp4")
+            and not cache_dtype.endswith("_ds_mla")
+            and (cache_dtype != "nvfp4" or sparse_mla)
+        ):
+            if cache_model_config is self.model_config:
+                model, flag = "model", "--kv-cache-dtype"
+            else:
+                model, flag = "draft model", "speculative_config.kv_cache_dtype"
+            raise ValueError(
+                f"{cache_dtype} KV cache is not supported with this MLA "
+                f"(Multi-head Latent Attention) {model}. Please use a different "
+                f"{flag} (e.g., 'nvfp4' for dense MLA, 'fp8', 'auto', "
+                "or 'nvfp4_ds_mla' with a sparse MLA backend)."
+            )
+        if (
+            "nvfp4" in (cache_dtype, draft_dtype)
+            and self.model_config.is_hybrid
+            and self.cache_config.kv_cache_dtype_skip_layers
         ):
             raise ValueError(
-                "nvfp4 KV cache is not supported with MLA (Multi-head Latent "
-                "Attention) backends. Please use a different --kv-cache-dtype "
-                "(e.g., 'fp8', 'auto', or 'nvfp4_ds_mla' with a sparse MLA "
-                "backend) for MLA models such as DeepSeek."
+                "nvfp4 KV cache does not support --kv-cache-dtype-skip-layers on "
+                "hybrid MLA models: their page sizes cannot be unified."
+            )
+        # MLA draft layers gather context into a workspace typed by the target's
+        # KV dtype: BF16 for nvfp4, FP8 for fp8 under FP8 prefill.
+        if (
+            self.attention_config.use_prefill_query_quantization
+            and draft_model_config is not None
+            and draft_model_config.use_mla
+            and draft_dtype is not None
+            and "nvfp4" in (cache_dtype, draft_dtype)
+            and any(d.startswith("fp8") for d in (cache_dtype, draft_dtype))
+        ):
+            raise ValueError(
+                "FP8 prefill (use_prefill_query_quantization) does not support a "
+                f"{cache_dtype} KV cache with a {draft_dtype} draft KV cache; leave "
+                "speculative_config.kv_cache_dtype unset or set it to "
+                f"{cache_dtype!r}."
             )
         return self
 

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use fs_err as fs;
 use indicatif::{ProgressBar, ProgressStyle};
 use thiserror_ext::AsReport as _;
 use tokio::sync::Semaphore;
@@ -546,7 +547,7 @@ pub async fn run_multi_turn_benchmark(config: &BenchConfig) -> Result<serde_json
         let file_name = compute_result_filename(config, &model_id, &current_dt);
 
         if let Some(ref dir) = config.result_dir {
-            std::fs::create_dir_all(dir)?;
+            fs::create_dir_all(dir)?;
         }
 
         if config.append_result {

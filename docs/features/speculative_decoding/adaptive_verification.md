@@ -51,6 +51,40 @@ vllm serve MiMo-V2.5-Pro-FP4-DFlash \
 
 Set `enable_adaptive_verification: false` to verify the full block for every request.
 
+## Draft early exit
+
+Adaptive verification limits how many draft tokens are verified, but the drafter still produces all `num_speculative_tokens`. With `draft_early_exit`, an autoregressive drafter (EAGLE, MTP) also stops drafting once the next position is not worth its cost. The decision is made on the GPU, once per step for the whole batch. It is off by default. To use it:
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4-Flash \
+...
+--speculative-config '{
+  "method": "mtp",
+  "num_speculative_tokens": 7,
+  "enable_adaptive_verification": true,
+  "draft_early_exit": true
+}'
+```
+
+`num_speculative_tokens` is then the maximum draft length. At least one token is always drafted.
+
+To see the effect, check `Mean draft length` in the periodic `SpecDecoding metrics` log line, or query it from `/metrics`:
+
+```promql
+rate(vllm:spec_decode_num_draft_tokens_total[1m]) / rate(vllm:spec_decode_num_drafts_total[1m])
+```
+
+Compared to adaptive verification alone, expect:
+
+| Metric | Expected change |
+| --- | --- |
+| Mean draft length | Drops below `num_speculative_tokens` and varies with load and text. |
+| Verified / drafted tokens | Rises, because fewer tokens are drafted and then left unverified. |
+| Accepted / drafted tokens | Rises, because unlikely tokens are no longer drafted. The drafter itself is not more accurate. |
+| Mean acceptance length | Drops slightly, because some skipped tokens would have been accepted. |
+
+See [#63030](https://github.com/vllm-project/vllm/pull/63030) for the limitations.
+
 ## Requirements and limitations
 
 - The attention backend must tolerate device-decided query lengths, since the CPU lengths only bound them from above. Backends that plan off the CPU lengths are excluded by the attention selector, and rejected at startup for models that hard-wire their backend.
