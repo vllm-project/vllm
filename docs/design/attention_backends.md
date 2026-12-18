@@ -146,12 +146,6 @@ To select it explicitly, add `--attention-backend FLASHINFER`.
 Head sizes above 256 exceed SM75's 64 KiB shared-memory limit and are rejected
 for FlashInfer; automatic selection can choose another compatible backend.
 
-The official FlashInfer JIT-cache providers do not currently cover SM75.
-FlashInfer automatically compiles missing kernels with JIT, even when
-`flashinfer-jit-cache` and providers for other architectures are installed.
-Keep JIT enabled and make `nvcc` and `ninja` available; uninstalling the cache
-packages is unnecessary. First use can take several minutes to compile kernels.
-
 ## Backend Priority (CUDA)
 
 When no backend is explicitly selected, vLLM chooses the first
