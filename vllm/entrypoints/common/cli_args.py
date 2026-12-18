@@ -529,7 +529,8 @@ def make_arg_parser(parser: FlexibleArgumentParser) -> FlexibleArgumentParser:
         help="Launch the Python gRPC (SMG VllmEngine) server on --port instead "
         "of the HTTP OpenAI-compatible server. Requires: pip install vllm[grpc]. "
         "Cannot be combined with --grpc-port, which enables the Rust "
-        "frontend's gRPC services.",
+        "frontend's gRPC services, or with --api-key/VLLM_API_KEY, since this "
+        "server does not implement authentication.",
     )
     parser = FrontendArgs.add_cli_args(parser)
     parser = AsyncEngineArgs.add_cli_args(parser)
@@ -573,6 +574,17 @@ def validate_grpc_port_arg(args: argparse.Namespace) -> None:
         raise ValueError("--grpc-port must differ from --port when HTTP uses TCP")
 
 
+def validate_grpc_auth_args(args: argparse.Namespace) -> None:
+    """Reject API keys, which the Python gRPC server cannot enforce."""
+    if any(getattr(args, "api_key", None) or [envs.VLLM_API_KEY]):
+        raise ValueError(
+            "The Python gRPC server (--grpc) does not support API keys "
+            "(--api-key, api_key in --config, or VLLM_API_KEY): it does not "
+            "implement authentication. Remove the API key and restrict access "
+            "to the gRPC port with network-level controls."
+        )
+
+
 def validate_parsed_serve_args(args: argparse.Namespace):
     """Quick checks for model serve args that raise prior to loading."""
     # `vllm launch <component>` builds its parser with make_arg_parser too (see
@@ -600,6 +612,8 @@ def validate_parsed_serve_args(args: argparse.Namespace):
         )
 
     validate_grpc_port_arg(args)
+    if getattr(args, "grpc", False) and getattr(args, "subparser", None) == "serve":
+        validate_grpc_auth_args(args)
     validate_reasoning_effort_map(getattr(args, "reasoning_effort_map", None))
 
     # Enable auto tool needs a tool call parser to be valid

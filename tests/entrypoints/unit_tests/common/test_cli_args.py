@@ -256,6 +256,65 @@ def test_rust_grpc_port_requires_serve_subcommand(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "cli_args, env, rejected",
+    [
+        (["--api-key", "secret"], {}, True),
+        ([], {"VLLM_API_KEY": "secret"}, True),
+        ([], {"VLLM_API_KEY": ""}, False),
+    ],
+)
+def test_grpc_rejects_api_key(vllm_parser, monkeypatch, cli_args, env, rejected):
+    """The Python gRPC server cannot enforce API keys, so it must not start."""
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    args = vllm_parser.parse_args(["serve", "--grpc", *cli_args])
+    if rejected:
+        with pytest.raises(ValueError, match="does not support API keys"):
+            validate_parsed_serve_args(args)
+    else:
+        validate_parsed_serve_args(args)
+
+
+def test_grpc_rejects_api_key_from_config(vllm_parser, tmp_path, monkeypatch):
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    config = tmp_path / "config.yaml"
+    config.write_text("model: dummy\napi_key:\n  - secret\n")
+    args = vllm_parser.parse_args(["serve", "--grpc", "--config", str(config)])
+    with pytest.raises(ValueError, match="does not support API keys"):
+        validate_parsed_serve_args(args)
+
+
+@pytest.mark.parametrize(
+    "cli_args, env",
+    [
+        (["--api-key", "secret"], {}),
+        ([], {"VLLM_API_KEY": "secret"}),
+        (
+            ["--grpc-port", "50051", "--api-key", "secret"],
+            {"VLLM_USE_RUST_FRONTEND": "1"},
+        ),
+    ],
+)
+def test_api_key_allowed_without_python_grpc(vllm_parser, monkeypatch, cli_args, env):
+    """HTTP, including next to Rust gRPC services, still enforces API keys."""
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    validate_parsed_serve_args(vllm_parser.parse_args(["serve", *cli_args]))
+
+
+def test_launch_render_allows_grpc_flag_with_api_key(launch_render_parser, monkeypatch):
+    """`vllm launch render` reuses the serve parser but always serves HTTP."""
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    args = launch_render_parser.parse_args(
+        ["launch", "render", "--grpc", "--api-key", "secret"]
+    )
+    validate_parsed_serve_args(args)
+    assert args.api_key == ["secret"]
+
+
+@pytest.mark.parametrize(
     ("extra_args", "ok"),
     [
         (["--no-enable-scale-out"], False),
