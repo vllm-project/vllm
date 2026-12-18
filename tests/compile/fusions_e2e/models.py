@@ -116,7 +116,12 @@ qwen3_8_27b_mixed_fp4 = ModelFusionInfo(
 
 llama4_scout_fp8 = ModelFusionInfo(
     model_name="nvidia/Llama-4-Scout-17B-16E-Instruct-FP8",
-    hf_overrides=lambda n_layers: {"text_config": {"num_hidden_layers": n_layers}},
+    hf_overrides=lambda n_layers: {
+        "text_config": {
+            "num_hidden_layers": n_layers,
+            "max_position_embeddings": 8192,
+        }
+    },
     matches=lambda n_layers: Matches(
         rms_quant_fusion=n_layers,
         attn_quant_fusion=n_layers,
@@ -126,7 +131,12 @@ llama4_scout_fp8 = ModelFusionInfo(
 
 llama4_scout_fp4 = ModelFusionInfo(
     model_name="nvidia/Llama-4-Scout-17B-16E-Instruct-NVFP4",
-    hf_overrides=lambda n_layers: {"text_config": {"num_hidden_layers": n_layers}},
+    hf_overrides=lambda n_layers: {
+        "text_config": {
+            "num_hidden_layers": n_layers,
+            "max_position_embeddings": 8192,
+        }
+    },
     matches=lambda n_layers: Matches(
         attn_quant_fusion=n_layers,
         ar_rms_fusion=n_layers * 2,
@@ -166,6 +176,10 @@ deepseek_coder_v2_lite_fp8 = ModelFusionInfo(
 
 deepseek_v3_fp8 = ModelFusionInfo(
     model_name="deepseek-ai/DeepSeek-V3",
+    hf_overrides=lambda n_layers: {
+        "num_hidden_layers": n_layers,
+        "n_routed_experts": 32,
+    },
     matches=lambda n_layers: Matches(
         # 3 per dense layer (first 3):
         # - input_rms + qkv_proj
