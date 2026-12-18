@@ -475,10 +475,24 @@ fn content(value: &ChatContent, message_index: usize) -> Value {
 /// The template has no developer role. As in the HF renderer
 /// (`hf::developer`), a leading run of system and developer messages that
 /// includes a developer message becomes one system message, and later
-/// developer messages become system messages in place. Media parts keep the
-/// indices of the message they came from.
+/// developer messages become system messages in place, except that an empty
+/// one, whose tools if any are listed up front, writes no turn. Media parts
+/// keep the indices of the message they came from.
 pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
-    let mut values: Vec<Value> = messages.iter().enumerate().map(|(index, message)| match message {
+    let leading = messages
+        .iter()
+        .take_while(|message| {
+            matches!(
+                message,
+                ChatMessage::System { .. } | ChatMessage::Developer { .. }
+            )
+        })
+        .count();
+    let writes_turn = |(index, message): &(usize, &ChatMessage)| {
+        *index < leading
+            || !matches!(message, ChatMessage::Developer { content, .. } if content.is_empty())
+    };
+    let mut values: Vec<Value> = messages.iter().enumerate().filter(writes_turn).map(|(index, message)| match message {
         ChatMessage::System { content: value } | ChatMessage::Developer { content: value, .. } => json!({"role": "system", "content": content(value, index)}),
         ChatMessage::User { content: value } => json!({"role": "user", "content": content(value, index)}),
         ChatMessage::Custom { role, content: value } => json!({"role": role, "content": content(value, index)}),
@@ -503,15 +517,6 @@ pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
             message
         }
     }).collect();
-    let leading = messages
-        .iter()
-        .take_while(|message| {
-            matches!(
-                message,
-                ChatMessage::System { .. } | ChatMessage::Developer { .. }
-            )
-        })
-        .count();
     if messages[..leading]
         .iter()
         .any(|message| matches!(message, ChatMessage::Developer { .. }))

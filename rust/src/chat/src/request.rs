@@ -348,6 +348,14 @@ impl ChatMessage {
         }
     }
 
+    /// Whether this message only declares tools: a developer message with
+    /// tools and no content. A renderer that lists its tools up front writes no
+    /// turn for it.
+    pub fn only_declares_tools(&self) -> bool {
+        matches!(self, Self::Developer { content, .. } if content.is_empty())
+            && self.declared_tools().is_some()
+    }
+
     /// Construct one chat message with user role.
     pub fn user(content: impl Into<ChatContent>) -> Self {
         Self::User {
