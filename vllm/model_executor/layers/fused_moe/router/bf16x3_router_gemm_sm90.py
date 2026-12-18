@@ -532,6 +532,11 @@ def _pick_config(num_tokens: int, K: int, E: int, num_sms: int) -> tuple:
             if best is None or cost < best[0]:
                 best = (cost, (block_t, block_k, num_stages, split_k))
     assert best is not None
+    # Keep Muse Spark's eight-way split-K reduction order across token tiles.
+    # The high BF16 term is promoted to FP32 once per K tile.
+    block_t, block_k, _, split_k = best[1]
+    if (K, E) == (8192, 256) and split_k == 8 and block_k == 128:
+        return block_t, 64, 3, split_k
     return best[1]
 
 
