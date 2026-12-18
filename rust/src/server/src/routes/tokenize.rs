@@ -29,7 +29,7 @@ fn token_strs(tokenizer: &vllm_text::tokenizer::DynTokenizer, ids: &[u32]) -> Ve
 }
 
 async fn check_model(state: &AppState, model: Option<&str>) -> Result<(), ApiError> {
-    state.resolve_model_with_loras(model).await.model_names.check(model)
+    state.resolve_model_with_loras(model).await.check_model(model)
 }
 
 pub async fn tokenize(

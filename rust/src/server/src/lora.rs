@@ -19,6 +19,7 @@ use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_llm::LoraSelection;
 
 use crate::config::{DefaultMmLoras, LoraModulePath};
+use crate::error::ApiError;
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
 
@@ -133,11 +134,21 @@ pub(crate) struct LoraModelResolution {
 }
 
 impl LoraModelResolution {
+    /// A default multimodal adapter must not validate an unrelated model name.
+    pub fn check_model(&self, model: Option<&str>) -> Result<(), ApiError> {
+        if let Some(adapter) = &self.lora_request
+            && model == Some(adapter.name())
+        {
+            return Ok(());
+        }
+        self.model_names.check(model)
+    }
+
     /// The public model ID reported in responses.
     pub fn response_model(&self) -> String {
         self.lora_request
             .as_ref()
-            .map(LoraSelection::public_name)
+            .map(LoraSelection::name)
             .unwrap_or_else(|| self.model_names.primary())
             .to_owned()
     }
@@ -326,7 +337,6 @@ impl LoraManager {
         media_modalities: impl IntoIterator<Item = MmModality>,
     ) -> LoraModelResolution {
         let adapters = self.adapters.read().await;
-        let model_names = base_model_names.with_adapter_names(adapters.keys().cloned());
         let lora_request = model_name
             .and_then(|name| adapters.get(name))
             .or_else(|| {
@@ -346,7 +356,7 @@ impl LoraManager {
             .map(|adapter| LoraSelection::Resolved(adapter.to_request()));
 
         LoraModelResolution {
-            model_names,
+            model_names: base_model_names,
             lora_request,
         }
     }
@@ -599,6 +609,11 @@ mod tests {
             resolve("adapter-a", &[MmModality::Audio]).await.as_deref(),
             Some("adapter-a")
         );
+
+        let base = ServedModelNames::new(vec!["base".to_string()]);
+        let resolution = manager.resolve_model(base, Some("missing"), [MmModality::Image]).await;
+        assert_eq!(resolution.response_model(), "image");
+        assert!(resolution.check_model(Some("missing")).is_err());
     }
 
     #[test]

@@ -27,7 +27,7 @@ use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
     GenerateRequest, GenerationTask, Llm, LlmInfo, NotReady, PromptCacheUsage, Result,
-    WeightVersions, truncate_echoed_model,
+    WeightVersions,
 };
 
 use vllm_proto as pb;
@@ -55,6 +55,8 @@ pub struct GrpcLlm {
     /// Whether the worker matches stop strings, which needs a tokenizer. Read
     /// from its `ModelInfo` whenever it turns serving; `false` while unknown.
     worker_matches_stop_strings: Arc<AtomicBool>,
+    /// Only forward unknown model names when the worker advertises LoRA.
+    worker_supports_lora: Arc<AtomicBool>,
 }
 
 impl GrpcLlm {
@@ -75,7 +77,6 @@ impl GrpcLlm {
             max_model_len: max_model_len.get(),
             model_dtype: None,
             supports_lora: false,
-            supports_lora_by_name: true,
             allow_missing_mm_embeddings: false,
             is_kv_consumer: false,
             writes_aux_objects: false,
@@ -87,10 +88,15 @@ impl GrpcLlm {
         let (ready, readiness) = watch::channel(false);
         let worker_matches_stop_strings = Arc::new(AtomicBool::new(false));
         let matches_stop_strings = Arc::clone(&worker_matches_stop_strings);
+        let worker_supports_lora = Arc::new(AtomicBool::new(false));
+        let supports_lora = Arc::clone(&worker_supports_lora);
         let mut health = HealthClient::new(channel.clone());
         let mut control = ControlClient::new(channel.clone());
         let readiness_task = tokio::spawn(async move {
-            let set_ready = |serving| {
+            let set_ready = |serving: bool| {
+                if !serving {
+                    supports_lora.store(false, Ordering::Relaxed);
+                }
                 ready.send_if_modified(|current| std::mem::replace(current, serving) != serving);
             };
             loop {
@@ -108,6 +114,10 @@ impl GrpcLlm {
                             )
                             .await
                             .unwrap_or_else(|_| Err(Status::deadline_exceeded("no ModelInfo")));
+                            supports_lora.store(
+                                info.as_ref().is_ok_and(|r| r.get_ref().supports_lora),
+                                Ordering::Relaxed,
+                            );
                             // Readiness follows the worker's health alone; without
                             // `ModelInfo`, the text layer matches stop strings itself.
                             let has_tokenizer = tokenizer_from_model_info(
@@ -138,6 +148,7 @@ impl GrpcLlm {
             info,
             health: watch::channel(true).0,
             worker_matches_stop_strings,
+            worker_supports_lora,
         }
     }
 }
@@ -146,6 +157,10 @@ impl GrpcLlm {
 impl Llm for GrpcLlm {
     fn info(&self) -> &LlmInfo {
         &self.info
+    }
+
+    fn supports_lora_by_name(&self) -> bool {
+        self.worker_supports_lora.load(Ordering::Relaxed)
     }
 
     fn subscribe_health(&self) -> watch::Receiver<bool> {
@@ -184,8 +199,7 @@ impl Llm for GrpcLlm {
         let data_parallel_rank = request.data_parallel_rank.take();
         let rpc_request_id = Uuid::new_v4();
         // The Inference worker resolves `lora_name` before starting the stream.
-        let lora_model =
-            request.lora_request.as_ref().map(|adapter| adapter.public_name().to_owned());
+        let not_found_param = request.lora_request.as_ref().map(|_| "model");
         let mut grpc_request =
             tonic::Request::new(convert::to_grpc_request(rpc_request_id, request)?);
         if let Some(rank) = data_parallel_rank {
@@ -197,7 +211,7 @@ impl Llm for GrpcLlm {
         let response = client
             .generate_stream(grpc_request)
             .await
-            .map_err(|status| status_to_llm_error(status, lora_model.as_deref()))?;
+            .map_err(|status| status_to_llm_error(status, not_found_param))?;
         let frames = response.into_inner().map_err(|status| status_to_llm_error(status, None));
         Ok(vec![
             generate_outputs_from_proto(external_request_id, frames).boxed(),
@@ -394,21 +408,15 @@ fn tokenizer_from_model_info(
     }
 }
 
-fn status_to_llm_error(status: Status, lora_model: Option<&str>) -> Error {
+fn status_to_llm_error(status: Status, not_found_param: Option<&'static str>) -> Error {
     let message = status.to_report_string();
     match status.code() {
         Code::InvalidArgument | Code::OutOfRange | Code::FailedPrecondition => {
             Error::RemoteInvalidRequest { message }
         }
         Code::NotFound => Error::RemoteNotFound {
-            message: match lora_model {
-                Some(model) => format!(
-                    "LoRA adapter `{}` is not loaded",
-                    truncate_echoed_model(model)
-                ),
-                None => status.message().to_owned(),
-            },
-            param: lora_model.map(|_| "model"),
+            message: status.message().to_owned(),
+            param: not_found_param,
         },
         Code::Unavailable | Code::ResourceExhausted => Error::Unavailable { message },
         _ => remote_error(message),
@@ -549,6 +557,7 @@ mod tests {
         .expect("the worker turns ready")
         .unwrap();
         assert!(!llm.worker_matches_stop_strings.load(Ordering::Relaxed));
+        assert!(!llm.supports_lora_by_name());
         drop(server);
     }
 

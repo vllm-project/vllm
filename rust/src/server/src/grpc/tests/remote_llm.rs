@@ -78,7 +78,7 @@ async fn remote_llm(channel: Channel) -> GrpcLlm {
     llm
 }
 
-/// `GrpcLlm` turns ready once it knows whether the worker has a tokenizer.
+/// `GrpcLlm` reads the worker's capabilities before reporting readiness.
 async fn wait_ready(llm: &GrpcLlm) {
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -132,16 +132,14 @@ fn frontend_app(
     llm: impl vllm_llm::Llm,
     model_names: &[&str],
     options: ApiServerOptions,
-    lora_prefix: Option<&str>,
-) -> anyhow::Result<axum::Router> {
+) -> axum::Router {
     let chat = ChatLlm::from_shared_backend(llm, Arc::new(FrontendBackend::default()));
     let state = AppState::new(
         model_names.iter().map(|name| name.to_string()).collect(),
         chat,
     )
-    .with_api_server_options(options)
-    .with_remote_lora_model_prefix(lora_prefix.map(str::to_owned))?;
-    Ok(build_router(Arc::new(state)))
+    .with_api_server_options(options);
+    build_router(Arc::new(state))
 }
 
 fn parity_frontend_app(llm: impl vllm_llm::Llm) -> axum::Router {
@@ -152,23 +150,15 @@ fn parity_frontend_app(llm: impl vllm_llm::Llm) -> axum::Router {
             enable_prompt_tokens_details: true,
             ..Default::default()
         },
-        None,
     )
-    .expect("build parity frontend")
 }
 
 async fn remote_llm_app(
     channel: &Channel,
     model_names: &[&str],
     options: ApiServerOptions,
-    lora_prefix: Option<&str>,
-) -> anyhow::Result<axum::Router> {
-    frontend_app(
-        remote_llm(channel.clone()).await,
-        model_names,
-        options,
-        lora_prefix,
-    )
+) -> axum::Router {
+    frontend_app(remote_llm(channel.clone()).await, model_names, options)
 }
 
 /// Runs `request` through both `GrpcLlm`, with `worker` as the worker's text
@@ -1652,58 +1642,27 @@ async fn remote_llm_worker_rejection_is_a_bad_request() {
         ]"#]].assert_eq(&pretty(&json!(responses)));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn remote_lora_model_prefix_validation() {
-    let (channel, server_task, engine_task) = remote_worker(
-        FakeTextBackend::default(),
-        default_ready_response(),
-        true,
-        |_, _| boxed_test_future(async {}),
-    )
-    .await;
-    let model_names = ["frontend-model", "adapter"];
-    assert!(
-        remote_llm_app(&channel, &["lora/base"], Default::default(), Some("lora/"))
-            .await
-            .is_err(),
-    );
-    for prefix in ["", " \t", " lora/", "lora/\t", "\u{a0}lora/"] {
-        let error = remote_llm_app(&channel, &model_names, Default::default(), Some(prefix))
-            .await
-            .expect_err("reject invalid prefix");
-        assert_eq!(
-            error.to_string(),
-            "--remote-lora-model-prefix must be non-empty and have no \
-             leading or trailing whitespace",
-            "prefix {prefix:?}",
-        );
+fn lora_ready_response() -> EngineCoreReadyResponse {
+    EngineCoreReadyResponse {
+        supports_lora: true,
+        max_loras: 1,
+        ..default_ready_response()
     }
-    let _ = remote_llm_app(&channel, &model_names, Default::default(), Some("my lora/"))
-        .await
-        .expect("accept internal whitespace in the prefix");
-
-    engine_task.await.expect("mock engine task");
-    server_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_completions_selects_lora_loaded_on_worker() {
-    let ready = EngineCoreReadyResponse {
-        supports_lora: true,
-        max_loras: 4,
-        ..default_ready_response()
-    };
+    let ready = lora_ready_response();
     let (channel, server_task, engine_task) =
         remote_worker(FakeTextBackend::default(), ready, true, |dealer, push| {
             boxed_test_future(async move {
                 reply_utility_bool(dealer, push, "add_lora", true).await;
-                for expected_adapter in [None, None, Some("adapter"), None] {
-                    let request = decode_add_request(&recv_engine_message(dealer).await);
+                for expected in [Some("sql"), None, None, None, None, None, Some("sql")] {
+                    let request = recv_add_request(dealer).await;
                     assert_eq!(
                         request.lora_request.as_ref().map(|adapter| adapter.lora_name.as_str()),
-                        expected_adapter
+                        expected
                     );
                     send_outputs(
                         push,
@@ -1717,103 +1676,134 @@ async fn remote_completions_selects_lora_loaded_on_worker() {
             })
         })
         .await;
+    let strict = remote_llm_app(&channel, &["base"], Default::default()).await;
     ControlClient::new(channel.clone())
         .load_lora(pb::LoadLoraRequest {
-            lora_name: "adapter".to_string(),
-            source_path: "adapter".to_string(),
+            lora_name: "sql".to_string(),
+            source_path: "sql".to_string(),
         })
         .await
         .expect("load LoRA on worker");
 
-    let model_names = ["frontend-model", "adapter"];
-    let permissive = ApiServerOptions {
-        skip_model_name_validation: true,
-        ..Default::default()
-    };
-
-    let legacy = remote_llm_app(&channel, &model_names, permissive, None)
-        .await
-        .expect("build frontend without prefix");
-    let strict_names = remote_llm_app(&channel, &model_names, Default::default(), Some("lora/"))
-        .await
-        .expect("build frontend with model name validation");
-    let permissive_names = remote_llm_app(&channel, &model_names, permissive, Some("lora/"))
-        .await
-        .expect("build frontend with model name validation skipped");
+    let alias = remote_llm_app(&channel, &["base", "sql"], Default::default()).await;
+    let permissive = remote_llm_app(
+        &channel,
+        &["base"],
+        ApiServerOptions {
+            skip_model_name_validation: true,
+            ..Default::default()
+        },
+    )
+    .await;
     for (app, model, expected) in [
-        (&legacy, "gateway-alias", Ok("frontend-model")),
-        (
-            &strict_names,
-            "lora/missing-adapter",
-            Err("LoRA adapter `lora/missing-adapter` is not loaded"),
-        ),
-        (&strict_names, "adapter", Ok("frontend-model")),
-        (&strict_names, "lora/adapter", Ok("lora/adapter")),
-        (&permissive_names, "gateway-alias", Ok("frontend-model")),
-        (
-            &permissive_names,
-            "lora/",
-            Err("The model `lora/` does not exist. Valid aliases: frontend-model, adapter."),
-        ),
+        (&strict, Some("sql"), "sql"),
+        (&strict, None, "base"),
+        (&strict, Some(""), "base"),
+        (&alias, Some("sql"), "base"),
+        (&permissive, Some("gateway-alias"), "base"),
+        (&permissive, Some("sql"), "base"),
     ] {
-        let (status, body) = post_json(
-            app.clone(),
-            "/v1/completions",
-            &json!({"model": model, "prompt": "hello", "max_tokens": 1}),
-        )
-        .await;
-        match expected {
-            Ok(model) => {
-                assert_eq!(status, StatusCode::OK, "{body}");
-                assert_eq!(body["model"], model);
-                assert_eq!(body["choices"][0]["text"], "!");
-            }
-            Err(message) => {
-                assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-                assert_eq!(body["error"]["message"], message);
-                assert_eq!(body["error"]["param"], "model");
-            }
+        let mut body = json!({"prompt": "hello", "max_tokens": 1});
+        if let Some(model) = model {
+            body["model"] = json!(model);
         }
+        let (status, response) = post_json(app.clone(), "/v1/completions", &body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["model"], expected);
+        assert_eq!(response["choices"][0]["text"], "!");
     }
 
-    engine_task.await.expect("mock engine task");
+    let chat = json!({"model": "sql", "messages": chat_messages()});
+    let (status, response) = post_json(strict.clone(), "/v1/chat/completions", &chat).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["model"], "sql");
+
+    for (name, stream) in [("missing", false), ("lora/sql", true)] {
+        let (status, response) = post_json(
+            strict.clone(),
+            "/v1/completions",
+            &json!({"model": name, "prompt": "hello", "max_tokens": 1, "stream": stream}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+        assert_eq!(response["error"]["type"], "NotFoundError");
+        assert_eq!(response["error"]["param"], "model");
+        assert_eq!(
+            response["error"]["message"],
+            format!("LoRA adapter `{name}` is not loaded")
+        );
+    }
+    finish_engine(engine_task).await;
     server_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn remote_completions_rejects_lora_when_worker_has_lora_disabled() {
-    let (channel, server_task, engine_task) = remote_worker(
-        FakeTextBackend::default(),
-        default_ready_response(),
-        true,
-        |_, _| boxed_test_future(async {}),
-    )
-    .await;
+async fn remote_lora_requires_worker_support() {
+    for (ready, serve_control) in [
+        (default_ready_response(), true),
+        (lora_ready_response(), false),
+    ] {
+        let (channel, server_task, engine_task) =
+            remote_worker(FakeTextBackend::default(), ready, serve_control, |_, _| {
+                boxed_test_future(async {})
+            })
+            .await;
+        let app = remote_llm_app(&channel, &["base"], Default::default()).await;
+        let (status, body) = post_json(
+            app,
+            "/v1/completions",
+            &json!({"model": "sql", "prompt": "hello", "max_tokens": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["param"], "model");
+        assert_eq!(
+            body["error"]["message"],
+            "The model `sql` does not exist. Valid aliases: base."
+        );
+        finish_engine(engine_task).await;
+        server_task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_lora_lookup_is_limited_to_generation() {
+    let ready = lora_ready_response();
+    let (channel, server_task, engine_task) =
+        remote_worker(FakeTextBackend::default(), ready, true, |_, _| {
+            boxed_test_future(async {})
+        })
+        .await;
     let app = remote_llm_app(
         &channel,
-        &["frontend-model"],
-        Default::default(),
-        Some("lora/"),
-    )
-    .await
-    .expect("build frontend");
-
-    let (status, body) = post_json(
-        app,
-        "/v1/completions",
-        &json!({"model": "lora/adapter", "prompt": "hello", "max_tokens": 1}),
+        &["base"],
+        ApiServerOptions {
+            enable_scale_out: true,
+            ..Default::default()
+        },
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"]["type"], "BadRequestError");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("engine was not started with LoRA enabled")),
-        "{body}"
-    );
-
-    engine_task.await.expect("mock engine task");
+    for (uri, body) in [
+        ("/tokenize", json!({"model": "missing", "prompt": "hello"})),
+        ("/detokenize", json!({"model": "missing", "tokens": [1]})),
+        (
+            "/v1/completions/render",
+            json!({"model": "missing", "prompt": "hello"}),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            json!({"model": "missing", "messages": chat_messages()}),
+        ),
+    ] {
+        let (status, response) = post_json(app.clone(), uri, &body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {response}");
+        assert_eq!(
+            response["error"]["message"],
+            "The model `missing` does not exist. Valid aliases: base."
+        );
+    }
+    finish_engine(engine_task).await;
     server_task.abort();
 }

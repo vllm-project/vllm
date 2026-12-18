@@ -90,7 +90,7 @@ pub(crate) fn prepare_responses_request(
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
 ) -> Result<PreparedResponsesRequest, ApiError> {
-    lora_resolution.model_names.check(request.model.as_deref())?;
+    lora_resolution.check_model(request.model.as_deref())?;
     validate::validate_request(&request)?;
 
     let request_id = ctx.request_id.clone();

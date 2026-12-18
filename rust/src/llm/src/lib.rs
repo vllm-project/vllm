@@ -34,7 +34,7 @@ mod weight_versions;
 pub use admission::AdmissionLimits;
 pub use aux_output::AuxOutputRows;
 pub use encode::{EncodeOutput, EncodeRequest, PoolingOutput, PoolingParams};
-pub use error::{Error, Result, truncate_echoed_model};
+pub use error::{Error, Result};
 pub use fingerprint::LlmFingerprint;
 pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
@@ -69,8 +69,6 @@ pub struct LlmInfo {
     pub model_dtype: Option<ModelDtype>,
     /// Whether the engine was started with LoRA support.
     pub supports_lora: bool,
-    /// Whether the backend resolves LoRA adapters by name during generation.
-    pub supports_lora_by_name: bool,
     /// Whether the engine accepts placeholder metadata without embedding tensors.
     pub allow_missing_mm_embeddings: bool,
     /// Whether the engine receives KV cache transferred from another instance.
@@ -105,6 +103,11 @@ pub struct LlmInfo {
 pub trait Llm: Any + Send + Sync {
     /// Facts fixed when this `Llm` was created.
     fn info(&self) -> &LlmInfo;
+
+    /// Whether the current generation worker can resolve a LoRA adapter by name.
+    fn supports_lora_by_name(&self) -> bool {
+        false
+    }
 
     /// Subscribe to health. It changes permanently to `false` once this `Llm`
     /// fails and can never serve again; restarting the process is the remedy.
@@ -204,7 +207,6 @@ impl EngineCoreLlm {
             max_model_len: client.max_model_len(),
             model_dtype: Some(client.model_dtype()),
             supports_lora: client.ready_response().supports_lora,
-            supports_lora_by_name: false,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
             is_kv_consumer: client.ready_response().is_kv_consumer,
             writes_aux_objects: client.ready_response().writes_aux_objects,

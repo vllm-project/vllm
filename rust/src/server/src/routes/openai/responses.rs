@@ -65,9 +65,7 @@ pub async fn create_responses(
 ) -> Result<Response, ApiError> {
     let stream_requested = body.stream.unwrap_or(false);
     let request_context = resolve_request_context(&headers, "resp_", body.request_id.as_deref())?;
-    let lora_resolution = state
-        .resolve_model_with_loras(body.model.as_deref().filter(|model| !model.is_empty()))
-        .await;
+    let lora_resolution = state.resolve_model_for_generation(body.model.as_deref(), []).await;
 
     let prepared = prepare_responses_request(body, &lora_resolution, request_context)?;
     validate_max_output_tokens(

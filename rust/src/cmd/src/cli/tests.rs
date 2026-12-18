@@ -419,7 +419,6 @@ fn serve_args_forward_python_flags_with_separator() {
                     uds: None,
                     grpc_port: None,
                     remote_generation_url: None,
-                    remote_lora_model_prefix: None,
                     logging: LoggingArgs {
                         log_level: None,
                         logging_config: None,
@@ -4143,22 +4142,6 @@ fn serve_args_mm_shm_cache_rejects_remote_only_engines() {
 }
 
 #[test]
-fn remote_lora_model_prefix_requires_remote_generation() {
-    assert!(parse_serve_flags(&["--remote-lora-model-prefix=lora/"]).is_err());
-
-    let args = parse_serve_flags(&[
-        "--remote-lora-model-prefix=lora/",
-        "--remote-generation-url=http://worker:50051",
-        "--max-model-len=512",
-    ])
-    .unwrap();
-    assert_eq!(
-        args.to_server_config().remote_lora_model_prefix.as_deref(),
-        Some("lora/")
-    );
-}
-
-#[test]
 fn frontend_args_json_accepts_zero_mm_processor_cache_gb() {
     Cli::try_parse_from([
         "vllm-rs",
@@ -4412,7 +4395,6 @@ fn serve_args_accept_handshake_aliases() {
                     uds: None,
                     grpc_port: None,
                     remote_generation_url: None,
-                    remote_lora_model_prefix: None,
                     logging: LoggingArgs {
                         log_level: None,
                         logging_config: None,
@@ -4836,7 +4818,6 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 generation_config: Auto,
                 override_generation_config: {},
                 served_model_name: [],
-                remote_lora_model_prefix: None,
                 listener_mode: BindTcp {
                     host: "127.0.0.1",
                     port: 8000,
@@ -5004,7 +4985,6 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 generation_config: Auto,
                 override_generation_config: {},
                 served_model_name: [],
-                remote_lora_model_prefix: None,
                 listener_mode: BindTcp {
                     host: "127.0.0.1",
                     port: 8000,
@@ -5279,7 +5259,6 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 generation_config: Auto,
                 override_generation_config: {},
                 served_model_name: [],
-                remote_lora_model_prefix: None,
                 listener_mode: InheritedFd {
                     fd: 3,
                 },

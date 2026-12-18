@@ -289,6 +289,6 @@ The frontend sends stop strings to a worker that has a tokenizer, and the worker
 
 For custom sampling arguments, send `vllm_xargs` in the OpenAI-compatible completion request, for example `"vllm_xargs": {"example_extension": "blue"}`. In a direct gRPC request, set `GenerateRequest.extra_args_json` to the JSON text `{"example_extension":"blue"}`.
 
-Set `--remote-lora-model-prefix lora/` on the remote frontend to let clients select adapters loaded on the worker. For example, `"model": "lora/sql"` selects the worker's `sql` adapter. Responses use the public model ID `lora/sql`. Use a non-empty prefix without leading or trailing whitespace. Choose base model names outside that prefix. A missing adapter returns HTTP 404 with `param` set to `model` in the OpenAI-compatible error response.
+For HTTP generation requests, select a LoRA adapter loaded on the worker by name. For example, send `"model": "sql"` to use the `sql` adapter. The response reports `"model": "sql"`. The frontend's base model names and aliases take precedence over remote adapters with the same name.
 
-`--skip-model-name-validation` lets gateway model names outside the adapter prefix select the base model.
+The frontend forwards unknown names as `lora_name` only when the worker advertises LoRA support through `vllm.Control.GetModelInfo`. If the adapter is missing or the frontend cannot confirm LoRA support, the OpenAI-compatible API returns HTTP 404 with `param` set to `model`. With `--skip-model-name-validation`, unknown names select the base model, so gateway aliases keep working and remote adapters cannot be selected by name.

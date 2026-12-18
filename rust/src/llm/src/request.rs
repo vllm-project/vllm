@@ -22,7 +22,7 @@ pub enum LoraSelection {
     /// An adapter resolved against the local engine's registry.
     Resolved(LoraRequest),
     /// An adapter to resolve by name on the generation worker.
-    ByName { name: String, public_name: String },
+    ByName(String),
 }
 
 impl LoraSelection {
@@ -30,15 +30,7 @@ impl LoraSelection {
     pub fn name(&self) -> &str {
         match self {
             Self::Resolved(request) => &request.lora_name,
-            Self::ByName { name, .. } => name,
-        }
-    }
-
-    /// The public model ID of the selected adapter.
-    pub fn public_name(&self) -> &str {
-        match self {
-            Self::Resolved(request) => &request.lora_name,
-            Self::ByName { public_name, .. } => public_name,
+            Self::ByName(name) => name,
         }
     }
 }
@@ -159,7 +151,7 @@ impl GenerateRequest {
         let lora_request = match lora_request {
             None => None,
             Some(LoraSelection::Resolved(request)) => Some(request),
-            Some(LoraSelection::ByName { .. }) => {
+            Some(LoraSelection::ByName(_)) => {
                 return Err(Error::Unsupported {
                     field: "unresolved LoRA adapter",
                 });

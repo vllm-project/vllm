@@ -45,8 +45,8 @@ pub async fn generative_scoring(
         "generative-scoring-",
         request.request_id.as_deref(),
     )?;
-    let lora_resolution = state.resolve_model_with_loras(request.model.as_deref()).await;
-    lora_resolution.model_names.check(request.model.as_deref())?;
+    let lora_resolution = state.resolve_model_for_generation(request.model.as_deref(), []).await;
+    lora_resolution.check_model(request.model.as_deref())?;
 
     if request.label_token_ids.is_empty() {
         bail_invalid_request!(

@@ -54,7 +54,7 @@ pub(super) fn prepare_generate_request(
     ctx: ResolvedRequestContext,
     mm_features: Option<MmFeatures>,
 ) -> Result<PreparedRequest, ApiError> {
-    lora_resolution.model_names.check(request.model.as_deref())?;
+    lora_resolution.check_model(request.model.as_deref())?;
     validate::validate_request(&request)?;
 
     let n = resolve_n(request.sampling_params.n)?;

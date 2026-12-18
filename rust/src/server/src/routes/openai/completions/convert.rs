@@ -87,7 +87,7 @@ pub(super) fn prepare_completion_request(
     ctx: ResolvedRequestContext,
     processors: &impl RenderContext,
 ) -> Result<PreparedRequest, ApiError> {
-    lora_resolution.model_names.check(request.model.as_deref())?;
+    lora_resolution.check_model(request.model.as_deref())?;
     validate::validate_request(&request)?;
     // Python's message; `prompt_embeds` itself is rejected above. An empty text
     // prompt is left to tokenization, which may still yield a BOS token.
