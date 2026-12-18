@@ -186,8 +186,8 @@ class EngineCoreReadyResponse:
     # Whether a disaggregated consumer accepts placeholder metadata without
     # embedding tensors.
     allow_missing_mm_embeddings: bool = False
-    # Whether this engine receives KV cache transferred from another instance
-    # (`kv_role` is `kv_consumer` or `kv_both`).
+    # Fixed server role in frontend-orchestrated disaggregated prefill/decode.
+    is_kv_producer: bool = False
     is_kv_consumer: bool = False
     # Whether this engine writes each request's auxiliary outputs to an object
     # store and lists them in `EngineCoreOutput.aux_objects`, for frontends
