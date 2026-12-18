@@ -42,8 +42,8 @@ inline __device__ void apply_rotary_embedding(
                                    // head_size] or [num_tokens, num_kv_heads,
                                    // head_size]
     const cache_t* cache_ptr, const int head_size, const int num_heads,
-    const int num_kv_heads, const int rot_dim, const int token_idx,
-    const int64_t query_stride, const int64_t key_stride,
+    const int num_kv_heads, const int rot_dim,
+    const int64_t query_token_offset, const int64_t key_token_offset,
     const int64_t head_stride, const int64_t rope_dim_offset,
     const bool inverse) {
   const int embed_dim = rot_dim / 2;
@@ -54,7 +54,7 @@ inline __device__ void apply_rotary_embedding(
   for (int i = threadIdx.x; i < nq; i += blockDim.x) {
     const int head_idx = i / embed_dim;
     const int64_t token_head =
-        token_idx * query_stride + head_idx * head_stride + rope_dim_offset;
+        query_token_offset + head_idx * head_stride + rope_dim_offset;
     const int rot_offset = i % embed_dim;
     apply_token_rotary_embedding<scalar_t, cache_t, IS_NEOX>(
         query + token_head, cos_ptr, sin_ptr, rot_offset, embed_dim, inverse);
@@ -65,7 +65,7 @@ inline __device__ void apply_rotary_embedding(
     for (int i = threadIdx.x; i < nk; i += blockDim.x) {
       const int head_idx = i / embed_dim;
       const int64_t token_head =
-          token_idx * key_stride + head_idx * head_stride + rope_dim_offset;
+          key_token_offset + head_idx * head_stride + rope_dim_offset;
       const int rot_offset = i % embed_dim;
       apply_token_rotary_embedding<scalar_t, cache_t, IS_NEOX>(
           key + token_head, cos_ptr, sin_ptr, rot_offset, embed_dim, inverse);
@@ -86,15 +86,27 @@ __global__ void rotary_embedding_kernel(
                                  // head_size]
     const cache_t* __restrict__ cos_sin_cache,  // [max_position, rot_dim]
     const int rot_dim, const int64_t query_stride, const int64_t key_stride,
-    const int64_t head_stride, const int num_heads, const int num_kv_heads,
-    const int head_size, const int64_t rope_dim_offset, const bool inverse) {
+    const int64_t query_batch_stride, const int64_t key_batch_stride,
+    const int64_t seq_len, const int64_t head_stride, const int num_heads,
+    const int num_kv_heads, const int head_size, const int64_t rope_dim_offset,
+    const bool inverse) {
   const int token_idx = blockIdx.x;
   int64_t pos = positions[token_idx];
   const cache_t* cache_ptr = cos_sin_cache + pos * rot_dim;
 
+  // For 2-D positions, `token_idx` enumerates [batch_size, seq_len] in
+  // row-major order. Combine both strides so non-collapsible batch strides
+  // (e.g. a transposed [seq_len, batch_size, ...] view) address the right row.
+  const int64_t batch_idx = token_idx / seq_len;
+  const int64_t seq_idx = token_idx % seq_len;
+  const int64_t query_token_offset =
+      batch_idx * query_batch_stride + seq_idx * query_stride;
+  const int64_t key_token_offset =
+      batch_idx * key_batch_stride + seq_idx * key_stride;
+
   apply_rotary_embedding<scalar_t, cache_t, IS_NEOX>(
       query, key, cache_ptr, head_size, num_heads, num_kv_heads, rot_dim,
-      token_idx, query_stride, key_stride, head_stride, rope_dim_offset,
+      query_token_offset, key_token_offset, head_stride, rope_dim_offset,
       inverse);
 }
 
@@ -157,6 +169,15 @@ void rotary_embedding(
   int seq_dim_idx = positions_ndim - 1;
   int64_t query_stride = query.stride(seq_dim_idx);
   int64_t key_stride = key.has_value() ? key->stride(seq_dim_idx) : 0;
+  // For 2-D positions, token_idx enumerates [batch_size, seq_len] in row-major
+  // order, but the batch and sequence strides need not be collapsible (e.g. a
+  // view transposed from [seq_len, batch_size, ...]). Use both strides so each
+  // token addresses its own logical row.
+  const int64_t seq_len = positions.size(seq_dim_idx);
+  const int64_t query_batch_stride =
+      positions_ndim == 2 ? query.stride(0) : 0;
+  const int64_t key_batch_stride =
+      (positions_ndim == 2 && key.has_value()) ? key->stride(0) : 0;
 
   STD_TORCH_CHECK((rot_dim + rope_dim_offset) <= head_size);
   // Determine head stride: for [*, heads, head_size] use stride of last dim;
@@ -185,7 +206,8 @@ void rotary_embedding(
                         key.has_value() ? key->mutable_data_ptr<query_t>()
                                         : nullptr,
                         cos_sin_cache.const_data_ptr<cache_t>(), rot_dim,
-                        query_stride, key_stride, head_stride, num_heads,
+                        query_stride, key_stride, query_batch_stride,
+                        key_batch_stride, seq_len, head_stride, num_heads,
                         num_kv_heads, head_size, rope_dim_offset, inverse);
               } else {
                 vllm::rotary_embedding_kernel<query_t, cache_t, false>
@@ -195,7 +217,8 @@ void rotary_embedding(
                         key.has_value() ? key->mutable_data_ptr<query_t>()
                                         : nullptr,
                         cos_sin_cache.const_data_ptr<cache_t>(), rot_dim,
-                        query_stride, key_stride, head_stride, num_heads,
+                        query_stride, key_stride, query_batch_stride,
+                        key_batch_stride, seq_len, head_stride, num_heads,
                         num_kv_heads, head_size, rope_dim_offset, inverse);
               }
             });
