@@ -46,6 +46,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.transformers_utils.repo_utils import hf_api
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.import_utils import PlaceholderModule
+from vllm.utils.math_utils import cdiv
 from vllm.utils.mistral import is_mistral_tokenizer
 
 try:
@@ -812,15 +813,26 @@ class RandomDatasetForReranking(RandomDataset):
 
         if not is_reranker:
             assert num_requests > 1 and batchsize > 1
-            num_requests -= 1
-            batchsize -= 1
-            doc_len_param = input_len
-        else:
+
+        num_batches = cdiv(num_requests, batchsize)
+        if is_reranker:
+            num_docs = num_requests
+            docs_per_batch = batchsize
             doc_len_param = input_len - query_len - n_sep_tokens
+        else:
+            # Embedding models encode a separate query in every batch.
+            num_docs = num_requests - num_batches
+            docs_per_batch = batchsize - 1
+            doc_len_param = input_len
+            if num_docs < num_batches:
+                raise ValueError(
+                    "--no-reranker requires room for a query and at least "
+                    "one document in every batch"
+                )
 
         doc_lens, _, doc_offsets = get_sampling_params(
             self._rng,
-            num_requests,
+            num_docs,
             range_ratio,
             doc_len_param,
             0,
@@ -846,7 +858,7 @@ class RandomDatasetForReranking(RandomDataset):
         )
 
         requests = []
-        for i in range(num_requests):
+        for i in range(num_docs):
             prompt, total_input_len, token_mismatch = self.generate_token_sequence(  # noqa: E501
                 tokenizer=tokenizer,
                 prefix_token_ids=[],
@@ -861,9 +873,13 @@ class RandomDatasetForReranking(RandomDataset):
             requests.append((prompt, total_input_len))
 
         batch_requests = []
-        # Create batched requests
-        for i in range(0, num_requests, batchsize):
-            batch = requests[i : i + batchsize]
+        start = 0
+        for batch_idx in range(num_batches):
+            # Leave one document per remaining batch, even for a one-slot tail.
+            batches_left = num_batches - batch_idx - 1
+            end = min(start + docs_per_batch, num_docs - batches_left)
+            batch = requests[start:end]
+            start = end
             query_contrib = (
                 (query_input_len + n_sep_tokens) * len(batch)
                 if is_reranker
@@ -874,7 +890,7 @@ class RandomDatasetForReranking(RandomDataset):
                     prompt=[query_prompt] + [req[0] for req in batch],
                     prompt_len=query_contrib + sum(req[1] for req in batch),
                     expected_output_len=0,
-                    request_id=request_id_prefix + str(i // batchsize),
+                    request_id=request_id_prefix + str(batch_idx),
                 )
             )
 

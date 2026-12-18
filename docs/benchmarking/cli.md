@@ -1669,11 +1669,13 @@ For reranker models, this will create `num_prompts / random_batch_size` requests
 In the example above, this results in 2 rerank requests with 5 "documents" each where
 each document has close to 512 tokens.
 
-Please note that the `/v1/rerank` is also supported by embedding models. So if you're running
-with an embedding model, also set `--no_reranker`. Because in this case the query is
-treated as an individual prompt by the server, here we send `random_batch_size - 1` documents
-to account for the extra prompt which is the query. The token accounting to report the
-throughput numbers correctly is also adjusted.
+For embedding models, add `--no-reranker`. Each request uses one prompt for the
+query, so the same example sends two requests with one query and four documents
+each. Both queries count toward `--num-prompts`.
+
+Each request needs at least one document. With 11 prompts and a batch size of 5,
+the benchmark sends batches of 5, 4, and 2 inputs. With a batch size of 2,
+`--num-prompts` must be even.
 
 </details>
 
