@@ -315,6 +315,8 @@ def test_expert_load_binding_preserves_placement_and_capture(
         parallel_config=ParallelConfig(
             tensor_parallel_size=2,
             pipeline_parallel_size=2,
+            nnodes=4,
+            distributed_executor_backend="mp",
             enable_expert_parallel=True,
             enable_eplb=enable_eplb,
             is_moe_model=True,

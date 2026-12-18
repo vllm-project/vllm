@@ -620,7 +620,7 @@ def ft_async_eplb(cpu_group, request):
     state.is_async = True
     model_state = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
     state.model_states["test"] = model_state
-    state.expert_load_window_size = len(model_state.expert_load_window)
+    state.expert_load_window_size = model_state.expert_load_state.history_size
     state.expert_rearrangement_step_interval = 1
     state.start_async_loop()
     yield state, model_state
@@ -725,7 +725,7 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
     state.is_async = True
     model = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
     state.model_states["test"] = model
-    state.expert_load_window_size = len(model.expert_load_window)
+    state.expert_load_window_size = model.expert_load_state.history_size
     state.expert_rearrangement_step_interval = 1
     worker = threading.Thread(target=transfer_run_periodically, args=(state, None))
     try:
