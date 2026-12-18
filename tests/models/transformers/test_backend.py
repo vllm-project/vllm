@@ -5,9 +5,11 @@
 import ast
 import contextlib
 import os
+import shutil
 import tempfile
 from collections import Counter
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -62,10 +64,12 @@ from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_I
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
+    PPMissingLayer,
     ShardId,
     StageMissingLayer,
     WeightsMapper,
     _model_to_pp_missing_layer_names,
+    is_pp_missing_parameter,
 )
 from vllm.model_executor.parameter import (
     BasevLLMParameter,
@@ -481,6 +485,174 @@ def test_distributed(
     )
 
 
+@pytest.fixture
+def mhc_checkpoint(tmp_path):
+    def create(hc_mult=4, mean_head=False, mutate_inputs=False):
+        if hc_mult is not None:
+            pytest.importorskip("transformers.models.deepseek_v4")
+            pytest.importorskip("transformers.models.glm5_next")
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        config = LlamaConfig(
+            vocab_size=32,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            max_position_embeddings=128,
+            tie_word_embeddings=False,
+        )
+        if hc_mult is not None:
+            shutil.copyfile(
+                Path(__file__).with_name("mhc_model.py"), tmp_path / "mhc_model.py"
+            )
+            config.hc_mult = hc_mult
+            config.hc_sinkhorn_iters = 2
+            config.hc_eps = 1e-6
+            config.mean_head = mean_head
+            config.mutate_inputs = mutate_inputs
+            config.auto_map = {
+                "AutoModel": "mhc_model.MHCModel",
+                "AutoModelForCausalLM": "mhc_model.MHCForCausalLM",
+            }
+            config.name_or_path = str(tmp_path)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(17)
+            model = (
+                LlamaForCausalLM(config)
+                if hc_mult is None
+                else AutoModelForCausalLM.from_config(config, trust_remote_code=True)
+            )
+            if hc_mult is not None:
+                from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+                    DeepseekV4HyperConnection,
+                    DeepseekV4HyperHead,
+                )
+
+                hc_types = (DeepseekV4HyperConnection, DeepseekV4HyperHead)
+            else:
+                hc_types = ()
+            for module in model.modules():
+                if isinstance(module, hc_types):
+                    for param in module.parameters():
+                        nn.init.normal_(param, std=0.02)
+        model.save_pretrained(tmp_path)
+        return str(tmp_path)
+
+    return create
+
+
+@pytest.mark.parametrize("hc_mult", [None, 1, 4])
+@create_new_process_for_each_test("spawn")
+def test_pp_intermediate_shape(mhc_checkpoint, hc_mult):
+    """PP allocation preserves the stream axis, including a single HC stream."""
+    path = mhc_checkpoint(hc_mult=hc_mult)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            path,
+            model_impl="transformers",
+            trust_remote_code=True,
+            skip_tokenizer_init=True,
+            enforce_eager=True,
+            max_model_len=128,
+        )
+    )
+    with _tp_context(), set_current_vllm_config(config):
+        model = model_loader.get_model(vllm_config=config)
+    tensors = model.make_empty_intermediate_tensors(5, torch.float32, "cpu")
+    expected = (5, 64) if hc_mult is None else (5, hc_mult, 64)
+    assert tensors["hidden_states"].shape == expected
+
+
+def _check_mhc_pp_rank(model):
+    decoder = model.model.get_decoder()
+    last = model.pp_group.is_last_rank
+    assert isinstance(decoder.hc_head, PPMissingLayer) == (not last)
+    assert not isinstance(decoder.rotary_emb, PPMissingLayer)
+    assert is_pp_missing_parameter("model.hc_head.hc_fn", model) == (not last)
+    intermediate = model.make_empty_intermediate_tensors(5, torch.float32, "cpu")
+    assert intermediate["hidden_states"].shape == (5, 4, 64)
+    if not model.pp_group.is_first_rank:
+        assert model._copy_intermediate_hidden_states == model.text_config.mutate_inputs
+        if model._copy_intermediate_hidden_states:
+            assert model._intermediate_hidden_states_buffer.shape == (1, 128, 4, 64)
+    return last
+
+
+def _mhc_compile_counts(model):
+    return (
+        compilation_counter.num_graphs_seen,
+        compilation_counter.num_backend_compilations,
+        compilation_counter.num_cudagraph_captured,
+    )
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize(
+    ("enforce_eager", "mean_head", "mutate_inputs"),
+    [(False, False, False), (True, True, True)],
+)
+@create_new_process_for_each_test("spawn")
+def test_mhc_pipeline_parallel(
+    vllm_runner, mhc_checkpoint, enforce_eager, mean_head, mutate_inputs
+):
+    """PP preserves all HC streams through preambles, compile and graph replay."""
+    from vllm import SamplingParams
+
+    path = mhc_checkpoint(mean_head=mean_head, mutate_inputs=mutate_inputs)
+    reference = AutoModelForCausalLM.from_pretrained(
+        path, trust_remote_code=True, dtype=torch.float32, attn_implementation="eager"
+    ).eval()
+    with vllm_runner(
+        path,
+        model_impl="transformers",
+        trust_remote_code=True,
+        skip_tokenizer_init=True,
+        dtype="float32",
+        pipeline_parallel_size=2,
+        enforce_eager=enforce_eager,
+        gpu_memory_utilization=0.3,
+        kv_cache_memory_bytes=8 << 20,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        max_num_seqs=11,
+        max_logprobs=32,
+        enable_prefix_caching=False,
+        compilation_config={"cudagraph_capture_sizes": [1, 2, 5, 11]},
+    ) as runner:
+        assert runner.apply_model(_check_mhc_pp_rank) == [False, True]
+        compile_counts = runner.apply_model(_mhc_compile_counts)
+        if not enforce_eager:
+            assert all(
+                graphs > 0 and captures > 0 for graphs, _, captures in compile_counts
+            )
+        for count in (1, 2, 5, 11, 2):
+            prompts = [list(range(3, 4 + i)) for i in range(count)]
+            outputs = runner.llm.generate(
+                [{"prompt_token_ids": prompt} for prompt in prompts],
+                SamplingParams(
+                    temperature=0,
+                    max_tokens=2,
+                    logprobs=32,
+                    ignore_eos=True,
+                    detokenize=False,
+                ),
+            )
+            for prompt, output in zip(prompts, outputs):
+                tokens = torch.tensor([prompt])
+                generated = output.outputs[0]
+                for token, logprobs in zip(generated.token_ids, generated.logprobs):
+                    with torch.inference_mode():
+                        expected = reference(tokens, use_cache=False).logits[0, -1]
+                        expected = expected.log_softmax(-1)
+                    actual = torch.tensor([logprobs[i].logprob for i in range(32)])
+                    torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4)
+                    assert token == expected.argmax().item()
+                    tokens = torch.cat((tokens, torch.tensor([[token]])), dim=1)
+        assert runner.apply_model(_mhc_compile_counts) == compile_counts
+
+
 @pytest.mark.parametrize(
     "model, quantization_kwargs",
     [
@@ -634,8 +806,8 @@ class ComposedWordEmbedding(nn.Module):
         return self.embed(input_ids) * self.embed_scale
 
 
-@pytest.fixture
-def tp_init():
+@contextlib.contextmanager
+def _tp_context():
     """Single rank tensor parallel state, so vLLM layers can be constructed."""
     from vllm.distributed import (
         cleanup_dist_env_and_memory,
@@ -663,6 +835,12 @@ def tp_init():
     finally:
         with contextlib.suppress(OSError):
             os.unlink(temp_file)
+
+
+@pytest.fixture
+def tp_init():
+    with _tp_context():
+        yield
 
 
 @pytest.fixture

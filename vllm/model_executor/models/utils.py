@@ -1153,7 +1153,7 @@ def copy_pp_buffers(
 
 def make_empty_intermediate_tensors_factory(
     keys: list[str],
-    hidden_size: int,
+    hidden_size: int | tuple[int, ...],
     buffers: Mapping[str, torch.Tensor] | None = None,
     sequence_parallel: bool = False,
 ):
@@ -1162,6 +1162,7 @@ def make_empty_intermediate_tensors_factory(
     `cdiv(batch_size, tp_size)` rows; `PPHandler` reads the layout from the row
     counts."""
     buffers = buffers or {}
+    hidden_shape = (hidden_size,) if isinstance(hidden_size, int) else hidden_size
 
     def make_empty_intermediate_tensors(
         batch_size: int,
@@ -1173,7 +1174,7 @@ def make_empty_intermediate_tensors_factory(
             rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         return IntermediateTensors(
             {
-                key: torch.zeros((rows, hidden_size), dtype=dtype, device=device)
+                key: torch.zeros((rows, *hidden_shape), dtype=dtype, device=device)
                 for key in keys
             }
             | {
