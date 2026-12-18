@@ -93,16 +93,15 @@ def test_prq_mixed_config_dispatch(b12x_stub, monkeypatch):
         )
         assert isinstance(method, prq.ModelOptPrqMoEMethod)
         assert (method.quant_algo, method.group_size) == ("PRQ3", 32)
-    cfg = _mixed_config(
-        {
-            f"{EXPERTS}.0.up_proj": _recipe() | {"input_quant_algo": "nvfp4"},
-            f"{EXPERTS}.0.down_proj": _recipe() | {"input_quant_algo": "NVFP4"},
-        }
-    )
-    cfg.allow_disaggregated_quantization = True
-    assert cfg.get_quant_method(routed, EXPERTS).hybrid
-    cfg.quantized_layers[f"{EXPERTS}.0.down_proj"]["input_quant_algo"] = "BF16"
-    assert not cfg.get_quant_method(routed, EXPERTS).hybrid
+    for hint in ("nvfp4", "BF16"):
+        cfg = _mixed_config(
+            {
+                f"{EXPERTS}.0.up_proj": _recipe() | {"input_quant_algo": "NVFP4"},
+                f"{EXPERTS}.0.down_proj": _recipe() | {"input_quant_algo": hint},
+            }
+        )
+        cfg.allow_disaggregated_quantization = True
+        assert cfg.get_quant_method(routed, EXPERTS).hybrid == (hint == "nvfp4")
     for other in ({"quant_algo": "FP8"}, _recipe(group=32)):
         with pytest.raises(ValueError, match="need one quant_algo and group_size"):
             _mixed_config(

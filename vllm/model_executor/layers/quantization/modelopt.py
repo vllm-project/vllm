@@ -3405,12 +3405,8 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.input_algo = input_algo
 
     @property
-    def _uses_disagg_quant(self) -> bool:
-        return isinstance(self.kernel, NvFp4LinearKernel) and self.kernel.disagg_quant
-
-    @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        if self._uses_disagg_quant:
+        if isinstance(self.kernel, NvFp4LinearKernel) and self.kernel.disagg_quant:
             return False
         w = self.spec.weight
         return isinstance(w, QuantKey) and (
@@ -3470,14 +3466,16 @@ class ModelOptLinearMethod(LinearMethodBase):
             # Register it before processed tensors are attached so the daemon's
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
-        if self.input_algo is not None and isinstance(self.kernel, NvFp4LinearKernel):
-            self.kernel.configure_activation(
-                self.spec.activation,
-                input_quant_key(self.input_algo),
-                params_dtype,
-                self.ctx.group_size,
-            )
-        if self._uses_disagg_quant:
+        if (
+            self.input_algo is not None
+            and isinstance(self.kernel, NvFp4LinearKernel)
+            and {self.spec.activation, input_quant_key(self.input_algo)}
+            == {None, kNvfp4Dynamic}
+            and params_dtype == torch.bfloat16
+            and self.ctx.group_size == 16
+            and self.kernel._supports_disagg_quant()
+        ):
+            self.kernel.disagg_quant = True
             self.akey = SCHEME_FOR[kNvfp4Dynamic]
             self.fmt = FormatScheme()
             layer.requires_unquantized_input = True
@@ -3516,7 +3514,7 @@ class ModelOptLinearMethod(LinearMethodBase):
                 assert isinstance(self.kernel, MarlinLinearKernel)
                 self.kernel.w_zp_name = "w_zp"
             return
-        if self._uses_disagg_quant:
+        if isinstance(self.kernel, NvFp4LinearKernel) and self.kernel.disagg_quant:
             scale = layer.input_scale
             if not (torch.isfinite(scale) & (scale > 0)).all():
                 raise ValueError(f"{layer.prefix}: NVFP4 requires input_scale")

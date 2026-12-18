@@ -15,7 +15,6 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     pad_nvfp4_activation_for_cutlass,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    QuantKey,
     kNvfp4Dynamic,
 )
 
@@ -47,20 +46,6 @@ class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
     """
 
     disagg_quant = False
-
-    def configure_activation(
-        self,
-        activation: QuantKey | None,
-        alternate: QuantKey | None,
-        dtype: torch.dtype,
-        group_size: int | None,
-    ) -> None:
-        self.disagg_quant = (
-            self._supports_disagg_quant()
-            and dtype == torch.bfloat16
-            and group_size == 16
-            and {activation, alternate} == {None, kNvfp4Dynamic}
-        )
 
     def prepare_input(
         self,
