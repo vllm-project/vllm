@@ -73,6 +73,7 @@ from .params import (
     TokenizeParams,
     filter_unset_kwargs,
     merge_kwargs,
+    recursively_merge_kwargs,
 )
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
@@ -663,13 +664,25 @@ class BaseRenderer(ABC, Generic[_T]):
             kwargs.setdefault("enable_thinking", effort != "none")
         if template_kwargs:
             defaults = merge_kwargs(defaults, template_kwargs)
+        if defaults:
+            kwargs = defaults | kwargs
+
+        media_io_kwargs = chat_params.media_io_kwargs
+        if defaults or mm_processor_kwargs:
+            media_io_kwargs = merge_media_io_kwargs(None, media_io_kwargs)
+        resolved_mm_kwargs = chat_params.mm_processor_kwargs
+        if mm_processor_kwargs:
+            resolved_mm_kwargs = recursively_merge_kwargs(
+                mm_processor_kwargs, resolved_mm_kwargs
+            )
+
         return ChatParams.from_raw(
             chat_params,
             chat_template=template,
             chat_template_content_format=content_format,
             chat_template_kwargs=kwargs,
-            default_chat_template_kwargs=defaults,
-            default_mm_processor_kwargs=mm_processor_kwargs,
+            media_io_kwargs=media_io_kwargs,
+            mm_processor_kwargs=resolved_mm_kwargs,
         )
 
     def validate_chat_template(

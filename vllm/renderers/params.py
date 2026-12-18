@@ -8,7 +8,6 @@ import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.logger import init_logger
-from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.import_utils import LazyLoader
 
@@ -174,29 +173,10 @@ class ChatParams(_BaseChatParams):
     """Effective chat parameters without injecting defaults into template kwargs."""
 
     @classmethod
-    def from_raw(
-        cls,
-        params: RawChatParams,
-        *,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
-        default_mm_processor_kwargs: dict[str, Any] | None = None,
-        **overrides: Any,
-    ) -> Self:
+    def from_raw(cls, params: RawChatParams, **overrides: Any) -> Self:
         for name in _CHAT_PARAM_FIELDS:
             if name not in overrides:
                 overrides[name] = getattr(params, name)
-
-        if default_chat_template_kwargs or default_mm_processor_kwargs:
-            overrides["chat_template_kwargs"] = merge_kwargs(
-                default_chat_template_kwargs, overrides["chat_template_kwargs"]
-            )
-            overrides["media_io_kwargs"] = merge_media_io_kwargs(
-                None, overrides["media_io_kwargs"]
-            )
-        if default_mm_processor_kwargs:
-            overrides["mm_processor_kwargs"] = recursively_merge_kwargs(
-                default_mm_processor_kwargs, overrides["mm_processor_kwargs"]
-            )
         return cls(**overrides)
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
