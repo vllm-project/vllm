@@ -36,6 +36,7 @@ from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     KVEvent,
     OutgoingTransfer,
     RequestInfo,
+    SupportsHandoffPlanner,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
@@ -1627,7 +1628,7 @@ class MooncakeLayerwiseRequestHandler:
             )
 
 
-class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
+class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA, SupportsHandoffPlanner):
     """Connector API shared by the Mooncake push and pull connectors.
 
     Both modes drive the same scheduler; each supplies the worker for its
