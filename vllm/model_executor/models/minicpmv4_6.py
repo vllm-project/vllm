@@ -542,7 +542,10 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
         }
         # The image processor casts to float32 even when it skips the rescale.
         for key in mm_inputs.keys() & {"pixel_values", "video_pixel_values"}:
-            mm_inputs[key] = [pv.to(torch.uint8) for pv in mm_inputs[key]]
+            mm_inputs[key] = [
+                u8 if (u8 := pv.to(torch.uint8)).eq(pv).all() else pv
+                for pv in mm_inputs[key]
+            ]
         return mm_inputs
 
     def _get_prompt_updates(
@@ -1677,12 +1680,15 @@ class MiniCPMV4_6ForConditionalGeneration(
         device = pixel_values[0].device
         target_dtype = self.vpm.embeddings.patch_embedding.weight.dtype
 
+        pixel_dtype = self.input_norm.input_dtype
+        if pixel_dtype and any(pv.is_floating_point() for pv in pixel_values):
+            pixel_dtype = torch.float32
         all_pixel_values = torch.zeros(
             B,
             3,
             P,
             L,
-            dtype=self.input_norm.input_dtype or target_dtype,
+            dtype=pixel_dtype or target_dtype,
             device=device,
         )
         for i, pv in enumerate(pixel_values):
