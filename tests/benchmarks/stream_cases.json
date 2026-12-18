@@ -81,6 +81,19 @@
   }
  },
  {
+  "name": "openai/abort",
+  "backend": "openai",
+  "chunks": [
+   "data: {\"choices\":[{\"text\":\"a\"}]}\n\n",
+   "data: {\"choices\":[{\"text\":\"\",\"finish_reason\":\"abort\"}]}\n\n",
+   "data: [DONE]\n\n"
+  ],
+  "expect": {
+   "success": false,
+   "error_contains": "Server aborted the request."
+  }
+ },
+ {
   "name": "openai/done_only",
   "backend": "openai",
   "chunks": [
@@ -1031,6 +1044,45 @@
    "text": "aa",
    "output_tokens": 2,
    "prompt_len": 7
+  }
+ },
+ {
+  "name": "openai-chat/abort",
+  "backend": "openai-chat",
+  "chunks": [
+   "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+   "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"abort\"}]}\n\n",
+   "data: [DONE]\n\n"
+  ],
+  "expect": {
+   "success": false,
+   "error_contains": "Server aborted the request."
+  }
+ },
+ {
+  "name": "openai-chat/server_interrupted",
+  "backend": "openai-chat",
+  "chunks": [
+   "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+   "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"server_interrupted\"}]}\n\n",
+   "data: [DONE]\n\n"
+  ],
+  "expect": {
+   "success": false,
+   "error_contains": "Server aborted the request."
+  }
+ },
+ {
+  "name": "openai-chat/abort_second_choice",
+  "backend": "openai-chat",
+  "chunks": [
+   "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+   "data: {\"choices\":[{\"delta\":{},\"finish_reason\":null},{\"delta\":{},\"finish_reason\":\"abort\"}]}\n\n",
+   "data: [DONE]\n\n"
+  ],
+  "expect": {
+   "success": false,
+   "error_contains": "Server aborted the request."
   }
  },
  {
