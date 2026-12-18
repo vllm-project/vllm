@@ -551,6 +551,12 @@ def _get_count(before: list[Metric], after: list[Metric], name: str) -> int:
 def test_remaining_prefill_preserves_greedy_outputs(
     vllm_runner: type[VllmRunner], monkeypatch: pytest.MonkeyPatch
 ):
+    """Check real-model output preservation and prefix-cache reuse.
+
+    Batch-invariant kernels isolate equality from batch-shape numerical
+    differences. Scheduler unit tests assert admission order; this test
+    does not measure ordering or short-request TTFT improvements.
+    """
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     warm = "The quick brown fox jumps over the lazy dog. " * 12
     prompts = ["Explain the solar system. " * 40, "What is 2 + 2?", warm]
