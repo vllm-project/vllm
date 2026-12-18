@@ -58,15 +58,6 @@ pub struct HashRequest<'a> {
     pub is_mixed_prompt: bool,
 }
 
-/// Hex-encoded first parent for `sha256` without `PYTHONHASHSEED`.
-#[cfg(test)]
-pub(crate) const SHA256_NONE_HASH: &str =
-    "066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d71198";
-/// Hex-encoded first parent for `sha256_cbor` without `PYTHONHASHSEED`.
-#[cfg(test)]
-pub(crate) const SHA256_CBOR_NONE_HASH: &str =
-    "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0";
-
 /// Python's C pickler starts a new frame once one reaches 64 KiB, which this
 /// encoder doesn't reproduce, so longer keys are left to the engine.
 const PICKLE_FRAME_SIZE_TARGET: usize = 64 * 1024;
@@ -393,8 +384,15 @@ fn write_cbor_head(out: &mut Vec<u8>, major: u8, value: u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Hex-encoded first parent for `sha256` without `PYTHONHASHSEED`.
+    pub(crate) const SHA256_NONE_HASH: &str =
+        "066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d71198";
+    /// Hex-encoded first parent for `sha256_cbor` without `PYTHONHASHSEED`.
+    pub(crate) const SHA256_CBOR_NONE_HASH: &str =
+        "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0";
 
     fn hasher(hash_algo: &str, block_size: u64, lookahead: u64) -> PromptBlockHasher {
         let none_hash = match hash_algo {
