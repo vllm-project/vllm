@@ -14,6 +14,7 @@ from typing import Any, Literal
 import vllm.envs as envs
 from vllm.config import config
 from vllm.config.mm_tensor_refs import MMTensorRefsConfig
+from vllm.config.utils import get_from_deprecated_env_if_set
 from vllm.engine.arg_utils import AsyncEngineArgs, optional_type
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicDisabledThinkingEffortOption,
@@ -229,6 +230,11 @@ class BaseFrontendArgs:
     Has no effect on `vllm launch render` or `vllm serve --tokens-only` which
     always register their required endpoints regardless of this flag.
     """
+    skip_model_name_validation: bool = False
+    """If set, accept any model name in the `model` field of requests, served
+    by the base model unless it names a loaded LoRA adapter. Useful behind
+    proxies and gateways that send other names. Replaces the deprecated
+    `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable."""
     fingerprint_mode: Literal["full", "hash", "custom", "none"] = "full"
     """Controls the `system_fingerprint` field on responses.
 
@@ -319,9 +325,10 @@ class FrontendArgs(BaseFrontendArgs):
     `'{"azure_allowed_uri_prefix": "az://container/prefix"}'`."""
     grpc_port: int | None = None
     """Enable the Rust frontend's additional gRPC Inference and Control services
-    on this port. Requires `VLLM_USE_RUST_FRONTEND=1 vllm serve`; HTTP remains on
-    `--port`. Binds on `--host`, or 127.0.0.1 with `--uds`. Cannot be combined
-    with the Python gRPC server's `--grpc` flag."""
+    on this port, which makes `vllm serve` choose the Rust frontend; not available
+    with `VLLM_USE_RUST_FRONTEND=0`. HTTP remains on `--port`. Binds on `--host`,
+    or 127.0.0.1 with `--uds`. Cannot be combined with the Python gRPC server's
+    `--grpc` flag."""
     data_parallel_supervisor_port: int = 9256
     """HTTP port for aggregated health endpoints in multi-port external LB
     mode."""
@@ -444,6 +451,20 @@ class FrontendArgs(BaseFrontendArgs):
         return frontend_kwargs
 
 
+def resolve_skip_model_name_validation(value: bool) -> bool:
+    """Resolve `--skip-model-name-validation`, including the deprecated env.
+
+    The env var still skips the validation when the flag is off.
+    """
+    if get_from_deprecated_env_if_set(
+        "VLLM_SKIP_MODEL_NAME_VALIDATION",
+        removal_version="v0.36.0",
+        field_name="--skip-model-name-validation",
+    ):
+        return value or envs.VLLM_SKIP_MODEL_NAME_VALIDATION
+    return value
+
+
 def resolve_default_chat_template_kwargs(
     args: argparse.Namespace,
     tokenizer_mode: str | None = None,
@@ -558,6 +579,14 @@ def validate_parsed_serve_args(args: argparse.Namespace):
     # LaunchSubcommandBase.add_cli_args), so its args are serve args as well.
     if hasattr(args, "subparser") and args.subparser not in ("serve", "launch"):
         return
+
+    # The engine config later resolves a model's default parser into
+    # `args.structured_outputs_config`. The render fingerprint records the
+    # parser as the operator set it, so keep that value here.
+    if not hasattr(args, "_configured_reasoning_parser"):
+        args._configured_reasoning_parser = (
+            args.reasoning_parser or args.structured_outputs_config.reasoning_parser
+        )
 
     # Ensure that the chat template is valid; raises if it likely isn't
     validate_chat_template(args.chat_template)
