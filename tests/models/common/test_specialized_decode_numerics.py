@@ -244,12 +244,34 @@ class SyntheticDecode:
 class TestSyntheticDecode(N.DecodeNumerics):
     """`DecodeNumerics` against a kernel that is right, which must pass."""
 
+    # This decode is written in this file to exercise the suite, so it stands
+    # in for no package in `vllm/`. Spelled out rather than left unset: the
+    # suite requires the declaration so that a real adapter cannot forget it.
+    package = None
+    widths = WIDTHS
+    max_width = MAX_WIDTH
+
     @pytest.fixture
     def spec(self) -> SyntheticDecode:
         return SyntheticDecode()
 
 
 # ------------------------------------------------------------- rejections
+def _rejects(spec: N.DecodeSpec, check: str, match: str, width: int | None = None):
+    """Assert `check` rejects `spec`, at `width` or at the first swept width
+    that does.
+
+    Calls the suite directly on a bare `DecodeNumerics`, which is the same
+    entry point a multi-GPU adapter uses from inside its workers: the suite
+    holds no state, so a mutation rejected here is rejected there."""
+    widths = (
+        (width,) if width is not None else N.sweep_widths(spec.widths, spec.max_width)
+    )
+    with pytest.raises(AssertionError, match=match):
+        for one in widths:
+            N.DecodeNumerics().check_one(check, spec, one)
+
+
 # One mutation at a time, each a way a real specialized decode has been
 # wrong, each asserted to be caught by the named test rather than by any
 # test. A suite that catches a sign flip but not a dropped expert is not
@@ -266,16 +288,22 @@ class TestSyntheticDecode(N.DecodeNumerics):
 )
 def test_a_mutated_kernel_is_outside_its_declared_bound(mutation: str):
     spec = SyntheticDecode(mutation=mutation)
-    with pytest.raises(AssertionError, match="outside the declared bound"):
-        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(spec)
+    _rejects(
+        spec,
+        "test_the_decode_lands_within_its_declared_bound",
+        "outside the declared bound",
+    )
 
 
 def test_a_flipped_route_is_caught_by_equality_not_absorbed_by_a_tolerance():
     """The routing test must be what rejects a wrong expert. If only the
     bound caught it, a model with a wider bound would stop catching it."""
     spec = SyntheticDecode(mutation="lowest_experts")
-    with pytest.raises(AssertionError, match="chose different experts"):
-        N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(spec)
+    _rejects(
+        spec,
+        "test_the_routing_matches_the_reference_exactly",
+        "chose different experts",
+    )
 
 
 def test_a_mutation_before_the_router_is_caught_by_the_routing_test():
@@ -285,8 +313,11 @@ def test_a_mutation_before_the_router_is_caught_by_the_routing_test():
     This is what stops the kernel's scores from being computed by a second
     code path that quietly stays correct while `run` is broken."""
     spec = SyntheticDecode(mutation="transposed_weight")
-    with pytest.raises(AssertionError, match="chose different experts"):
-        N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(spec)
+    _rejects(
+        spec,
+        "test_the_routing_matches_the_reference_exactly",
+        "chose different experts",
+    )
 
 
 def test_a_non_finite_output_is_rejected_rather_than_passing_every_comparison():
@@ -300,8 +331,9 @@ def test_a_non_finite_output_is_rejected_rather_than_passing_every_comparison():
             out[0, 0] = float("nan")
             return out
 
-    with pytest.raises(AssertionError, match="non-finite"):
-        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(NotANumber())
+    _rejects(
+        NotANumber(), "test_the_decode_lands_within_its_declared_bound", "non-finite"
+    )
 
 
 def test_a_kernel_that_returns_the_wrong_shape_is_rejected():
@@ -314,8 +346,11 @@ def test_a_kernel_that_returns_the_wrong_shape_is_rejected():
         def run(self, inputs: _Weights) -> torch.Tensor:
             return super().run(inputs)[None]
 
-    with pytest.raises(AssertionError, match="where the declaration says"):
-        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(Reshaped())
+    _rejects(
+        Reshaped(),
+        "test_the_decode_lands_within_its_declared_bound",
+        "where the declaration says",
+    )
 
 
 def test_an_excusal_by_the_vllm_path_is_counted_against_the_declared_cap():
@@ -331,8 +366,68 @@ def test_an_excusal_by_the_vllm_path_is_counted_against_the_declared_cap():
             return SyntheticDecode().run(inputs) * -3.0
 
     spec = Generous(mutation="flipped_sign")
-    with pytest.raises(AssertionError, match="were excused"):
-        N.DecodeNumerics().test_the_decode_lands_within_its_declared_bound(spec)
+    _rejects(spec, "test_the_decode_lands_within_its_declared_bound", "were excused")
+
+
+def test_an_adapter_that_does_not_name_its_package_is_refused_at_import():
+    """`package` is what tells a static check which specialized decodes have
+    an adapter, so an adapter that omits it would read as covering nothing
+    while still passing. Inheriting one silently is the same problem, so the
+    declaration has to be on the subclass itself."""
+    for missing in ("package", "widths", "max_width"):
+        body = {"package": None, "widths": WIDTHS, "max_width": MAX_WIDTH}
+        del body[missing]
+        with pytest.raises(TypeError, match=f"must set `{missing}`"):
+            type("Incomplete", (N.DecodeNumerics,), body)
+
+
+def test_an_adapter_naming_a_package_that_does_not_exist_is_refused_at_import():
+    """A typo or a renamed package would otherwise leave the adapter
+    collected, passing, and attached to nothing."""
+    with pytest.raises(ValueError, match="not a directory"):
+        type(
+            "Misnamed",
+            (N.DecodeNumerics,),
+            {
+                "package": "vllm/models/not_a_real_model/amd/mono",
+                "widths": WIDTHS,
+                "max_width": MAX_WIDTH,
+            },
+        )
+
+
+def test_an_adapter_whose_declared_widths_are_empty_is_refused_at_import():
+    """An empty sweep collects nothing, which reads as "this decode has no
+    tests to run" rather than as a bad declaration."""
+    with pytest.raises(AssertionError, match="declares no widths"):
+        type(
+            "Widthless",
+            (N.DecodeNumerics,),
+            {"package": None, "widths": (), "max_width": MAX_WIDTH},
+        )
+
+
+def test_a_spec_that_sweeps_other_widths_than_its_class_declares_is_rejected():
+    """The collected widths come from the class and the swept widths from the
+    spec, so the two can drift. If they do, the decode is tested at widths it
+    never merges to and silently not at the ones it does."""
+
+    @dataclass(frozen=True)
+    class Elsewhere(SyntheticDecode):
+        widths: tuple[int, ...] = (MAX_WIDTH,)
+
+    spec = Elsewhere()
+    # Derived rather than written out: the two sweeps overlap on the small
+    # widths every decode is tested at, so a hardcoded width could drift into
+    # the overlap and leave this passing without comparing anything.
+    drifted = set(N.sweep_widths(WIDTHS, MAX_WIDTH)) - set(
+        N.sweep_widths(spec.widths, spec.max_width)
+    )
+    assert drifted, "the two declarations have to disagree somewhere to test this"
+    with pytest.raises(AssertionError, match="have drifted apart"):
+        N.DecodeNumerics().check_one(
+            "test_the_decode_lands_within_its_declared_bound", spec, min(drifted)
+        )
 
 
 def test_a_kernel_that_accepts_too_many_tokens_is_rejected():
@@ -341,6 +436,8 @@ def test_a_kernel_that_accepts_too_many_tokens_is_rejected():
         def supports(self, width: int) -> bool:
             return width >= 1
 
+    # The only check that does not sweep: it is about the width ceiling
+    # itself, so it takes no width.
     with pytest.raises(AssertionError, match="must be refused"):
         N.DecodeNumerics().test_a_width_past_the_maximum_is_refused(Greedy())
 
@@ -372,8 +469,14 @@ def test_an_undetermined_route_is_counted_rather_than_quietly_dropped():
         def route(self, inputs: _Weights) -> N.Routing:
             return seated
 
-    with pytest.raises(AssertionError, match="over the declared"):
-        N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(Tied())
+    # `seated` was built at this width, so the check runs at it rather than
+    # at whichever swept width happens to fail first.
+    _rejects(
+        Tied(),
+        "test_the_routing_matches_the_reference_exactly",
+        "over the declared",
+        width=WIDTHS[0],
+    )
 
 
 def test_a_wider_bound_further_down_the_order_leaves_the_route_undetermined():
@@ -720,10 +823,11 @@ def test_the_vacuity_check_fires_on_a_bound_that_admits_zero():
             declared = super().declare(inputs)
             return B.Bounded(declared.value, declared.value.abs() * 2)
 
-    with pytest.raises(AssertionError, match="admits the all-zero output"):
-        N.DecodeNumerics().test_the_declared_bound_can_tell_the_answer_from_a_wrong_one(
-            Overstated()
-        )
+    _rejects(
+        Overstated(),
+        "test_the_declared_bound_can_tell_the_answer_from_a_wrong_one",
+        "admits the all-zero output",
+    )
 
 
 def test_the_synthetic_decodes_bound_is_dominated_by_what_it_says_it_is():

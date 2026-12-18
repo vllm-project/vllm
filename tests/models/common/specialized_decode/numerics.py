@@ -24,18 +24,28 @@ DeepSeek-V4.1 token by about 0.17, roughly 200x any roundoff bound; rows
 are excused only where the declared score bounds leave the choice
 undetermined, and the excused count is itself asserted.
 
-A model subclasses `DecodeNumerics` and overrides the `spec` fixture.
+A model subclasses `DecodeNumerics`, names the package it covers, and
+overrides the `spec` fixture. A decode that needs more than one GPU cannot
+build its spec in the collecting process, so for those the subclass carries
+the declarations and dispatches into its own workers; see `check_one` for
+that path.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from pathlib import Path
+from typing import Any, ClassVar, Protocol
 
 import pytest
 import torch
 
 from tests.models.common.specialized_decode import bounds as B
 from tests.models.common.specialized_decode import reference as R
+
+# tests/models/common/specialized_decode/numerics.py -> the checkout root, which
+# is what `package` is relative to. Taken from this file rather than from
+# `vllm.__file__`, which only lands in the checkout for an editable install.
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 # ---------------------------------------------------------------- metrics
@@ -196,6 +206,20 @@ def _assert_finite(tensor: torch.Tensor, what: str, width: int) -> None:
     )
 
 
+def _assert_declares_width(spec: DecodeSpec, width: int) -> None:
+    """The collected widths come from the class and the swept width comes from
+    the spec, so the two have to be checked against each other somewhere.
+
+    Here, because this is the first point where both exist: a spec that merges
+    to different widths than its class declares would otherwise be tested at
+    widths it never sees in production, and silently not at the ones it does."""
+    assert width in sweep_widths(spec.widths, spec.max_width), (
+        f"width {width} was collected but the spec sweeps "
+        f"{sweep_widths(spec.widths, spec.max_width)}. The class's `widths` / "
+        "`max_width` and the spec's have drifted apart."
+    )
+
+
 def _table(rows: list[tuple]) -> str:
     header = ("width", "relative", "cosine", "bound/|ref|", "over", "excused")
     widths = [max(len(str(r[i])) for r in [header, *rows]) for i in range(len(header))]
@@ -207,18 +231,78 @@ def _table(rows: list[tuple]) -> str:
 
 
 class DecodeNumerics:
-    """The T2 suite. Subclass it and override `spec`.
+    """The T2 suite. Subclass it, declare `package` / `widths` / `max_width`,
+    and override `spec`.
 
     Each width is built with `seed=width`: one draw per width, not a
     search. A bound that only holds for some inputs is a wrong bound, so
     what establishes these bounds bite is the mutation suite in
-    `test_specialized_decode_numerics.py`, not a larger sample here."""
+    `test_specialized_decode_numerics.py`, not a larger sample here.
+
+    The sweep is collected rather than looped, so every width is its own test
+    id. That is what lets a CI step name a single width, and what lets the
+    widths of one decode be sharded across machines; a `for` loop inside the
+    tests would put the whole sweep behind one id and one result."""
+
+    package: ClassVar[str | None]
+    """The source package this adapter covers, relative to the checkout root.
+
+    `None` only for the harness's own synthetic self-test, which stands in for
+    no package. Required rather than optional so that forgetting it is an
+    error instead of an opt-out: it is what tells a static check which of the
+    specialized decodes have an adapter and which are still uncovered."""
+
+    widths: ClassVar[tuple[int, ...]]
+    """The same widths the spec declares, visible at collection time.
+
+    The spec cannot be built during collection (a multi-GPU decode has no
+    device yet), so the sweep is declared on the class and checked against the
+    spec once it exists, rather than being read off the spec."""
+
+    max_width: ClassVar[int]
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        for name in ("package", "widths", "max_width"):
+            if name not in vars(cls):
+                raise TypeError(
+                    f"{cls.__name__} must set `{name}`. A subclass that silently "
+                    "inherited these would be collected under another decode's "
+                    "widths and counted as covering another decode's package."
+                )
+        if cls.package is not None and not (REPO_ROOT / cls.package).is_dir():
+            raise ValueError(
+                f"{cls.__name__}.package is not a directory in this checkout: "
+                f"{cls.package}"
+            )
+        # Fails here rather than at the first parametrized test, where an empty
+        # sweep reads as "collected nothing" instead of as a bad declaration.
+        sweep_widths(cls.widths, cls.max_width)
+
+    def pytest_generate_tests(self, metafunc: pytest.Metafunc) -> None:
+        """One test id a width, from the class's own declarations."""
+        if "width" in metafunc.fixturenames:
+            cls = metafunc.cls
+            metafunc.parametrize("width", sweep_widths(cls.widths, cls.max_width))
 
     @pytest.fixture
     def spec(self) -> DecodeSpec:
         raise NotImplementedError("override the `spec` fixture with a DecodeSpec")
 
-    def test_the_decode_lands_within_its_declared_bound(self, spec: DecodeSpec):
+    def check_one(self, name: str, spec: DecodeSpec, width: int) -> None:
+        """Run one check of this suite, by name, against an already-built spec.
+
+        The entry point for a decode that needs more than one GPU: `spec` holds
+        a live kernel bound to a rank, so it can only be built inside a worker,
+        which is past the point where a fixture could supply it. Such a
+        subclass overrides the tests below with ones that start its workers and
+        call this from inside each. The suite holds no state, so this is the
+        same code path the collected tests take, not a second one."""
+        getattr(self, name)(spec, width)
+
+    def test_the_decode_lands_within_its_declared_bound(
+        self, spec: DecodeSpec, width: int
+    ):
         """Every output element is within the error its own declared
         arithmetic can produce, at every width the kernel merges to.
 
@@ -226,57 +310,60 @@ class DecodeNumerics:
         on which it is itself further from the reference: it is a second
         implementation, so it can never fail the kernel. That excusal is
         capped by `max_excused` and reported either way."""
-        rows: list[tuple] = []
+        _assert_declares_width(spec, width)
         failures: list[str] = []
-        for width in sweep_widths(spec.widths, spec.max_width):
-            inputs = spec.build(width, seed=width)
-            declared = spec.declare(inputs)
-            result = spec.run(inputs).double()
-            assert result.shape == declared.value.shape, (
-                f"width {width}: the kernel returned {tuple(result.shape)} "
-                f"where the declaration says {tuple(declared.value.shape)}. "
-                "Every comparison below broadcasts, so a missing or extra "
-                "dimension would be compared against without complaint."
+        inputs = spec.build(width, seed=width)
+        declared = spec.declare(inputs)
+        result = spec.run(inputs).double()
+        assert result.shape == declared.value.shape, (
+            f"width {width}: the kernel returned {tuple(result.shape)} "
+            f"where the declaration says {tuple(declared.value.shape)}. "
+            "Every comparison below broadcasts, so a missing or extra "
+            "dimension would be compared against without complaint."
+        )
+        _assert_finite(result, "the kernel's output", width)
+        _assert_finite(declared.value, "the declared reference", width)
+        _assert_finite(declared.error, "the declared bound", width)
+        gap = (result - declared.value).abs()
+        over = gap > declared.error
+        advisory = spec.vllm(inputs)
+        excused = torch.zeros_like(over)
+        if advisory is not None:
+            excused = over & (gap <= (advisory.double() - declared.value).abs())
+            over = over & ~excused
+        excused_fraction = excused.double().mean().item()
+        print(
+            "\n"
+            + _table(
+                [
+                    (
+                        width,
+                        f"{relative_error(result, declared.value):.3e}",
+                        f"{cosine(result, declared.value):.6f}",
+                        f"{(declared.error.norm() / declared.value.norm()).item():.3e}",
+                        int(over.sum()),
+                        f"{int(excused.sum())} ({excused_fraction:.3%})",
+                    )
+                ]
             )
-            _assert_finite(result, "the kernel's output", width)
-            _assert_finite(declared.value, "the declared reference", width)
-            _assert_finite(declared.error, "the declared bound", width)
-            gap = (result - declared.value).abs()
-            over = gap > declared.error
-            advisory = spec.vllm(inputs)
-            excused = torch.zeros_like(over)
-            if advisory is not None:
-                excused = over & (gap <= (advisory.double() - declared.value).abs())
-                over = over & ~excused
-            excused_fraction = excused.double().mean().item()
-            rows.append(
-                (
-                    width,
-                    f"{relative_error(result, declared.value):.3e}",
-                    f"{cosine(result, declared.value):.6f}",
-                    f"{(declared.error.norm() / declared.value.norm()).item():.3e}",
-                    int(over.sum()),
-                    f"{int(excused.sum())} ({excused_fraction:.3%})",
-                )
+        )
+        if over.any():
+            worst = (gap[over] / declared.error[over].clamp(min=R.FLT_MIN)).max()
+            failures.append(
+                f"width {width}: {int(over.sum())} of {over.numel()} elements "
+                f"outside the declared bound, worst {worst.item():.2f}x it"
             )
-            if over.any():
-                worst = (gap[over] / declared.error[over].clamp(min=R.FLT_MIN)).max()
-                failures.append(
-                    f"width {width}: {int(over.sum())} of {over.numel()} elements "
-                    f"outside the declared bound, worst {worst.item():.2f}x it"
-                )
-            if excused_fraction > spec.max_excused:
-                failures.append(
-                    f"width {width}: {excused_fraction:.3%} of elements were "
-                    f"excused because vLLM's own path is further off, over the "
-                    f"declared {spec.max_excused:.3%}. The bound is too tight "
-                    "for the kernel, or vLLM's path is the one that drifted."
-                )
-        print("\n" + _table(rows))
+        if excused_fraction > spec.max_excused:
+            failures.append(
+                f"width {width}: {excused_fraction:.3%} of elements were "
+                f"excused because vLLM's own path is further off, over the "
+                f"declared {spec.max_excused:.3%}. The bound is too tight "
+                "for the kernel, or vLLM's path is the one that drifted."
+            )
         assert not failures, "\n".join(failures)
 
     def test_the_declared_bound_can_tell_the_answer_from_a_wrong_one(
-        self, spec: DecodeSpec
+        self, spec: DecodeSpec, width: int
     ):
         """A bound wide enough to admit the all-zero output has decided
         nothing.
@@ -285,50 +372,52 @@ class DecodeNumerics:
         reduction fails: at K=5120 such a bound is 2.85 relative, where the
         all-zero output is 1. Asserted in norm, with no constant to tune:
         `||bound||` against `||reference||`."""
-        for width in sweep_widths(spec.widths, spec.max_width):
-            declared = spec.declare(spec.build(width, seed=width))
-            bound = declared.error.norm().item()
-            magnitude = declared.value.norm().item()
-            assert bound < magnitude, (
-                f"width {width}: the declared bound ({bound:.3e}) admits the "
-                f"all-zero output ({magnitude:.3e}), so it rejects nothing. "
-                "Emulate the kernel's rounding into the reference, or declare "
-                "the reduction depth the kernel actually has."
-            )
+        _assert_declares_width(spec, width)
+        declared = spec.declare(spec.build(width, seed=width))
+        bound = declared.error.norm().item()
+        magnitude = declared.value.norm().item()
+        assert bound < magnitude, (
+            f"width {width}: the declared bound ({bound:.3e}) admits the "
+            f"all-zero output ({magnitude:.3e}), so it rejects nothing. "
+            "Emulate the kernel's rounding into the reference, or declare "
+            "the reduction depth the kernel actually has."
+        )
 
-    def test_the_routing_matches_the_reference_exactly(self, spec: DecodeSpec):
+    def test_the_routing_matches_the_reference_exactly(
+        self, spec: DecodeSpec, width: int
+    ):
         """Which experts ran is a discrete choice, so it is compared by
         equality, not by tolerance.
 
         A row is excused only where the declared score bounds leave the
         selected and unselected sets overlapping, and the excused fraction
         is asserted against the spec's own `max_undetermined`."""
-        for width in sweep_widths(spec.widths, spec.max_width):
-            inputs = spec.build(width, seed=width)
-            routing = spec.route(inputs)
-            if routing is None:
-                pytest.skip("this decode has no router")
-            undetermined = routing.undetermined()
-            fraction = undetermined.double().mean().item()
-            print(
-                f"width {width}: {int(undetermined.sum())} of "
-                f"{undetermined.numel()} rows undetermined ({fraction:.3%})"
-            )
-            assert fraction <= spec.max_undetermined, (
-                f"width {width}: {fraction:.3%} of rows have a top-k boundary "
-                f"inside their score bound, over the declared "
-                f"{spec.max_undetermined:.3%}. Either the scores are noisier "
-                "than the spec claims or the declaration overstates them."
-            )
-            chosen = routing.chosen.sort(dim=-1).values
-            differs = (chosen != routing.reference_choice()).any(dim=-1)
-            unexplained = differs & ~undetermined
-            assert not unexplained.any(), (
-                f"width {width}: {int(unexplained.sum())} rows chose different "
-                "experts than the reference with the two candidates further "
-                "apart than the declared bound, so the difference is not "
-                f"roundoff. Rows: {unexplained.nonzero().flatten().tolist()[:8]}"
-            )
+        _assert_declares_width(spec, width)
+        inputs = spec.build(width, seed=width)
+        routing = spec.route(inputs)
+        if routing is None:
+            pytest.skip("this decode has no router")
+        undetermined = routing.undetermined()
+        fraction = undetermined.double().mean().item()
+        print(
+            f"width {width}: {int(undetermined.sum())} of "
+            f"{undetermined.numel()} rows undetermined ({fraction:.3%})"
+        )
+        assert fraction <= spec.max_undetermined, (
+            f"width {width}: {fraction:.3%} of rows have a top-k boundary "
+            f"inside their score bound, over the declared "
+            f"{spec.max_undetermined:.3%}. Either the scores are noisier "
+            "than the spec claims or the declaration overstates them."
+        )
+        chosen = routing.chosen.sort(dim=-1).values
+        differs = (chosen != routing.reference_choice()).any(dim=-1)
+        unexplained = differs & ~undetermined
+        assert not unexplained.any(), (
+            f"width {width}: {int(unexplained.sum())} rows chose different "
+            "experts than the reference with the two candidates further "
+            "apart than the declared bound, so the difference is not "
+            f"roundoff. Rows: {unexplained.nonzero().flatten().tolist()[:8]}"
+        )
 
     def test_a_width_past_the_maximum_is_refused(self, spec: DecodeSpec):
         """The kernel must say it cannot take more tokens than it merges to,
