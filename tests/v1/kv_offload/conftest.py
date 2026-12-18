@@ -46,9 +46,11 @@ def make_offloading_config(
     data_parallel_size: int = 1,
     data_parallel_rank_local: int | None = None,
     is_parallelism_agnostic: bool = False,
+    per_rank_engine: bool = False,
     replicated_layout: bool = False,
     canonical_layout: bool = False,
     extra_config: dict[str, Any] | None = None,
+    default_num_blocks: int | None = None,
 ) -> OffloadingConfig:
     normalized_extra_config = dict(extra_config or {})
     if spec_name is not None:
@@ -86,7 +88,10 @@ def make_offloading_config(
             data_parallel_size=data_parallel_size,
             data_parallel_rank_local=data_parallel_rank_local,
             is_parallelism_agnostic=is_parallelism_agnostic,
+            per_rank_engine=per_rank_engine,
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        kv_cache_layout="LBNHC",
+        default_num_blocks=default_num_blocks,
     )
