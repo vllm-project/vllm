@@ -51,10 +51,10 @@ TORCH_PATCH=${TORCH_PATCH:-0}
 VISION_MINOR=$((TORCH_MINOR + 15))
 TORCHVISION_VERSION="0.${VISION_MINOR}.${TORCH_PATCH}"
 
-# 2. Calculate torchaudio (minor - 2 for >= 2.13, otherwise same as torch)
-if [ "${TORCH_MAJOR}" -eq 2 ] && [ "${TORCH_MINOR}" -ge 13 ]; then
-    AUDIO_MINOR=$((TORCH_MINOR - 2))
-    TORCHAUDIO_VERSION="${TORCH_MAJOR}.${AUDIO_MINOR}.${TORCH_PATCH}"
+# 2. Calculate torchaudio (same as torch up to 2.11; torchaudio 2.11.0 also
+#    supports later torch releases)
+if [ "${TORCH_MAJOR}" -eq 2 ] && [ "${TORCH_MINOR}" -ge 12 ]; then
+    TORCHAUDIO_VERSION="2.11.0"
 else
     TORCHAUDIO_VERSION="${TORCH_VERSION}"
 fi
@@ -114,7 +114,7 @@ microdnf install -y \
     git jq gcc-toolset-14 gcc-toolset-14-libatomic-devel \
     automake libtool clang-devel \
     harfbuzz-devel kmod lcms2-devel libimagequant-devel libjpeg-turbo-devel \
-    llvm15-devel libraqm-devel libtiff-devel libwebp-devel libxcb-devel \
+    libraqm-devel libtiff-devel libwebp-devel libxcb-devel \
     ninja-build openjpeg2-devel pkgconfig \
     tcl-devel tk-devel xsimd-devel zeromq-devel zlib-devel patchelf file \
     openblas openblas-devel protobuf numactl numactl-devel openmpi openmpi-devel
@@ -159,8 +159,6 @@ source /root/.cargo/env
 
 source /opt/rh/gcc-toolset-14/enable
 
-export PATH=/usr/lib64/llvm15/bin:$PATH
-export LLVM_CONFIG=/usr/lib64/llvm15/bin/llvm-config
 export CMAKE_ARGS="-DPython3_EXECUTABLE=python"
 
 export MAX_JOBS=${MAX_JOBS:-$(nproc)}
@@ -445,6 +443,10 @@ else
     cd "${REPO_ROOT}"
 fi
 
+########################################
+# Numba
+########################################
+
 NUMBA_REQUIREMENT=$(grep -E '^numba[[:space:]]*(==|>=|<=|~=)' \
     requirements/cpu.txt |
     sed -E 's/^numba[[:space:]]*//' |
@@ -454,7 +456,53 @@ NUMBA_REQUIREMENT=$(grep -E '^numba[[:space:]]*(==|>=|<=|~=)' \
     head -n1)
 
 echo "Numba requirement: ${NUMBA_REQUIREMENT}"
-try_install_from_devpi "numba${NUMBA_REQUIREMENT}"
+NUMBA_VERSION=${NUMBA_REQUIREMENT#==}
+# The llvmlite release numba ${NUMBA_VERSION} needs, and the LLVM it is built
+# against when DevPI has no wheels. Keep in sync with docker/Dockerfile.s390x.
+LLVMLITE_VERSION=${LLVMLITE_VERSION:-0.50.0}
+LLVM_VERSION=${LLVM_VERSION:-22.1.8}
+
+if is_available_on_devpi "numba" "${NUMBA_VERSION}" &&
+    is_available_on_devpi "llvmlite" "${LLVMLITE_VERSION}"; then
+    try_install_from_devpi "numba${NUMBA_REQUIREMENT}"
+else
+    echo "Numba/llvmlite wheels not available on DevPI. Building LLVM ${LLVM_VERSION}, llvmlite==${LLVMLITE_VERSION} and numba==${NUMBA_VERSION} from source."
+    microdnf install -y tar xz
+
+    TEMP_BUILD_DIR=$(mktemp -d)
+    # Subshell: keep CMAKE_PREFIX_PATH and the working directory local to this
+    # build.
+    (
+        cd "${TEMP_BUILD_DIR}"
+        curl -sSfLO "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/llvm-project-${LLVM_VERSION}.src.tar.xz"
+        tar -xf "llvm-project-${LLVM_VERSION}.src.tar.xz"
+        cmake -G Ninja -S "llvm-project-${LLVM_VERSION}.src/llvm" -B llvm-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${TEMP_BUILD_DIR}/llvm" \
+            -DLLVM_TARGETS_TO_BUILD="PowerPC" \
+            -DLLVM_ENABLE_RTTI=ON \
+            -DLLVM_BUILD_TOOLS=OFF \
+            -DLLVM_BUILD_UTILS=ON \
+            -DLLVM_BUILD_EXAMPLES=OFF \
+            -DLLVM_BUILD_TESTS=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF
+        ninja -C llvm-build -j "${MAX_JOBS}" install
+
+        git clone --recursive https://github.com/numba/llvmlite.git -b "v${LLVMLITE_VERSION}"
+        git clone --recursive https://github.com/numba/numba.git -b "${NUMBA_VERSION}"
+
+        export CMAKE_PREFIX_PATH="${TEMP_BUILD_DIR}/llvm"
+        uv build --wheel --out-dir "${WHEEL_DIR}" --no-build-isolation llvmlite
+        uv build --wheel --out-dir "${WHEEL_DIR}" --no-build-isolation numba
+    )
+
+    uv pip install \
+        "${WHEEL_DIR}"/llvmlite-"${LLVMLITE_VERSION}"-*.whl \
+        "${WHEEL_DIR}"/numba-"${NUMBA_VERSION}"-*.whl
+    rm -rf "${TEMP_BUILD_DIR}"
+fi
 
 ########################################
 # install built wheels
