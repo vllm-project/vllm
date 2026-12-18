@@ -21,7 +21,7 @@ steps:
   _raw_old_commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTHONFAULTHANDLER=1
-  - pytest -v -s tests/model_executor/model_loader/test_direct_reload.py tests/model_executor/model_loader/test_load_plan.py tests/model_executor/model_loader/test_expert_substitution.py
+  - pytest -v -s tests/model_executor/model_loader/test_direct_reload.py tests/model_executor/model_loader/test_load_plan.py tests/model_executor/model_loader/test_expert_substitution.py tests/model_executor/model_loader/test_weight_checksum.py
   - pytest -v -s tests/model_executor/model_loader/test_reload_refit.py -m "not distributed and not slow_test" --timeout=900 --timeout-method=thread
   source_file_dependencies:
   - vllm/config/
@@ -45,12 +45,13 @@ steps:
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/model_executor/model_loader/test_expert_substitution.py
   - tests/model_executor/model_loader/test_reload_refit.py
+  - tests/model_executor/model_loader/test_weight_checksum.py
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
     export PYTHONFAULTHANDLER=1 || true &&
-    pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_direct_reload.py tests/model_executor/model_loader/test_load_plan.py tests/model_executor/model_loader/test_expert_substitution.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_direct_reload.py tests/model_executor/model_loader/test_load_plan.py tests/model_executor/model_loader/test_expert_substitution.py tests/model_executor/model_loader/test_weight_checksum.py || true &&
     pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_reload_refit.py -m not distributed and not slow_test --timeout=900 --timeout-method=thread || true'
 - label: ':nvidia: (B200) [Nightly] Weight Reload Refit Extra Cases'
   key: weight-reload-refit-nightly
