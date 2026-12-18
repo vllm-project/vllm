@@ -1149,6 +1149,8 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                 and self.head_size == 128
                 and flydsl_gqa_ok
                 and kv_cache.shape[1] in (16, 32)
+                # FlyDSL assumes dense pages; padded ones take SoA Triton.
+                and kv_cache.is_contiguous()
                 and self.sinks is None
                 and not (self.sliding_window and self.sliding_window > 0)
             )
