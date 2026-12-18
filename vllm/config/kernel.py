@@ -640,7 +640,7 @@ class KernelConfig:
     - "conch": Use Conch mixed-precision kernels
     - "emulation": Use slow dequant-to-BF16 emulation (for testing only)
     - "xpu": Use XPU kernels
-    - "xpu_woq": Use XPU kernels for weight-only quantization (e.g. W8A16)
+    - "xpu_woq": Use XPU kernels for weight-only quantization (e.g. FP8 and MXFP4 W4A16)
     """
 
     linear_backend_per_quant: dict[str, LinearBackend] | None = Field(
