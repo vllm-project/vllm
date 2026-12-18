@@ -13,11 +13,10 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-import psutil
 import pytest
 import requests
 
-from tests.utils import RemoteOpenAIServer, multi_gpu_test
+from tests.utils import RemoteOpenAIServer, find_server_process, multi_gpu_test
 from vllm.utils.import_utils import has_nixl_ep
 from vllm.utils.network_utils import get_open_port
 
@@ -301,19 +300,6 @@ def _arm_ft_injection(servers) -> None:
             timeout=10,
         )
         assert resp.status_code == 200, resp.text
-
-
-def _kill_server_process(server, process_name: str) -> None:
-    """SIGKILL one named child process, leaving the API server alive."""
-    processes = []
-    for p in psutil.Process(server.proc.pid).children(recursive=True):
-        # Skip descendants that already exited: cmdline() raises ZombieProcess
-        # if unreaped, NoSuchProcess if reaped. A dead target still fails below.
-        with contextlib.suppress(psutil.ZombieProcess, psutil.NoSuchProcess):
-            if process_name in " ".join(p.cmdline()):
-                processes.append(p)
-    assert len(processes) == 1, f"expected 1 {process_name} proc, found: {processes}"
-    processes[0].kill()
 
 
 def _wait_for_engines(
@@ -679,8 +665,8 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive, reba
                 )
                 for response in responses:
                     response.raise_for_status()
-            _kill_server_process(victim, "DPCoordinator")
-        _kill_server_process(victim, "Worker")
+            find_server_process(victim, "DPCoordinator").kill()
+        find_server_process(victim, "Worker").kill()
         if proactive:
             dead = _wait_for_engines(
                 [victim], match_key="status", match_values={"dead"}

@@ -348,6 +348,14 @@ impl ChatMessage {
         }
     }
 
+    /// Whether this message only declares tools: a developer message with
+    /// tools and no content. A renderer that lists its tools up front writes no
+    /// turn for it.
+    pub fn only_declares_tools(&self) -> bool {
+        matches!(self, Self::Developer { content, .. } if content.is_empty())
+            && self.declared_tools().is_some()
+    }
+
     /// Construct one chat message with user role.
     pub fn user(content: impl Into<ChatContent>) -> Self {
         Self::User {
@@ -823,6 +831,11 @@ pub struct ChatRequest {
     /// and [`CollectedAssistantMessage::prompt_text`](crate::CollectedAssistantMessage::prompt_text).
     #[serde(default)]
     pub return_prompt_text: bool,
+    /// Whether text and reasoning deltas carry the sampled logprobs of the
+    /// tokens whose text they first show. The rows are copies: each update's
+    /// `LogprobsDelta` still carries all of them.
+    #[serde(default)]
+    pub attach_logprobs_to_blocks: bool,
 }
 
 impl ChatRequest {
@@ -845,6 +858,7 @@ impl ChatRequest {
             session_id: None,
             lora_request: None,
             return_prompt_text: false,
+            attach_logprobs_to_blocks: false,
         }
     }
 

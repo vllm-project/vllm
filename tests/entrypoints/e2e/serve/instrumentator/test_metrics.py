@@ -186,6 +186,19 @@ async def test_metrics_counts(
 
         assert found_metric, f"Did not find {metric_family} in prom endpoint"
 
+    # Recorded without --cudagraph-metrics; --enforce-eager runs every step eagerly.
+    cudagraph_steps = {
+        (sample.labels["runtime_mode"], sample.labels["batch"]): sample.value
+        for family in text_string_to_metric_families(response.text)
+        if family.name == "vllm:cudagraph_step_tokens"
+        for sample in family.samples
+        if sample.name.endswith("_count") and sample.value
+    }
+    assert cudagraph_steps == {
+        ("NONE", "prefill"): num_requests,
+        ("NONE", "decode"): num_requests * (max_tokens - 1),
+    }
+
 
 EXPECTED_METRICS_V1 = [
     "vllm:num_requests_running",
@@ -199,6 +212,10 @@ EXPECTED_METRICS_V1 = [
     "vllm:prompt_tokens_total",
     "vllm:generation_tokens_total",
     "vllm:iteration_tokens_total",
+    "vllm:cudagraph_step_tokens_sum",
+    "vllm:cudagraph_step_tokens_bucket",
+    "vllm:cudagraph_step_tokens_count",
+    "vllm:cudagraph_padding_tokens_total",
     "vllm:cache_config_info",
     "vllm:request_success_total",
     "vllm:request_prompt_tokens_sum",

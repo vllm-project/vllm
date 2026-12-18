@@ -411,11 +411,13 @@ class VideoProcessorItems(ProcessorBatchItems[HfVideoItem | None]):
 
     def get_item_for_hash(self, index: int) -> Any:
         item = self.data[index]
-        if isinstance(item, MediaWithBytes) and isinstance(self.metadata, list):
-            metadata = self.metadata[index]
-            if metadata is not None:
-                return item, metadata
-        return item
+        # Metadata that the parser keeps on the side (e.g. `fps` and
+        # `frames_indices`) changes what the model sees, so it belongs in the
+        # cache key for every item form, not only for wrapped bytes.
+        if isinstance(item, tuple) or not isinstance(self.metadata, list):
+            return item
+        metadata = self.metadata[index]
+        return item if metadata is None else (item, metadata)
 
     def get_num_frames(self, item_idx: int) -> int:
         video = self.get(item_idx)

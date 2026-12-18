@@ -396,6 +396,23 @@ class KVCacheCoordinator(ABC):
             manager.reset_prefix_cache()
         return True
 
+    def evict_uncomputed_blocks(
+        self, request_id: str, num_computed_tokens: int
+    ) -> None:
+        """Evict cached blocks whose hashed prefix extends past
+        `num_computed_tokens` (e.g. a request scheduled and then preempted in
+        the same step before execution)."""
+        for manager in self.single_type_managers:
+            pool = manager.block_pool
+            pool.evict_blocks(
+                {
+                    block.block_id
+                    for block in manager.req_to_blocks.get(request_id, ())
+                    if pool.is_block_unmaterialized(block)
+                    and (block.block_hash_num_tokens or 0) > num_computed_tokens
+                }
+            )
+
     def free(self, request: Request) -> None:
         """Free the blocks for the request.
 
