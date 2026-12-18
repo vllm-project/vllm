@@ -593,8 +593,7 @@ class SiglipAttention(nn.Module):
         if self.tp_size > 1:
             qkv = all_gather_interleave(qkv, self.qkv_proj.hidden_size, self.tp_size)
 
-        width = qkv.size(-1) // 3
-        q, k, v = qkv.split([width, width, width], dim=-1)
+        q, k, v = qkv.split([qkv.size(-1) // 3] * 3, dim=-1)
 
         if self.tp_size > 1:
             splitter = partial(
@@ -620,7 +619,7 @@ class SiglipAttention(nn.Module):
         # (batch, seq, hidden) and uses size(1) as num_tokens. Feeding
         # (s, b, d) would allocate a 1-token LoRA buffer when b==1.
         qkv, _ = self.qkv_proj(hidden_states)
-
+        head_dim = self.hidden_size_per_attention_head
         if (
             rope_positions is not None
             and rope_cos_sin is not None
@@ -628,26 +627,15 @@ class SiglipAttention(nn.Module):
             and qkv.device == rope_cos_sin.device
             and qkv.dtype in (torch.bfloat16, torch.float16, torch.float32)
         ):
-            # Rotate the split views before reshaping into heads so that
-            # FixFunctionalizationPass can remove redundant Q/K copies.
+            # Rotate before the head view so FixFunctionalizationPass elides Q/K copies.
             q, k, v = self.split_qkv(qkv.squeeze(0))
-            ops.rotary_embedding(
-                rope_positions,
-                q,
-                k,
-                self.hidden_size_per_attention_head,
-                rope_cos_sin,
-                True,
-            )
+            ops.rotary_embedding(rope_positions, q, k, head_dim, rope_cos_sin, True)
             rotary_pos_emb = None
         else:
             q, k, v = self.split_qkv(qkv)
 
-        shape = (
-            *hidden_states.shape[:2],
-            self.num_attention_heads_per_partition,
-            self.hidden_size_per_attention_head,
-        )
+        heads = self.num_attention_heads_per_partition
+        shape = (*hidden_states.shape[:2], heads, head_dim)
         q, k, v = (t.view(shape) for t in (q, k, v))
         if rotary_pos_emb is not None:
             qk_concat = torch.cat([q, k], dim=0)
@@ -851,11 +839,9 @@ class SiglipEncoder(nn.Module):
             and inputs_embeds.size(0) == 1
             and 0 < inputs_embeds.size(1) == rotary_pos_emb.size(0)
         ):
-            # Reuse one per-token table across layers. Match ApplyRotaryEmb's
-            # FP32 promotion *after* evaluating the trig functions.
-            rope_cos_sin = torch.cat(
-                (rotary_pos_emb.cos(), rotary_pos_emb.sin()), dim=-1
-            ).float()
+            # Match ApplyRotaryEmb: promote to FP32 after evaluating cos/sin.
+            cos, sin = rotary_pos_emb.cos(), rotary_pos_emb.sin()
+            rope_cos_sin = torch.cat((cos, sin), -1).float()
             rope_positions = torch.arange(rotary_pos_emb.size(0), device=device)
 
         if cu_seqlens is None:
