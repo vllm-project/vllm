@@ -77,10 +77,7 @@ class GroupOffloadConfig(NamedTuple):
             window = max(
                 window,
                 cdiv(
-                    config.params.sliding_window
-                    - 1
-                    + config.params.extra_retained_tokens
-                    + right_padding,
+                    self.manager_cls.sliding_window_reach(config) + right_padding,
                     self.tokens_per_chunk,
                 ),
             )

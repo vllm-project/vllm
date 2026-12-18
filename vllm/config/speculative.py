@@ -131,6 +131,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "draft_temperature_scale",
     "dspark_draft_topk",
     "use_confidence_head",
+    "draft_early_exit",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
@@ -646,6 +647,14 @@ class SpeculativeConfig:
     Mamba layers then reserve no per-draft state blocks. Keep the configured
     drafter and its KV cache layout for transfer to the decode instance."""
 
+    draft_early_exit: bool | None = None
+    """Whether an autoregressive drafter (EAGLE, MTP) stops drafting early within
+    a step once the next draft position is expected to add fewer accepted tokens
+    than it costs, both priced by adaptive verification's cost model. The draft
+    steps run in a CUDA graph WHILE node, so stopping needs no host
+    synchronization. Requires enable_adaptive_verification and FULL CUDA graphs
+    for draft decodes."""
+
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
     to only store the drafter's context K/V, which the decode instance reads:
@@ -783,6 +792,7 @@ class SpeculativeConfig:
             "synthetic_acceptance_rates",
             "synthetic_acceptance_length",
             "enable_adaptive_verification",
+            "draft_early_exit",
             "draft_sample_method",
             "draft_temperature_scale",
             "dspark_draft_topk",
@@ -1609,6 +1619,36 @@ class SpeculativeConfig:
                 "the draft logits, which use_local_argmax_reduction never "
                 "materializes. Disable one of them."
             )
+
+        if self.draft_early_exit:
+            if not self.enable_adaptive_verification:
+                raise ValueError(
+                    "draft_early_exit needs enable_adaptive_verification, whose "
+                    "cost model and acceptance estimates decide when to stop."
+                )
+            if (self.num_speculative_tokens or 0) < 2:
+                raise ValueError("draft_early_exit needs num_speculative_tokens >= 2.")
+            if self.uses_dynamic_speculative_decoding():
+                raise ValueError(
+                    "draft_early_exit is not supported with "
+                    "num_speculative_tokens_per_batch_size."
+                )
+            parallel_config = self.target_parallel_config
+            if parallel_config is not None and parallel_config.data_parallel_size > 1:
+                raise ValueError(
+                    "draft_early_exit is not supported with data parallelism: "
+                    "draft forwards can hold collectives across DP ranks (e.g. "
+                    "expert parallel MoE), so every rank must run the same draft "
+                    "steps."
+                )
+            if (
+                parallel_config is not None
+                and parallel_config.prefill_context_parallel_size > 1
+            ):
+                raise ValueError(
+                    "draft_early_exit is not supported with prefill context "
+                    "parallelism."
+                )
 
         return self
 

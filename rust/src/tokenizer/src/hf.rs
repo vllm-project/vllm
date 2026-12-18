@@ -14,7 +14,8 @@ use tracing::{info, warn};
 
 use crate::byte_level_decode::{ByteLevelTable, byte_level_token_bytes, decode_byte_level};
 use crate::hf::added_tokens::load_tokenizer_json_with_extra_tokens;
-use crate::{AddedTokens, Result, Tokenizer};
+use crate::incremental::{ByteDecodeStream, DecodeStream};
+use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer};
 
 mod added_tokens;
 
@@ -332,6 +333,28 @@ impl Tokenizer for HuggingFaceTokenizer {
 
     fn is_special_id(&self, token_id: u32) -> bool {
         self.special_token_ids.binary_search(&token_id).is_ok()
+    }
+
+    fn create_decode_stream(
+        &self,
+        prompt_token_ids: &[u32],
+        skip_special_tokens: bool,
+        min_bytes_to_buffer: usize,
+    ) -> Box<dyn IncrementalDecoder + '_> {
+        match self.backend {
+            Backend::FastokensByteLevel { .. } => Box::new(ByteDecodeStream::new(
+                self,
+                prompt_token_ids,
+                skip_special_tokens,
+                min_bytes_to_buffer,
+            )),
+            Backend::Hf { .. } | Backend::Fastokens(_) => Box::new(DecodeStream::new(
+                self,
+                prompt_token_ids,
+                skip_special_tokens,
+                min_bytes_to_buffer,
+            )),
+        }
     }
 }
 

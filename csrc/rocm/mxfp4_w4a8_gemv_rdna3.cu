@@ -12,17 +12,22 @@
 //   b_scale  [N, K/32]  uint8 E8M0
 //   out      [M, N]     same dtype as a
 
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/macros.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
+#include <optional>
 #include <string>
 
 #include "core/cuda_compat.h"
+#include "torch_utils.h"
 
 #if defined(__GFX11__)
   #define __HIP__MXFP4_W4A8_GFX11__
@@ -160,7 +165,7 @@ __global__ void mxfp4_w4a8_gemv_rdna3_kernel(const int*, const float*,
 
 bool mxfp4_w4a8_on_gfx11() {
   static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const auto* dprops = get_device_prop();
     const std::string arch = dprops->gcnArchName;
     return arch.rfind("gfx11", 0) == 0;
   }();
@@ -168,27 +173,31 @@ bool mxfp4_w4a8_on_gfx11() {
 }
 
 template <typename T>
-void launch(const at::Tensor& a, const at::Tensor& b_q,
-            const at::Tensor& b_scale, at::Tensor& out, int M, int N, int K) {
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+void launch(const torch::stable::Tensor& a, const torch::stable::Tensor& b_q,
+            const torch::stable::Tensor& b_scale, torch::stable::Tensor& out,
+            int M, int N, int K) {
+  const cudaStream_t stream = get_current_cuda_stream(a.get_device_index());
   const int groups = K / kGroup;
 
-  auto a_q = torch::empty({M, K}, a.options().dtype(torch::kInt8));
-  auto a_s = torch::empty({M, groups}, a.options().dtype(torch::kFloat32));
+  auto a_q = torch::stable::empty({M, K}, torch::headeronly::ScalarType::Char,
+                                  std::nullopt, a.device());
+  auto a_s =
+      torch::stable::empty({M, groups}, torch::headeronly::ScalarType::Float,
+                           std::nullopt, a.device());
 
   const dim3 q_block(256);
   const dim3 q_grid(M, (groups + 255) / 256);
   mxfp4_w4a8_quant_act_kernel<T><<<q_grid, q_block, 0, stream>>>(
-      reinterpret_cast<const T*>(a.data_ptr()), a_q.data_ptr<int8_t>(),
-      a_s.data_ptr<float>(), M, K);
+      reinterpret_cast<const T*>(a.const_data_ptr()),
+      a_q.mutable_data_ptr<int8_t>(), a_s.mutable_data_ptr<float>(), M, K);
 
   const dim3 block(32, kWarpsPerBlock);
   const dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock);
-  const int* a_q32 = reinterpret_cast<const int*>(a_q.data_ptr<int8_t>());
-  const float* a_s_ptr = a_s.data_ptr<float>();
-  const uint8_t* b_q_ptr = b_q.data_ptr<uint8_t>();
-  const uint8_t* b_s_ptr = b_scale.data_ptr<uint8_t>();
-  T* out_ptr = reinterpret_cast<T*>(out.data_ptr());
+  const int* a_q32 = reinterpret_cast<const int*>(a_q.const_data_ptr<int8_t>());
+  const float* a_s_ptr = a_s.const_data_ptr<float>();
+  const uint8_t* b_q_ptr = b_q.const_data_ptr<uint8_t>();
+  const uint8_t* b_s_ptr = b_scale.const_data_ptr<uint8_t>();
+  T* out_ptr = reinterpret_cast<T*>(out.mutable_data_ptr());
 
 #define MXFP4_W4A8_LAUNCH(MM)                                        \
   case MM:                                                           \
@@ -211,44 +220,51 @@ void launch(const at::Tensor& a, const at::Tensor& b_q,
 
 }  // namespace
 
-torch::Tensor mxfp4_w4a8_gemv_rdna3(const at::Tensor& a, const at::Tensor& b_q,
-                                    const at::Tensor& b_scale) {
-  TORCH_CHECK(a.is_cuda() && b_q.is_cuda() && b_scale.is_cuda(),
-              "mxfp4_w4a8_gemv_rdna3: all inputs must be on the GPU");
-  TORCH_CHECK(mxfp4_w4a8_on_gfx11(),
-              "mxfp4_w4a8_gemv_rdna3 requires an RDNA3/RDNA3.5 (gfx11) GPU");
-  TORCH_CHECK(a.scalar_type() == at::kHalf || a.scalar_type() == at::kBFloat16,
-              "mxfp4_w4a8_gemv_rdna3: a must be float16 or bfloat16");
-  TORCH_CHECK(
-      b_q.scalar_type() == at::kByte && b_scale.scalar_type() == at::kByte,
+torch::stable::Tensor mxfp4_w4a8_gemv_rdna3(
+    const torch::stable::Tensor& a, const torch::stable::Tensor& b_q,
+    const torch::stable::Tensor& b_scale) {
+  STD_TORCH_CHECK(a.is_cuda() && b_q.is_cuda() && b_scale.is_cuda(),
+                  "mxfp4_w4a8_gemv_rdna3: all inputs must be on the GPU");
+  STD_TORCH_CHECK(
+      mxfp4_w4a8_on_gfx11(),
+      "mxfp4_w4a8_gemv_rdna3 requires an RDNA3/RDNA3.5 (gfx11) GPU");
+  STD_TORCH_CHECK(
+      a.scalar_type() == torch::headeronly::ScalarType::Half ||
+          a.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+      "mxfp4_w4a8_gemv_rdna3: a must be float16 or bfloat16");
+  STD_TORCH_CHECK(
+      b_q.scalar_type() == torch::headeronly::ScalarType::Byte &&
+          b_scale.scalar_type() == torch::headeronly::ScalarType::Byte,
       "mxfp4_w4a8_gemv_rdna3: b_q and b_scale must be uint8");
-  TORCH_CHECK(a.dim() == 2 && b_q.dim() == 2 && b_scale.dim() == 2,
-              "mxfp4_w4a8_gemv_rdna3: inputs must be 2D");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(a.dim() == 2 && b_q.dim() == 2 && b_scale.dim() == 2,
+                  "mxfp4_w4a8_gemv_rdna3: inputs must be 2D");
+  STD_TORCH_CHECK(
       a.is_contiguous() && b_q.is_contiguous() && b_scale.is_contiguous(),
       "mxfp4_w4a8_gemv_rdna3: inputs must be contiguous");
 
   const int M = a.size(0);
   const int K = a.size(1);
   const int N = b_q.size(0);
-  TORCH_CHECK(M >= 1 && M <= kMaxM,
-              "mxfp4_w4a8_gemv_rdna3 supports 1 <= M <= ", kMaxM,
-              ", got M=", M);
-  TORCH_CHECK(K % kGroup == 0,
-              "mxfp4_w4a8_gemv_rdna3: K must be a multiple of 32");
-  TORCH_CHECK(b_q.size(1) * 2 == K,
-              "mxfp4_w4a8_gemv_rdna3: b_q must be [N, K/2]");
-  TORCH_CHECK(b_scale.size(0) == N && b_scale.size(1) == K / kGroup,
-              "mxfp4_w4a8_gemv_rdna3: b_scale must be [N, K/32]");
+  STD_TORCH_CHECK(M >= 1 && M <= kMaxM,
+                  "mxfp4_w4a8_gemv_rdna3 supports 1 <= M <= ", kMaxM,
+                  ", got M=", M);
+  STD_TORCH_CHECK(K % kGroup == 0,
+                  "mxfp4_w4a8_gemv_rdna3: K must be a multiple of 32");
+  STD_TORCH_CHECK(b_q.size(1) * 2 == K,
+                  "mxfp4_w4a8_gemv_rdna3: b_q must be [N, K/2]");
+  STD_TORCH_CHECK(b_scale.size(0) == N && b_scale.size(1) == K / kGroup,
+                  "mxfp4_w4a8_gemv_rdna3: b_scale must be [N, K/32]");
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
-  auto out = torch::empty({M, N}, a.options());
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      a.get_device_index());
+  auto out =
+      torch::stable::empty({M, N}, a.scalar_type(), std::nullopt, a.device());
 
-  if (a.scalar_type() == at::kHalf) {
+  if (a.scalar_type() == torch::headeronly::ScalarType::Half) {
     launch<half>(a, b_q, b_scale, out, M, N, K);
   } else {
     launch<__hip_bfloat16>(a, b_q, b_scale, out, M, N, K);
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

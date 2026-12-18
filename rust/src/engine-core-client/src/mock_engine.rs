@@ -12,6 +12,7 @@ use crate::EngineId;
 use crate::error::{Error, Result, bail_unexpected_handshake_message};
 use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::{EngineCoreReadyResponse, HandshakeInitMessage, ReadyMessage};
+use crate::protocol::task::GenerationTask;
 use crate::protocol::{decode_msgpack, encode_msgpack};
 
 /// Default model length advertised by reusable mock engine helpers.
@@ -89,6 +90,8 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         device_type: None,
         kv_connectors: Vec::new(),
         kv_cache_metrics: false,
+        supported_tasks: vec![GenerationTask::Generate.into()],
+        pooling_task: None,
     }
 }
 

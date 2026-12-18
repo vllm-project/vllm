@@ -827,7 +827,6 @@ def test_hybrid_gdn_keeps_packed_fa_and_gdn_regions_whole(
         worker = connector.connector_worker
         assert worker is not None
 
-        worker.transfer_topo = SimpleNamespace(is_kv_layout_blocks_first=False)
         regions = worker._get_transfer_regions(
             base_addrs=[0x1000, 0x2000],
             block_lens=[0x100, 0x100],

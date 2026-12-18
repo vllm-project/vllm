@@ -11,7 +11,8 @@ use serde::Deserialize;
 use thiserror_ext::AsReport as _;
 use tracing::{info, warn};
 
-use crate::{AddedTokens, Result, Tokenizer, parse_checkpoint_json};
+use crate::incremental::ByteDecodeStream;
+use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer, parse_checkpoint_json};
 
 /// Default regex pattern used when loading tiktoken from a BPE file. This is
 /// the same `cl100k_base` pattern that HuggingFace transformers uses as its
@@ -517,6 +518,20 @@ impl Tokenizer for TiktokenTokenizer {
 
     fn is_special_id(&self, token_id: u32) -> bool {
         self.metadata.is_special_id(token_id)
+    }
+
+    fn create_decode_stream(
+        &self,
+        prompt_token_ids: &[u32],
+        skip_special_tokens: bool,
+        min_bytes_to_buffer: usize,
+    ) -> Box<dyn IncrementalDecoder + '_> {
+        Box::new(ByteDecodeStream::new(
+            self,
+            prompt_token_ids,
+            skip_special_tokens,
+            min_bytes_to_buffer,
+        ))
     }
 
     fn vocab_size(&self) -> usize {
