@@ -215,6 +215,9 @@ class MooncakeEmbeddingStoreClient:
         read_buffer_bytes: int = 128 * 1024**2,
     ):
         self._lifetime_lock = threading.Lock()
+        self._put_registration_lock = threading.Lock()
+        self._put_buffers: dict[int, torch.Tensor] = {}
+        self._batch_put_header = None
         self._unsafe_owners: list[Any] = []
         self._poisoned = False
         self.store = store
@@ -300,6 +303,20 @@ class MooncakeEmbeddingStoreClient:
                 self._poison([self._put_header])
                 raise
             self._put_header = None
+        for tensor in self._put_buffers.values():
+            try:
+                self._unregister_buffer(tensor.data_ptr())
+            except BaseException:
+                self._poison(list(self._put_buffers.values()))
+                raise
+        self._put_buffers.clear()
+        if self._batch_put_header is not None:
+            try:
+                self._unregister_buffer(ctypes.addressof(self._batch_put_header))
+            except BaseException:
+                self._poison([self._batch_put_header])
+                raise
+            self._batch_put_header = None
         ret = self.store.close()
         if ret != 0:
             raise EmbeddingStoreError(
@@ -596,6 +613,77 @@ class MooncakeEmbeddingStoreClient:
                 )
                 error.native_code = result
                 raise error
+
+    def register_put_pool(self, pool: torch.Tensor) -> None:
+        """Register the entire P2P slab once with this independent Store engine."""
+        with self._put_registration_lock:
+            self._check_healthy()
+            pointer = pool.data_ptr()
+            existing = self._put_buffers.get(pointer)
+            if existing is not None:
+                if existing is not pool:
+                    raise ValueError("PUT pool address reused while registered")
+                return
+            result = self.store.register_buffer(pointer, pool.nbytes)
+            if result != 0:
+                raise EmbeddingStoreOperationError("Failed to register shared PUT pool")
+            self._put_buffers[pointer] = pool
+
+    def put_registered_tensors(
+        self, items: list[tuple[str, torch.Tensor]]
+    ) -> list[int]:
+        """Publish staged views; the single publisher owns the reusable headers."""
+        self._check_healthy()
+        if not items:
+            return []
+        # A fixed small header table bounds each native batch independently of
+        # the payload slab. Headers remain unchanged until the call completes.
+        width, capacity = _MOONCAKE_TENSOR_HEADER.size, 128
+        if self._batch_put_header is None:
+            header = ctypes.create_string_buffer(width * capacity)
+            result = self.store.register_buffer(ctypes.addressof(header), len(header))
+            if result != 0:
+                raise EmbeddingStoreOperationError("Failed to register PUT headers")
+            self._batch_put_header = header
+        header_base = ctypes.addressof(self._batch_put_header)
+        completed = []
+        for start in range(0, len(items), capacity):
+            batch = items[start : start + capacity]
+            pointers, sizes = [], []
+            for index, (_, tensor) in enumerate(batch):
+                if not tensor.is_contiguous() or not any(
+                    pool.data_ptr() <= tensor.data_ptr()
+                    and tensor.data_ptr() + tensor.nbytes
+                    <= pool.data_ptr() + pool.nbytes
+                    and tensor.device == pool.device
+                    for pool in self._put_buffers.values()
+                ):
+                    raise ValueError("PUT view is outside the registered shared pool")
+                metadata = _encode_mooncake_tensor_metadata(tensor)
+                address = header_base + index * width
+                ctypes.memmove(address, metadata, len(metadata))
+                pointers.append([address, tensor.data_ptr()])
+                sizes.append([width, tensor.nbytes])
+            try:
+                results = self.store.batch_put_from_multi_buffers(
+                    [key for key, _ in batch], pointers, sizes, self.replicate_config
+                )
+                if (
+                    not isinstance(results, list)
+                    or len(results) != len(batch)
+                    or any(
+                        type(x) is not int or (x < 0 and x not in _SAFE_PUT_REJECTIONS)
+                        for x in results
+                    )
+                ):
+                    raise EmbeddingStoreError("PUT completion is unconfirmed")
+            except BaseException as error:
+                self._poison([self._batch_put_header, *self._put_buffers.values()])
+                raise EmbeddingStoreError(
+                    "PUT completion is unconfirmed; retaining shared pool"
+                ) from error
+            completed.extend(results)
+        return completed
 
     def _unregister_buffer(self, addr: int) -> None:
         try:

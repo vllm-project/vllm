@@ -157,3 +157,20 @@ they must not be converted to ordinary misses.
 Existing configurations may keep `store_prefetch_backend: "memfd"` for
 compatibility. The former `"worker"` backend is no longer supported and is
 rejected at startup.
+
+### Shared publication staging (candidate)
+
+The producer can reuse its registered P2P staging slab for Store publication.
+Model outputs remain in the ordinary Encoder cache. A staged copy is read by
+both P2P and Store; the range is recycled only after both readers complete.
+Store registers the full slab once with its own engine and reuses a small
+registered header table. Publication remains single-threaded and batches up to
+128 objects per native call. It retains the existing pending-storage byte budget.
+
+If staging space is unavailable, an object is too large, or Store cannot register
+the slab, required P2P delivery continues through its existing fallback and Store
+can publish the original tensor. This fallback still registers transient payloads.
+Slow PUTs can retain staging ranges, so the implementation reports
+`shared_pool_objects` and `source_fallback_objects` in publication statistics.
+Uncertain I/O completion retains the slab and prevents its reuse or shutdown
+unregistration. GPU/RDMA performance of this candidate requires device validation.

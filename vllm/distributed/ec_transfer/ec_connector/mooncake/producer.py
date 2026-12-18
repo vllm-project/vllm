@@ -145,6 +145,10 @@ class ProducerPushManager:
             )
             return record, True
 
+    def needs_source(self, mm_hash: str) -> bool:
+        with self._lock:
+            return bool(self._source_waiters.get(mm_hash))
+
     def bind_source(
         self,
         mm_hash: str,
