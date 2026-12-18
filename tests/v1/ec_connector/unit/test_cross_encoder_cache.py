@@ -3,7 +3,6 @@
 
 import ctypes
 import gc
-import threading
 import weakref
 from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
@@ -238,36 +237,7 @@ def store_admission_scheduler(monkeypatch, request):
         store_prefetch=False,
         store_read_buffer_bytes=getattr(request, "param", 80),
     )
-    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
-        scheduler_prefetch,
-    )
-
-    monkeypatch.setattr(
-        scheduler_prefetch,
-        "create_mooncake_embedding_prefetch_client",
-        lambda size: store_client.MooncakeEmbeddingStoreClient(
-            MemoryStore(), read_buffer_bytes=size
-        ),
-    )
     instance = scheduler.ECMooncakeScheduler(config)
-    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.worker_prefetch import (  # noqa: E501
-        WorkerPinnedLoader,
-        notification_address,
-    )
-
-    native = MemoryStore()
-    worker_client = store_client.MooncakeEmbeddingStoreClient(
-        native,
-        read_buffer_bytes=config.ec_transfer_config.ec_connector_extra_config[
-            "store_read_buffer_bytes"
-        ],
-    )
-    instance._test_worker = WorkerPinnedLoader(
-        worker_client, KEY, min(40, worker_client._read_buffer_bytes - 1), "cpu"
-    )
-    instance._test_worker.start_notifications(
-        notification_address(instance._control_addr)
-    )
     manager = EncoderCacheManager(16, enable_events=True)
     instance.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
     instance.bind_encoder_cache_allocator(manager, 8)
@@ -275,8 +245,6 @@ def store_admission_scheduler(monkeypatch, request):
         yield instance, manager
     finally:
         instance.close()
-        instance._test_worker.shutdown()
-        worker_client.close()
 
 
 def _empty_store_step():
@@ -360,58 +328,3 @@ def test_store_loads_capacity_prefix_then_retries_deferred_picture(
     assert manager.num_freeable_slots == 8
     manager.free_encoder_input(request, 2)  # Model consumes C.
     assert manager.num_freeable_slots == 16
-
-
-def _worker_notifier_pair(size=240, quota=80, workers=4):
-    import uuid
-
-    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.worker_prefetch import (  # noqa: E501
-        PrefetchNotifier,
-        WorkerPinnedLoader,
-    )
-
-    native = MemoryStore()
-    client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=size)
-    loader = WorkerPinnedLoader(client, KEY, quota, "cpu", prefetch_workers=workers)
-    address = "ipc://@ec-prefetch-test-" + uuid.uuid4().hex
-    loader.start_notifications(address)
-    sender = PrefetchNotifier(address, timeout_s=5)
-    return loader, sender, client, native
-
-
-def _wait_worker_prefetch(loader):
-    import time
-
-    deadline = time.monotonic() + 5
-    while loader.stats()["active_reads"]:
-        assert time.monotonic() < deadline
-        time.sleep(0.001)
-
-
-def test_worker_notification_cancel_keeps_running_destination_until_get_done():
-    workers = 4
-    loader, sender, client, native = _worker_notifier_pair(80, 40, workers=workers)
-    entered, release = threading.Event(), threading.Event()
-    try:
-        client.put_tensor(make_embedding_key(KEY, "a"), torch.ones(2, 2))
-        read = native.batch_get_into
-
-        def blocked(*args):
-            entered.set()
-            assert release.wait(5)
-            return read(*args)
-
-        native.batch_get_into = blocked
-        sender.add("r", {"a": SPEC})
-        assert entered.wait(5)
-        sender.cancel("r")
-        sender.flush()
-        assert loader.stats()["retained_bytes"] == 40
-        release.set()
-        _wait_worker_prefetch(loader)
-        assert loader.stats()["retained_bytes"] == 0
-    finally:
-        release.set()
-        sender.close()
-        loader.shutdown()
-        client.close()

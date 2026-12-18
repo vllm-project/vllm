@@ -53,7 +53,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data imp
     build_embedding_namespace,
 )
 from vllm.logger import init_logger
-from vllm.utils.network_utils import get_ip, make_zmq_path
+from vllm.utils.network_utils import get_ip
 
 logger = init_logger(__name__)
 
@@ -112,10 +112,7 @@ class ECMooncakeWorker:
             if config.is_producer and config.store_prefetch
             else 0
         )
-        self._prefetch_workers = config.store_prefetch_workers
-        self._memfd_prefetch = config.store_prefetch_backend == "memfd" and bool(
-            self._prefetch_buffer_bytes
-        )
+        self._memfd_prefetch = bool(self._prefetch_buffer_bytes)
         self._output_store: MooncakeEmbeddingStoreBackend | None = None
         self._store_loader: StoreLoadWorker | None = None
         self._shared_read_buffer_bytes = 0
@@ -240,24 +237,6 @@ class ECMooncakeWorker:
 
                     self._store_loader = MemfdWorkerLoader(
                         self._output_store.store_client, namespace
-                    )
-                elif self._prefetch_buffer_bytes:
-                    from ..mooncake_store_embedding.worker_prefetch import (
-                        WorkerPinnedLoader,
-                        notification_address,
-                    )
-
-                    self._store_loader = WorkerPinnedLoader(
-                        self._output_store.store_client,
-                        namespace,
-                        self._prefetch_buffer_bytes,
-                        self._buffer_device,
-                        prefetch_workers=self._prefetch_workers,
-                    )
-                    self._store_loader.start_notifications(
-                        notification_address(
-                            make_zmq_path("tcp", self._control_host, self._control_port)
-                        )
                     )
                 else:
                     self._store_loader = StoreLoadWorker(
