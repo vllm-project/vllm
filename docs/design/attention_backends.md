@@ -7,6 +7,21 @@ attention backend registry by
 
 ## Setting the Attention Backend
 
+### TurboQuant with ALiBi
+
+On NVIDIA GPUs with FlashAttention 2 support, decoder models that use linear
+ALiBi, such as BLOOM, can use TurboQuant KV-cache compression. Select a
+TurboQuant preset with `--kv-cache-dtype` and vLLM applies the model's
+ALiBi slopes during prefill, cached-prefix continuation, and decode.
+
+```bash
+vllm serve bigscience/bloom-560m --kv-cache-dtype turboquant_k8v4
+```
+
+This combination requires full causal attention and a head dimension supported
+by both TurboQuant and FlashAttention 2. ROCm, attention sinks, sliding
+windows, and logit soft-capping are unsupported with this combination.
+
 ### Command Line
 
 There are two ways to specify the backend from the command line:
