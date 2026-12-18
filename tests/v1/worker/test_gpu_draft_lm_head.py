@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
@@ -32,7 +33,7 @@ requires_cuda = pytest.mark.skipif(
 requires_nvfp4 = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="nvfp4 needs a CUDA W4A16 kernel"
 )
-NVFP4 = pytest.param("nvfp4", marks=requires_nvfp4)
+NVFP4 = pytest.param("nvfp4_weight_only", marks=requires_nvfp4)
 # Forcing b12x only fails where b12x is a registered candidate. On ROCm,
 # torch.cuda.is_available() is also True but the registry has no b12x entry.
 requires_b12x_platform = pytest.mark.skipif(
@@ -58,6 +59,15 @@ def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
     return head.to("cuda", torch.bfloat16)
 
 
+def _copy(
+    head: ParallelLMHead, quantization: str, linear_backend: str | None = None
+) -> ParallelLMHead:
+    """`quantized_lm_head_copy` with a `quantization_config.draft_lm_head`."""
+    spec = QuantizationConfigArgs(lm_head=quantization).lm_head
+    assert spec is not None
+    return quantized_lm_head_copy(head, spec, linear_backend)
+
+
 def _tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
     return dict(module.named_parameters()) | dict(module.named_buffers())
 
@@ -65,14 +75,21 @@ def _tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
 @requires_cuda
 @pytest.mark.parametrize(
     ("quantization", "max_rel_err", "min_top1"),
-    [("fp8", 0.05, 0.9), pytest.param("nvfp4", 0.15, 0.75, marks=requires_nvfp4)],
+    [
+        ("fp8_per_channel", 0.05, 0.9),
+        pytest.param("nvfp4_weight_only", 0.15, 0.75, marks=requires_nvfp4),
+        # Mixed-precision kernels, which need the copy's weight layout.
+        ("int8_per_channel_static", 0.05, 0.9),
+        ("int8_per_group_32", 0.05, 0.9),
+        ("int4_per_group_32_asym", 0.15, 0.75),
+    ],
 )
 def test_tracks_bf16_head_through_logits_processor(
     default_vllm_config, dist_init, monkeypatch, quantization, max_rel_err, min_top1
 ):
     head = _target_head(monkeypatch)
     target_weight = head.weight.detach().clone()
-    draft_head = quantized_lm_head_copy(head, quantization)
+    draft_head = _copy(head, quantization)
 
     assert isinstance(draft_head, ParallelLMHead)
     # The source head keeps its bf16 weight, and no bf16 copy is kept around.
@@ -91,7 +108,7 @@ def test_tracks_bf16_head_through_logits_processor(
 
 
 @requires_cuda
-@pytest.mark.parametrize("quantization", ["fp8", NVFP4])
+@pytest.mark.parametrize("quantization", ["fp8_per_channel", NVFP4])
 def test_refresh_follows_target_update(
     default_vllm_config, dist_init, monkeypatch, quantization
 ):
@@ -100,7 +117,7 @@ def test_refresh_follows_target_update(
     frees the temporary copy without waiting for the cycle collector."""
     head = _target_head(monkeypatch)
     drafter = torch.nn.Module()
-    drafter.lm_head = quantized_lm_head_copy(head, quantization)
+    drafter.lm_head = _copy(head, quantization)
     ptrs = {k: t.data_ptr() for k, t in _tensors(drafter.lm_head).items()}
 
     new_weight = _target_head(monkeypatch, seed=1).weight.detach()
@@ -113,7 +130,7 @@ def test_refresh_follows_target_update(
     finally:
         gc.enable()
 
-    expected = _tensors(quantized_lm_head_copy(head, quantization))
+    expected = _tensors(_copy(head, quantization))
     for name, tensor in _tensors(drafter.lm_head).items():
         assert tensor.data_ptr() == ptrs[name]
         if name != "workspace":
@@ -134,6 +151,7 @@ def _draft_update_worker(vllm_config, drafter: torch.nn.Module, **engine) -> Wor
     worker._incomplete_weight_updates = set()
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
+    worker._staging_future = None
     worker._set_draft_weight_update_target = lambda: None  # type: ignore[method-assign]
     return worker
 
@@ -146,7 +164,7 @@ def test_draft_weight_update_refreshes_copy(
     as an embedding tied to the lm_head; the copy must follow it."""
     head = _target_head(monkeypatch)
     drafter = torch.nn.Module()
-    drafter.lm_head = quantized_lm_head_copy(head, "fp8")
+    drafter.lm_head = _copy(head, "fp8_per_channel")
     worker = _draft_update_worker(
         default_vllm_config,
         drafter,
@@ -158,13 +176,13 @@ def test_draft_weight_update_refreshes_copy(
     head.weight.data.copy_(_target_head(monkeypatch, seed=1).weight)
     worker.finish_weight_update()
 
-    expected = _tensors(quantized_lm_head_copy(head, "fp8"))
+    expected = _tensors(_copy(head, "fp8_per_channel"))
     for name, tensor in _tensors(drafter.lm_head).items():
         assert torch.equal(tensor, expected[name]), name
 
 
 @requires_cuda
-@pytest.mark.parametrize("quantization", ["fp8", NVFP4])
+@pytest.mark.parametrize("quantization", ["fp8_per_channel", NVFP4])
 def test_draft_weight_update_loads_lm_head(
     default_vllm_config, dist_init, monkeypatch, quantization
 ):
@@ -173,7 +191,7 @@ def test_draft_weight_update_loads_lm_head(
     head = _target_head(monkeypatch)
     record_metadata_for_reloading(head)
     drafter = torch.nn.Module()
-    draft_head = quantized_lm_head_copy(head, quantization)
+    draft_head = _copy(head, quantization)
     drafter.lm_head = draft_head
     ptrs = {k: t.data_ptr() for k, t in _tensors(draft_head).items()}
     new_weight = torch.randn(VOCAB, HIDDEN, device="cuda", dtype=torch.bfloat16)
@@ -195,7 +213,7 @@ def test_draft_weight_update_loads_lm_head(
 
     assert drafter.lm_head is draft_head
     assert torch.equal(head.weight[:VOCAB], new_weight)
-    expected = _tensors(quantized_lm_head_copy(head, quantization))
+    expected = _tensors(_copy(head, quantization))
     for name, tensor in _tensors(draft_head).items():
         assert tensor.data_ptr() == ptrs[name]
         if name != "workspace":
@@ -214,7 +232,7 @@ def test_layerwise_reload_of_drafter_keeps_copy(
     head = _target_head(monkeypatch)
     drafter = torch.nn.Module()
     record_metadata_for_reloading(drafter)
-    drafter.lm_head = quantized_lm_head_copy(head, "nvfp4")
+    drafter.lm_head = _copy(head, "nvfp4_weight_only")
     before = {k: t.clone() for k, t in _tensors(drafter.lm_head).items()}
 
     def fail(*args, **kwargs):
@@ -248,7 +266,7 @@ def test_forced_linear_backend_error_names_drafter_option(
         set_current_vllm_config(VllmConfig(kernel_config=_FORCED_B12X)),
         pytest.raises(ValueError, match="speculative_config.linear_backend"),
     ):
-        quantized_lm_head_copy(head, "fp8")
+        _copy(head, "fp8_per_channel")
 
 
 @requires_fp8
@@ -258,11 +276,11 @@ def test_drafter_linear_backend_selects_copy_kernel(
     """The drafter's linear_backend replaces --linear-backend for the copy, and
     a refresh re-derives the copy with the same backend."""
     head = _target_head(monkeypatch)
-    expected = _tensors(quantized_lm_head_copy(head, "fp8"))
+    expected = _tensors(_copy(head, "fp8_per_channel"))
 
     drafter = torch.nn.Module()
     with set_current_vllm_config(VllmConfig(kernel_config=_FORCED_B12X)):
-        drafter.lm_head = quantized_lm_head_copy(head, "fp8", linear_backend="auto")
+        drafter.lm_head = _copy(head, "fp8_per_channel", linear_backend="auto")
         for name, tensor in _tensors(drafter.lm_head).items():
             assert torch.equal(tensor, expected[name]), name
         refresh_quantized_lm_heads(drafter)
@@ -284,7 +302,7 @@ def test_per_quant_override_applies_to_copy(
         set_current_vllm_config(config),
         pytest.raises(ValueError, match=r"linear_backend_per_quant\['fp8_w8a8'\]"),
     ):
-        quantized_lm_head_copy(head, "fp8", linear_backend="auto")
+        _copy(head, "fp8_per_channel", linear_backend="auto")
 
 
 @requires_b12x_platform
@@ -303,7 +321,7 @@ def test_unrelated_per_quant_override_keeps_drafter_hint(
         set_current_vllm_config(config),
         pytest.raises(ValueError, match="Set speculative_config.linear_backend"),
     ):
-        quantized_lm_head_copy(head, "fp8")
+        _copy(head, "fp8_per_channel")
 
 
 @requires_nvfp4
@@ -325,5 +343,5 @@ def test_nvfp4_width_error_is_not_blamed_on_per_quant_entry(
         set_current_vllm_config(config),
         pytest.raises(ValueError, match="divisible by") as exc,
     ):
-        quantized_lm_head_copy(head, "nvfp4")
+        _copy(head, "nvfp4_weight_only")
     assert "linear_backend_per_quant" not in str(exc.value)

@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Online lm_head quantization: weight-only methods for the model's own
-lm_head, selected by a `quantization_config.targets` pattern naming it, and
-private quantized copies of an already-loaded lm_head for speculative-decoding
-drafters (`draft_lm_head_quantization`)."""
+"""Online lm_head quantization: the lm_head-only methods on the mixed-precision
+linear kernel, and quantized copies of a loaded lm_head for speculative-decoding
+drafters."""
 
 from abc import abstractmethod
 from itertools import chain
 from math import lcm
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar
 from weakref import WeakKeyDictionary
 
 import torch
 from torch.nn import Module, Parameter
 
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearKernel,
@@ -23,13 +23,7 @@ from vllm.model_executor.kernels.linear import (
     override_linear_backend,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-from vllm.model_executor.layers.quantization.online.fp8 import (
-    Fp8PtpcOnlineLinearMethod,
-    OnlineLinearBase,
-)
-from vllm.model_executor.layers.quantization.online.nvfp4 import (
-    Nvfp4WeightOnlyOnlineLinearMethod,
-)
+from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
@@ -41,6 +35,7 @@ from vllm.model_executor.parameter import (
     BasevLLMParameter,
     ChannelQuantScaleParameter,
     GroupQuantScaleParameter,
+    ModelWeightParameter,
     PackedvLLMParameter,
 )
 from vllm.model_executor.utils import (
@@ -50,6 +45,11 @@ from vllm.model_executor.utils import (
 )
 from vllm.scalar_type import ScalarType
 from vllm.utils.torch_utils import set_default_torch_dtype
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
 
 logger = init_logger(__name__)
 
@@ -61,8 +61,9 @@ def _quantized_at_load(param: Parameter, loaded_weight: torch.Tensor) -> None:
 
 
 class OnlineLMHeadMethodBase(OnlineLinearBase):
-    """Weight-only lm_head quantized at load time and run on the platform's
-    mixed-precision linear kernel (`choose_mp_linear_kernel`).
+    """Base of the lm_head-only online methods. They run on the platform's
+    mixed-precision linear kernel (`choose_mp_linear_kernel`), so they quantize
+    weights only.
 
     A subclass sets the weight format and implements `quantize`. An untied
     head loads its fp16/bf16 weight like any online linear layer and replaces
@@ -258,17 +259,15 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
         return self.kernel.apply_weights(layer, x, bias)
 
 
-_LM_HEAD_METHODS: dict[str, type[OnlineLinearBase]] = {
-    "fp8": Fp8PtpcOnlineLinearMethod,
-    "nvfp4": Nvfp4WeightOnlyOnlineLinearMethod,
-}
+def lm_head_quant_config(quantization: QuantSpec) -> "OnlineQuantizationConfig":
+    """The quantization config of a drafter lm_head built outside the model's
+    own config: a copy of the target lm_head, or a head the drafter builds."""
+    # Local import: `online.base` imports this module.
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
 
-
-def lm_head_quant_method(quantization: Literal["fp8", "nvfp4"]) -> OnlineLinearBase:
-    """The online method of a `quantization` lm_head, for a drafter that builds
-    its own head quantized (`ParallelLMHead(..., quant_method=...)`) instead of
-    sharing the target's."""
-    return _LM_HEAD_METHODS[quantization]()
+    return OnlineQuantizationConfig(QuantizationConfigArgs(lm_head=quantization))
 
 
 def lm_head_padding_size(tp_size: int) -> int:
@@ -278,7 +277,7 @@ def lm_head_padding_size(tp_size: int) -> int:
 
 
 def _quantize_copy(
-    lm_head: ParallelLMHead, quantization: str, linear_backend: str | None
+    lm_head: ParallelLMHead, quantization: QuantSpec, linear_backend: str | None
 ) -> ParallelLMHead:
     if (
         not isinstance(
@@ -294,46 +293,34 @@ def _quantize_copy(
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
     dtype = lm_head.weight.dtype
-
-    try:
-        with set_default_torch_dtype(dtype), override_linear_backend(linear_backend):
-            head = ParallelLMHead(
-                lm_head.num_embeddings,
-                lm_head.embedding_dim,
-                params_dtype=dtype,
-                org_num_embeddings=lm_head.org_vocab_size,
-                padding_size=lm_head.padding_size,
-                prefix=lm_head.prefix,
-                disable_tp=lm_head.disable_tp,
-                quant_method=_LM_HEAD_METHODS[quantization](),
-            )
-    except NoLinearKernelError as err:
-        # Only selection failures: e.g. NVFP4's width check fails before any
-        # backend is consulted and keeps its own error.
-        if (entry := _per_quant_override(quantization)) is not None:
-            # The entry takes precedence over the drafter's backend, so naming
-            # speculative_config would point at an option that cannot fix it.
-            key, backend = entry
-            raise ValueError(
-                f"linear backend {backend!r} from linear_backend_per_quant"
-                f"[{key!r}] cannot build the {quantization} draft lm_head copy: "
-                f"{err}\nThat entry takes precedence over "
-                "speculative_config.linear_backend. Change or remove it."
-            ) from err
-        backend = linear_backend or _global_linear_backend()
-        if backend == "auto":
-            raise
-        # The copy is not in the checkpoint, so --linear-backend (chosen for the
-        # checkpoint's layers) may have no kernel for it, e.g. b12x's FP8 kernel
-        # needs static activation scales and the fp8 copy quantizes per token.
-        raise ValueError(
-            f"linear backend {backend!r} cannot run the {quantization} draft "
-            f"lm_head copy: {err}\nSet speculative_config.linear_backend (for "
-            "example to 'auto') to choose the drafter's linear backend."
-        ) from err
-    # Never loaded: a new param sharing the source storage, never a copy of it.
-    head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)
-    head.quant_method.process_weights_after_loading(head)
+    # Kernels are selected when the head is built and may be reselected when
+    # its weights are processed, so both run under the drafter's backend.
+    with override_linear_backend(linear_backend):
+        try:
+            with set_default_torch_dtype(dtype):
+                head = ParallelLMHead(
+                    lm_head.num_embeddings,
+                    lm_head.embedding_dim,
+                    params_dtype=dtype,
+                    org_num_embeddings=lm_head.org_vocab_size,
+                    padding_size=lm_head.padding_size,
+                    prefix=lm_head.prefix,
+                    disable_tp=lm_head.disable_tp,
+                    quant_config=lm_head_quant_config(quantization),
+                )
+        except NoLinearKernelError as err:
+            raise _no_kernel_for_copy(err, quantization, linear_backend) from err
+        # Never loaded: the weight reads the source storage, never a copy of it.
+        head.weight = ModelWeightParameter(
+            data=lm_head.weight.data,
+            input_dim=1,
+            output_dim=0,
+            weight_loader=_quantized_at_load,
+        )
+        try:
+            head.quant_method.process_weights_after_loading(head)
+        except NoLinearKernelError as err:
+            raise _no_kernel_for_copy(err, quantization, linear_backend) from err
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.
     for param in head.parameters(recurse=False):
@@ -342,50 +329,61 @@ def _quantize_copy(
     return head
 
 
-def _global_linear_backend() -> str:
+def _no_kernel_for_copy(
+    err: NoLinearKernelError, quantization: QuantSpec, linear_backend: str | None
+) -> Exception:
+    """The error for a draft lm_head copy that no kernel of the selected linear
+    backend can run. Only kernel selection failures get here: other errors,
+    such as NVFP4's width check, keep their own message."""
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    return "auto" if config is None else config.kernel_config.linear_backend
-
-
-# The linear_backend_per_quant key each copy's kernel selection reads.
-_PER_QUANT_KEYS = {"fp8": "fp8_w8a8", "nvfp4": "nvfp4_w4a16"}
-
-
-def _per_quant_override(quantization: str) -> tuple[str, str] | None:
-    from vllm.config import get_current_vllm_config_or_none
-
-    if (config := get_current_vllm_config_or_none()) is None:
-        return None
-    overrides = config.kernel_config.linear_backend_per_quant
-    key = _PER_QUANT_KEYS[quantization]
-    if overrides and (backend := overrides.get(key)):
-        return key, backend
-    return None
+    kernel_config = None if config is None else config.kernel_config
+    per_quant = (
+        None if kernel_config is None else kernel_config.linear_backend_per_quant
+    )
+    if per_quant and err.quantization and (entry := per_quant.get(err.quantization)):
+        # The entry takes precedence over the drafter's backend, so naming
+        # speculative_config would point at an option that cannot fix it.
+        return ValueError(
+            f"linear backend {entry!r} from linear_backend_per_quant"
+            f"[{err.quantization!r}] cannot build the {quantization} draft "
+            f"lm_head copy: {err}\nThat entry takes precedence over "
+            "speculative_config.linear_backend. Change or remove it."
+        )
+    backend = linear_backend
+    if backend is None:
+        backend = "auto" if kernel_config is None else kernel_config.linear_backend
+    if backend == "auto":
+        return err
+    # The copy is not in the checkpoint, so --linear-backend (chosen for the
+    # checkpoint's layers) may have no kernel for it, e.g. b12x's FP8 kernel
+    # needs static activation scales and the fp8 copy quantizes per token.
+    return ValueError(
+        f"linear backend {backend!r} cannot run the {quantization} draft "
+        f"lm_head copy: {err}\nSet speculative_config.linear_backend (for "
+        "example to 'auto') to choose the drafter's linear backend."
+    )
 
 
 # Each quantized copy maps to the head it is derived from. Weak keys, and no
 # module attribute, so the copy never owns the source as a submodule.
-_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, str, str | None]] = (
+_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, QuantSpec, str | None]] = (
     WeakKeyDictionary()
 )
 
 
 def quantized_lm_head_copy(
     lm_head: ParallelLMHead,
-    quantization: Literal["fp8", "nvfp4"],
+    quantization: QuantSpec,
     linear_backend: str | None = None,
 ) -> ParallelLMHead:
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 
-    "fp8" uses per-row weight and per-token activation scales on the platform's
-    FP8 linear kernel; "nvfp4" is weight-only on the
-    platform's W4A16 kernel. `lm_head` is left
-    unchanged and no bf16 copy of its weight is made. The copy is derived state:
-    `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
-    `linear_backend`, if set, replaces --linear-backend for the copy's kernel
-    (`linear_backend_per_quant` still applies).
+    `lm_head` is left unchanged and no bf16 copy of its weight is made. The copy
+    is derived state: `refresh_quantized_lm_heads` re-derives it after `lm_head`
+    changes. `linear_backend`, if set, replaces --linear-backend for the copy's
+    kernel (`linear_backend_per_quant` still applies).
     """
     head = _quantize_copy(lm_head, quantization, linear_backend)
     # Keep it out of layerwise reload, which would re-run
@@ -393,10 +391,11 @@ def quantized_lm_head_copy(
     get_layerwise_info(head).reset()
     _SOURCES[head] = (lm_head, quantization, linear_backend)
     logger.info(
-        "Quantized a %s copy of the lm_head (%d x %d per rank).",
-        quantization,
+        "Quantized a copy of the lm_head (%d x %d per rank) to %s with %s.",
         head.output_size_per_partition,
         head.input_size_per_partition,
+        quantization,
+        type(head.quant_method).__name__,
     )
     return head
 

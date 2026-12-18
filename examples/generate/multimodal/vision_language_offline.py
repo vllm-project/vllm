@@ -2193,6 +2193,7 @@ MODELS_NEED_VIDEO_METADATA = [
 
 MODELS_SUPPORT_VIT_CUDA_GRAPH = [
     "llama4",
+    "llava-onevision",
     "gemma4",
     "qwen2_vl",
     "qwen2_5_vl",
@@ -2202,6 +2203,7 @@ MODELS_SUPPORT_VIT_CUDA_GRAPH = [
     "qwen3_5",
     "qwen3_5_moe",
     "internvl_chat",
+    "nemotron_vl",
     "stepvl",
     "glm4_1v",
     "deepseek_ocr",

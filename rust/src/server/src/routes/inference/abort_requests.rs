@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -12,6 +11,7 @@ use serde::Deserialize;
 use crate::error::ApiError;
 use crate::routes::openai::utils::types::StringOrArray;
 use crate::state::AppState;
+use crate::utils::Json;
 use crate::utils::utility_call_error;
 
 /// Request body of `POST /inference/v1/abort_requests`.
