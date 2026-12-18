@@ -663,12 +663,14 @@ class BaseRenderer(ABC, Generic[_T]):
             kwargs.setdefault("enable_thinking", effort != "none")
         if template_kwargs:
             defaults = merge_kwargs(defaults, template_kwargs)
-        return ChatParams.from_raw(
+        return ChatParams.from_params(
             chat_params,
             chat_template=template,
             chat_template_content_format=content_format,
             chat_template_kwargs=kwargs,
-        ).with_defaults(defaults, default_mm_processor_kwargs=mm_processor_kwargs)
+            default_chat_template_kwargs=defaults,
+            default_mm_processor_kwargs=mm_processor_kwargs,
+        )
 
     def validate_chat_template(
         self,

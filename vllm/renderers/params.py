@@ -174,10 +174,38 @@ class ChatParams(_BaseChatParams):
     """Effective chat parameters without injecting defaults into template kwargs."""
 
     @classmethod
-    def from_raw(cls, params: RawChatParams, **overrides: Any) -> Self:
+    def from_params(
+        cls,
+        params: RawChatParams | Self,
+        *,
+        default_chat_template_kwargs: dict[str, Any] | None = None,
+        default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        default_mm_processor_kwargs: dict[str, Any] | None = None,
+        **overrides: Any,
+    ) -> Self:
+        has_defaults = bool(
+            default_chat_template_kwargs
+            or default_media_io_kwargs
+            or default_mm_processor_kwargs
+        )
+        if not has_defaults and not overrides and isinstance(params, cls):
+            return params
+
         for name in _CHAT_PARAM_FIELDS:
             if name not in overrides:
                 overrides[name] = getattr(params, name)
+
+        if has_defaults:
+            overrides["chat_template_kwargs"] = merge_kwargs(
+                default_chat_template_kwargs, overrides["chat_template_kwargs"]
+            )
+            overrides["media_io_kwargs"] = merge_media_io_kwargs(
+                default_media_io_kwargs, overrides["media_io_kwargs"]
+            )
+        if default_mm_processor_kwargs:
+            overrides["mm_processor_kwargs"] = recursively_merge_kwargs(
+                default_mm_processor_kwargs, overrides["mm_processor_kwargs"]
+            )
         return cls(**overrides)
 
     def with_defaults(
@@ -186,29 +214,11 @@ class ChatParams(_BaseChatParams):
         default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
         default_mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> Self:
-        if (
-            not default_chat_template_kwargs
-            and not default_media_io_kwargs
-            and not default_mm_processor_kwargs
-        ):
-            return self
-
-        return replace(
+        return self.from_params(
             self,
-            chat_template_kwargs=merge_kwargs(
-                default_chat_template_kwargs, self.chat_template_kwargs
-            ),
-            media_io_kwargs=merge_media_io_kwargs(
-                default_media_io_kwargs,
-                self.media_io_kwargs,
-            ),
-            mm_processor_kwargs=(
-                recursively_merge_kwargs(
-                    default_mm_processor_kwargs, self.mm_processor_kwargs
-                )
-                if default_mm_processor_kwargs
-                else self.mm_processor_kwargs
-            ),
+            default_chat_template_kwargs=default_chat_template_kwargs,
+            default_media_io_kwargs=default_media_io_kwargs,
+            default_mm_processor_kwargs=default_mm_processor_kwargs,
         )
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:

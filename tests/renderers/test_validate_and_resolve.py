@@ -359,6 +359,17 @@ class TestValidateRequestChatTemplateKwargsServerOwned:
 # ============================================================================
 
 
+def test_chat_params_with_defaults_preserves_explicit_media_options() -> None:
+    params = ChatParams(media_io_kwargs={"image": {"mode": "RGB"}})
+    assert params.with_defaults() is params
+
+    merged = params.with_defaults(
+        default_media_io_kwargs={"image": {"mode": "L", "timeout": 5}}
+    )
+    assert merged.media_io_kwargs == {"image": {"mode": "RGB", "timeout": 5}}
+    assert params.media_io_kwargs == {"image": {"mode": "RGB"}}
+
+
 class TestResolveChatParamsReasoningEffort:
     def test_effort_only_in_template_kwargs(self, make_renderer) -> None:
         request = _make_chat_params(reasoning_effort="high")
@@ -540,7 +551,7 @@ class TestResolveChatParamsTemplateKwargs:
 
 
 class TestResolveChatParamsMMProcessorKwargs:
-    """`mm_processor_kwargs` is forwarded to `ChatParams.with_defaults`."""
+    """Request overrides and processor defaults are merged recursively."""
 
     def test_mm_processor_kwargs_forwarded_when_unset(self, make_renderer) -> None:
         renderer = make_renderer()
@@ -553,8 +564,7 @@ class TestResolveChatParamsMMProcessorKwargs:
         renderer = make_renderer()
         resolved = _call_resolve(
             renderer,
-            _make_chat_params(mm_processor_kwargs={"bar": 2}),
-            mm_processor_kwargs={"foo": 1},
+            _make_chat_params(mm_processor_kwargs={"image": {"size": 2}}),
+            mm_processor_kwargs={"image": {"size": 1, "crop": True}},
         )
-        assert resolved.mm_processor_kwargs is not None
-        assert resolved.mm_processor_kwargs.get("bar") == 2
+        assert resolved.mm_processor_kwargs == {"image": {"size": 2, "crop": True}}
