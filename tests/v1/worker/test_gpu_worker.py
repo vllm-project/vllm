@@ -1426,8 +1426,8 @@ def test_load_model_isolates_weights_and_runtime_contexts(monkeypatch):
     worker._maybe_get_memory_pool_context = lambda tag: _record_ctx(
         events, f"pool:{tag}"
     )
-    worker._scoped_allocator_max_split = lambda **kwargs: _record_ctx(
-        events, "max_split"
+    worker._scoped_allocator_max_split = lambda max_split_size_mb, **kwargs: (
+        _record_ctx(events, "max_split")
     )
     worker._external_weight_charges = SimpleNamespace(
         track=lambda: _record_ctx(events, "ext_charges"), fallback_bytes=0
