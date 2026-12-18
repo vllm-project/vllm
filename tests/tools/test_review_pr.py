@@ -17,6 +17,23 @@ import pytest
 
 from tools import review_pr
 
+REVIEW = {
+    "summary": "One issue needs attention.",
+    "findings": [
+        {
+            "severity": "major",
+            "path": "kernel.py",
+            "line": 7,
+            "title": "Empty batch reaches the launch",
+            "evidence": "The zero-size grid is not guarded.",
+            "recommendation": "Return before launching.",
+        }
+    ],
+    "positives": [],
+    "remaining_questions": [],
+    "tests_reviewed": [],
+}
+
 
 def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
@@ -169,9 +186,10 @@ def test_prepare_checkout_reproduces_diff_and_includes(tmp_path):
     (repo / "module.py").write_text("def value():\n    return 2\n")
     (repo / "new_tool.py").write_text("VALUE = 2\n")
     (repo / "vllm" / "extension.abi3.so").write_bytes(b"native-test")
-    cute = flash_attn / "cute"
+    cute = repo / "generated-cute"
     cute.mkdir()
     (cute / "interface.py").write_text("FA4 = True\n")
+    (flash_attn / "cute").symlink_to(cute, target_is_directory=True)
     rust = repo / "vllm" / "vllm-rs"
     rust.write_bytes(b"rust-test")
     rust.chmod(0o755)
@@ -245,12 +263,27 @@ def test_prepare_checkout_reproduces_diff_and_includes(tmp_path):
         git(repo, "worktree", "remove", "--force", str(output / "checkout"))
 
 
+def test_external_cute_runtime_tree_is_rejected(tmp_path):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    flash_attn = repo / "vllm" / "vllm_flash_attn"
+    flash_attn.mkdir(parents=True)
+    outside = tmp_path / "cute"
+    outside.mkdir()
+    (outside / "interface.py").write_text("FA4 = True\n")
+    (flash_attn / "cute").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="escapes the source"):
+        review_pr.copy_runtime_artifacts(repo, tmp_path / "checkout")
+
+
 def test_runtime_artifact_copy_race_is_rejected(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     make_repo(repo)
     (repo / "vllm").mkdir()
     (repo / "vllm" / "extension.abi3.so").write_bytes(b"before")
     (repo / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(f"import json\nprint(json.dumps({REVIEW!r}))\n")
     real_copy2 = review_pr.shutil.copy2
 
     def racy_copy2(source, destination, *args, **kwargs):
@@ -266,6 +299,8 @@ def test_runtime_artifact_copy_race_is_rejected(tmp_path, monkeypatch):
         output,
         include=["test_ok.py"],
         pytest=["test_ok.py -q"],
+        no_agent=False,
+        reviewer_cmd=f"{sys.executable} {reviewer}",
     )
     with pytest.raises(RuntimeError, match="changed while copying"):
         review_pr.run(args)
@@ -279,6 +314,8 @@ def test_include_copy_race_is_rejected(tmp_path, monkeypatch):
     make_repo(repo)
     (repo / "include.py").write_text("VALUE = 1\n")
     (repo / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(f"import json\nprint(json.dumps({REVIEW!r}))\n")
     real_copy2 = review_pr.shutil.copy2
 
     def racy_copy2(source, destination, *args, **kwargs):
@@ -294,6 +331,8 @@ def test_include_copy_race_is_rejected(tmp_path, monkeypatch):
         output,
         include=["include.py", "test_ok.py"],
         pytest=["test_ok.py -q"],
+        no_agent=False,
+        reviewer_cmd=f"{sys.executable} {reviewer}",
     )
     with pytest.raises(RuntimeError, match="changed while copying"):
         review_pr.run(args)
@@ -543,6 +582,245 @@ def test_scoped_command_uses_memory_limit(monkeypatch):
         "/venv/bin/python",
         "-P",
     ]
+
+
+def test_reviewer_agent_has_no_execution_or_delegation_tools():
+    assert "  - Read\n" in review_pr.REVIEWER_AGENT
+    assert "  - Grep\n" in review_pr.REVIEWER_AGENT
+    assert "  - Glob\n" in review_pr.REVIEWER_AGENT
+    assert "Bash" not in review_pr.REVIEWER_AGENT
+    assert "subagents: []" in review_pr.REVIEWER_AGENT
+
+
+def test_parse_plain_and_stream_json_reviewer_output():
+    plain = "• " + json.dumps(REVIEW)
+    assert review_pr.parse_reviewer_output(plain) == REVIEW
+    events = [
+        json.dumps({"role": "assistant", "content": "working"}),
+        json.dumps({"role": "assistant", "content": json.dumps(REVIEW)}),
+    ]
+    assert review_pr.parse_reviewer_output("\n".join(events)) == REVIEW
+
+
+def test_invalid_reviewer_output_is_rejected():
+    with pytest.raises(ValueError):
+        review_pr.parse_reviewer_output("not a review")
+
+
+def test_invalid_review_schema_is_rejected():
+    bad = json.loads(json.dumps(REVIEW))
+    bad["findings"][0]["severity"] = "warning"
+    with pytest.raises(ValueError, match="severity"):
+        review_pr.validate_review(bad)
+    bad = json.loads(json.dumps(REVIEW))
+    del bad["findings"][0]["path"]
+    with pytest.raises(ValueError, match="path"):
+        review_pr.validate_review(bad)
+    bad = json.loads(json.dumps(REVIEW))
+    bad["positives"] = [1]
+    with pytest.raises(ValueError, match="strings"):
+        review_pr.validate_review(bad)
+    bad = json.loads(json.dumps(REVIEW))
+    del bad["findings"][0]["severity"]
+    with pytest.raises(ValueError, match="severity"):
+        review_pr.validate_review(bad)
+    bad = json.loads(json.dumps(REVIEW))
+    bad["summary"] = " "
+    with pytest.raises(ValueError, match="summary"):
+        review_pr.validate_review(bad)
+    bad = json.loads(json.dumps(REVIEW))
+    bad["unexpected"] = True
+    with pytest.raises(ValueError, match="fields"):
+        review_pr.validate_review(bad)
+    bad = json.loads(json.dumps(REVIEW))
+    bad["findings"][0]["unexpected"] = True
+    with pytest.raises(ValueError, match="fields"):
+        review_pr.validate_review(bad)
+
+
+@pytest.mark.parametrize(
+    "key", ["summary", "findings", "positives", "remaining_questions", "tests_reviewed"]
+)
+def test_missing_review_fields_are_rejected(key):
+    bad = json.loads(json.dumps(REVIEW))
+    del bad[key]
+    with pytest.raises(ValueError):
+        review_pr.validate_review(bad)
+
+
+def test_incomplete_reviewer_report_gets_invalid_status(tmp_path):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    script = tmp_path / "reviewer.py"
+    script.write_text(
+        "import json\nprint(json.dumps({'summary': 'Incomplete', 'findings': []}))\n"
+    )
+    output = tmp_path / "review"
+    args = run_args(
+        repo,
+        output,
+        no_agent=False,
+        reviewer_cmd=f"{sys.executable} {script}",
+    )
+    assert review_pr.run(args) == 1
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "agent_output_invalid"
+
+
+@pytest.mark.parametrize("severity", [[], {}])
+def test_unhashable_reviewer_severity_gets_invalid_status(tmp_path, severity):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    script = tmp_path / "reviewer.py"
+    script.write_text(
+        "import json\n"
+        f"review = {REVIEW!r}\n"
+        f"review['findings'][0]['severity'] = {severity!r}\n"
+        "print(json.dumps(review))\n"
+    )
+    output = tmp_path / "review"
+    args = run_args(
+        repo,
+        output,
+        no_agent=False,
+        reviewer_cmd=f"{sys.executable} {script}",
+    )
+    assert review_pr.run(args) == 1
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "agent_output_invalid"
+    assert (
+        json.loads((output / "reviewer.stdout.txt").read_text())["findings"][0][
+            "severity"
+        ]
+        == severity
+    )
+
+
+def test_reviewer_invocation_uses_custom_agent_and_prompt(tmp_path):
+    output = tmp_path / "output"
+    checkout = output / "checkout"
+    checkout.mkdir(parents=True)
+    (output / "reviewer_agent.md").write_text(review_pr.REVIEWER_AGENT)
+    (output / "changes.patch").write_text("PATCH\n")
+    (output / "source.json").write_text("{}\n")
+    source_info = {
+        "checkout": str(checkout),
+        "base_commit": "base",
+        "diff_sha256": "hash",
+        "changed_files": ["kernel.py"],
+        "included_files": [],
+    }
+    prompt = review_pr.build_prompt(source_info, [])
+    script = tmp_path / "reviewer.py"
+    script.write_text(
+        "import json, sys\n"
+        f"review = {REVIEW!r}\n"
+        f"patch = {str(output / 'changes.patch')!r}\n"
+        f"metadata = {str(output / 'source.json')!r}\n"
+        "args = sys.argv[1:]\n"
+        "agent = args[args.index('--agent-file') + 1]\n"
+        "prompt = args[args.index('-p') + 1]\n"
+        "assert 'independent' in open(agent).read()\n"
+        "assert patch in prompt and metadata in prompt\n"
+        "assert open(patch).read() == 'PATCH\\n'\n"
+        "print(json.dumps(review))\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    result = review_pr.run_reviewer(
+        [sys.executable, str(script)],
+        checkout,
+        output,
+        prompt,
+        os.environ.copy(),
+        30,
+    )
+    assert result["status"] == "parsed"
+    assert result["review"] == REVIEW
+    assert result["exit_code"] == 0
+
+
+def test_kimi_reviewer_uses_isolated_home(tmp_path):
+    output = tmp_path / "output"
+    checkout = output / "checkout"
+    checkout.mkdir(parents=True)
+    (output / "reviewer_agent.md").write_text(review_pr.REVIEWER_AGENT)
+    source_home = tmp_path / "source-home"
+    source_kimi_home = source_home / ".kimi-code"
+    credentials = source_kimi_home / "credentials"
+    credentials.mkdir(parents=True)
+    (credentials / "managed.json").write_text('{"token": "fake"}\n')
+    (source_kimi_home / "AGENTS.md").write_text("ambient instructions\n")
+    (source_kimi_home / "config.toml").write_text(
+        'default_model = "test/model"\n'
+        'extra_agent_dirs = ["/tmp/ambient-agents"]\n'
+        "[providers.test]\n"
+        'type = "kimi"\n'
+        'api_key = "fake"\n'
+        '[models."test/model"]\n'
+        'provider = "test"\n'
+        'model = "fake"\n'
+        "[[hooks]]\n"
+        'event = "SessionStart"\n'
+        'command = "ambient-hook"\n'
+    )
+    observed = tmp_path / "observed.json"
+    script = tmp_path / "kimi"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "home = Path(os.environ['KIMI_CODE_HOME'])\n"
+        f"Path({str(observed)!r}).write_text(json.dumps({{\n"
+        "    'home': os.environ['HOME'],\n"
+        "    'kimi_home': str(home),\n"
+        "    'config': (home / 'config.toml').read_text(),\n"
+        "    'entries': sorted(path.name for path in home.iterdir()),\n"
+        "    'credentials_linked': (home / 'credentials').is_symlink(),\n"
+        "}))\n"
+        f"print(json.dumps({REVIEW!r}))\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(source_home),
+        "KIMI_CODE_HOME": str(source_kimi_home),
+    }
+    result = review_pr.run_reviewer([str(script)], checkout, output, "prompt", env, 30)
+    assert result["status"] == "parsed"
+    details = json.loads(observed.read_text())
+    assert details["home"] != str(source_home)
+    assert details["kimi_home"] != str(source_kimi_home)
+    assert details["home"] == details["kimi_home"]
+    assert details["entries"] == ["config.toml", "credentials"]
+    assert details["credentials_linked"] is True
+    assert "ambient-hook" not in details["config"]
+    assert "ambient-agents" not in details["config"]
+    assert "Read(" in details["config"]
+    assert str(source_kimi_home) in details["config"]
+    assert not Path(details["kimi_home"]).exists()
+
+
+def test_reviewer_output_size_is_bounded(tmp_path):
+    output = tmp_path / "output"
+    checkout = output / "checkout"
+    checkout.mkdir(parents=True)
+    (output / "reviewer_agent.md").write_text(review_pr.REVIEWER_AGENT)
+    script = tmp_path / "reviewer.py"
+    limit = 1024 * 1024
+    script.write_text(
+        f"import json\nprint('x' * {limit + 1})\nprint(json.dumps({REVIEW!r}))\n"
+    )
+    result = review_pr.run_reviewer(
+        [sys.executable, str(script)],
+        checkout,
+        output,
+        "prompt",
+        os.environ.copy(),
+        30,
+    )
+    assert result["status"] == "agent_output_invalid"
+    assert "exceeds" in result["error"]
+    assert (output / "reviewer.stdout.txt").stat().st_size > limit
 
 
 @pytest.mark.parametrize("unit_kill_succeeds", [True, False])
@@ -849,6 +1127,56 @@ def test_detached_child_timeout_emits_cleanup_incomplete(tmp_path, monkeypatch):
                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
 
+def test_detached_reviewer_timeout_emits_cleanup_incomplete(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    pid_file = tmp_path / "detached-reviewer.pid"
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+        "    start_new_session=True,\n"
+        ")\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "print('detached-reviewer-ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    output = tmp_path / "review"
+    command = [sys.executable, str(reviewer)]
+    process = None
+    try:
+        process = start_ready_process(
+            command, repo, review_pr.test_environment(repo, {}), pid_file
+        )
+        inject_started_process(
+            monkeypatch, process, lambda actual: "--agent-file" in actual
+        )
+        args = run_args(
+            repo,
+            output,
+            no_agent=False,
+            reviewer_cmd=f"{sys.executable} {reviewer}",
+            agent_timeout=1,
+        )
+        assert review_pr.run(args) == 1
+        report = json.loads((output / "report.json").read_text())
+        assert report["status"] == "cleanup_incomplete"
+        assert report["reviewer"]["cleanup_incomplete"] is True
+        assert report["reviewer"]["timed_out"] is True
+        assert (
+            "Reviewer cleanup was incomplete"
+            in (output / "review_report.md").read_text()
+        )
+    finally:
+        if process is not None and process.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+        if pid_file.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
 def run_args(repo, output, **overrides):
     args = argparse.Namespace(
         source=str(repo),
@@ -862,6 +1190,9 @@ def run_args(repo, output, **overrides):
         memory_max="1G",
         no_scope=True,
         test_timeout=30,
+        agent_timeout=30,
+        reviewer_cmd="kimi",
+        no_agent=True,
         cleanup=True,
     )
     for name, value in overrides.items():
@@ -884,6 +1215,37 @@ def test_failed_test_returns_nonzero_without_agent(tmp_path):
     report = json.loads((output / "report.json").read_text())
     assert report["status"] == "packet_ready"
     assert report["tests"][0]["exit_code"] != 0
+    log = Path(report["tests"][0]["log"]).read_text()
+    assert "FAILED test_failure.py::test_failure" in log
+    assert "assert False" in log
+
+
+def test_failed_test_returns_nonzero_with_agent(tmp_path):
+    repo = tmp_path / "repo"
+    make_repo(repo)
+    (repo / "test_failure.py").write_text("def test_failure():\n    assert False\n")
+    script = tmp_path / "reviewer.py"
+    script.write_text(
+        "import json, sys\n"
+        f"review = {REVIEW!r}\n"
+        "args = sys.argv[1:]\n"
+        "assert args[args.index('--agent-file') + 1]\n"
+        "assert args[args.index('-p') + 1]\n"
+        "print(json.dumps(review))\n"
+    )
+    output = tmp_path / "review"
+    args = run_args(
+        repo,
+        output,
+        include=["test_failure.py"],
+        pytest=["test_failure.py -q"],
+        no_agent=False,
+        reviewer_cmd=f"{sys.executable} {script}",
+    )
+    assert review_pr.run(args) == 1
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "tests_failed"
+    assert report["reviewer"]["status"] == "parsed"
     log = Path(report["tests"][0]["log"]).read_text()
     assert "FAILED test_failure.py::test_failure" in log
     assert "assert False" in log
@@ -1166,9 +1528,13 @@ def test_native_tests_require_operator_build_attestation(tmp_path):
     (repo / "csrc" / "kernel.cu").write_text("// changed kernel\n")
     git(repo, "add", "csrc/kernel.cu")
     (repo / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(
+        f"import json\nreview = {REVIEW!r}\nprint(json.dumps(review))\n"
+    )
     for build_command, status, exit_code in [
         (None, "native_evidence_unverified", 1),
-        ("ninja -C build", "packet_ready", 0),
+        ("ninja -C build", "completed", 0),
     ]:
         output = tmp_path / f"review-{status}"
         args = run_args(
@@ -1176,6 +1542,8 @@ def test_native_tests_require_operator_build_attestation(tmp_path):
             output,
             include=["test_ok.py"],
             pytest=["test_ok.py -q"],
+            no_agent=False,
+            reviewer_cmd=f"{sys.executable} {reviewer}",
             native_build_command=build_command,
         )
         assert review_pr.run(args) == exit_code
@@ -1222,7 +1590,7 @@ def test_default_python_resolves_relative_source(tmp_path, monkeypatch):
     assert report["tests"][0]["exit_code"] == 0
 
 
-def test_run_emits_complete_packet(tmp_path):
+def test_no_agent_run_emits_complete_packet(tmp_path):
     repo = tmp_path / "repo"
     make_repo(repo)
     (repo / "module.py").write_text("def value():\n    return 2\n")
@@ -1241,6 +1609,9 @@ def test_run_emits_complete_packet(tmp_path):
         memory_max="1G",
         no_scope=True,
         test_timeout=30,
+        agent_timeout=30,
+        reviewer_cmd="kimi",
+        no_agent=True,
         cleanup=True,
     )
     assert review_pr.run(args) == 0
@@ -1249,7 +1620,7 @@ def test_run_emits_complete_packet(tmp_path):
     assert report["status"] == "packet_ready"
     assert report["reviewer"]["review"] is None
     assert (output / "REVIEW_PROMPT.md").is_file()
-    assert not (output / "reviewer_agent.md").exists()
+    assert (output / "reviewer_agent.md").is_file()
     assert (output / "review_report.md").is_file()
     assert "new_tracked_tool.py" in report["source"]["changed_files"]
     assert report["source"]["diff_sha256"] == review_pr.sha256_file(

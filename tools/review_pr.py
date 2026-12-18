@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Prepare an evidence-backed review packet for a local vLLM diff."""
+"""Run an independent, evidence-backed review of a local vLLM diff."""
 
 import argparse
 import contextlib
@@ -16,12 +16,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import uuid
 from pathlib import Path
 
 import regex as re
 
 SCHEMA_VERSION = 1
+MAX_REVIEWER_OUTPUT_BYTES = 1024 * 1024
 SENSITIVE_PARTS = {
     ".git",
     ".env",
@@ -57,6 +59,7 @@ ALLOWED_ENV = {
     "VLLM_GPU_SYNC_CHECK",
     "HF_HUB_OFFLINE",
     "TRANSFORMERS_OFFLINE",
+    "KIMI_CODE_HOME",
     "LD_LIBRARY_PATH",
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
@@ -74,6 +77,44 @@ NATIVE_SOURCE_FILES = {
     "vllm/_cpu_ops.py",
     "vllm/_custom_ops.py",
 }
+REVIEWER_AGENT = """---
+name: independent-vllm-reviewer
+description: Review a local diff and its evidence without executing anything
+subagents: []
+tools:
+  - Read
+  - Grep
+  - Glob
+---
+
+You are an independent vLLM reviewer. You have no shell, editor, delegation, or
+publication tools. Read the requested diff, repository instructions, source,
+and test evidence. Confine reads to the supplied checkout and evidence files;
+do not read credentials, user configuration, or prior sessions. Do not invent
+execution results. Report only specific, actionable findings grounded in code
+or supplied artifacts. Do not contact anyone, access the network, or change
+files. Do not approve the PR.
+
+Return one JSON object with this exact shape:
+{
+  "summary": "one concise paragraph",
+  "findings": [
+    {
+      "severity": "blocker|major|minor|info",
+      "path": "relative/file.py or empty",
+      "line": 0,
+      "title": "short finding",
+      "evidence": "specific code or artifact evidence",
+      "recommendation": "specific next action"
+    }
+  ],
+  "positives": ["specific strengths"],
+  "remaining_questions": ["questions requiring a human or another device"],
+  "tests_reviewed": ["test log filenames and what they establish"]
+}
+Use line 0 when a finding has no exact line. Use an empty findings list when no
+defect is established. Do not wrap the JSON in Markdown or add other text.
+"""
 
 
 def git(cwd, *args, input_bytes=None):
@@ -388,9 +429,14 @@ def runtime_artifact_files(source):
         tracked = set(
             git(source, "ls-files", "--", "vllm/vllm_flash_attn").decode().splitlines()
         )
+        roots = [flash_attn]
+        cute = flash_attn / "cute"
+        if cute.is_symlink() and cute.is_dir():
+            roots.append(cute)
         source_files.update(
             path
-            for path in flash_attn.rglob("*.py")
+            for root in roots
+            for path in root.rglob("*.py")
             if path.is_file() and str(path.relative_to(source)) not in tracked
         )
     generated_files = [
@@ -611,6 +657,7 @@ def prepare_checkout(source, output, base, includes, cleanup):
             "initial_untracked_files": sorted(untracked_files(checkout)),
         }
         (output / "source.json").write_text(json.dumps(source_info, indent=2) + "\n")
+        (output / "reviewer_agent.md").write_text(REVIEWER_AGENT)
         return source_info
     except Exception:
         if created and cleanup:
@@ -668,10 +715,226 @@ def build_prompt(source_info, test_results, native_evidence=None, skipped_tests=
         [
             "",
             "Focus on concrete correctness defects, untested behavior, and evidence",
-            "gaps. Record findings for a human reviewer; do not produce an approval.",
+            "gaps. Do not produce a style-only review or an approval. Return only",
+            "the JSON schema specified in your agent instructions.",
         ]
     )
     return "\n".join(lines) + "\n"
+
+
+def parse_json_object(text):
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = stripped.removeprefix("```json").removeprefix("```")
+        if stripped.endswith("```"):
+            stripped = stripped[:-3]
+    start, end = stripped.find("{"), stripped.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("Reviewer output has no JSON object")
+    return json.loads(stripped[start : end + 1])
+
+
+def validate_review(review):
+    fields = {
+        "summary",
+        "findings",
+        "positives",
+        "remaining_questions",
+        "tests_reviewed",
+    }
+    if not isinstance(review, dict):
+        raise ValueError("Review must be an object")
+    if set(review) != fields:
+        raise ValueError(f"Review fields must be exactly {sorted(fields)}")
+    if not isinstance(review["summary"], str) or not review["summary"].strip():
+        raise ValueError("Review summary must be a nonempty string")
+    if not isinstance(review["findings"], list):
+        raise ValueError("Review findings must be a list")
+    finding_fields = {
+        "severity",
+        "path",
+        "line",
+        "title",
+        "evidence",
+        "recommendation",
+    }
+    for finding in review["findings"]:
+        if not isinstance(finding, dict):
+            raise ValueError("Every finding must be an object")
+        if set(finding) != finding_fields:
+            raise ValueError(f"Finding fields must be exactly {sorted(finding_fields)}")
+        if not isinstance(finding["severity"], str) or finding["severity"] not in {
+            "blocker",
+            "major",
+            "minor",
+            "info",
+        }:
+            raise ValueError(f"Invalid finding severity: {finding.get('severity')}")
+        for key in ("title", "evidence", "recommendation"):
+            if not isinstance(finding[key], str) or not finding[key].strip():
+                raise ValueError(f"Finding has invalid {key}")
+        if not isinstance(finding["path"], str):
+            raise ValueError("Finding path must be a string")
+        if (
+            isinstance(finding["line"], bool)
+            or not isinstance(finding["line"], int)
+            or finding["line"] < 0
+        ):
+            raise ValueError("Finding line must be a nonnegative integer")
+    for key in ("positives", "remaining_questions", "tests_reviewed"):
+        if not isinstance(review[key], list) or any(
+            not isinstance(value, str) for value in review[key]
+        ):
+            raise ValueError(f"{key} must contain only strings")
+    return review
+
+
+def parse_reviewer_output(text):
+    try:
+        return validate_review(parse_json_object(text))
+    except (ValueError, json.JSONDecodeError):
+        pass
+    assistant_text = []
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("role") == "assistant":
+            content = event.get("content")
+            if isinstance(content, str):
+                assistant_text.append(content)
+    if not assistant_text:
+        raise ValueError("Reviewer output is not valid JSON or stream-json")
+    return validate_review(parse_json_object(assistant_text[-1]))
+
+
+def toml_value(value):
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return (
+            "{"
+            + ", ".join(
+                f"{toml_value(key)} = {toml_value(item)}" for key, item in value.items()
+            )
+            + "}"
+        )
+    raise ValueError(f"Unsupported reviewer config value: {type(value).__name__}")
+
+
+@contextlib.contextmanager
+def reviewer_environment(command, env):
+    if Path(command[0]).name != "kimi":
+        yield env
+        return
+    source_home = Path(env.get("HOME") or Path.home()).expanduser().resolve()
+    source_kimi_home = (
+        Path(env.get("KIMI_CODE_HOME") or source_home / ".kimi-code")
+        .expanduser()
+        .resolve()
+    )
+    source_config = source_kimi_home / "config.toml"
+    if source_config.is_file():
+        with source_config.open("rb") as config_file:
+            source_values = tomllib.load(config_file)
+    else:
+        source_values = {}
+    with tempfile.TemporaryDirectory(prefix="vllm-independent-review-") as temp_home:
+        isolated_home = Path(temp_home)
+        denied_roots = (
+            source_kimi_home,
+            source_home / ".agents",
+            isolated_home,
+        )
+        values = {
+            key: source_values[key]
+            for key in ("default_model", "providers", "models", "thinking")
+            if key in source_values
+        }
+        values["permission"] = {
+            "rules": [
+                {
+                    "decision": "deny",
+                    "pattern": f"{tool}({root}{suffix})",
+                }
+                for root in denied_roots
+                for suffix in ("", "/**")
+                for tool in ("Read", "Grep", "Glob")
+            ]
+        }
+        config_text = "".join(
+            f"{toml_value(key)} = {toml_value(value)}\n"
+            for key, value in values.items()
+        )
+        config_path = isolated_home / "config.toml"
+        descriptor = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w") as config_file:
+            config_file.write(config_text)
+        credentials = source_kimi_home / "credentials"
+        if credentials.is_dir():
+            (isolated_home / "credentials").symlink_to(
+                credentials, target_is_directory=True
+            )
+        isolated_env = env.copy()
+        isolated_env.update(
+            {
+                "HOME": str(isolated_home),
+                "KIMI_CODE_HOME": str(isolated_home),
+                "KIMI_CODE_NO_AUTO_UPDATE": "1",
+                "KIMI_CODE_WATCH": "0",
+                "KIMI_DISABLE_TELEMETRY": "1",
+            }
+        )
+        yield isolated_env
+
+
+def run_reviewer(command, checkout, output, prompt, env, timeout):
+    agent_file = output / "reviewer_agent.md"
+    reviewer_command = [*command, "--agent-file", str(agent_file), "-p", prompt]
+    with reviewer_environment(command, env) as reviewer_env:
+        result = run_command(reviewer_command, checkout, reviewer_env, timeout)
+    stdout_path = output / "reviewer.stdout.txt"
+    stderr_path = output / "reviewer.stderr.txt"
+    try:
+        with stdout_path.open("wb") as destination:
+            shutil.copyfileobj(result["stdout"], destination)
+        with stderr_path.open("wb") as destination:
+            shutil.copyfileobj(result["stderr"], destination)
+        response = {
+            "command": reviewer_command,
+            "exit_code": result["exit_code"],
+            "duration_s": result["duration_s"],
+            "timed_out": result["timed_out"],
+            "cleanup_incomplete": result["cleanup_incomplete"],
+            "stdout": str(stdout_path),
+            "stderr": str(stderr_path),
+        }
+        try:
+            with stdout_path.open("rb") as raw_file:
+                raw = raw_file.read(MAX_REVIEWER_OUTPUT_BYTES + 1)
+            if len(raw) > MAX_REVIEWER_OUTPUT_BYTES:
+                raise ValueError("Reviewer output exceeds the 1 MiB parse limit")
+            stdout = raw.decode(errors="replace")
+            response["review"] = parse_reviewer_output(stdout)
+            response["status"] = (
+                "parsed" if result["exit_code"] == 0 else "agent_failed"
+            )
+        except (ValueError, json.JSONDecodeError) as error:
+            response["status"] = (
+                "agent_failed" if result["exit_code"] else "agent_output_invalid"
+            )
+            response["error"] = str(error)
+        return response
+    finally:
+        result["stdout"].close()
+        result["stderr"].close()
 
 
 def markdown_report(report):
@@ -721,15 +984,42 @@ def markdown_report(report):
             lines.append(
                 "No exact-diff native rebuild was attested; tests are unverified."
             )
-    lines.extend(
-        [
-            "",
-            "## Independent review",
-            "",
-            "No agent was invoked. The evidence packet and `REVIEW_PROMPT.md` are",
-            "ready for an independent reviewer. This packet is not an approval.",
-        ]
-    )
+    review = report["reviewer"].get("review")
+    lines.extend(["", "## Reviewer findings", ""])
+    if report["reviewer"].get("cleanup_incomplete"):
+        lines.extend(
+            ["Reviewer cleanup was incomplete; detached descendants may remain.", ""]
+        )
+    if review is None:
+        lines.extend(
+            [
+                "No parsed reviewer report is available.",
+                f"Reviewer status: `{report['reviewer']['status']}`.",
+                f"Raw output: `{report['reviewer']['stdout']}`.",
+            ]
+        )
+    else:
+        lines.append(review["summary"])
+        for finding in review["findings"]:
+            location = finding.get("path") or "general"
+            if finding.get("line"):
+                location += f":{finding['line']}"
+            lines.extend(
+                [
+                    "",
+                    f"### {finding['severity']}: {finding['title']}",
+                    f"Location: `{location}`",
+                    finding["evidence"],
+                    f"Recommendation: {finding['recommendation']}",
+                ]
+            )
+        if not review["findings"]:
+            lines.append("- No defects were established by this review.")
+        for key in ("positives", "remaining_questions", "tests_reviewed"):
+            values = review.get(key, [])
+            if values:
+                lines.extend(["", f"## {key.replace('_', ' ').title()}", ""])
+                lines.extend(f"- {value}" for value in values)
     return "\n".join(lines) + "\n"
 
 
@@ -773,15 +1063,27 @@ def run(args):
         args.pytest if native_unverified else [],
     )
     (output / "REVIEW_PROMPT.md").write_text(prompt)
-    reviewer = {
-        "status": "no_agent",
-        "review": None,
-        "stdout": "",
-        "stderr": "",
-        "cleanup_incomplete": False,
-    }
+    if args.no_agent:
+        reviewer = {
+            "status": "no_agent",
+            "review": None,
+            "stdout": "",
+            "stderr": "",
+            "cleanup_incomplete": False,
+        }
+    else:
+        reviewer = run_reviewer(
+            shlex.split(args.reviewer_cmd),
+            source_info["checkout"],
+            output,
+            prompt,
+            env,
+            args.agent_timeout,
+        )
     drifted = source_drifted(source_info, output)
-    cleanup_incomplete = any(result["cleanup_incomplete"] for result in test_results)
+    cleanup_incomplete = any(
+        result["cleanup_incomplete"] for result in test_results
+    ) or reviewer.get("cleanup_incomplete", False)
     status = (
         "source_drift"
         if drifted
@@ -789,7 +1091,16 @@ def run(args):
         if cleanup_incomplete
         else "native_evidence_unverified"
         if native_unverified
-        else "packet_ready"
+        else (
+            "packet_ready"
+            if args.no_agent
+            else "completed"
+            if reviewer["status"] == "parsed"
+            and all(result["exit_code"] == 0 for result in test_results)
+            else "tests_failed"
+            if reviewer["status"] == "parsed"
+            else reviewer["status"]
+        )
     )
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -807,7 +1118,7 @@ def run(args):
     print(f"{status}: {output / 'review_report.md'}")
     if any(result["exit_code"] != 0 for result in test_results):
         return 1
-    return 0 if status == "packet_ready" else 1
+    return 0 if status in {"completed", "tests_failed", "packet_ready"} else 1
 
 
 def main():
@@ -841,6 +1152,11 @@ def main():
         "--no-scope", action="store_true", help="Do not use systemd-run for tests"
     )
     parser.add_argument("--test-timeout", type=int, default=1200)
+    parser.add_argument("--agent-timeout", type=int, default=1200)
+    parser.add_argument("--reviewer-cmd", default="kimi", help="Reviewer CLI prefix")
+    parser.add_argument(
+        "--no-agent", action="store_true", help="Prepare evidence without an agent"
+    )
     parser.add_argument(
         "--cleanup", action="store_true", help="Remove the isolated checkout at the end"
     )
