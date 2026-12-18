@@ -25,8 +25,7 @@ def percentile(values, fraction):
     return values[max(0, min(len(values) - 1, math.ceil(len(values) * fraction) - 1))]
 
 
-async def request(client, args, index, kind, delay):
-    await asyncio.sleep(delay)
+async def request(client, args, index, kind, delay, *, deadline=None):
     rng = random.Random(args.seed + index)
     size = args.long_tokens if kind == "long" else args.short_tokens
     # Same token IDs on both runs; random prefixes avoid accidental prefix hits.
@@ -41,7 +40,7 @@ async def request(client, args, index, kind, delay):
         "logprobs": 0,
         "stream_options": {"include_usage": True},
     }
-    start = time.perf_counter()
+    start = None
     arrivals = []
     all_single_token = True
     output_tokens = None
@@ -49,42 +48,49 @@ async def request(client, args, index, kind, delay):
     finish_reason = None
     done = False
     try:
-        async with client.stream(
-            "POST", args.url.rstrip("/") + "/v1/completions", json=payload
-        ) as response:
-            response.raise_for_status()
-            async for line in response.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                data = line[6:]
-                if data == "[DONE]":
-                    done = True
-                    break
-                event = json.loads(data)
-                if "error" in event:
-                    raise RuntimeError(str(event["error"]))
-                usage = event.get("usage")
-                if usage:
-                    output_tokens = usage.get("completion_tokens")
-                for choice in event.get("choices", []):
-                    finish_reason = choice.get("finish_reason") or finish_reason
-                    tokens = (choice.get("logprobs") or {}).get("tokens", [])
-                    if tokens or choice.get("text"):
-                        arrivals.append(time.perf_counter())
-                        all_single_token &= len(tokens) == 1
-        if not done or finish_reason is None:
-            raise RuntimeError("Stream ended without completion")
-        if not arrivals or output_tokens != payload["max_tokens"]:
-            raise RuntimeError("Missing output/usage or unexpected output token count")
+        async with asyncio.timeout_at(deadline):
+            await asyncio.sleep(delay)
+            start = time.perf_counter()
+            async with client.stream(
+                "POST", args.url.rstrip("/") + "/v1/completions", json=payload
+            ) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    data = line[6:]
+                    if data == "[DONE]":
+                        done = True
+                        break
+                    event = json.loads(data)
+                    if "error" in event:
+                        raise RuntimeError(str(event["error"]))
+                    usage = event.get("usage")
+                    if usage:
+                        output_tokens = usage.get("completion_tokens")
+                    for choice in event.get("choices", []):
+                        finish_reason = choice.get("finish_reason") or finish_reason
+                        tokens = (choice.get("logprobs") or {}).get("tokens", [])
+                        if tokens or choice.get("text"):
+                            arrivals.append(time.perf_counter())
+                            all_single_token &= len(tokens) == 1
+            if not done or finish_reason is None:
+                raise RuntimeError("Stream ended without completion")
+            if not arrivals or output_tokens != payload["max_tokens"]:
+                raise RuntimeError("Missing output/usage or unexpected output token count")
+    except TimeoutError:
+        error = "Workload deadline reached"
     except (httpx.HTTPError, ValueError, RuntimeError) as exc:
-        error = str(exc)
+        error = str(exc) or type(exc).__name__
     gaps = [(b - a) * 1000 for a, b in zip(arrivals, arrivals[1:])]
     return {
         "request": index,
         "kind": kind,
         "error": error,
         "ttft_ms": (arrivals[0] - start) * 1000 if arrivals else None,
-        "duration_ms": (time.perf_counter() - start) * 1000,
+        "duration_ms": (
+            (time.perf_counter() - start) * 1000 if start is not None else None
+        ),
         "stream_gap_ms": gaps,
         "token_gap_ms": gaps if all_single_token and arrivals else None,
         "output_tokens": output_tokens,
@@ -104,8 +110,9 @@ async def run(args):
             if warmup["error"]:
                 raise RuntimeError("Warmup failed: " + warmup["error"])
         start = time.perf_counter()
+        deadline = asyncio.get_running_loop().time() + args.timeout
         jobs = [
-            request(client, args, i, "long", i * args.long_interval)
+            request(client, args, i, "long", i * args.long_interval, deadline=deadline)
             for i in range(args.long_requests)
         ]
         jobs += [
@@ -115,11 +122,13 @@ async def run(args):
                 args.long_requests + i,
                 "short",
                 args.short_delay + i * args.short_interval,
+                deadline=deadline,
             )
             for i in range(args.short_requests)
         ]
-        # An overall timeout bounds slow-drip streams as well as socket inactivity.
-        rows = await asyncio.wait_for(asyncio.gather(*jobs), args.timeout)
+        # Each stream shares the workload deadline, so stalled requests
+        # cannot discard evidence from the requests that finished.
+        rows = await asyncio.gather(*jobs)
         elapsed = time.perf_counter() - start
     short = [r for r in rows if r["kind"] == "short" and not r["error"]]
     token_gaps_available = bool(short) and all(
@@ -127,13 +136,16 @@ async def run(args):
     )
     token_gaps = [g for r in short for g in (r["token_gap_ms"] or [])]
     stream_gaps = [g for r in short for g in r["stream_gap_ms"]]
-    counts_available = all(r["output_tokens"] is not None for r in rows)
+    completed = sum(r["error"] is None for r in rows)
+    counts_available = completed == len(rows) and all(
+        r["output_tokens"] is not None for r in rows
+    )
     return {
         "evidence": "live_streaming_endpoint",
         "label": args.label,
         "config": vars(args),
         "elapsed_s": elapsed,
-        "failures": sum(r["error"] is not None for r in rows),
+        "failures": len(rows) - completed,
         "decode_token_gap_p99_ms": percentile(token_gaps, 0.99)
         if token_gaps_available
         else None,
