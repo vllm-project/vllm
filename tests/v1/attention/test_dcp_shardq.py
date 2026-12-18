@@ -710,8 +710,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 )
             assert builder.plan_context is not None
             assert index_builder.plan_context is not None
-            # One push kernel per builder's cache: MLA entries, and indexer
-            # values then their 4-byte scales.
+            # Push MLA entries, indexer values and scales separately.
             index_values = INDEX_ENTRY - 4
             push_keys = [
                 ((), dict(world=world, sections=sections, interleave=1))
@@ -758,8 +757,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 max_pages * PAGE * (mla_bytes + INDEX_ENTRY)
             )
 
-            # A kernel that an attention PCP step compiles after warmup, beyond those of
-            # the DCP path (which the runner's dummy runs warm), is a miss.
+            # Report kernels compiled after warmup.
             compiled: list[str] = []
             monitoring = [False]
 
@@ -806,8 +804,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                     randn(num_tokens, 32),
                 )
 
-                # The DCP path on the same step, while the workspace is too
-                # small for it.
+                # Force the DCP path by limiting workspace.
                 dcp.workspace_pages = lambda _: 16
                 dcp_metadata = builder.build(0, step)
                 assert dcp_metadata.prefill_batch is None
@@ -852,9 +849,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 out = forward(metadata).clone()
                 torch.accelerator.synchronize()
                 monitoring[0] = False
-                # Attention PCP's exchange kernels
-                # (vllm.v1.attention.ops.shardq) are not
-                # warmup-registered, under DCP as under TP.
+                # Exchange kernels are outside JIT warmup.
                 compiled[:] = [
                     c
                     for c in compiled
@@ -907,8 +902,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             index_context.gather(next_index)
             check_workspace(ws_mla, ws_index, rep, num_decodes=num_decodes)
 
-            # Model-wide PCP must gather even when cached prefixes exceed the
-            # workspace. Reusing its pages must preserve both caches.
+            # Model-wide PCP must reuse pages for oversized prefixes.
             lens = [(6000, 65)] * 4
             assert _num_pages(lens) > max_pages
             rep = Replicated(lens, mla_bytes)
@@ -919,10 +913,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             )
             check_workspace(context.gather(mla), index_context.gather(index), rep)
 
-            # Steps that keep the DCP path (each fits the workspace): fewer
-            # than sparse_mla_attention_pcp_min_tokens prefill tokens (after a
-            # decode token), which attention PCP does not split, and decodes
-            # alone.
+            # Short prefills and pure decodes stay on the DCP path.
             for lens in ([(100, 1), (3000, 600), (2900, 300)], [(100, 1), (3000, 1)]):
                 step = _common_metadata(lens, dcp=(world, rank))
                 assert builder.build(0, step).prefill_batch is None

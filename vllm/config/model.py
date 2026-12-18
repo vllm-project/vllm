@@ -1744,12 +1744,13 @@ class ModelConfig:
 
         prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
-        if (
-            decode_context_parallel_size > prefill_context_parallel_size
-            and not self.use_mla
-            # Each DCP group already shares one shard of the attention heads.
-            and parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
-            == tensor_parallel_size
+        q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
+        if not self.use_mla and q_tp != tensor_parallel_size:
+            if not self._model_info.supports_qkv_replication:
+                raise ValueError(f"{self.architecture} does not support -tp.q_proj.")
+        elif (
+            not self.use_mla
+            and decode_context_parallel_size > prefill_context_parallel_size
         ):
             if decode_context_parallel_size % prefill_context_parallel_size != 0:
                 raise ValueError(

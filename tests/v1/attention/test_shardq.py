@@ -69,12 +69,7 @@ def test_sp_split_matches_padded_contiguous_input(num_tokens, world):
     ],
 )
 def test_sp_requires_matching_projection_layout(
-    num_tokens,
-    input_tokens,
-    mode,
-    prefill_limit,
-    capture_limit,
-    expected,
+    num_tokens, input_tokens, mode, prefill_limit, capture_limit, expected
 ):
     """Graph capture and DP padding must preserve the local query layout."""
     metadata = _single_request(num_tokens, input_tokens, torch.device("cpu"))
@@ -242,8 +237,6 @@ def test_zigzag_layout_partitions_tokens(world, lens):
 
 
 def _pcp_config(monkeypatch, world, rank, min_tokens, index_topk, num_spec=0):
-    """A config for build_attention_pcp_batch, as rank `rank` of a `world`-rank
-    attention PCP group."""
     monkeypatch.setattr(
         shardq,
         "get_pcp_group",
@@ -280,11 +273,7 @@ def _cpu_step(query_lens, seq_lens=None):
 
 @pytest.mark.parametrize("num_spec", [0, 2])
 def test_build_attention_pcp_batch_after_indexer_decodes(monkeypatch, num_spec):
-    """The MLA and indexer builders derive the same batch from the step:
-    requests of at most 1 + num_spec tokens stay head-sharded, and the tokens
-    after them are split once they reach sparse_mla_attention_pcp_min_tokens,
-    a request is longer than the top-k and, under DCP, their requests fit the
-    gathered context's pages."""
+    """MLA and the indexer must split the same rows after speculative decodes."""
     vllm_config = _pcp_config(monkeypatch, 4, 1, 9100, 5299, num_spec)
     query_lens = [1 + num_spec] * 3 + [100, 5000, 4000]
     metadata = _cpu_step(query_lens)
@@ -325,10 +314,7 @@ def test_build_attention_pcp_batch_after_indexer_decodes(monkeypatch, num_spec):
 def test_build_attention_pcp_batch_requires_long_mean_context(
     monkeypatch, seq_lens, query_lens, expected
 ):
-    """Steps of short prefills skip ShardQ even above the token minimum: the
-    query-weighted mean sequence length must exceed
-    sparse_mla_attention_pcp_min_avg_context, which counts a short chunk deep into a
-    long prompt by its full context."""
+    """Count the full context of a short chunk deep into a long prompt."""
     metadata = _cpu_step(query_lens, seq_lens)
     vllm_config = _pcp_config(monkeypatch, 4, 0, 1, 2048)
     vllm_config.attention_config.sparse_mla_attention_pcp_min_avg_context = 4096
@@ -342,9 +328,7 @@ def test_build_attention_pcp_batch_requires_long_mean_context(
 def test_build_attention_pcp_batch_uses_hisparse_builder_boundary(
     monkeypatch, query_lens, num_decode_tokens
 ):
-    """Under HiSparse the builder classifies decodes with max_decode_query_len
-    and requires uniform decode lengths. Uniform decodes share the boundary
-    in both derivations; [4, 2, long] diverges and must skip ShardQ."""
+    """HiSparse requires a uniform decode prefix to share the split."""
     vllm_config = _pcp_config(monkeypatch, 4, 1, 1024, 2048, 3)
     vllm_config.attention_config.hisparse_config = object()
     metadata = _cpu_step(query_lens)
@@ -358,8 +342,7 @@ def test_build_attention_pcp_batch_uses_hisparse_builder_boundary(
 
 
 def test_build_attention_pcp_batch_uses_drafting_extra_slots(monkeypatch):
-    """max_decode_query_len includes drafter-added query slots, so a 5-token
-    request is still a decode when the drafter has one extra slot."""
+    """An extra draft slot extends the decode boundary to five tokens."""
     vllm_config = _pcp_config(monkeypatch, 4, 1, 1024, 2048, 3)
     vllm_config.speculative_config.max_num_new_slots_for_drafting = 1
     split = build_attention_pcp_batch(_cpu_step([5, 5, 4096]), vllm_config)
@@ -617,8 +600,9 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                 device,
                 arange_block_indices=True,
             )
-            for enabled in (False, True):
-                prefix = f"layer_{enabled}"
+            for eligible, draft in ((False, False), (True, True), (True, False)):
+                enabled = eligible and not draft
+                prefix = f"layer_{eligible}_{draft}"
                 with torch.device(device):
                     layer = MLAAttention(
                         num_heads=32 // world,
@@ -633,16 +617,17 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                         prefix=prefix,
                         attn_backend=FlashMLASparseBackend,
                         use_sparse=True,
+                        shardq_eligible=eligible,
                         topk_indices_buffer=torch.empty(
                             (2112, 2048), dtype=torch.int32
                         ),
                     )
-                # A draft layer stays out of the split.
-                layer.is_draft_layer = not enabled
+                assert layer.impl.use_shardq == eligible
+                layer.is_draft_layer = draft
                 builder = FlashMLASparseBackend.get_builder_cls()(
                     layer.get_kv_cache_config(config).spec, [prefix], config, device
                 )
-                assert layer.parallel_group is ParallelGroup.ATTENTION
+                assert (layer.parallel_group is ParallelGroup.ATTENTION) == eligible
                 metadata = builder.build(0, common)
                 assert (metadata.prefill_batch is not None) == enabled
                 assert metadata.prefill is not None
@@ -735,8 +720,7 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
 
 @pytest.mark.parametrize("hisparse", [False, True])
 def test_builder_selects_mqa_for_attention_pcp_rows(hisparse):
-    """The real builder must select the route after computing the ShardQ split,
-    with and without HiSparse."""
+    """Select the MQA route only after resolving the split and HiSparse."""
     world = 2
     if not current_platform.is_cuda() or torch.accelerator.device_count() < world:
         pytest.skip("requires two CUDA GPUs for FlashMLA ShardQ")

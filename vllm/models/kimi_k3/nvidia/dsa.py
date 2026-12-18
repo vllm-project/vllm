@@ -666,6 +666,7 @@ class KimiK3DSAAttention(nn.Module):
             cache_config,
             quant_config,
             prefix,
+            shardq_eligible=True,
         )
 
         # Dense-MHA prefills never read the top-k indices (PCP excluded, as

@@ -302,7 +302,7 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
     outputs = []
     layouts = []
     sequence_parallel = not use_lora and residual_sp_min_tokens > 0
-    pcp_sizes = {"attention": 2} if use_shardq else {}
+    pcp_sizes = {} if use_shardq else {"attention": 1}
     if use_lora:
         # LoRA needs global row indices, so Q must stay head-sharded.
         pcp_sizes["q_proj"] = 2
@@ -383,7 +383,7 @@ def test_parallel_groups_match_tp(shardq_runner, shardq_checkpoint, monkeypatch)
             shardq_checkpoint,
             tensor_parallel_size=2 // pcp,
             prefill_context_parallel_size=pcp,
-            prefill_context_parallel_group_sizes={"q_proj": q_pcp},
+            prefill_context_parallel_group_sizes={"q_proj": q_pcp, "attention": q_pcp},
             decode_context_parallel_size=dcp,
             decode_context_parallel_group_sizes={"indexer": indexer_dcp},
             dcp_comm_backend="ag_rs",
