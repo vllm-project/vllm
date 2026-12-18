@@ -97,7 +97,7 @@ def _silu_mul_fp8_quant_deep_gemm(
     BLOCK: tl.constexpr,
     NUM_STAGES: tl.constexpr,
 ):
-    G = H // GROUP_SIZE
+    G = tl.cdiv(H, GROUP_SIZE)
 
     # map program id -> (e, g)
     pid = tl.program_id(0)
@@ -111,7 +111,7 @@ def _silu_mul_fp8_quant_deep_gemm(
     n_tokens = tl.load(counts_ptr + e * stride_counts_e).to(tl.int64)
 
     cols = tl.arange(0, BLOCK).to(tl.int64)
-    mask = cols < BLOCK
+    mask = (g * GROUP_SIZE + cols) < H
 
     base_input_offset = e * stride_i_e + g * GROUP_SIZE * stride_i_h
     base_gate_offset = base_input_offset + cols * stride_i_h
@@ -199,11 +199,12 @@ def persistent_masked_m_silu_mul_quant(
     * `y_q`: FP8 tensor, shape (E, T, H), same layout as y[..., :H]
     * `y_s` depends on quant_scale_fmt,
       - quant_scale_fmt == FLOAT32,
-         `y_s`: FP32 tensor, shape (E, T, H // group_size), strides (T*G, 1, T)
+         `y_s`: FP32 tensor, shape (E, T, G), strides (T*G, 1, T)
       - quant_scale_fmt == E8M0,
-         `y_s`: Int32 tensor, shape (E, T, H // group_size // 4), strides (T*G, 1, T)
+         `y_s`: Int32 tensor, shape (E, T, cdiv(G, 4)), strides (T*cdiv(G, 4), 1, T)
       - quant_scale_fmt == E8M0_FLOAT32_SPARSE
-         `y_s`: FP32 tensor, shape (E, T, H // group_size), strides (T*G, 1, T)
+         `y_s`: FP32 tensor, shape (E, T, G), strides (T*G, 1, T)
+      where `G = cdiv(H, group_size)`.
     Let NUM_WARPS be the number of warps in a single thread block and
     `GROUP_SIZE = 128` be the size of the quantization group.
     """
