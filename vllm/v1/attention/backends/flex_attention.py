@@ -1166,7 +1166,14 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         direct_build = self.direct_build and uses_paged_kv
         max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
         page_to_logical = page_owner_bits = None
-        if envs.VLLM_BATCH_INVARIANT and current_platform.is_rocm() and direct_build:
+        # R-SWA leaves freed gap blocks in the block table; a reused page would
+        # then be listed by its old owner too and corrupt page_to_logical.
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and current_platform.is_rocm()
+            and direct_build
+            and not use_rswa
+        ):
             page_to_logical, page_owner_bits = page_ownership_tables(
                 block_table_tensor,
                 seq_lens,
