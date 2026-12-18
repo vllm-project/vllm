@@ -722,3 +722,9 @@ class TestXgrammarBackend:
                 f"The schema changed to {schema}, but it should stay "
                 '{"type": "object"}.'
             )
+
+        @pytest.mark.parametrize("backend", ["guidance", "outlines"])
+        def test_other_backends_reject_the_limit(self, backend):
+            message = r"max_whitespace_cnt is only supported for the xgrammar backend\."
+            with pytest.raises(ValueError, match=message):
+                StructuredOutputsConfig(backend=backend, max_whitespace_cnt=32)
