@@ -11,6 +11,7 @@ import torch
 from torch import nn
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.quantization import user_activation_override
 from vllm.distributed.communication_op import (
@@ -18,6 +19,7 @@ from vllm.distributed.communication_op import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.fused_moe import (
@@ -62,7 +64,7 @@ from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_padding_mask
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
@@ -266,6 +268,18 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
             and hidden_states.shape[1] == moe.hidden_dim_unpadded
             and intermediate_is_unpadded
         )
+
+
+def _shard_padding(rows: int) -> torch.Tensor | None:
+    """Which of this rank's `rows` `sp_shard` rows are padding (the step's
+    padding mask, sharded as the rows are), or None without a mask."""
+    if not (envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available()):
+        return None
+    is_padding = get_forward_context().is_padding
+    if is_padding is None:
+        return None
+    padding = sp_padding_mask(is_padding, hidden_states=is_padding)
+    return padding if padding.shape[0] == rows else None
 
 
 class ErgoMoE(nn.Module, WeightReloadValidator):
@@ -661,8 +675,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
 
     def _forward_fused_ep(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Fused-EP MoE with the replicated shared expert on this rank's
-        `sp_shard` rows: no TP collective. Padding rows are routed like any
-        row; their outputs are dropped with the stream's padding."""
+        `sp_shard` rows: no TP collective. Padding rows (the step's CUDA graph
+        padding and the shard's own) are not dispatched."""
         assert self.akr_fused_ep is not None and self.replicated_shared is not None
         x = x.contiguous()
         router_logits, _ = self.gate(x)
@@ -671,6 +685,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             router_logits=router_logits,
             topk_indices_dtype=torch.int32,
         )
+        if (padding := _shard_padding(x.shape[0])) is not None:
+            topk_ids = topk_ids.masked_fill(padding.unsqueeze(1), -1)
         routed = self.akr_fused_ep(x, topk_weights, topk_ids, self.eps)
         return routed, self.replicated_shared(x, self.shared_act_fn)
 
