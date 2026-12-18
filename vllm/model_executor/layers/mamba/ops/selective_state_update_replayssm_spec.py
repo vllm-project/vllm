@@ -34,8 +34,10 @@ def _replay_ring(
     stride_B_cache_dstate,
     RING_BUFFER_LEN: tl.constexpr,
 ):
+    # Both the start and the replay span fit in the ring, so wrap at most once.
     for j in range(num_tokens):
-        row = (ring_start + j) % RING_BUFFER_LEN
+        row = ring_start + j
+        row = tl.where(row >= RING_BUFFER_LEN, row - RING_BUFFER_LEN, row)
         x = tl.load(
             x_cache_ptr + row * stride_x_cache_pos + offs_m * stride_x_cache_dim,
             mask=offs_m < dim,
@@ -109,9 +111,9 @@ def _replayssm_spec_kernel(
     state_batch_indices_ptr,
     pad_slot_id,
     batch,
-    dim,
-    dstate,
-    nheads_ngroups_ratio,
+    dim: tl.constexpr,
+    dstate: tl.constexpr,
+    nheads_ngroups_ratio: tl.constexpr,
     stride_ring_start,
     stride_prev_num_accepted,
     stride_state_batch,
@@ -157,8 +159,8 @@ def _replayssm_spec_kernel(
     HAS_D: tl.constexpr,
 ):
     pid_m = tl.program_id(axis=0)
-    pid_b = tl.program_id(axis=1)
-    pid_h = tl.program_id(axis=2)
+    pid_h = tl.program_id(axis=1)
+    pid_b = tl.program_id(axis=2)
 
     slot = tl.load(state_batch_indices_ptr + pid_b).to(tl.int64)
     if slot == pad_slot_id:
@@ -232,7 +234,8 @@ def _replayssm_spec_kernel(
     MAX_SEQLEN: tl.constexpr = RING_BUFFER_LEN - MAX_WINDOW
     # Handle the remainder first, leaving a full final chunk with no carry.
     # For example, T=6 splits as 2 + 4 and T=7 as 1 + 2 + 4.
-    WIDTHS: tl.constexpr = (8,) if USE_MMA else (1, 2, 4)
+    MMA_WIDTH: tl.constexpr = 4 if MAX_SEQLEN == 4 else 8
+    WIDTHS: tl.constexpr = (MMA_WIDTH,) if USE_MMA else (1, 2, 4)
     REM: tl.constexpr = MAX_SEQLEN % 4
     BOUNDS: tl.constexpr = (
         (0, MAX_SEQLEN) if USE_MMA else (0, MAX_SEQLEN % 2, REM, MAX_SEQLEN)
@@ -395,17 +398,18 @@ def selective_state_update_replayssm_spec(
     if batch == 0:
         return out
 
-    # On CUDA a single 8-row MMA tile replaces multiple narrow chunks.
+    # Project the full window in a single four- or eight-row MMA tile.
     use_mma = (
         torch.version.cuda is not None
-        and 4 < max_seqlen <= 8
+        and 4 <= max_seqlen <= 8
         and B.dtype == C.dtype == torch.bfloat16
         and dstate >= 16
     )
     small_batch = batch * nheads <= 128
     tile_m = 8 if small_batch and not use_mma else 16
     block_size_m = min(triton.next_power_of_2(dim), tile_m)
-    grid = (triton.cdiv(dim, block_size_m), batch, nheads)
+    # Schedule heads that share a request and its replay length together.
+    grid = (triton.cdiv(dim, block_size_m), nheads, batch)
     D_strides = (D.stride(0), D.stride(1)) if D is not None else (0, 0)
     with torch.accelerator.device_index(x.device.index):
         _replayssm_spec_kernel[grid](
