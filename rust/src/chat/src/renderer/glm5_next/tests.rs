@@ -328,15 +328,15 @@ fn tool_references_expand_like_existing_hf_renderer() {
     }
 }
 
-/// A tool that a search loaded reaches the template as a deferred tool: it is
-/// not listed up front, and the result's reference expands to its definition,
-/// as the checkpoint templates render a declared deferred tool.
 #[test]
 fn tool_declaration_text_renders_as_its_message() {
     let native = Glm5NextChatRenderer::default();
     assert_tool_declaration_lists_tools_up_front(|request| native.render(request).unwrap().prompt);
 }
 
+/// A tool that a search loaded reaches the template as a deferred tool: it is
+/// not listed up front, and the result's reference expands to its definition,
+/// as the checkpoint templates render a declared deferred tool.
 #[test]
 fn tools_loaded_by_tool_search_expand_like_declared_deferred_tools() {
     let native = Glm5NextChatRenderer::default();

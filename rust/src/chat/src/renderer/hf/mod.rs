@@ -472,9 +472,10 @@ fn to_template_message<'a>(
         },
         // Only a template that names `developer` gets here
         // (`DeveloperRole::lower`): the declaration is a message of its
-        // text's role with the tools, a developer message without text.
+        // text's role with the tools. Without text it is a developer message
+        // with empty content: `""`, or `[]` when the template reads parts.
         ChatMessage::ToolDeclaration { tools, text } => {
-            let empty = ChatContent::Text(String::new());
+            let empty = ChatContent::Parts(Vec::new());
             let (role, content) = match text {
                 Some(OperatorText {
                     role: OperatorRole::System,
@@ -1565,21 +1566,35 @@ mod tests {
     }
 
     /// A template that names `developer` gets a tool declaration as a message
-    /// of its text's role with the tools, a developer message without text.
+    /// of its text's role with the tools. Without text it is a developer
+    /// message with empty content: `""`, or `[]` when the template reads parts.
     #[test]
     fn tool_declaration_reaches_native_template_as_message_with_tools() {
-        let template = "{% set developer_role = 'developer' %}{{ messages[1].role }}|{{ messages[1].content }}|{{ messages[1].tools[0].function.name }}";
-        let rendered = [
+        let roles = [
             Some(OperatorRole::System),
             Some(OperatorRole::Developer),
             None,
-        ]
-        .map(|role| render(Some(template), &tool_declaration_request(role)).unwrap());
+        ];
+        let template = "{% set developer_role = 'developer' %}{{ messages[1].role }}|{{ messages[1].content }}|{{ messages[1].tools[0].function.name }}";
+        let rendered =
+            roles.map(|role| render(Some(template), &tool_declaration_request(role)).unwrap());
         expect![[r#"
             [
                 "system|policy|lookup",
                 "developer|policy|lookup",
                 "developer||lookup",
+            ]
+        "#]]
+        .assert_debug_eq(&rendered);
+
+        let template = "{% set developer_role = 'developer' %}{% for message in messages %}{{ message.role }}{% for part in message.content %}[{{ part.text }}]{% endfor %};{% endfor %}";
+        let rendered =
+            roles.map(|role| render(Some(template), &tool_declaration_request(role)).unwrap());
+        expect![[r#"
+            [
+                "user[question];system[policy];",
+                "user[question];developer[policy];",
+                "user[question];developer;",
             ]
         "#]]
         .assert_debug_eq(&rendered);

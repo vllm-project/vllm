@@ -985,13 +985,13 @@ fn tool_references_to_unlisted_tools_render_as_schema_lines() {
     .assert_eq(result);
 }
 
-/// A tool that a search loaded is not listed up front, so the prompt before
-/// the search stays its prefix, and the result is the tool's schema line.
 #[test]
 fn tool_declaration_text_renders_as_its_message() {
     assert_tool_declaration_lists_tools_up_front(render_request);
 }
 
+/// A tool that a search loaded is not listed up front, so the prompt before
+/// the search stays its prefix, and the result is the tool's schema line.
 #[test]
 fn tools_loaded_by_tool_search_render_as_schema_lines() {
     let prompt = assert_tool_search_keeps_prompt_prefix(render_request);

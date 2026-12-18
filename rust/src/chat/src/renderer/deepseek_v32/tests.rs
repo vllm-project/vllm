@@ -558,8 +558,6 @@ fn tool_references_render_as_schema_lines() {
     "#]].assert_eq(results);
 }
 
-/// A tool that a search loaded is not listed up front, so the prompt before
-/// the search stays its prefix, and the result is the tool's schema line.
 /// A system turn and a developer turn each carry the tools of a declaration,
 /// and a declaration without text is a developer turn.
 #[test]
@@ -595,6 +593,8 @@ fn tool_declaration_text_follows_its_role() {
     .assert_eq(&after_user(None));
 }
 
+/// A tool that a search loaded is not listed up front, so the prompt before
+/// the search stays its prefix, and the result is the tool's schema line.
 #[test]
 fn tools_loaded_by_tool_search_render_as_schema_lines() {
     let prompt = assert_tool_search_keeps_prompt_prefix(render_request);
