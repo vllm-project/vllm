@@ -44,7 +44,10 @@ from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
-from vllm.model_executor.layers.fused_moe.utils import fi_moe_largest_bucket
+from vllm.model_executor.layers.fused_moe.utils import (
+    fi_moe_largest_bucket,
+    flashinfer_autotune_skip_for_host_weights,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Static,
@@ -702,41 +705,42 @@ class TrtLlmMxfp4LoRAExperts(_TrtLlmLoRAExpertsBase, TrtLlmMxfp4ExpertsBase):
         topk_ids, topk_weights = topk_ids_and_weights
         # See TrtLlmBf16LoRAExperts.invoke_routed_moe for the return contract.
         do_finalize = gemm1_lora_delta is None
-        ret = trtllm_fp4_block_scale_routed_moe(
-            topk_ids=(topk_ids.to(torch.int32), topk_weights),
-            routing_bias=None,
-            hidden_states=hidden_states,
-            hidden_states_scale=None,
-            gemm1_weights=w1,
-            gemm1_weights_scale=self.w1_scale,
-            # With a delta the bias is folded into it (prepare_gemm1_lora_delta).
-            gemm1_bias=self.w1_bias if do_finalize else None,
-            gemm1_alpha=self.gemm1_alpha,
-            gemm1_beta=self.gemm1_beta,
-            gemm1_clamp_limit=self.gemm1_clamp_limit,
-            gemm2_weights=w2,
-            gemm2_weights_scale=self.w2_scale,
-            gemm2_bias=self.w2_bias,
-            output1_scale_scalar=None,
-            output1_scale_gate_scalar=None,
-            output2_scale_scalar=None,
-            num_experts=global_num_experts,
-            top_k=self.topk,
-            n_group=None,
-            topk_group=None,
-            intermediate_size=self.intermediate_size_per_partition,
-            local_expert_offset=self.ep_rank * self.local_num_experts,
-            local_num_experts=self.local_num_experts,
-            routed_scaling_factor=None,
-            # Routing is already done; Renormalize is a safe default.
-            routing_method_type=RoutingMethodType.Renormalize,
-            do_finalize=do_finalize,
-            enable_pdl=True,
-            activation_type=self._flashinfer_activation_type(
-                self.moe_config.activation
-            ),
-            output=output if do_finalize else None,
-            tune_max_num_tokens=fi_moe_largest_bucket(self.moe_config),
-            gemm1_lora_delta=gemm1_lora_delta,
-        )
+        with flashinfer_autotune_skip_for_host_weights(w1, w2):
+            ret = trtllm_fp4_block_scale_routed_moe(
+                topk_ids=(topk_ids.to(torch.int32), topk_weights),
+                routing_bias=None,
+                hidden_states=hidden_states,
+                hidden_states_scale=None,
+                gemm1_weights=w1,
+                gemm1_weights_scale=self.w1_scale,
+                # With a delta the bias is folded into it (prepare_gemm1_lora_delta).
+                gemm1_bias=self.w1_bias if do_finalize else None,
+                gemm1_alpha=self.gemm1_alpha,
+                gemm1_beta=self.gemm1_beta,
+                gemm1_clamp_limit=self.gemm1_clamp_limit,
+                gemm2_weights=w2,
+                gemm2_weights_scale=self.w2_scale,
+                gemm2_bias=self.w2_bias,
+                output1_scale_scalar=None,
+                output1_scale_gate_scalar=None,
+                output2_scale_scalar=None,
+                num_experts=global_num_experts,
+                top_k=self.topk,
+                n_group=None,
+                topk_group=None,
+                intermediate_size=self.intermediate_size_per_partition,
+                local_expert_offset=self.ep_rank * self.local_num_experts,
+                local_num_experts=self.local_num_experts,
+                routed_scaling_factor=None,
+                # Routing is already done; Renormalize is a safe default.
+                routing_method_type=RoutingMethodType.Renormalize,
+                do_finalize=do_finalize,
+                enable_pdl=True,
+                activation_type=self._flashinfer_activation_type(
+                    self.moe_config.activation
+                ),
+                output=output if do_finalize else None,
+                tune_max_num_tokens=fi_moe_largest_bucket(self.moe_config),
+                gemm1_lora_delta=gemm1_lora_delta,
+            )
         return [output] if do_finalize else list(ret)

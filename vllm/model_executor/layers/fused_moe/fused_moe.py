@@ -35,6 +35,9 @@ from vllm.model_executor.layers.fused_moe.utils import (
     resolve_moe_use_td,
     warn_if_moe_use_td_ineffective,
 )
+from vllm.model_executor.layers.fused_moe.utils import (
+    weights_host_resident as _weights_host_resident,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils.allocation import set_triton_allocator
@@ -1892,12 +1895,6 @@ direct_register_custom_op(
     op_func=fused_experts_op,
     fake_impl=fused_experts_op_fake,
 )
-
-
-def _weights_host_resident(*weights: torch.Tensor) -> bool:
-    """True when any of the expert weights is read from host memory in place,
-    as UVA weight offloading (`--offload-backend uva`) leaves them."""
-    return any(getattr(w, "_vllm_is_uva_offloaded", False) for w in weights)
 
 
 def _prepare_expert_assignment(
