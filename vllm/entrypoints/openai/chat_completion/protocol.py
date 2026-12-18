@@ -1046,6 +1046,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 f" in `tool_choice`! {correct_usage_message}",
                 parameter="tool_choice.function.name",
             )
+        if not isinstance(tools, list) or any(
+            not isinstance(tool, dict)
+            or not isinstance(tool_fn := tool.get("function"), dict)
+            or not isinstance(tool_fn.get("name"), str)
+            for tool in tools
+        ):
+            return data
         if any(tool["function"]["name"] == function_name for tool in tools):
             return data
         raise VLLMValidationError(
