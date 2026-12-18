@@ -17,7 +17,13 @@ r H/TP .. (its hidden columns), both whole along K:
             x the route weight in top-k order -> the AR3 partial of slot
             group b // P (the reduce sums the TP groups' partials)
 
-The per-pick norm needs only the partial sums of squares across ranks."""
+The per-pick norm needs only the partial sums of squares across ranks. The
+shared down projection holds this rank's H/TP rows whole along the shared
+intermediate (every rank's HS columns, pushed to every rank's HSX by the
+shared up): CTA b computes its row-group pair over K chunk b // P (rank
+b // P's HS) -> bf16 partials -> AR2 slot b // P, the K chunk the partial
+covers, so AR2 sums the same partials in the same order as with W_down split
+along K; the boundary norms the shared row."""
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -25,15 +31,16 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES
+from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES, row_sum
 from vllm.models.ergo.amd.mono.common.ops import sfresh64, sload64
-from vllm.models.ergo.amd.mono.common.sync import Addr
+from vllm.models.ergo.amd.mono.common.sync import Addr, _spin
 from vllm.models.ergo.amd.mono.ops import (
     CM_NT,
     CM_SYS,
     bf2_f32,
     bf16_round,
     hw_rsq,
+    mfma_bf16,
     rsrc,
     traced,
     uniform,
@@ -43,10 +50,16 @@ from vllm.models.ergo.amd.mono.ops import (
 )
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
 from vllm.models.ergo.amd.mono.stages import experts as X
+from vllm.models.ergo.amd.mono.stages import gemv
+from vllm.models.ergo.amd.mono.stages import shared as SH
 from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
-from vllm.models.ergo.amd.mono.stages.route import pick_weight
+from vllm.models.ergo.amd.mono.stages.route import pick_index, pick_weight
 
 H, I, E, TOPK = L.HIDDEN, L.INTER, L.EXPERTS, L.TOPK  # noqa: E741
+SI = L.SHARED_INTER
+# a HSX word with either bf16 half's sign bit set is not written yet (`SH.up`
+# clears the bits of a written pair; the re-arm sets every bit)
+HS_TAG = -0x7FFF8000  # 0x80008000
 ROWS, TILE_M = L.ROWS, L.TILE_M
 UG_COLS = X.UG_COLS
 INTERS_WORDS = X.INTERS_WORDS
@@ -89,13 +102,13 @@ def w2_bytes(tp):
 
 
 def _treg(c, region):
-    """Every rank's TPX peer region `region` (tinter / tinters: addresses,
-    tssqe: a mailbox), re-loaded from the peers table where used (one
+    """Every rank's TPX peer region `region` (tinter / tinters / tshs:
+    addresses, tssqe: a mailbox), re-loaded from the peers table where used (one
     opaque base a call, so neither hoisted nor kept live across stages)."""
     base = sfresh64(c["peers_tab"])
     off = fx.Int64(c["tpx_offs"][region]) + c["par_half"]
     vals = [sload64(base + fx.Int64(8 * p)) + off for p in range(c["tp"])]
-    if region in ("tinter", "tinters"):
+    if region in ("tinter", "tinters", "tshs"):
         return vals
     return [Addr(a.region, a.space, v) for a, v in zip(c[region], vals)]
 
@@ -187,7 +200,7 @@ def ug_task(c, task, ops, half, close):
     pair = fp8x2(v, xshfl(v, 1), code)
     # sign bits clear even for a NaN, so a written word never reads as pending
     word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
-    k = fx.ptr_load(rt["kof"] + (fx.min(u, slots_max(s) - 1) * sp + fx.min(ti, s - 1)))
+    k = pick_index(rt, fx.min(u, slots_max(s) - 1) * sp + fx.min(ti, s - 1))
     tinter, tinters = _treg(c, "tinter"), _treg(c, "tinters")
     if (ti < s) & (k >= 0):
         pick = ti * TOPK + k
@@ -327,7 +340,7 @@ def run_down(c, nu, w0, fin):
         jl, tt = jj // sp, jj % sp
         u = sg + tp * jl
         if (jj < n) & (u < nu) & (tt < s):
-            k = fx.ptr_load(rt["kof"] + (u * sp + tt))
+            k = pick_index(rt, u * sp + tt)
             if k >= 0:
                 v = fx.ptr_load(c["ssq_lds"] + (jl * sp + tt))
                 for p in range_constexpr(tp):
@@ -424,4 +437,88 @@ def stage_combine(c):
                     acc[d] = acc[d] + bf16_round(ys[d] * r * scs[k][d]) * wt
         v0, v1 = bf16_round(acc[0]), bf16_round(acc[1])
         AR.push(c, "ar3", t, col0 + 2 * rp, [v0, v1], src=sg)
+    gpu.barrier()
+
+
+# ---------------------------------------------------------------- shared
+def shared_down_loads(c):
+    """CTA b's shared-down weights: this rank's output row groups 2 (b % P),
+    +1 (P = `pairs`), K chunk b // P (rank b // P's HS columns)."""
+    tp, si = c["tp"], c["si"]
+    np_ = pairs(tp)
+    rp, kc = c["bid"] % np_, c["bid"] // np_
+    return [
+        SH._wloads(c, "w_sd", hslice(tp), (2 * rp + j) * ROWS, si, ldk=SI, k0=kc * si)
+        for j in range(2)
+    ]
+
+
+@traced
+def stage_shared_down(c, dops):
+    """CTA b's two output row groups over K chunk b // P: rank b // P's HS
+    columns of HSX (re-loaded until written) x the weights `dops` -> bf16
+    partials -> every rank's AR2 at slot b // P."""
+    s, tid, lane, wave, red, si, tp = (
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+        c["si"],
+        c["tp"],
+    )
+    assert s <= TILE_M
+    np_ = pairs(tp)
+    rp0, kc = c["bid"] % np_, c["bid"] // np_
+    per, n = gemv.chunks(si)
+    g = lane // ROWS
+    t = fx.min(lane % ROWS, s - 1)
+    r_x = rsrc(c["hsx"], s * SI * 2)
+    dops = [SH._bf(c, "w_sd", d) for d in dops]
+
+    def load_all():
+        ws = []
+        for i in range_constexpr(per):
+            kk = fx.min(wave + WAVES * i, n - 1) * gemv.KCH + g * 8
+            for q in range_constexpr(4):
+                v = X._ld4(r_x, (t * SI + kc * si + kk + 32 * q) // 2, CM_SYS)
+                ws += [v[d] for d in range(4)]
+        return fx.Vector.from_elements(ws, fx.Int32)
+
+    def pending(v):
+        d = v[0]
+        for e in range_constexpr(1, 16 * per):
+            d = d | v[e]
+        return (d & fx.Int32(HS_TAG)) != 0
+
+    xs = _spin(load_all, pending)
+    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
+    for i in range_constexpr(per):
+        for q in range_constexpr(4):
+            w0 = dops[0][i][q].bitcast(fx.BFloat16)
+            w1 = dops[1][i][q].bitcast(fx.BFloat16)
+            xb = fx.Vector.from_elements(
+                [xs[16 * i + 4 * q + d] for d in range(4)], fx.Int32
+            )
+            if const_expr(gemv.const_live(per, n)):
+                live = wave + WAVES * i < n
+                xb = fx.Vector.from_elements(
+                    [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
+                )
+            xbf = xb.bitcast(fx.BFloat16)
+            accs[0] = mfma_bf16(w0, xbf, accs[0])
+            accs[1] = mfma_bf16(w1, xbf, accs[1])
+    red_stride = WAVES * 64 * 4
+    fx.ptr_store(accs[0], red + (wave * 64 + lane) * 4)
+    fx.ptr_store(accs[1], red + (red_stride + (wave * 64 + lane) * 4))
+    gpu.barrier()
+    half_thr = s * (ROWS // 2)
+    if tid < 2 * half_thr:
+        j = tid // half_thr
+        rem = tid % half_thr
+        tt, rp = rem // (ROWS // 2), rem % (ROWS // 2)
+        rptr = red + j * red_stride
+        col = c["rank"] * hslice(tp) + (2 * rp0 + j) * ROWS + 2 * rp
+        vs = [bf16_round(row_sum(rptr, 2 * rp + d, tt)) for d in range(2)]
+        AR.push(c, "ar2", tt, col, vs, src=kc)
     gpu.barrier()

@@ -24,6 +24,20 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   online MXFP8): only with `kernel_config.amd_kernels.ergo_ffn_packed_weights`.
 - `shared_overlap`: under `moe_experts`, the shared expert's GEMMs on the aux
   stream beside the routing and the experts.
+- `tp_stage1`: under TP-sharded experts, stage 1 of the MXFP8 prefill chain on
+  copy-engine steps on MXFP8 rows, with the GEMM1 epilogue writing the MXFP8
+  intermediate (`moe.relu2_gemm1_mxfp8`), in place of AITER's BF16-activation
+  stage 1 and the separate quant.
+- `tp_stage2`: under TP-sharded experts with the intermediate gathered on the
+  copy engines, stage 2 reads every rank's MXFP8 intermediate where it landed
+  (`moe.relu2_gemm2_mxfp8`), in place of the gather into rows, the sorts and
+  AITER's stage 2.
+- `tp_fused`: under TP-sharded experts with MXFP8 activations on a TP4 / TP8
+  group of one node, the steps whose rows the entry takes run the routed
+  experts and the shared expert's normed rows in one cross-rank launch after a
+  sort launch (`moe.relu2_norm_tensor_parallel`), on the no-sort router's MXFP8
+  rows and its own copy of the gate (+4 MiB per layer), in place of the whole
+  TP chain after the shared up projection.
 
 Every route serves the rows its entry accepts; anything else runs the stock
 path. `amd_kernels` imports are lazy.
@@ -55,6 +69,9 @@ ROUTES = AmdKernelsRoutes(
         "shared_ffn",
         "dense_ffn",
         "shared_overlap",
+        "tp_stage1",
+        "tp_stage2",
+        "tp_fused",
     ),
     needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
 )
@@ -137,47 +154,115 @@ def rocm_aiter_relu2_mxfp4_routes(
     expert_mask: torch.Tensor | None,
 ) -> torch.Tensor:
     """One unweighted GEMM2 row per route, `[num_tokens * top_k, hidden]`, for
-    gate-only ReLU² MXFP4 experts with bf16 activations.
-
-    Stage 1 runs on the unexpanded input with the top-k sort and writes the
-    `[num_tokens, top_k, intermediate]` activations. Stage 2 runs on them
-    re-sorted as top-1 rows, so it writes each route's row instead of summing
-    the routes. Rows of routes to experts on other ranks stay zero.
-    """
-    from aiter import ActivationType
-    from aiter.fused_moe import (
-        cktile_moe_stage1,
-        cktile_moe_stage2,
-        get_inter_dim,
-        moe_sorting,
-    )
-
+    gate-only ReLU² MXFP4 experts with bf16 activations. Rows of routes to
+    experts on other ranks stay zero."""
     num_tokens, top_k = topk_ids.shape
-    _, hidden_size, inter_dim = get_inter_dim(w1.shape, w2.shape)
-    num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
-    block_m = _relu2_routes_block_m(num_tokens * top_k)
     topk_ids = topk_ids.to(torch.int32)
     ones = torch.ones(
         num_tokens, top_k, dtype=torch.float32, device=hidden_states.device
     )
+    act = relu2_mxfp4_stage1(
+        hidden_states, w1, w2, w1_scale, topk_ids, ones, expert_mask
+    )
+    srt = relu2_route_sort(topk_ids, ones, w2, hidden_states.dtype, expert_mask)
+    return relu2_mxfp4_stage2(
+        act.view(num_tokens * top_k, -1), None, w1, w2, w2_scale, srt
+    )
 
-    sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
+
+def relu2_topk_sort(
+    topk_ids: torch.Tensor,
+    ones: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    dtype: torch.dtype,
+    expert_mask: torch.Tensor | None = None,
+) -> tuple:
+    """Stage 1's top-k sort (`relu2_mxfp4_stage1`): sorted ids, weights,
+    expert ids and valid counts, at `_relu2_routes_block_m` of the routes."""
+    from aiter.fused_moe import get_inter_dim, moe_sorting
+
+    _, hidden_size, _ = get_inter_dim(w1.shape, w2.shape)
+    num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
+    return moe_sorting(
         topk_ids,
         ones,
         num_experts,
         hidden_size,
-        hidden_states.dtype,
-        block_size=block_m,
+        dtype,
+        block_size=_relu2_routes_block_m(topk_ids.numel()),
         expert_mask=expert_mask,
         accumulate=False,
+    )[:4]
+
+
+def tp_stage1_blocker(
+    w1: torch.Tensor, w1_scale: torch.Tensor, rows: int, top_k: int
+) -> str | None:
+    """Why route `tp_stage1` can't serve a call of `rows` tokens on this
+    layer's TP-sharded experts, or None: `amd_kernels`'
+    `relu2_gemm1_mxfp8_blocker`, from metadata."""
+    try:
+        from amd_kernels.moe import relu2_gemm1_mxfp8_blocker
+    except ImportError:
+        return "amd_kernels has no relu2_gemm1_mxfp8"
+    hidden = 2 * w1.shape[-1]
+
+    def meta(*shape: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.empty(shape, dtype=dtype, device="meta")
+
+    return relu2_gemm1_mxfp8_blocker(
+        meta(rows, hidden, dtype=torch.float8_e4m3fn),
+        meta(rows, hidden // 32, dtype=torch.uint8),
+        w1,
+        w1_scale,
+        meta(rows, top_k, dtype=torch.int32),
     )
-    act = torch.empty(
-        num_tokens,
-        top_k,
-        inter_dim,
-        dtype=hidden_states.dtype,
-        device=hidden_states.device,
+
+
+def relu2_tp_stage1_mxfp8(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w1_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Route `tp_stage1`: the MXFP8 ReLU² stage-1 rows of every route over this
+    rank's columns of `w1`, as `[routes, columns]` e4m3 codes and `[routes,
+    columns / 32]` e8m0 (uint8, row-major): the bf16 rows quantized to MXFP8,
+    then `amd_kernels`' `relu2_gemm1_mxfp8`."""
+    from aiter import dtypes
+    from aiter.ops.quant import per_1x32_mx_quant_hip
+    from amd_kernels.moe import relu2_gemm1_mxfp8
+
+    xq, xs = per_1x32_mx_quant_hip(
+        hidden_states, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0, shuffle=False
     )
+    return relu2_gemm1_mxfp8(xq, xs.view(torch.uint8), w1, w1_scale, topk_ids)
+
+
+def relu2_mxfp4_stage1(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    ones: torch.Tensor,
+    expert_mask: torch.Tensor | None = None,
+    srt: tuple | None = None,
+) -> torch.Tensor:
+    """Stage 1 of gate-only ReLU² MXFP4 experts on the unexpanded bf16 rows
+    with the top-k sort (`srt`, else `relu2_topk_sort`): `[num_tokens, top_k,
+    intermediate]` (`w2` for its shape only)."""
+    from aiter import ActivationType
+    from aiter.fused_moe import cktile_moe_stage1, get_inter_dim
+
+    num_tokens, top_k = topk_ids.shape
+    _, _, inter_dim = get_inter_dim(w1.shape, w2.shape)
+    block_m = _relu2_routes_block_m(num_tokens * top_k)
+    if srt is None:
+        srt = relu2_topk_sort(topk_ids, ones, w1, w2, hidden_states.dtype, expert_mask)
+    sorted_ids, _, sorted_expert_ids, num_valid_ids = srt
+    act = hidden_states.new_empty(num_tokens, top_k, inter_dim)
     cktile_moe_stage1(
         hidden_states,
         w1,
@@ -193,18 +278,104 @@ def rocm_aiter_relu2_mxfp4_routes(
         activation=ActivationType.Relu2,
         dtype=hidden_states.dtype,
     )
-    # The second sort zeroes `routes`, which stage 2 accumulates into.
-    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, routes = moe_sorting(
-        topk_ids.view(-1, 1),
-        ones.view(-1, 1),
+    return act
+
+
+def relu2_route_sort(
+    topk_ids: torch.Tensor,
+    ones: torch.Tensor,
+    w2: torch.Tensor,
+    dtype: torch.dtype,
+    expert_mask: torch.Tensor | None = None,
+    block_m: int | None = None,
+) -> tuple:
+    """Stage 2's sort of every route as its own top-1 row, so stage 2 writes
+    each route's row instead of summing the routes; its last item is the
+    zeroed `[routes, w2 rows]` output."""
+    from aiter.fused_moe import moe_sorting
+
+    num_experts = w2.shape[0] if expert_mask is None else expert_mask.numel()
+    return moe_sorting(
+        topk_ids.reshape(-1, 1),
+        ones.reshape(-1, 1),
         num_experts,
-        hidden_size,
-        hidden_states.dtype,
-        block_size=block_m,
+        w2.shape[1],
+        dtype,
+        block_size=block_m or _relu2_routes_block_m(topk_ids.numel()),
         expert_mask=expert_mask,
     )
+
+
+def tp_stage2_blocker(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> str | None:
+    """Why route `tp_stage2` can't serve stage 2 of `topk_ids`' routes on the
+    intermediate `codes` / `scales`, or None: `amd_kernels`'
+    `relu2_gemm2_mxfp8_blocker`, from metadata."""
+    try:
+        from amd_kernels.moe import relu2_gemm2_mxfp8_blocker
+    except ImportError:
+        return "amd_kernels has no relu2_gemm2_mxfp8"
+    return relu2_gemm2_mxfp8_blocker(codes, scales, w2, w2_scale, topk_ids)
+
+
+def relu2_tp_stage2_mxfp8(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Route `tp_stage2`: `[routes, w2 rows]` stage-2 rows of every route of
+    `topk_ids` from the whole MXFP8 intermediate, as `[routes, I]` rows or as
+    the `[tp, routes, I / tp]` K blocks of every rank's slot
+    (`amd_kernels`' `relu2_gemm2_mxfp8`)."""
+    from amd_kernels.moe import relu2_gemm2_mxfp8
+
+    return relu2_gemm2_mxfp8(codes, scales, w2, w2_scale, topk_ids)
+
+
+def relu2_mxfp4_stage2(
+    act: torch.Tensor,
+    act_scale: torch.Tensor | None,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    srt: tuple,
+    block_m: int | None = None,
+) -> torch.Tensor:
+    """Stage 2 of the `[routes, intermediate]` rows `act` (bf16, or MXFP8
+    codes with their unsorted e8m0 scales `act_scale`), sorted by `srt`
+    (`relu2_route_sort`, the same `block_m`), into its output (`w1` for its
+    shape only)."""
+    from aiter import ActivationType, dtypes
+    from aiter.fused_moe import cktile_moe_stage2
+    from aiter.ops.quant import mxfp4_moe_sort_hip
+
+    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, routes = srt
+    rows, inter = act.shape
+    if act_scale is not None:
+        sorted_scale = torch.empty(
+            triton.cdiv(sorted_ids.shape[0], 32) * 32,
+            triton.cdiv(inter // 32, 8) * 8,
+            dtype=dtypes.fp8_e8m0,
+            device=act.device,
+        )
+        mxfp4_moe_sort_hip(
+            sorted_scale,
+            act_scale.view(dtypes.fp8_e8m0),
+            sorted_ids,
+            num_valid_ids,
+            rows,
+            inter,
+        )
+        act, act_scale = act.view(dtypes.fp8), sorted_scale
     cktile_moe_stage2(
-        act.view(num_tokens * top_k, 1, inter_dim),
+        act.view(rows, 1, inter),
         w1,
         w2,
         sorted_ids,
@@ -213,8 +384,8 @@ def rocm_aiter_relu2_mxfp4_routes(
         routes,
         1,
         w2_scale,
-        None,
-        block_m,
+        act_scale,
+        block_m or _relu2_routes_block_m(rows),
         activation=ActivationType.Relu2,
         sorted_weights=sorted_weights,
     )

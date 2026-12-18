@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The flag ops and peer copy of `copy_engine.CopyEngineTransport` on ROCm
-(gfx950): HIP stream memory ops and SDMA engines.
+(gfx950): HIP stream memory ops and SDMA engines. Its ROCr atoms
+(`hsa_runtime`, `gpu_agent`) also serve
+`device_communicators.rocm_sdma_all_gather`.
 
 On HIP 7.16 a HIP peer copy runs as a blit kernel on the sender's CUs
 (`hipMemcpyFlagExtPreferCE` does not apply to device-to-device copies, and
@@ -165,6 +167,11 @@ class _Hsa:
         ):
             pass
 
+    def deps(self, signals: list[_Signal]) -> ctypes.Array:
+        """`signals` as the dependency list `copy` takes, to build once and
+        pass to many copies."""
+        return (_Signal * len(signals))(*signals)
+
     def copy(
         self,
         dst: int,
@@ -172,13 +179,13 @@ class _Hsa:
         src: int,
         src_agent: _Agent,
         size: int,
-        deps: list[_Signal],
+        deps: "list[_Signal] | ctypes.Array",
         done: _Signal,
         engine: int,
     ) -> None:
         """Queue a copy on `engine` that starts once every signal in `deps` is
         0 and decrements `done` when it finishes."""
-        dep_array = (_Signal * len(deps))(*deps)
+        dep_array = deps if isinstance(deps, ctypes.Array) else self.deps(deps)
         if self.lib.hsa_amd_memory_async_copy_on_engine(
             dst,
             dst_agent,
@@ -214,14 +221,14 @@ def _hip() -> ctypes.CDLL:
 
 
 @functools.cache
-def _hsa() -> _Hsa:
+def hsa_runtime() -> _Hsa:
     return _Hsa()
 
 
-def _agent(pci: tuple[int, int, int]) -> _Agent:
+def gpu_agent(pci: tuple[int, int, int]) -> _Agent:
     """The HSA agent at PCI (domain, bus, device)."""
     domain, bus, device = pci
-    return _hsa().agent(domain, (bus << 8) | (device << 3))
+    return hsa_runtime().agent(domain, (bus << 8) | (device << 3))
 
 
 class _StepSignals(NamedTuple):
@@ -271,11 +278,11 @@ class SdmaCopyEngines:
         props = torch.cuda.get_device_properties(
             torch.accelerator.current_device_index()
         )
-        self.agent = _agent(
+        self.agent = gpu_agent(
             (props.pci_domain_id, props.pci_bus_id, props.pci_device_id)
         )
-        self.peer_agent = _agent(peer_pci)
-        hsa = _hsa()
+        self.peer_agent = gpu_agent(peer_pci)
+        hsa = hsa_runtime()
         free = hsa.free_engines(self.peer_agent, self.agent)
         if any(e & ~free for e in _ENGINES):
             raise RuntimeError(
@@ -302,7 +309,7 @@ class SdmaCopyEngines:
         """Queue, behind `stream`'s work, the copy of each key's first `rows`
         rows into the peer's receive region and the publish of `full = seq`,
         and make `stream` wait for them."""
-        hsa = _hsa()
+        hsa = hsa_runtime()
         i = seq % _RING
         sig = self.ring[i]
         if seq > _RING:

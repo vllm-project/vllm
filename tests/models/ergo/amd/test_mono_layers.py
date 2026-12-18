@@ -14,8 +14,9 @@ recipe's dtypes (`_kv_target` is pointed at them) and are checked byte for
 byte against vLLM's insert of the k / v the launch computed, and, with the
 routed experts off, against the stock path's k / v.
 
-Both with the routed experts expert-parallel and TP-sharded
-(`monokernel_tp_experts`, the widths of at most 15 rows).
+With the routed experts expert-parallel ("ep") and TP-sharded in the layers
+without EP ("tp": the stock layers run them on the output-sharded down
+projection, the launch on the same tensors).
 
 `test_mono_numerics.py` checks each stage of one launch against its
 reference; this checks the glue: the weights `ErgoMono` takes off the layers,
@@ -33,13 +34,13 @@ TP = 8
 ROWS = (1, 7, 14, 16)
 
 
-def _step(tp: int, rank: int, device, tpx: bool) -> None:
+def _step(tp: int, rank: int, device, experts: str) -> None:
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
     from vllm.models.ergo.amd.mono import layer as mono_layer
     from vllm.models.ergo.amd.mono import runtime
 
-    vc, model, _ = M.build_model(tp, rank, device)
+    vc, model, _ = M.build_model(tp, rank, device, ep=experts != "tp")
     # the recipe's experts pass the check made before the weights load
     assert runtime.expert_refusals(model) == []
     norm_scales = [
@@ -47,12 +48,10 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
         for i in M.MOE_LAYERS
     ]
     saved = [t.data.clone() for t in norm_scales]
-    vc.kernel_config.monokernel_tp_experts = tpx
     with set_current_vllm_config(vc):
         mono = M.make_mono(vc, model, ROWS)
-    assert [k.tpx for k in mono.keys.values()] == [tpx and s <= 15 for s in ROWS]
-    tpx_norm_scales = [mono.tpx_tensors[i]["enorm"] for i in M.MOE_LAYERS if tpx]
-    tpx_saved = [t.clone() for t in tpx_norm_scales]
+    assert all(k.tpx == (experts == "tp") for k in mono.keys.values())
+    assert mono.widths == ROWS
     assert all(model.layers[i].mono is mono for i in M.MOE_LAYERS)
     serving = False
     mono.serves = lambda rows: serving and rows in mono.keys
@@ -102,14 +101,10 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
         # outputs exactly 0), then on. Off, the paths differ only where they
         # round to bf16 in another order (the all-reduces and GEMV sums); on,
         # the launch runs the experts on MXFP8 activations (W4A8) where vLLM's
-        # AITER experts take bf16 ones (W4A16), and a pick near a tie may route
-        # another way.
+        # AITER experts take bf16 ones (W4A16, and a bf16 intermediate at these
+        # rows without EP), and a pick near a tie may route another way.
         for t, v in zip(norm_scales, saved):
             t.data.copy_(v if routed else torch.zeros_like(v))
-        # the TP-sharded experts read every rank's scales from their own
-        # all-gathered copy (`runtime._tpx_tensors`)
-        for t, v in zip(tpx_norm_scales, tpx_saved):
-            t.copy_(v if routed else torch.zeros_like(v))
         for s in ROWS:
             tag = f"rows {s}, routed {routed}"
             inp = M.step_inputs(s, tp, rank, device, seed=s)
@@ -205,20 +200,20 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
     mono.close()
 
 
-def _remote(tpx: bool):
+def _remote(experts: str):
     @ray.remote(num_gpus=1, max_calls=1)
     def worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
         with monkeypatch.context() as m:
             device = M.init_worker(m, tp_size, pp_size, rank, distributed_init_port)
-            _step(tp_size, rank, device, tpx)
+            _step(tp_size, rank, device, experts)
 
     return worker
 
 
 @pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
-@pytest.mark.parametrize("tpx", [False, True], ids=["ep", "tp_experts"])
-def test_mono_step_matches_the_model(monkeypatch: pytest.MonkeyPatch, tpx: bool):
+@pytest.mark.parametrize("experts", ["ep", "tp"])
+def test_mono_step_matches_the_model(monkeypatch: pytest.MonkeyPatch, experts: str):
     if torch.accelerator.device_count() < TP:
         pytest.skip(f"needs {TP} GPUs")
     pytest.importorskip("flydsl")
-    multi_process_parallel(monkeypatch, TP, 1, _remote(tpx))
+    multi_process_parallel(monkeypatch, TP, 1, _remote(experts))

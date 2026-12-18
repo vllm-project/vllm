@@ -106,7 +106,6 @@ def _config(**over):
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
         watchdog_config=SimpleNamespace(timeout=timeout),
         weight_transfer_config=transfer,
-        kernel_config=SimpleNamespace(monokernel_tp_experts=False),
     )
 
 
@@ -123,6 +122,9 @@ def refusals(monkeypatch):
         {},
         {"tensor_parallel_size": 4},
         {"cudagraph_mode": CUDAGraphMode.FULL_DECODE_ONLY},
+        # the routed experts TP-sharded in the layers
+        {"enable_expert_parallel": False},
+        {"enable_expert_parallel": False, "tensor_parallel_size": 4},
     ],
 )
 def test_the_recipe_is_served(refusals, over):
@@ -256,7 +258,7 @@ def test_the_launch_writes_kv_of_moe_layers_after_a_moe_layer():
 
 def test_weight_reload_is_refused():
     """The launch keeps weights derived once after loading (the MXFP8 shared
-    expert, TP-sharded experts), which a reload would leave stale."""
+    expert), which a reload would leave stale."""
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
     from vllm.models.ergo.amd.model import ErgoForCausalLM, ErgoModel
 
@@ -275,19 +277,23 @@ def test_weight_reload_is_refused():
 # ---------------------------------------------------------------- weights
 
 
-def _weights(rank=0, tp=8, **over):
-    """One MoE layer's weights as the recipe loads them (meta tensors)."""
+def _weights(rank=0, tp=8, tp_experts=False, **over):
+    """One MoE layer's weights as the recipe loads them (meta tensors), the
+    routed experts expert-parallel or, with `tp_experts`, TP-sharded."""
     from vllm.models.ergo.amd.moe import ErgoAiterMxfp4Experts, ErgoMoE
 
     meta = dict(device="meta")
     local = L.local(tp)
     expert_map = [-1] * L.EXPERTS
     expert_map[rank * local : (rank + 1) * local] = range(local)
+    if tp_experts:
+        expert_map = None
     t = lambda *shape, dtype=torch.bfloat16: torch.empty(*shape, dtype=dtype, **meta)  # noqa: E731
     experts = ErgoAiterMxfp4Experts.__new__(ErgoAiterMxfp4Experts)
     experts.quant_config = SimpleNamespace(w1_scale=t(1), w2_scale=t(1))
+    expert_map = over.pop("expert_map", expert_map)
     routed = SimpleNamespace(
-        _expert_map=torch.tensor(over.pop("expert_map", expert_map)),
+        _expert_map=None if expert_map is None else torch.tensor(expert_map),
         quant_method=SimpleNamespace(
             moe_kernel=SimpleNamespace(fused_experts=over.pop("experts", experts))
         ),
@@ -297,6 +303,8 @@ def _weights(rank=0, tp=8, **over):
     )
     moe = ErgoMoE.__new__(ErgoMoE)
     torch.nn.Module.__init__(moe)
+    moe.tp_experts = tp_experts
+    moe.hsplit = over.pop("hsplit", tp_experts)
     moe.experts = SimpleNamespace(routed_experts=routed)
     moe.gate = SimpleNamespace(weight=t(1))
     moe.router_bias = t(1)
@@ -327,8 +335,14 @@ def weight_refusals(monkeypatch):
 
 
 @pytest.mark.parametrize("rank, tp", [(0, 8), (5, 8), (3, 4)])
-def test_the_recipes_weights_are_taken(weight_refusals, rank, tp):
-    assert weight_refusals(rank, tp) == []
+@pytest.mark.parametrize("tp_experts", [False, True])
+def test_the_recipes_weights_are_taken(weight_refusals, rank, tp, tp_experts):
+    assert weight_refusals(rank, tp, tp_experts=tp_experts) == []
+
+
+def test_tp_experts_need_the_output_sharded_down_projection(weight_refusals):
+    got = weight_refusals(tp_experts=True, hsplit=False)
+    assert len(got) == 1 and "output-sharded down projection" in got[0], got
 
 
 def test_mxfp8_shared_expert_weights_are_taken(weight_refusals):
@@ -424,7 +438,7 @@ def test_scratch_and_peer_regions_do_not_overlap(tp):
         ({"tokens": 0}, "rows"),
         ({"tokens": L.MAX_TOKENS + 1}, "rows"),
         ({"tp": 2}, "tp 2"),
-        ({"tokens": 16, "tpx": True}, "TPX takes"),
+        ({"tokens": L.TPX_MAX_TOKENS + 1, "tpx": True}, "TPX takes"),
     ],
 )
 def test_unbuildable_launches_are_refused(over, what):
@@ -444,6 +458,7 @@ def test_unbuildable_launches_are_refused(over, what):
         dict(tokens=16),
         dict(tokens=7, tpx=True),
         dict(tokens=14, tpx=True),
+        dict(tokens=16, tpx=True),
         dict(tokens=7, shared_up_mxfp8=True, shared_down_mxfp8=True),
         dict(tokens=7, wo_packed=True, wqkv_packed=True),
         dict(tokens=7, tp=4),

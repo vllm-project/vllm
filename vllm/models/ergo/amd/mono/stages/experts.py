@@ -36,6 +36,7 @@ from vllm.models.ergo.amd.mono.ops import (
     lds_signal,
     lds_wait_ge,
     rsrc,
+    sched_barrier,
     traced,
     uniform,
     wave_sum,
@@ -45,7 +46,7 @@ from vllm.models.ergo.amd.mono.ops import (
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
 from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
-from vllm.models.ergo.amd.mono.stages.route import pick_weight
+from vllm.models.ergo.amd.mono.stages.route import pick_index, pick_weight
 
 H, I, TOPK = L.HIDDEN, L.INTER, L.TOPK  # noqa: E741
 ROWS, TILE_M = L.ROWS, L.TILE_M
@@ -116,12 +117,24 @@ def xq_to_lds(c):
     s, tid, xl = c["S"], c["tid"], c["xq_lds"]
     n4 = s * H // 16
     r_x = rsrc(c["xq"], s * H)
+    # TPX: every load in flight before the first store; the scheduler would
+    # otherwise sink each load to its store under the TPX build's pressure
+    pin = c["tpx"]
+    vs = []
     for i in range_constexpr((n4 + THREADS - 1) // THREADS):
         e = fx.min(tid + THREADS * i, n4 - 1)
         t, q = e // (H // 16), e % (H // 16)
         v = _ld4(r_x, t * (H // 4) + 4 * q, CM_DEV)
-        if tid + THREADS * i < n4:
-            fx.ptr_store(v, xl + (t * XQ_PITCH // 4 + 4 * q))
+        vs.append((t, q, v))
+        if const_expr(not pin):  # noqa: SIM102
+            if tid + THREADS * i < n4:
+                fx.ptr_store(v, xl + (t * XQ_PITCH // 4 + 4 * q))
+    if const_expr(pin):
+        sched_barrier()
+        for i in range_constexpr(len(vs)):
+            t, q, v = vs[i]
+            if tid + THREADS * i < n4:
+                fx.ptr_store(v, xl + (t * XQ_PITCH // 4 + 4 * q))
     ns = s * H // 32 // 4
     for i in range_constexpr((ns + THREADS - 1) // THREADS):
         e = fx.min(tid + THREADS * i, ns - 1)
@@ -243,9 +256,7 @@ def ug_task(c, task, ops, half, close):
         # sign bits clear even for a NaN (`inter_ready`)
         word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
         tg = tm * TILE_M + ti
-        k = fx.ptr_load(
-            rt["kof"] + (fx.min(u, c["local"] - 1) * sp + fx.min(tg, s - 1))
-        )
+        k = pick_index(rt, fx.min(u, c["local"] - 1) * sp + fx.min(tg, s - 1))
         if (ti < t_cnt) & (k >= 0):
             pick = tg * TOPK + k
             if col % 4 == 0:
@@ -307,7 +318,7 @@ def _load_inter_tile(c, u, tm, live_u=None):
     ti = lane % 16
     tg = fx.min(tm * TILE_M + ti, s - 1)
     slots = c["slots"]
-    k = fx.ptr_load(rt["kof"] + (fx.min(fx.max(u, 0), slots - 1) * sp + tg))
+    k = pick_index(rt, fx.min(fx.max(u, 0), slots - 1) * sp + tg)
     live = (k >= 0) & (tm * TILE_M + ti < s)
     if const_expr(live_u is not None):
         live = live & live_u
@@ -385,17 +396,20 @@ def inter_ready(c, u, ops):
 
 @traced
 def stage_inter_rearm(c, k, n):
-    """This rank's INTER / INTERS of the launch's picks := the sentinel, on CTA
-    k of n, once `out` is complete on this rank (every down on this rank has
-    read its INTER by then); the next writer runs in a later launch (TPX: a
-    peer's, after this rank's next AR1 push)."""
+    """This rank's INTER / INTERS of the launch's picks (TPX: and its HSX)
+    := the sentinel, on CTA k of n, once `out` is complete on this rank (every
+    down on this rank has read them by then); the next writer runs in a later
+    launch (TPX: a peer's, after this rank's next AR1 push)."""
     s, tid = c["S"], c["tid"]
     F.wait_out(c)
     sent = fx.Vector.filled(4, TAG_SENT, fx.Int32)
-    for base, nbytes in (
+    regions = [
         (c["inter"], s * TOPK * I),
         (c["inters"], s * TOPK * INTERS_WORDS * 4),
-    ):
+    ]
+    if const_expr(c["tpx"]):
+        regions.append((c["hsx"], s * L.SHARED_INTER * 2))
+    for base, nbytes in regions:
         n16 = nbytes // 16
         r = rsrc(base, nbytes)
         for q in range_constexpr(-(-n16 // (n * THREADS))):
@@ -621,7 +635,7 @@ def run_down(c, nu, w0, fin):
         jj = tid + THREADS * q
         u, tt = jj // sp, jj % sp
         if (u < nu) & (tt < s):
-            k = fx.ptr_load(rt["kof"] + (u * sp + tt))
+            k = pick_index(rt, u * sp + tt)
             if k >= 0:
                 v = fx.ptr_load(c["ssq_lds"] + (u * sp + tt))
                 c["put"](c["ssqe"], (tt * TOPK + k) * BLOCKS + bid, v)

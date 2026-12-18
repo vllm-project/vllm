@@ -7,6 +7,7 @@ projection inputs. Module names follow the checkpoint.
 """
 
 import functools
+import weakref
 from collections.abc import Iterable
 
 import torch
@@ -15,6 +16,7 @@ from torch import nn
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
+    get_pp_group,
     get_tensor_model_parallel_world_size,
     get_tp_group,
     tensor_model_parallel_all_gather,
@@ -54,6 +56,7 @@ from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import AllReduceBoundary, residual_norm
+from .tp_experts import copy_engine_gathers
 
 logger = init_logger(__name__)
 
@@ -253,8 +256,39 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
 
     def process_weights_after_loading(self) -> None:
         self._prepare_boundaries()
+        self._prepare_copy_engine_gathers()
         if self.use_vocab_table:
             self._prepare_vocab_table()
+
+    def _prepare_copy_engine_gathers(self) -> None:
+        """One pair of copy-engine all-gathers for the TP-sharded experts of
+        every MoE layer, released with the model."""
+        moes = [
+            m.feed_forward
+            for m in self.layers
+            if isinstance(m.feed_forward, ErgoMoE)
+            and m.feed_forward.hsplit_experts is not None
+            and m.feed_forward.mxfp8_activations
+        ]
+        if not moes or moes[0].ce_gathers is not None:
+            return  # none, or a reload
+        if envs.VLLM_PP_TRANSPORT == "copy_engine" and get_pp_group().world_size > 1:
+            return  # its copies would queue on the same engines
+        routed = moes[0].experts.routed_experts
+        gathers = copy_engine_gathers(
+            moes[0].max_tokens,
+            moes[0].top_k,
+            routed.w13_weight.shape[1],
+            routed.w2_weight.shape[1],
+            moes[0].shared_up_proj.output_size_per_partition,
+            len(moes),
+        )
+        if gathers is None:
+            return
+        for moe in moes:
+            moe.ce_gathers = gathers
+        for gather in gathers:
+            weakref.finalize(self, gather.close).atexit = False
 
     def _prepare_boundaries(self) -> None:
         layers = [m for m in self.layers if m.attn_boundary or m.ffn_boundary]
@@ -402,7 +436,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             # built after the first load (`ErgoMonoModelState`)
             raise NotImplementedError(
                 "Ergo --monokernel keeps copies of weights it derives once "
-                "after loading (the MXFP8 shared expert, TP-sharded experts); "
+                "after loading (the MXFP8 shared expert); "
                 "reloading or updating weights (e.g. for RL) is not supported. "
                 "--monokernel refuses a weight-transfer config at startup; "
                 "restart the engine (without --monokernel to update weights)."
@@ -490,7 +524,8 @@ def store_aux_hidden_state(residual: torch.Tensor, out: torch.Tensor) -> torch.T
 @functools.cache
 def _mono_model_state_cls(mono: type, base: type) -> type:
     """The mono's model state on top of the routes' (the DSpark drafter routes'
-    warm-up and health check): both extend DefaultModelState."""
+    warm-up and health check, the TP fused experts' health check): both extend
+    DefaultModelState."""
     return type("ErgoMonoRocmModelState", (mono, base), {})
 
 
@@ -575,7 +610,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         return self.model(input_ids, positions, inputs_embeds)
 
     def get_model_state_cls(self):
-        # the DSpark drafter routes' warm-up and health check (see akr_spec)
+        # the routes' warm-ups and health checks (see akr_spec)
         base = model_state_cls()
         if not self.use_mono:
             return base

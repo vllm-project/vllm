@@ -43,8 +43,9 @@ ROUTES = AmdKernelsRoutes(
     ),
 )
 
-# The largest step the boundary routes serve: the fused kernel takes up to
-# 32768 rows; its measured row tables (the entry's blockers) end at 16384.
+# The most rows one boundary call takes (`ops.norm.AllReduceBoundary` runs a
+# larger step in slices): the fused kernel takes up to 32768 rows; its
+# measured row tables (the entry's blockers) end at 16384.
 MAX_ROWS = 16384
 
 
@@ -114,6 +115,18 @@ _ENTRIES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
     ),
     "moe_router": (("moe", ("prepare_expert_routing",)),),
     "moe_fused_ep": (("moe", ("prepare_relu2_norm_expert_parallel",)),),
+    "tp_stage1": (("moe", ("relu2_gemm1_mxfp8", "relu2_gemm1_mxfp8_blocker")),),
+    "tp_stage2": (("moe", ("relu2_gemm2_mxfp8", "relu2_gemm2_mxfp8_blocker")),),
+    "tp_fused": (
+        (
+            "moe",
+            (
+                "relu2_norm_tensor_parallel",
+                "relu2_norm_tensor_parallel_blocker",
+                "prepare_relu2_norm_tensor_parallel",
+            ),
+        ),
+    ),
     "shared_ffn": (
         (_MLP, ("Relu2MlpWorkspace", "pack_mxfp8_weight", "pack_weight")),
         (_MLP, ("relu2_mlp",)),
