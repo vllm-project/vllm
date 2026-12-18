@@ -1220,42 +1220,25 @@ def test_consumer_session_v4_to_v3_rolling_upgrade_handshake(caplog):
     )
 
 
-def test_consumer_session_retries_pending_peer_removal_and_quarantines_partial_read():
-    """PeerRemovalPendingError during peer re-registration must mark the
-    attempt retryable (not tombstoned), and PartialTransferError during
-    post_read must quarantine blocks until the handle settles."""
+def test_consumer_session_quarantines_partial_read():
+    """A partial READ must quarantine blocks until the handle settles."""
     import msgspec
 
     from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
         PartialTransferError,
-        PeerRemovalPendingError,
     )
 
     data = _make_data(xfer_state="PROC")
     s = _make_consumer_session(data)
     now = time.monotonic()
 
-    # Case 1: same-name peer still draining orphaned READ -> retryable.
-    data.add_remote_peer.side_effect = PeerRemovalPendingError("draining")
-    s.start_xfer("h1", [0, 1], deadline=now + 10.0)
-    raw_ack1 = msgspec.msgpack.encode(
-        _ok_ack(mm_hash="h1", session_id=s._session_id, request_id=1)
-    )
-    s.poll([raw_ack1], now)
-    r = s.take_results()
-    assert "h1" in r.retryable
-    assert "h1" not in r.tombstoned
-
-    # Case 2: transfer() raises after posting partial UCX descriptors ->
-    # quarantine blocks until xfer_in_flight(handle) clears.
-    data.add_remote_peer.side_effect = None
     data.add_remote_peer.return_value = "agent-1"
     data.post_read.side_effect = PartialTransferError("partial", handle=555)
     data.xfer_in_flight.return_value = True
 
     s.start_xfer("h2", [2, 3], deadline=now + 10.0)
     raw_ack2 = msgspec.msgpack.encode(
-        _ok_ack(mm_hash="h2", session_id=s._session_id, request_id=2)
+        _ok_ack(mm_hash="h2", session_id=s._session_id, request_id=1)
     )
     s.poll([raw_ack2], now)
     r = s.take_results()

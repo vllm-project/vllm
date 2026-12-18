@@ -305,16 +305,27 @@ def test_re_adding_peer_cancels_deferred_removal():
     nixl.remove_remote_agent.assert_not_called()
 
 
-def test_same_name_restart_errors_preserve_deferred_removal():
-    """If add_remote_agent fails while an old READ is draining (NIXL 1.5.2
-    rejecting changed metadata under the same name), raise
-    PeerRemovalPendingError and keep deferred removal active. If
-    prep_xfer_dlist fails after add_remote_agent succeeds, deferred removal
-    must likewise remain active."""
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
-        PeerRemovalPendingError,
+def test_nixl_agent_names_are_unique_when_engine_id_is_reused():
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
+        NixlDataTransport,
     )
 
+    with (
+        patch(
+            f"{_NIXL_PATH}.NixlWrapper",
+            side_effect=[_make_nixl_mock(), _make_nixl_mock()],
+        ) as wrapper,
+        patch(f"{_NIXL_PATH}.nixl_agent_config"),
+    ):
+        NixlDataTransport("engine", 0, 4, 64, 256)
+        NixlDataTransport("engine", 0, 4, 64, 256)
+
+    first, second = (call.args[0] for call in wrapper.call_args_list)
+    assert first != second
+
+
+def test_peer_registration_failures_preserve_deferred_removal():
+    """An unrelated registration error must propagate while a READ drains."""
     nixl = _make_nixl_mock(prep_side_effect=[77, 88, RuntimeError("bad dlist"), 99])
     nixl.make_prepped_xfer.return_value = 101
     nixl.check_xfer_state.return_value = "PROC"
@@ -326,14 +337,12 @@ def test_same_name_restart_errors_preserve_deferred_removal():
     t.remove_remote_peer(agent)
     nixl.remove_remote_agent.assert_not_called()
 
-    # Case 1: NIXL rejects add_remote_agent while old READ is still draining.
-    nixl.add_remote_agent.side_effect = RuntimeError("NIXL_ERR_INVALID_PARAM")
-    with pytest.raises(PeerRemovalPendingError):
-        t.add_remote_peer(b"meta-2", mem_desc)
+    nixl.add_remote_agent.side_effect = ValueError("invalid metadata for peer B")
+    with pytest.raises(ValueError, match="invalid metadata for peer B"):
+        t.add_remote_peer(b"peer-b-meta", mem_desc)
     nixl.remove_remote_agent.assert_not_called()
 
-    # Case 2: add_remote_agent succeeds, but prep_xfer_dlist fails -> deferred
-    # removal must NOT be canceled.
+    # If dlist preparation fails, the old agent must still be removed later.
     nixl.add_remote_agent.side_effect = None
     nixl.add_remote_agent.return_value = agent
     with pytest.raises(RuntimeError, match="bad dlist"):

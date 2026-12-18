@@ -42,7 +42,6 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.control.zmq import (
 from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
     DataTransport,
     PartialTransferError,
-    PeerRemovalPendingError,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
     EC_CONNECTOR_VERSION,
@@ -729,17 +728,6 @@ class ConsumerSession:
 
         try:
             agent_name = self._ensure_registered(ack.agent_metadata, ack.mem_descriptor)
-        except PeerRemovalPendingError:
-            logger.warning(
-                "EC Connector: deferring re-registration of peer %s:%d for "
-                "mm_hash=%s while orphaned READs drain; will re-request",
-                self._addr[0],
-                self._addr[1],
-                ack.mm_hash,
-            )
-            del self._xfers[ack.mm_hash]
-            self._retryable.add(ack.mm_hash)
-            return
         except Exception:
             logger.exception(
                 "EC Connector: failed to register peer %s:%d for mm_hash=%s",

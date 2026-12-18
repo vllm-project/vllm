@@ -121,6 +121,7 @@ class ECCPUScheduler:
         # Quarantined READs whose producer went down: polled until they settle,
         # then their blocks are freed.
         self._orphaned_xfers: list[Any] = []
+        self._quarantined_blocks: dict[str, int] = {}
         self._in_flight: set[str] = set()
         self._tombstones: set[str] = set()
         self._step_completed: set[str] = set()
@@ -376,10 +377,21 @@ class ECCPUScheduler:
             self._tombstones.discard(mm_hash)
             raise _RemoteUnavailable("the remote read failed")
 
+        if mm_hash in self._quarantined_blocks:
+            raise _RemoteUnavailable("the previous remote read is still quarantined")
+
         if entry is not None:
             # Present but not ready and not being fetched: its blocks are
             # held by a quarantined/settling DMA and cannot be reused.
             return False
+
+        quarantined_blocks = sum(self._quarantined_blocks.values())
+        # Leave room for local work when failed READs retain cache blocks.
+        if 2 * quarantined_blocks >= self._region.num_blocks:
+            raise _RemoteUnavailable(
+                f"remote reads are paused while {quarantined_blocks} of "
+                f"{self._region.num_blocks} cache blocks are quarantined"
+            )
 
         try:
             size = int(remote["size_bytes"])
@@ -545,10 +557,16 @@ class ECCPUScheduler:
             # not-ready, hence non-evictable) until the xfer settles.
             self._in_flight.discard(mm_hash)
             self._tombstones.add(mm_hash)
-            logger.debug(
-                "EC consumer: NIXL xfer mm_hash=%s quarantined; DMA still running",
-                mm_hash,
-            )
+            entry = self._cache.get(mm_hash)
+            if entry is not None:
+                self._quarantined_blocks[mm_hash] = len(entry.block_ids)
+                logger.warning(
+                    "EC consumer: READ mm_hash=%s quarantined; %d of %d cache "
+                    "blocks quarantined",
+                    mm_hash,
+                    sum(self._quarantined_blocks.values()),
+                    self._region.num_blocks,
+                )
         for mm_hash in r.retryable:
             # Release this attempt's blocks, retaining the request wait budget.
             self._in_flight.discard(mm_hash)
@@ -558,6 +576,7 @@ class ECCPUScheduler:
                 mm_hash,
             )
         for mm_hash, _block_indices in r.settled:
+            self._quarantined_blocks.pop(mm_hash, None)
             self._cache.discard(mm_hash)
             logger.debug(
                 "EC consumer: quarantined NIXL xfer mm_hash=%s settled", mm_hash
@@ -581,6 +600,7 @@ class ECCPUScheduler:
         pending = []
         for xfer in self._orphaned_xfers:
             if xfer.poll(now) == XferState.SETTLED:
+                self._quarantined_blocks.pop(xfer.mm_hash, None)
                 self._cache.discard(xfer.mm_hash)
                 logger.debug(
                     "EC consumer: orphaned NIXL xfer mm_hash=%s settled", xfer.mm_hash

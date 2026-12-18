@@ -3,12 +3,12 @@
 """NIXL-backed data-plane transport for ECCPUConnector."""
 
 import time
+import uuid
 from typing import Any
 
 from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
     DataTransport,
     PartialTransferError,
-    PeerRemovalPendingError,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
     build_block_descs_array,
@@ -108,8 +108,10 @@ class NixlDataTransport(DataTransport):
         self._reg_descs: Any = None
         self._deregister_deferred: bool = False
 
+        # A restarted producer can register while the previous agent is still
+        # retained for outstanding READs, even when its engine ID is reused.
         self._nixl = NixlWrapper(
-            agent_name,
+            f"{agent_name}-{uuid.uuid4().hex}",
             nixl_agent_config(num_threads=num_threads, capture_telemetry=True),
         )
         self._register_local_memory(
@@ -161,15 +163,7 @@ class NixlDataTransport(DataTransport):
         # Drain any already-settled parked handles first so a peer that just
         # finished draining can be re-registered immediately.
         self._reap_parked()
-        try:
-            agent_name = self._nixl.add_remote_agent(metadata)
-        except Exception as exc:
-            if self._deferred_peer_removals:
-                raise PeerRemovalPendingError(
-                    "EC: cannot register remote peer while deferred peer "
-                    "removal is still draining in-flight READs"
-                ) from exc
-            raise
+        agent_name = self._nixl.add_remote_agent(metadata)
         try:
             remote_blocks = build_block_descs_array(
                 *deserialize_region_layout(mem_descriptor)
@@ -387,10 +381,9 @@ class NixlDataTransport(DataTransport):
                     "attempting release"
                 )
                 return not self._try_release_disconnected_handle(handle)
-            logger.warning(
+            logger.warning_once(
                 "EC: check_xfer_state failed for quarantined handle; "
                 "keeping transfer quarantined",
-                exc_info=True,
             )
             return True
         if state == "PROC":

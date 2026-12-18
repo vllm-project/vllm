@@ -289,6 +289,45 @@ def test_failed_read_falls_back_only_with_local_input(monkeypatch, payload):
     s.shutdown()
 
 
+def test_quarantine_pauses_remote_reads_until_blocks_settle(monkeypatch):
+    s = _consumer_sched(monkeypatch)
+    addr = ("h", 1)
+    session = _FakeSession()
+    s._sessions[addr] = session
+    data = MultiModalKwargsItem(
+        {
+            "pixel_values": MultiModalFieldElem(
+                torch.ones(1, 3), MultiModalSharedField(batch_size=1)
+            )
+        }
+    )
+    original = _Request([_feature("old", length=8, data=data)], _params("old", 8))
+    fallback = _Request([_feature("local", data=data)], _params("local", 1))
+    remote_only = _Request([_feature("remote")], _params("remote", 1), req_id="remote")
+
+    try:
+        assert not s.ensure_cache_available(original, 0)
+        entry = s._cache.get("old")
+        assert entry is not None
+        s.build_connector_meta(scheduler_output=None)
+        session._results.quarantined.add("old")
+
+        assert s.ensure_cache_available(fallback, 0)
+        assert fallback.ec_transfer_params == {}
+        assert not s.ensure_cache_available(remote_only, 0)
+        assert s.take_unavailable_requests() == {"remote"}
+        assert session.started == ["old"]
+        assert s._cache.get("old") is entry
+
+        s.build_connector_meta(scheduler_output=None)
+        session._results.settled.append(("old", list(entry.block_ids)))
+        assert not s.ensure_cache_available(remote_only, 0)
+        assert session.started == ["old", "remote"]
+        assert s._cache.get("old") is None
+    finally:
+        s.shutdown()
+
+
 @pytest.mark.parametrize("retry", [False, True], ids=["in-flight", "retryable"])
 def test_remote_wait_budget_survives_retries_and_long_steps(monkeypatch, retry):
     """Neither retries nor delayed scheduling may restart the request budget."""
@@ -550,10 +589,12 @@ def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
 
     s._poll_step()
     assert s._cache.get("h1") is not None  # still being written
+    assert s._quarantined_blocks == {"h1": 2}
 
     data.check_xfer_state.return_value = "DONE"
     s._poll_step()
     assert s._cache.get("h1") is None
+    assert not s._quarantined_blocks
     assert s._orphaned_xfers == []
     s.shutdown()
 
@@ -680,15 +721,11 @@ def test_peer_down_reclaims_blocks_and_unblocks_restart_on_remote_disconnect(
     """When a producer dies and NIXL 1.5.2 caches NIXL_ERR_REMOTE_DISCONNECT on
     the orphaned READ handle, subsequent check_xfer_state() calls keep throwing.
     Releasing the disconnected handle must reclaim target blocks, run deferred
-    remove_remote_agent(), and allow a restarted producer with the same agent
-    name to re-register."""
+    remove_remote_agent(), and preserve the restarted producer registration."""
     from unittest.mock import MagicMock, patch
 
     import msgspec
 
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
-        PeerRemovalPendingError,
-    )
     from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
         NixlDataTransport,
     )
@@ -723,9 +760,9 @@ def test_peer_down_reclaims_blocks_and_unblocks_restart_on_remote_disconnect(
     released_handles: list[int] = []
 
     def add_remote_agent(metadata: bytes) -> str:
-        name = "producer-agent"
-        if name in registered_meta and registered_meta[name] != metadata:
-            raise RuntimeError("NIXL_ERR_INVALID_PARAM")
+        name = (
+            "producer-agent" if metadata == b"producer-meta-v1" else "restarted-agent"
+        )
         registered_meta[name] = metadata
         return name
 
@@ -734,7 +771,8 @@ def test_peer_down_reclaims_blocks_and_unblocks_restart_on_remote_disconnect(
 
     def check_state(handle: int) -> str:
         assert handle not in released_handles, "use-after-free on released handle"
-        if "producer-agent" not in registered_meta:
+        agent = "producer-agent" if handle == 77 else "restarted-agent"
+        if agent not in registered_meta:
             raise RuntimeError("NIXL_ERR_NOT_FOUND")
         val = cached_status[handle]
         if isinstance(val, Exception):
@@ -805,10 +843,9 @@ def test_peer_down_reclaims_blocks_and_unblocks_restart_on_remote_disconnect(
         assert released_handles == []
         nixl.remove_remote_agent.assert_not_called()
 
-    # While 77 is still PROC, a restarted producer with the same agent name
-    # is deferred via PeerRemovalPendingError rather than permanently broken.
-    with pytest.raises(PeerRemovalPendingError):
-        data.add_remote_peer(b"producer-meta-v2", mem_desc)
+    # A restart can register under its own agent name while 77 is still PROC.
+    assert data.add_remote_peer(b"producer-meta-v2", mem_desc) == "restarted-agent"
+    assert registered_meta["producer-agent"] == b"producer-meta-v1"
 
     # NIXL 1.5.2 transitions handle 77 to cached REMOTE_DISCONNECT: every
     # subsequent check_xfer_state(77) keeps throwing it.
@@ -828,10 +865,9 @@ def test_peer_down_reclaims_blocks_and_unblocks_restart_on_remote_disconnect(
     assert reclaimed is not None
     s._cache.discard("reclaimed")
 
-    # Restarted producer with the same agent name and fresh metadata succeeds.
-    assert data.add_remote_peer(b"producer-meta-v2", mem_desc) == "producer-agent"
-    assert registered_meta["producer-agent"] == b"producer-meta-v2"
-    h2 = data.post_read([0], "producer-agent", [0], notif_msg=b"s:2:h2")
+    # Cleaning up the old agent leaves the restarted producer usable.
+    assert registered_meta["restarted-agent"] == b"producer-meta-v2"
+    h2 = data.post_read([0], "restarted-agent", [0], notif_msg=b"s:2:h2")
     assert h2 == 78
     assert data.check_xfer_state(h2) == "DONE"
     data.release_xfer_handle(h2)

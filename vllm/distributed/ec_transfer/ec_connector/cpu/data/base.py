@@ -6,11 +6,6 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 
-class PeerRemovalPendingError(RuntimeError):
-    """Raised by add_remote_peer() when an existing peer registration cannot be
-    replaced yet because orphaned READs are still draining."""
-
-
 class PartialTransferError(RuntimeError):
     """Raised by post_read() when transfer submission failed after one or more
     RDMA descriptors may already be in flight for `handle`."""
