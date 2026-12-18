@@ -161,10 +161,45 @@ The control address uses vLLM's standard IP discovery. Set `VLLM_HOST_IP` to sel
 
 For fixed ports, assign non-overlapping ranges to independent instances sharing a host. Consumers use the advertised address and do not need matching port configuration.
 
+## Monitoring
+
+Scrape `/metrics` on both the encoder and the consumer with stats logging enabled.
+The `vllm:ec_cpu_encoder_forward_seconds` histogram measures GPU time for each
+scheduled multimodal encoder batch on the save rank. Completed events are
+reported on a subsequent poll without synchronizing the GPU. The save and
+load byte counters measure copies between the GPU and the local CPU region.
+
+On the consumer, use the following PromQL query to calculate the fraction
+of terminal remote reads that succeeded over five minutes.
+
+```promql
+sum by (model_name) (rate(vllm:ec_cpu_remote_hits_total[5m]))
+/
+(
+  sum by (model_name) (rate(vllm:ec_cpu_remote_hits_total[5m]))
+  + sum by (model_name) (rate(vllm:ec_cpu_remote_failures_total[5m]))
+)
+```
+
+A shared read counts once regardless of how many requests await it.
+Connection and transfer startup failures count as terminal failures.
+Local cache hits bypass the remote read. Retryable responses increment
+`vllm:ec_cpu_remote_retries_total` separately. A window with no terminal
+reads has no defined hit rate.
+
+A failed read can still yield a successful response. Compare these counters
+to distinguish the outcomes.
+
+| Consumer metric | What increments it |
+| --- | --- |
+| `vllm:ec_cpu_local_fallbacks_total` | An unavailable remote item falls back to local input, including supplied embeddings. |
+| `vllm:ec_cpu_local_recomputes_total` | The scheduler commits a local encode after fallback, excluding passthrough embeddings. |
+| `vllm:ec_cpu_unavailable_requests_total` | A request has no usable local input after a remote item becomes unavailable. |
+
 ## Limitations
 
 - No mechanism to notify an orchestrator or peer instance when an encoding is evicted from the CPU tier before it's consumed. A consumer only discovers a miss when its `XferReq` is NACKed (`NACK_MISSING`) and falls back to local recompute.
 - At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually.
 - `NixlDataTransport` hardcodes the `UCX` backend.
 - A retried read releases its destination blocks and re-allocates them on the next step, so a producer whose save is slow to land makes the consumer evict ready entries to win the same blocks back, once per engine step.
-- Falling back to local encoding requires the media to still be on the request. Announcing an encoding only when it can be served keeps an orchestrator from rewriting the media away for one that cannot, but an encoding lost *after* it was announced — evicted between the announcement and the consumer's read — leaves a rewritten request with nothing to embed, and it fails in the worker's `sanity_check_mm_encoder_outputs`. `ensure_cache_available()` can only defer a request, not fail it, so reporting this cleanly needs a scheduler-side failure path.
+- If a remote encoding becomes unavailable after the orchestrator has replaced the media with metadata, the scheduler fails the affected request unless another local input is available.
