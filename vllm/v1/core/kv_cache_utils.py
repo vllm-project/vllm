@@ -878,6 +878,12 @@ def resolve_kv_cache_block_sizes(
       hashing is inactive, or prefix caching is off for a mamba group.
     """
     cache_config = vllm_config.cache_config
+    requested = cache_config.prefix_match_unit
+    if requested == "auto":
+        raise ValueError(
+            "cache_config.prefix_match_unit='auto' must be resolved before "
+            "calling resolve_kv_cache_block_sizes()."
+        )
     dcp = vllm_config.parallel_config.decode_context_parallel_size
     groups = kv_cache_config.kv_cache_groups
 
@@ -887,7 +893,7 @@ def resolve_kv_cache_block_sizes(
         bs = cache_config.block_size * dcp
         # Reject a prefix_match_unit that would otherwise be silently ignored.
         if (
-            cache_config.prefix_match_unit not in (None, bs)
+            requested not in (None, bs)
             and len(groups) == 1
             and (
                 cache_config.enable_prefix_caching
@@ -895,7 +901,7 @@ def resolve_kv_cache_block_sizes(
             )
         ):
             raise ValueError(
-                f"Invalid prefix_match_unit={cache_config.prefix_match_unit}; "
+                f"Invalid prefix_match_unit={requested}; "
                 "with a single KV cache group, prefix-cache hits land on the "
                 f"block size ({bs}). Unset it or set it to {bs}."
             )
@@ -928,7 +934,6 @@ def resolve_kv_cache_block_sizes(
         for group, block_size in zip(groups, group_block_sizes)
         if group.prefix_cacheable
     ] or group_block_sizes
-    requested = cache_config.prefix_match_unit
     hash_block_size = requested if requested is not None else math.gcd(*hashing_sizes)
     if any(bs % hash_block_size != 0 for bs in hashing_sizes):
         raise ValueError(

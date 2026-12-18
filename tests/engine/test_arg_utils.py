@@ -250,6 +250,31 @@ def test_literal_to_kwargs(type_hints, expected):
         assert literal_to_kwargs(type_hints) == expected
 
 
+def test_literal_to_kwargs_int_or_literal():
+    kwargs = literal_to_kwargs({int, Literal["auto"]})
+    assert kwargs["metavar"] == "{auto,INT}"
+    parser_fn = kwargs["type"]
+    assert parser_fn("auto") == "auto"
+    assert parser_fn("AUTO") == "auto"
+    assert parser_fn("64") == 64
+    with pytest.raises(ValueError, match="must be an integer"):
+        parser_fn("invalid")
+
+
+def test_prefix_match_unit_cli_parsing():
+    parser = FlexibleArgumentParser()
+    EngineArgs.add_cli_args(parser)
+
+    args_auto = parser.parse_args(["--prefix-match-unit", "auto"])
+    assert args_auto.prefix_match_unit == "auto"
+
+    args_int = parser.parse_args(["--prefix-match-unit", "64"])
+    assert args_int.prefix_match_unit == 64
+
+    args_default = parser.parse_args([])
+    assert args_default.prefix_match_unit is None
+
+
 @config
 class NestedConfig:
     field: int = 1

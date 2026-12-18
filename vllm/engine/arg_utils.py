@@ -79,6 +79,7 @@ from vllm.config.cache import (
     MambaDType,
     MambaSSMDType,
     PrefixCachingHashAlgo,
+    PrefixMatchUnit,
 )
 from vllm.config.device import Device
 from vllm.config.kernel import (
@@ -220,10 +221,31 @@ def get_type(type_hints: set[TypeHint], type: TypeHintT) -> TypeHintT:
     return next((th for th in type_hints if is_type(th, type)), None)
 
 
+def int_or_literal(options: tuple[str, ...]) -> Callable[[str], int | str]:
+    """Parse either an integer or one of the allowed literal strings."""
+    option_map = {opt.lower(): opt for opt in options}
+
+    def _parse(val: str) -> int | str:
+        stripped = val.strip()
+        if (matched := option_map.get(stripped.lower())) is not None:
+            return matched
+        try:
+            return int(stripped)
+        except ValueError as e:
+            opts = ", ".join(repr(opt) for opt in options)
+            raise ValueError(
+                f"Value {val!r} must be an integer or one of ({opts})."
+            ) from e
+
+    return _parse
+
+
 def literal_to_kwargs(type_hints: set[TypeHint]) -> dict[str, Any]:
     """Get the `type` and `choices` from a `Literal` type hint in `type_hints`.
 
     If `type_hints` also contains `str`, we use `metavar` instead of `choices`.
+    If `type_hints` also contains `int` with string options, we accept either
+    an integer or one of the literal strings.
     """
     type_hint = get_type(type_hints, Literal)
     options = get_args(type_hint)
@@ -233,6 +255,11 @@ def literal_to_kwargs(type_hints: set[TypeHint]) -> dict[str, Any]:
             "All options must be of the same type. "
             f"Got {options} with types {[type(c) for c in options]}"
         )
+    if option_type is str and contains_type(type_hints, int):
+        return {
+            "type": int_or_literal(options),
+            "metavar": "{" + ",".join([*sorted(options), "INT"]) + "}",
+        }
     kwarg = "metavar" if contains_type(type_hints, str) else "choices"
     return {"type": option_type, kwarg: sorted(options)}
 
@@ -830,7 +857,7 @@ class EngineArgs:
     mamba_cache_dtype: MambaDType = CacheConfig.mamba_cache_dtype
     mamba_ssm_cache_dtype: MambaSSMDType = CacheConfig.mamba_ssm_cache_dtype
     mamba_block_size: int | None = get_field(CacheConfig, "mamba_block_size")
-    prefix_match_unit: int | None = get_field(CacheConfig, "prefix_match_unit")
+    prefix_match_unit: PrefixMatchUnit | None = CacheConfig.prefix_match_unit
     enable_mamba_shared_prefix_checkpoint: bool = (
         CacheConfig.enable_mamba_shared_prefix_checkpoint
     )
