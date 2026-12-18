@@ -14,7 +14,9 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.utils.flashinfer import has_flashinfer
 
 if HAS_TRITON:
-    from vllm.v1.sample.ops import topk_topp_triton
+    from vllm.v1.sample.ops import get_triton_topk_topp_backend
+
+    topk_topp_triton = get_triton_topk_topp_backend()
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -25,7 +27,10 @@ logger = init_logger(__name__)
 def register_top_k_top_p_warmups() -> None:
     """Register every native accelerator sampling kernel used at runtime."""
     if HAS_TRITON:
-        topk_topp_triton.register_warmups()
+        if current_platform.is_xpu():
+            topk_topp_triton._topk_topp.register_warmup()
+        else:
+            topk_topp_triton.register_warmups()
 
 
 def maybe_reserve_topk_topp_workspace(
@@ -33,8 +38,8 @@ def maybe_reserve_topk_topp_workspace(
 ) -> None:
     """Spec-decode verification filters 1 + K rows per request, more than the dummy
     sampler run does, so allocate the Triton filter's workspace for them while
-    memory profiling counts it."""
-    if not HAS_TRITON:
+    memory profiling counts it. The legacy XPU filter allocates on demand."""
+    if not HAS_TRITON or current_platform.is_xpu():
         return
     if not topk_topp_triton.is_supported(vocab_size):
         return
@@ -217,7 +222,9 @@ def apply_top_k_top_p(
     if p is None and k is None:
         return logits
 
-    if HAS_TRITON and topk_topp_triton.is_supported(logits.shape[-1]):
+    if HAS_TRITON and (
+        current_platform.is_xpu() or topk_topp_triton.is_supported(logits.shape[-1])
+    ):
         return topk_topp_triton.apply_top_k_top_p_triton(logits, k, p)
 
     if current_platform.is_cpu() and current_platform.get_cpu_architecture() in (
