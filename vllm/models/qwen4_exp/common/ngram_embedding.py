@@ -769,7 +769,9 @@ def _split_device_host_table(
             if mem is not None:
                 mem.release(mem.handle)
     owner = _MappedRange()
-    weakref.finalize(owner, unmap.close)
+    # At exit the CUDA context may already be gone; the driver frees the range.
+    finalizer = weakref.finalize(owner, unmap.close)
+    finalizer.atexit = False  # type: ignore[misc]
     logger.info(
         "PLE table: %.2f GiB in GPU memory, %.2f GiB in host memory",
         min(device.size, num_bytes) / 2**30,

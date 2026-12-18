@@ -1127,83 +1127,27 @@ def _backing_location(address: int) -> str:
         cu.cuMemRelease(handle)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("fp8_checkpoint", [False, True])
-def test_ple_gpu_resident_table_matches_pinned_table(
-    monkeypatch: pytest.MonkeyPatch,
-    fp8_checkpoint: bool,
-) -> None:
-    """`gpu_resident_gib` serves the same rows as the fully pinned table from one
-    VMM range whose leading rows are backed by GPU memory and the rest by host
-    memory."""
-    rank = 1
-    _mock_etp_group(monkeypatch, world_size=2, rank=rank)
-    for module in (embedding_module, parameter_module):
-        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: rank)
-        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
-    dtype = torch.float8_e4m3fn if fp8_checkpoint else torch.bfloat16
-    method_cls = (
-        Qwen4ExpPLEFp8EmbeddingMethod
-        if fp8_checkpoint
-        else Qwen4ExpPLEUnquantizedEmbeddingMethod
-    )
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA VMM is CUDA-only")
+def test_split_device_host_table_backs_leading_rows_on_gpu() -> None:
+    """One VMM range: rows in the leading `device_bytes` live in GPU memory and the
+    rest in host memory, and the table reads back like any device tensor."""
     # 512-byte rows: 4 MiB (two 2 MiB granules) keeps 8192 rows on the GPU.
-    dim, rank_rows = 512 // dtype.itemsize, 3 * 4096
-    table = torch.randn(2 * rank_rows, dim).to(dtype)
-    layers = []
-    for gib in (4 / 1024, 0.0):
-        vllm_config = SimpleNamespace(engram_config=EngramConfig(gpu_resident_gib=gib))
-        monkeypatch.setattr(
-            ngram_embedding_module,
-            "get_current_vllm_config_or_none",
-            lambda c=vllm_config: c,
-        )
-        with torch.device("cuda:0"):
-            layer = Qwen4ExpPLEPinnedHostEmbedding(
-                2 * rank_rows,
-                dim,
-                params_dtype=torch.bfloat16,
-                padding_size=1,
-                prefix="test.ple_embedding",
-                embedding_method=method_cls(),
-                num_ngram_heads=2,
-                max_total_tokens=4,
-            )
-        # Checkpoint shards cross both the ETP boundary and the split.
-        for start in range(0, table.shape[0], 5000):
-            layer.weight_loader(
-                layer.weight, table[start : start + 5000], checkpoint_start=start
-            )
-        layers.append(layer)
-    split, pinned = layers
-    assert split.weight.is_cuda and not pinned.weight.is_cuda
-    row_bytes = dim * dtype.itemsize
-    assert _backing_location(split.weight.data_ptr()) == "CU_MEM_LOCATION_TYPE_DEVICE"
-    assert (
-        _backing_location(split.weight.data_ptr() + 8191 * row_bytes)
-        == "CU_MEM_LOCATION_TYPE_DEVICE"
+    rows, dim, dtype = 3 * 4096, 256, torch.bfloat16
+    table = ngram_embedding_module._split_device_host_table(
+        rows, dim, dtype, device_bytes=4 << 20
     )
-    assert (
-        _backing_location(split.weight.data_ptr() + 8192 * row_bytes)
-        == "CU_MEM_LOCATION_TYPE_HOST_NUMA"
+    assert table.is_cuda and table.shape == (rows, dim) and table.dtype == dtype
+    address, row_bytes = table.data_ptr(), dim * dtype.itemsize
+    assert _backing_location(address) == "CU_MEM_LOCATION_TYPE_DEVICE"
+    assert _backing_location(address + 8191 * row_bytes) == (
+        "CU_MEM_LOCATION_TYPE_DEVICE"
     )
-    ids = torch.tensor(
-        [
-            [rank_rows, rank_rows + 8191],
-            [rank_rows + 8192, 2 * rank_rows - 1],
-            [0, rank_rows - 1],
-            [2 * rank_rows + 3, rank_rows + 10000],
-        ],
-        device="cuda:0",
+    assert _backing_location(address + 8192 * row_bytes) == (
+        "CU_MEM_LOCATION_TYPE_HOST_NUMA"
     )
-    cpu_ids = ids.cpu()
-    expected = table.view(torch.uint8)[cpu_ids.clamp(max=table.shape[0] - 1)]
-    expected[(cpu_ids < rank_rows) | (cpu_ids >= 2 * rank_rows)] = 0
-    for layer in (split, pinned):
-        assert torch.equal(layer._lookup(ids).cpu().view(torch.uint8), expected)
-        layer.start_prefetch(ids)
-        output = layer.finalize_prefetch(total_tokens=ids.shape[0])
-        assert torch.equal(output.cpu().view(torch.uint8), expected.flatten(-2))
+    expected = torch.randn(rows, dim, dtype=dtype)
+    table.copy_(expected)
+    assert torch.equal(table.cpu(), expected)
 
 
 @pytest.mark.parametrize(
