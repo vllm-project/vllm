@@ -97,6 +97,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         # predicting the first draft token. See _prepare_dflash_inputs_kernel.
         self.sample_from_anchor = speculator_config.sample_from_anchor
         self.num_query_per_req = speculator_config.num_query_tokens
+        # query tokens the draft attention reads as keys
+        self.num_query_kv_per_req = self.num_query_per_req
+        self.rejection_memory = False
 
         self.parallel_drafting_token_id = get_parallel_drafting_token_id(
             self.draft_model_config.hf_config
@@ -663,6 +666,8 @@ class DFlashSpeculator(DraftModelSpeculator):
                 max_model_len=self.max_model_len,
                 sample_from_anchor=self.sample_from_anchor,
                 num_reqs_override=num_reqs,
+                num_query_kv_per_req=self.num_query_kv_per_req,
+                rejection_memory=self.rejection_memory,
             )
             if not self.model_state.prepare_draft_inputs(shared, groups):
                 for group_args in groups:
@@ -895,6 +900,10 @@ def _prepare_dflash_inputs_kernel(
     CP_INTERLEAVE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     NUM_PAD_PROGRAMS: tl.constexpr,
+    # Query tokens the draft attention reads as keys; 0 (the default) reads
+    # all of them, so callers that predate it keep their behavior.
+    num_query_kv_per_req=0,
+    REJECTION_MEMORY: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
     block_idx = tl.program_id(1)
@@ -976,6 +985,33 @@ def _prepare_dflash_inputs_kernel(
         local_ctx_slot,
         PAD_SLOT_ID,
     )
+    if REJECTION_MEMORY:
+        # Rejection memory: keep the rejected rows' K/V (own RoPE positions) in
+        # the slots right after the anchor's key.
+        is_rejected = is_ctx & ~is_valid_ctx
+        rej_pos = last_valid_pos + 1 + (j - num_valid_ctx)
+        mem_pos = rej_pos + 1
+        mem_block_num = tl.minimum(
+            mem_pos // (block_size * CP_SIZE), block_table_stride - 1
+        )
+        mem_block_id = tl.load(
+            block_table_ptr + req_idx * block_table_stride + mem_block_num,
+            mask=is_rejected,
+            other=0,
+        ).to(tl.int64)
+        mem_resident = is_rejected & (mem_block_id != 0) & (mem_pos < max_model_len)
+        mem_slot = cp_local_slot(
+            mem_pos,
+            mem_block_id,
+            block_size,
+            block_stride,
+            cp_rank,
+            CP_SIZE,
+            CP_INTERLEAVE,
+            PAD_SLOT_ID,
+        )
+        ctx_pos = tl.where(is_rejected, rej_pos, ctx_pos)
+        ctx_slot = tl.where(mem_resident, mem_slot, ctx_slot)
     # Stored over the full [0, num_ctx) span while the loads above are masked to
     # [0, num_valid_ctx): the rejected suffix rows in between get position 0 and
     # PAD_SLOT_ID. That is intentional — those rows write no KV and their
@@ -1017,6 +1053,9 @@ def _prepare_dflash_inputs_kernel(
         local_q_slot,
         PAD_SLOT_ID,
     )
+    if REJECTION_MEMORY:
+        # the memory owns the slots after the anchor's
+        q_slot = tl.where(query_off == 0, q_slot, PAD_SLOT_ID)
 
     tl.store(out_input_ids_ptr + query_idx, input_id, mask=is_query)
     tl.store(out_is_padding_ptr + query_idx, False, mask=is_query)
@@ -1040,12 +1079,15 @@ def _prepare_dflash_inputs_kernel(
     if block_idx == 0:
         tl.store(out_query_start_loc_ptr + req_idx, query_base)
         # seq_lens is the absolute sequence length the draft attention
-        # reads up to (context + query), not just the count of accepted
-        # tokens this step.
-        tl.store(
-            out_seq_lens_ptr + req_idx,
-            tl.minimum(last_valid_pos + 1 + num_query_per_req, max_model_len),
+        # reads up to (context + the query keys it reads), not just the count
+        # of accepted tokens this step.
+        num_query_keys = tl.where(
+            num_query_kv_per_req > 0, num_query_kv_per_req, num_query_per_req
         )
+        seq_len = last_valid_pos + 1 + num_query_keys
+        if REJECTION_MEMORY:
+            seq_len += num_rejected
+        tl.store(out_seq_lens_ptr + req_idx, tl.minimum(seq_len, max_model_len))
         # Copy sampling state.
         draft_temp = tl.load(temperature_ptr + req_state_idx)
         tl.store(
@@ -1093,7 +1135,13 @@ def prepare_dflash_inputs(
     max_model_len: int,
     sample_from_anchor: bool = False,
     num_reqs_override: int | None = None,
+    num_query_kv_per_req: int | None = None,
+    rejection_memory: bool = False,
 ) -> None:
+    if num_query_kv_per_req is None:
+        num_query_kv_per_req = num_query_per_req
+    assert 1 <= num_query_kv_per_req <= num_query_per_req
+    assert not rejection_memory or num_query_kv_per_req == 1
     num_reqs = input_batch.num_reqs if num_reqs_override is None else num_reqs_override
     assert num_reqs <= input_batch.num_reqs
     assert num_reqs > 0
@@ -1144,4 +1192,6 @@ def prepare_dflash_inputs(
         CP_INTERLEAVE=cp_interleave,
         BLOCK_SIZE=BLOCK_SIZE,
         NUM_PAD_PROGRAMS=_NUM_PAD_PROGRAMS,
+        num_query_kv_per_req=num_query_kv_per_req,
+        REJECTION_MEMORY=rejection_memory,
     )
