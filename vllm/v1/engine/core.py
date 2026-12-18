@@ -63,14 +63,12 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
-    get_kv_cache_configs,
-    get_pipeline_stages,
+    plan_kv_cache,
     resolve_mamba_block_size,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     frontend_block_hashes,
-    generate_scheduler_kv_cache_config,
     get_request_block_hasher,
     init_none_hash,
     resolve_cache_hit_alignment_tokens,
@@ -351,13 +349,9 @@ class EngineCore:
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
-        kv_cache_configs = get_kv_cache_configs(
+        scheduler_kv_cache_config, worker_configs = plan_kv_cache(
             vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
         )
-        for kv_cache_config in kv_cache_configs:
-            kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
-
-        scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
         if not scheduler_kv_cache_config.kv_cache_groups:
             vllm_config.resolve_unchunked_prefill(no_kv_cache=True)
 
@@ -398,25 +392,17 @@ class EngineCore:
             scheduler_block_size,
             hash_block_size,
         )
-        pipeline_stages = get_pipeline_stages(vllm_config, kv_cache_configs)
-        # The scheduler's config is a deep copy taken before these are resolved,
-        # so set them there too: the KV connector's scheduler side reads the same
-        # fields as its workers.
-        for kv_cache_config in (*kv_cache_configs, scheduler_kv_cache_config):
-            kv_cache_config.hash_block_size = hash_block_size
-            kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
-            kv_cache_config.pipeline_stages = pipeline_stages
+        for config in (scheduler_kv_cache_config, *worker_configs):
+            config.hash_block_size = hash_block_size
+            config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
 
-        self.model_executor.initialize_from_config(kv_cache_configs)
+        self.model_executor.initialize_from_config(worker_configs)
         compilation_times = []
         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
             compilation_times = self.model_executor.compile_or_warm_up_model()
         if extensible:
             num_blocks = finalize_extensible_kv_cache(
-                vllm_config,
-                kv_cache_configs,
-                scheduler_kv_cache_config,
-                compilation_times,
+                vllm_config, scheduler_kv_cache_config, compilation_times
             )
             max_model_len = vllm_config.model_config.max_model_len
             if max_model_len != max_model_len_after:
@@ -464,9 +450,13 @@ class EngineCore:
         if cache_manager is None:
             return
         block_sizes = {
-            manager.block_size
-            for manager in cache_manager.coordinator.single_type_managers
-            if isinstance(manager, FullAttentionManager)
+            block_size
+            for group, block_size in zip(
+                cache_manager.kv_cache_config.kv_cache_groups,
+                cache_manager.group_block_sizes,
+                strict=True,
+            )
+            if issubclass(group.manager_cls, FullAttentionManager)
         }
         cache_config.effective_attention_block_size = (
             block_sizes.pop() if len(block_sizes) == 1 else None
@@ -544,20 +534,23 @@ class EngineCore:
             return []
 
         kv_cache_manager = cast(Any, self.scheduler).kv_cache_manager
-        managers = kv_cache_manager.coordinator.single_type_managers
         return [
             KVCacheGroupMetadata(
                 group_idx=group_idx,
                 kind=get_kv_cache_kind(
-                    group.manager_config, group.distinct_specs
+                    group.manager_config, group.kv_cache_specs.values()
                 ).value,
-                block_size=manager.block_size,
+                block_size=block_size,
                 sliding_window=getattr(
                     group.manager_config.params, "sliding_window", None
                 ),
             )
-            for group_idx, (group, manager) in enumerate(
-                zip(kv_cache_config.kv_cache_groups, managers, strict=True)
+            for group_idx, (group, block_size) in enumerate(
+                zip(
+                    kv_cache_config.kv_cache_groups,
+                    kv_cache_manager.group_block_sizes,
+                    strict=True,
+                )
             )
         ]
 
@@ -572,17 +565,6 @@ class EngineCore:
             raise TypeError(
                 f"request_id must be a string, got {type(request.request_id)}"
             )
-
-        if pooling_params := request.pooling_params:
-            supported_pooling_tasks = [
-                task for task in self.get_supported_tasks() if task in POOLING_TASKS
-            ]
-
-            if pooling_params.task not in supported_pooling_tasks:
-                raise ValueError(
-                    f"Unsupported task: {pooling_params.task!r} "
-                    f"Supported tasks: {supported_pooling_tasks}"
-                )
 
         if request.kv_transfer_params is not None and (
             not self.scheduler.get_kv_connector()
@@ -1109,6 +1091,10 @@ class EngineCore:
                 f"Cannot resume scheduling while the checkpoint state is "
                 f"{self._checkpoint_state}"
             )
+        if self.model_executor.is_sleeping:
+            # Memory is partly asleep; wake_up resumes once it is all resident.
+            logger.debug("Resume deferred until wake_up: the engine is asleep.")
+            return
         self._set_kv_cache_reclaimable(False)
         self.scheduler.set_pause_state(PauseState.UNPAUSED)
         if self._checkpoint_state == CheckpointState.RESTORING:
@@ -1312,6 +1298,20 @@ class EngineCore:
             )
 
         # The sender cache has already been updated, even for rejected requests.
+        if (pooling_params := request.pooling_params) is not None:
+            supported_pooling_tasks = [
+                task for task in self.get_supported_tasks() if task in POOLING_TASKS
+            ]
+            if pooling_params.task not in supported_pooling_tasks:
+                raise VLLMValidationError(
+                    f"Unsupported task: {pooling_params.task!r} "
+                    f"Supported tasks: {supported_pooling_tasks}",
+                    parameter="task",
+                )
+            # Frontends without input processing (the Rust frontend) send the
+            # request's own values; resolving them again is a no-op.
+            pooling_params.verify(self.vllm_config.model_config)
+
         lora_config = self.vllm_config.lora_config
         params = request.sampling_params
         if lora_config is not None and params is not None:
@@ -1411,6 +1411,8 @@ class EngineCoreProc(EngineCore):
         identity = self.engine_index.to_bytes(length=2, byteorder="little")
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
+        # Monotonic time at which shutdown aborts the remaining requests.
+        self._shutdown_deadline = float("inf")
         self.reject_new_requests = False
         # Restores suffix this id, which already has the DP rank.
         kv_transfer_config = vllm_config.kv_transfer_config
@@ -1473,6 +1475,10 @@ class EngineCoreProc(EngineCore):
                     engine=self,
                     parallel_config=vllm_config.parallel_config,
                 )
+
+            # Cache the tasks for the ready response: the handshake below must not
+            # wait on a worker RPC.
+            self.get_supported_tasks()
 
             # Background Threads and Queues for IO. These enable us to
             # overlap ZMQ socket IO with GPU since they release the GIL,
@@ -1994,35 +2000,31 @@ class EngineCoreProc(EngineCore):
             mode = "abort" if shutdown_timeout == 0 else "drain"
 
             logger.info(
-                "[shutdown] EngineCore: start mode=%s timeout=%ds",
+                "[shutdown] EngineCore: start mode=%s timeout=%ds "
+                "in-flight requests count=%d",
                 mode,
                 shutdown_timeout,
+                self.scheduler.get_num_unfinished_requests(),
             )
 
-            if shutdown_timeout == 0:
-                num_requests = self.scheduler.get_num_unfinished_requests()
-                if num_requests > 0:
-                    logger.info(
-                        "[shutdown] EngineCore: aborting in-flight requests count=%d",
-                        num_requests,
-                    )
-                aborted_reqs = self.scheduler.finish_requests(
-                    None, RequestStatus.FINISHED_ABORTED
-                )
-                self._send_abort_outputs(aborted_reqs)
-            else:
-                num_requests = self.scheduler.get_num_unfinished_requests()
-                if num_requests > 0:
-                    logger.info(
-                        "[shutdown] EngineCore: draining in-flight requests "
-                        "count=%d timeout=%ds",
-                        num_requests,
-                        shutdown_timeout,
-                    )
-
+            # A repeated signal must not extend the deadline.
+            self._shutdown_deadline = min(
+                self._shutdown_deadline, time.monotonic() + shutdown_timeout
+            )
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
             if (ec_connector := self.scheduler.get_ec_connector()) is not None:
                 ec_connector.request_shutdown()
+
+        if time.monotonic() >= self._shutdown_deadline:
+            aborted_reqs = self.scheduler.finish_requests(
+                None, RequestStatus.FINISHED_ABORTED
+            )
+            if aborted_reqs:
+                logger.info(
+                    "[shutdown] EngineCore: aborting in-flight requests count=%d",
+                    len(aborted_reqs),
+                )
+                self._send_abort_outputs(aborted_reqs)
 
         # Exit when no work remaining
         if not self.has_work():
@@ -2222,6 +2224,7 @@ class EngineCoreProc(EngineCore):
         parallel_config = self.vllm_config.parallel_config
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
+        supported_tasks = self.get_supported_tasks()
         return EngineCoreReadyResponse(
             max_model_len=self.vllm_config.model_config.max_model_len,
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
@@ -2247,6 +2250,10 @@ class EngineCoreProc(EngineCore):
             max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
             instance_id=self.vllm_config.instance_id,
             supports_lora=self.vllm_config.lora_config is not None,
+            supported_tasks=supported_tasks,
+            pooling_task=self.vllm_config.model_config.get_pooling_task(
+                supported_tasks
+            ),
             max_loras=(
                 self.vllm_config.lora_config.max_loras
                 if self.vllm_config.lora_config is not None
@@ -2850,6 +2857,10 @@ class DPEngineCoreProc(EngineCoreProc):
                 "flight. Wait for the pause future to resolve before "
                 "resuming."
             )
+        if self.model_executor.is_sleeping:
+            # Keep the wave state for the resume that wake_up makes.
+            logger.debug("Resume deferred until wake_up: the engine is asleep.")
+            return
         # Set at pause consensus, so all ranks take the same branch.
         if not self.ignore_start_dp_wave:
             logger.debug("Resume called while engines are not paused, ignoring.")
