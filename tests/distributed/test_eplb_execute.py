@@ -103,14 +103,17 @@ def test_async_eplb_worker_stops_before_model_teardown(
 
     from vllm import SamplingParams
 
-    def worker_lifecycle(worker) -> tuple[bool, bool, int | None]:
+    def worker_lifecycle(worker) -> tuple[bool, bool, int | None, bool]:
         state = worker.model_runner.eplb_state
         process = state.policy_process
+        async_runner = state.async_runner
+        committed = any(ms.num_committed_layers for ms in state.model_states.values())
         return (
             hasattr(worker.model_runner, "model"),
-            state.async_runner is not None
-            and state.async_runner._executor.thread.is_alive(),
+            async_runner is not None and async_runner._executor.thread.is_alive(),
             None if process is None else process._process.pid,
+            # A cycle started: it is running or committed a layer.
+            async_runner is not None and (async_runner.cycle_running or committed),
         )
 
     Qwen3MoeConfig(
@@ -160,17 +163,15 @@ def test_async_eplb_worker_stops_before_model_teardown(
         )
         assert len(outputs[0].outputs[0].token_ids) == 8
         before = runner.llm.collective_rpc(worker_lifecycle, timeout=30)
-        planner_pids = [pid for _, _, pid in before]
-        assert [(m, w) for m, w, _ in before] == [(True, True)] * 2
+        planner_pids = [pid for _, _, pid, _ in before]
+        assert [(m, w, s) for m, w, _, s in before] == [(True, True, True)] * 2
         assert all(pid is not None and psutil.pid_exists(pid) for pid in planner_pids)
         assert len(set(planner_pids)) == 2
 
         runner.llm.collective_rpc("shutdown", timeout=30)
 
-        assert (
-            runner.llm.collective_rpc(worker_lifecycle, timeout=30)
-            == [(False, False, None)] * 2
-        )
+        after = runner.llm.collective_rpc(worker_lifecycle, timeout=30)
+        assert [(m, w, pid) for m, w, pid, _ in after] == [(False, False, None)] * 2
         assert all(not psutil.pid_exists(pid) for pid in planner_pids if pid)
 
 
