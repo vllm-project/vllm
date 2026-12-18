@@ -56,6 +56,7 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
     if src.finished_recving:
         dst.finished_recving = src.finished_recving | (dst.finished_recving or set())
     dst.failed_recving |= src.failed_recving
+    dst.failed_sync_recving |= src.failed_sync_recving
     dst.invalid_block_ids |= src.invalid_block_ids
     if src.kv_checksums:
         dst.kv_checksums = (dst.kv_checksums or []) + src.kv_checksums
@@ -401,6 +402,7 @@ class ActiveKVConnector(KVConnector):
             finished_sending=results.finished_sending or None,
             finished_recving=results.finished_recving or None,
             failed_recving=results.failed_recving,
+            failed_sync_recving=results.failed_sync_recving,
             invalid_block_ids=self.kv_connector.get_block_ids_with_load_errors(),
         )
 

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub use vllm_block_hash::PrefixHashConfig;
 
 use crate::protocol::dtype::ModelDtype;
+use crate::protocol::task::{EngineTask, PoolingTask};
 
 /// Decoded engine startup-handshake payload sent on the handshake socket.
 ///
@@ -164,6 +165,14 @@ pub struct EngineCoreReadyResponse {
     /// metrics.
     #[serde(default)]
     pub kv_cache_metrics: bool,
+    /// Tasks the model runner supports.
+    #[serde(default)]
+    pub supported_tasks: Vec<EngineTask>,
+    /// Pooling task the frontend serves by default (Python's
+    /// `ModelConfig.get_pooling_task`), which selects the `/v1/embeddings`
+    /// handler; `None` for generation models and engines that predate it.
+    #[serde(default)]
+    pub pooling_task: Option<PoolingTask>,
 }
 
 impl EngineCoreReadyResponse {
