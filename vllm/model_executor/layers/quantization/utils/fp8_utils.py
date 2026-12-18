@@ -425,7 +425,6 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EXPERT_ALIGNMENT: tl.constexpr,
-    MASK_M: tl.constexpr,
 ):
     """Each thread block (BLOCK_N) computes [BLOCK_M, GROUP_SIZE] act-mul outputs. Then
     the thread block quantizes the [BLOCK_M, GROUP_SIZE] block of values and fills
@@ -455,13 +454,9 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
 
         act_in_ptrs = base_y_ptr + offs_m[:, None] * N + offs_n[None, :]
 
-        if EXPERT_ALIGNMENT or MASK_M:
-            live = m_offset + offs_m < M
-            act_in = tl.load(act_in_ptrs, live[:, None], other=0)
-            mul_in = tl.load(act_in_ptrs + N_2, live[:, None], other=0)
-        else:
-            act_in = tl.load(act_in_ptrs)
-            mul_in = tl.load(act_in_ptrs + N_2)
+        live = m_offset + offs_m < M
+        act_in = tl.load(act_in_ptrs, live[:, None], other=0)
+        mul_in = tl.load(act_in_ptrs + N_2, live[:, None], other=0)
 
         # silu & mul — match C++ silu_and_mul: clamp in fp32 then store back to the
         # input dtype, run silu in fp32 then narrow, and do the mul at input
@@ -492,20 +487,14 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
         # store y_q
         base_y_q_ptr = y_q_ptr + m_offset * N_2 + n_offset
         y_q_ptrs = base_y_q_ptr + offs_m[:, None] * N_2 + offs_n[None, :]
-        if EXPERT_ALIGNMENT or MASK_M:
-            tl.store(y_q_ptrs, y_q, live[:, None])
-        else:
-            tl.store(y_q_ptrs, y_q)
+        tl.store(y_q_ptrs, y_q, live[:, None])
 
         # store y_s
         group_id = n_offset // GROUP_SIZE
         base_y_s_ptr = y_s_ptr + group_id * y_s_col_stride + m_offset
         y_s_ptrs = base_y_s_ptr + offs_m
         y_s = tl.reshape(y_s, (BLOCK_M,))
-        if EXPERT_ALIGNMENT or MASK_M:
-            tl.store(y_s_ptrs, y_s, live)
-        else:
-            tl.store(y_s_ptrs, y_s)
+        tl.store(y_s_ptrs, y_s, live)
 
         m_offset += row_step
 
@@ -599,7 +588,6 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
         BLOCK_M,
         BLOCK_N,
         expert_alignment,
-        M % BLOCK_M != 0,
     )
 
     return output, output_scales
