@@ -160,19 +160,10 @@ pub(crate) struct LoraManager {
 #[error("engine was not started with LoRA enabled")]
 pub(crate) struct LoraDisabledError;
 
-#[derive(Debug, Error)]
-#[error(
-    "Data-parallel LoRA requires VLLM_ALLOW_RUNTIME_LORA_UPDATING=0. \
-     DP LoRA with runtime updating is not supported."
-)]
-pub(crate) struct DpLoraConfigError;
-
 #[derive(Debug, Error, Macro)]
 pub(crate) enum LoadLoraError {
     #[error(transparent)]
     Disabled(#[from] LoraDisabledError),
-    #[error(transparent)]
-    DpConfig(#[from] DpLoraConfigError),
     #[error("{message}")]
     InvalidAdapter { message: String },
     #[error(transparent)]
@@ -195,8 +186,6 @@ pub(crate) enum LoadLoraError {
 pub(crate) enum UnloadLoraError {
     #[error(transparent)]
     Disabled(#[from] LoraDisabledError),
-    #[error(transparent)]
-    DpConfig(#[from] DpLoraConfigError),
     #[error(
         "Data-parallel LoRA adapters cannot be unloaded. Restart the engine to release adapter slots."
     )]
@@ -219,23 +208,14 @@ pub(crate) enum UnloadLoraError {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DpLoraMode {
-    Static,
-}
-
-fn resolve_dp_lora_mode(
-    ready: &EngineCoreReadyResponse,
-) -> Result<Option<DpLoraMode>, DpLoraConfigError> {
-    if !ready.supports_lora || ready.effective_data_parallel_size <= 1 {
-        return Ok(None);
-    }
-    if std::env::var("VLLM_ALLOW_RUNTIME_LORA_UPDATING")
-        .is_ok_and(|value| matches!(value.trim().to_lowercase().as_str(), "1" | "true"))
-    {
-        return Err(DpLoraConfigError);
-    }
-    Ok(Some(DpLoraMode::Static))
+/// Whether adapter slots must stay identical and resident across DP ranks,
+/// like Python's static `DPLoRAManager` mode. Engines report DP > 1 only
+/// for coordinated (MoE) DP; dense DP ranks are independent and report 1.
+/// The engine's own config check already refuses the combinations Python's
+/// `resolve_dp_lora_mode` rejects (runtime updating, external or hybrid load
+/// balancing, `max_cpu_loras != max_loras`) before the frontend starts.
+fn uses_static_dp_lora(ready: &EngineCoreReadyResponse) -> bool {
+    ready.supports_lora && ready.effective_data_parallel_size > 1
 }
 
 /// Check an adapter's name and path, and that its name does not shadow a
@@ -267,7 +247,6 @@ pub(crate) async fn load_static_loras(
     lora_modules: &[LoraModulePath],
     default_mm_loras: &DefaultMmLoras,
 ) -> anyhow::Result<()> {
-    resolve_dp_lora_mode(state.engine_core_client().ready_response())?;
     load_lora_modules(state, lora_modules, "--lora-modules").await?;
     let default_mm_loras = (default_mm_loras.iter())
         .map(|(modality, path)| LoraModulePath {
@@ -412,7 +391,7 @@ impl LoraManager {
             return Err(LoadLoraError::AlreadyLoaded { lora_name });
         }
         let ready = engine_core_client.ready_response();
-        let static_dp = resolve_dp_lora_mode(ready)? == Some(DpLoraMode::Static);
+        let static_dp = uses_static_dp_lora(ready);
         if static_dp {
             if load_inplace {
                 bail_invalid_adapter!("Data-parallel LoRA does not support load_inplace.");
@@ -478,7 +457,7 @@ impl LoraManager {
         lora_name: &str,
         requested_lora_int_id: Option<u64>,
     ) -> Result<LoadedLora, UnloadLoraError> {
-        if resolve_dp_lora_mode(engine_core_client.ready_response())? == Some(DpLoraMode::Static) {
+        if uses_static_dp_lora(engine_core_client.ready_response()) {
             return Err(UnloadLoraError::StaticDataParallel);
         }
         let _guard = self.update_lock.lock().await;
@@ -522,46 +501,6 @@ mod tests {
 
     use super::{LoadedLora, LoraManager, LoraPathAccessError, validate_lora_path_access};
     use crate::model_names::ServedModelNames;
-
-    #[test]
-    fn dp_lora_mode_matches_python_env() {
-        const CHILD: &str = "VLLM_TEST_DP_LORA_EXPECT_ERROR";
-        const ENV: &str = "VLLM_ALLOW_RUNTIME_LORA_UPDATING";
-        if let Ok(expected) = std::env::var(CHILD) {
-            let mut ready = vllm_engine_core_client::mock_engine::default_ready_response();
-            ready.supports_lora = true;
-            ready.effective_data_parallel_size = 2;
-            ready.max_loras = 1;
-            assert!(matches!(
-                (expected.as_str(), super::resolve_dp_lora_mode(&ready)),
-                ("1", Err(_)) | ("0", Ok(Some(super::DpLoraMode::Static)))
-            ));
-            return;
-        }
-        // Isolate environment changes from parallel tests and Tokio threads.
-        for (value, rejected) in [
-            ("0", "0"),
-            ("false", "0"),
-            (" FALSE ", "0"),
-            ("", "0"),
-            ("2", "0"),
-            ("1", "1"),
-            (" TRUE ", "1"),
-        ] {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "lora::tests::dp_lora_mode_matches_python_env"])
-                .env(ENV, value)
-                .env(CHILD, rejected)
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{ENV}={value:?}\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
 
     fn temp_lora_dir(test_name: &str) -> PathBuf {
         let suffix = SystemTime::now()
