@@ -33,7 +33,6 @@ steps:
   timeout_in_minutes: 70
   device: intel_gpu_k8s
   num_devices: 1
-  resource_claim_template: b70-1
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -59,7 +58,6 @@ steps:
   timeout_in_minutes: 45
   device: intel_gpu_k8s
   num_devices: 1
-  resource_claim_template: b70-1
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -140,7 +138,6 @@ steps:
   timeout_in_minutes: 65
   device: intel_gpu_k8s
   num_devices: 1
-  resource_claim_template: b70-1
   working_dir: "/vllm-workspace/"
   env:
     REGISTRY: "public.ecr.aws/q9t5s3a7"
@@ -177,7 +174,6 @@ steps:
   timeout_in_minutes: 60
   device: intel_gpu_k8s
   num_devices: 1
-  resource_claim_template: b70-1
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -219,7 +215,6 @@ steps:
   timeout_in_minutes: 45
   device: intel_gpu_k8s
   num_devices: 1
-  resource_claim_template: b70-1
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -278,7 +273,6 @@ steps:
   timeout_in_minutes: 75
   device: intel_gpu_k8s
   num_devices: 1
-  resource_claim_template: b70-1
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"

@@ -30,7 +30,6 @@ steps:
   timeout_in_minutes: 20
   device: intel_gpu_k8s
   num_devices: 1
-  resource_claim_template: b70-1
   working_dir: "/vllm-workspace/"
   env:
     REGISTRY: "public.ecr.aws/q9t5s3a7"

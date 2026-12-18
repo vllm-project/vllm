@@ -7,7 +7,6 @@ steps:
   timeout_in_minutes: 70
   num_devices: 2
   device: intel_gpu_k8s
-  resource_claim_template: b70-2
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -106,7 +105,6 @@ steps:
   timeout_in_minutes: 45
   device: intel_gpu_k8s
   num_devices: 1
-  resource_claim_template: b70-1
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -283,7 +281,6 @@ steps:
   timeout_in_minutes: 60
   device: intel_gpu_k8s
   num_devices: 4
-  resource_claim_template: b70-4
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -302,7 +299,6 @@ steps:
   timeout_in_minutes: 30
   device: intel_gpu_k8s
   num_devices: 2
-  resource_claim_template: b70-2
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -320,7 +316,6 @@ steps:
   timeout_in_minutes: 30
   device: intel_gpu_k8s
   num_devices: 2
-  resource_claim_template: b70-2
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -337,7 +332,6 @@ steps:
   timeout_in_minutes: 40
   device: intel_gpu_k8s
   num_devices: 2
-  resource_claim_template: b70-2
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -356,7 +350,6 @@ steps:
   timeout_in_minutes: 30
   device: intel_gpu_k8s
   num_devices: 2
-  resource_claim_template: b70-2
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -375,7 +368,6 @@ steps:
   timeout_in_minutes: 45
   device: intel_gpu_k8s
   num_devices: 2
-  resource_claim_template: b70-2
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -392,7 +384,6 @@ steps:
   timeout_in_minutes: 45
   device: intel_gpu_k8s
   num_devices: 4
-  resource_claim_template: b70-4
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -409,7 +400,6 @@ steps:
   timeout_in_minutes: 60
   device: intel_gpu_k8s
   num_devices: 4
-  resource_claim_template: b70-4
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -537,7 +527,6 @@ steps:
   timeout_in_minutes: 45
   device: intel_gpu_k8s
   num_devices: 1
-  resource_claim_template: b70-1
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
@@ -666,7 +655,6 @@ steps:
   timeout_in_minutes: 60
   device: intel_gpu_k8s
   num_devices: 1
-  resource_claim_template: b70-1
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
