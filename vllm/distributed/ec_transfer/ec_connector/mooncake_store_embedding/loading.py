@@ -38,6 +38,15 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
+def _read_embedding(client, namespace, spec):
+    try:
+        return client.read_tensor_into_buffer(
+            make_embedding_key(namespace, spec.identifier), spec.output, spec.offset
+        )
+    except (EmbeddingStoreOperationError, OSError):
+        return False
+
+
 @dataclass
 class _Read:
     load_id: str
@@ -442,12 +451,7 @@ class StoreLoadWorker:
         self._reads[load_id] = spec, self._executor.submit(self._run, spec)
 
     def _run(self, spec: StoreLoadSpec) -> bool:
-        key = make_embedding_key(self._namespace, spec.identifier)
-        try:
-            # GET reports a missing object itself; do not issue an EXISTS RPC.
-            return self._client.read_tensor_into_buffer(key, spec.output, spec.offset)
-        except (EmbeddingStoreOperationError, OSError):
-            return False
+        return _read_embedding(self._client, self._namespace, spec)
 
     def poll(
         self,
@@ -742,7 +746,6 @@ class EmbeddingPrefetchBuffer:
         self._demand_ranges: dict[str, tuple[int, int]] = {}
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
         self._pending: OrderedDict[str, tuple[Any, set[str]]] = OrderedDict()
-        self._consumed: set[tuple[str, str]] = set()
         self._consumed_requests: dict[str, set[str]] = {}
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(
@@ -856,49 +859,6 @@ class EmbeddingPrefetchBuffer:
         used += sum(size for _, size in self._demand_ranges.values())
         self._counts["peak_bytes"] = max(self._counts["peak_bytes"], used)
 
-    def _submit_locked(self, spec: Any) -> bool:
-        if self._closed:
-            return False
-        self._prune()
-        existing = self._entries.get(spec.identifier)
-        if (
-            existing is not None
-            and existing.future.done()
-            and not existing.future.result()
-            and spec.request_id not in existing.request_ids
-        ):
-            # A different request must retry: another Encoder may have
-            # published this object since the earlier speculative miss.
-            if existing.users:
-                self._counts["capacity_skips"] += 1
-                return False
-            del self._entries[spec.identifier]
-            existing = None
-        if existing is not None:
-            if existing.spec.output != spec.output:
-                raise ValueError("Conflicting Store prefetch tensor specification")
-            existing.request_ids.add(spec.request_id)
-            self._entries.move_to_end(spec.identifier)
-            return True
-        size = self._size(spec)
-        if (
-            size > self.byte_limit
-            or sum(self._occupied(entry) for entry in self._entries.values()) + size
-            > self.byte_limit
-        ):
-            self._counts["capacity_skips"] += 1
-            return False
-        offset = self._offset(size)
-        if offset is None:
-            self._counts["capacity_skips"] += 1
-            return False
-        spec = replace(spec, offset=offset)
-        future = self._executor.submit(self._run, spec)
-        self._entries[spec.identifier] = _Entry(spec, future, {spec.request_id})
-        self._counts["submitted"] += 1
-        self._update_peak()
-        return True
-
     def enqueue_request(self, request_id, outputs, skip_identifiers=()):
         """Append new requirements once; the pending FIFO survives byte backpressure."""
         with self._lock:
@@ -907,7 +867,7 @@ class EmbeddingPrefetchBuffer:
             self._prune()
             self._request_keys[request_id] = tuple(outputs)
             for identifier, output in outputs.items():
-                if (request_id, identifier) in self._consumed:
+                if identifier in self._consumed_requests.get(request_id, ()):
                     # Formal demand already took over, even if its GET finished.
                     continue
                 if identifier in skip_identifiers:
@@ -943,8 +903,7 @@ class EmbeddingPrefetchBuffer:
 
     def cancel_request(self, request_id):
         with self._lock:
-            for identifier in self._consumed_requests.pop(request_id, ()):
-                self._consumed.discard((request_id, identifier))
+            self._consumed_requests.pop(request_id, None)
             for identifier in self._request_keys.pop(request_id, ()):
                 pending = self._pending.get(identifier)
                 if pending is not None:
@@ -974,9 +933,23 @@ class EmbeddingPrefetchBuffer:
             if identifier in self._entries:
                 break
             self._counts["deferred_checks"] += 1
-            if not self._submit_locked(spec):
+            self._prune()
+            size = self._size(spec)
+            offset = self._offset(size)
+            if (
+                sum(self._occupied(e) for e in self._entries.values()) + size
+                > self.byte_limit
+                or offset is None
+            ):
+                self._counts["capacity_skips"] += 1
                 break
-            self._entries[identifier].request_ids.update(requests)
+            spec = replace(spec, offset=offset)
+            future = self._executor.submit(self._run, spec)
+            self._entries[identifier] = _Entry(
+                spec, future, {spec.request_id} | requests
+            )
+            self._counts["submitted"] += 1
+            self._update_peak()
             del self._pending[identifier]
             self._counts["refills"] += 1
 
@@ -991,7 +964,6 @@ class EmbeddingPrefetchBuffer:
         return result
 
     def _mark_consumed(self, request_id, identifier):
-        self._consumed.add((request_id, identifier))
         self._consumed_requests.setdefault(request_id, set()).add(identifier)
 
     def consume_completed_misses(self, request_id, expected):
@@ -1078,6 +1050,9 @@ class EmbeddingPrefetchBuffer:
     def stats(self) -> dict[str, int]:
         with self._lock:
             self._prune()
+            occupied = [self._occupied(e) for e in self._entries.values()]
+            prefetch_bytes = sum(occupied)
+            demand_bytes = sum(size for _, size in self._demand_ranges.values())
             return {
                 **self._counts,
                 "active_reads": sum(
@@ -1086,20 +1061,15 @@ class EmbeddingPrefetchBuffer:
                 "active_unleased_reads": sum(
                     not e.future.done() and not e.users for e in self._entries.values()
                 ),
-                "buffered_items": sum(
-                    self._occupied(e) > 0 for e in self._entries.values()
-                ),
+                "buffered_items": sum(size > 0 for size in occupied),
                 "tracked_items": len(self._entries),
                 "pending_items": len(self._pending),
                 "pending_bytes": sum(
                     self._size(spec) for spec, _ in self._pending.values()
                 ),
-                "retained_bytes": sum(self._occupied(e) for e in self._entries.values())
-                + sum(size for _, size in self._demand_ranges.values()),
-                "prefetch_bytes": sum(
-                    self._occupied(e) for e in self._entries.values()
-                ),
-                "demand_bytes": sum(size for _, size in self._demand_ranges.values()),
+                "retained_bytes": prefetch_bytes + demand_bytes,
+                "prefetch_bytes": prefetch_bytes,
+                "demand_bytes": demand_bytes,
                 "demand_items": len(self._demand_ranges),
                 "prefetch_capacity_bytes": self.byte_limit,
                 "leased_items": sum(e.users > 0 for e in self._entries.values()),
@@ -1111,7 +1081,6 @@ class EmbeddingPrefetchBuffer:
         with self._lock:
             self._pending.clear()
             self._request_keys.clear()
-            self._consumed.clear()
             self._consumed_requests.clear()
             futures = [e.future for e in self._entries.values()]
             if self._demand_ranges or any(e.users for e in self._entries.values()):
@@ -1178,14 +1147,7 @@ class MemfdSchedulerPrefetch:
         self._scheduler_miss_fastpath_count = 0
 
     def _read(self, spec):
-        try:
-            return self.client.read_tensor_into_buffer(
-                make_embedding_key(self.namespace, spec.identifier),
-                spec.output,
-                spec.offset,
-            )
-        except (EmbeddingStoreOperationError, OSError):
-            return False
+        return _read_embedding(self.client, self.namespace, spec)
 
     def ready(self, load_id: str, spec: StoreLoadSpec) -> bool:
         normal = self._normal_loads.get(load_id)
@@ -1342,15 +1304,14 @@ class MemfdSchedulerPrefetch:
         self._metadata_bytes -= self._request_sizes.pop(request_id, 0)
 
     def stats(self):
+        arena = self.arena.stats()
+        normal_active = sum(not x.future.done() for x in self._normal_loads.values())
         result = {
-            **self.arena.stats(),
-            "normal_active_reads": sum(
-                not lease.future.done() for lease in self._normal_loads.values()
-            ),
+            **arena,
+            "normal_active_reads": normal_active,
             "scheduler_side": 1,
             "borrowed_loads": len(self._leases) + len(self._normal_loads),
-            "active_reads": self.arena.stats()["active_reads"]
-            + sum(not lease.future.done() for lease in self._normal_loads.values()),
+            "active_reads": arena["active_reads"] + normal_active,
             "memfd_shared": 1,
             "scheduler_miss_fastpath": self._scheduler_miss_fastpath_count,
             "worker_side": 0,
