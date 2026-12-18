@@ -396,12 +396,6 @@ class NixlTransport(DataTransport):
         return self._reg_executor.submit(register)
 
     def remove_remote_peer(self, peer_id: str) -> None:
-        with self._peer_lock:
-            # Invalidate any registration still being built for this peer so
-            # its worker releases the handles instead of publishing them.
-            self._peer_gen[peer_id] = self._peer_gen.get(peer_id, 0) + 1
-            nixl_name = self._peer_nixl_names.pop(peer_id, None)
-            dlist = self._remote_dlists.pop(peer_id, None)
         self._peer_strikes.pop(peer_id, None)
         self._peer_faults.pop(peer_id, None)
         # Transfers still inflight here may still be writing. Retire them so
@@ -412,9 +406,15 @@ class NixlTransport(DataTransport):
             if entry.peer_id == peer_id and not entry.retired:
                 self._inflight[tid] = entry._replace(retired=True)
                 retired.add(tid)
-        if retired:
-            self._deferred_remote.append((peer_id, dlist, nixl_name, retired))
-            return
+        with self._peer_lock:
+            # Invalidate any registration still being built for this peer so
+            # its worker releases the handles instead of publishing them.
+            self._peer_gen[peer_id] = self._peer_gen.get(peer_id, 0) + 1
+            nixl_name = self._peer_nixl_names.pop(peer_id, None)
+            dlist = self._remote_dlists.pop(peer_id, None)
+            if retired:
+                self._deferred_remote.append((peer_id, dlist, nixl_name, retired))
+                return
         if self._agent is not None:
             self._release_remote_handles(peer_id, dlist, nixl_name)
 
@@ -449,10 +449,7 @@ class NixlTransport(DataTransport):
         except Exception:
             # All builds run on the single-worker _reg_executor, so another
             # registration cannot acquire this name between check and release.
-            with self._peer_lock:
-                published = nixl_name in self._peer_nixl_names.values()
-            if not published:
-                self._release_remote_handles(peer_id, None, nixl_name)
+            self._release_remote_handles(peer_id, None, nixl_name)
             raise
         return nixl_name, remote_dlist
 
@@ -507,6 +504,9 @@ class NixlTransport(DataTransport):
                     exc,
                 )
         if nixl_name:
+            with self._peer_lock:
+                if self._nixl_name_in_use(nixl_name):
+                    return
             try:
                 self._agent.remove_remote_agent(nixl_name)
             except Exception as exc:
@@ -516,6 +516,11 @@ class NixlTransport(DataTransport):
                     peer_id,
                     exc,
                 )
+
+    def _nixl_name_in_use(self, nixl_name: str) -> bool:
+        return nixl_name in self._peer_nixl_names.values() or any(
+            nixl_name == name for _, _, name, _ in self._deferred_remote
+        )
 
     # ------------------------------------------------------------------
     # Transfer submission and polling
@@ -701,13 +706,18 @@ class NixlTransport(DataTransport):
 
     def _release_deferred_remote(self) -> None:
         pending: list[_DeferredRemote] = []
+        drained: list[_DeferredRemote] = []
         for peer_id, dlist, nixl_name, tids in self._deferred_remote:
             tids &= self._inflight.keys()
-            if tids:
-                pending.append((peer_id, dlist, nixl_name, tids))
-            elif self._agent is not None:
-                self._release_remote_handles(peer_id, dlist, nixl_name)
-        self._deferred_remote = pending
+            (pending if tids else drained).append((peer_id, dlist, nixl_name, tids))
+        with self._peer_lock:
+            self._deferred_remote = pending
+        if self._agent is not None:
+            names: set[str | None] = set()
+            for peer_id, dlist, nixl_name, _ in drained:
+                name = None if nixl_name in names else nixl_name
+                self._release_remote_handles(peer_id, dlist, name)
+                names.add(nixl_name)
 
     def cancel(
         self,
