@@ -2220,13 +2220,94 @@ def test_qsa_sparse_paged_attention_correctness(
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+def test_qsa_splitk_max_workspace_shapes_matches_brute_force(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The O(1) breakpoint bound matches brute-force max over all batch rows
+    across every GPU tuning table (default, sm90, sm100, sm120, sm121)."""
+    num_query_heads, num_kv_heads, head_dim = 24, 2, 256
+    selection_width = qsa_indexer_ops.qsa_selection_width(512, 4)
+
+    assert (
+        qsa_ops.qsa_splitk_max_workspace_shapes(
+            0, num_query_heads, num_kv_heads, head_dim, selection_width
+        )
+        is None
+    )
+    # Single tile -> num_splits == 1 for every batch size -> no workspace needed.
+    assert (
+        qsa_ops.qsa_splitk_max_workspace_shapes(
+            128, num_query_heads, num_kv_heads, head_dim, 16
+        )
+        is None
+    )
+
+    arch_flags = ("_is_sm80", "_is_sm90", "_is_sm100", "_is_sm120", "_is_sm121")
+    for active in (None, "_is_sm90", "_is_sm100", "_is_sm120", "_is_sm121"):
+        for flag in arch_flags:
+            monkeypatch.setattr(qsa_ops, flag, lambda f=flag, a=active: f == a)
+        for is_fp8 in (False, True):
+            for max_rows in (16, 128, 300, 1024, 2500):
+                shapes = qsa_ops.qsa_splitk_max_workspace_shapes(
+                    max_rows,
+                    num_query_heads,
+                    num_kv_heads,
+                    head_dim,
+                    selection_width,
+                    is_fp8=is_fp8,
+                )
+                brute_max = 0
+                for rows in range(1, max_rows + 1):
+                    for prefill in (False, True):
+                        _, _, _, splits = qsa_ops._select_config(
+                            rows, num_kv_heads, prefill, selection_width, is_fp8
+                        )
+                        if splits > 1:
+                            brute_max = max(brute_max, rows * splits)
+                if brute_max == 0:
+                    assert shapes is None
+                else:
+                    assert shapes is not None
+                    po_shape, lse_shape = shapes
+                    assert po_shape == (
+                        po_shape[0],
+                        po_shape[1],
+                        num_query_heads,
+                        head_dim,
+                    )
+                    assert lse_shape == (po_shape[0], po_shape[1], num_query_heads)
+                    assert po_shape[0] * po_shape[1] == brute_max
+
+
 @requires_qsa_kernels
-def test_qsa_splitk_workspace_reuses_cached_memory_and_matches_unrounded() -> None:
-    """Growing split-K batches within one power-of-two bucket reuse the same
-    cached workspace without reserving new CUDA segments and produce bit-exact
-    outputs identical to the unrounded power-of-two batch."""
+@pytest.mark.parametrize(
+    ("row_counts", "mock_sm120"),
+    [
+        ((65, 75, 85, 95, 105, 115, 128), False),
+        ((9000, 10000, 11000, 12000, 13000, 14000, 15000, 16000), True),
+    ],
+    ids=["native_65_to_128", "sm120_9000_to_16000"],
+)
+def test_qsa_splitk_workspace_reuses_locked_workspace_and_matches_standalone(
+    monkeypatch: pytest.MonkeyPatch,
+    row_counts: tuple[int, ...],
+    mock_sm120: bool,
+) -> None:
+    """Growing split-K batches served from a pre-reserved, locked
+    WorkspaceManager reserve zero extra memory or CUDA segments, stay bit-exact
+    against the standalone fallback, and capture/replay cleanly in CUDA Graphs.
+    """
+    from vllm.v1.worker.workspace import (
+        init_workspace_manager,
+        is_workspace_manager_initialized,
+        lock_workspace,
+        reset_workspace_manager,
+    )
+
+    if mock_sm120:
+        monkeypatch.setattr(qsa_ops, "_is_sm120", lambda: True)
+
     torch.manual_seed(11)
-    row_counts = (65, 75, 85, 95, 105, 115, 128)
     max_rows = max(row_counts)
     num_query_heads = 24
     num_kv_heads = 2
@@ -2235,6 +2316,7 @@ def test_qsa_splitk_workspace_reuses_cached_memory_and_matches_unrounded() -> No
     num_pages = 33
     compress_ratio = 4
     block_topk = 512
+    selection_width = qsa_indexer_ops.qsa_selection_width(block_topk, compress_ratio)
 
     q_full = torch.randn(
         max_rows, num_query_heads, head_dim, device="cuda", dtype=torch.bfloat16
@@ -2277,33 +2359,44 @@ def test_qsa_splitk_workspace_reuses_cached_memory_and_matches_unrounded() -> No
             compress_ratio=compress_ratio,
         )
 
-    # Zero-row edge case.
-    empty_out = run(0, out_full[:0])
-    assert empty_out.shape == (0, num_query_heads, head_dim)
-
-    # Compute the exact power-of-two batch (128 rows, num_splits=8 -> no
-    # padding) as the bit-exact baseline and warm up Triton compilation before
-    # measuring allocator growth.
-    baseline_out = torch.full_like(q_full, float("nan"))
-    run(max_rows, baseline_out)
-    torch.accelerator.synchronize()
-    gc.collect()
-    torch.accelerator.empty_cache()
-
-    reserved_first: int | None = None
-    segments_first: int | None = None
-    for rows in row_counts:
-        out = out_full[:rows]
-        out.fill_(float("nan"))
-        run(rows, out)
+    was_init = is_workspace_manager_initialized()
+    if was_init:
+        reset_workspace_manager()
+    try:
+        # Standalone fallback (no WorkspaceManager): compute bit-exact baseline
+        # and warm Triton compilation before measuring allocator stability.
+        baseline_out = torch.full_like(q_full, float("nan"))
+        run(max_rows, baseline_out)
         torch.accelerator.synchronize()
 
-        reserved = torch.accelerator.memory_reserved()
-        segments = torch.accelerator.memory_stats()["segment.all.current"]
-        if reserved_first is None:
-            reserved_first = reserved
-            segments_first = segments
-        else:
+        # Pre-reserve worst-case workspace and lock it, mirroring GPUModelRunner.
+        init_workspace_manager(torch.device("cuda"))
+        qsa_ops.reserve_qsa_splitk_workspace(
+            max_rows,
+            num_query_heads,
+            num_kv_heads,
+            head_dim,
+            selection_width,
+        )
+        lock_workspace()
+        torch.accelerator.synchronize()
+        gc.collect()
+        torch.accelerator.empty_cache()
+
+        # Zero-row edge case under locked workspace.
+        empty_out = run(0, out_full[:0])
+        assert empty_out.shape == (0, num_query_heads, head_dim)
+
+        reserved_first = torch.accelerator.memory_reserved()
+        segments_first = torch.accelerator.memory_stats()["segment.all.current"]
+        for rows in row_counts:
+            out = out_full[:rows]
+            out.fill_(float("nan"))
+            run(rows, out)
+            torch.accelerator.synchronize()
+
+            reserved = torch.accelerator.memory_reserved()
+            segments = torch.accelerator.memory_stats()["segment.all.current"]
             assert reserved == reserved_first, (
                 f"Reserved memory grew at rows={rows}: {reserved} != {reserved_first}"
             )
@@ -2312,11 +2405,43 @@ def test_qsa_splitk_workspace_reuses_cached_memory_and_matches_unrounded() -> No
                 f"{segments} != {segments_first}"
             )
 
-        # Every rounded batch must match the unrounded 128-row output
-        # bit-for-bit.
-        assert torch.equal(out, baseline_out[:rows]), (
-            f"Rounded split-K output diverged at rows={rows}"
-        )
+        # Verify bit-exactness separately so torch.equal scratch tensors do not
+        # perturb the allocator growth check above.
+        for rows in row_counts:
+            out = out_full[:rows]
+            out.fill_(float("nan"))
+            run(rows, out)
+            assert torch.equal(out, baseline_out[:rows]), (
+                f"Workspace-backed split-K output diverged at rows={rows}"
+            )
+
+        # Verify CUDA Graph capture and replay under the locked workspace.
+        if not mock_sm120:
+            cg_rows = row_counts[0]
+            cg_out = torch.full_like(out_full[:cg_rows], float("nan"))
+            # Warmup on a non-default stream before graph capture.
+            capture_stream = torch.cuda.Stream()
+            capture_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(capture_stream):
+                run(cg_rows, cg_out)
+            torch.cuda.current_stream().wait_stream(capture_stream)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture_stream):
+                run(cg_rows, cg_out)
+
+            # Mutate input Q in place and verify replay matches eager bit-for-bit.
+            q_full[:cg_rows].neg_()
+            expected_after_neg = torch.full_like(cg_out, float("nan"))
+            run(cg_rows, expected_after_neg)
+            cg_out.fill_(float("nan"))
+            graph.replay()
+            torch.accelerator.synchronize()
+            assert torch.equal(cg_out, expected_after_neg)
+    finally:
+        reset_workspace_manager()
+        if was_init:
+            init_workspace_manager(torch.device("cuda"))
 
 
 @requires_qsa_kernels
