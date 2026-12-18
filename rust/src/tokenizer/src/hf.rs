@@ -199,8 +199,13 @@ impl HuggingFaceTokenizer {
     pub fn new_fastokens(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with fastokens");
         let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
-        let mut t = FastokensTokenizer::from_json(tokenizer_json)
-            .map_err(|error| backend!("failed to load tokenizer: {}", error.as_report()))?;
+        let mut t = FastokensTokenizer::from_json(tokenizer_json).map_err(|error| {
+            backend!(
+                "failed to load tokenizer {}: {}",
+                path.display(),
+                error.as_report()
+            )
+        })?;
         // fastokens applies `tokenizer.json`'s truncation and padding on encode, but
         // transformers resets both on every call, so the Python frontend never sees them.
         t.set_truncation(None);
@@ -212,8 +217,13 @@ impl HuggingFaceTokenizer {
     pub fn new_hf(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with huggingface tokenizers");
         let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
-        let mut t = serde_json::from_value::<HfTokenizer>(tokenizer_json)
-            .map_err(|error| backend!("failed to load tokenizer: {}", error.as_report()))?;
+        let mut t = serde_json::from_value::<HfTokenizer>(tokenizer_json).map_err(|error| {
+            backend!(
+                "failed to load tokenizer {}: {}",
+                path.display(),
+                error.as_report()
+            )
+        })?;
         // Like `new_fastokens`: the Python frontend never applies `tokenizer.json`'s
         // truncation and padding.
         t.with_truncation(None).expect("clearing truncation cannot fail");
