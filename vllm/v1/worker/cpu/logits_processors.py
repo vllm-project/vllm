@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -13,14 +14,11 @@ import torch
 import vllm.envs as envs
 from vllm import _cpu_ops as ops
 from vllm.sampling_params import SamplingParams
-from vllm.v1.worker.gpu.sample.logits_processor import (
-    LogitsProcRequestState as CustomLogitsProcRequestState,
-)
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.worker.cpu.states import CPURequestState
-    from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
 
 MAX_NUM_ALLOWED_TOKEN_IDS = 1024
 MAX_NUM_LOGIT_BIAS_TOKENS = 1024
@@ -54,41 +52,20 @@ class LogitsProcRequestState:
         )
 
 
-class _HostBuffer:
-    """Host stand-in for the MRv2 `StagedWriteTensor`/`UvaBackedTensor`
-    wrappers: `.gpu`, `.cpu` and `.np` all alias the same live CPU buffer."""
+def custom_logits_proc_request_state(rs: CPURequestState) -> Any:
+    # MRv2 `RequestState` stand-in; `.gpu`, `.cpu` and `.np` alias one tensor.
+    def view(t: torch.Tensor) -> SimpleNamespace:
+        return SimpleNamespace(gpu=t, cpu=t, np=t.numpy())
 
-    def __init__(self, tensor: torch.Tensor) -> None:
-        self.gpu = tensor
-        self.cpu = tensor
-        self.np = tensor.numpy()
-
-
-def custom_logits_proc_request_state(
-    req_states: CPURequestState,
-) -> CustomLogitsProcRequestState:
-    """Expose the CPU request buffers through the public `LogitsProcessor`
-    interface, so custom processors written for MRv2 run unchanged."""
-    return CustomLogitsProcRequestState(
-        device=req_states.device,
-        max_num_reqs=req_states.max_num_reqs,
-        vocab_size=req_states.vocab_size,
-        all_token_ids=cast("StagedWriteTensor", _HostBuffer(req_states.all_token_ids)),
-        prompt_len=cast("UvaBackedTensor", _HostBuffer(req_states.prompt_len)),
-        prefill_len=cast("UvaBackedTensor", _HostBuffer(req_states.prefill_len)),
-        total_len=cast("StagedWriteTensor", _HostBuffer(req_states.total_len)),
+    return SimpleNamespace(
+        device=rs.device,
+        max_num_reqs=rs.max_num_reqs,
+        vocab_size=rs.vocab_size,
+        all_token_ids=view(rs.all_token_ids),
+        prompt_len=view(rs.prompt_len),
+        prefill_len=view(rs.prefill_len),
+        total_len=view(rs.total_len),
     )
-
-
-@dataclass(frozen=True, slots=True)
-class LogitsContext:
-    expanded_idx_mapping: torch.Tensor
-    idx_mapping: torch.Tensor
-    idx_mapping_np: np.ndarray
-    expanded_local_pos: torch.Tensor
-    input_ids: torch.Tensor
-    pos: torch.Tensor
-    seq_lens_upper_bound_np: np.ndarray
 
 
 class LogitsProcessor(ABC):
