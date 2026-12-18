@@ -4,14 +4,11 @@
 
 `inference-optimization/Ergo-9B-A7B-small-NVFP4-FP8` is the 4-layer,
 16-expert toy sibling of `RedHatAI/Ergo-NVFP4`: NVFP4 W4A4 stacked routed
-experts, FP8-block W8A8 attention and shared experts, BF16 remainder. Its
-quantization config targets the transformers module names while the quantized
-tensors keep the native Ergo names with the compressed-tensors parameter
-suffixes, so serving it exercises the mapped loading path end to end: the
-`SupportsQuant` config-target mapping, the pre-quantized stacked
-`[E, out, in]` experts without load-time transposition, the FP8 shared
-expert under its checkpoint names, and the decomposed fused-MoE backend that
-Ergo's route re-finalization hook requires.
+experts, FP8-block W8A8 attention and shared experts, BF16 remainder. Both
+quantize with vLLM's module names, so serving it exercises the direct scheme
+matching end to end: the pre-quantized stacked `[E, out, in]` experts without
+load-time transposition, the FP8 shared expert, and the decomposed fused-MoE
+backend that Ergo's route re-finalization hook requires.
 
 The toy model only reproduces its training data, so a correct load scores a
 perplexity near one on a memorized line; corrupted expert weights, scales or
@@ -39,7 +36,7 @@ EXPECTED_PERPLEXITY = 2.0
 
 
 def _check_quant_methods(model) -> None:
-    """The mapped targets must reach the quantized methods, not fall back."""
+    """The config targets must reach the quantized methods, not fall back."""
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
         CompressedTensorsLinearMethod,
     )

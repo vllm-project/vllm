@@ -1,15 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Naming support for compressed-tensors Ergo checkpoints.
+"""The compressed-tensors Ergo checkpoint naming contract.
 
-The quantization config's targets and ignore list use the transformers module
-names (`mlp.*`, `self_attn.qkv_proj`/`o_proj`); the mapper's substring
-rules rewrite them - via `SupportsQuant` - onto this implementation's names,
-together with the older `RedHatAI/Ergo-NVFP4` weight layout that keeps them
-for the quantized tensors too. The updated layout keeps the native Ergo base
-names for the quantized tensors and appends the compressed-tensors parameter
-suffixes. CPU-only: exercises the weight mapper and the `SupportsQuant`
-wiring without building the model.
+`RedHatAI/Ergo-NVFP4` quantizes with this implementation's module names, so
+its tensors and config targets match without any mapper rules - the BF16
+checkpoints' bare `shared_up_proj` names keep mapping through the
+pre-existing suffix rules. CPU-only: pins the checkpoint format against the
+weight mapper and the scheme resolution without building the model.
 """
 
 import copy
@@ -19,7 +16,6 @@ from torch import nn
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
 )
-from vllm.model_executor.models.interfaces import SupportsQuant
 from vllm.models.ergo.nvidia.model import ErgoForCausalLM
 
 # Distilled from RedHatAI/Ergo-NVFP4's config.json: FP8-block attention and
@@ -29,8 +25,8 @@ _QUANT_CONFIG = {
         "group_0": {
             "format": "float-quantized",
             "targets": [
-                r"re:.*shared_experts\.(up_proj|down_proj)$",
-                r"re:.*self_attn\.(qkv_proj|o_proj)$",
+                r"re:.*feed_forward\.shared_expert\.(up|down)_proj$",
+                r"re:.*attention\.(wqkv|wo)$",
             ],
             "weights": {
                 "block_structure": [128, 128],
@@ -53,8 +49,8 @@ _QUANT_CONFIG = {
             "output_activations": None,
         },
         "group_1": {
-            "format": "float-quantized",
-            "targets": [r"re:.*mlp\.experts\..*"],
+            "format": "nvfp4-pack-quantized",
+            "targets": [r"re:.*feed_forward\.experts\.(up|down)_proj.*"],
             "weights": {
                 "dynamic": False,
                 "group_size": 16,
@@ -81,7 +77,7 @@ _QUANT_CONFIG = {
     "ignore": [
         "layers.0.feed_forward.up",
         "layers.0.feed_forward.down",
-        "layers.1.mlp.gate",
+        "layers.1.feed_forward.gate_kernel",
     ],
     "kv_cache_scheme": None,
     "moe_sparsity_config": None,
@@ -90,62 +86,47 @@ _QUANT_CONFIG = {
 }
 
 
-class _Model(nn.Module, SupportsQuant):
-    """Stands in for ErgoForCausalLM: same mapper contract, no model build."""
-
-    hf_to_vllm_mapper = ErgoForCausalLM.hf_to_vllm_mapper
-
-    def __init__(self, **kwargs):
-        super().__init__()
-
-
 def test_compressed_tensors_weight_names_are_mapped():
     mapper = ErgoForCausalLM.hf_to_vllm_mapper
-    # Stacked routed experts (MoEExpertPacker output, transformers names).
+    # The quantized tensors use this implementation's module names and only
+    # gain the `model.` prefix.
     assert (
-        mapper.map_name("layers.1.mlp.experts.up_proj.weight_packed")
-        == "model.layers.1.feed_forward.experts.up_proj.weight_packed"
-    )
-    # Shared-expert FP8 block scales.
-    assert (
-        mapper.map_name("layers.1.mlp.shared_experts.down_proj.weight_scale")
-        == "model.layers.1.feed_forward.shared_expert.down_proj.weight_scale"
-    )
-    # The updated layout keeps the native Ergo base names for the quantized
-    # tensors: the stacked experts map through unchanged, and the FP8 shared
-    # expert maps like its bare BF16 namesake.
-    assert (
-        mapper.map_name("layers.1.feed_forward.up_proj.weight_packed")
-        == "model.layers.1.feed_forward.up_proj.weight_packed"
-    )
-    assert (
-        mapper.map_name("layers.1.attention.wqkv.weight_scale")
-        == "model.layers.1.attention.wqkv.weight_scale"
-    )
-    assert (
-        mapper.map_name("layers.1.feed_forward.shared_up_proj.weight_scale")
+        mapper.map_name("layers.1.feed_forward.shared_expert.up_proj.weight_scale")
         == "model.layers.1.feed_forward.shared_expert.up_proj.weight_scale"
     )
     assert (
-        mapper.map_name("layers.1.feed_forward.shared_down_proj.weight")
-        == "model.layers.1.feed_forward.shared_expert.down_proj.weight"
+        mapper.map_name("layers.1.feed_forward.experts.up_proj.weight_packed")
+        == "model.layers.1.feed_forward.experts.up_proj.weight_packed"
+    )
+    # BF16 checkpoints store the router and the shared expert bare.
+    assert (
+        mapper.map_name("layers.1.feed_forward.shared_up_proj")
+        == "model.layers.1.feed_forward.shared_expert.up_proj.weight"
+    )
+    assert (
+        mapper.map_name("layers.1.feed_forward.gate_kernel")
+        == "model.layers.1.feed_forward.gate.weight"
     )
 
 
-def test_ergo_applies_mapper_to_compressed_tensors_config():
-    assert issubclass(ErgoForCausalLM, SupportsQuant)
+def test_compressed_tensors_config_targets_resolve_schemes():
     config = CompressedTensorsConfig.from_config(copy.deepcopy(_QUANT_CONFIG))
-    model = _Model(quant_config=config)
-    # SupportsQuant.__new__ attaches the config and applies the mapper.
-    assert model.quant_config is config
-    assert sorted(config.target_scheme_map) == [
-        r"re:.*attention\.(wqkv|wo)$",
-        r"re:.*feed_forward\.experts\..*",
-        r"re:.*shared_expert\.(up_proj|down_proj)$",
-    ]
-    # Ignore entries are mapped too (a `None` mapping would drop them).
-    assert sorted(config.ignore) == [
-        "model.layers.0.feed_forward.down",
-        "model.layers.0.feed_forward.up",
-        "model.layers.1.feed_forward.gate",
-    ]
+    linear = nn.Linear(8, 8)
+    # FP8-block attention and shared expert.
+    for name in (
+        "model.layers.1.attention.wqkv",
+        "model.layers.1.feed_forward.shared_expert.up_proj",
+    ):
+        scheme = config.get_scheme_dict(linear, name)
+        assert scheme is not None, name
+        assert scheme["weights"].num_bits == 8
+    # NVFP4 stacked routed experts, matched through the stacked probe
+    # `experts.{up,down}_proj` that the FusedMoE quant method builds.
+    scheme = config.get_scheme_dict(
+        linear, "model.layers.1.feed_forward.experts.up_proj"
+    )
+    assert scheme is not None
+    assert scheme["format"] == "nvfp4-pack-quantized"
+    # Neither the dense FFN nor the router is targeted.
+    assert config.get_scheme_dict(linear, "model.layers.0.feed_forward.up") is None
+    assert config.get_scheme_dict(linear, "model.layers.1.feed_forward.gate") is None
