@@ -12,6 +12,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import CanonicalKVCaches, IOCompletion
+from vllm.v1.kv_offload.compute_wait import wait_for_event_on_compute_stream
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
     CUfileBoolConfigParameter,
@@ -157,14 +158,13 @@ class GDSOffloadingWorker(DirectIOFSWorker):
         return completions
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
-        compute_stream = torch.accelerator.current_stream()
         for job_id in job_ids:
             transfer = self._transfers.get(job_id)
             if transfer is None:
                 continue
             for completion in transfer.completions:
                 assert isinstance(completion, _GDSIoCompletion)
-                compute_stream.wait_event(completion.event)
+                wait_for_event_on_compute_stream(completion.event)
 
     def open_driver(self) -> None:
         # Staged parameters only apply at driver load, so this must come
