@@ -987,11 +987,14 @@ def _read_safetensors_file(
     def read(name: str, t: dict[str, Any]) -> torch.Tensor:
         dtype = _SAFETENSORS_DTYPES.get(t["dtype"])
         pos, end = t["data_offsets"]
+        # The file is little-endian, so a big-endian host reads through
+        # safe_open as before; so do packed sub-byte dtypes.
         if (
-            dtype is None
+            sys.byteorder != "little"
+            or dtype is None
             or torch.Size(t["shape"]).numel() * dtype.itemsize != end - pos
         ):
-            return st.get_tensor(name)  # e.g. packed sub-byte dtypes
+            return st.get_tensor(name)
         param = torch.empty(t["shape"], dtype=dtype)
         buf = memoryview(param.view(-1).view(torch.uint8).numpy())
         while buf:
