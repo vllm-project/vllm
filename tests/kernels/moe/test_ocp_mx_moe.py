@@ -193,9 +193,9 @@ fp4_lookup_table = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, 
 
 def mxfp4_dequantize(x, scale):
     assert x.dtype == torch.uint8
-    x = x.view(torch.uint8).to(torch.int32)
-    x_unpacked = torch.zeros(
-        *x.shape[:-1], x.shape[-1] * 2, dtype=torch.int32, device=x.device
+    # Each unpacked FP4 code fits in a byte. Both halves are filled below.
+    x_unpacked = torch.empty(
+        *x.shape[:-1], x.shape[-1] * 2, dtype=torch.uint8, device=x.device
     )
     x_unpacked[..., 0::2].copy_(x & 0xF)
     x_unpacked[..., 1::2].copy_((x >> 4) & 0xF)
@@ -206,10 +206,9 @@ def mxfp4_dequantize(x, scale):
 
     scale = scale.view(torch.uint8).to(torch.int32)
     scale = (scale << 23).view(torch.float32)
-    scale = scale.reshape(*x.shape[:-1], -1)
-    scale = torch.stack([scale] * 32, dim=-1).reshape(*x_float.shape)
-
-    return x_float * scale
+    # Apply one scale per block without a full-size scale or result buffer.
+    x_float.view(-1, 32).mul_(scale.reshape(-1, 1))
+    return x_float
 
 
 def mxfp8_dequantize(x, scale):
@@ -228,6 +227,21 @@ def mxfp4_quant_dequant(x: torch.Tensor) -> torch.Tensor:
     shape = x.shape
     quantized, scale = dynamic_mxfp4_quant(x.to(torch.bfloat16).flatten(0, -2))
     return mxfp4_dequantize(quantized.view(torch.uint8), scale).reshape(shape)
+
+
+def _routed_linear(
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    expert_indices: torch.Tensor,
+    inputs: torch.Tensor,
+    equation: str,
+) -> torch.Tensor:
+    # Gathering 128 tokens x 4 routes x 6144 x 3072 FP32 values costs
+    # 36 GiB. Bound the temporary while preserving the full kernel input.
+    outputs = []
+    for ids, x in zip(expert_indices.split(8), inputs.split(8), strict=True):
+        outputs.append(torch.einsum(equation, weight[ids], x) + bias[ids])
+    return torch.cat(outputs, dim=0)
 
 
 def reference_moe(
@@ -265,9 +279,7 @@ def reference_moe(
     if act_type == "mxfp4":
         t = mxfp4_quant_dequant(t)
     # MLP #1
-    mlp1_weight = w13[expert_indices, ...]
-    mlp1_bias = bias13[expert_indices, ...]
-    t = torch.einsum("beck,bk->bec", mlp1_weight, t) + mlp1_bias
+    t = _routed_linear(w13, bias13, expert_indices, t, "beck,bk->bec")
 
     # Apply activation
     if activation in ("swiglu", "silu"):
@@ -289,9 +301,7 @@ def reference_moe(
     elif act_type == "mxfp4":
         t = mxfp4_quant_dequant(t)
     # MLP #2
-    mlp2_weight = w2[expert_indices, ...]
-    mlp2_bias = bias2[expert_indices, ...]
-    t = torch.einsum("beck,bek->bec", mlp2_weight, t) + mlp2_bias
+    t = _routed_linear(w2, bias2, expert_indices, t, "beck,bek->bec")
     # Weighted sum of experts
     t = torch.einsum("bec,be->bc", t, expert_weights)
     assert t.shape == hidden_states.shape

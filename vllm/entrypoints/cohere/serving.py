@@ -90,6 +90,7 @@ from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse
 from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.parser.abstract_parser import Parser
+from vllm.renderers import filter_unset_kwargs
 from vllm.renderers.cohere import (
     MESSAGES_CITATIONS_KEY,
     POSITION_TO_SOURCE_KEY,
@@ -674,7 +675,7 @@ class CohereServingChatV2(OpenAIServingChat):
         Other renderers ignore unknown kwargs, so this is also a no-op for
         non-cohere `--tokenizer-mode` settings.
         """
-        kwargs = dict(chat_req.chat_template_kwargs or {})
+        kwargs: dict[str, Any] = {}
 
         if request.documents:
             documents: list[dict[str, Any]] = []
@@ -692,20 +693,16 @@ class CohereServingChatV2(OpenAIServingChat):
                             ),
                         }
                     )
-            kwargs.setdefault("documents", documents)
+            kwargs["documents"] = documents
 
         if request.safety_mode is not None:
-            kwargs.setdefault("safety_mode", str(request.safety_mode).lower())
+            kwargs["safety_mode"] = str(request.safety_mode).lower()
         if request.citation_options is not None:
-            kwargs.setdefault(
-                "citation_options",
-                request.citation_options.model_dump(exclude_none=True),
+            kwargs["citation_options"] = request.citation_options.model_dump(
+                exclude_none=True
             )
         if request.thinking is not None:
-            kwargs.setdefault(
-                "thinking",
-                request.thinking.model_dump(exclude_none=True),
-            )
+            kwargs["thinking"] = request.thinking.model_dump(exclude_none=True)
 
         # ``strict_tools`` is intentionally NOT forwarded here. It's a
         # decoder-guidance flag that ``_apply_tools`` already maps onto
@@ -722,7 +719,7 @@ class CohereServingChatV2(OpenAIServingChat):
         # See ``_sdk_citation_to_melody`` for the id-resolution rules.
         citations_by_index = cls._collect_message_citations(request)
         if citations_by_index:
-            kwargs.setdefault(MESSAGES_CITATIONS_KEY, citations_by_index)
+            kwargs[MESSAGES_CITATIONS_KEY] = citations_by_index
 
         # Forward the ``(bucket, result_idx) -> resolved wire source``
         # map to the reasoning parser via chat_template_kwargs. The
@@ -735,7 +732,7 @@ class CohereServingChatV2(OpenAIServingChat):
         # the consumer.
         position_to_source = cls._build_position_to_source(request)
         if position_to_source:
-            kwargs.setdefault(POSITION_TO_SOURCE_KEY, position_to_source)
+            kwargs[POSITION_TO_SOURCE_KEY] = position_to_source
 
         # Forward the original v2 tool-message content blocks so the
         # renderer can apply its v2 → melody mapping over them (the
@@ -745,10 +742,13 @@ class CohereServingChatV2(OpenAIServingChat):
         # :meth:`_convert_tool_message`).
         v2_tool_content = cls._collect_v2_tool_message_content(request)
         if v2_tool_content:
-            kwargs.setdefault(TOOL_MESSAGE_V2_CONTENT_KEY, v2_tool_content)
+            kwargs[TOOL_MESSAGE_V2_CONTENT_KEY] = v2_tool_content
 
         if kwargs:
-            chat_req.chat_template_kwargs = kwargs
+            overrides = chat_req.chat_template_kwargs or {}
+            kwargs.update(filter_unset_kwargs(overrides))
+            # Preserve unset keys without a Cohere fallback for the renderer.
+            chat_req.chat_template_kwargs = overrides | kwargs
 
     @classmethod
     def _collect_message_citations(
