@@ -33,6 +33,8 @@ else:
 
 logger = init_logger(__name__)
 
+CUDAGRAPH_TUNING_SIZES = (8192, 4096, 2048)
+
 
 class CompilationMode(enum.IntEnum):
     """The compilation approach used for torch.compile-based compilation of the
@@ -774,6 +776,11 @@ class CompilationConfig:
     It means the first several runs will be treated as warmup runs.
     Only after that, the execution will be recorded, and the recorded
     cudagraph will be used for subsequent runs."""
+    autotune_cudagraph_capture_sizes: bool = False
+    """Measure three mixed batches at startup to tune the maximum piecewise
+    CUDA graph size, using a candidate grid up to 8192 tokens."""
+    _cudagraph_sizes_resolved: bool = field(default=False, init=False, repr=False)
+    """A second config resolution sees generated sizes as well as user input."""
     cudagraph_capture_sizes: list[int] = None  # type: ignore[assignment]
     """Sizes to capture cudagraph.
     - None (default): capture sizes are inferred from vllm config.
@@ -991,6 +998,8 @@ class CompilationConfig:
             "static_forward_context",
             "cudagraph_copy_inputs",
             "compile_mm_encoder",
+            "autotune_cudagraph_capture_sizes",
+            "_cudagraph_sizes_resolved",
         }
 
         if self.mode == CompilationMode.NONE:

@@ -184,7 +184,7 @@ def fit_verify_cost_model(
         lambda: defaultdict(list)
     )
     for s in samples:
-        by_size[s.num_target_tokens][s.num_kv_tokens].append(s.forward_ms)
+        by_size[s.num_target_tokens][s.num_kv_tokens].append(s.device_forward_ms)
     slopes = []
     for by_kv in by_size.values():
         if len(by_kv) < 2:
@@ -500,7 +500,7 @@ class AdaptiveVerificationManager:
         # and request counts — unlike token counts — collide across execution
         # modes, so only graph-replay samples may price the draft curve.
         draft_curve = median_curve(
-            (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
+            (s.num_reqs, s.device_drafter_ms) for s in samples if s.full_cudagraph
         )
         verify_curve, kv_cost_ms_per_token = fit_verify_cost_model(samples)
         self.set_cost_curves(draft_curve, verify_curve, kv_cost_ms_per_token)
