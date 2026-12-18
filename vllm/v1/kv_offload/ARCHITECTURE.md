@@ -43,9 +43,9 @@ Native offload core
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
-| `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across an upward call, heavy scheduler-thread work. |
+| `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
-| Store triggers (`on_compute`, `on_handoff`) | When finished/prompt chunks become store jobs. | Other triggers, transfer backends. |
+| Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 
@@ -55,6 +55,9 @@ Native offload core
    thread. When a tier runs work off-thread, the tiering manager's lock is the
    only shared entry point. No I/O, construction, or blocking wait on that
    thread; background drains and off-thread polling only where the tier opts in.
+   The tier-poll thread may invoke the connector's in-process `refresh_request`
+   only when every readable secondary tier opts into off-thread polling; that
+   call holds the manager lock and must never cross a process boundary.
 2. **Bytes.** Only `OffloadingWorker` touches device memory. Managers deal in
    keys, block ids, specs, and pointers; a secondary tier moves bytes only
    between the primary tier and its own medium, through async jobs.

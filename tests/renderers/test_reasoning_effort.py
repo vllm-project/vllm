@@ -9,7 +9,7 @@ import pytest
 from openai.types.shared import Reasoning
 from transformers import GPT2Config
 
-from tests.entrypoints.openai import test_render_parity as render_parity
+from tests.entrypoints.unit_tests.openai import test_render_parity as render_parity
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
@@ -185,9 +185,11 @@ class TestMappingPrecedence:
 
 
 class TestThinkingOverrides:
-    """A supplied thinking key suppresses inference, and None inherits defaults."""
+    """Only a set thinking value suppresses inference from the request effort."""
 
-    @pytest.mark.parametrize(("value", "expected"), [(None, True), (False, False)])
+    @pytest.mark.parametrize(
+        ("value", "expected"), [(None, False), ("auto", False), (True, True)]
+    )
     def test_supplied_thinking_follows_merge_rules(self, renderer, value, expected):
         renderer.set_chat_template_config(
             ChatTemplateConfig(default_chat_template_kwargs={"enable_thinking": True})
