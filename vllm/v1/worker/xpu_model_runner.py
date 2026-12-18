@@ -36,10 +36,10 @@ class XPUMMEncoderModelRunner(MMEncoderModelRunner):
 
 class _XpuEvent(torch.xpu.Event):
     """A class (not a function) so `torch.cuda.Event | None` annotations work.
-    torch.xpu.Event does not accept the `blocking` or `external` kwargs that
-    torch.cuda.Event supports, so drop them."""
+    `torch.xpu.Event` accepts `enable_timing`, `blocking`, and `interprocess`,
+    but not the CUDA-only `external` kwarg, so drop `external`."""
 
-    def __new__(cls, *args, blocking=None, external=None, **kwargs):
+    def __new__(cls, *args, external=None, **kwargs):
         return super().__new__(cls, *args, **kwargs)
 
 
