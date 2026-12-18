@@ -917,20 +917,26 @@ class _QSAIndexerCache(nn.Module, AttentionLayerBase):
 
 
 class QSARawKeyCache(_QSAIndexerCache):
-    """Raw BF16 key, optionally followed by exact int64 MRoPE positions."""
+    """Raw key in the activation dtype, optionally followed by exact int64 MRoPE
+    positions."""
 
-    _BF16_PER_INT64 = 4
     _NUM_ROPE_AXES = 3
 
     def __init__(self, *, cache_rope_positions: bool = False, **kwargs) -> None:
         key_head_size = int(kwargs.pop("head_size"))
+        element_size = kwargs["dtype"].itemsize
+        if 8 % element_size:
+            raise ValueError(
+                "QSA raw key cache dtype must have a byte width dividing int64"
+            )
+        elements_per_int64 = 8 // element_size
         self.key_head_size = key_head_size
         self.cache_rope_positions = bool(cache_rope_positions)
-        self.rope_position_offset = round_up(key_head_size, self._BF16_PER_INT64)
+        self.rope_position_offset = round_up(key_head_size, elements_per_int64)
         storage_head_size = key_head_size
         if self.cache_rope_positions:
             storage_head_size = self.rope_position_offset + (
-                self._NUM_ROPE_AXES * self._BF16_PER_INT64
+                self._NUM_ROPE_AXES * elements_per_int64
             )
         super().__init__(head_size=storage_head_size, **kwargs)
 

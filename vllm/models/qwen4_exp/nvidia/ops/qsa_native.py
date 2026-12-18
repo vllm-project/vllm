@@ -45,12 +45,15 @@ def _native_qsa_capability() -> tuple[int, int] | None:
 
 
 @functools.cache
+def _has_small_shared_memory(device_index: int) -> bool:
+    return get_max_shared_memory_bytes(device_index) <= _SMALL_SHARED_MEMORY_BYTES
+
+
 def has_small_shared_memory() -> bool:
-    """Whether the device has only the 64 KiB baseline shared memory per block."""
-    return (
-        current_platform.is_cuda()
-        and get_max_shared_memory_bytes() <= _SMALL_SHARED_MEMORY_BYTES
-    )
+    """Whether the current CUDA device has the 64 KiB baseline shared memory."""
+    if not current_platform.is_cuda():
+        return False
+    return _has_small_shared_memory(torch.accelerator.current_device_index())
 
 
 def native_qsa_attention_routed(

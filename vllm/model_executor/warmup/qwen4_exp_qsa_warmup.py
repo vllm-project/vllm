@@ -157,9 +157,17 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             warmup_qsa_sparse_paged_attention,
         )
 
-        assert owner.kv_cache.numel()
+        # HiSparse binds the layer's host pool on CPU; attention always reads
+        # a CUDA cache view, so warm the kernels with that device cache.
+        hot_cache = (
+            owner.impl.kv_view(owner.index_group.physical_kv_cache(0))
+            if owner.index_group is not None
+            else None
+        )
+        attention_cache = owner.kv_cache if hot_cache is None else hot_cache
+        assert attention_cache.numel()
         attention_profiles = warmup_qsa_sparse_paged_attention(
-            owner.kv_cache,
+            attention_cache,
             owner_table,
             num_query_heads=owner.num_heads,
             block_topk=block_topk,
@@ -175,9 +183,9 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         )
         if owner.flashinfer_qsa_supported:
             warmup_gate(owner, "FlashInfer")
-        if owner.index_group is not None:
+        if hot_cache is not None:
             hot_profiles = warmup_qsa_sparse_paged_attention(
-                owner.impl.kv_view(owner.index_group.physical_kv_cache(0)),
+                hot_cache,
                 owner_table,
                 num_query_heads=owner.num_heads,
                 block_topk=block_topk,

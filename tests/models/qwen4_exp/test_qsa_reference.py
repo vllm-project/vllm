@@ -3619,10 +3619,26 @@ def test_small_shared_memory_kernel_configs(monkeypatch) -> None:
         SimpleNamespace(is_device_capability_family=lambda family: False),
     )
     monkeypatch.setattr(qsa_indexer_ops, "has_small_shared_memory", lambda: False)
-    assert qsa_indexer_ops._prefill_triton_config(torch.float16) == (32, 2, 8)
+    assert qsa_indexer_ops._prefill_triton_config(torch.float16, 8) == (32, 2, 8)
+    assert qsa_indexer_ops._decode_triton_config(torch.float16, 8, 16) == (
+        64,
+        16,
+        2,
+    )
     monkeypatch.setattr(qsa_indexer_ops, "has_small_shared_memory", lambda: True)
-    assert qsa_indexer_ops._prefill_triton_config(torch.float16) == (16, 1, 4)
-    assert qsa_indexer_ops._prefill_triton_config(torch.bfloat16) == (16, 1, 4)
+    assert qsa_indexer_ops._prefill_triton_config(torch.float16, 4) == (16, 1, 4)
+    assert qsa_indexer_ops._prefill_triton_config(torch.float16, 8) == (8, 1, 4)
+    assert qsa_indexer_ops._prefill_triton_config(torch.bfloat16, 8) == (8, 1, 4)
+    assert qsa_indexer_ops._decode_triton_config(torch.float16, 8, 16) == (
+        64,
+        8,
+        2,
+    )
+    assert qsa_indexer_ops._decode_triton_config(torch.bfloat16, 4, 16) == (
+        64,
+        16,
+        2,
+    )
 
 
 @requires_qsa_kernels
@@ -3636,10 +3652,10 @@ def test_warmup_native_qsa_sparse_attention(monkeypatch) -> None:
         return args[8]
 
     monkeypatch.setattr(qsa_ops, "_qsa_sparse_paged_attention_native", fake_native)
-    kv_cache = torch.empty(4, 1, 16, 512, dtype=torch.float16)
+    kv_cache = torch.empty(4, 1, 16, 512, device="cuda", dtype=torch.float16)
     profiles = qsa_ops.warmup_qsa_sparse_paged_attention(
         kv_cache,
-        torch.zeros(2, 4, dtype=torch.int32),
+        torch.zeros(2, 4, device="cuda", dtype=torch.int32),
         num_query_heads=4,
         block_topk=8,
         compress_ratio=4,
@@ -3657,6 +3673,114 @@ def test_warmup_native_qsa_sparse_attention(monkeypatch) -> None:
     ]
     for args in native_calls:
         assert args[0].dtype == args[8].dtype == args[9].dtype == torch.float16
+        assert all(not isinstance(arg, torch.Tensor) or arg.is_cuda for arg in args)
+
+
+@requires_qsa_kernels
+def test_hisparse_warmup_routes_native_with_device_cache(monkeypatch) -> None:
+    from vllm.model_executor.warmup.qwen4_exp_qsa_warmup import (
+        qwen4_exp_qsa_triton_warmup,
+    )
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
+
+    _set_native(monkeypatch, (8, 0))
+    native_warmups, native_calls = [], []
+    monkeypatch.setattr(qsa_ops, "warmup_native_qsa", lambda: native_warmups.append(1))
+
+    def fake_native(*args, **kwargs):
+        native_calls.append(args)
+        return args[8]
+
+    monkeypatch.setattr(qsa_ops, "_qsa_sparse_paged_attention_native", fake_native)
+
+    class FakeIndexer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.compressed_key_cache = SimpleNamespace(
+                kv_cache=torch.zeros(4, 16, 1, 128, device="cuda", dtype=torch.float16),
+                prefix="layer0.indexer.compressed_key_cache",
+            )
+            self.compress_ratio = 4
+            self.index_n_heads = 4
+            self.index_head_dim = 128
+            self.block_topk = 8
+            self.topk_backend = "persistent"
+
+    def kv_view(rows: torch.Tensor) -> torch.Tensor:
+        return rows.unflatten(-1, (1, 512)).transpose(1, 2)
+
+    class FakeOwner(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer_name = "layer0.attn"
+            self.impl = SimpleNamespace(is_nvfp4=False, kv_view=kv_view)
+            self.hot_cache = torch.zeros(4, 16, 512, device="cuda", dtype=torch.float16)
+            self.index_group = SimpleNamespace(
+                physical_kv_cache=lambda _: self.hot_cache
+            )
+            self.kv_cache = torch.zeros(
+                4, 1, 16, 512, dtype=torch.float16
+            )  # pinned host pool
+            self.kv_cache_torch_dtype = torch.float16
+            self.num_heads = 4
+            self.head_dim = 256
+            self.q_dtype = torch.float16
+            self.flashinfer_qsa_supported = False
+
+    monkeypatch.setattr(qsa_indexer, "QSAIndexer", FakeIndexer)
+    monkeypatch.setattr(qsa_layer, "Qwen4ExpQSAAttention", FakeOwner)
+    monkeypatch.setattr(
+        qsa_indexer_ops, "warmup_qsa_mqa_paged_decode", lambda *a, **k: ()
+    )
+    calls = []
+    real_warmup = qsa_ops.warmup_qsa_sparse_paged_attention
+
+    def warmup_attention(kv_cache, *args, **kwargs):
+        calls.append((kv_cache, kwargs))
+        if kwargs.get("physical_indices"):
+            return ()
+        return real_warmup(kv_cache, *args, **kwargs)
+
+    monkeypatch.setattr(qsa_ops, "warmup_qsa_sparse_paged_attention", warmup_attention)
+
+    model = torch.nn.Module()
+    indexer = FakeIndexer()
+    owner = FakeOwner()
+    model.add_module("indexer", indexer)
+    model.add_module("attn", owner)
+    block_table = torch.zeros(2, 4, device="cuda", dtype=torch.int32)
+    runner = SimpleNamespace(
+        decode_query_len=1,
+        max_num_reqs=2,
+        max_num_tokens=4,
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=[indexer.compressed_key_cache.prefix]),
+                SimpleNamespace(layer_names=[owner.layer_name]),
+            ]
+        ),
+        block_tables=SimpleNamespace(input_block_tables=[block_table, block_table]),
+    )
+    worker = SimpleNamespace(
+        get_model=lambda: model,
+        model_runner=runner,
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(dtype=torch.float16, max_model_len=128)
+        ),
+    )
+
+    qwen4_exp_qsa_triton_warmup(worker)
+
+    assert len(calls) == 2
+    assert not calls[0][1].get("physical_indices", False)
+    assert calls[1][1]["physical_indices"]
+    for kv_cache, _ in calls:
+        assert kv_cache.is_cuda
+        assert kv_cache.data_ptr() == owner.hot_cache.data_ptr()
+    assert native_warmups
+    assert native_calls
+    for args in native_calls:
+        assert all(not isinstance(arg, torch.Tensor) or arg.is_cuda for arg in args)
 
 
 @requires_qsa_kernels
@@ -4049,36 +4173,85 @@ def test_small_shared_memory_configs_launch(monkeypatch) -> None:
         page_size, table_width = 16, 2
         k_cache = torch.randn(2, page_size, 1, 128, device="cuda", dtype=dtype)
         page_table = torch.tensor([[0, 1]], device="cuda", dtype=torch.int32)
-        assert qsa_indexer_ops._prefill_triton_config(k_cache.dtype) == (16, 1, 4)
+        logits_width = table_width * page_size
+        monkeypatch.setattr(
+            qsa_indexer_ops, "native_qsa_indexer_routed", lambda *args, **kwargs: False
+        )
         query_rows = 32
-        q = torch.randn(query_rows, 4, 128, device="cuda", dtype=dtype)
         query_start_loc = torch.tensor(
             [0, query_rows], device="cuda", dtype=torch.int32
         )
-        logits_width = table_width * page_size
         visible = torch.full(
             (query_rows,), logits_width, device="cuda", dtype=torch.int32
         )
         workspace = torch.empty(
             query_rows * logits_width, dtype=torch.float32, device="cuda"
         )
-        monkeypatch.setattr(
-            qsa_indexer_ops, "native_qsa_indexer_routed", lambda *args, **kwargs: False
+        for heads, expected_tile in ((4, 16), (8, 8)):
+            assert qsa_indexer_ops._prefill_triton_config(k_cache.dtype, heads) == (
+                expected_tile,
+                1,
+                4,
+            )
+            q = torch.randn(query_rows, heads, 128, device="cuda", dtype=dtype)
+            logits = qsa_indexer_ops._prefill_logits(
+                q,
+                k_cache,
+                page_table,
+                query_start_loc,
+                visible,
+                workspace,
+                query_rows,
+                logits_width,
+                0,
+                query_rows,
+            )
+            torch.accelerator.synchronize()
+            expected_logits = _indexer_logits_reference(
+                q, k_cache, page_table, visible, logits_width, query_start_loc
+            )
+            torch.testing.assert_close(logits, expected_logits, rtol=2e-2, atol=2e-2)
+
+        # Decode rows beyond the query tile are split across programs.
+        num_requests, decode_query_len, heads = 2, 16, 8
+        rows = num_requests * decode_query_len
+        q = torch.randn(rows, heads, 128, device="cuda", dtype=dtype)
+        decode_table = torch.tensor([[0, 1], [1, 0]], device="cuda", dtype=torch.int32)
+        visible = torch.full((rows,), logits_width, device="cuda", dtype=torch.int32)
+        visible[::3] = 17
+        decode_start_loc = torch.arange(
+            0, rows + 1, decode_query_len, device="cuda", dtype=torch.int32
         )
-        logits = qsa_indexer_ops._prefill_logits(
+        captured_logits = []
+        monkeypatch.setattr(
+            qsa_indexer_ops,
+            "_topk",
+            lambda logits, *args, _captured=captured_logits, **kwargs: _captured.append(
+                logits
+            ),
+        )
+        qsa_indexer_ops.qsa_select_paged_decode(
             q,
             k_cache,
-            page_table,
-            query_start_loc,
+            decode_table,
             visible,
-            workspace,
-            query_rows,
-            logits_width,
-            0,
-            query_rows,
+            32,
+            4,
+            decode_query_len,
+            torch.empty(rows, 8, device="cuda", dtype=torch.int32),
         )
         torch.accelerator.synchronize()
+        assert len(captured_logits) == 1
         expected_logits = _indexer_logits_reference(
-            q, k_cache, page_table, visible, logits_width, query_start_loc
+            q,
+            k_cache,
+            decode_table,
+            visible,
+            logits_width,
+            decode_start_loc,
         )
-        torch.testing.assert_close(logits, expected_logits, rtol=2e-2, atol=2e-2)
+        logits = captured_logits[0]
+        mask = torch.arange(logits_width, device="cuda")[None, :] < visible[:, None]
+        torch.testing.assert_close(
+            logits[mask], expected_logits[mask], rtol=2e-2, atol=2e-2
+        )
