@@ -1008,17 +1008,15 @@ class KVCacheManager:
 
         return cached_tokens or 0
 
-    def get_snapshot_start(self, request: Request) -> int:
-        """Return the prefix already indexed before applying a model output."""
+    def cache_snapshots(
+        self, request: Request, completed_before: int = 0, num_hashes_before: int = 0
+    ) -> None:
+        """Index newly completed boundaries after applying the model output."""
         # Scheduling indexed the prompt only up to the last known hash.
-        completed = request.num_computed_tokens - request.num_in_flight_tokens
-        return min(
-            max(request.num_prompt_tokens, completed),
-            len(request.block_hashes) * self.hash_block_size,
+        start = min(
+            max(request.num_prompt_tokens, completed_before),
+            num_hashes_before * self.hash_block_size,
         )
-
-    def cache_snapshots(self, request: Request, start: int = 0) -> None:
-        """Index completed tokens after accounting for rejected drafts."""
         self.coordinator.cache_snapshots(request, start)
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:

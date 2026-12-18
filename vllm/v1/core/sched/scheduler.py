@@ -2740,7 +2740,8 @@ class Scheduler(SchedulerInterface):
             request = self.requests.get(req_id)
             output_is_stale = False
             if request is not None:
-                snapshot_start = self.kv_cache_manager.get_snapshot_start(request)
+                completed = request.num_computed_tokens - request.num_in_flight_tokens
+                num_hashes = len(request.block_hashes)
                 request.num_in_flight_tokens -= num_tokens_scheduled
                 # Drain any stale share (see _preempt_request) in lockstep.
                 if request.num_stale_output_tokens > 0:
@@ -2870,7 +2871,7 @@ class Scheduler(SchedulerInterface):
                 stopped = True
 
             if not output_is_stale and status_before_stop == RequestStatus.RUNNING:
-                self.kv_cache_manager.cache_snapshots(request, snapshot_start)
+                self.kv_cache_manager.cache_snapshots(request, completed, num_hashes)
 
             if new_token_ids and not self.structured_output_manager.accept_tokens(
                 request, new_token_ids
