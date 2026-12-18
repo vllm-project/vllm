@@ -205,6 +205,65 @@ def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
         assert prefill[token].rank == 1
 
 
+@pytest.mark.skipif(_is_rocm, reason="Sparse conv history is NVIDIA-only")
+@pytest.mark.parametrize(
+    ("ubatch_size", "enable_dbo", "enable_caching", "retention_interval", "sparse"),
+    [
+        (1, False, True, 0, True),
+        (2, False, True, 0, False),
+        (1, True, True, 0, False),
+        (1, False, True, None, False),
+        (1, False, False, 0, True),
+        (1, False, False, None, False),
+    ],
+)
+@requires_hopper_or_blackwell
+def test_short_conv_cache_policy(
+    tmp_path,
+    monkeypatch,
+    ubatch_size,
+    enable_dbo,
+    enable_caching,
+    retention_interval,
+    sparse,
+):
+    from vllm.config import (
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.models.inkling.nvidia import sconv_swa_attn
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        SlidingWindowManager,
+        SparseSlidingWindowManager,
+    )
+
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        )
+    )
+    config.parallel_config.ubatch_size = ubatch_size
+    config.parallel_config.enable_dbo = enable_dbo
+    config.cache_config.enable_prefix_caching = enable_caching
+    config.cache_config.prefix_cache_retention_interval = retention_interval
+    monkeypatch.setattr(
+        sconv_swa_attn, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    with set_current_vllm_config(config):
+        owner = sconv_swa_attn.InklingConvState(
+            num_kv_heads=2,
+            head_dim=64,
+            hidden_size=128,
+            kernel_size=4,
+            prefix="layer.0.conv_state",
+            sparse_history=True,
+        )
+    expected = SparseSlidingWindowManager if sparse else SlidingWindowManager
+    assert owner.get_kv_cache_config(config).manager_cls is expected
+
+
 @requires_hopper_or_blackwell
 def test_tiny_looped_model_shared_cache(tmp_path):
     """With one KV cache shared by the loop passes, a single prefill (each
