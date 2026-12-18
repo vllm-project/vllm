@@ -200,7 +200,9 @@ pub(super) fn render_request_with_media_order(
     let last_user = messages
         .iter()
         .rposition(|item| matches!(item.message, ChatMessage::User { .. }));
-    let tools = request.initial_tools();
+    // Qwen4 has no form for tools declared at a message, so they are listed
+    // up front with the request's.
+    let tools = request.listed_tools();
     let tool_context = &request.tool_context;
     let mut out = Qwen4TokenWriter::new(tokenizer);
 
@@ -255,6 +257,10 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
     let mut index = 0;
     while index < request.messages.len() {
         let message = &request.messages[index];
+        if writes_no_turn(message) {
+            index += 1;
+            continue;
+        }
         if let ChatMessage::Assistant { content } = message {
             id_index = HashMap::new();
             for (position, call) in content.tool_calls().enumerate() {
@@ -280,6 +286,12 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
         let mut unresolved = false;
         while index < request.messages.len() {
             let message = &request.messages[index];
+            // Skipped inside the run too, so the tool results around it stay
+            // one run.
+            if writes_no_turn(message) {
+                index += 1;
+                continue;
+            }
             let ChatMessage::ToolResponse { tool_call_id, .. } = message else {
                 break;
             };
@@ -302,6 +314,13 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
         }
     }
     normalized
+}
+
+/// A developer message that carries only tools writes no turn: its tools are
+/// listed up front.
+fn writes_no_turn(message: &ChatMessage) -> bool {
+    matches!(message, ChatMessage::Developer { content, .. } if content.is_empty())
+        && message.declared_tools().is_some()
 }
 
 fn render_system(
