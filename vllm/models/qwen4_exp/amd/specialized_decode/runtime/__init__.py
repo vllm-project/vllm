@@ -161,7 +161,15 @@ def unsupported(vllm_config) -> list[str]:
         # MoE SP runs the experts on each rank's own rows.
         (pc.use_sequence_parallel_moe, "MoE sequence parallelism"),
         (vllm_config.lora_config is not None, "LoRA"),
-        (vllm_config.kv_transfer_config is not None, "KV transfer connectors"),
+        # SimpleCPUOffloadConnector moves whole blocks between steps
+        # (start_load_kv / wait_for_save), outside the forward the kernels replace;
+        # other connectors hook vLLM's attention layers
+        (
+            vllm_config.kv_transfer_config is not None
+            and vllm_config.kv_transfer_config.kv_connector
+            != "SimpleCPUOffloadConnector",
+            "KV transfer connectors other than SimpleCPUOffloadConnector",
+        ),
         (
             vllm_config.aux_output_config.enable_return_routed_experts,
             "routed-expert capture",
