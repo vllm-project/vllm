@@ -208,6 +208,42 @@ def _launch_args(**overrides) -> dict:
         pytest.param({"A": torch.empty((16, 256), dtype=torch.float16)}, id="fp16"),
         pytest.param({"block_shape": [0, 64]}, id="group_64"),
         pytest.param({"B": torch.empty((4, 120, 128), dtype=torch.uint8)}, id="n_120"),
+        pytest.param(
+            {"C": torch.empty((16, 2, 128), dtype=torch.bfloat16)[:, :1, :]},
+            id="padded_c",
+        ),
+        pytest.param({"C": torch.empty((16, 128), dtype=torch.bfloat16)}, id="c_2d"),
+        pytest.param(
+            {"C": torch.empty((16, 1, 128), dtype=torch.float16)}, id="c_fp16"
+        ),
+        pytest.param({"compute_type": tl.float16}, id="compute_type_fp16"),
+        pytest.param(
+            {"mul_routed_weight": True, "topk_weights": None}, id="no_routed_weights"
+        ),
+        pytest.param(
+            {
+                "mul_routed_weight": True,
+                "topk_weights": torch.empty(32, dtype=torch.float32)[::2],
+            },
+            id="strided_routed_weights",
+        ),
+        # Few elements, but the strides address more than 2**31 of them.
+        pytest.param(
+            {
+                "A": torch.empty_strided(
+                    (16, 256), (2**28, 1), dtype=torch.bfloat16, device="meta"
+                )
+            },
+            id="a_extent",
+        ),
+        pytest.param(
+            {
+                "B": torch.empty_strided(
+                    (4, 128, 128), (2**20, 2**30, 1), dtype=torch.uint8, device="meta"
+                )
+            },
+            id="b_extent",
+        ),
     ],
 )
 def test_gfx115x_int4_moe_declines(overrides, monkeypatch):
@@ -219,3 +255,38 @@ def test_gfx115x_int4_moe_declines(overrides, monkeypatch):
 
     monkeypatch.setattr(gfx115x_module, "fused_moe_kernel_gptq_int4", NoLaunch())
     assert not gfx115x_module.maybe_invoke_gfx115x_int4_moe(**_launch_args(**overrides))
+
+
+class _RecordingLogger:
+    def __init__(self):
+        self.messages: list[str] = []
+
+    def info_once(self, msg, *args, **kwargs):
+        self.messages.append(msg % args)
+
+
+def test_gfx115x_int4_moe_logs_decline_reason(monkeypatch):
+    log = _RecordingLogger()
+    monkeypatch.setattr(gfx115x_module, "logger", log)
+    args = _launch_args(C=torch.empty((16, 2, 128), dtype=torch.bfloat16)[:, :1, :])
+    assert not gfx115x_module.maybe_invoke_gfx115x_int4_moe(**args)
+    assert len(log.messages) == 1
+    assert "falling back" in log.messages[0]
+    assert "output is not laid out" in log.messages[0]
+
+
+def test_gfx115x_int4_moe_logs_activation(monkeypatch):
+    """A taken launch is logged (the logger prints it once) and declines are not."""
+    launched = []
+
+    class Launch:
+        def __getitem__(self, grid):
+            return lambda *a, **kw: launched.append(grid)
+
+    log = _RecordingLogger()
+    monkeypatch.setattr(gfx115x_module, "logger", log)
+    monkeypatch.setattr(gfx115x_module, "fused_moe_kernel_gptq_int4", Launch())
+    assert gfx115x_module.maybe_invoke_gfx115x_int4_moe(**_launch_args())
+    assert len(launched) == 1
+    assert len(log.messages) == 1
+    assert "Using the gfx115x int4 MoE kernel" in log.messages[0]

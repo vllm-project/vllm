@@ -5,16 +5,22 @@
 Reads the uint8 `[E, N, K // 2]` layout of the Triton WNA16 MoE backend as u32
 words and dequantizes in registers: `(x >> 4j) & 0x000F000F | 0x43004300` is
 an exact bf16 pair `128 + q`, so a group needs one dot, one row sum of A and
-one scale. Takes symmetric int4 without zero points and bf16 activations only.
+one scale. Takes symmetric int4 without zero points and bf16 activations and
+output only; every other launch is declined, and the first decline for each
+reason is logged.
 """
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 
 def gfx115x_int4_moe_enabled() -> bool:
@@ -104,7 +110,9 @@ def fused_moe_kernel_gptq_int4(
     otherwise a program walks its block's sub-blocks. Sub-blocks that hold only
     padding are skipped. The host guarantees N % BLOCK_SIZE_N == 0,
     K % BLOCK_SIZE_K == 0, group_size % BLOCK_SIZE_K == 0, contiguous K for A,
-    B and C, fewer than 2**31 elements per tensor and 16-byte aligned weights.
+    B and C, a bf16 output laid out as [rows, 1 or top_k, N] with a flat row
+    index, a contiguous routed-weight vector, tensor extents below 2**31
+    elements (per expert for B) and 16-byte aligned weights.
     """
     NSUB: tl.constexpr = BLOCK_SIZE_M // SUB_M
     NPN: tl.constexpr = N // BLOCK_SIZE_N
@@ -173,6 +181,79 @@ def fused_moe_kernel_gptq_int4(
                 tl.store(c_ptrs, acc.to(compute_type), mask=token_mask[:, None])
 
 
+_INT32_LIMIT = 2**31
+
+
+def _extent(shape: Sequence[int], strides: Sequence[int]) -> int:
+    """Elements from the first to one past the last addressed element."""
+    if 0 in shape:
+        return 0
+    return 1 + sum((n - 1) * st for n, st in zip(shape, strides))
+
+
+def _decline_reason(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    B_zp: torch.Tensor | None,
+    mul_routed_weight: bool,
+    compute_type: tl.dtype,
+    use_int4_w4a16: bool,
+    group_size: int,
+    block_m: int,
+    sub_m: int,
+    block_n: int,
+    block_k: int,
+) -> str | None:
+    """Why the kernel cannot take this launch, or None if it can."""
+    if not use_int4_w4a16:
+        return "not int4 W4A16 weights"
+    if B_zp is not None:
+        return "zero points are not supported (symmetric int4 only)"
+    if A.dtype != torch.bfloat16 or C.dtype != torch.bfloat16:
+        return f"activations and output must be bfloat16, got {A.dtype}/{C.dtype}"
+    if compute_type != tl.bfloat16:
+        return f"compute type must be bfloat16, got {compute_type}"
+    if group_size % block_k != 0:
+        return f"group size {group_size} is not a multiple of {block_k}"
+    K, N = A.size(1), B.size(1)
+    if block_m % sub_m != 0:
+        return f"BLOCK_SIZE_M {block_m} is not a multiple of {sub_m}"
+    if K % block_k != 0:
+        return f"K={K} is not a multiple of {block_k}"
+    if N % block_n != 0:
+        return f"N={N} is not a multiple of {block_n}"
+    if (
+        B.dtype != torch.uint8
+        or B.ndim != 3
+        or B.size(2) * 2 != K
+        or B.stride(2) != 1
+        or B.stride(1) % 4 != 0
+        or B.stride(0) % 4 != 0
+        or B.data_ptr() % 16 != 0
+    ):
+        return "weights are not a packed uint8 [E, N, K // 2] tensor aligned to 16 B"
+    if A.stride(1) != 1:
+        return "activations are not contiguous along K"
+    if (
+        C.ndim != 3
+        or C.stride(2) != 1
+        or C.stride(0) != C.size(1) * C.stride(1)
+        or C.stride(1) < N
+    ):
+        return "output is not laid out as [rows, 1 or top_k, N] with a flat row index"
+    if mul_routed_weight and (topk_weights is None or not topk_weights.is_contiguous()):
+        return "routed weights are missing or not contiguous"
+    if (
+        _extent(A.shape, A.stride()) >= _INT32_LIMIT
+        or _extent(B.shape[1:], B.stride()[1:]) >= _INT32_LIMIT
+        or _extent(C.shape, C.stride()) >= _INT32_LIMIT
+    ):
+        return "a tensor addresses 2**31 or more elements (per expert for weights)"
+    return None
+
+
 def maybe_invoke_gfx115x_int4_moe(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -193,13 +274,11 @@ def maybe_invoke_gfx115x_int4_moe(
     """Run one WNA16 MoE GEMM on the gfx115x kernel if it takes it.
 
     Returns False, without launching anything, for anything other than
-    symmetric int4 with bf16 activations on the packed layout. Only
-    BLOCK_SIZE_M (the alignment of `sorted_token_ids`) is taken from
-    `config`: its N and K tiles target the generic kernel.
+    symmetric int4 with bf16 activations and output on the packed layout (the
+    first decline for each reason is logged). Only BLOCK_SIZE_M (the alignment
+    of `sorted_token_ids`) is taken from `config`: its N and K tiles target the
+    generic kernel.
     """
-    if not use_int4_w4a16 or B_zp is not None:
-        return False
-
     group_size = block_shape[1]
     E, N, K = B.size(0), B.size(1), A.size(1)  # E: local experts
     num_tokens = A.size(0) * top_k
@@ -218,25 +297,32 @@ def maybe_invoke_gfx115x_int4_moe(
     else:
         sub_m, num_warps, num_stages, subgrid = 16, 2, 1, True
         block_n, stagger = (128, False) if K <= 512 else (64, True)
-    if not (
-        block_m % sub_m == 0
-        and B.dtype == torch.uint8
-        and B.size(2) * 2 == K
-        and B.stride(2) == 1
-        and B.stride(1) % 4 == 0
-        and B.stride(0) % 4 == 0
-        and B.data_ptr() % 16 == 0
-        and A.dtype == torch.bfloat16
-        and A.stride(1) == 1
-        and C.stride(2) == 1
-        and N % block_n == 0
-        and K % block_k == 0
-        and group_size % block_k == 0
-        and A.numel() < 2**31
-        and C.numel() < 2**31
-        and B[0].numel() < 2**31
-    ):
+    reason = _decline_reason(
+        A,
+        B,
+        C,
+        topk_weights,
+        B_zp,
+        mul_routed_weight,
+        compute_type,
+        use_int4_w4a16,
+        group_size,
+        block_m,
+        sub_m,
+        block_n,
+        block_k,
+    )
+    if reason is not None:
+        logger.info_once(
+            "gfx115x int4 MoE kernel not used, falling back to the generic "
+            "Triton WNA16 kernel: %s",
+            reason,
+        )
         return False
+    logger.info_once(
+        "Using the gfx115x int4 MoE kernel (group size %d) for Triton WNA16 MoE GEMMs.",
+        group_size,
+    )
 
     # Each aligned block holds one expert, so at most
     # num_tokens + cdiv(num_tokens, block_m) blocks are non-empty.
