@@ -248,6 +248,30 @@ groups use the rank-local fallback.
 
 When `enable_store_tp_lcm` is absent or false, `prefill_tp_sizes` has no effect.
 
+#### Sharing MLA cache across PCP and DCP layouts
+
+With DCP enabled (`DCP > 1`), MLA endpoints can share Store entries across
+different TP/PCP layouts when DCP and the stored cache layout match. For example,
+prefill TP1/PCP8/DCP8
+and decode TP8/PCP1/DCP8 use the same full-MLA key for each DCP shard.
+DCP groups are formed in TP/PCP chunk order, then sorted by global rank.
+Store keys use the resulting DCP group rank, matching the KV-cache shard.
+
+Full MLA is keyed by its DCP shard. Replicated MLA groups, such as a
+non-DCP-sharded sliding window, share one key across ranks. Ranks holding
+identical bytes stripe writes by chunk, including boundary chunks, rather
+than writing duplicate copies of the same Store object.
+
+Sharing requires the same model, cache prefix, layer grouping, physical
+cache layout, value schema, and allocation policy. Sharded groups also require
+matching DCP size and `cp_kv_cache_interleave_size`; sliding-window policies
+must agree on their window and retained-token settings. Configure the same
+`cache_prefix` on every sharing endpoint. A different `store_tp_size` fallback
+does not change these MLA keys when DCP is enabled.
+
+Hybrid PCP is supported for full MLA and replicated sliding-window MLA.
+Other hybrid cache kinds remain unsupported with PCP greater than one.
+
 #### Sharing one Store across PP sizes
 
 Keys name the global layer range of the KV each object holds
@@ -299,11 +323,9 @@ connector logs the number of objects it writes per block at startup.
 `store_pp_size` does not support Falcon-H1: an instance that stores more than
 one object per block fails to start.
 
-The connector logs a warning and ignores `store_pp_size` when:
-
-- HiSparse is enabled.
-- Store TP sharing is used with several KV cache groups, Mamba layers, or
-  attention layers with different KV cache specs.
+The connector logs a warning and ignores `store_pp_size` when Store TP sharing
+is used with several KV cache groups, Mamba layers, or attention layers with
+different KV cache specs.
 
 An instance that ignores `store_pp_size` uses the default keys.
 

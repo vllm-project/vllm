@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use fs_err as fs;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -249,7 +250,7 @@ pub async fn download_hf_dataset(
     let repo =
         crate::hub::HubRepo::dataset_with_revision(dataset.to_string(), revision.to_string())
             .map_err(BenchError::Config)?;
-    let rows = read_shards(&repo, dataset, shard_paths, target_rows).await?;
+    let rows = read_shards(&repo, dataset, revision, shard_paths, target_rows).await?;
     Ok((rows, resolved_config, resolved_split))
 }
 
@@ -406,6 +407,7 @@ fn path_matches_split(path: &str, split: &str) -> bool {
 async fn read_shards(
     repo: &crate::hub::HubRepo,
     dataset: &str,
+    revision: &str,
     shard_paths: Vec<String>,
     target_rows: usize,
 ) -> Result<Vec<serde_json::Value>> {
@@ -422,7 +424,12 @@ async fn read_shards(
             path = %shard_path,
             "fetching dataset shard"
         );
-        let local_path = repo.get(&shard_path).await.map_err(BenchError::Config)?;
+        let local_path = repo.get(&shard_path).await.map_err(|e| {
+            BenchError::Config(format!(
+                "failed to fetch shard '{shard_path}' of HF dataset '{dataset}' at revision \
+                 '{revision}': {e}"
+            ))
+        })?;
         let limit = target_rows - rows.len();
         let is_parquet = shard_path.ends_with(".parquet");
         let shard_rows = tokio::task::spawn_blocking(move || {
@@ -452,19 +459,21 @@ async fn read_shards(
 
 /// Read up to `limit` rows from a parquet file as JSON objects.
 fn read_parquet_rows(path: &Path, limit: usize) -> Result<Vec<serde_json::Value>> {
-    let file = std::fs::File::open(path)?;
-    let reader = SerializedFileReader::new(file)
-        .map_err(|e| BenchError::Config(format!("failed to open parquet shard: {e}")))?;
-    let iter = reader
-        .get_row_iter(None)
-        .map_err(|e| BenchError::Config(format!("failed to read parquet shard: {e}")))?;
+    let file = fs::File::open(path)?.into_file();
+    let shard_error = |action, e| {
+        BenchError::Config(format!(
+            "failed to {action} parquet shard {}: {e}",
+            path.display()
+        ))
+    };
+    let reader = SerializedFileReader::new(file).map_err(|e| shard_error("open", e))?;
+    let iter = reader.get_row_iter(None).map_err(|e| shard_error("read", e))?;
     let mut rows = Vec::new();
     for row in iter {
         if rows.len() >= limit {
             break;
         }
-        let row =
-            row.map_err(|e| BenchError::Config(format!("failed to decode parquet row: {e}")))?;
+        let row = row.map_err(|e| shard_error("decode a row of", e))?;
         rows.push(row.to_json_value());
     }
     Ok(rows)
@@ -473,7 +482,7 @@ fn read_parquet_rows(path: &Path, limit: usize) -> Result<Vec<serde_json::Value>
 /// Read up to `limit` rows from a native JSON data file: a JSON array of objects, an
 /// object wrapping a single array field, or JSON Lines.
 fn read_json_rows(path: &Path, limit: usize) -> Result<Vec<serde_json::Value>> {
-    let content = std::fs::read_to_string(path)?;
+    let content = fs::read_to_string(path)?;
 
     let doc: Option<serde_json::Value> = serde_json::from_str(&content).ok();
     let mut rows = match doc {
@@ -490,22 +499,28 @@ fn read_json_rows(path: &Path, limit: usize) -> Result<Vec<serde_json::Value>> {
             match (arrays.len(), arrays.pop()) {
                 (1, Some(serde_json::Value::Array(rows))) => rows,
                 _ => {
-                    return Err(BenchError::Config(
-                        "unsupported JSON data file layout: expected an array of rows, \
-                         an object with a single array-of-objects field, or JSON Lines"
-                            .into(),
-                    ));
+                    return Err(BenchError::Config(format!(
+                        "unsupported layout of JSON data file {}: expected an array of rows, \
+                         an object with a single array-of-objects field, or JSON Lines",
+                        path.display()
+                    )));
                 }
             }
         }
         // Not a single JSON document — try JSON Lines
         _ => content
             .lines()
-            .filter(|l| !l.trim().is_empty())
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
             .take(limit)
-            .map(|l| {
-                serde_json::from_str(l)
-                    .map_err(|e| BenchError::Config(format!("invalid JSON line in data file: {e}")))
+            .map(|(index, l)| {
+                serde_json::from_str(l).map_err(|e| {
+                    BenchError::Config(format!(
+                        "invalid JSON line at {}:{}: {e}",
+                        path.display(),
+                        index + 1
+                    ))
+                })
             })
             .collect::<Result<Vec<serde_json::Value>>>()?,
     };
@@ -1642,6 +1657,34 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vllm-bench-test-json-{name}"));
         std::fs::write(&path, content).unwrap();
         path
+    }
+
+    #[test]
+    fn test_shard_decode_errors_name_the_file() {
+        let jsonl = write_temp_file("bad.jsonl", "{\"a\": 1}\n\nnot json\n");
+        let layout = write_temp_file("bad-layout.json", r#"{"a": 1}"#);
+        let parquet = write_temp_file("bad.parquet", "not parquet");
+
+        assert_eq!(
+            read_json_rows(&jsonl, 10).unwrap_err().to_string(),
+            format!(
+                "Configuration error: invalid JSON line at {}:3: expected ident at line 1 \
+                 column 2",
+                jsonl.display()
+            )
+        );
+        assert!(
+            read_json_rows(&layout, 10).unwrap_err().to_string().contains(&format!(
+                "unsupported layout of JSON data file {}",
+                layout.display()
+            ))
+        );
+        assert!(
+            read_parquet_rows(&parquet, 10).unwrap_err().to_string().starts_with(&format!(
+                "Configuration error: failed to open parquet shard {}: ",
+                parquet.display()
+            ))
+        );
     }
 
     #[test]

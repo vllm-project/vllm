@@ -36,6 +36,7 @@ class ECFileIOCompletion:
     queue_time: float
     transfer_time: float
     error: str | None = None
+    file_not_found: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class _PendingJob:
     start_time: float | None = None
     transfer_time: float = 0.0
     error: str | None = None
+    file_not_found: bool = False
 
 
 class ECFileIOExecutor:
@@ -183,6 +185,7 @@ class ECFileIOExecutor:
                     task_factory()
                 except Exception as exc:
                     with self._lock:
+                        job.file_not_found = isinstance(exc, FileNotFoundError)
                         job.error = f"{type(exc).__name__}: {exc}"
                     raise
                 finally:
@@ -241,23 +244,24 @@ class ECFileIOExecutor:
             self._shutdown = True
 
     def _collect_completed(self) -> None:
-        for job_id, success, _ in self._pool.get_finished():
-            job = self._pending.pop(job_id, None)
+        for finished in self._pool.get_finished():
+            job = self._pending.pop(finished.job_id, None)
             if job is None:
                 continue
             self._decrement_pending(job.operation, job.file_size_bytes)
             assert job.start_time is not None
             self._completed.append(
                 ECFileIOCompletion(
-                    job_id=job_id,
+                    job_id=finished.job_id,
                     operation=job.operation,
                     cache_key=job.cache_key,
-                    success=success,
+                    success=finished.success,
                     file_size_bytes=job.file_size_bytes,
                     submit_time=job.submit_time,
                     queue_time=job.start_time - job.submit_time,
                     transfer_time=job.transfer_time,
                     error=job.error,
+                    file_not_found=job.file_not_found,
                 )
             )
 
