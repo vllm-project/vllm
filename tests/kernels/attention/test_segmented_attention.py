@@ -1595,3 +1595,37 @@ def test_segmented_scratch_is_stable_and_isolated_across_runtime_lanes(monkeypat
                 not in pointers
             )
     assert len(pointers) == 8
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_segmented_attention_reduce_all_neginf_and_nan():
+    """All-`-inf` split LSEs must yield zeros while genuine NaN LSEs still propagate."""
+    from vllm.v1.attention.ops.segmented_attention import _segmented_attention_reduce
+
+    batch, hk, hq, qcap, splits, dim = 2, 1, 1, 1, 4, 64
+    g = hq // hk
+    rows = qcap * g
+    part = torch.zeros((batch, hk, rows, splits, dim), dtype=torch.float32, device="cuda")
+    lse = torch.full((batch, hk, rows, splits), float("-inf"), dtype=torch.float32, device="cuda")
+    # Second sequence carries a genuine NaN LSE that must not be masked to zero.
+    lse[1, :, :, 0] = float("nan")
+    starts = torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
+    out = torch.empty((2, hq, dim), dtype=torch.float32, device="cuda")
+
+    _segmented_attention_reduce[(rows, batch * hk, 1)](
+        part,
+        lse,
+        out,
+        starts,
+        out.stride(0),
+        out.stride(1),
+        HQ=hq,
+        HK=hk,
+        D=dim,
+        QCAP=qcap,
+        LIMIT_Q=qcap,
+        SPLITS=splits,
+        REDUCE_D=dim,
+    )
+    assert torch.equal(out[0], torch.zeros_like(out[0]))
+    assert out[1].isnan().all()

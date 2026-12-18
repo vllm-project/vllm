@@ -64,9 +64,10 @@ def _merge_mla_segments_kernel(
         mask=segment_mask,
         other=0.0,
     )
+    safe_overall_max = tl.where(overall_max == float("-inf"), 0.0, overall_max)
     segment_weight = tl.where(
         segment_mask,
-        tl.exp2(segment_max - overall_max),
+        tl.exp2(segment_max - safe_overall_max),
         0.0,
     )
     overall_expsum = tl.sum(segment_expsum * segment_weight)
