@@ -224,6 +224,7 @@ def test_masked_mha_routing_is_dimension_specific():
     [
         ("auto", KVQuantMode.NONE),
         ("fp8_ds_mla", KVQuantMode.FP8_PER_TENSOR),
+        ("nvfp4", KVQuantMode.NVFP4),
     ],
 )
 @pytest.mark.parametrize(
@@ -244,6 +245,8 @@ def test_mla_kv_cache_spec_uses_layer_cache_dtype(
     rope_dim: int,
     row_bytes: int,
 ):
+    if cache_dtype == "nvfp4" and (sm120 or rope_dim != 64):
+        pytest.skip("nvfp4 is dense MLA with RoPE; these rows vary sparse impls")
     from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
         FlashInferMLASparseSM120Impl,
     )
@@ -276,6 +279,12 @@ def test_mla_kv_cache_spec_uses_layer_cache_dtype(
     if cache_dtype == "fp8_ds_mla":
         assert spec.state_content_bytes == row_bytes
         assert spec.page_size_bytes == 64 * row_bytes
+    elif cache_dtype == "nvfp4":
+        backend = pytest.importorskip(
+            "vllm.v1.attention.backends.mla.flashinfer_mla"
+        ).FlashInferMLABackend
+        # 256 B FP4 NoPE + 64 B FP8 RoPE + 32 B FP8 block scales per token.
+        assert backend.customize_spec(spec).page_size_bytes == 64 * 352
 
 
 @pytest.mark.parametrize(
@@ -1287,6 +1296,7 @@ class MockMLAAttentionLayer(MLAAttention):
     def __init__(
         self,
         impl: MLAAttentionImpl,
+        kv_cache_dtype: str,
         num_heads: int,
         qk_nope_head_dim: int,
         qk_rope_head_dim: int,
@@ -1299,6 +1309,7 @@ class MockMLAAttentionLayer(MLAAttention):
     ):
         torch.nn.Module.__init__(self)
         self.impl = impl
+        self.kv_cache_dtype = kv_cache_dtype
         self.num_heads = num_heads
         self.qk_nope_head_dim = qk_nope_head_dim
         self.qk_rope_head_dim = qk_rope_head_dim
@@ -1508,6 +1519,7 @@ def test_mock_mla_dcp_fp8_decode_gathers_quantized_query(
     with set_current_vllm_config(default_vllm_config):
         layer = MockMLAAttentionLayer(
             impl=impl,
+            kv_cache_dtype=impl.kv_cache_dtype,
             num_heads=num_heads,
             qk_nope_head_dim=qk_nope_head_dim,
             qk_rope_head_dim=qk_rope_head_dim,
@@ -2138,6 +2150,7 @@ def run_attention_backend(
         # Create mock MLA layer
         mock_layer = MockMLAAttentionLayer(
             impl=impl,
+            kv_cache_dtype=kv_cache_dtype,
             num_heads=num_heads,
             qk_nope_head_dim=qk_nope_head_dim,
             qk_rope_head_dim=qk_rope_head_dim,

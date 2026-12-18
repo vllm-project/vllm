@@ -4,6 +4,7 @@
 
 import torch
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
@@ -207,7 +208,7 @@ def beam_qk_norm_rope(
     q_out, k_out = torch.empty_like(q), torch.empty_like(k)
     q_heads, k_heads = q.shape[-1] // head_dim, k.shape[-1] // head_dim
     if q.shape[0]:
-        if rotary_dim or q.shape[0] < 512:
+        if rotary_dim or envs.VLLM_BATCH_INVARIANT or q.shape[0] < 512:
             tile, warps = 4, 4
         elif q.shape[0] <= 2048:
             tile, warps = 16, 8

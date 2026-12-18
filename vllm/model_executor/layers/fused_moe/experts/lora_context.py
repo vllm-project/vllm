@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm.lora.ops.triton_ops.utils import LORA_DUAL_STREAM_MAX_TOKENS
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 
@@ -70,3 +71,8 @@ class MoELoRAContext:
     # instead of raw quantized values that are missing the activation scale.
     # Set per forward pass; None until the modular kernel writes it.
     original_hidden_states: torch.Tensor | None = None
+
+    def aux_stream_for(self, num_tokens: int) -> torch.cuda.Stream | None:
+        if num_tokens > LORA_DUAL_STREAM_MAX_TOKENS:
+            return None
+        return self.aux_stream
