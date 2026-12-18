@@ -5,6 +5,7 @@ from collections.abc import Mapping, Set
 from itertools import groupby
 
 import torch
+import torch.nn as nn
 
 from vllm.config import PoolerConfig
 from vllm.model_executor.layers.pooler import PoolingParamsUpdate
@@ -73,6 +74,11 @@ class DispatchPooler(Pooler):
 
     def get_pooling_updates(self, task: PoolingTask) -> PoolingParamsUpdate:
         return self.poolers_by_task[task].get_pooling_updates(task)
+
+    def get_classifier(self) -> nn.Module | None:
+        head = getattr(self.poolers_by_task.get("classify"), "head", None)
+        classifier = getattr(head, "classifier", None)
+        return classifier if isinstance(classifier, nn.Module) else None
 
     def replace_classifier(
         self,
