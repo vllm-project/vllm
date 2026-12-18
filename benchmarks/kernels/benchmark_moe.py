@@ -565,6 +565,10 @@ def prune_rocm_configs(M, N, K, configs, is_fp16=True):
                 continue
             if num_warps < 4:
                 continue
+        # Can abort the AMDGPU backend and end the whole run
+        # (triton-lang/triton#12136); these configs are very slow.
+        if num_warps == 1 and BLOCK_SIZE_M * BLOCK_SIZE_N >= 128 * 256:
+            continue
 
         # RDNA (gfx11/gfx12): reject configs that exceed 256 VGPRs per wave.
         # WMMA is 16x16; the accumulator is 8 VGPRs per tile in wave32 mode
