@@ -811,11 +811,17 @@ def test_mini_nvfp4_experts(dist_init):
         "nvfp4", weights, a16=True, config=config, max_num_batched_tokens=131072
     )
     assert packed.experts.packed_nvfp4 and not ref.experts.packed_nvfp4
-    # Both GEMV and GEMM, including partial tiles and a hot expert.
-    for tokens in (1, 2, 3, 8, 16, 17, 128, 129, 384, 512, 1024, 4097):
+    # At 2064 and 4112 tokens the 128- and 256-row plans first reach
+    # 256 tiles, selecting the taller prefill kernel.
+    for tokens in (1, 2, 3, 8, 16, 17, 128, 129, 384, 512, 1024, 2064, 4097, 4112):
         x = torch.randn(tokens, 2304, dtype=torch.bfloat16, device="cuda")
         x[1::2] = x[0]
         torch.testing.assert_close(packed(x), ref(x), rtol=0, atol=0)
+
+    # ShardedStateLoader copies matching keys directly, bypassing weight_loader.
+    assert packed.state_dict().keys() - ref.state_dict().keys() == {
+        "experts.flydsl_nvfp4_layout_v1"
+    }
 
 
 @pytest.mark.parametrize("a16", A16)

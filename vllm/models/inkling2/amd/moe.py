@@ -202,6 +202,12 @@ class Inkling2Experts(nn.Module):
             and (hidden, inter, self.num_experts, self.topk) == (2304, 1152, 128, 8)
             and self._can_pack()
         )
+        if self.packed_nvfp4:
+            # ShardedStateLoader copies bytes by key without calling weight_loader.
+            # Version the key so mismatched layouts fail in either direction.
+            self.register_buffer(
+                "flydsl_nvfp4_layout_v1", torch.zeros(1, dtype=torch.uint8)
+            )
         pack, group = (2, 16) if self.nvfp4 else (1, 32)
         weight_dtype = torch.uint8 if self.nvfp4 else torch.float8_e4m3fn
         scale_dtype = torch.float8_e4m3fn if self.nvfp4 else torch.uint8
