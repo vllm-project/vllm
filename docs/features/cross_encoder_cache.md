@@ -1,7 +1,7 @@
 # Cross-Encoder Output Reuse
 
 Cross-Encoder output reuse lets an Encoder load image embeddings computed by
-another Encoder from a shared Mooncake Store. Local cache misses check the Store
+another Encoder from a shared Mooncake Store. Local cache misses read the Store
 before encoding; newly computed outputs are published asynchronously. Both paths
 use the existing `ECMooncakeConnector` P2P delivery to Prefill.
 
@@ -12,8 +12,9 @@ use the existing `ECMooncakeConnector` P2P delivery to Prefill.
   for the base E/PD configuration.
 - Encoder TP=1 and no dynamic LoRA.
 - `--mm-processor-cache-gb` greater than zero to preserve content identifiers.
-- Mooncake 0.3.12 or later with a running RAM Store. Disk offloading
-  (`enable_offload: true`) is not supported.
+- Mooncake 0.3.12 or later with a running Store. RAM-only and SSD-offload
+  deployments use the same embedding format. Configure offloading on the Store
+  deployment, with the native restoration buffer sized for the workload.
 
 Shared reuse supports images with contiguous 2D FP16, BF16 or FP32 encoder outputs.
 Other modalities use normal encoding; non-contiguous outputs are not published.
@@ -71,9 +72,19 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `cross_encoder_cache` | `false` | Enable shared output reuse. |
 | `embedding_cache_prefix` | `""` | Namespace prefix for shared embeddings. |
 | `embedding_model_identity` | Configured model path | Override the model field in Store keys. Matching multimodal identifiers are still required. |
-| `store_max_pending_items` | `32` | Maximum pending publications per Encoder. Must be positive. |
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Maximum retained tensor storage for pending publications per Encoder. Must be positive. |
-| `store_read_buffer_bytes` | `134217728` (128 MiB) | Maximum reusable CPU staging buffer per Encoder; pinned for CUDA outputs. Must be positive. |
+| `store_cpu_buffer_bytes` | `134217728` (128 MiB) | Registered shared CPU read capacity per Encoder. Must be positive. `store_read_buffer_bytes` is an alias. |
+| `store_prefetch` | Value of `cross_encoder_cache` | Enable bounded payload read-ahead at Scheduler enqueue. |
+| `store_prefetch_backend` | `"worker"` | Payload read owner: `worker` or `memfd`. |
+| `store_prefetch_workers` | `4` | Positive number of background prefetch read threads. |
+| `store_prefetch_buffer_bytes` | Half the read capacity | Prefetch quota within the CPU read pool. |
+
+Reads use GET directly: a missing object is reported by GET and falls back to
+encoding. There is no separate existence-prefetch client or TTL. Optional prefetch reads
+the actual payload and joins the same result during formal admission.
+The removed `store_lookup_prefetch` and `store_lookup_prefetch_ttl_s` options
+are rejected at startup rather than silently ignored. Publication still checks
+whether an immutable object already exists to avoid redundant PUTs.
 
 Encoders sharing outputs must use the same immutable weights, compatible
 preprocessing and matching multimodal identifiers. Use the same configured model
@@ -84,14 +95,16 @@ must consistently identify the same input; see [cached inputs](multimodal_inputs
 
 ## Limitations
 
-- Store reads are synchronous. Reuse skips Encoder computation, but not
-  preprocessing, P2P delivery or the scheduler's Encoder budget reservation.
-- Hits are read in batches through one lazily allocated, registered CPU staging
-  buffer. Each chunk is copied to independent output tensors before the buffer
-  is reused. Reads are split by `store_read_buffer_bytes`; an individual object
-  larger than this capacity (including its 24-byte header) falls back to encoding.
+- Admitted images are read on background threads. Reuse skips Encoder computation,
+  but not preprocessing, P2P delivery or the scheduler's Encoder budget reservation.
+- Each admitted image uses its own GET through one registered
+  CPU staging pool (eagerly initialized when prefetch is enabled). Outputs are copied to independent tensors before their
+  staging ranges are reused. Admission is bounded by `store_cpu_buffer_bytes`;
+  an individual object larger than this capacity (including its 24-byte header)
+  falls back to encoding.
   Staging memory is additional to the Store's `local_buffer_size` and is released
-  on healthy shutdown. The first load includes allocation and registration costs.
+  on healthy shutdown. Initialization or the first non-prefetched load includes allocation and
+  registration costs.
 - Publication is best-effort. A request can finish before its outputs reach the
   Store, so concurrent cold requests may still encode the same image.
 - Publication budgets count each retained backing storage once across pending
@@ -107,3 +120,31 @@ must consistently identify the same input; see [cached inputs](multimodal_inputs
   eviction and resilience to Store failures depend on the Store deployment.
 - The `protocol:v3` namespace isolates the compact embedding format from older
   cache objects. Encoders using different format versions do not share hits.
+
+## Payload prefetch
+
+Set `store_prefetch: true` in the producer connector configuration to start
+background payload GETs when requests enter the Scheduler. Prefetch defaults
+to enabled when `cross_encoder_cache` is enabled. `store_prefetch_backend`
+selects `worker` (default) or `memfd`. `store_prefetch_workers` defaults to 4. The optional
+`store_prefetch_buffer_bytes` quota defaults to half of
+`store_cpu_buffer_bytes`, and must be positive and strictly smaller than that
+shared read capacity. `store_read_buffer_bytes` remains a compatible alias;
+setting both capacities to different values is rejected.
+
+The `memfd` backend performs GETs in the Scheduler process using a registered
+CPU region mapped by the Worker. Configure Mooncake with an explicit
+`device_name`; Scheduler prefetch does not select a CUDA device. Successful
+reads retain their CPU ranges through H2D completion. Cancellation cannot
+recycle a range while native I/O or a GPU copy still owns it.
+
+Completed request-scoped misses can be consumed by the Scheduler without a
+Worker confirmation round trip. An already-completed all-miss group can
+continue normal encoding before reserving GPU load targets. Incomplete or
+mixed groups may defer scheduling; prefetch does not eliminate all cold-miss
+waiting. Preprocessing and E-to-PD delivery remain necessary for Store hits.
+
+Publication uses one asynchronous PUT worker and a retained-storage byte
+budget. Optional prefetch backpressure does not disable formal reads.
+Unknown unsafe native I/O errors propagate while retaining their mappings;
+they must not be converted to ordinary misses.

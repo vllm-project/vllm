@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import struct
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -51,3 +52,15 @@ def build_embedding_namespace(vllm_config: VllmConfig) -> str:
         f"@dtype:{model_config.dtype}"
         f"@protocol:{EMBEDDING_CACHE_KEY_VERSION}"
     )
+
+
+# Magic, dtype, token count, hidden dimension; versioning lives in the key.
+_MOONCAKE_TENSOR_HEADER = struct.Struct("<IIQQ")
+
+
+@dataclass(frozen=True)
+class StoreLoadSpec:
+    identifier: str
+    output: TensorSpec
+    offset: int
+    request_id: str = ""

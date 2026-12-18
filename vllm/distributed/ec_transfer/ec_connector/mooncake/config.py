@@ -70,13 +70,13 @@ class MooncakeECConfig:
     push_wait_timeout_s: float
     pool_size: int
     cross_encoder_cache: bool = False
-    store_lookup_prefetch: bool = True
-    """Query inputs early by default when cross-Encoder reuse is enabled."""
-    store_lookup_prefetch_ttl_s: float = 2.0
-    """Maximum age of an early lookup result before a normal lookup is required."""
-    store_max_pending_items: int = 32
     store_max_pending_bytes: int = 2 * 1024**3
     store_read_buffer_bytes: int = 128 * 1024**2
+    store_prefetch: bool = False
+    """Read embeddings ahead into a temporary local CPU buffer."""
+    store_prefetch_buffer_bytes: int = 0
+    store_prefetch_workers: int = 4
+    store_prefetch_backend: str = "worker"
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> MooncakeECConfig:
@@ -105,11 +105,48 @@ class MooncakeECConfig:
         shared_reuse = get("cross_encoder_cache", False)
         if not isinstance(shared_reuse, bool):
             raise ValueError("cross_encoder_cache must be a boolean")
-        lookup_prefetch = get("store_lookup_prefetch", shared_reuse)
-        if not isinstance(lookup_prefetch, bool):
-            raise ValueError("store_lookup_prefetch must be a boolean")
-        if lookup_prefetch and not shared_reuse:
-            raise ValueError("store_lookup_prefetch requires cross_encoder_cache")
+        legacy_pool = get("store_read_buffer_bytes", None)
+        shared_pool = get(
+            "store_cpu_buffer_bytes",
+            legacy_pool if legacy_pool is not None else 128 * 1024**2,
+        )
+        if (
+            legacy_pool is not None
+            and get("store_cpu_buffer_bytes", None) is not None
+            and legacy_pool != shared_pool
+        ):
+            raise ValueError(
+                "store_cpu_buffer_bytes conflicts with store_read_buffer_bytes alias"
+            )
+        read_buffer_bytes = _positive_int("store_cpu_buffer_bytes", shared_pool)
+        for obsolete in (
+            "store_lookup_prefetch",
+            "store_lookup_prefetch_ttl_s",
+            "store_cpu_prefetch_bytes",
+        ):
+            if get(obsolete, None) is not None:
+                raise ValueError(
+                    f"{obsolete} was replaced by store_prefetch and "
+                    "store_prefetch_buffer_bytes"
+                )
+        prefetch_backend = get("store_prefetch_backend", "worker")
+        if prefetch_backend not in ("worker", "memfd"):
+            raise ValueError("store_prefetch_backend must be worker or memfd")
+        prefetch = get("store_prefetch", shared_reuse)
+        if not isinstance(prefetch, bool):
+            raise ValueError("store_prefetch must be a boolean")
+        if prefetch and not shared_reuse:
+            raise ValueError("store_prefetch requires cross_encoder_cache")
+        prefetch_buffer_bytes = get(
+            "store_prefetch_buffer_bytes", read_buffer_bytes // 2 if prefetch else 0
+        )
+        if (
+            type(prefetch_buffer_bytes) is not int
+            or prefetch_buffer_bytes < 0
+            or prefetch_buffer_bytes >= read_buffer_bytes
+            or (prefetch and prefetch_buffer_bytes == 0)
+        ):
+            raise ValueError("store_prefetch_buffer_bytes must fit inside read buffer")
         if shared_reuse:
             if not ec_config.is_encode_only:
                 raise ValueError(
@@ -150,17 +187,14 @@ class MooncakeECConfig:
             ),
             pool_size=registered_buffer_size,
             cross_encoder_cache=shared_reuse,
-            store_lookup_prefetch=lookup_prefetch,
-            store_lookup_prefetch_ttl_s=_positive_float(
-                "store_lookup_prefetch_ttl_s", get("store_lookup_prefetch_ttl_s", 2.0)
-            ),
-            store_max_pending_items=_positive_int(
-                "store_max_pending_items", get("store_max_pending_items", 32)
-            ),
             store_max_pending_bytes=_positive_int(
                 "store_max_pending_bytes", get("store_max_pending_bytes", 2 * 1024**3)
             ),
-            store_read_buffer_bytes=_positive_int(
-                "store_read_buffer_bytes", get("store_read_buffer_bytes", 128 * 1024**2)
+            store_prefetch_backend=prefetch_backend,
+            store_prefetch_workers=_positive_int(
+                "store_prefetch_workers", get("store_prefetch_workers", 4)
             ),
+            store_prefetch=prefetch,
+            store_prefetch_buffer_bytes=prefetch_buffer_bytes,
+            store_read_buffer_bytes=read_buffer_bytes,
         )

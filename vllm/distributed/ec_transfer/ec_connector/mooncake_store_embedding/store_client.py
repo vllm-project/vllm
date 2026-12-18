@@ -9,7 +9,6 @@ uses a compact header for complete 2D embeddings, not that PR's tensor format.
 from __future__ import annotations
 
 import ctypes
-import struct
 import threading
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -26,6 +25,8 @@ from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_ip
+
+from .data import _MOONCAKE_TENSOR_HEADER as _MOONCAKE_TENSOR_HEADER
 
 logger = init_logger(__name__)
 
@@ -85,7 +86,6 @@ _SAFE_PUT_REJECTIONS = _SAFE_IO_REJECTIONS | {_MooncakeErrorCode.TENANT_QUOTA_EX
 
 _MOONCAKE_TENSOR_OBJECT_MAGIC = 0x4D4F4F4E
 # Magic, dtype, token count, hidden dimension. Format versioning is in the key.
-_MOONCAKE_TENSOR_HEADER = struct.Struct("<IIQQ")
 
 
 _MOONCAKE_DTYPE_TO_TORCH_DTYPE = {
@@ -147,26 +147,32 @@ def create_mooncake_embedding_store_client(
     return client
 
 
-def create_mooncake_embedding_lookup_client() -> MooncakeEmbeddingStoreClient:
-    """Create a CPU-only query client without storage or transfer buffers."""
-    from mooncake.store import MooncakeDistributedStore  # type: ignore
+def create_mooncake_embedding_prefetch_client(read_buffer_bytes: int):
+    """Scheduler data client: external receive memory, no Store contribution.
+
+    Never inspect a CUDA device here. The device name must be explicit when
+    Scheduler-side RDMA prefetch is enabled.
+    """
+    from mooncake.store import MooncakeDistributedStore
 
     config = MooncakeStoreConfig.load_from_config()
+    if config.device_name_per_gpu is not None:
+        raise ValueError("Scheduler prefetch requires explicit Mooncake device_name")
     store = MooncakeDistributedStore()
-    ret = store.setup(
+    result = store.setup(
         get_ip(),
         config.metadata_server,
         0,
         0,
-        "tcp",
-        "",
+        config.protocol,
+        config.device_name,
         config.master_server_address,
         tenant_id=config.tenant_id,
     )
-    if ret != 0:
+    if result != 0:
         store.close()
-        raise EmbeddingStoreOperationError("Initialize Mooncake lookup client failed")
-    return MooncakeEmbeddingStoreClient(store, read_buffer_bytes=0)
+        raise EmbeddingStoreOperationError("Initialize Scheduler data client failed")
+    return MooncakeEmbeddingStoreClient(store, read_buffer_bytes=read_buffer_bytes)
 
 
 class EmbeddingStoreError(RuntimeError):
@@ -216,6 +222,7 @@ class MooncakeEmbeddingStoreClient:
         self._read_buffer_bytes = read_buffer_bytes
         self._read_buffer: torch.Tensor | None = None
         self._put_header: ctypes.Array[ctypes.c_char] | None = None
+        self._copy_streams: dict[torch.device, torch.Stream] = {}
 
     def _check_healthy(self) -> None:
         if self._poisoned:
@@ -361,6 +368,26 @@ class MooncakeEmbeddingStoreClient:
             self._read_buffer = buffer
         return self._read_buffer
 
+    def register_external_read_buffer(self, buffer: torch.Tensor) -> None:
+        """Register caller-owned shared CPU storage, without a CUDA allocation."""
+        self._check_healthy()
+        if self._read_buffer is not None:
+            raise RuntimeError("Read buffer is already initialized")
+        if (
+            buffer.device.type != "cpu"
+            or buffer.dtype != torch.uint8
+            or not buffer.is_contiguous()
+        ):
+            raise ValueError("Shared receive buffer must be contiguous CPU uint8")
+        if buffer.nbytes != self._read_buffer_bytes:
+            raise ValueError("Shared receive buffer size mismatch")
+        result = self.store.register_buffer(buffer.data_ptr(), buffer.nbytes)
+        if result != 0:
+            raise EmbeddingStoreOperationError(
+                f"Shared read buffer registration failed: {result}"
+            )
+        self._read_buffer = buffer
+
     def read_tensor_into_buffer(self, key: str, spec: TensorSpec, offset: int) -> bool:
         """Read and validate an owned CPU range without allocating a GPU target."""
         size = _MOONCAKE_TENSOR_HEADER.size + spec.nbytes
@@ -386,7 +413,14 @@ class MooncakeEmbeddingStoreClient:
         compute = (
             torch.accelerator.current_stream(device) if device.type == "cuda" else None
         )
-        stream = torch.Stream(device=device) if compute is not None else None
+        stream = None
+        if compute is not None:
+            # Model thread only. Keep allocation/copy ordering on one stream;
+            # each borrowed CPU range still has its own completion event.
+            stream = self._copy_streams.get(device)
+            if stream is None:
+                stream = torch.Stream(device=device)
+                self._copy_streams[device] = stream
         # Allocate on the writing stream: a recycled allocation may still have
         # older work queued on its allocation stream.
         with current_platform.stream(stream) if stream is not None else nullcontext():
@@ -469,6 +503,8 @@ class MooncakeEmbeddingStoreClient:
         for (key, spec), offset, size, result in zip(
             expected.items(), offsets, sizes, results, strict=True
         ):
+            if result == _MooncakeErrorCode.OBJECT_NOT_FOUND:
+                continue
             if result != size:
                 logger.warning(
                     "Store GET skipped for %s: result=%d, expected bytes=%d",
@@ -554,9 +590,12 @@ class MooncakeEmbeddingStoreClient:
             )
             confirm(result)
             if result < 0:
-                raise EmbeddingStoreOperationError(
-                    f"failed to put embedding tensor for {pool_key}"
+                error = EmbeddingStoreOperationError(
+                    f"failed to put embedding tensor for {pool_key}; "
+                    f"native_code={result}"
                 )
+                error.native_code = result
+                raise error
 
     def _unregister_buffer(self, addr: int) -> None:
         try:
