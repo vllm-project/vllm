@@ -1758,6 +1758,29 @@ async fn generative_scoring_joins_and_truncates_item_prompts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn generative_scoring_accepts_more_labels_than_max_logprobs() {
+    let labels: Vec<_> = (0..=vllm_text::SamplingLimits::DEFAULT_MAX_LOGPROBS).collect();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::new()),
+        |state| state,
+        generative_scoring_script(vec![vec![-4.0; labels.len()]], Arc::default()),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut build_router(state),
+        "/generative_scoring",
+        json!({"query": "q", "items": ["a"], "label_token_ids": labels}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["data"][0]["score"], json!(1.0 / labels.len() as f64));
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn generative_scoring_rejects_invalid_requests_before_submission() {
     let (mut app, _engine_task) = test_app().await;
     let mut errors = Vec::new();
