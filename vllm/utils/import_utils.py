@@ -455,6 +455,8 @@ def has_deepsymm() -> bool:
 def has_deep_symm_moe_tp() -> bool:
     """Whether `deep_symm.moe_tp` is available for XPU sequence-parallel MoE."""
     return has_deepsymm() and _has_module("deep_symm.moe_tp")
+
+
 @cache
 def mayiuse_deepklox() -> bool:
     """Whether `deepklox` is installed and supported on the current Xe3P XPU."""
