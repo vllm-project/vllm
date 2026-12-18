@@ -1841,6 +1841,7 @@ def test_moe_wna16_marlin_gemm_fp16_forces_fp32_reduce():
             topk_ids, 8, 1, None, ignore_invalid_experts=True
         )
     )
+    assert w.global_scale is not None
     out = torch.full((size_m, size_n), float("nan"), device="cuda", dtype=dtype)
     ops.moe_wna16_marlin_gemm(
         a,
@@ -1867,8 +1868,10 @@ def test_moe_wna16_marlin_gemm_fp16_forces_fp32_reduce():
         False,
     )
     torch.accelerator.synchronize()
+    assert out.dtype == dtype
     assert torch.isfinite(out).all()
     expected = a.float() @ w.w_ref[0].float().T
+    assert (expected / w.global_scale[0]).abs().max() > torch.finfo(dtype).max
     torch.testing.assert_close(out.float(), expected, atol=0, rtol=1e-3)
 
 
