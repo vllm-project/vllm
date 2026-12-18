@@ -232,7 +232,7 @@ class PixtralProcessingInfo(BaseProcessingInfo):
         return tokenizer
 
     def get_image_processor(self) -> MistralCommonImageProcessor:
-        return MistralCommonImageProcessor(self.get_tokenizer().instruct.mm_encoder)
+        return MistralCommonImageProcessor(self.get_tokenizer().instruct.image_encoder)
 
     def get_hf_processor(self, **kwargs) -> MistralCommonPixtralProcessor:
         return MistralCommonPixtralProcessor(
@@ -245,7 +245,7 @@ class PixtralProcessingInfo(BaseProcessingInfo):
 
     def get_image_size_with_most_features(self) -> ImageSize:
         image_processor = self.get_image_processor()
-        max_image_size = image_processor.mm_encoder.mm_config.max_image_size
+        max_image_size = image_processor.mm_encoder.image_config.max_image_size
 
         return ImageSize(width=max_image_size, height=max_image_size)
 
