@@ -154,6 +154,11 @@ def _grouped_conv(
     if hidden_states.is_cuda:
         return dflash2_grouped_conv(hidden_states, delta, base, block_size, group_size)
 
+    org_dtype = hidden_states.dtype
+
+    hidden_states = hidden_states.to(torch.float32)
+    delta = delta.to(torch.float32)
+    base = base.to(torch.float32)
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
     coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
     output = coefficients[:, 0] * blocks
@@ -164,8 +169,10 @@ def _grouped_conv(
         position = position % block_size
     for tap in range(1, taps):
         shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
-        output += coefficients[:, tap] * shifted * (position >= tap).view(-1, 1, 1)
-    return output.flatten(-2)
+        output += torch.where(
+            (position >= tap).view(-1, 1, 1), coefficients[:, tap] * shifted, 0.0
+        )
+    return output.flatten(-2).to(org_dtype)
 
 
 class DFlashGroupedConv(nn.Module):
@@ -449,6 +456,7 @@ def _score_edges_reference(
     # A request still in chunked prefill anchors on its next prompt token, which
     # can lie past the draft vocabulary (an audio placeholder, say). Its draft is
     # discarded, so only keep the codebook lookup in range.
+    hidden = hidden.to(torch.float32)
     anchor_token_ids = anchor_token_ids.clamp(0, predecessor_table.shape[0] - 1)
     successors = successor_table[candidate_ids]
     predecessor_ids = torch.cat(
@@ -458,9 +466,10 @@ def _score_edges_reference(
         ),
         dim=1,
     )
-    predecessors = predecessor_table[predecessor_ids]
-    return unary_logits.float()[:, :, None] + torch.einsum(
-        "blpr,blcr->blpc", predecessors * hidden[:, :, None], successors
+    predecessors = predecessor_table[predecessor_ids].to(torch.float32)
+    weighted = (predecessors * hidden[:, :, None]).to(successors.dtype)
+    return unary_logits.to(torch.float32)[:, :, None] + torch.einsum(
+        "blpr,blcr->blpc", weighted.to(torch.float32), successors.to(torch.float32)
     )
 
 
