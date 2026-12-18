@@ -733,16 +733,6 @@ class SingleTypeKVCacheManager(ABC):
         self._partial_hit_reqs.pop(request_id, None)
         return req_blocks
 
-    def free(self, request_id: str) -> None:
-        """Free the blocks for the request.
-
-        Args:
-            request_id: The request ID.
-
-        """
-        # Free blocks in reverse order so that the tail blocks are freed first.
-        self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
-
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache blocks that are only retained once the request is freed."""
         return None

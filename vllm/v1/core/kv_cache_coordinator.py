@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from itertools import chain
+from operator import itemgetter
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -417,10 +419,7 @@ class KVCacheCoordinator(ABC):
     def _order_blocks_for_free(
         self, tables: list[list[KVCacheBlock]]
     ) -> list[KVCacheBlock]:
-        ordered: list[KVCacheBlock] = []
-        for table in tables:
-            ordered.extend(reversed(trim_null_head(table)))
-        return ordered
+        return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))
 
     def remove_skipped_blocks(
         self,
@@ -752,7 +751,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # Keep original indices: a sliding window can have a long null prefix.
         starts = [null_head_len(table) for table in tables]
         base = max(range(len(tables)), key=lambda i: len(tables[i]) - starts[i])
-        base_table = tables[base]
+        base_table, base_start = tables[base], starts[base]
         base_size = self.group_block_sizes[base]
         inserts = [
             ((i + 1) * self.group_block_sizes[group], table[i])
@@ -761,18 +760,18 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             for i in range(starts[group], len(table))
             if not table[i].is_null
         ]
-        inserts.sort(key=lambda entry: entry[0], reverse=True)
+        inserts.sort(key=itemgetter(0), reverse=True)
 
         ordered: list[KVCacheBlock] = []
         hi = len(base_table)
         for end, block in inserts:
             # Emit base blocks ending strictly after this block.
-            lo = max(starts[base], end // base_size)
+            lo = max(base_start, end // base_size)
             if lo < hi:
                 ordered.extend(reversed(base_table[lo:hi]))
                 hi = lo
             ordered.append(block)
-        ordered.extend(reversed(base_table[starts[base] : hi]))
+        ordered.extend(reversed(base_table[base_start:hi]))
         return ordered
 
     def find_longest_cache_hit(

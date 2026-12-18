@@ -1242,7 +1242,7 @@ def test_hisparse_host_cow_copy_is_drained_without_a_gpu_pool():
     assert len(copies) == 1
     assert copies[0].src_block_id == source_block.block_id
     assert copies[0].dst_block_id == new_blocks[0].block_id
-    source_manager.free("cow")
+    source_manager.block_pool.free_blocks(source_manager.pop_blocks_for_free("cow"))
     assert source_block.ref_cnt > 0 and new_blocks[0].ref_cnt > 0
     assert coordinator.has_pending_work()
     connector.update_connector_output(

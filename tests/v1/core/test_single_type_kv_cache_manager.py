@@ -134,7 +134,7 @@ def test_mamba_retirement_crosses_null_gaps():
         assert committed.ref_cnt == in_flight.ref_cnt == 1
         assert pool.get_num_free_blocks() == 5
 
-    manager.free("r")
+    pool.free_blocks(manager.pop_blocks_for_free("r"))
     manager.req_to_blocks["r"] = pool.get_new_blocks(2)
     manager.remove_skipped_blocks("r", processed_computed_tokens=5)
     assert manager.req_to_blocks["r"][0].is_null
@@ -173,7 +173,7 @@ def test_mamba_retirement_bounds_prefill_states(block_size, in_flight_chunks):
 
     # Five speculative blocks, current/previous states, and bounded in-flight states.
     assert peak_held == 7 + in_flight_chunks
-    manager.free("r")
+    pool.free_blocks(manager.pop_blocks_for_free("r"))
     assert pool.get_num_free_blocks() == initial_free
 
 
