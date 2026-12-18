@@ -784,6 +784,8 @@ class Glm5NextProfilingInputsBuilder(BaseDummyInputsBuilder[Glm5NextProcessingIn
 class Glm5NextProfilingProcessor(BaseMultiModalProcessor[Glm5NextProcessingInfo]):
     """Generate synthetic encoder inputs; Rust owns media preprocessing."""
 
+    requires_rust_frontend = True
+
     def __init__(
         self,
         info: Glm5NextProcessingInfo,

@@ -34,13 +34,28 @@ class StoreJobSink(Protocol):
     """
 
     def prepare_store(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        """Offer keys to the manager, with the trigger of this handler."""
+        """Offer keys to the manager, with the trigger of this handler.
+
+        Args:
+            keys: the chunks to store.
+            req_context: per-request context.
+            drain: whether this offer continues a finished request's tail.
+
+        """
         ...
 
     def record_allocation_failure(self) -> None:
         """Count a store attempt whose keys are not offered again."""
+        ...
+
+    def record_dropped_chunks(self, num_chunks: int) -> None:
+        """Count chunks dropped because a source block was reused."""
         ...
 
     def add_job(
@@ -153,3 +168,14 @@ class StoreTriggerHandler(ABC):
             sink: the intake for the store jobs of this step.
 
         """
+
+    def draining_req_ids(self) -> Collection[ReqId]:
+        """The finished requests this handler still has chunks to offer for.
+
+        A handler offers them from its build_store_jobs() before the requests
+        it schedules. A request leaves this set when a pass offers nothing,
+        either because its remaining chunks were stored or because a source
+        block was overwritten.
+
+        """
+        return ()

@@ -6,6 +6,7 @@ import time
 from abc import abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import ClassVar
 
 import torch
 
@@ -54,10 +55,16 @@ class FSOffloadingWorker(OffloadingWorker):
     submit_io().
     """
 
+    extra_config_keys: ClassVar[frozenset[str]] = frozenset()
+
     def __init__(self, file_mapper: FileMapper, blocks_per_file: int):
         self._file_mapper = file_mapper
         self._blocks_per_file = blocks_per_file
         self._transfers: dict[int, _Transfer] = {}
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """The I/O runs on host threads, so the host waits out the copies."""
+        self.wait(job_ids)
 
     @abstractmethod
     def submit_io(

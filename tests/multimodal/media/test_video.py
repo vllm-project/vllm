@@ -436,6 +436,40 @@ def test_load_base64_jpeg_returns_metadata(fps_kwargs: dict):
     assert metadata["duration"] == float(num_test_frames)
 
 
+def test_load_base64_jpeg_sets_io_config():
+    """Decode settings that altered the frames must travel with the item so
+    they participate in the processor cache key (see `MediaWithBytes`)."""
+    data = ",".join(_make_jpeg_b64_frames(2))
+
+    default = VideoMediaIO(ImageMediaIO(), num_frames=2)
+    default_item = default.load_base64("video/jpeg", data)
+    assert default_item.io_config is not None
+    assert default_item.io_config["num_frames"] == 2
+    assert default_item.io_config["video_backend"] == default.video_loader_backend
+    assert default_item.io_config["image_io"]["image_mode"] == "RGB"
+
+    # Same payload, different frame decoding options: the decoded frames may
+    # differ, so the item must not share a cache key with the default one.
+    no_convert = VideoMediaIO(ImageMediaIO(image_mode=None), num_frames=2)
+    assert no_convert.load_base64("video/jpeg", data).io_config != (
+        default_item.io_config
+    )
+
+
+def test_load_bytes_sets_io_config():
+    """The video loader's sampling options must be recorded on the item."""
+    videoio = VideoMediaIO(ImageMediaIO(), num_frames=4, fps=2.0)
+    videoio.video_loader = SimpleNamespace(
+        load_bytes=lambda data, **kwargs: np.zeros((4, 8, 8, 3), dtype=np.uint8)
+    )
+
+    item = videoio.load_bytes(b"encoded video")
+
+    assert item.io_config is not None
+    assert item.io_config["num_frames"] == 4
+    assert item.io_config["video_kwargs"] == {"fps": 2.0}
+
+
 def test_load_base64_jpeg_enforces_num_frames_limit():
     """Frames beyond num_frames must be truncated in the video/jpeg path.
 

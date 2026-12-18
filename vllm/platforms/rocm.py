@@ -56,6 +56,10 @@ except ImportError as e:
 
 try:
     import vllm._C  # noqa: F401
+except ModuleNotFoundError:
+    # vllm._C only holds the Octave KV cache kernels on ROCm and is not built
+    # unless gfx942 or gfx1100 is targeted.
+    pass
 except ImportError as e:
     logger.warning("Failed to import from vllm._C with %r", e)
 
@@ -688,11 +692,19 @@ class RocmPlatform(Platform):
     ]
 
     @classmethod
+    def kv_cache_transient_reserve_bytes(cls, vllm_config: "VllmConfig") -> int:
+        from vllm.model_executor.amd_kernels_routes import serving_transient_bytes
+
+        return serving_transient_bytes(vllm_config.kernel_config.amd_kernels)
+
+    @classmethod
     def import_kernels(cls) -> None:
         """Import ROCm-specific kernels."""
-        super().import_kernels()
-
         import contextlib
+
+        # vllm._C is imported at module load, where its absence is expected.
+        with contextlib.suppress(ImportError):
+            import vllm._moe_C_stable_libtorch  # noqa: F401
 
         # Import ROCm-specific extension
         with contextlib.suppress(ImportError):
@@ -1521,3 +1533,9 @@ class RocmPlatform(Platform):
         except Exception as e:
             logger.warning("Failed to get NUMA nodes for GPUs: %s", e)
             return None
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(
+        cls, cpu_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)

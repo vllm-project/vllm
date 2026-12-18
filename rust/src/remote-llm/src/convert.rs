@@ -3,8 +3,11 @@
 
 //! Conversion from internal token requests to gRPC protobuf types.
 
+use std::num::NonZeroU32;
+
 use serde_json::Value;
 use uuid::Uuid;
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
 use vllm_llm::{Error as LlmError, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob};
 use vllm_proto as pb;
 
@@ -62,6 +65,10 @@ pub(crate) fn to_grpc_request(
                 .into_iter()
                 .map(|ids| pb::TokenIds { ids })
                 .collect(),
+            // The worker compiles the constraint with its own configured backend.
+            structured_output: sampling_params
+                .structured_outputs
+                .map(|outputs| structured_output_to_proto(outputs.params.constraint)),
             ..Default::default()
         }),
         stopping: Some(pb::StoppingCriteria {
@@ -95,6 +102,7 @@ pub(crate) fn to_grpc_request(
         }),
         priority: request.priority,
         session_id: request.session_id,
+        stream_interval: sampling_params.stream_interval.map(NonZeroU32::get),
         watermarking: Some(sampling_params.watermarking),
         kv: Some(pb::KvCacheParameters {
             cache_salt: request.cache_salt.unwrap_or_default(),
@@ -170,6 +178,23 @@ pub(crate) fn logprobs_from_proto(
         })
         .collect();
     Ok(Some(Logprobs { positions }))
+}
+
+/// Convert a structured-output constraint to its proto form. Constraint options
+/// are not carried: the engine reads them from its own config.
+fn structured_output_to_proto(constraint: StructuredOutputConstraint) -> pb::StructuredOutput {
+    use pb::structured_output::{Kind, StringChoices};
+
+    let kind = match constraint {
+        StructuredOutputConstraint::Json(Value::String(schema)) => Kind::Json(schema),
+        StructuredOutputConstraint::Json(schema) => Kind::Json(schema.to_string()),
+        StructuredOutputConstraint::Regex(regex) => Kind::Regex(regex),
+        StructuredOutputConstraint::Choice(choices) => Kind::Choice(StringChoices { choices }),
+        StructuredOutputConstraint::Grammar(grammar) => Kind::Grammar(grammar),
+        StructuredOutputConstraint::JsonObject => Kind::JsonObject(true),
+        StructuredOutputConstraint::StructuralTag(tag) => Kind::StructuralTag(tag),
+    };
+    pb::StructuredOutput { kind: Some(kind) }
 }
 
 #[cfg(test)]
