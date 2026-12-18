@@ -15,16 +15,13 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import tokens_input
 from vllm.logger import init_logger
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
-from vllm.renderers import merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionContentPartParam,
     ChatCompletionMessageParam,
     CustomChatCompletionMessageParam,
     ImageURL,
 )
-from vllm.renderers.hf import resolve_chat_template
 from vllm.utils.collection_utils import chunk_list
-from vllm.utils.mistral import is_mistral_tokenizer
 
 from ..base.io_processor import PoolingIOProcessor
 from ..scoring.io_processor import JinaRankingIOProcessorMixin
@@ -117,7 +114,8 @@ class EmbedIOProcessor(PoolingIOProcessor):
         if ctx.final_res_batch is None:
             raise ValueError("Final response batch not available")
 
-        if not self.enable_chunked_processing:
+        # /pooling shares this processor but never chunks its inputs.
+        if ctx.chunked_embedding_metadata is None:
             self._enforce_cohere_max_tokens(ctx)
             return super().post_process_online(ctx)
 
@@ -325,13 +323,6 @@ class EmbedIOProcessor(PoolingIOProcessor):
         ctx: PoolingServeContext,
     ) -> Sequence[AnyRenderParam]:
         request = ctx.request
-        renderer = self.renderer
-
-        self._validate_chat_template(
-            request_chat_template=request.chat_template,
-            chat_template_kwargs=request.chat_template_kwargs,
-            trust_request_chat_template=self.trust_request_chat_template,
-        )
 
         if isinstance(
             request, (EmbeddingBatchChatRequest, EmbeddingBatchChatInputRequest)
@@ -341,24 +332,10 @@ class EmbedIOProcessor(PoolingIOProcessor):
             all_messages = [request.messages]
         num_requests = len(all_messages)
 
-        default_template_kwargs = merge_kwargs(
-            self.template_kwargs,
-            dict(
-                tools=self.tool_dicts,
-                tokenize=is_mistral_tokenizer(renderer.tokenizer),
-            ),
-        )
-
-        mm_config = self.model_config.multimodal_config
         chat_tok_params = request.build_tok_params(
             self.model_config, self.renderer.default_chat_tok_params
         )
-        chat_params = request.build_chat_params(
-            self.chat_template, self.chat_template_content_format
-        ).with_defaults(
-            default_template_kwargs,
-            default_media_io_kwargs=(mm_config.media_io_kwargs if mm_config else None),
-        )
+        chat_params = self._resolve_chat_params(request.build_chat_params())
 
         params_seq = self._params_to_seq(ctx.pooling_params, num_requests)
         seq_lora_requests = self._lora_request_to_seq(ctx.lora_request, num_requests)
@@ -370,7 +347,6 @@ class EmbedIOProcessor(PoolingIOProcessor):
                 chat_params=chat_params,
                 tok_params=chat_tok_params,
                 prompt_extras=ctx.prompt_extras,
-                skip_mm_cache=False,
                 params=params_seq[i],
                 lora_requests=seq_lora_requests[i],
                 priorities=seq_priority[i],
@@ -551,7 +527,7 @@ class EmbedIOProcessor(PoolingIOProcessor):
                 )
                 for text in texts
             ]
-            if self._has_chat_template():
+            if self.has_chat_template:
                 return self._batch_render_chat(
                     ctx,
                     all_messages,
@@ -576,17 +552,6 @@ class EmbedIOProcessor(PoolingIOProcessor):
             all_messages,
             truncate_prompt_tokens,
             truncation_side,
-        )
-
-    def _has_chat_template(self) -> bool:
-        return (
-            resolve_chat_template(
-                self.renderer.tokenizer,
-                chat_template=self.chat_template,
-                tools=None,
-                model_config=self.model_config,
-            )
-            is not None
         )
 
     def _get_request_factory_cohere_text_completion(

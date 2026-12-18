@@ -7,7 +7,10 @@ from typing import cast
 from starlette.datastructures import State
 
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.common.cli_args import resolve_default_chat_template_kwargs
+from vllm.entrypoints.common.cli_args import (
+    resolve_default_chat_template_kwargs,
+    resolve_skip_model_name_validation,
+)
 from vllm.entrypoints.mcp.tool_server import init_tool_server
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -15,9 +18,11 @@ from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
 from vllm.entrypoints.serve.utils.api_utils import process_lora_modules
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.plugins.endpoint_plugins.interface import init_endpoint_plugins_state
-from vllm.renderers.chat_utils import load_chat_template
+from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
+from vllm.renderers.fingerprint import raw_chat_template
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.tasks import FALLBACK_SUPPORTED_TASKS, POOLING_TASKS, SupportedTask
 
 
@@ -65,7 +70,9 @@ async def init_app_state(
     state.vllm_config = vllm_config
     state.args = args
     resolved_chat_template = load_chat_template(args.chat_template)
-    default_chat_template_kwargs = resolve_default_chat_template_kwargs(args)
+    default_chat_template_kwargs = resolve_default_chat_template_kwargs(
+        args, tokenizer_mode=vllm_config.model_config.tokenizer_mode
+    )
     state.tool_server = (
         await init_tool_server(args) if "generate" in supported_tasks else None
     )
@@ -82,44 +89,46 @@ async def init_app_state(
         engine_client=engine_client,
         base_model_paths=base_model_paths,
         lora_modules=lora_modules,
+        skip_model_name_validation=resolve_skip_model_name_validation(
+            args.skip_model_name_validation
+        ),
     )
     await state.openai_serving_models.init_static_loras()
+
+    # Entrypoints in this app share this renderer instance.
+    # Set shared chat template defaults here once at startup.
+    # If an entrypoint needs different defaults, override them separately.
+    engine_client.renderer.set_chat_template_config(
+        ChatTemplateConfig(
+            chat_template=resolved_chat_template,
+            raw_chat_template=raw_chat_template(args.chat_template),
+            chat_template_content_format=args.chat_template_content_format,
+            trust_request_chat_template=args.trust_request_chat_template,
+            default_chat_template_kwargs=default_chat_template_kwargs,
+            reasoning_effort_map=args.reasoning_effort_map,
+        )
+    )
+    engine_client.renderer.set_mm_request_policy(
+        MultiModalRequestPolicy(trust_request_mm_kwargs=args.trust_request_mm_kwargs)
+    )
 
     state.online_renderer = OnlineRenderer(
         model_config=engine_client.model_config,
         renderer=engine_client.renderer,
         request_logger=request_logger,
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        trust_request_chat_template=args.trust_request_chat_template,
-        trust_request_mm_kwargs=args.trust_request_mm_kwargs,
+        enable_prompt_token_ids=args.enable_prompt_token_ids,
         enable_auto_tools=args.enable_auto_tool_choice,
         exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
         tool_parser=args.tool_call_parser,
         tool_strict_level=args.tool_strict_level,
         reasoning_parser=args.structured_outputs_config.reasoning_parser,
-        default_chat_template_kwargs=default_chat_template_kwargs,
-        reasoning_effort_map=args.reasoning_effort_map,
         log_error_stack=args.log_error_stack,
     )
     state.online_renderer.warmup()
 
     state.online_derenderer = OnlineDerenderer(
-        model_config=engine_client.model_config,
-        renderer=engine_client.renderer,
-        request_logger=request_logger,
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        trust_request_chat_template=args.trust_request_chat_template,
+        online_renderer=state.online_renderer,
         response_role=args.response_role,
-        enable_auto_tools=args.enable_auto_tool_choice,
-        exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
-        tool_parser=args.tool_call_parser,
-        tool_strict_level=args.tool_strict_level,
-        reasoning_parser=args.structured_outputs_config.reasoning_parser,
-        default_chat_template_kwargs=default_chat_template_kwargs,
-        reasoning_effort_map=args.reasoning_effort_map,
-        log_error_stack=args.log_error_stack,
         return_tokens_as_token_ids=args.return_tokens_as_token_ids,
     )
 
@@ -127,10 +136,7 @@ async def init_app_state(
         state.openai_serving_models,
         state.online_renderer,
         request_logger=request_logger,
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        default_chat_template_kwargs=default_chat_template_kwargs,
-        trust_request_chat_template=args.trust_request_chat_template,
+        max_tokenize_tokens=args.max_tokenize_tokens,
     )
 
     if "generate" in supported_tasks:
@@ -142,12 +148,22 @@ async def init_app_state(
             args,
             request_logger,
             supported_tasks,
-            default_chat_template_kwargs,
         )
 
         from vllm.entrypoints.scale_out.factories import init_scale_out_state
 
         init_scale_out_state(state, args, engine_client, request_logger)
+
+        if args.enable_scale_out:
+            from vllm.entrypoints.scale_out.render.fingerprint import (
+                render_fingerprint_settings,
+            )
+
+            fingerprint_settings = await render_fingerprint_settings(
+                args, state.online_renderer
+            )
+            if fingerprint_settings is not None:
+                engine_client.renderer.set_fingerprint_settings(fingerprint_settings)
 
     if "transcription" in supported_tasks or "realtime" in supported_tasks:
         from vllm.entrypoints.speech_to_text.factories import init_speech_to_text_state
@@ -168,10 +184,8 @@ async def init_app_state(
     init_structured_decisions_state(
         engine_client,
         state,
-        args,
         request_logger,
         supported_tasks,
-        default_chat_template_kwargs,
     )
 
     await init_endpoint_plugins_state(engine_client, state, args)

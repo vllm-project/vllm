@@ -13,9 +13,11 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
 )
-from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
+from vllm.model_executor.layers.fused_moe.utils import (
+    moe_kernel_quantize_input,
+    restore_dispatched_scale_layout,
+)
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import nvfp4_block_scale_interleave
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
     dbo_switch_to_compute_sync,
@@ -62,19 +64,26 @@ def _quantize_and_setup_dispatch(
     return a1q, scales, a1q_scale
 
 
+def _localize_shared_expert_ids(topk_ids: torch.Tensor) -> torch.Tensor:
+    if not current_platform.is_rocm():
+        return topk_ids
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        localize_fused_shared_expert_ids,
+    )
+
+    return localize_fused_shared_expert_ids(topk_ids)
+
+
 def _unwrap_scale_and_prepare_for_moe(
     scales: list[torch.Tensor] | None,
     quant_config: FusedMoEQuantConfig,
 ) -> torch.Tensor:
     assert scales is not None and len(scales) == 1
-    a1q_scale = scales[0]
     # Apply swizzling after a2a if the MoE kernel needs it.
-    if quant_config.quant_dtype == "nvfp4" and quant_config.is_scale_swizzled:
-        assert a1q_scale is not None
-        if a1q_scale.element_size() == 1:
-            a1q_scale = a1q_scale.view(torch.uint8)
-        a1q_scale = nvfp4_block_scale_interleave(a1q_scale)
-
+    a1q_scale = restore_dispatched_scale_layout(
+        scales[0], quant_config.quant_dtype, quant_config.is_scale_swizzled
+    )
+    assert a1q_scale is not None
     return a1q_scale
 
 
@@ -243,6 +252,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             else:
                 a1q_scale = a1q_scale_orig
 
+        topk_ids = _localize_shared_expert_ids(topk_ids)
         return a1q, a1q_scale, None, topk_ids, topk_weights
 
     def finalize(
@@ -373,11 +383,12 @@ class MoEPrepareAndFinalizeNaiveDPEPMonolithic(mk.FusedMoEPrepareAndFinalizeMono
         if scales is None:
             assert len(res) == 3
             a1q, topk_weights, topk_ids = res
+            topk_ids = _localize_shared_expert_ids(topk_ids)
             return a1q, a1q_scale_orig, topk_weights, topk_ids
         assert len(res) == 4
         a1q, topk_weights, topk_ids, gathered_scales = res
         a1q_scale = _unwrap_scale_and_prepare_for_moe(gathered_scales, quant_config)
-        return a1q, a1q_scale, topk_weights, topk_ids
+        return a1q, a1q_scale, topk_weights, _localize_shared_expert_ids(topk_ids)
 
     def finalize(
         self,

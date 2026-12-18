@@ -54,6 +54,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "cohere_command_tool_parser",
         "CohereCommand4ToolParser",
     ),
+    "ergo": (
+        "ergo_engine_tool_parser",
+        "ErgoEngineToolParser",
+    ),
     "ernie45": (
         "ernie45_tool_parser",
         "Ernie45ToolParser",
@@ -117,10 +121,6 @@ _TOOL_PARSERS_TO_REGISTER = {
     "internlm": (
         "internlm2_tool_parser",
         "Internlm2ToolParser",
-    ),
-    "jamba": (
-        "jamba_tool_parser",
-        "JambaToolParser",
     ),
     "lfm2": (
         "lfm2_tool_parser",
@@ -222,6 +222,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "qwen3_engine_tool_parser",
         "Qwen3EngineToolParser",
     ),
+    "qwen4": (
+        "qwen4_engine_tool_parser",
+        "Qwen4EngineToolParser",
+    ),
     "ripple": (
         "ripple_engine_tool_parser",
         "RippleEngineToolParser",
@@ -245,6 +249,10 @@ _TOOL_PARSERS_TO_REGISTER = {
     "inkling": (
         "inkling_tool_parser",
         "InklingEngineToolParser",
+    ),
+    "intellect4": (
+        "intellect4_tool_parser",
+        "Intellect4ToolParser",
     ),
     "xlam": (
         "xlam_tool_parser",
