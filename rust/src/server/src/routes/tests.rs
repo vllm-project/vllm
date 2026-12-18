@@ -1627,8 +1627,8 @@ async fn generative_scoring_reads_label_logprobs_with_plain_sampling_params() {
         .collect::<Vec<_>>();
     expect_test::expect![[r#"
         [
-            "generative-scoring-req-0: prompt [256, 81, 58, 97], temperature 1, top_p 1, top_k 0, min_p 0, penalties 1/0/0, watermarking false, max_tokens 1, logprobs Some(2), logprob_token_ids Some([89, 78]), cache_salt Some(\"salt\"), priority 3",
-            "generative-scoring-req-1: prompt [256, 81, 58, 98], temperature 1, top_p 1, top_k 0, min_p 0, penalties 1/0/0, watermarking false, max_tokens 1, logprobs Some(2), logprob_token_ids Some([89, 78]), cache_salt Some(\"salt\"), priority 3",
+            "generative-scoring-req-0: prompt [256, 81, 58, 97], temperature 1, top_p 1, top_k 0, min_p 0, penalties 1/0/0, watermarking false, max_tokens 1, logprobs None, logprob_token_ids Some([89, 78]), cache_salt Some(\"salt\"), priority 3",
+            "generative-scoring-req-1: prompt [256, 81, 58, 98], temperature 1, top_p 1, top_k 0, min_p 0, penalties 1/0/0, watermarking false, max_tokens 1, logprobs None, logprob_token_ids Some([89, 78]), cache_salt Some(\"salt\"), priority 3",
         ]
     "#]].assert_debug_eq(&engine_requests);
     expect_test::expect![[r#"
@@ -1657,6 +1657,41 @@ async fn generative_scoring_reads_label_logprobs_with_plain_sampling_params() {
           }
         }"#]]
     .assert_eq(&serde_json::to_string_pretty(&json).unwrap());
+}
+
+/// Like Python, labels are read by ID without `logprobs`, so a request may
+/// have more labels than `--max-logprobs` (20 by default).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generative_scoring_reads_more_labels_than_max_logprobs() {
+    let requests = Arc::default();
+    let logprobs: Vec<f32> = (0..21).map(|i| -0.1 * i as f32).collect();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::new()),
+        |state| state,
+        generative_scoring_script(vec![logprobs.clone()], Arc::clone(&requests)),
+    )
+    .await;
+    let (status, json) = post_json(
+        &mut build_router(state),
+        "/generative_scoring",
+        json!({
+            "query": "q",
+            "items": ["a"],
+            "label_token_ids": (32..53).collect::<Vec<u32>>(),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+    let expected = 1.0 / logprobs.iter().map(|&logprob| f64::from(logprob).exp()).sum::<f64>();
+    let score = json["data"][0]["score"].as_f64().expect("score");
+    assert!((score - expected).abs() < 1e-6, "{score} != {expected}");
+    let requests = requests.lock().unwrap();
+    let params = requests[0].sampling_params.as_ref().unwrap();
+    assert_eq!(params.logprobs, None);
+    assert_eq!(params.logprob_token_ids.as_ref().map(Vec::len), Some(21));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1729,8 +1764,6 @@ async fn generative_scoring_rejects_invalid_requests_before_submission() {
         json!({"model": "missing"}),
         json!({"label_token_ids": []}),
         json!({"items": []}),
-        // More labels than `max_logprobs`.
-        json!({"label_token_ids": (0..21).collect::<Vec<u32>>()}),
         json!({"cache_salt": "a/b"}),
     ] {
         let mut body = json!({"query": "q", "items": ["a"], "label_token_ids": [1]});
@@ -1743,7 +1776,6 @@ async fn generative_scoring_rejects_invalid_requests_before_submission() {
             "{\"model\":\"missing\"} -> 404 Not Found: \"The model `missing` does not exist. Valid aliases: Qwen/Qwen1.5-0.5B-Chat.\"",
             "{\"label_token_ids\":[]} -> 400 Bad Request: \"label_token_ids must contain at least one token ID.\"",
             "{\"items\":[]} -> 400 Bad Request: \"items must contain at least one item.\"",
-            "{\"label_token_ids\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]} -> 400 Bad Request: \"requested logprobs of 21, which is greater than max allowed: 20\"",
             "{\"cache_salt\":\"a/b\"} -> 400 Bad Request: \"Parameter 'cache_salt' must be a non-empty string of at most 128 characters and must not contain '@', '/', '\\\\', or NUL.\"",
         ]
     "#]].assert_debug_eq(&errors);
@@ -11534,10 +11566,10 @@ async fn chat_logprob_bytes_are_raw_token_bytes_with_real_qwen3_tokenizer() {
     );
     expect_test::expect![[r#"
         as_token_ids=false stream=false
-        "" [225,158], "" [225,158], "ធ" [225,158,146], "" [146,225,158]
-        "ធ" [146], "ធ" [146], "" [225,158], "ធ" [146,225,158]
-        "" [239,191,189], "" [239,191,189], "Hi" [72,105], "!" [33]
-        "�Hi" [72,105], "�Hi" [72,105], "<|im_end|>" [60,124,105,109,95,101,110,100,124,62], "� world" [32,119,111,114,108,100]
+        "" [225,158], "" [225,158], "ធ" [225,158,146], "�" [146,225,158]
+        "ធ" [146], "ធ" [146], "�" [225,158], "ធ" [146,225,158]
+        "�" [239,191,189], "�" [239,191,189], "Hi" [72,105], "!" [33]
+        "Hi" [72,105], "Hi" [72,105], "<|im_end|>" [60,124,105,109,95,101,110,100,124,62], " world" [32,119,111,114,108,100]
         as_token_ids=true stream=false
         "token_id:20879" [225,158], "token_id:20879" [225,158], "token_id:149314" [225,158,146], "token_id:72496" [146,225,158]
         "token_id:240" [146], "token_id:240" [146], "token_id:20879" [225,158], "token_id:72496" [146,225,158]
