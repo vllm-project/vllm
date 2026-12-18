@@ -25,8 +25,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
 from vllm.model_executor.layers.attention.attention import get_attention_context
@@ -389,7 +390,10 @@ class ErgoAttentionKernels:
 
 def decode_only(layer_name: str) -> bool:
     """Whether this step has no prefill or extend rows (they need the step's
-    new K/V passed to the attention layer)."""
+    new K/V passed to the attention layer). A piecewise CUDA graph replays the
+    answer for steps of any composition, so it gets False."""
+    if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+        return False
     attn_metadata = get_attention_context(layer_name)[0]
     return attn_metadata is not None and (
         attn_metadata.num_prefills == 0 and attn_metadata.num_extends == 0
