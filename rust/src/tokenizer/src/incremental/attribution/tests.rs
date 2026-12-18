@@ -398,8 +398,8 @@ fn check_attribution(case: &AttributionCase<'_>, decoder: &mut dyn IncrementalDe
     }
 
     // Positions count the pushed tokens across chunks.
-    let mut expected_chunks = case.expected_chunks;
-    let mut expected_full = case.expected_full;
+    let mut expected_chunks = case.expected_chunks.clone();
+    let mut expected_full = case.expected_full.clone();
     for attributions in [
         expected_chunks
             .iter_mut()
