@@ -103,3 +103,38 @@ def test_static_fp8_quant_saturates_per_tensor(dtype: torch.dtype) -> None:
 
     fp8_max = torch.finfo(FP8_DTYPE).max
     assert out.float().tolist() == [[fp8_max, -fp8_max, 1.0, 0.0]]
+
+
+@pytest.mark.parametrize("width", [4, 16])
+@torch.inference_mode()
+def test_static_fp8_quant_subnormal_and_zero_scale(width: int) -> None:
+    """Exercise scalar and vector CPU paths with zero, overflowing, and finite
+    reciprocals."""
+    scale = torch.tensor(
+        [[0.0, 2.0**-149, 2.0**-128, 2.0**-127, 0.5]], dtype=torch.float32
+    )
+    values = scale.new_tensor([[0.0, 1.0, -1.0, 2.0]]).repeat(1, width // 4)
+    x = (scale.T * values).reshape(1, -1)
+    x[:, :width].zero_()
+    expected = torch.cat(
+        [torch.zeros_like(values), values.repeat(1, scale.numel() - 1)], dim=1
+    )
+    out = torch.empty_like(x, dtype=FP8_DTYPE)
+    torch.ops._C.static_scaled_fp8_quant(out, x, scale, (1, width))
+    assert torch.equal(out.float(), expected)
+    assert torch.count_nonzero(out[:, :width].view(torch.uint8)) == 0
+
+    # Also cover per-tensor (scale_stride_j == 0) zero and subnormal scales.
+    zeros = torch.zeros(1, width, dtype=torch.float32)
+    zero_out = torch.empty_like(zeros, dtype=FP8_DTYPE)
+    torch.ops._C.static_scaled_fp8_quant(
+        zero_out, zeros, torch.tensor([0.0], dtype=torch.float32), None
+    )
+    assert torch.count_nonzero(zero_out.view(torch.uint8)) == 0
+
+    tiny_scale = torch.tensor([2.0**-149], dtype=torch.float32)
+    tiny_out = torch.empty_like(values, dtype=FP8_DTYPE)
+    torch.ops._C.static_scaled_fp8_quant(
+        tiny_out, values * tiny_scale, tiny_scale, None
+    )
+    assert torch.equal(tiny_out.float(), values)
