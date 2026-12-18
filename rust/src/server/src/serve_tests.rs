@@ -25,8 +25,8 @@ use vllm_metrics::METRICS;
 use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
 
 use crate::config::{
-    AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, EngineCoreConfig,
-    HttpListenerMode, ServerConfig,
+    AccessLogConfig, AnthropicDisabledThinkingEffort, ApiServerOptions, CoordinatorMode,
+    CorsConfig, EngineCoreConfig, HttpListenerMode, ServerConfig,
 };
 use crate::{LlmSource, Server, connect_engine_core};
 
@@ -144,6 +144,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         reasoning_effort_map: HashMap::new(),
         trust_request_chat_template: false,
         exclude_tools_when_tool_choice_none: false,
+        anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort::Auto,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
         media_access: Default::default(),

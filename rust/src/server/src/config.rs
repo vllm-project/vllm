@@ -127,7 +127,6 @@ pub struct ApiServerOptions {
     /// accepts no other level there.
     #[educe(Default(expression = Some(LogLevel::Debug)))]
     pub request_body_log_level: Option<LogLevel>,
-    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
 }
 
 #[derive(
@@ -447,6 +446,7 @@ pub struct ServerConfig {
     /// Whether request-level tools are left out of the prompt when
     /// `tool_choice` is `none`.
     pub exclude_tools_when_tool_choice_none: bool,
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
     /// Maximum number of input items allowed per prompt for each modality.
     /// Unspecified modalities default to the model's default, else 999 items.
     pub limit_mm_per_prompt: MmLimitPerPrompt,

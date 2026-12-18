@@ -438,6 +438,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
+                        anthropic_disabled_thinking_effort: Auto,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
                         mm_processor_cache_gb: 4.0,
@@ -471,7 +472,6 @@ fn serve_args_forward_python_flags_with_separator() {
                         enable_per_request_metrics: false,
                         enable_force_include_usage: false,
                         enable_request_id_headers: false,
-                        anthropic_disabled_thinking_effort: Auto,
                         log_error_stack: None,
                         enable_scale_out: None,
                         tokens_only: false,
@@ -4471,6 +4471,7 @@ fn serve_args_accept_handshake_aliases() {
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
+                        anthropic_disabled_thinking_effort: Auto,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
                         mm_processor_cache_gb: 4.0,
@@ -4504,7 +4505,6 @@ fn serve_args_accept_handshake_aliases() {
                         enable_per_request_metrics: false,
                         enable_force_include_usage: false,
                         enable_request_id_headers: false,
-                        anthropic_disabled_thinking_effort: Auto,
                         log_error_stack: None,
                         enable_scale_out: None,
                         tokens_only: false,
@@ -4873,6 +4873,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
                 exclude_tools_when_tool_choice_none: false,
+                anthropic_disabled_thinking_effort: Auto,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
                 media_access: MediaAccess {
@@ -4907,7 +4908,6 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     request_body_log_level: Some(
                         Debug,
                     ),
-                    anthropic_disabled_thinking_effort: Auto,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -5041,6 +5041,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
                 exclude_tools_when_tool_choice_none: false,
+                anthropic_disabled_thinking_effort: Auto,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
                 media_access: MediaAccess {
@@ -5075,7 +5076,6 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     request_body_log_level: Some(
                         Debug,
                     ),
-                    anthropic_disabled_thinking_effort: Auto,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -5315,6 +5315,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
                 exclude_tools_when_tool_choice_none: false,
+                anthropic_disabled_thinking_effort: Auto,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
                 media_access: MediaAccess {
@@ -5349,7 +5350,6 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     request_body_log_level: Some(
                         Debug,
                     ),
-                    anthropic_disabled_thinking_effort: Auto,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {

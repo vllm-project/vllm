@@ -254,7 +254,7 @@ async fn build_state(
 
     let anthropic_disabled_thinking_effort = resolve_disabled_thinking_effort(
         chat.request_processor(),
-        config.api_server_options.anthropic_disabled_thinking_effort,
+        config.anthropic_disabled_thinking_effort,
     )
     .await;
 

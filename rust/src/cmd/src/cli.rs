@@ -567,6 +567,14 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub exclude_tools_when_tool_choice_none: bool,
 
+    #[arg(
+        long,
+        default_value_t,
+        help = "`reasoning_effort` for Anthropic requests with `thinking` disabled or between_tools"
+    )]
+    #[serde(default)]
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
+
     /// The maximum number of input items allowed per prompt for each
     /// modality, as a JSON object (e.g. `{"image": 16, "video": 2}`).
     ///
@@ -728,14 +736,6 @@ pub struct SharedRuntimeArgs {
     )]
     #[serde(default)]
     pub enable_request_id_headers: bool,
-
-    #[arg(
-        long,
-        default_value_t,
-        help = "`reasoning_effort` for Anthropic requests with `thinking` disabled or between_tools"
-    )]
-    #[serde(default)]
-    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
 
     /// If set to True, log the stack trace of error responses. Defaults to
     /// `VLLM_SERVER_DEV_MODE`.
@@ -1224,6 +1224,7 @@ impl SharedRuntimeArgs {
             reasoning_effort_map: self.reasoning_effort_map.clone().unwrap_or_default(),
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
+            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
@@ -1308,7 +1309,6 @@ impl SharedRuntimeArgs {
             max_completion_prompts: self
                 .max_completion_prompts
                 .unwrap_or(DEFAULT_MAX_COMPLETION_PROMPTS),
-            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort,
             request_body_log_level: match self.request_body_log_level.as_deref() {
                 None => Some(LogLevel::Debug),
                 // Like Python, a name that is no logging level logs no bodies.

@@ -20,9 +20,10 @@ use tracing_subscriber::EnvFilter;
 use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_server::{
-    AccessLogConfig, ApiServerOptions, ChatTemplateContentFormatOption, CoordinatorMode,
-    CorsConfig, EngineCoreConfig, HttpListenerMode, LlmSource, ModelRegistry, ParserSelection,
-    RendererSelection, Server, ServerConfig,
+    AccessLogConfig, AnthropicDisabledThinkingEffort, ApiServerOptions,
+    ChatTemplateContentFormatOption, CoordinatorMode, CorsConfig, EngineCoreConfig,
+    HttpListenerMode, LlmSource, ModelRegistry, ParserSelection, RendererSelection, Server,
+    ServerConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -80,6 +81,7 @@ async fn main() -> Result<()> {
         reasoning_effort_map: HashMap::new(),
         trust_request_chat_template: false,
         exclude_tools_when_tool_choice_none: false,
+        anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort::Auto,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
         media_access: Default::default(),
