@@ -33,6 +33,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler as V1Scheduler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
+    select_store_candidates,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_compute import (  # noqa: E501
+    OnComputeStoreHandler,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker as V1Worker,
 )
@@ -51,6 +57,7 @@ from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     JobResult,
     TransferJob,
 )
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import GPULoadStoreSpec, StoreTrigger
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
@@ -61,7 +68,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from vllm.config import VllmConfig
-    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
@@ -90,18 +96,30 @@ def _create_spec(vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"):
 
 
 class _HoldingScheduler(V1Scheduler):
-    """Reports the requests it stops tracking."""
-
-    def __init__(self, *args: Any, **kwargs: Any):
-        super().__init__(*args, **kwargs)
-        self.removed_req_ids: set[ReqId] = set()
-
-    def is_tracked(self, req_id: ReqId) -> bool:
-        return req_id in self._req_status
-
-    def _remove_request(self, req_id: ReqId) -> None:
-        super()._remove_request(req_id)
-        self.removed_req_ids.add(req_id)
+    def must_hold(self, req_id: ReqId) -> bool:
+        """Whether stores still to be made read this finished request's blocks:
+        its first step after finishing offers the rest of its KV, and a drain
+        the tier declined is offered again. Stores already made pin their own
+        blocks."""
+        req_status = self._req_status.get(req_id)
+        if req_status is None:
+            return False
+        handler = self._store_handlers[StoreTrigger.ON_COMPUTE]
+        assert isinstance(handler, OnComputeStoreHandler)
+        if req_id in handler.draining_req_ids():
+            return True
+        if req_status.finished_signaled:
+            return False
+        if req_status.finished_boundary_state_offloads:
+            return True
+        # A finished request's candidates do not depend on the step.
+        candidates = select_store_candidates(
+            self.config,
+            SchedulerOutput.make_empty(),
+            req_status,
+            handler._next_idxs(req_status),
+        )
+        return bool(candidates.keys)
 
 
 # Loaded by name from the V2 connector registry.
@@ -137,15 +155,13 @@ class OffloadingConnectorScheduler(  # unref: ignore[unused-class]
         self, request: "Request", block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
         _, params = super().request_finished_all_groups(request, block_ids)
-        # Its last stores are made on the next step, from these blocks.
-        hold = self._v1.is_tracked(request.request_id)
+        hold = self._v1.must_hold(request.request_id)
         if hold:
             self._held.add(request.request_id)
         return hold, params
 
     def take_released_requests(self) -> set[str]:
-        removed, self._v1.removed_req_ids = self._v1.removed_req_ids, set()
-        released = removed & self._held
+        released = {r for r in self._held if not self._v1.must_hold(r)}
         self._held -= released
         return released
 

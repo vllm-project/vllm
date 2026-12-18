@@ -17,6 +17,7 @@ messages and the completed step number.
 import contextlib
 import os
 import queue
+import select
 import threading
 from collections import deque
 from collections.abc import Sequence
@@ -48,7 +49,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # How often the connector thread polls a connector with outstanding work.
-_POLL_INTERVAL_MS = 1
+_POLL_INTERVAL_S = 0.0002
 
 
 class KVConnectorWorkerRuntime:
@@ -162,7 +163,11 @@ class KVConnectorWorkerRuntime:
         poller.register(self._wake_r, zmq.POLLIN)
         try:
             while not self._stopping:
-                poller.poll(_POLL_INTERVAL_MS if self.connector.has_pending() else None)
+                if not self.connector.has_pending():
+                    poller.poll()
+                elif not poller.poll(0):
+                    # ZMQ polls in milliseconds; wait on the wake pipe instead.
+                    select.select([self._wake_r], [], [], _POLL_INTERVAL_S)
                 with contextlib.suppress(BlockingIOError):
                     while os.read(self._wake_r, 4096):
                         pass
