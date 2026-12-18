@@ -141,7 +141,7 @@ Use combined mode on a supported sparse MLA model when you need faster long-prom
     - Always pass `--dcp-comm-backend ag_rs`. GLM-5.2 defaults to `a2a`, which startup rejects in combined PCP + DCP mode.
     - Always set `--kv-cache-dtype` explicitly for your backend (`fp8_ds_mla` for CUDA `FLASHMLA_SPARSE`, `fp8` for ROCm `ROCM_AITER_MLA_SPARSE`). Automatic dtype selection can pick an incompatible FP8 layout on newer NVIDIA GPUs.
 
-### Parallelism Groups
+### Parallelism groups
 
 Append a group name to a parallelism flag to change how specific layers split work on the existing ranks. For example, `-tp 4 -dcp.indexer 4` shards the indexer's KV cache across four ranks while keeping the main KV cache replicated.
 
@@ -182,8 +182,6 @@ The previous settings emit deprecation warnings and are scheduled for removal in
 | `sparse_mla_shard_q_mode=fuse_sp` | `-pcp.q_proj 4` |
 | `sparse_mla_shard_q_min_tokens` | `--attention-config.sparse_mla_attention_pcp_min_tokens` |
 | `sparse_mla_shard_q_min_avg_context` | `--attention-config.sparse_mla_attention_pcp_min_avg_context` |
-
-## Technical Discussions
 
 ## CLI options
 

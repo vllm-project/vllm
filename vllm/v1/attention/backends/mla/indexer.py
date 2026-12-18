@@ -1622,7 +1622,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 chunk_block_table = gathered_context.block_table
                 chunk_dcp_world_size = 1
             req_idx = shard_rows = None
-            if current_platform.is_rocm() and common_attn_metadata.pcp_partitioned and self.dcp_world_size > 1:
+            if (
+                current_platform.is_rocm()
+                and common_attn_metadata.pcp_partitioned
+                and self.dcp_world_size > 1
+            ):
                 req_idx, shard_rows = pcp_shard_rows(
                     common_attn_metadata,
                     self.dcp_world_size,

@@ -1445,7 +1445,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Sequence lengths and row boundaries of the DCP partials."""
         prefill_batch = metadata.prefill_batch
-        if self.impl.is_sparse and prefill_batch is None and not self.use_pcp:
+        if (
+            self.impl.is_sparse
+            and prefill_batch is None
+            and not metadata.pcp_partitioned
+        ):
             # Only the sparse backend knows whether this rank owns any
             # selected keys. It returns (0, -inf) for empty rows.
             return None, None

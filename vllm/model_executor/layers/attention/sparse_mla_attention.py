@@ -315,6 +315,7 @@ def prefill_batch_metadata(
         max_seq_len=cam.max_seq_len,
         block_table_tensor=block_table[reqs],
         slot_mapping=cam.slot_mapping,
+        pcp_partitioned=cam.pcp_partitioned,
         dcp_local_seq_lens=prefill_slice(cam.dcp_local_seq_lens),
         request_seq_lens_cpu=prefill_slice(cam.request_seq_lens_cpu),
         positions=None if cam.positions is None else cam.positions[num_decode_tokens:],
@@ -544,7 +545,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         if batch is not None:
             local = batch.common_attn_metadata
             num_decodes, num_decode_tokens = batch.num_decodes, batch.num_decode_tokens
-        elif self.use_pcp and self.plan_context is not None:
+        elif cam.pcp_partitioned and self.plan_context is not None:
             num_decodes, num_prefills, num_decode_tokens, _ = self._split(cam)
             if num_prefills:
                 local = cam
@@ -712,7 +713,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         return split_decodes_and_prefills(
             common_attn_metadata,
             decode_threshold=self.reorder_batch_threshold or 1,
-            treat_short_extends_as_decodes=not (self.use_pcp or rank_local),
+            treat_short_extends_as_decodes=not (
+                common_attn_metadata.pcp_partitioned or rank_local
+            ),
             require_uniform=self.require_uniform_decodes,
         )
 
