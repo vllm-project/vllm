@@ -676,6 +676,36 @@ def test_logprobs_mode(logprobs_mode: LogprobsMode):
         cleanup_dist_env_and_memory()
 
 
+def test_processed_logits_topk_ties_prefer_lower_token_ids(vllm_runner):
+    token_ids = [100, 200, 300]
+    with vllm_runner(
+        "vllm/tiny-random-LlamaForCausalLM",
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        max_num_seqs=1,
+        max_model_len=32,
+        gpu_memory_utilization=0.1,
+        logprobs_mode="processed_logits",
+    ) as runner:
+
+        def scores(params: SamplingParams) -> list[float]:
+            output = runner.llm.generate("Hello", params, use_tqdm=False)[0].outputs[0]
+            assert output.logprobs is not None
+            return [output.logprobs[0][i].logprob for i in token_ids]
+
+        params = SamplingParams(
+            max_tokens=1,
+            seed=0,
+            allowed_token_ids=token_ids,
+            logprob_token_ids=token_ids,
+        )
+        # Cancel each token's model logit to produce an exact three-way tie.
+        params.logit_bias = {i: -score for i, score in zip(token_ids, scores(params))}
+        assert scores(params) == [0.0, 0.0, 0.0]
+        params.top_k = 2
+        assert scores(params) == [0.0, 0.0, -math.inf]
+
+
 def test_prompt_logprobs_mode():
     """prompt_logprobs must respect logprobs_mode: *_logits and *_logprobs
     must return different values. Prompt tokens skip sampling processors,
