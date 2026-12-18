@@ -361,8 +361,8 @@ def _make_qsa_hybrid_cache_config():
     )
 
 
-@pytest.mark.parametrize("enable_checkpoint_cache", [True, False])
-def test_scheduler_projects_nonprefix_groups_and_mamba_ids(enable_checkpoint_cache):
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
+def test_scheduler_projects_nonprefix_groups_and_mamba_ids(enable_snapshot_cache):
     vllm_config = SimpleNamespace(
         num_hash_lookahead_tokens=0,
         speculative_config=None,
@@ -371,7 +371,7 @@ def test_scheduler_projects_nonprefix_groups_and_mamba_ids(enable_checkpoint_cac
         ),
         kv_events_config=None,
         cache_config=CacheConfig(
-            block_size=800, enable_checkpoint_cache=enable_checkpoint_cache
+            block_size=800, enable_snapshot_cache=enable_snapshot_cache
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
     )

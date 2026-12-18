@@ -40,7 +40,7 @@ def extend_full_context_hit(
 ) -> int:
     """Extend the known prefix at `start` through matching full-context blocks.
 
-    A connector needs every block in the extension. When placing a checkpoint
+    A connector needs every block in the extension. When placing a snapshot
     at a shared prefix, we only need its length, so we can probe at the hit
     alignment and skip the intervening blocks.
     """
@@ -81,7 +81,7 @@ def extend_full_context_hit(
         for gid in group_ids:
             blocks = blocks_by_group[gid]
             if start % size and hit > start:
-                # The extension replaces the checkpoint's partial block.
+                # The extension replaces the snapshot's partial block.
                 del blocks[start // size]
             del blocks[cdiv(hit, size) :]
     return hit
@@ -100,8 +100,8 @@ def lookup_cached_blocks(
 ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
     """Look up the longest common prefix by block hash for external KV stores.
 
-    The GPU cache uses CheckpointCache for prefix lookup when enabled and
-    falls back to this function for configurations without checkpoint indexing.
+    The GPU cache uses SnapshotCache for prefix lookup when enabled and
+    falls back to this function for configurations without snapshot indexing.
 
     Full attention gives an upper bound in one forward scan. A shorter
     hit can reuse the same attention blocks, but it may require a different
@@ -110,7 +110,7 @@ def lookup_cached_blocks(
     Returns:
         Blocks by group, the common hit length and the number of additional
         shared tokens. Sparse retention can use the latter to place a
-        checkpoint where two prompts diverge.
+        snapshot where two prompts diverge.
 
     """
     if not pools:
@@ -189,7 +189,7 @@ def extend_group_hit(
     num_request_tokens: int,
     blocks_by_group: list[list[KVCacheBlock]],
 ) -> int:
-    """Extend one group's hit beyond the blocks supplied by a checkpoint."""
+    """Extend one group's hit beyond the blocks supplied by a snapshot."""
     config, size, group_ids = group
     if issubclass(config.manager_cls, FullAttentionManager):
         return extend_full_context_hit(

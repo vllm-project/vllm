@@ -165,7 +165,7 @@ def make_events_scheduler(
     kv_cache_config: KVCacheConfig | None = None,
     enable_events: bool = True,
     num_lookahead: int = 0,
-    enable_checkpoint_cache: bool = True,
+    enable_snapshot_cache: bool = True,
 ) -> SchedulerFixture:
     """Build a SimpleCPUOffloadScheduler with kv cache events enabled."""
     if kv_cache_config is None:
@@ -173,7 +173,7 @@ def make_events_scheduler(
     vllm_config = (
         _make_lookahead_config(num_lookahead) if num_lookahead else _make_vllm_config()
     )
-    vllm_config.cache_config.enable_checkpoint_cache = enable_checkpoint_cache
+    vllm_config.cache_config.enable_snapshot_cache = enable_snapshot_cache
     if enable_events:
         vllm_config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
     vllm_config.parallel_config.decode_context_parallel_size = dcp_world_size
@@ -624,8 +624,8 @@ def test_cp_world_size_scales_block_size() -> None:
 # ---------------------------------------------------------------------------
 # Mamba block_size NOT scaled by cp_world_size
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("enable_checkpoint_cache", [True, False])
-def test_mamba_block_size_not_scaled(enable_checkpoint_cache: bool) -> None:
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
+def test_mamba_block_size_not_scaled(enable_snapshot_cache: bool) -> None:
     """Mamba group: block_size = spec.block_size (no cp scaling).
 
     With cp_world_size=2, scheduler_block_size=hash_block_size=32. The
@@ -642,7 +642,7 @@ def test_mamba_block_size_not_scaled(enable_checkpoint_cache: bool) -> None:
         num_gpu_blocks=16,
         kv_cache_config=kv_cfg,
         dcp_world_size=2,
-        enable_checkpoint_cache=enable_checkpoint_cache,
+        enable_snapshot_cache=enable_snapshot_cache,
         num_groups=2,
     )
     sched = fix.scheduler

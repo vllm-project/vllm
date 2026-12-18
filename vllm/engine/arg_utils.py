@@ -582,7 +582,7 @@ class EngineArgs:
     )
     block_size: int | None = None
     enable_prefix_caching: bool | None = None
-    enable_checkpoint_cache: bool = CacheConfig.enable_checkpoint_cache
+    enable_snapshot_cache: bool = CacheConfig.enable_snapshot_cache
     prefix_caching_hash_algo: PrefixCachingHashAlgo = (
         CacheConfig.prefix_caching_hash_algo
     )
@@ -1465,7 +1465,7 @@ class EngineArgs:
             },
         )
         cache_group.add_argument(
-            "--enable-checkpoint-cache", **cache_kwargs["enable_checkpoint_cache"]
+            "--enable-snapshot-cache", **cache_kwargs["enable_snapshot_cache"]
         )
         cache_group.add_argument(
             "--prefix-caching-hash-algo", **cache_kwargs["prefix_caching_hash_algo"]
@@ -2450,7 +2450,7 @@ class EngineArgs:
             num_gpu_blocks_override=self.num_gpu_blocks_override,
             sliding_window=sliding_window,
             enable_prefix_caching=self.enable_prefix_caching,
-            enable_checkpoint_cache=self.enable_checkpoint_cache,
+            enable_snapshot_cache=self.enable_snapshot_cache,
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,

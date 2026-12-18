@@ -208,7 +208,7 @@ class SimpleCPUOffloadScheduler:
 
         num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.cpu_coordinator: KVCacheCoordinator = get_kv_cache_coordinator(
-            enable_checkpoint_cache=vllm_config.cache_config.enable_checkpoint_cache,
+            enable_snapshot_cache=vllm_config.cache_config.enable_snapshot_cache,
             kv_cache_config=self.cpu_kv_cache_config,
             max_model_len=vllm_config.model_config.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
@@ -605,13 +605,13 @@ class SimpleCPUOffloadScheduler:
     ]:
         """Prepare store specs for the store event."""
         if self._lazy_mode:
-            if not self.vllm_config.cache_config.enable_checkpoint_cache:
-                return self._prepare_legacy_lazy_store_specs()
-            return self._prepare_lazy_store_specs(scheduler_output)
+            if self.vllm_config.cache_config.enable_snapshot_cache:
+                return self._prepare_snapshot_lazy_store_specs(scheduler_output)
+            return self._prepare_lazy_store_specs()
         else:
             return self._prepare_eager_store_specs(scheduler_output)
 
-    def _prepare_lazy_store_specs(
+    def _prepare_snapshot_lazy_store_specs(
         self, scheduler_output: SchedulerOutput
     ) -> tuple[
         list[int],
@@ -622,8 +622,8 @@ class SimpleCPUOffloadScheduler:
         """Offload cached GPU blocks near eviction up to available CPU capacity.
 
         Empty GPU blocks and blocks already copied to CPU count toward the
-        target. The scan is best effort because evicting one checkpoint can
-        change which blocks the next checkpoint will release.
+        target. The scan is best effort because evicting one snapshot can
+        change which blocks the next snapshot will release.
         """
         gpu_pool = self._gpu_block_pool
         if gpu_pool is None or self._target_free <= 0:
@@ -640,16 +640,14 @@ class SimpleCPUOffloadScheduler:
 
         num_gpu_free = gpu_pool.get_num_free_blocks()
         target = self._target_free
-        # A checkpoint can release a whole attention prefix. Only look ahead
+        # A snapshot can release a whole attention prefix. Only look ahead
         # by another prefix while the CPU cache has space without eviction.
         if (
             scheduler_output.scheduled_new_reqs
             or scheduler_output.finished_req_ids
             or self._reqs_to_load
         ):
-            prefix_blocks = cdiv(
-                gpu_pool.checkpoint_cache.max_tokens, self.fa_block_size
-            )
+            prefix_blocks = cdiv(gpu_pool.max_snapshot_tokens, self.fa_block_size)
             spare = cpu_pool.get_num_uncached_free_blocks(prefix_blocks)
             target = max(target, prefix_blocks + spare)
         elif self._num_free_at_last_scan == num_gpu_free and not any(
@@ -688,7 +686,7 @@ class SimpleCPUOffloadScheduler:
 
         return gpu_ids, cpu_ids, [], None
 
-    def _prepare_legacy_lazy_store_specs(
+    def _prepare_lazy_store_specs(
         self,
     ) -> tuple[
         list[int],

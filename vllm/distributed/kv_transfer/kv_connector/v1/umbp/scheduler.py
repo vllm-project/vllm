@@ -296,7 +296,7 @@ class UMBPStoreConnectorScheduler:
         )
         self._lookup_coordinator = (
             get_kv_cache_coordinator(
-                enable_checkpoint_cache=vllm_config.cache_config.enable_checkpoint_cache,
+                enable_snapshot_cache=vllm_config.cache_config.enable_snapshot_cache,
                 kv_cache_config=lookup_config,
                 max_model_len=max_model_len,
                 max_in_flight_tokens=vllm_config.max_in_flight_tokens,
@@ -319,6 +319,9 @@ class UMBPStoreConnectorScheduler:
         )
         self._local_cache_lookup: Callable[[int, bytes], bool] | None = None
         if self._lookup_coordinator is not None:
+            self._lookup_pool.use_legacy_cache = (
+                not vllm_config.cache_config.enable_snapshot_cache
+            )
             self._lookup_coordinator.block_pool = self._lookup_pool
             for manager in self._lookup_coordinator.single_type_managers:
                 manager.block_pool = self._lookup_pool
@@ -910,7 +913,9 @@ class UMBPStoreConnectorScheduler:
         lazy_plans: list[BlockTransferPlan] = []
         lazy_window: tuple[int, ...] = ()
         if self.lazy_offload:
-            # Skip steps that cannot change the eviction order.
+            # Requests finishing (request_finished), admitted or preempted, or
+            # growing into new blocks are what move the eviction end of the
+            # queue. Steps without them skip the scan.
             if (
                 scheduler_output.scheduled_new_reqs
                 or scheduler_output.preempted_req_ids

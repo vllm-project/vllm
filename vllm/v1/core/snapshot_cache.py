@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from itertools import chain, islice
+from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_utils import (
@@ -17,17 +18,20 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
 )
 
+if TYPE_CHECKING:
+    from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
 
-class CheckpointEvictionPolicy(Enum):
+
+class SnapshotEvictionPolicy(Enum):
     """Evict early candidates in FIFO order, then use LRU. A hit restores LRU."""
 
     TAIL_FIRST = auto()  # Oldest leaf, then its parent.
-    PREFER_RECENT_PROMPTS = auto()  # Decode checkpoints and older prompts first.
-    PREFER_LAST = auto()  # Superseded decode checkpoints and older prompts first.
+    PREFER_RECENT_PROMPTS = auto()  # Decode snapshots and older prompts first.
+    PREFER_LAST = auto()  # Superseded decode snapshots and older prompts first.
 
 
 @dataclass(slots=True)
-class CheckpointNode:
+class SnapshotNode:
     parent: BlockHash | None
     num_tokens: int
     # Each group needs blocks from first_block onwards. Only the suffix
@@ -44,18 +48,20 @@ class CheckpointNode:
         num_full_blocks = self.num_tokens // size
         if first_block >= num_full_blocks:
             return 0, 0
-        # The checkpoint stores only a suffix, including any partial tail.
+        # The snapshot stores only a suffix, including any partial tail.
         block_offset = cdiv(self.num_tokens, size) - len(self.blocks[gid])
         return max(0, first_block - block_offset), num_full_blocks - block_offset
 
 
-class CheckpointCache:
+class SnapshotCache:
     """Index resumable prefixes and evict their blocks together."""
+
+    block_pool: SnapshotBlockPool
 
     def __init__(self, hash_block_size: int) -> None:
         self.hash_block_size = hash_block_size
-        self.eviction_policy = CheckpointEvictionPolicy.TAIL_FIRST
-        self.nodes: dict[BlockHash, CheckpointNode] = {}
+        self.eviction_policy = SnapshotEvictionPolicy.TAIL_FIRST
+        self.nodes: dict[BlockHash, SnapshotNode] = {}
         # Only required groups have a fixed range. Optional blocks follow
         # their owner through eviction and are looked up by hash.
         self.block_sizes: dict[int, int] = {}
@@ -63,7 +69,7 @@ class CheckpointCache:
         self._evict_first: OrderedDict[BlockHash, None] = OrderedDict()
         self.lru: OrderedDict[BlockHash, None] = OrderedDict()
 
-    def find_checkpoint(
+    def find_snapshot(
         self,
         block_hashes: Sequence[BlockHash],
         max_length: int,
@@ -81,9 +87,9 @@ class CheckpointCache:
                 return key
         return None
 
-    def get_checkpoint_blocks(
+    def get_snapshot_blocks(
         self,
-        node: CheckpointNode | None,
+        node: SnapshotNode | None,
         blocks_by_group: list[list[KVCacheBlock]],
         null_block: KVCacheBlock,
     ) -> int:
@@ -107,7 +113,7 @@ class CheckpointCache:
 
     def finish_request(self, key: BlockHash) -> None:
         """Keep the two most recent consecutive prompts in LRU order."""
-        if self.eviction_policy is CheckpointEvictionPolicy.TAIL_FIRST:
+        if self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST:
             return
         node = self.nodes.get(key)
         if node is None or node.completed_prompt:
@@ -115,7 +121,7 @@ class CheckpointCache:
         node.completed_prompt = True
 
         # For consecutive prompts A → B → C, evict A first. Intermediate
-        # prefill chunks and decode checkpoints break the chain.
+        # prefill chunks and decode snapshots break the chain.
         for _ in range(2):
             if node.parent is None:
                 return
@@ -133,7 +139,7 @@ class CheckpointCache:
     def evict(self, num_blocks: int) -> list[KVCacheBlock]:
         """Evict in queue order until at least num_blocks are available."""
         released: list[KVCacheBlock] = []
-        tail_first = self.eviction_policy is CheckpointEvictionPolicy.TAIL_FIRST
+        tail_first = self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST
         # A shared prefix gets one trip to the back of LRU per allocation.
         remaining = len(self._evict_first) + len(self.lru)
         while len(released) < num_blocks:
@@ -155,45 +161,23 @@ class CheckpointCache:
         return released
 
     def touch(self, key: BlockHash) -> None:
-        """Refresh only the matched checkpoint."""
+        """Refresh only the matched snapshot."""
         if key in self.lru:
             self.lru.move_to_end(key)
         elif key in self._evict_first:
             self.lru[key] = self._evict_first.pop(key)
 
-    @staticmethod
-    def _retain_blocks(blocks: Iterable[KVCacheBlock]) -> None:
-        """Retain blocks for a checkpoint without changing available capacity."""
-        for block in blocks:
-            # A block found by hash may already be on its pool's free queue.
-            if block.prev_free_block is not None:
-                pool = block.pool() if block.pool else None
-                assert pool is not None
-                pool.free_block_queue.remove(block)
-            block.cache_ref_cnt += 1
-
-    @staticmethod
-    def _release_blocks(blocks: Iterable[KVCacheBlock]) -> list[KVCacheBlock]:
-        """Drop checkpoint references and return blocks the pool can reclaim."""
-        released = []
-        for block in blocks:
-            block.cache_ref_cnt -= 1
-            # The pool already removed the hashes of copied or invalidated blocks.
-            if block.cache_ref_cnt or block.ref_cnt or block.block_hash is None:
-                continue
-            released.append(block)
-        return released
-
     def insert(
-        self, prefix_hash: BlockHash, node: CheckpointNode, num_prompt_tokens: int
+        self, prefix_hash: BlockHash, node: SnapshotNode, num_prompt_tokens: int
     ) -> None:
         self.nodes[prefix_hash] = node
         self.max_tokens = max(self.max_tokens, node.num_tokens)
-        self._retain_blocks(chain.from_iterable(node.blocks))
+        for block in chain.from_iterable(node.blocks):
+            self.block_pool.retain_for_snapshot(block)
 
         policy = self.eviction_policy
         decode = node.num_tokens > num_prompt_tokens
-        if decode and policy is CheckpointEvictionPolicy.PREFER_RECENT_PROMPTS:
+        if decode and policy is SnapshotEvictionPolicy.PREFER_RECENT_PROMPTS:
             self._evict_first[prefix_hash] = None
         else:
             self.lru[prefix_hash] = None
@@ -202,7 +186,7 @@ class CheckpointCache:
 
         parent = self.nodes[node.parent]
         parent.children.add(prefix_hash)
-        if policy is CheckpointEvictionPolicy.TAIL_FIRST:
+        if policy is SnapshotEvictionPolicy.TAIL_FIRST:
             self.lru.pop(node.parent, None)
         elif decode and parent.num_tokens <= num_prompt_tokens:
             self.touch(node.parent)
@@ -210,7 +194,7 @@ class CheckpointCache:
             self._deprioritize(node.parent)
 
     def add_draft_blocks(
-        self, node: CheckpointNode, gid: int, blocks: list[KVCacheBlock]
+        self, node: SnapshotNode, gid: int, blocks: list[KVCacheBlock]
     ) -> None:
         held = {b.block_hash for b in node.blocks[gid]}
         for block in blocks:
@@ -220,7 +204,7 @@ class CheckpointCache:
                 and block.block_hash not in held
             ):
                 node.blocks[gid].append(block)
-                self._retain_blocks([block])
+                self.block_pool.retain_for_snapshot(block)
 
     def move_tail(
         self,
@@ -228,7 +212,7 @@ class CheckpointCache:
         dst_block: KVCacheBlock,
         moved_hashes: list[BlockHashWithGroupId],
     ) -> None:
-        """Update checkpoints that reference a copied partial tail."""
+        """Update snapshots that reference a copied partial tail."""
         for key in moved_hashes:
             node = self.nodes.get(get_block_hash(key))
             if node is None:
@@ -236,14 +220,14 @@ class CheckpointCache:
             group_blocks = node.blocks[get_group_id(key)]
             if group_blocks and group_blocks[-1] is src_block:
                 group_blocks[-1] = dst_block
-                self._release_blocks([src_block])
-                self._retain_blocks([dst_block])
+                self.block_pool.release_from_snapshot(src_block)
+                self.block_pool.retain_for_snapshot(dst_block)
                 if not src_block.cache_ref_cnt:
                     break
         assert not src_block.cache_ref_cnt
 
     def _iter_released_blocks(
-        self, node: CheckpointNode, child: CheckpointNode | None
+        self, node: SnapshotNode, child: SnapshotNode | None
     ) -> Iterator[KVCacheBlock]:
         """Yield references the child does not inherit."""
         if child is None:
@@ -260,7 +244,7 @@ class CheckpointCache:
 
     def _iter_queued_blocks(self, limit: int) -> Iterator[KVCacheBlock]:
         # A parent and child can appear in either order.
-        tail_first = self.eviction_policy is CheckpointEvictionPolicy.TAIL_FIRST
+        tail_first = self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST
         pending_parents: set[BlockHash] = set()
         for key in islice(chain(self._evict_first, self.lru), limit):
             node = self.nodes[key]
@@ -287,11 +271,11 @@ class CheckpointCache:
                 yield from chain.from_iterable(node.blocks)
 
     def iter_best_effort_eviction_candidates(
-        self, max_checkpoints: int, max_blocks: int
+        self, max_snapshots: int, max_blocks: int
     ) -> Iterator[KVCacheBlock]:
         """Preview idle blocks for lazy offloading. Consume before mutation."""
         # Bound both the queue walk and the work on long prefixes.
-        blocks = self._iter_queued_blocks(max_checkpoints)
+        blocks = self._iter_queued_blocks(max_snapshots)
         seen: set[int] = set()
         for block in islice(blocks, max_blocks):
             if not block.ref_cnt and block.block_id not in seen:
@@ -304,38 +288,33 @@ class CheckpointCache:
         self.lru.clear()
         self._evict_first.clear()
 
-    def invalidate(
-        self, replacements: dict[int, KVCacheBlock | None]
-    ) -> list[KVCacheBlock]:
-        """Use surviving copies or drop checkpoints that need a discarded block."""
-        # Parents precede their children. Only the last missing complete block
-        # in each group matters: earlier ones leave the window first.
+    def invalidate(self, block_ids: set[int]) -> list[KVCacheBlock]:
+        """Drop snapshots that lost a required block, directly or by inheritance."""
         missing: dict[BlockHash, dict[int, int]] = {}
         for key, node in self.nodes.items():
+            # Parents precede children. A window that has passed the last
+            # missing block in a group has passed all earlier ones too.
             if node.parent is not None and node.parent in missing:
                 for gid, index in missing[node.parent].items():
                     if index >= node.first_block[gid]:
                         missing.setdefault(key, {})[gid] = index
+
             for gid, blocks in enumerate(node.blocks):
                 for offset in reversed(range(len(blocks))):
-                    block = blocks[offset]
-                    if block.block_id not in replacements:
+                    if blocks[offset].block_id not in block_ids:
                         continue
-                    replacement = replacements[block.block_id]
-                    if replacement is not None:
-                        blocks[offset] = replacement
-                        self._release_blocks([block])
-                        self._retain_blocks([replacement])
-                    elif gid not in self.block_sizes:
+                    if gid not in self.block_sizes:
                         # Losing optional draft KV leaves the target usable.
-                        blocks.pop(offset)
-                        self._release_blocks([block])
-                    else:
-                        lost = missing.setdefault(key, {})
-                        size = self.block_sizes[gid]
-                        index = cdiv(node.num_tokens, size) - len(blocks) + offset
-                        if index < node.num_tokens // size:
-                            lost[gid] = max(lost.get(gid, -1), index)
+                        self.block_pool.release_from_snapshot(blocks.pop(offset))
+                        continue
+
+                    lost = missing.setdefault(key, {})
+                    size = self.block_sizes[gid]
+                    index = cdiv(node.num_tokens, size) - len(blocks) + offset
+                    # A partial tail invalidates this snapshot alone.
+                    if index < node.num_tokens // size:
+                        lost[gid] = index
+                        break
 
         # Remove children first to avoid copying history into invalid nodes.
         released: list[KVCacheBlock] = []
@@ -354,7 +333,7 @@ class CheckpointCache:
             parent.children.remove(prefix_hash)
             parent.children.update(node.children)
             if (
-                self.eviction_policy is CheckpointEvictionPolicy.TAIL_FIRST
+                self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST
                 and not parent.children
             ):
                 self.lru[node.parent] = None
@@ -379,6 +358,11 @@ class CheckpointCache:
                     blocks = blocks[start:end]
                 child.blocks[gid][:0] = blocks
                 if child is not first_child:
-                    self._retain_blocks(blocks)
+                    for block in blocks:
+                        self.block_pool.retain_for_snapshot(block)
 
-        return self._release_blocks(self._iter_released_blocks(node, first_child))
+        released = []
+        for block in self._iter_released_blocks(node, first_child):
+            if self.block_pool.release_from_snapshot(block):
+                released.append(block)
+        return released

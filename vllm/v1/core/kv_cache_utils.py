@@ -163,7 +163,7 @@ class KVCacheBlock:
     block_id: int
     # References from requests and transfers pin the block.
     ref_cnt: int = 0
-    # Checkpoints may retain a block after its last reader releases it.
+    # Snapshots may retain a block after its last reader releases it.
     cache_ref_cnt: int = field(default=0, kw_only=True, compare=False)
     # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
     pool: "weakref.ref[BlockPool] | None" = field(
@@ -263,7 +263,7 @@ class FreeKVCacheBlockQueue:
        chain) is at the front.
     The caller maintains this order by reversing the blocks of a request
     when freeing them. Empty blocks come first. The pool can place offloaded
-    copies ahead of other cached blocks. Blocks retained by checkpoints stay
+    copies ahead of other cached blocks. Blocks retained by snapshots stay
     out of the free list.
 
     Args:
@@ -289,7 +289,7 @@ class FreeKVCacheBlockQueue:
         # in the queue has prev and next blocks.
         self.fake_free_list_head = KVCacheBlock(block_id=-1)
         self.fake_free_list_tail = KVCacheBlock(block_id=-1)
-        # First ordinary cached block, after any deprioritized copies.
+        # First block inserted via append/append_n (the cached/evict-last tail).
         # Maintained so middle-tier blocks can be spliced before it in O(1).
         self._cached_head: KVCacheBlock | None = None
         if self.num_free_blocks > 0:
@@ -510,7 +510,7 @@ class FreeKVCacheBlockQueue:
         self.num_free_blocks += len(blocks)
 
     def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
-        """Insert blocks right before the first cached block (or at the tail
+        """Insert blocks right before the first appended block (or at the tail
         if none exist), preserving FIFO order among inserted blocks."""
         if not blocks:
             return

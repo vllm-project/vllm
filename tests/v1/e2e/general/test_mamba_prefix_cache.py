@@ -1127,7 +1127,7 @@ def test_mamba_mid_block_resume_exports_into_resumed_block(
 
 
 def test_reuse_full_block_before_partial_mamba_checkpoint(vllm_runner):
-    """A fork before the partial checkpoint can reuse the first prefill chunk."""
+    """A fork before the partial snapshot can reuse the first prefill chunk."""
     chunk = 3 * BLOCK_SIZE
     prompt = list(range(4 * BLOCK_SIZE - 1))
     with vllm_runner(

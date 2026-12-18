@@ -83,7 +83,7 @@ class MooncakeStoreCoordinator:
         retention_interval: int | None = None,
         enable_partial_hash_hits: bool = False,
         num_hash_lookahead_tokens: int = 0,
-        enable_checkpoint_cache: bool = True,
+        enable_snapshot_cache: bool = True,
     ) -> None:
         # Match core's alignment requirements for prefix-cacheable groups.
         assert all(
@@ -120,7 +120,7 @@ class MooncakeStoreCoordinator:
             g._replace(manager_config=_coverage_config(g.manager_config))
             for g in prefix_lookup_groups(self.kv_cache_groups)
         ]
-        if enable_checkpoint_cache:
+        if enable_snapshot_cache:
             self.lookup_groups = split_lookup_groups(self.attention_groups)
         else:
             self.lookup_groups = None
@@ -155,7 +155,7 @@ class MooncakeStoreCoordinator:
             ],
             scheduler_block_size,
             hash_block_size,
-            enable_checkpoint_cache=vllm_config.cache_config.enable_checkpoint_cache,
+            enable_snapshot_cache=vllm_config.cache_config.enable_snapshot_cache,
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             retention_interval=kv_cache_config.prefix_cache_retention_interval,
             enable_partial_hash_hits=(

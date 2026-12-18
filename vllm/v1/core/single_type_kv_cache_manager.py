@@ -46,7 +46,9 @@ _FALLBACK_TIP: Final = BlockHash(b"")
 
 
 class SingleTypeKVCacheManager(ABC):
-    """Manage the KV cache for a single group of layers."""
+    """An abstract base class for a manager that handle the kv cache management
+    logic of one specific type of attention layer.
+    """
 
     @dataclass(frozen=True, slots=True)
     class Params:
@@ -620,7 +622,7 @@ class SingleTypeKVCacheManager(ABC):
             ):
                 key = block_hashes[end // hash_size - 1]
                 cached = pool.get_cached_block(key, [self.kv_cache_group_id])
-            # A lookup can only borrow context held by existing checkpoints.
+            # A lookup can only borrow context held by existing snapshots.
             if not cached or (request is None and not cached[0].cache_ref_cnt):
                 return None
             blocks.append(cached[0])
@@ -2188,7 +2190,7 @@ class MambaManager(SingleTypeKVCacheManager):
             dcp_size = vllm_config.parallel_config.decode_context_parallel_size
             attn_block_size = vllm_config.cache_config.block_size or block_size
             decode_hold = int(
-                not vllm_config.cache_config.enable_checkpoint_cache
+                not vllm_config.cache_config.enable_snapshot_cache
                 and vllm_config.cache_config.prefix_cache_retention_interval == 0
                 and attn_block_size * dcp_size > block_size
             )
@@ -2237,7 +2239,7 @@ class MambaManager(SingleTypeKVCacheManager):
         self.has_prefill_checkpoint_blocks = (
             self.enable_caching and params.num_prefill_checkpoint_blocks > 0
         )
-        # Sparse retention caches the latest decode state when freed.
+        # The block cache keeps the last decode state until the request is freed.
         self.keep_decode_resume_state = (
             self.block_pool.use_legacy_cache
             and self.enable_caching
@@ -2258,8 +2260,13 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
 
             if self.block_pool.use_legacy_cache:
+                # Mapping from request ID to the index of the block
+                # allocated in the previous step
                 self.last_state_block_idx: dict[str, int] = {}
                 self._decode_resume_blocks: dict[str, int] = {}
+                # Tracks Mamba tip chains (None = root tip, BlockHash = t-1
+                # fallback, _FALLBACK_TIP = already extended once). Shared
+                # junctions and fork points are popped to stay in normal LRU.
                 self._tips: dict[BlockHash, BlockHash | None] = {}
                 self._req_hit: dict[str, BlockHash] = {}
 
@@ -2382,7 +2389,8 @@ class MambaManager(SingleTypeKVCacheManager):
         `reachable_boundaries` are proven reuse points (the replay boundary and
         any cross-request shared-prefix junction, Marconi-style APC); their
         boundary state is always kept so sparse retention does not defeat reuse.
-        A later checkpoint can fill in skipped states with `cache_missing_blocks`.
+        The block cache handles decode states in `cache_blocks_on_free`.
+        Snapshots fill in skipped states with `cache_missing_blocks`.
         """
         if retention_interval not in (0, None):
             raise ValueError(
@@ -2944,7 +2952,7 @@ class MambaManager(SingleTypeKVCacheManager):
         ):
             return blocks
 
-        # Decode may have released the last complete checkpoint from the table.
+        # Decode may have released the last complete snapshot from the table.
         boundary = round_down(
             request.num_computed_tokens - request.num_in_flight_tokens,
             self.scheduler_block_size,
@@ -3262,10 +3270,12 @@ class HiSparseHostManager(FullAttentionManager):
         """Replace the device pool this group was built with by a host one."""
         device_pool = self.block_pool
         pool_cls = SharedEventQueueBlockPool
-        if device_pool.use_legacy_cache:
-            from vllm.v1.core.legacy_block_pool import LegacySharedEventQueueBlockPool
+        if not device_pool.use_legacy_cache:
+            from vllm.v1.core.snapshot_block_pool import (
+                SnapshotSharedEventQueueBlockPool,
+            )
 
-            pool_cls = LegacySharedEventQueueBlockPool
+            pool_cls = SnapshotSharedEventQueueBlockPool
         self.block_pool = pool_cls(
             num_gpu_blocks=num_blocks,
             enable_caching=self.enable_caching

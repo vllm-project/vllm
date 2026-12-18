@@ -107,7 +107,7 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
-    enable_checkpoint_cache: bool = True,
+    enable_snapshot_cache: bool = True,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -175,7 +175,7 @@ def create_scheduler(
         gpu_memory_utilization=0.9,
         cache_dtype="auto",
         enable_prefix_caching=enable_prefix_caching,
-        enable_checkpoint_cache=enable_checkpoint_cache,
+        enable_snapshot_cache=enable_snapshot_cache,
     )
     kv_transfer_config = None
     if isinstance(use_kv_connector, MockKVConfig):

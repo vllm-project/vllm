@@ -1422,7 +1422,7 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     gpu_pool.free_blocks([*fillers, new_block])
 
 
-def test_lazy_store_after_checkpoint_cache_drains() -> None:
+def test_lazy_store_after_snapshot_cache_drains() -> None:
     """An old long prompt must not cause a scan to pin every short prompt."""
     config = _make_kv_cache_config(96, num_groups=2)
     config.prefix_cache_retention_interval = 0

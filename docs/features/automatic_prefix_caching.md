@@ -12,7 +12,7 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
-When APC is enabled, vLLM uses checkpoints by default to track which cache blocks a hybrid model needs to resume a prefix. To keep APC enabled and use the previous block-based lookup and eviction policy, pass `--no-enable-checkpoint-cache` to `vllm serve` or set `enable_checkpoint_cache=False` in Python. To disable APC entirely, use `--no-enable-prefix-caching`.
+When APC is enabled, vLLM uses snapshots by default to track which cache blocks a hybrid model needs to resume a prefix. To keep APC enabled and use the previous block-based lookup and eviction policy, pass `--no-enable-snapshot-cache` to `vllm serve` or set `enable_snapshot_cache=False` in Python. To disable APC entirely, use `--no-enable-prefix-caching`.
 
 ## Hybrid Mamba models
 
@@ -33,31 +33,31 @@ vllm serve <hybrid-model> \
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
 
-### Decode checkpoint alignment
+### Decode snapshot alignment
 
-Under sparse retention, vLLM saves the last complete decode checkpoint before releasing a request's blocks. It excludes in-flight tokens and aligns the checkpoint to a block boundary shared by all cacheable groups. With DCP, for example, an attention block can span several Mamba blocks.
+Under sparse retention, vLLM saves the last complete decode snapshot before releasing a request's blocks. It excludes in-flight tokens and aligns the snapshot to a block boundary shared by all cacheable groups. With DCP, for example, an attention block can span several Mamba blocks.
 
 A follow-up turn can resume there only if every group has the state it needs, including the full sliding window. If any required block has already been recycled, lookup falls back to an earlier complete prefix.
 
-### Checkpoint eviction
+### Snapshot eviction
 
-vLLM takes free blocks first, then evicts from a FIFO queue, then from the least recently used (LRU) queue. New prompt checkpoints enter LRU. An admitted hit moves only the matched checkpoint to the back of LRU, even if it was in the FIFO.
+vLLM takes free blocks first, then evicts from a FIFO queue, then from the least recently used (LRU) queue. New prompt snapshots enter LRU. An admitted hit moves only the matched snapshot to the back of LRU, even if it was in the FIFO.
 
-The retention interval controls which checkpoints vLLM saves. The target model's context requirements determine their eviction order.
+The retention interval controls which snapshots vLLM saves. The target model's context requirements determine their eviction order.
 
 - **Tail first** applies when every target group needs the entire prefix. Evict the oldest leaf, then its parent if it has no other children.
-- **Prefer recent prompts** applies when a target group needs only part of the prefix. New decode checkpoints enter the FIFO. If three adjacent checkpoints A → B → C mark the ends of completed prompts, finishing C also moves A to the FIFO unless A has more than two children. An intermediate prefill chunk or decode checkpoint breaks this chain.
+- **Prefer recent prompts** applies when a target group needs only part of the prefix. New decode snapshots enter the FIFO. If three adjacent snapshots A → B → C mark the ends of completed prompts, finishing C also moves A to the FIFO unless A has more than two children. An intermediate prefill chunk or decode snapshot breaks this chain.
 
-Suppose X is an older, unrelated checkpoint. A new prompt P generates two decode checkpoints C and D. The table shows the eviction order with no further hits or active readers.
+Suppose X is an older, unrelated snapshot. A new prompt P generates two decode snapshots C and D. The table shows the eviction order with no further hits or active readers.
 
 | Policy | Evict first → last |
 | --- | --- |
 | Tail first | X → D → C → P |
 | Prefer recent prompts | C → D → X → P |
 
-During sparse decode, vLLM refreshes the shared prefix when available, otherwise the checkpoint for replaying the prompt.
+During sparse decode, vLLM refreshes the shared prefix when available, otherwise the snapshot for replaying the prompt.
 
-Under pressure, hybrid caches skip checkpoints whose blocks all have readers. A branch point in LRU gets one more pass through the queue per allocation. Evicting a checkpoint may release no blocks if its children still need them. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
+Under pressure, hybrid caches skip snapshots whose blocks all have readers. A branch point in LRU gets one more pass through the queue per allocation. Evicting a snapshot may release no blocks if its children still need them. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
 
 ### FlashInfer ReplaySSM
 

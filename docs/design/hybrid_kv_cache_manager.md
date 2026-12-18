@@ -166,7 +166,7 @@ For simplicity, we assume `block_size=1` in this section.
 
 The block pool uses a dict similar to `tuple(block_hash, group_id) -> block` to cache the full blocks. Each group can cache a different set of positions for the same request.
 
-A hybrid model can resume at a position only when every prefix-cacheable group has the blocks it needs there. The coordinator indexes these positions in `CheckpointCache`. It can publish a prompt checkpoint during scheduling so requests in the same batch can share the prefill. Decode checkpoints cover only tokens the model has computed and accepted.
+A hybrid model can resume at a position only when every prefix-cacheable group has the blocks it needs there. The coordinator indexes these positions in `SnapshotCache`. It can publish a prompt snapshot during scheduling so requests in the same batch can share the prefill. Decode snapshots cover only tokens the model has computed and accepted.
 
 ### Case 0: full attention only models
 
@@ -195,11 +195,11 @@ A sliding-window lookup can search from right to left and stop at the first comp
 
 ### Hybrid models
 
-A `CheckpointNode` records a token position, its parent and children, and the blocks added since the parent for each KV cache group. The group's `first_block` index tells lookup how far back to follow the parent links.
+A `SnapshotNode` records a token position, its parent and children, and the blocks added since the parent for each KV cache group. The group's `first_block` index tells lookup how far back to follow the parent links.
 
-For example, with 16-token blocks and a two-block window, a checkpoint at 48 needs full attention from 0, window blocks from 16, and the Mamba state at 48. If the parent is at 32, the child adds just one block per group. A partial tail belongs to the child because it cannot inherit a complete block at that position.
+For example, with 16-token blocks and a two-block window, a snapshot at 48 needs full attention from 0, window blocks from 16, and the Mamba state at 48. If the parent is at 32, the child adds just one block per group. A partial tail belongs to the child because it cannot inherit a complete block at that position.
 
-Lookup starts at the longest matching checkpoint. With sparse retention, two prompts can diverge inside a saved window. If full attention matches farther, vLLM checks that one shared boundary. It can resume there if existing checkpoints still hold all the required blocks. Otherwise, the match guides where to save a checkpoint during prefill.
+Lookup starts at the longest matching snapshot. With sparse retention, two prompts can diverge inside a saved window. If full attention matches farther, vLLM checks that one shared boundary. It can resume there if existing snapshots still hold all the required blocks. Otherwise, the match guides where to save a snapshot during prefill.
 
 A connector that can supply missing state can also ask how far each group matches independently.
 
@@ -207,17 +207,17 @@ Single-group full attention and sliding windows use direct block lookup, as do l
 
 For example, suppose two prompts share 48 tokens and the first request saved Mamba states at 32 and 64. The node at 64 covers the attention block ending at 48, but its state includes tokens where the prompts differ. The second request resumes at 32. The scheduler can use the match at 48 to save state there for a later request.
 
-![A missing sliding window block at token 48 makes token 32 the longest common hit, even with a Mamba checkpoint at 64.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-lookup.png)
+![A missing sliding window block at token 48 makes token 32 the longest common hit, even with Mamba state at 64.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-lookup.png)
 
 ### Eviction of completed prefixes
 
-Live requests and transfers hold active references. Checkpoints hold separate cache references. An idle block can be recycled only once no checkpoint needs it.
+Live requests and transfers hold active references. Snapshots hold separate cache references. An idle block can be recycled only once no snapshot needs it.
 
-The block pool reuses empty blocks first, then idle cached blocks that no checkpoint needs. Those cached blocks can still serve hits until the pool reuses them.
+The block pool reuses empty blocks first, then idle cached blocks that no snapshot needs. Those cached blocks can still serve hits until the pool reuses them.
 
-If the free queue runs out, the pool asks the checkpoint cache to evict prefixes in order. Each surviving child inherits references to the full-attention history and overlapping window blocks it still needs. The pool reclaims idle blocks that lose their last cache reference.
+If the free queue runs out, the pool asks the snapshot cache to evict prefixes in order. Each surviving child inherits references to the full-attention history and overlapping window blocks it still needs. The pool reclaims idle blocks that lose their last cache reference.
 
-Suppose checkpoint A ends at token 64 and its child B ends at 80. With 16-token blocks and a two-block window, B needs the window blocks ending at 64 and 80. Evicting A frees the window block ending at 48 and the Mamba state at 64 if neither has another reader. If the allocation needs only one block, the other stays in the free queue.
+Suppose snapshot A ends at token 64 and its child B ends at 80. With 16-token blocks and a two-block window, B needs the window blocks ending at 64 and 80. Evicting A frees the window block ending at 48 and the Mamba state at 64 if neither has another reader. If the allocation needs only one block, the other keeps its hash in the free queue. Connectors can still find it until the pool reuses it.
 
 ![Evicting A passes four full-attention blocks and one sliding-window block to B and frees two blocks.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-eviction.png)
 

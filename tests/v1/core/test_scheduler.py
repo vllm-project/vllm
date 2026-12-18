@@ -1778,9 +1778,9 @@ def test_cache_aware_admission_requires_fcfs_and_prefix_caching(kwargs: dict):
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
-@pytest.mark.parametrize("enable_checkpoint_cache", [True, False])
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
 def test_short_conv_same_step_hit_waits_a_step(
-    async_scheduling: bool, enable_checkpoint_cache: bool
+    async_scheduling: bool, enable_snapshot_cache: bool
 ):
     """A group that writes and reads its state in one launch (Inkling's short
     conv, `same_step_hits=False`) cannot read blocks another request fills in
@@ -1790,7 +1790,7 @@ def test_short_conv_same_step_hit_waits_a_step(
     block_size = 16
     scheduler = create_scheduler(
         enable_prefix_caching=True,
-        enable_checkpoint_cache=enable_checkpoint_cache,
+        enable_snapshot_cache=enable_snapshot_cache,
         block_size=block_size,
         async_scheduling=async_scheduling,
         mamba_layer_config=SlidingWindowManager.layer_config(

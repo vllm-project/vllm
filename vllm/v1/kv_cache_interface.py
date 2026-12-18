@@ -984,7 +984,7 @@ class KVCacheConfig:
     see `_get_kv_cache_groups_uniform_page_size` for more details.
     """
     prefix_cache_retention_interval: int | None = None
-    """Resolved retention policy for local prefix-cache checkpoints."""
+    """Resolved retention policy for local prefix-cache snapshots."""
     kv_cache_layout: str | None = None
     """The KV cache layout resolved by the engine core, adopted by all workers."""
     hash_block_size: int | None = None
