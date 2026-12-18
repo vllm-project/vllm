@@ -96,18 +96,18 @@ def test_kernel_registers_itself_as_warmup_provider(is_bmm) -> None:
 
 
 def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> None:
-    """Match native MegaMoE layers without importing model modules."""
+    """Without the MegaMoE model modules loaded, nothing matches and nothing is
+    imported; with them loaded, only DeepSeek-V4, Kimi K3, MiniMax M3 and
+    GLM-5.3-Flash MegaMoE layers match."""
     name = "vllm.models.deepseek_v4.nvidia.model"
-    ergo_name = "vllm.models.ergo.nvidia.mega_moe"
     kimi_name = "vllm.models.kimi_k3.nvidia.model"
     minimax_name = "vllm.models.minimax_m3.nvidia.model"
     glm_name = "vllm.models.glm5next.common.model"
-    modules = {name, ergo_name, kimi_name, minimax_name, glm_name}
-    for model_module in modules:
+    for model_module in (name, kimi_name, minimax_name, glm_name):
         monkeypatch.delitem(sys.modules, model_module, raising=False)
     other = SimpleNamespace(use_native_mega_moe=True, use_mega_moe=True)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(other)
-    assert modules.isdisjoint(sys.modules)
+    assert not {name, kimi_name, minimax_name, glm_name} & set(sys.modules)
 
     moe_cls = type("DeepseekV4MoE", (), {})
     monkeypatch.setitem(sys.modules, name, SimpleNamespace(DeepseekV4MoE=moe_cls))
@@ -115,10 +115,6 @@ def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> 
     native.use_native_mega_moe, fused.use_native_mega_moe = True, False
     assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(native)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(fused)
-
-    ergo_cls = type("ErgoMegaMoE", (), {})
-    monkeypatch.setitem(sys.modules, ergo_name, SimpleNamespace(ErgoMegaMoE=ergo_cls))
-    assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(ergo_cls())
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(other)
 
     kimi_cls = type("KimiMoE", (), {})
@@ -187,21 +183,6 @@ def test_mega_moe_m_values_reach_mega_gate(monkeypatch) -> None:
         use_mega_gate=True,
     )
     assert deep_gemm_warmup._get_fp8_fp4_mega_moe_m_values(module, 40) == [16, 32, 40]
-
-
-@pytest.mark.parametrize("hybrid,expected", [(False, 7), (True, 4)])
-def test_mega_moe_m_values_cover_replicated_small_steps(
-    monkeypatch, hybrid, expected
-) -> None:
-    monkeypatch.setattr(deep_gemm_warmup, "_import_deep_gemm", lambda: None)
-    module = SimpleNamespace(
-        gate=None,
-        experts=SimpleNamespace(get_block_m=lambda _: 16, weight_format=MEGA_MOE_MXFP4),
-        use_sequence_parallel=True,
-        use_hybrid_moe=hybrid,
-        tp_size=8,
-    )
-    assert deep_gemm_warmup._get_fp8_fp4_mega_moe_m_values(module, 32) == [expected]
 
 
 @pytest.fixture

@@ -242,7 +242,6 @@ _tf32_hc_prenorm_gemm_impl: Callable[..., Any] | None = None
 _mega_mhc_impl: Callable[..., Any] | None = None
 _bf16_mega_gate_impl: Callable[..., Any] | None = None
 _requantize_fp8_weights_for_sm90_mega_moe_impl: Callable[..., Any] | None = None
-_clamp_fp4_exponent_span_for_sm90_mega_moe_impl: Callable[..., Any] | None = None
 _relayout_fp4_weights_for_sm90_mega_moe_impl: Callable[..., Any] | None = None
 _transform_fp4_sf_for_sm90_mega_moe_impl: Callable[..., Any] | None = None
 _transform_fp8_block_sf_for_sm90_mega_moe_impl: Callable[..., Any] | None = None
@@ -335,7 +334,6 @@ def _lazy_init() -> None:
     global _tf32_hc_prenorm_gemm_impl, _mega_mhc_impl
     global _bf16_mega_gate_impl
     global _requantize_fp8_weights_for_sm90_mega_moe_impl
-    global _clamp_fp4_exponent_span_for_sm90_mega_moe_impl
     global _relayout_fp4_weights_for_sm90_mega_moe_impl
     global _transform_fp4_sf_for_sm90_mega_moe_impl
     global _transform_fp8_block_sf_for_sm90_mega_moe_impl
@@ -409,9 +407,6 @@ def _lazy_init() -> None:
     # SM90 MegaMoE weight transforms (vllm-project/DeepGEMM#44).
     _requantize_fp8_weights_for_sm90_mega_moe_impl = getattr(
         _dg, "requantize_fp8_weights_for_sm90_mega_moe", None
-    )
-    _clamp_fp4_exponent_span_for_sm90_mega_moe_impl = getattr(
-        _dg, "clamp_fp4_exponent_span_for_sm90_mega_moe", None
     )
     _relayout_fp4_weights_for_sm90_mega_moe_impl = getattr(
         _dg, "relayout_fp4_weights_for_sm90_mega_moe", None
@@ -606,16 +601,6 @@ def requantize_fp8_weights_for_sm90_mega_moe(
     return _requantize_fp8_weights_for_sm90_mega_moe_impl(
         weights, is_sf_transposed_for_utccp=is_sf_transposed_for_utccp
     )
-
-
-def clamp_fp4_exponent_span_for_sm90_mega_moe(
-    w: torch.Tensor, sf: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Clamp each row's exponent span and reround packed FP4 codes before relayout."""
-    _lazy_init()
-    if _clamp_fp4_exponent_span_for_sm90_mega_moe_impl is None:
-        return _missing()
-    return _clamp_fp4_exponent_span_for_sm90_mega_moe_impl(w, sf)
 
 
 def relayout_fp4_weights_for_sm90_mega_moe(w: torch.Tensor) -> torch.Tensor:
@@ -1234,7 +1219,6 @@ __all__ = [
     "get_mk_alignment_for_contiguous_layout",
     "get_theoretical_mk_alignment_for_contiguous_layout",
     "requantize_fp8_weights_for_sm90_mega_moe",
-    "clamp_fp4_exponent_span_for_sm90_mega_moe",
     "relayout_fp4_weights_for_sm90_mega_moe",
     "transform_fp4_sf_for_sm90_mega_moe",
     "transform_fp8_block_sf_for_sm90_mega_moe",

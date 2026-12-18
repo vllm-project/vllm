@@ -442,17 +442,13 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self._new_shared_weights: set[str] = set()
         self._new_shared_scales: set[str] = set()
 
-        self.num_shared_experts, self.shared_spec = self._fusable_shared_experts(
-            shared_experts
-        )
-        if (
-            weight_format.sm90
-            and self.has_fused_shared_experts
-            and (not activation.is_gated or post_expert_norm_eps is not None)
+        if weight_format.sm90 and (
+            not activation.is_gated or post_expert_norm_eps is not None
         ):
-            raise NotImplementedError(
-                "SM90 MegaMoE with ReLU² or post-expert norm does not fuse "
-                "shared experts."
+            self.num_shared_experts, self.shared_spec = 0, None
+        else:
+            self.num_shared_experts, self.shared_spec = self._fusable_shared_experts(
+                shared_experts
             )
         # The FP8 kernel reads BF16 shared-expert inputs from the caller.
         self._shared_takes_x_bf16 = (
@@ -490,10 +486,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self, shared_experts: nn.Module | None
     ) -> tuple[int, MegaMoEWeightSpec | None]:
         """How many shared experts the launch fuses, and in which precision."""
-        if shared_experts is None or (
-            self.weight_format.sm90
-            and (not self.activation.is_gated or self.post_expert_norm_eps is not None)
-        ):
+        if shared_experts is None:
             return 0, None
         gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
         hidden, inter = self.hidden_size, self.intermediate_size

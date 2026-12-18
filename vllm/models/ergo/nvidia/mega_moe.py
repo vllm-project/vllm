@@ -11,7 +11,6 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_ep_group,
-    get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -64,20 +63,16 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Static,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.utils import is_weights_pre_processed
+from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm.platforms import current_platform
-from vllm.utils.deep_gemm import (
-    clamp_fp4_exponent_span_for_sm90_mega_moe,
-    relayout_fp4_weights_for_sm90_mega_moe,
-    transform_fp4_sf_for_sm90_mega_moe,
-)
+from vllm.utils.deep_gemm import _import_deep_gemm
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
-from .moe import ErgoSharedExpert, non_expert_linear_quant_config
+from .moe import ErgoSharedExpert
 from .norm import ErgoNormScale
 from .ops.allreduce_norm import Mxfp8Input
 
@@ -237,28 +232,19 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
         if self.weight_format == MEGA_MOE_MXFP4_SM90:
             self.quant_method = _Sm90Fp4Method()
             self._sm90_loaded_slots: dict[str, set[int]] = {}
-            self._sm90_direct: set[str] | None = None
-
-    @property
-    def _uses_raw_mxfp4_scales(self) -> bool:
-        return self.weight_format == MEGA_MOE_MXFP4_SM90
-
-    def _create_weights(self) -> None:
-        super()._create_weights()
-        if self._uses_raw_mxfp4_scales:
-            # UE8M0 bytes `[E, N, K / 32]`, transformed in place after loading.
-            for name in ("w13", "w2"):
-                e, n, packed_k = getattr(self, f"{name}_weight").shape
-                scale = torch.zeros(e, n, packed_k // 16, dtype=torch.uint8)
-                self.register_parameter(
-                    f"{name}_weight_scale", nn.Parameter(scale, requires_grad=False)
-                )
+            # Dummy initialization and planned copies bypass the parameter loaders.
+            self._sm90_delivered = (
+                set(self._parameters)
+                if vllm_config.load_config.load_format == "dummy"
+                else None
+            )
+            # Dummy loads need four finite UE8M0 scales per int32.
+            for scale in (self.w13_weight_scale, self.w2_weight_scale):
+                set_weight_attrs(scale, {"dummy_weight_value": 0x78787878})
 
     def _fusable_shared_experts(
         self, shared_experts: nn.Module | None
     ) -> tuple[int, MegaMoEWeightSpec | None]:
-        if self.weight_format.sm90:
-            return 0, None
         return (
             self._shared_intermediate_size // self.intermediate_size,
             self._shared_spec,
@@ -269,6 +255,15 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
     ) -> Iterable[str]:
         for name, weight in weights:
             leaf = name.removesuffix("_scale")
+            if (
+                self.weight_format.sm90
+                and leaf.partition(".")[0] in ("up_proj", "down_proj")
+                and weight.shape[0] != self.num_logical_experts
+            ):
+                raise ValueError(
+                    f"{self.prefix}: {name} has {weight.shape[0]} experts, "
+                    f"expected {self.num_logical_experts}"
+                )
             if (
                 name.startswith("shared_experts.")
                 and self._shared_spec is not None
@@ -282,18 +277,15 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
             elif leaf not in ("up_proj", "down_proj"):
                 yield from super().load_weights([(name, weight)])
             elif self._prequantized:
-                if (
-                    self.weight_format.sm90
-                    and weight.shape[0] != self.num_logical_experts
-                ):
-                    raise ValueError(
-                        f"{self.prefix}: {name} has {weight.shape[0]} experts, "
-                        f"expected {self.num_logical_experts}"
-                    )
                 suffix = "weight_scale" if leaf != name else "weight"
                 yield from super().load_weights([(f"{leaf}.{suffix}", weight)])
             else:
                 yield from self._load_bf16_experts(leaf, weight)
+
+    @staticmethod
+    def _checkpoint_scale(scale: torch.Tensor) -> torch.Tensor:
+        # Stage row-major checkpoint scales in the kernel's MN-major storage.
+        return scale.t().view(scale.shape)
 
     def _sm90_fp4_shard(
         self, src: torch.Tensor, device: torch.device, is_scale: bool
@@ -303,10 +295,9 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
     def _load_weight(
         self, dst: torch.Tensor, src: torch.Tensor, shard_id: str, is_scale: bool
     ) -> None:
-        if is_scale and dst.dtype == torch.uint8:
-            if self.weight_format.sm90:
-                src = self._expand_scale(src, *dst.shape)
-            dst.copy_(src.view(torch.uint8))
+        if is_scale and self.weight_format.sm90:
+            raw = self._checkpoint_scale(dst).view(torch.uint8)
+            raw.copy_(self._expand_scale(src, *raw.shape))
         else:
             super()._load_weight(dst, src, shard_id, is_scale)
 
@@ -334,22 +325,7 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
         self._sm90_loaded_slots.clear()
         if first and (missing := self._parameters.keys() - loaded):
             raise ValueError(f"{self.prefix}: missing {sorted(missing)}")
-        self._sm90_direct = loaded
-
-    @staticmethod
-    def _sm90_kernel_scale(param: nn.Parameter) -> torch.Tensor:
-        e, rows, k_scales = param.shape
-        return param.view(torch.int32).view(e, k_scales // 4, rows).transpose(1, 2)
-
-    def _kernel_weights(
-        self, name: str
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if self.weight_format == MEGA_MOE_MXFP4_SM90 and name in ("w13", "w2"):
-            return (
-                getattr(self, f"{name}_weight"),
-                self._sm90_kernel_scale(getattr(self, f"{name}_weight_scale")),
-            )
-        return super()._kernel_weights(name)
+        self._sm90_delivered = loaded
 
     @torch.no_grad()
     def _finalize_sm90_fp4_weights(self) -> None:
@@ -358,37 +334,37 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
         ):
             return
         slots, self._sm90_loaded_slots = self._sm90_loaded_slots, {}
-        loaded, self._sm90_direct = self._sm90_direct, None
+        loaded, self._sm90_delivered = self._sm90_delivered, None
         if is_weights_pre_processed():
             self._already_called_process_weights_after_loading = True
             return
         if loaded is None:
-            # Dummy initialization fills the parameters without calling loaders.
             loaded = set(self._parameters)
-            if slots:
-                missing = [
-                    n for n in loaded if len(slots.get(n, ())) != self.num_local_experts
-                ]
-                if missing:
-                    raise ValueError(f"{self.prefix}: missing {missing}")
+            missing = [
+                n for n in loaded if len(slots.get(n, ())) != self.num_local_experts
+            ]
+            if missing:
+                raise ValueError(f"{self.prefix}: missing {missing}")
         for name in ("w13_weight", "w2_weight"):
             if (name in loaded) != (f"{name}_scale" in loaded):
                 raise ValueError(f"{self.prefix}: reload {name} and its scale together")
 
-        # Clamping a row's exponent span can change both its FP4 codes and scales.
+        dg = _import_deep_gemm()
+        if dg is None:
+            raise RuntimeError("Ergo MegaMoE requires DeepGEMM")
+        # Clamping can change both FP4 codes and scales. Pack one expert at a time.
         for name, shard in (("w13_weight", "w1"), ("w2_weight", "w2")):
             if name not in loaded:
                 continue
             weight = getattr(self, name)
-            scale = getattr(self, f"{name}_scale")
-            kernel_scale = self._sm90_kernel_scale(scale)
-            for i, codes in enumerate(weight):
-                w, sf = clamp_fp4_exponent_span_for_sm90_mega_moe(
-                    codes, scale[i].view(torch.int32)
+            scales = getattr(self, f"{name}_scale")
+            for codes, scale in zip(weight, scales):
+                w, sf = dg.clamp_fp4_exponent_span_for_sm90_mega_moe(
+                    codes, self._checkpoint_scale(scale)
                 )
-                sf = transform_fp4_sf_for_sm90_mega_moe(sf, w)
-                super()._load_weight(kernel_scale[i], sf, shard, is_scale=True)
-                codes.copy_(relayout_fp4_weights_for_sm90_mega_moe(w))
+                sf = dg.transform_fp4_sf_for_sm90_mega_moe(sf, w)
+                super()._load_weight(scale, sf, shard, is_scale=True)
+                codes.copy_(dg.relayout_fp4_weights_for_sm90_mega_moe(w))
         self._already_called_process_weights_after_loading = True
 
     def _load_bf16_experts(self, leaf: str, experts: torch.Tensor) -> Iterable[str]:
@@ -417,8 +393,6 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
     MegaMoE reads as `weight_layout="trtllm"`.
     """
 
-    _uses_raw_mxfp4_scales = True
-
     def __init__(self, vllm_config: VllmConfig, **kwargs) -> None:
         self.trtllm_max_tokens = trtllm_max_tokens(vllm_config)
         super().__init__(vllm_config, **kwargs)
@@ -429,6 +403,25 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
             self.num_local_experts, dtype=torch.int32
         )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+
+    def _create_weights(self) -> None:
+        super()._create_weights()
+        # UE8M0 bytes `[E, N, K / 32]`, shuffled in place after loading.
+        for name in ("w13", "w2"):
+            e, n, packed_k = getattr(self, f"{name}_weight").shape
+            scale = torch.zeros(e, n, packed_k // 16, dtype=torch.uint8)
+            self.register_parameter(
+                f"{name}_weight_scale", nn.Parameter(scale, requires_grad=False)
+            )
+
+    def _load_weight(
+        self, dst: torch.Tensor, src: torch.Tensor, shard_id: str, is_scale: bool
+    ) -> None:
+        # TRT-LLM's routed scales; a fused MXFP8 shared expert's are native.
+        if is_scale and dst.dtype == torch.uint8:
+            dst.copy_(src.view(torch.uint8))
+        else:
+            super()._load_weight(dst, src, shard_id, is_scale)
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
@@ -542,13 +535,7 @@ class ErgoMegaMoE(nn.Module):
         parallel_config = vllm_config.parallel_config
         if parallel_config.enable_elastic_ep:
             raise NotImplementedError("Ergo does not support elastic EP yet.")
-        placement = parallel_config.expert_placement_strategy
-        if placement != "linear":
-            raise NotImplementedError(
-                "Ergo MegaMoE places experts linearly; got "
-                f"--expert-placement-strategy {placement}."
-            )
-        self.tp_size = get_tensor_model_parallel_world_size()
+        self.tp_size = parallel_config.tensor_parallel_size
         self.use_sequence_parallel = self.tp_size > 1
         num_experts = config.num_experts
         self.n_logical_experts = num_experts
@@ -618,7 +605,7 @@ class ErgoMegaMoE(nn.Module):
         if self.use_hybrid_moe or not self.experts.has_fused_shared_experts:
             self.shared_expert = ErgoSharedExpert(
                 config,
-                non_expert_linear_quant_config(vllm_config.quant_config),
+                vllm_config.quant_config,
                 prefix=f"{prefix}.shared_expert",
                 reduce_results=False,
             )
@@ -639,27 +626,21 @@ class ErgoMegaMoE(nn.Module):
 
     @property
     def shared_norm_scale(self) -> torch.Tensor:
-        if self.experts.has_fused_shared_experts:
-            return self.experts.shared_post_expert_norm_scale
-        assert self.shared_expert_output_norm is not None
-        return self.shared_expert_output_norm.scale
+        if self.shared_expert_output_norm is not None:
+            return self.shared_expert_output_norm.scale
+        return self.experts.shared_post_expert_norm_scale
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
         loaded: set[str] = set()
-        fused_shared = self.experts.has_fused_shared_experts
         for name, weight in weights:
-            if name in self._SHARED_TENSORS:
-                if self.shared_expert is not None:
+            if name in self._SHARED_TENSORS and self.experts.has_fused_shared_experts:
+                if self.use_hybrid_moe:
                     param = params[name]
                     param.weight_loader(param, weight)
                     loaded.add(name)
-                if not fused_shared:
-                    continue
                 name, weight = self._SHARED_TENSORS[name], weight.to(torch.bfloat16)
-            if name in self._NORM_SCALES and (
-                fused_shared or name != "shared_expert_output_norm.scale"
-            ):
+            if name in self._NORM_SCALES and name not in params:
                 name = f"experts.{self._NORM_SCALES[name]}"
             elif name.startswith(("up_proj", "down_proj", "shared_experts.")):
                 loaded.update(
