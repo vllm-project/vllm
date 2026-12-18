@@ -3448,12 +3448,16 @@ class VllmConfig:
     def _resolve_specialized_decode_switch(self) -> None:
         """`kernel_config.monokernel` and
         `additional_config={"decode_backend": "latency_specialized"}` are one
-        switch: setting either sets both, whichever one a model reads."""
+        switch: setting either sets both, whichever one a model reads. A
+        provider name as decode_backend selects that specialized decode
+        provider (vllm/model_executor/specialized_decode.py)."""
         extra = self.additional_config
         if not isinstance(extra, dict):
             return
         backend = extra.get("decode_backend")
-        if backend == "latency_specialized":
+        if backend not in (None, "auto"):
+            # "latency_specialized" or a specialized decode provider's name
+            # (vllm/model_executor/specialized_decode.py): both opt in
             self.kernel_config.monokernel = True
         elif self.kernel_config.monokernel:
             if backend is not None:

@@ -131,7 +131,7 @@ def test_xpu_qwen3_5_shared_expert_decode(tmp_path):
     )
     Qwen3_5MoeConfig(text_config=text_config).save_pretrained(tmp_path)
     config = VllmConfig(
-        additional_config={"decode_backend": "latency_specialized"},
+        additional_config={"decode_backend": "qwen3_5_xpu_fused_moe"},
         model_config=ModelConfig(
             model=str(tmp_path),
             skip_tokenizer_init=True,
