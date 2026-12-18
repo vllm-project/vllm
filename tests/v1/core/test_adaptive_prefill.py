@@ -6,6 +6,46 @@ from vllm.v1.core.sched.adaptive_prefill import AdaptivePrefillController, Prefi
 
 
 class TestAdaptivePrefill(unittest.TestCase):
+    def test_fixed_overhead_above_target_batches_long_only_progress(self):
+        controller = AdaptivePrefillController(target_ms=200, token_ms=0.7)
+        controller.step_ms = 271
+        budget = controller.begin(0, 0, 2048, {"long"}, allow_drain_recovery=True)
+        self.assertEqual(budget.limit("long", 2048, 0), 1024)
+        budget.admit("long", 1024, 0)
+        self.assertEqual(budget.limit("other", 2048, 0), 0)
+        controller.commit(1, budget, {"long": 1024}, {"long": 0}, 0, 0)
+
+        blocked = controller.begin(1, 0, 2048, {"long"}, allow_drain_recovery=True)
+        self.assertEqual(blocked.limit("long", 2048, 0), 0)
+        self.assertEqual(controller.begin(1, 0, 2048, {"short"}).drain_grant_tokens, 0)
+        self.assertEqual(
+            controller.begin(1, 1, 2048, {"long"}, allow_drain_recovery=True)
+            .drain_grant_tokens,
+            0,
+        )
+        controller.complete(1, 311)
+        bounded = controller.begin(2, 0, 64, {"long"}, allow_drain_recovery=True)
+        self.assertEqual(bounded.limit("long", 2048, 0), 64)
+
+    def test_scaled_overhead_probe_does_not_chain_behind_another_probe(self):
+        controller = AdaptivePrefillController(target_ms=200, token_ms=1.33)
+        controller.step_ms = 117.94
+        controller.scale = 0.1
+        for step in range(6):
+            budget = controller.begin(step, 0, 2048, {"long"}, allow_drain_recovery=True)
+            controller.commit(step, budget, {"long": 30}, {"long": 0}, 0, step)
+            controller.complete(step, 226)
+        controller.commit(6, budget, {"long": 30}, {"long": 0}, 0, 6)
+        probe = controller.begin(7, 0, 2048, {"long"}, allow_drain_recovery=True)
+        self.assertEqual(probe.limit("long", 2048, 0), 128)
+        controller.commit(7, probe, {"long": 128}, {"long": 0}, 0, 7)
+        controller.complete(6, 226)
+        blocked = controller.begin(8, 0, 2048, {"long"}, allow_drain_recovery=True)
+        self.assertEqual(blocked.drain_grant_tokens, 0)
+        controller.complete(7, 226)
+        recovered = controller.begin(9, 0, 2048, {"long"}, allow_drain_recovery=True)
+        self.assertEqual(recovered.drain_grant_tokens, 0)
+
     def test_respects_aggregate_time(self):
         b = PrefillBudget(10, 0.1, 1000)
         self.assertEqual(b.limit("a", 1000, 0), 100)

@@ -787,6 +787,9 @@ class Scheduler(SchedulerInterface):
                 token_budget,
                 prefill_ids,
                 running_prefill_ids={r.request_id for r in self.running},
+                allow_drain_recovery=all(
+                    request.num_prompt_tokens > 512 for request in self.requests.values()
+                ),
             )
             # Keep decode first; rotate partial prompts by last progress.
             running_for_admission = sorted(
