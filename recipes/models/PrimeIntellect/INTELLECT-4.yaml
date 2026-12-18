@@ -10,15 +10,15 @@ meta:
     - text
   related_recipes:
     - deepseek-ai/DeepSeek-V4-Flash
-  # Verified with this recipe's commands on vLLM main (0.36.0rc1.dev347+gc9d9a1274):
-  # B200 TP4 and H100 TP8 (chat with reasoning, tool call, streaming).
-  # B300, GB200 and H200 also serve this checkpoint (4 GPUs each), not yet
-  # through this recipe's exact command.
+  # Verified with this recipe's commands on vLLM main (chat with reasoning, tool
+  # call, streaming): B200 TP4 and H100 TP8 on 0.36.0rc1.dev347+gc9d9a1274;
+  # B300 TP4 and GB200 TP4 on 0.36.0rc1.dev382+gcc0198894.
+  # H200 (TP4, Hopper command) is not yet verified.
   hardware:
     b200: verified
     h100: verified
-    b300: supported
-    gb200: supported
+    b300: verified
+    gb200: verified
     h200: supported
   default_hardware: b200
 
