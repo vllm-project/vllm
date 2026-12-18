@@ -84,37 +84,22 @@ class DeepSymmSPMoEManager:
         self._sbufs.clear()
 
 
-# Shared per TP device_group so MoE layers reuse SymmBuffer instances.
-_DEEPSYMM_SP_MOE_MANAGERS: dict[object, DeepSymmSPMoEManager] = {}
-
-
 def _get_deepsymm_sp_moe_manager(
     max_tokens_per_rank: int,
 ) -> DeepSymmSPMoEManager:
     tp_group = get_tp_group()
-    key = tp_group.device_group
-    manager = _DEEPSYMM_SP_MOE_MANAGERS.get(key)
+    comm = tp_group.device_communicator
+    assert comm is not None, "TP device_communicator is not initialized"
+    manager: DeepSymmSPMoEManager | None = getattr(comm, "sp_moe_manager", None)
     if manager is None:
         manager = DeepSymmSPMoEManager(
             tp_group=tp_group.device_group,
             max_tokens_per_rank=max_tokens_per_rank,
         )
-        _DEEPSYMM_SP_MOE_MANAGERS[key] = manager
+        comm.sp_moe_manager = manager  # type: ignore[attr-defined]
     elif not manager._sbufs and max_tokens_per_rank > manager._max_tokens_per_rank:
         manager._max_tokens_per_rank = max_tokens_per_rank
     return manager
-
-
-def destroy_deepsymm_sp_moe_manager(device_group: object | None = None) -> None:
-    """Release cached DeepSymm SPMoE ``SymmBuffer`` instances."""
-    if device_group is None:
-        for manager in _DEEPSYMM_SP_MOE_MANAGERS.values():
-            manager.destroy()
-        _DEEPSYMM_SP_MOE_MANAGERS.clear()
-        return
-    manager = _DEEPSYMM_SP_MOE_MANAGERS.pop(device_group, None)
-    if manager is not None:
-        manager.destroy()
 
 
 class DeepSymmSPMoE:
