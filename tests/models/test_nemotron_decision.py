@@ -30,6 +30,13 @@ from vllm.model_executor.models.nemotron_packed_layout import (
     packed_read,
     state_end_token_id,
 )
+from vllm.model_executor.models.nemotron_sparse_read import (
+    SPARSE_READ,
+    SparsePlan,
+    SparseReadSpec,
+    attention_mass,
+    sparse_plan,
+)
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -38,6 +45,7 @@ from vllm.v1.attention.backend import AttentionType
 
 def save_checkpoint(path, **config):
     """Write the checkpoint's `config.json`, with the keys of `config` added."""
+    config = {"num_hidden_layers": 2, **config}
     Ministral3Config(
         architectures=["NemotronForDecision"],
         is_causal=False,
@@ -46,7 +54,6 @@ def save_checkpoint(path, **config):
         vocab_size=32,
         hidden_size=64,
         intermediate_size=128,
-        num_hidden_layers=2,
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=32,
@@ -390,6 +397,7 @@ def test_checkpoint_names_its_state_end_token_id(tmp_path):
         (ATTENTION_LAYOUT, ATTENTION_LAYOUT.title(), OWN_QUESTION),
         (STATE_END_TOKEN_ID, STATE_END_TOKEN_ID.replace("_", "-"), 29),
         (STATE_END_TOKEN_ID, STATE_END_TOKEN_ID.title(), 29),
+        (SPARSE_READ, SPARSE_READ.replace("_", "-"), {"enabled": True}),
     ],
 )
 @pytest.mark.parametrize("source", ["declared", "overridden"])
@@ -774,3 +782,179 @@ def test_segment_lengths_are_checked_when_a_request_is_admitted(
     else:
         with pytest.raises(VLLMValidationError, match=refusal):
             processor.process_inputs("read", prompt, params, ("generate",))
+
+
+STATE_MARKER, QUESTION_MARKER = [21, 22], [23, 24]
+MARKERS = {"state_marker": STATE_MARKER, "question_marker": QUESTION_MARKER}
+SPARSE = {
+    "num_hidden_layers": 3,
+    SPARSE_READ: {
+        "enabled": True,
+        "layer": 1,
+        "keep": 8,
+        "window": 2,
+        **MARKERS,
+    },
+}
+"""A checkpoint that reads a prompt whose state has more than 8 tokens
+sparsely. No test here has a tokenizer, so it names its markers."""
+
+
+def sparse_spec(**spec):
+    return SparseReadSpec.from_config(
+        type("Config", (), {"num_hidden_layers": 34, SPARSE_READ: spec})()
+    )
+
+
+def test_sparse_read_is_off_unless_enabled():
+    assert SparseReadSpec.from_config(Ministral3Config()) is None
+    assert sparse_spec(enabled=False, keep=1) is None
+    spec = sparse_spec(enabled=True)
+    assert (spec.layer, spec.keep, spec.window) == (15, 2048, 256)
+    spec = sparse_spec(enabled=True, layer=12, keep=4096, window=128)
+    assert (spec.layer, spec.keep, spec.window) == (12, 4096, 128)
+    assert (
+        SparseReadSpec.from_config(
+            type(
+                "Config", (), {"num_hidden_layers": 34, SPARSE_READ: spec.to_config()}
+            )()
+        )
+        == spec
+    )
+
+
+@pytest.mark.parametrize(
+    ("spec", "refusal"),
+    [
+        ({"enabled": "yes"}, "enabled is true or false"),
+        ({"enabled": True, "bogus": 1}, "unknown keys ['bogus']"),
+        ({"enabled": True, "keep": 2.5}, "takes integers"),
+        ({"enabled": True, "state_marker": "x"}, "takes integers"),
+        ({"enabled": True, "layer": 0}, "from 1 to 32, not 0"),
+        ({"enabled": True, "layer": 33}, "from 1 to 32, not 33"),
+        ({"enabled": True, "keep": 511}, "needs 0 < 2 * window <= keep"),
+        ({"enabled": True, "window": 0}, "needs 0 < 2 * window <= keep"),
+    ],
+)
+def test_sparse_read_spec_is_checked(spec, refusal):
+    with pytest.raises(ValueError, match=re.escape(refusal)):
+        sparse_spec(**spec)
+
+
+def sparse_prompt(state_len, question_len=5):
+    """A prompt with a head, a state of `state_len` tokens and a question
+    tail, which ends with the mask."""
+    head = [1, 2, *STATE_MARKER, 3]
+    return [*head, *[9] * state_len, 4, *QUESTION_MARKER, *[10] * question_len, 31]
+
+
+def test_sparse_plan_keeps_the_ends_and_ranks_the_middle_of_the_state():
+    """The prefix keeps the state key and the token after it; the tail starts
+    at the token before the last question marker. A state of at most `keep`
+    tokens is read dense, with the same answer as a server without the key."""
+    spec = sparse_spec(enabled=True, keep=8, window=2, **MARKERS)
+    ids = sparse_prompt(state_len=20)
+    state, question = 5, 26
+    assert ids[state - 1] == 3 and ids[question : question + 2] == QUESTION_MARKER
+    plan = sparse_plan(spec, ids)
+    assert plan == SparsePlan(
+        len(ids), state + 2, question - 1 - 2, 4, 25, len(ids), None
+    )
+    assert plan.num_rows == len(ids) - (20 - 8)
+    assert sparse_plan(spec, sparse_prompt(state_len=8)) is None
+    assert sparse_plan(spec, sparse_prompt(state_len=9)) is not None
+    assert sparse_plan(spec, [x for x in ids if x != 23]) is None
+    assert sparse_plan(spec, ids[:2] + ids[4:]) is None
+
+
+@pytest.mark.parametrize(
+    ("start", "sparse"), [(None, False), (0, False), (22, False), (23, True)]
+)
+def test_sparse_plan_keeps_every_row_a_prompt_logprob_reads(start, sparse):
+    from vllm import SamplingParams
+
+    spec = sparse_spec(enabled=True, keep=8, window=2, **MARKERS)
+    params = SamplingParams(prompt_logprobs=1, prompt_logprob_start=start)
+    assert (sparse_plan(spec, sparse_prompt(20), params=params) is not None) == sparse
+
+
+def test_sparse_plan_of_a_packed_read_ranks_the_shared_tokens():
+    spec = sparse_spec(enabled=True, keep=8, window=2, **MARKERS)
+    shared = [1, 2, *STATE_MARKER, 3, *[9] * 20, 30]
+    ids = shared + [10] * 6 + [31] + [11] * 4 + [31]
+    lengths = [len(shared), 7, 5]
+    plan = sparse_plan(spec, ids, lengths)
+    assert plan == SparsePlan(len(ids), 7, len(shared) - 2, 4, 26, 26, lengths)
+    assert plan.kept_lengths() == [len(shared) - (21 - 8), 7, 5]
+    assert sparse_plan(spec, ids[:12] + [30, 31], [13, 1]) is None
+
+
+def test_attention_mass_sums_the_softmax_over_heads_and_queries():
+    generator = torch.Generator().manual_seed(0)
+    query = torch.randn(5, 4, 8, generator=generator)
+    key = torch.randn(11, 2, 8, generator=generator)
+    scores = torch.einsum("rhd,nhd->hrn", query, key.repeat_interleave(2, dim=1))
+    expected = (scores * 0.3).softmax(-1).sum((0, 1))[3:9]
+    torch.testing.assert_close(
+        attention_mass(query, key.flatten(1), 3, 9, 2, 0.3), expected
+    )
+
+
+@pytest.mark.parametrize(
+    "config", [SPARSE, {**SPARSE, **STATE_END}], indirect=True, ids=["plain", "packed"]
+)
+def test_sparse_read_server_runs_flash_attention(config, backbone):
+    from vllm.model_executor.models.nemotron_decision import (
+        NemotronPackedSparseReadModelState,
+        NemotronSparseReadModelState,
+    )
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl
+    from vllm.v1.worker.gpu.model_states import resolve_model_state_cls
+
+    packs = cannot_pack(config) is None
+    assert resolve_model_state_cls(config, backbone) is (
+        NemotronPackedSparseReadModelState if packs else NemotronSparseReadModelState
+    )
+    assert backbone.sparse_read == SparseReadSpec.from_config(
+        config.model_config.hf_config
+    )
+    for layer in backbone.model.layers:
+        assert layer.self_attn.attn.attn_type == AttentionType.ENCODER_ONLY
+        assert isinstance(layer.self_attn.attn.impl, FlashAttentionImpl)
+
+
+@pytest.mark.parametrize(
+    ("server", "refusal"),
+    [
+        (
+            {"checkpoint": {"decision_block_causal": {}}},
+            "not support decision_block_causal",
+        ),
+        ({"lora": True}, "does not support LoRA"),
+        ({"backend": "TRITON_ATTN"}, "encoder-only layers is set to TRITON_ATTN"),
+        ({"dtype": "float32"}, "not torch.float32"),
+        ({"available": False}, "need FlashAttention, which is not available"),
+    ],
+    ids=["block-causal", "lora", "triton", "float32", "no-flash-attention"],
+)
+def test_sparse_read_server_refuses_what_it_cannot_run(
+    tmp_path, monkeypatch, server, refusal
+):
+    from vllm.config import LoRAConfig
+    from vllm.config.attention import AttentionConfig
+
+    monkeypatch.setattr(
+        FLASH_ATTENTION_AVAILABLE, lambda: server.get("available", True)
+    )
+    monkeypatch.setattr(FLASH_ATTENTION_VERSION, lambda: 2)
+    save_checkpoint(tmp_path, **SPARSE, **server.get("checkpoint", {}))
+    with pytest.raises(ValueError, match=re.escape(refusal)):
+        VllmConfig(
+            model_config=ModelConfig(
+                model=str(tmp_path),
+                skip_tokenizer_init=True,
+                dtype=server.get("dtype", "bfloat16"),
+            ),
+            attention_config=AttentionConfig(backend=server.get("backend")),
+            lora_config=LoRAConfig() if server.get("lora") else None,
+        )

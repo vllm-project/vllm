@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm.model_executor.models.nemotron_sparse_read import SPARSE_READ
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
@@ -68,7 +69,7 @@ def state_end_token_id(hf_config: object) -> int | None:
 def check_read_keys(hf_config: object) -> None:
     """Refuse a misspelled read key, and a packed layout without a state-end token."""
     for name in sorted(vars(hf_config)):
-        for key in (ATTENTION_LAYOUT, STATE_END_TOKEN_ID):
+        for key in (ATTENTION_LAYOUT, STATE_END_TOKEN_ID, SPARSE_READ):
             if name != key and name.lower().replace("-", "_") == key:
                 raise ValueError(
                     f"NemotronForDecision reads {key}, so {name!r} would be ignored. "
@@ -91,6 +92,17 @@ def key_rows(lengths: Sequence[int]) -> int:
 
 def cannot_pack(vllm_config: "VllmConfig") -> str | None:
     """Why this server cannot run packed reads, or None when it can."""
+    if state_end_token_id(vllm_config.model_config.hf_config) is None:
+        return (
+            "they split the prompt at a state-end token, and the checkpoint's "
+            f"config.json has no {STATE_END_TOKEN_ID}"
+        )
+    return cannot_run_flash_attention(vllm_config)
+
+
+def cannot_run_flash_attention(vllm_config: "VllmConfig") -> str | None:
+    """Why the model's FlashAttention cannot run every read of this server, or
+    None when it can."""
     from vllm.config import set_current_vllm_config
     from vllm.v1.attention.backends.fa_utils import (
         get_flash_attn_version,
@@ -101,12 +113,7 @@ def cannot_pack(vllm_config: "VllmConfig") -> str | None:
 
     model_config = vllm_config.model_config
     hf_config = model_config.hf_config
-    if state_end_token_id(hf_config) is None:
-        return (
-            "they split the prompt at a state-end token, and the checkpoint's "
-            f"config.json has no {STATE_END_TOKEN_ID}"
-        )
-    # With packed reads the model's backend runs every read, and applies no window.
+    # The model's backend runs every read, and applies no window.
     if getattr(hf_config, "sliding_window", None) is not None:
         return (
             "they attend without a sliding window, and the checkpoint sets "

@@ -1432,11 +1432,13 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         from .nemotron_packed_layout import check_read_keys
+        from .nemotron_sparse_read import SparseReadSpec
 
         config = model_config.hf_config
         config.is_causal = False
         # A read key with a wrong value or spelling stops the server.
         check_read_keys(config)
+        SparseReadSpec.from_config(config)
         # The Ministral3 checkpoint keeps its Llama 4 query scaling in RoPE.
         rope = config.rope_parameters
         if (beta := rope.get("llama_4_scaling_beta")) is not None:
@@ -1490,6 +1492,72 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
         processors = list(model_config.logits_processors or ())
         if name not in processors:
             model_config.logits_processors = [*processors, name]
+        NemotronDecisionConfig._configure_sparse_read(vllm_config)
+
+    @staticmethod
+    def _configure_sparse_read(vllm_config: "VllmConfig") -> None:
+        """Sparse reads: refuse a server they cannot run on, and name the
+        markers they find the state and the question by."""
+        from vllm.tokenizers import cached_tokenizer_from_config
+
+        from .nemotron_packed_layout import cannot_run_flash_attention
+        from .nemotron_sparse_read import (
+            BLOCK_CAUSAL,
+            QUESTION_MARKER_TEXT,
+            SPARSE_READ,
+            STATE_MARKER_TEXT,
+            SparseReadSpec,
+        )
+
+        model_config = vllm_config.model_config
+        hf_config = model_config.hf_config
+        spec = SparseReadSpec.from_config(hf_config)
+        if spec is None:
+            return
+        parallel_config = vllm_config.parallel_config
+        unsupported = {
+            BLOCK_CAUSAL: getattr(hf_config, BLOCK_CAUSAL, None) is not None,
+            "LoRA": vllm_config.lora_config is not None,
+            "tensor parallelism": parallel_config.tensor_parallel_size > 1,
+            "pipeline parallelism": parallel_config.pipeline_parallel_size > 1,
+        }
+        if features := [name for name, enabled in unsupported.items() if enabled]:
+            raise ValueError(
+                f"NemotronForDecision {SPARSE_READ} does not support "
+                f"{', '.join(features)}."
+            )
+        if (reason := cannot_run_flash_attention(vllm_config)) is not None:
+            raise ValueError(
+                f"NemotronForDecision {SPARSE_READ} cannot run on this server: "
+                f"{reason}."
+            )
+        if not spec.state_marker or not spec.question_marker:
+            tokenizer = cached_tokenizer_from_config(model_config)
+            if tokenizer is None:
+                raise ValueError(
+                    f"{SPARSE_READ} without state_marker and question_marker "
+                    "needs the tokenizer."
+                )
+            spec = SparseReadSpec(
+                spec.layer,
+                spec.keep,
+                spec.window,
+                spec.state_marker
+                or tuple(tokenizer.encode(STATE_MARKER_TEXT, add_special_tokens=False)),
+                spec.question_marker
+                or tuple(
+                    tokenizer.encode(QUESTION_MARKER_TEXT, add_special_tokens=False)
+                ),
+            )
+            # The workers read the spec from the config.
+            setattr(hf_config, SPARSE_READ, spec.to_config())
+        logger.info(
+            "NemotronForDecision reads a prompt whose state has more than %d "
+            "tokens sparsely: layers after %d read %d of its state tokens.",
+            spec.keep,
+            spec.layer,
+            spec.keep,
+        )
 
 
 class NemotronShortcutConfig(VerifyAndUpdateConfig):
