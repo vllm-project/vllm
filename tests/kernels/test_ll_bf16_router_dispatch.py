@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Device-free dispatch and tuning tests for the SM120 ll_bf16 router path."""
+"""Device-free dispatch and split-K default tests for the SM12x ll_bf16 router path."""
 
 import pytest
 import torch
@@ -62,12 +62,20 @@ def _make_router_gate_linear(
 
 
 # =================================================================
-# SM120 DeepSeek-V4.1 router tuning
+# SM12x ll_bf16 router dispatch
 # =================================================================
 
 
-def test_sm120_gate_linear_enables_ll_bf16_for_dsv41_router(monkeypatch):
-    gate = _make_router_gate_linear(monkeypatch)
+@pytest.mark.parametrize(
+    ("input_size", "output_size"),
+    [(5120, 384), (2048, 64), (3072, 512), (7168, 384)],
+)
+def test_sm120_gate_linear_enables_ll_bf16_for_router_shapes(
+    monkeypatch, input_size, output_size
+):
+    gate = _make_router_gate_linear(
+        monkeypatch, input_size=input_size, output_size=output_size
+    )
 
     assert not gate.allow_specialized_router_gemm
     assert not gate.allow_fp32_router_gemm
@@ -75,21 +83,6 @@ def test_sm120_gate_linear_enables_ll_bf16_for_dsv41_router(monkeypatch):
     assert not gate.allow_ll_fp32w_gemm
     assert gate.allow_ll_bf16_gemm
     assert gate.LL_BF16_MAX_TOKENS == 32
-
-
-@pytest.mark.parametrize(
-    ("input_size", "output_size"),
-    [(2048, 64), (5120, 256), (7168, 384)],
-)
-def test_sm120_gate_linear_ll_bf16_is_shape_specific(
-    monkeypatch, input_size, output_size
-):
-    gate = _make_router_gate_linear(
-        monkeypatch, input_size=input_size, output_size=output_size
-    )
-
-    assert not gate.allow_ll_bf16_gemm
-    assert gate.LL_BF16_MAX_TOKENS == 16
 
 
 def test_sm120_gate_linear_set_out_dtype_enables_ll_bf16(monkeypatch):
@@ -148,25 +141,26 @@ def test_sm120_gate_linear_dispatch_limit(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("capability", "M", "backend", "split_k", "num_stages", "bs"),
+    ("capability", "K", "N", "M", "backend", "split_k", "num_stages", "bs"),
     [
-        (120, 1, "dotprod", 0, 0, 128),
-        (120, 4, "dotprod", 0, 0, 128),
-        (120, 5, "splitk", 2, 4, 0),
-        (120, 12, "splitk", 2, 4, 0),
-        (120, 32, "splitk", 2, 4, 0),
-        (120, 33, "splitk", 6, 4, 0),
-        (100, 12, "splitk", 6, 4, 0),
+        (120, 5120, 384, 1, "dotprod", 0, 0, 128),
+        (120, 5120, 384, 4, "dotprod", 0, 0, 128),
+        (120, 5120, 384, 5, "splitk", 2, 4, 0),
+        (120, 5120, 384, 32, "splitk", 2, 4, 0),
+        (120, 3072, 512, 12, "splitk", 2, 4, 0),
+        (120, 7168, 256, 32, "splitk", 2, 4, 0),
+        (100, 5120, 384, 12, "splitk", 6, 4, 0),
+        (100, 4096, 256, 9, "splitk", 8, 2, 0),
     ],
 )
-def test_ll_bf16_sm120_router_tuning(
-    monkeypatch, capability, M, backend, split_k, num_stages, bs
+def test_ll_bf16_sm120_default_splitk(
+    monkeypatch, capability, K, N, M, backend, split_k, num_stages, bs
 ):
     import vllm.platforms as platforms
     from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
 
     monkeypatch.setattr(platforms, "current_platform", _Platform(capability=capability))
-    key = ll_bf16.LLBf16Gemm().dispatch(M=M, K=5120, N=384)
+    key = ll_bf16.LLBf16Gemm().dispatch(M=M, K=K, N=N)
 
     assert key.backend == backend
     if backend == "dotprod":

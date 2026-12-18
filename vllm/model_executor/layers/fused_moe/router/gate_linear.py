@@ -27,7 +27,7 @@ class GateLinear(ReplicatedLinear):
     """MoE gate linear layer with multi-tier GEMM dispatch:
 
     1. cuteDSL ll_bf16_gemm (SM90+; bf16 in, fp32 out, K divisible by 8;
-       M<=16, or M<=32 for the SM120 DeepSeek-V4.1 router shape)
+       M<=16, or M<=32 on SM12x)
     2. fp32 specialized kernel (bf16/fp32 in, fp32 out; SM90+
        model-specific shapes and batch limits, gfx950 any shape with M<=32)
     3. cuteDSL ll_fp32w_gemm (SM90+, M<=32, bf16/fp32 in, fp32 out,
@@ -62,8 +62,8 @@ class GateLinear(ReplicatedLinear):
     # Largest batch for which tier 1 beats the cuBLAS epilogue. Subclasses
     # whose router shape stays ahead further up the range may raise it.
     LL_BF16_MAX_TOKENS = 16
-    # DeepSeek-V4.1 router shape (K, N) with an SM120-tuned ll_bf16 config.
-    SM120_LL_BF16_ROUTER_SHAPE = (5120, 384)
+    # On SM12x, ll_bf16 with the SM12x default split-K config beats cuBLAS
+    # for every router shape measured up to M=32.
     SM120_LL_BF16_MAX_TOKENS = 32
 
     def __init__(
@@ -123,11 +123,7 @@ class GateLinear(ReplicatedLinear):
 
         self.allow_specialized_router_gemm = can_use_specialized_kernels
         self._sm120_ll_bf16_router = (
-            is_sm120
-            and self.is_unquantized
-            and not bias
-            and not batch_invariant
-            and (input_size, output_size) == self.SM120_LL_BF16_ROUTER_SHAPE
+            is_sm120 and self.is_unquantized and not bias and not batch_invariant
         )
 
         # fp32 specialized kernel eligibility (exact dims, fp32 weight)
@@ -207,8 +203,8 @@ class GateLinear(ReplicatedLinear):
         # SM90+ required because:
         # 1. PDL support. Both dot-product and split-K kernels.
         # 2. Thread Block Clusters. Split-K kernel for cross-CTA reduction.
-        # SM120 supports ll_bf16_gemm for the tuned DeepSeek-V4.1 router shape;
-        # ll_fp32w stays SM90/SM100-only.
+        # SM12x supports ll_bf16_gemm for any router shape; ll_fp32w stays
+        # SM90/SM100-only.
         self.allow_ll_bf16_gemm = False
         self.allow_ll_fp32w_gemm = False
         if can_use_specialized_kernels:
@@ -330,8 +326,8 @@ class GateLinear(ReplicatedLinear):
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
-        # Tier 1: cuteDSL ll_bf16_gemm (SM90+, and SM120 for the DSV4.1
-        # router shape; bf16 in, fp32 out, K divisible by 8)
+        # Tier 1: cuteDSL ll_bf16_gemm (SM90+ and SM12x; bf16 in, fp32 out,
+        # K divisible by 8)
         if (
             self.allow_ll_bf16_gemm
             and x.shape[0] <= self.LL_BF16_MAX_TOKENS
