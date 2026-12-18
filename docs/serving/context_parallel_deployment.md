@@ -5,7 +5,7 @@ vLLM supports context parallelism for long-context serving by distributing seque
 - **Prefill context parallelism (PCP)** splits long prompts across GPUs during prefill to reduce time to first token (TTFT).
 - **Decode context parallelism (DCP)** shards the KV cache across existing GPUs during decode to free KV cache memory for higher concurrency and spread KV cache memory reads across multiple GPUs, reducing decode memory bandwidth pressure and time per output token (TPOT) on long sequences.
 
-This guide covers mode selection, GPU sizing, `vllm serve` examples, CLI options, compatibility, and troubleshooting.
+This guide covers mode selection, GPU sizing, `vllm serve` examples, CLI options, compatibility, and troubleshooting. For architecture details and algorithm design, see [Context Parallelism Architecture](../design/context_parallel.md).
 
 ## Parallelism modes
 
@@ -226,6 +226,7 @@ Before benchmarking throughput or latency, validate the deployment against a `PC
 
 For general multi-GPU and multi-node debugging, see [Troubleshooting Distributed Deployments](distributed_troubleshooting.md).
 
-## Technical discussions
+## Related resources
 
-Join `#sig-context-parallel` on [vLLM Slack](https://slack.vllm.ai/) to discuss context-parallel deployments and backend support.
+- **Architecture design**: [Context Parallelism Architecture](../design/context_parallel.md)
+- **Community discussions**: `#sig-context-parallel` on [vLLM Slack](https://slack.vllm.ai/)
