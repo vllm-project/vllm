@@ -549,9 +549,8 @@ class CudaGraphManager:
                     for desc in descs:
                         # Prepare inputs and get forward function
                         forward_fn = create_forward_fn(desc)
-                        from vllm.qwen4_alignment.q4_decode_classes import capture_forward
                         if desc in to_warm or desc.q4_dense_graph or desc.q4_long_graph:
-                            self._warmup_for_capture(lambda mode: capture_forward(self, desc, forward_fn, mode))
+                            self._warmup_for_capture(lambda mode: qwen4_capture_forward(self, desc, forward_fn, mode))
                             if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
                                 # The eager forward consumed the prepared state.
                                 forward_fn = create_forward_fn(desc)
@@ -581,7 +580,7 @@ class CudaGraphManager:
                                     graph, pool, stream=self._capture_stream(desc)
                                 ),
                             ):
-                                capture_forward(self, desc, forward_fn, CUDAGraphMode.FULL)
+                                qwen4_capture_forward(self, desc, forward_fn, CUDAGraphMode.FULL)
                                 # Join offloader's copy stream after forward to avoid
                                 # unjoined stream error. The last layer's start_prefetch
                                 # forks copy_stream, but wait_prefetch only happens in
@@ -1334,3 +1333,153 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     runner.maybe_remove_all_loras(runner.lora_config)
     gc.collect()
     torch.accelerator.empty_cache()
+
+
+if _QWEN4_RL_ALIGNMENT:
+    from vllm.forward_context import (
+        qwen4_capture_key,
+        qwen4_dense_capture,
+        qwen4_dense_replay_metadata,
+        qwen4_eager_bound,
+        qwen4_long_capture,
+        qwen4_replay_key,
+    )
+
+    QWEN4_VALIDATED_SIZES = frozenset((4, 8, 12, 16, 24, 32, 48, 56, 64))
+
+    def qwen4_is_dense(desc):
+        return not desc.q4_long_graph and desc.q4_dense_graph
+
+    def qwen4_supported(manager, desc):
+        config = manager.vllm_config
+        eligible = (
+            hasattr(manager, "model_runner")
+            and config.speculative_config is None
+            and config.parallel_config.data_parallel_size == 1
+            and config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
+            and desc.cg_mode == CUDAGraphMode.FULL
+            and (
+                desc.uniform_token_count == 1
+                or (desc.uniform_token_count is None and desc.max_query_len == 1)
+            )
+            and desc.num_tokens == desc.num_reqs
+            and desc.num_ubatches == 1
+            and desc.num_active_loras == 0
+        )
+        if not eligible:
+            return False
+        cache = getattr(manager, "_q4_graph_layouts", None)
+        if cache is None:
+            cache = manager._q4_graph_layouts = {}
+        key = (desc.uniform_token_count, desc.max_query_len)
+        if key not in cache:
+            sizes = {
+                d.num_tokens
+                for d in manager._capture_descs.get(CUDAGraphMode.FULL, ())
+                if (d.uniform_token_count, d.max_query_len) == key
+                and d.num_tokens == d.num_reqs
+                and d.num_ubatches == 1
+                and d.num_active_loras == 0
+            }
+            cache[key] = sizes == QWEN4_VALIDATED_SIZES
+        return cache[key]
+
+    def qwen4_capture_forward(manager, desc, forward, mode):
+        key = qwen4_capture_key.set((id(manager), desc) if qwen4_supported(manager, desc) else None)
+        long_token = qwen4_long_capture.set(desc.q4_long_graph and qwen4_supported(manager, desc))
+        token = qwen4_dense_capture.set(qwen4_supported(manager, desc) and qwen4_is_dense(desc))
+        try:
+            return forward(mode)
+        finally:
+            qwen4_capture_key.reset(key)
+            qwen4_dense_capture.reset(token)
+            qwen4_long_capture.reset(long_token)
+
+    def qwen4_prepare_for_graph(
+        runner, desc, *args, q4_eager_bound=None, q4_phase_spans=None, q4_prompt_spans=None, **kwargs
+    ):
+        manager = runner.cudagraph_manager
+        dense = (
+            desc.cg_mode == CUDAGraphMode.FULL
+            and qwen4_is_dense(desc)
+            and not kwargs.get("for_capture")
+            and desc in manager.graphs
+            and qwen4_supported(manager, desc)
+        )
+        from vllm.forward_context import qwen4_prompt_spans, qwen4_scheduler_spans
+
+        prompt_token = qwen4_prompt_spans.set(q4_prompt_spans)
+        span_token = qwen4_scheduler_spans.set(q4_phase_spans)
+        boundary = qwen4_eager_bound.set(q4_eager_bound)
+        ready = (
+            desc.cg_mode == CUDAGraphMode.FULL
+            and not kwargs.get("for_capture")
+            and desc in manager.graphs
+            and qwen4_supported(manager, desc)
+        )
+        key = qwen4_replay_key.set((id(manager), desc) if ready else None)
+        token = qwen4_dense_replay_metadata.set(dense)
+        try:
+            return runner.model_state.prepare_attn(*args, **kwargs)
+        finally:
+            qwen4_replay_key.reset(key)
+            qwen4_dense_replay_metadata.reset(token)
+            qwen4_eager_bound.reset(boundary)
+            qwen4_scheduler_spans.reset(span_token)
+            qwen4_prompt_spans.reset(prompt_token)
+
+    def route_qwen4_graph(runner, desc, batch, live_tokens, dummy):
+        manager = runner.cudagraph_manager
+        if not qwen4_supported(manager, desc) or desc not in manager.graphs:
+            return desc
+
+        def kind(d):
+            return "long" if d.q4_long_graph else ("dense" if qwen4_is_dense(d) else "general")
+
+        desired = "general"
+        if (
+            not dummy
+            and batch is not None
+            and batch.decode_graph_eligible
+            and len(batch.idx_mapping_np) == live_tokens
+            and live_tokens > 0
+        ):
+            ends = runner.req_states.num_computed_tokens_np[batch.idx_mapping_np] + batch.num_scheduled_tokens
+            desired = (
+                "dense"
+                if int(ends.max()) <= 2048
+                else ("long" if int(ends.min()) > 2048 and int(ends.max()) <= 4096 else "general")
+            )
+        if kind(desc) == desired:
+            selected = desc
+        else:
+            cache = getattr(manager, "_q4_decode_routes", None)
+            if cache is None:
+                cache = manager._q4_decode_routes = {}
+            key = (desc, live_tokens, desired)
+            if key not in cache:
+                choices = [
+                    d
+                    for d in manager.graphs
+                    if qwen4_supported(manager, d)
+                    and d.max_query_len == desc.max_query_len
+                    and d.uniform_token_count == desc.uniform_token_count
+                    and d.num_tokens >= live_tokens
+                ]
+                preferred = [d for d in choices if kind(d) == desired]
+                general = [d for d in choices if kind(d) == "general"]
+                valid = preferred or general
+                if not valid:
+                    raise RuntimeError("No safe general decode graph for this batch")
+                cache[key] = min(valid, key=lambda d: d.num_tokens)
+            selected = cache[key]
+        flags = getattr(manager, "_q4_reported_graph_classes", None)
+        if flags is None:
+            flags = manager._q4_reported_graph_classes = set()
+        key = (kind(selected), selected.num_tokens)
+        if not dummy and key not in flags:
+            print(
+                f"Q4_DECODE_CLASS phase={key[0]} graph={selected.num_tokens} live={live_tokens}", flush=True
+            )
+            flags.add(key)
+        return selected

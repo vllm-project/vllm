@@ -2036,11 +2036,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     and self.vllm_config.speculative_config is None
                     and not self.vllm_config.cache_config.enable_prefix_caching):
                 idx = batch_req_state.idx_mapping_np
-                from vllm.qwen4_alignment.q4_prompt_qsa import MAX_CANONICAL_TOKENS
                 prompt_lengths = self.req_states.prompt_len.np[idx]
                 computed = self.req_states.num_computed_tokens_np[idx]
                 wide_end = prompt_lengths // 512 * 512
-                sparse_prompt_end = np.minimum(prompt_lengths, MAX_CANONICAL_TOKENS)
+                sparse_prompt_end = np.minimum(prompt_lengths, QWEN4_MAX_CANONICAL_TOKENS)
                 needs_prompt_attention = (computed >= 2048) & (computed < sparse_prompt_end)
                 skip_compiled |= bool((batch_req_state.is_prefilling_np
                                        & ((computed < wide_end) | needs_prompt_attention)).any())
@@ -2073,17 +2072,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                              + batch_req_state.num_scheduled_tokens)
                 q4_eager_bound = int(host_ends.max())
                 if not self.vllm_config.cache_config.enable_prefix_caching:
-                    from vllm.qwen4_alignment.q4_phase_gdn import prefix_length
                     idx = batch_req_state.idx_mapping_np
                     hc_segments = tuple(
                         (int(end) - int(count), int(count), int(prompt))
                         for end, count, prompt in zip(
                             host_ends, batch_req_state.num_scheduled_tokens, self.req_states.prompt_len.np[idx], strict=True)
                     )
-                    q4_segments = tuple((start, count, prefix_length(prompt)) for start, count, prompt in hc_segments)
+                    q4_segments = tuple((start, count, qwen4_gdn_prefix_length(prompt)) for start, count, prompt in hc_segments)
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
-                from vllm.qwen4_alignment.q4_decode_classes import route
-                batch_desc = route(self, batch_desc, batch_req_state, num_toks, dummy_run)
+                from vllm.v1.worker.gpu.cudagraph_utils import route_qwen4_graph
+                batch_desc = route_qwen4_graph(self, batch_desc, batch_req_state, num_toks, dummy_run)
 
             if (not getattr(self, "_q4_sparse_graph_seen", False) and not dummy_run
                     and batch_desc.cg_mode == CUDAGraphMode.FULL and batch_req_state is not None
@@ -2252,8 +2250,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                         for groups in attn_groups
                     ]
-                from vllm.qwen4_alignment.q4_decode_classes import prepare_for_graph
-                attn_metadata = prepare_for_graph(self, batch_desc,
+                from vllm.v1.worker.gpu.cudagraph_utils import qwen4_prepare_for_graph
+                attn_metadata = qwen4_prepare_for_graph(self, batch_desc,
                     input_batch,
                     batch_desc.cg_mode,
                     block_tables,
@@ -2433,12 +2431,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         if q4_segments is None:
                             model_output = self.model(**model_inputs)
                         else:
-                            from vllm.qwen4_alignment.q4_prompt_textgr import scheduled_rows
-                            token = scheduled_rows.set(hc_segments)
+                            from vllm.forward_context import qwen4_scheduled_rows
+                            token = qwen4_scheduled_rows.set(hc_segments)
                             try:
                                 model_output = self.model(**model_inputs)
                             finally:
-                                scheduled_rows.reset(token)
+                                qwen4_scheduled_rows.reset(token)
         else:
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 # Use explicit cudagraph replay for FULL mode.
@@ -2975,3 +2973,11 @@ def sort_batch_req_ids(
         num,
     )
     return sorted(num_tokens_per_req, key=key)
+
+
+if _QWEN4_RL_ALIGNMENT:
+    def qwen4_gdn_prefix_length(prompt_tokens):
+        # Leave the final prompt row on the recurrent path, including one-row prompts.
+        return max(0, (prompt_tokens - 1) // 32 * 32)
+
+    QWEN4_MAX_CANONICAL_TOKENS = 32768

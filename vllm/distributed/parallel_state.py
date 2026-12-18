@@ -785,8 +785,7 @@ class GroupCoordinator:
             if (self.world_size == 4 and input_.dtype == torch.bfloat16 and input_.ndim == 2
                     and input_.shape[1] == 2048 and 6144 <= input_.shape[0] <= 8192
                     and getattr(self.device_communicator, "quantized_ar", None) is None):
-                from vllm.qwen4_alignment.q4_tp_pairwise import gather_pairwise
-                out = gather_pairwise(input_, self.device_group)
+                out = qwen4_gather_pairwise(input_, self.device_group)
             elif self.world_size == 4 and input_.dtype == torch.bfloat16 and input_.ndim == 2 and input_.shape[1] == 2048 and input_.shape[0] > 1024:
                 # Keep each BF16 TP4 collective within the measured pairwise reduction range.
                 if not getattr(self, "_logged_tp49", False):
@@ -2941,3 +2940,28 @@ def _node_count(pg: ProcessGroup | StatelessProcessGroup) -> int:
                 node_assignment[other_rank] = next_node_id
 
     return next_node_id
+
+
+if _QWEN4_RL_ALIGNMENT:
+    import torch.distributed as dist
+    from vllm.triton_utils import tl, triton
+
+    @triton.jit
+    def _qwen4_sum_four(buf, out, size, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = i < size
+        a = tl.load(buf + i, mask, other=0).to(tl.float32)
+        b = tl.load(buf + size + i, mask, other=0).to(tl.float32)
+        c = tl.load(buf + 2 * size + i, mask, other=0).to(tl.float32)
+        d = tl.load(buf + 3 * size + i, mask, other=0).to(tl.float32)
+        ac = (a + c).to(tl.bfloat16).to(tl.float32)
+        bd = (b + d).to(tl.bfloat16).to(tl.float32)
+        tl.store(out + i, (ac + bd).to(tl.bfloat16), mask)
+
+    def qwen4_gather_pairwise(x, group):
+        rows, width = x.shape
+        gathered = torch.empty((4 * rows, width), dtype=x.dtype, device=x.device)
+        out = torch.empty((rows, width), dtype=x.dtype, device=x.device)
+        dist.all_gather_into_tensor(gathered, x.contiguous(), group=group)
+        _qwen4_sum_four[(triton.cdiv(x.numel(), 2048),)](gathered, out, x.numel(), 2048)
+        return out
