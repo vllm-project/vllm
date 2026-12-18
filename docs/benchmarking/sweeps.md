@@ -100,7 +100,9 @@ to be reaped. Workers that detach into a separate process group are outside this
 cleanup scope.
 
 !!! important
-    If both `--serve-params` and `--bench-params` are passed, the script will iterate over the Cartesian product between them.
+    By default, the sweep pairs each server configuration with every benchmark configuration.
+    For `vllm bench sweep serve`, use `--link-vars max_num_seqs=max_concurrency` to run only pairs with equal values for those parameters.
+    The sweep skips starting a server if no pairs match or all matching pairs already have summaries.
     You can use `--dry-run` to preview the commands to be run.
 
     We only start the server once for each `--serve-params`, and keep it running for multiple `--bench-params`.
