@@ -258,3 +258,82 @@ def test_gemma_rms_norm_mixed_input_weight_dtype(default_vllm_config) -> None:
 
     assert out.dtype == x.dtype
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "strided_width2",
+        "strided_width4",
+        "base_offset",
+        "weight_offset",
+        "nonunit_inner",
+        "transposed_3d",
+        "singleton_transpose_3d",
+        "singleton_transpose_3d_strided",
+        "singleton_hidden",
+        "1d",
+        "empty",
+    ],
+)
+@torch.inference_mode()
+def test_rms_norm_static_fp8_quant_alignment_and_layouts(
+    dtype: torch.dtype, case: str
+) -> None:
+    """rms_norm_static_fp8_quant must down-select VEC_SIZE when base pointers
+    or row strides are unaligned and handle 1D, empty, and non-2D views safely."""
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    eps = 1e-6
+    scale = torch.tensor([0.5], dtype=torch.float32, device=device)
+
+    if case == "strided_width2":
+        x = torch.randn(4, 130, dtype=dtype, device=device)[:, :128]
+        w = torch.ones(128, dtype=dtype, device=device)
+    elif case == "strided_width4":
+        x = torch.randn(4, 136, dtype=dtype, device=device)[:, 4:132]
+        w = torch.ones(128, dtype=dtype, device=device)
+    elif case == "base_offset":
+        x = torch.randn(4, 136, dtype=dtype, device=device)[:, 1:129]
+        w = torch.ones(128, dtype=dtype, device=device)
+    elif case == "weight_offset":
+        x = torch.randn(4, 128, dtype=dtype, device=device)
+        w = torch.ones(129, dtype=dtype, device=device)[1:129]
+    elif case == "nonunit_inner":
+        x = torch.randn(4, 256, dtype=dtype, device=device)[:, ::2]
+        w = torch.ones(128, dtype=dtype, device=device)
+    elif case == "transposed_3d":
+        x = torch.randn(2, 3, 128, dtype=dtype, device=device).transpose(0, 1)
+        w = torch.ones(128, dtype=dtype, device=device)
+    elif case == "singleton_transpose_3d":
+        x = torch.randn(1, 2, 128, dtype=dtype, device=device).transpose(0, 1)
+        w = torch.ones(128, dtype=dtype, device=device)
+    elif case == "singleton_transpose_3d_strided":
+        x = torch.randn(1, 2, 130, dtype=dtype, device=device).transpose(0, 1)[
+            :, :, :128
+        ]
+        w = torch.ones(128, dtype=dtype, device=device)
+    elif case == "singleton_hidden":
+        x = torch.randn(1, 4, dtype=dtype, device=device).t()
+        w = torch.ones(1, dtype=dtype, device=device)
+    elif case == "1d":
+        x = torch.randn(128, dtype=dtype, device=device)
+        w = torch.ones(128, dtype=dtype, device=device)
+    else:  # empty
+        x = torch.empty(0, 128, dtype=dtype, device=device)
+        w = torch.ones(128, dtype=dtype, device=device)
+
+    out = torch.empty(x.shape, dtype=FP8_DTYPE, device=device)
+    torch.ops._C.rms_norm_static_fp8_quant(out, x, w, scale, eps)
+
+    if x.numel() == 0:
+        assert out.shape == x.shape
+        return
+
+    # Compare against independently allocated, aligned, contiguous clones.
+    x_ref = x.reshape(-1, x.shape[-1]).clone().contiguous().view(x.shape)
+    w_ref = w.clone().contiguous()
+    out_ref = torch.empty_like(out)
+    torch.ops._C.rms_norm_static_fp8_quant(out_ref, x_ref, w_ref, scale, eps)
+    torch.testing.assert_close(out.float(), out_ref.float(), rtol=0.125, atol=1e-2)
