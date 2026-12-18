@@ -112,7 +112,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         cpu_capacity_per_rank = cpu_capacity_bytes // world_size
         if "cpu_bytes_to_use_per_rank" in extra_config:
             explicit = int(extra_config["cpu_bytes_to_use_per_rank"])
-            if explicit != cpu_capacity_per_rank:
+            if "cpu_bytes_to_use" in extra_config and explicit != cpu_capacity_per_rank:
                 logger.warning(
                     "cpu_bytes_to_use_per_rank (%.2f GB) != "
                     "cpu_bytes_to_use/world_size (%.2f GB). Using per-rank value.",

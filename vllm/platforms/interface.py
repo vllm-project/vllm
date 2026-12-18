@@ -1717,6 +1717,13 @@ class Platform:
         """Validate environment variables for the current platform."""
         from vllm import envs
 
+        # Kubernetes injects <SVC>_SERVICE_* and <SVC>_PORT* for every Service.
+        k8s_service_vars = tuple(
+            env.removesuffix("SERVICE_HOST") + suffix
+            for env in os.environ
+            if env.endswith("_SERVICE_HOST")
+            for suffix in ("SERVICE_", "PORT")
+        )
         for env, value in os.environ.items():
             if env == "VLLM_USE_V2_MODEL_RUNNER":
                 if value != "1":
@@ -1731,7 +1738,11 @@ class Platform:
                 continue
             if hint := envs.removed_environment_variables.get(env):
                 raise ValueError(f"{env} has been removed. {hint}")
-            if env.startswith("VLLM_") and env not in envs.environment_variables:
+            if (
+                env.startswith("VLLM_")
+                and env not in envs.environment_variables
+                and not env.startswith(k8s_service_vars)
+            ):
                 if hard_fail:
                     raise ValueError(
                         f"Unknown vLLM environment variable detected: {env}"
