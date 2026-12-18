@@ -583,9 +583,10 @@ class VllmConfig:
     shutdown_timeout: int = Field(default=0, ge=0)
     """Shutdown grace period for in-flight requests. Shutdown will be delayed for
     up to this amount of time to allow already-running requests to complete. Any
-    remaining requests are aborted once the timeout is reached. The process can
-    take several more seconds to exit, so set any external kill timeout (such as
-    Kubernetes `terminationGracePeriodSeconds`) at least 10 seconds higher.
+    remaining requests fail with a retryable error once the timeout is reached.
+    The process can take several more seconds to exit, so set any external kill
+    timeout (such as Kubernetes `terminationGracePeriodSeconds`) at least 10
+    seconds higher.
     """
 
     def compile_factors(self, include_version: bool = True) -> CompileFactors:
