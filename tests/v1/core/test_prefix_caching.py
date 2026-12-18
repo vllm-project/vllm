@@ -8196,6 +8196,55 @@ def test_mamba_admission_reserves_retained_checkpoint(detached):
         _ckpt_step(manager, req1, end)
 
 
+@pytest.mark.parametrize("usable_blocks", [10, 11])
+def test_mamba_admission_reserves_input_state_without_mamba_hit(usable_blocks):
+    block_size = 16
+    config = _make_hybrid_kv_cache_config(
+        block_size, usable_blocks + 1, ["full", "mamba"]
+    )
+    _replace_group(
+        config,
+        1,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=block_size,
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+
+    prefix = list(range(48))
+    primer = make_request("primer", prefix + [50] * 20, block_size, sha256)
+    for end in (32, 64, 68):
+        _ckpt_step(manager, primer, end)
+    primer.status = RequestStatus.FINISHED_STOPPED
+    manager.free(primer)
+    assert manager.block_pool.get_num_free_blocks() == usable_blocks
+
+    request = make_request("follower", prefix + [51] * 52, block_size, sha256)
+    manager.new_step_starts()
+    computed, num_hit, junction = manager.get_computed_blocks(request)
+    assert (num_hit, junction) == (0, 48)
+    request.shared_prefix_boundary = junction
+
+    first = manager.allocate_slots(
+        request, 32, num_hit, computed, full_sequence_must_fit=True
+    )
+    if usable_blocks == 10:
+        assert first is None
+        return
+
+    assert first is not None
+    _, step_retained = manager.take_mamba_prefill_checkpoints()
+    manager.block_pool.free_blocks(step_retained)
+    request.num_computed_tokens = 32
+    for end in (48, 80, 100):
+        _ckpt_step(manager, request, end)
+
+
 def test_mamba_external_restored_checkpoint_is_retained_once_cached():
     """A block-aligned recurrent state restored from an external KV cache is
     retained once its cache entry becomes valid (the load has finished), not

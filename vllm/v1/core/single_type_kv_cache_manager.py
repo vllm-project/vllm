@@ -2546,9 +2546,22 @@ class MambaManager(SingleTypeKVCacheManager):
                     num_local_blocks, cdiv(total_computed_tokens, self.block_size)
                 )
                 num_external_blocks = num_hit_blocks - num_local_blocks
+            num_evictable_computed_blocks = self._get_num_evictable_blocks(
+                new_computed_blocks
+            )
             num_table_new_blocks = max(num_required_blocks - num_hit_blocks, 0)
             if num_table_new_blocks > 0:
                 table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
+                if (
+                    apply_admission_cap
+                    and not blocks_allocated
+                    and not req_blocks
+                    and num_external_blocks == 0
+                    and num_evictable_computed_blocks == 0
+                ):
+                    # A later prefill chunk can hold an input and an output state
+                    # at the same time.
+                    table_cap += 1
                 num_table_new_blocks = min(num_table_new_blocks, table_cap)
 
             has_partial_hit = (
@@ -2581,9 +2594,6 @@ class MambaManager(SingleTypeKVCacheManager):
                 + int(has_partial_hit)
                 + int(checkpoint_position > 0)
                 + retained_checkpoint_hold
-            )
-            num_evictable_computed_blocks = self._get_num_evictable_blocks(
-                new_computed_blocks
             )
             return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
 
