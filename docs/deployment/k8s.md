@@ -247,6 +247,7 @@ INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
                   port: 8000
                 initialDelaySeconds: 60
                 periodSeconds: 10
+                timeoutSeconds: 5
               readinessProbe:
                 httpGet:
                   path: /health
@@ -399,6 +400,7 @@ livenessProbe:
     port: 8000
   initialDelaySeconds: 60
   periodSeconds: 10
+  timeoutSeconds: 5
 readinessProbe:
   httpGet:
     path: /health_generate?timeout_s=20
@@ -409,6 +411,8 @@ readinessProbe:
 ```
 
 Set `timeoutSeconds` above the `timeout_s` query parameter (20 s by default); the Kubernetes default of 1 s can be shorter than an idle GPU probe. Don't use `/health_generate` for the liveness probe: it returns 503 while the engine sleeps, so the container would be restarted during a weight sync.
+
+Also give the liveness probe a `timeoutSeconds` of a few seconds. The API server answers `/health` on the same event loop that streams responses, so a loop busy with output processing can answer late even though the engine is healthy. With the Kubernetes default of 1 s, three late answers in a row (the default `failureThreshold`) restart the container, as in [#69267](https://github.com/vllm-project/vllm/issues/69267).
 
 ## Serving with gRPC
 
