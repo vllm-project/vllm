@@ -115,7 +115,7 @@ impl<'a> RequestExtraKeys<'a> {
 
 /// Computes the hashes of a prompt's full blocks the way the engine would.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PromptBlockHasher {
+pub(crate) struct PromptBlockHasher {
     encoding: KeyEncoding,
     block_size: usize,
     none_hash: Vec<u8>,
@@ -125,7 +125,7 @@ pub struct PromptBlockHasher {
 impl PromptBlockHasher {
     /// Return a hasher for the engine's config, or `None` when this frontend
     /// can't reproduce its hashes, in which case the engine hashes prompts.
-    pub fn new(config: &PrefixHashConfig) -> Option<Self> {
+    pub(crate) fn new(config: &PrefixHashConfig) -> Option<Self> {
         // TODO: support `xxhash` and `xxhash_cbor` (XXH3-128 over the same
         // encodings).
         let encoding = match config.hash_algo.as_str() {
@@ -148,7 +148,7 @@ impl PromptBlockHasher {
 
     /// Return the request's prompt block hashes, or `None` if the engine has to
     /// compute them because they need inputs this frontend doesn't encode.
-    pub fn hash(&self, request: HashRequest<'_>) -> Option<Vec<BlockHash>> {
+    pub(crate) fn hash(&self, request: HashRequest<'_>) -> Option<Vec<BlockHash>> {
         // TODO: encode multimodal extra keys, `("mm", identifier, offset)` per
         // item overlapping the block, and the prompt-embeds keys of mixed-mode
         // requests once this frontend supports prompt embeds.
