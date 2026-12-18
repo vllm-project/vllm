@@ -403,7 +403,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     FP8_QK_DOTS: tl.constexpr,
     FP8_PV_DOTS: tl.constexpr,
     P_SCALE: tl.constexpr,
-    SCAN_BLOCK: tl.constexpr,
+    SCAN_BLOCK: tl.constexpr = 256,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -413,13 +413,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # Dynamic bounds avoid padded main-loop iterations for uneven splits.
     split_tile_start = split_id * NUM_TILES // NUM_SPLITS
     split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
-    # The valid indices of a row come first. -1 pads the rest of the selection
-    # width, which is TOPK wide for every row. Find the end of the last valid
-    # index in the columns of this split, so that the loop does not read and
-    # score the padding. The scan reads only the index columns that the loop
-    # reads, from the end, so a full row stops after one block. It stays ahead
-    # of the query load: after it, one-split FP8 prefill on gfx950 is slower
-    # than without the scan.
+    # Avoid loading padding rows at positions < topk
     split_start = split_tile_start * BLOCK_N
     split_end = tl.minimum(split_tile_end * BLOCK_N, TOPK)
     row_end = 0
@@ -1466,7 +1460,6 @@ def qsa_sparse_paged_attention(
         FP8_PV_DOTS=fp8_pv_dots,
         # P <= 1: the largest power of two below both e4m3 maxima (240, 448).
         P_SCALE=128.0 if fp8_pv_dots else 1.0,
-        SCAN_BLOCK=256,
         num_warps=partial_warps,
         num_stages=partial_stages,
     )
