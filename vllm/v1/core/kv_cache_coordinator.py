@@ -213,8 +213,7 @@ class KVCacheCoordinator:
             assert hash_block_size == self.group_block_sizes[0], (
                 "UnitaryKVCacheCoordinator assumes hash_block_size == block_size"
             )
-            # A single attention group can look up its blocks directly.
-            if full or isinstance(managers[0], SlidingWindowManager):
+            if isinstance(managers[0], SlidingWindowManager):
                 return
         else:
             assert self.attention_groups
@@ -257,25 +256,27 @@ class KVCacheCoordinator:
         if not index_snapshots or any(m.retains_longer_hit for m in managers):
             return
 
+        # Dense overlapping windows are cheaper to look up directly.
+        if retention is None and any(
+            g.manager_cls.sliding_window_reach(g.manager_config)
+            >= 2 * scheduler_block_size
+            for g in self.target_windows
+        ):
+            return
+
+        # Only target groups have fixed dependencies. Draft windows depend
+        # on the next prompt's length and are checked at lookup.
+        block_sizes = {
+            i: g.block_size for g in (*self.target_windows, *full) for i in g.group_ids
+        }
         if self.target_windows:
-            # Dense overlapping windows are cheaper to look up directly.
-            if retention is None and any(
-                g.manager_cls.sliding_window_reach(g.manager_config)
-                >= 2 * scheduler_block_size
-                for g in self.target_windows
-            ):
-                return
             self.snapshot_cache.eviction_policy = (
                 SnapshotEvictionPolicy.PREFER_RECENT_PROMPTS
             )
-        elif len(full) == 1 and len(full[0].group_ids) == 1:
-            # One full-context target already indexes every block. A draft
-            # window depends on the next prompt's length and is checked on lookup.
+        elif len(block_sizes) == 1:
+            # A single full-context target already indexes every block.
             return
-
-        self.snapshot_cache.block_sizes = {
-            i: g.block_size for g in (*self.target_windows, *full) for i in g.group_ids
-        }
+        self.snapshot_cache.block_sizes = block_sizes
 
     def get_num_blocks_to_allocate(
         self,

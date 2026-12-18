@@ -41,16 +41,14 @@ class SnapshotNode:
     children: set[BlockHash] = field(default_factory=set)
     completed_prompt: bool = False
 
-    def inherited_block_range(
-        self, gid: int, size: int, first_block: int
-    ) -> tuple[int, int]:
-        """Return the block indices [start, end) a descendant can reuse."""
-        num_full_blocks = self.num_tokens // size
-        if first_block >= num_full_blocks:
-            return 0, 0
-        # The snapshot stores only a suffix, including any partial tail.
-        block_offset = cdiv(self.num_tokens, size) - len(self.blocks[gid])
-        return max(0, first_block - block_offset), num_full_blocks - block_offset
+    def inherited_block_slice(self, size: int, first_block: int) -> slice:
+        """Select the complete blocks a descendant still needs."""
+        full, tail = divmod(self.num_tokens, size)
+        count = full - first_block
+        if count <= 0:
+            return slice(0, 0)
+        # Count back from the last complete block. Slicing clips to our suffix.
+        return slice(-count - 1, -1) if tail else slice(-count, None)
 
 
 class SnapshotCache:
@@ -104,8 +102,8 @@ class SnapshotCache:
             while len(group_blocks) < count:
                 assert ancestor.parent is not None
                 ancestor = self.nodes[ancestor.parent]
-                start, end = ancestor.inherited_block_range(gid, size, first)
-                group_blocks.extend(reversed(ancestor.blocks[gid][start:end]))
+                inherited = ancestor.inherited_block_slice(size, first)
+                group_blocks.extend(reversed(ancestor.blocks[gid][inherited]))
             group_blocks.reverse()
             if first:
                 group_blocks[:0] = [null_block] * first
@@ -236,7 +234,8 @@ class SnapshotCache:
 
         for gid, size in self.block_sizes.items():
             blocks = node.blocks[gid]
-            start, end = node.inherited_block_range(gid, size, child.first_block[gid])
+            inherited = node.inherited_block_slice(size, child.first_block[gid])
+            start, end, _ = inherited.indices(len(blocks))
             for i in range(start):
                 yield blocks[i]
             for i in range(end, len(blocks)):
@@ -352,10 +351,8 @@ class SnapshotCache:
             child.parent = node.parent
             for gid, blocks in enumerate(node.blocks):
                 if (size := self.block_sizes.get(gid)) is not None:
-                    start, end = node.inherited_block_range(
-                        gid, size, child.first_block[gid]
-                    )
-                    blocks = blocks[start:end]
+                    inherited = node.inherited_block_slice(size, child.first_block[gid])
+                    blocks = blocks[inherited]
                 child.blocks[gid][:0] = blocks
                 if child is not first_child:
                     for block in blocks:
