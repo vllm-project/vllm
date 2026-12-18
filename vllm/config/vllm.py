@@ -1429,14 +1429,6 @@ class VllmConfig:
         """Reject configurations unsupported by enabled auxiliary outputs."""
         if not self.aux_output_config.enabled:
             return
-        if (
-            self.aux_output_config.enable_return_routed_experts
-            and self.parallel_config.eplb_config.use_covariance_placement
-        ):
-            raise ValueError(
-                "--enable-return-routed-experts is incompatible with covariance "
-                "initial placement because it renumbers experts."
-            )
         if self.model_config.runner_type == "draft":
             self.aux_output_config = AuxOutputConfig()
             return
@@ -1464,6 +1456,14 @@ class VllmConfig:
             raise ValueError(
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
+            )
+        if (
+            self.aux_output_config.enable_return_routed_experts
+            and self.parallel_config.eplb_config.use_covariance_placement
+        ):
+            raise ValueError(
+                "--enable-return-routed-experts is incompatible with covariance "
+                "initial placement because it renumbers experts."
             )
         # DCP shards only the KV cache: every DCP rank routes the full batch, and
         # rows are keyed by logical token position and DCP-scaled block hashes.
