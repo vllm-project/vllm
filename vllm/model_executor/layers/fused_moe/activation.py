@@ -43,6 +43,8 @@ class MoEActivation(Enum):
     GELU_NO_MUL = "gelu_no_mul"
     GELU_TANH_NO_MUL = "gelu_tanh_no_mul"
     RELU2_NO_MUL = "relu2_no_mul"
+    # Tanh soft-clamped ReLU^2 used by Mistral Large 5 routed experts.
+    CLAMPED_RELU2_NO_MUL = "clamped_relu2_no_mul"
 
     @property
     def is_gated(self) -> bool:
@@ -133,6 +135,7 @@ _APPLY_MOE_ACTIVATIONS = frozenset(
         MoEActivation.GELU_NO_MUL,
         MoEActivation.GELU_TANH_NO_MUL,
         MoEActivation.RELU2_NO_MUL,
+        MoEActivation.CLAMPED_RELU2_NO_MUL,
     }
 )
 
@@ -171,6 +174,8 @@ class ApplyMoEActivationConfig:
     beta: float = 0.0
     activation_situ_beta: float | None = None
     activation_situ_linear_beta: float | None = None
+    # Tanh clamp scale of CLAMPED_RELU2_NO_MUL.
+    activation_clamped_relu2_limit: float | None = None
 
     @classmethod
     def from_configs(
@@ -194,6 +199,7 @@ class ApplyMoEActivationConfig:
             beta=0.0 if beta is None else beta,
             activation_situ_beta=moe_config.activation_situ_beta,
             activation_situ_linear_beta=moe_config.activation_situ_linear_beta,
+            activation_clamped_relu2_limit=moe_config.activation_clamped_relu2_limit,
         )
 
 
@@ -406,6 +412,15 @@ def apply_moe_activation(
         else:
             F.relu(input, inplace=True)
             torch.square(input, out=output)
+    elif activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
+        limit = config.activation_clamped_relu2_limit
+        assert limit is not None, (
+            "CLAMPED_RELU2_NO_MUL requires activation_clamped_relu2_limit "
+            "from FusedMoEConfig"
+        )
+        # The clamp is rounded to the input dtype before squaring.
+        clamped = (limit * torch.tanh(input.float() / limit)).to(input.dtype)
+        output.copy_(F.relu(clamped).square())
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 

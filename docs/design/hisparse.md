@@ -147,6 +147,17 @@ QSA P/D with HiSparse requires a separate NIXL integration for mixed host/GPU
 cache registration and transfer-group mapping across P and D. It is not yet
 supported by this implementation.
 
+## Sparse MQA models
+
+For Mistral sparse MQA models (NemoChonk), HiSparse offloads each attention
+layer's `[K | V]` rows. Indexer keys and recurrent state stay in their normal
+GPU cache groups.
+
+```bash
+vllm serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --attention-config.hisparse_config.auto_total_host_mem_gib 64
+```
+
 ## Ownership
 
 | Thing | Owner | What “owner” means |
@@ -171,10 +182,10 @@ bytes. The normal cache manager sees only device pools.
 The host group has `block_pool_id=None`; device-pool consumers must narrow it
 before indexing, so host ownership cannot masquerade as a numeric GPU pool.
 
-For MLA with MP tensor parallelism, every TP worker on a node maps the same
-pinned host pool and uses the same block and layer offsets. MLA KV is replicated
-across TP ranks, so this stores one physical copy per node instead of one copy per
-rank. The host leader, the lowest TP rank on each node, writes that node's pool; its peers wait on
+With MP tensor parallelism, when every host layer's KV is replicated across TP
+ranks (MLA and single-head sparse MQA), every TP worker on a node maps the same
+pinned host pool and uses the same block and layer offsets. This stores one
+physical copy per node instead of one copy per rank. The host leader, the lowest TP rank on each node, writes that node's pool; its peers wait on
 its IPC events before reading it. Other executor and parallel layouts retain
 private per-rank pools.
 

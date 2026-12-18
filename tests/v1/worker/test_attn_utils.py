@@ -85,11 +85,11 @@ from vllm.v1.worker.utils import (
     ("enabled", "block_size", "main_sizes", "indexer_sizes", "expected", "indexer"),
     [
         (True, 256, [64], [64], 64, 64),
-        (True, 64, [32, 64], [16, 32], 32, 32),
-        (True, 64, [MultipleOf(16)], [32], 32, 32),
-        (True, 64, [64], [32], None, None),
+        (True, 64, [32, 64], [16, 32], 64, 32),
+        (True, 64, [64], [128, 256], 64, 256),
+        (True, 64, [48], [32], None, None),
         (False, 256, [64], [64], 256, 256),
-        (True, 384, [MultipleOf(32)], [128, 256], 128, 256),
+        (True, 384, [MultipleOf(32)], [128, 256], 384, 128),
     ],
 )
 def test_get_kv_cache_layer_configs_resolves_hisparse_block_size(
