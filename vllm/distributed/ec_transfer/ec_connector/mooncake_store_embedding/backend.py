@@ -241,6 +241,7 @@ class MooncakeEmbeddingStoreBackend:
         identifiers: list[str],
         staged: list[torch.Tensor] | None = None,
         release: Callable[[bool], None] | None = None,
+        retain: Callable[[list[int]], Callable[[bool], None]] | None = None,
     ) -> None:
         """Hand staged bytes to PUT, or retain the original per-object fallback.
 
@@ -260,6 +261,12 @@ class MooncakeEmbeddingStoreBackend:
                 if release is not None:
                     release(True)
                 return
+            if retain is not None:
+                if release is not None or staged is None:
+                    raise ValueError(
+                        "Selective retain requires staged bytes and no existing lease"
+                    )
+                release = retain([index for _, _, index in selected])
             route = (
                 "shared_pool_objects"
                 if staged is not None
@@ -323,6 +330,8 @@ class MooncakeEmbeddingStoreBackend:
                 self._executor.submit(publish)
             except BaseException:
                 accepted.set_result(False)
+                if release is not None:
+                    release(True)
                 raise
             for identifier, _, _ in selected:
                 self._deferred.remove(identifier)

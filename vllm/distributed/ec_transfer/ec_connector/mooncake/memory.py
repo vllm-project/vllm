@@ -344,9 +344,28 @@ class ProducerMemoryPool:
             raise
         return result
 
-    def retain(self, staged: StagedSources) -> None:
+    def retain(
+        self,
+        staged: StagedSources,
+        indices: list[int] | None = None,
+    ) -> StagedSources:
+        """Borrow only selected object regions; the original remains P2P-owned."""
         with self._lock:
-            self._readers[id(staged)] = self._readers.get(id(staged), 1) + 1
+            if self._poisoned or not staged.regions:
+                raise RuntimeError("Cannot retain an unavailable producer lease")
+            selected = (
+                range(len(staged.regions))
+                if indices is None
+                else dict.fromkeys(indices)
+            )
+            regions, tensors = [], []
+            for index in selected:
+                region = staged.regions[index]
+                regions.append(region)
+                tensors.append(staged.tensors[index])
+            for offset, _ in regions:
+                self._readers[offset] = self._readers.get(offset, 1) + 1
+            return StagedSources(tensors, regions)
 
     def poison(self, staged: StagedSources) -> None:
         with self._lock:
@@ -361,12 +380,16 @@ class ProducerMemoryPool:
         with self._lock:
             if self._poisoned:
                 return
-            readers = self._readers.get(id(staged), 1) - 1
-            if readers:
-                self._readers[id(staged)] = readers
-                return
-            self._readers.pop(id(staged), None)
-            self._free_regions(staged.regions)
+            free = []
+            for region in staged.regions:
+                offset, _ = region
+                readers = self._readers.get(offset, 1) - 1
+                if readers:
+                    self._readers[offset] = readers
+                else:
+                    self._readers.pop(offset, None)
+                    free.append(region)
+            self._free_regions(free)
             staged.regions.clear()
 
     def close(self) -> None:

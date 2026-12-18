@@ -331,7 +331,8 @@ def test_store_loads_capacity_prefix_then_retries_deferred_picture(
 
 
 @pytest.mark.parametrize("result", [0, -1700, -800])
-def test_shared_put_pool_keeps_bytes_until_both_readers_finish(result):
+@pytest.mark.parametrize("partial", [False, True])
+def test_shared_put_pool_keeps_bytes_until_both_readers_finish(result, partial):
     """P2P completion cannot recycle a slab still being read by Store."""
     import threading
 
@@ -377,27 +378,39 @@ def test_shared_put_pool_keeps_bytes_until_both_readers_finish(result):
         torch.arange(4, dtype=torch.float16).reshape(1, 4),
     ]
     publisher.prepare_saves({key: SPEC for key in ("a", "b")})
-    for key, value in zip(("a", "b"), values, strict=True):
+    keys = ["a"] if partial else ["a", "b"]
+    for key, value in zip(keys, values[: len(keys)], strict=True):
         publisher.save_output(key, value)
     staged = pool.stage(values)
     assert staged is not None
     client.register_put_pool(pool.tensor)
     client.register_put_pool(pool.tensor)  # Same pool must not be registered twice.
-    pool.retain(staged)
     released = threading.Event()
 
-    def complete(safe):
-        if safe:
-            pool.release(staged)
-        else:
-            pool.poison(staged)
-        released.set()
+    def retain(indices):
+        lease = pool.retain(staged, indices)
+
+        def complete(safe):
+            if safe:
+                pool.release(lease)
+            else:
+                pool.poison(lease)
+            released.set()
+
+        return complete
 
     try:
-        publisher.submit_deferred(["a", "b"], staged.tensors, complete)
+        publisher.submit_deferred(["a", "b"], staged.tensors, retain=retain)
         assert native.entered.wait(5)
         pool.release(staged)  # P2P is done, PUT still has a reader.
         assert pool.stage(values) is None
+        if partial:
+            reused = pool.stage([values[1]])
+            assert reused is not None
+            assert reused.tensors[0].data_ptr() == staged.tensors[1].data_ptr()
+            # Overwrite the released sibling while native PUT still reads A.
+            reused.tensors[0].fill_(99)
+            pool.release(reused)
         native.finish.set()
         assert released.wait(5)
         if result == -800:
@@ -415,7 +428,7 @@ def test_shared_put_pool_keeps_bytes_until_both_readers_finish(result):
             publisher.shutdown()
             pool.close()
             assert not native.registered
-        for key, value in zip(("a", "b"), values, strict=True):
+        for key, value in zip(keys, values[: len(keys)], strict=True):
             blob = native.observed[make_embedding_key(KEY, key)]
             store_client._validate_mooncake_tensor_metadata(
                 key,

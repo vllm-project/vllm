@@ -163,6 +163,8 @@ rejected at startup.
 The producer can reuse its registered P2P staging slab for Store publication.
 Model outputs remain in the ordinary Encoder cache. A staged copy is read by
 both P2P and Store; the range is recycled only after both readers complete.
+Each object has its own range lease: a slow PUT retains only selected object
+ranges, so P2P-only siblings are recycled as soon as their sends finish.
 Store registers the full slab once with its own engine and reuses a small
 registered header table. Publication remains single-threaded and batches up to
 128 objects per native call. It retains the existing pending-storage byte budget.
