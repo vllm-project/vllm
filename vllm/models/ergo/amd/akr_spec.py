@@ -8,7 +8,9 @@
   `lm_head.weight` done IN PLACE at load, so every reader of the weight goes
   through `ErgoShuffledLmHeadMethod.apply` (the head's quant method): target
   `compute_logits` / `compute_logits_local`, prompt logprobs, and the DSpark
-  draft (which shares the module). Nothing may read `lm_head.weight` as rows.
+  draft (which shares the module). Nothing may read `lm_head.weight` as rows:
+  with an FP32 head (`head_dtype`), `ErgoLogitsProcessor` keeps the projection
+  on the method, which writes FP32 logits.
 - `ergo_draft_markov`: the k sequential DSpark Markov steps in one launch
   (`sampling.markov_chain`) on the gathered draft logits; the draft-logits cache
   stays replicated, so any verify step can run the stock sampler.
@@ -33,12 +35,15 @@ steps of every size, also those the mono serves. Each call checks its entry's
 blocker and logs once when it runs stock.
 """
 
+import inspect
 import weakref
 
 import torch
 
+from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
@@ -100,7 +105,10 @@ class ErgoShuffledLmHeadMethod(UnquantizedEmbeddingMethod):
         bf16_gemm_shuffle_weight_(w)
         layer.akr_shuffled = True
         try:
-            warmup_bf16_gemm(w.device, *w.shape, True)
+            if _head_dtype() == torch.float32:
+                warmup_bf16_gemm(w.device, *w.shape, True, torch.float32)
+            else:
+                warmup_bf16_gemm(w.device, *w.shape, True)
         except Exception as e:
             unshuffle_lm_head_(layer)
             ROUTES.fail("ergo_lm_head", f"warm-up: {type(e).__name__}: {e}")
@@ -115,7 +123,9 @@ class ErgoShuffledLmHeadMethod(UnquantizedEmbeddingMethod):
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
+        out_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
+        """`out_dtype`: the logits' dtype (the head dtype), default x's."""
         if not getattr(layer, "akr_shuffled", False):
             return super().apply(layer, x, bias)
         from amd_kernels.gemm import bf16_gemm, bf16_gemm_blocker
@@ -124,11 +134,14 @@ class ErgoShuffledLmHeadMethod(UnquantizedEmbeddingMethod):
         x2 = x.reshape(-1, x.shape[-1])
         if not x2.is_contiguous():
             x2 = x2.contiguous()
+        out = x2.new_empty(x2.shape[0], w.shape[0], dtype=out_dtype or x.dtype)
         reason = (
-            "a bias" if bias is not None else bf16_gemm_blocker(x2, w, shuffled=True)
+            "a bias"
+            if bias is not None
+            else bf16_gemm_blocker(x2, w, out, shuffled=True)
         )
         if reason is None:
-            out = bf16_gemm(x2, w, shuffled=True)
+            bf16_gemm(x2, w, out, shuffled=True)
             return out.view(*x.shape[:-1], w.shape[0])
         # Correct but slow: the weight is not in row layout any more.
         logger.warning_once(
@@ -138,18 +151,51 @@ class ErgoShuffledLmHeadMethod(UnquantizedEmbeddingMethod):
         )
         from amd_kernels.gemm.bf16_n32768_k8192.host import unshuffle_weight
 
-        return torch.nn.functional.linear(x, unshuffle_weight(w), bias)
+        rows = unshuffle_weight(w)
+        if out.dtype == x.dtype:
+            return torch.nn.functional.linear(x, rows, bias)
+        out = torch.mm(x2, rows.t(), out_dtype=out.dtype)
+        if bias is not None:
+            out += bias.to(out.dtype)
+        return out.view(*x.shape[:-1], w.shape[0])
+
+
+class ErgoLogitsProcessor(LogitsProcessor):
+    """Projects through the lm_head's quant method for every head dtype when
+    the route shuffled the weight (the stock FP32 head reads it as rows)."""
+
+    def _apply_head(self, lm_head, hidden_states, embedding_bias):
+        if getattr(lm_head, "akr_shuffled", False):
+            return lm_head.quant_method.apply(
+                lm_head, hidden_states, embedding_bias, out_dtype=self.head_dtype
+            )
+        return super()._apply_head(lm_head, hidden_states, embedding_bias)
+
+
+def _head_dtype() -> torch.dtype | None:
+    from vllm.config import get_current_vllm_config_or_none
+
+    cfg = get_current_vllm_config_or_none()
+    return getattr(getattr(cfg, "model_config", None), "head_dtype", None)
 
 
 def lm_head_blocker(layer: torch.nn.Module) -> str | None:
     """Why the lm_head cannot take the shuffled layout (load-time checks)."""
     from vllm.config import get_current_vllm_config_or_none
 
-    cfg = get_current_vllm_config_or_none()
-    head_dtype = getattr(getattr(cfg, "model_config", None), "head_dtype", None)
-    if head_dtype not in (None, torch.bfloat16):
-        # LogitsProcessor._apply_head reads the weight itself for another dtype
+    head_dtype = _head_dtype()
+    if head_dtype not in (None, torch.bfloat16, torch.float32):
         return f"head_dtype {head_dtype}"
+    spec = getattr(get_current_vllm_config_or_none(), "speculative_config", None)
+    draft = None if spec is None else spec.draft_model_config
+    if (
+        head_dtype == torch.float32
+        and spec is not None
+        and draft is not None
+        and (spec.method != "dspark" or DRAFT_ARCH not in draft.architectures)
+    ):
+        # only Ergo's logits processors (target, DSpark draft) take an FP32 head
+        return f"an FP32 head with a {spec.method} draft"
     w = getattr(layer, "weight", None)
     if w is None or not w.is_cuda or w.dtype != torch.bfloat16:
         return "not a bf16 GPU weight"
@@ -157,6 +203,12 @@ def lm_head_blocker(layer: torch.nn.Module) -> str | None:
         return "the lm_head has a bias"
     from amd_kernels.gemm import bf16_gemm_weight_blocker
 
+    out_dtype = head_dtype or w.dtype
+    if "out_dtype" in inspect.signature(bf16_gemm_weight_blocker).parameters:
+        return bf16_gemm_weight_blocker(w.data, out_dtype=out_dtype)
+    # a release without the keyword writes bf16 only
+    if out_dtype != torch.bfloat16:
+        return f"a {out_dtype} head: this amd_kernels writes bf16 only"
     return bf16_gemm_weight_blocker(w.data)
 
 
@@ -224,6 +276,17 @@ DRAFT_ARCH = "Qwen3DSparkModel"
 class ErgoAmdQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     """The Qwen3 DSpark draft of an Ergo target with the drafter routes bound
     after loading."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        lp = self.logits_processor
+        self.logits_processor = ErgoLogitsProcessor(
+            lp.vocab_size,
+            org_vocab_size=lp.org_vocab_size,
+            scale=lp.scale,
+            logits_as_input=lp.logits_as_input,
+            soft_cap=lp.soft_cap,
+        )
 
     def process_weights_after_loading(self) -> None:
         from vllm.config import get_current_vllm_config
