@@ -53,7 +53,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data imp
     build_embedding_namespace,
 )
 from vllm.logger import init_logger
-from vllm.utils.network_utils import get_ip
+from vllm.utils.network_utils import get_ip, make_zmq_path
 
 logger = init_logger(__name__)
 
@@ -100,7 +100,6 @@ class ECMooncakeWorker:
         self._store_config = (
             (
                 build_embedding_namespace(vllm_config),
-                config.store_max_pending_items,
                 config.store_max_pending_bytes,
                 config.store_read_buffer_bytes,
                 ec_config.get_from_extra_config("preferred_segment", None),
@@ -108,8 +107,19 @@ class ECMooncakeWorker:
             if config.cross_encoder_cache
             else None
         )
+        self._prefetch_buffer_bytes = (
+            config.store_prefetch_buffer_bytes
+            if config.is_producer and config.store_prefetch
+            else 0
+        )
+        self._prefetch_workers = config.store_prefetch_workers
+        self._memfd_prefetch = config.store_prefetch_backend == "memfd" and bool(
+            self._prefetch_buffer_bytes
+        )
         self._output_store: MooncakeEmbeddingStoreBackend | None = None
         self._store_loader: StoreLoadWorker | None = None
+        self._shared_read_buffer_bytes = 0
+        self._store_prefetch_stats: dict[str, int] = {}
         self._store_read_results: dict[str, bool] = {}
         self._store_copy_done: set[str] = set()
         self.is_producer = config.is_producer
@@ -208,7 +218,6 @@ class ECMooncakeWorker:
 
             (
                 namespace,
-                max_items,
                 max_bytes,
                 read_bytes,
                 segment,
@@ -219,15 +228,41 @@ class ECMooncakeWorker:
                     preferred_segment=segment,
                 ),
                 namespace,
-                max_pending_items=max_items,
                 max_pending_bytes=max_bytes,
             )
             if self.is_producer:
                 from ..mooncake_store_embedding.loading import StoreLoadWorker
 
-                self._store_loader = StoreLoadWorker(
-                    self._output_store.store_client, namespace
-                )
+                if getattr(self, "_memfd_prefetch", False):
+                    from ..mooncake_store_embedding.memfd_prefetch import (
+                        MemfdWorkerLoader,
+                    )
+
+                    self._store_loader = MemfdWorkerLoader(
+                        self._output_store.store_client, namespace
+                    )
+                elif self._prefetch_buffer_bytes:
+                    from ..mooncake_store_embedding.worker_prefetch import (
+                        WorkerPinnedLoader,
+                        notification_address,
+                    )
+
+                    self._store_loader = WorkerPinnedLoader(
+                        self._output_store.store_client,
+                        namespace,
+                        self._prefetch_buffer_bytes,
+                        self._buffer_device,
+                        prefetch_workers=self._prefetch_workers,
+                    )
+                    self._store_loader.start_notifications(
+                        notification_address(
+                            make_zmq_path("tcp", self._control_host, self._control_port)
+                        )
+                    )
+                else:
+                    self._store_loader = StoreLoadWorker(
+                        self._output_store.store_client, namespace
+                    )
         if not self.is_consumer or self._control_server is not None:
             return
         self._resolve_consumer_rank()
@@ -527,26 +562,24 @@ class ECMooncakeWorker:
                 self._bind_push_source(tensor, mm_hash)
         if self._output_store is not None:
             self._output_store.prepare_saves(metadata.store_candidates)
-            outputs = (
-                metadata.store_candidates
-                if self._store_loader is None
-                else {
-                    spec.identifier: spec.output
-                    for spec in metadata.store_loads.values()
-                }
-            )
-            hints = {
-                key: hit
-                for key, hit in metadata.store_lookup_hints.items()
-                if key in outputs and key not in encoder_cache
-            }
             if self._store_loader is not None:
+                if getattr(self, "_memfd_prefetch", False):
+                    self._store_loader.submit_memfd(
+                        metadata.store_shared_loads,
+                        metadata.store_shared_region,
+                        self._buffer_device,
+                        metadata.store_prefetch_stats,
+                    )
+                    self._shared_read_buffer_bytes = (
+                        metadata.store_shared_region.size
+                        if metadata.store_shared_region
+                        else 0
+                    )
                 for load_id, read_spec in metadata.store_loads.items():
                     self._store_loader.submit(
                         load_id,
                         read_spec,
                         self._buffer_device,
-                        lookup_hint=hints.get(read_spec.identifier),
                     )
                 self._store_read_results, self._store_copy_done = (
                     self._store_loader.progress(
@@ -558,7 +591,6 @@ class ECMooncakeWorker:
                 metadata.store_candidates,
                 encoder_cache,
                 self._buffer_device,
-                lookup_hints=hints,
             )
             # Loaded entries precede the runner's new-output snapshot, so they
             # need explicit P2P source binding here.

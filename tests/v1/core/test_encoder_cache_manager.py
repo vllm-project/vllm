@@ -644,3 +644,67 @@ def test_create_manager_keeps_custom_constructor_compatible(enable_events):
 
     expected = [ECStored(mm_hashes=["img1"], medium="GPU")] if enable_events else []
     assert manager.take_events() == expected
+
+
+def _store_cache_request(request_id, identifier, tokens):
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
+
+    return Request(
+        request_id,
+        [1] * tokens,
+        SamplingParams(max_tokens=1),
+        None,
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier=identifier,
+                mm_position=PlaceholderRange(offset=0, length=tokens),
+            )
+        ],
+    )
+
+
+def test_uncommitted_eviction_preserves_reusable_output():
+    """A request that loses its scheduling slot must not evict a cached output."""
+    manager = EncoderCacheManager(4, enable_events=True)
+    old = _store_cache_request("old", "cached-image", 4)
+    new = _store_cache_request("new", "new-image", 4)
+    manager.allocate(old, 0)
+    manager.free(old)
+    manager.take_events()
+    with manager.plan_evictions() as evictions:
+        assert manager.can_allocate(new, 0, 4, 0, pending_evictions=evictions)
+        assert evictions == [("cached-image", 4)]
+    assert manager.get_cached_num_encoder_embeds(old, 0) == 4
+    assert manager.take_events() == []
+    manager.commit_evictions(evictions)
+    manager.allocate(new, 0)
+    assert manager.get_cached_num_encoder_embeds(old, 0) is None
+    assert manager.get_cached_num_encoder_embeds(new, 0) == 4
+    assert manager.num_free_slots == 0
+    assert any(isinstance(event, ECRemoved) for event in manager.take_events())
+
+
+def test_preempted_load_rollback_preserves_other_request_reference():
+    """Only an unshared pending target may release its reserved capacity."""
+    manager = EncoderCacheManager(4, enable_events=True)
+    owner = _store_cache_request("owner", "shared-image", 4)
+    sharer = _store_cache_request("sharer", "shared-image", 4)
+    manager.allocate(owner, 0)
+    assert manager.check_and_update_cache(sharer, 0)
+    cancelled = []
+
+    def cancel(identifier):
+        cancelled.append(identifier)
+        return True
+
+    manager.rollback_pending_loads(owner, cancel)
+    assert cancelled == []
+    assert manager.get_cached_num_encoder_embeds(sharer, 0) == 4
+    manager.free(sharer)
+    manager.rollback_pending_loads(owner, cancel)
+    assert cancelled == ["shared-image"]
+    assert manager.num_free_slots == manager.num_freeable_slots == 4
+    assert manager.get_cached_num_encoder_embeds(owner, 0) is None

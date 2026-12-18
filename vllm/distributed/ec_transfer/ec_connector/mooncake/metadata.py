@@ -16,6 +16,12 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data imp
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (
     StoreLoadSpec,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.memfd_prefetch import (  # noqa: E501
+    MemfdLoad,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.memfd_region import (  # noqa: E501
+    MemfdDescriptor,
+)
 
 
 @dataclass(slots=True)
@@ -53,8 +59,10 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
     pushes: list[ECMooncakePushSpec] = field(default_factory=list)
     freed: list[str] | None = None
     store_candidates: dict[str, TensorSpec] = field(default_factory=dict)
-    store_lookup_hints: dict[str, bool] = field(default_factory=dict)
     store_loads: dict[str, StoreLoadSpec] = field(default_factory=dict)
+    store_shared_loads: dict[str, MemfdLoad] = field(default_factory=dict)
+    store_shared_region: MemfdDescriptor | None = None
+    store_prefetch_stats: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass

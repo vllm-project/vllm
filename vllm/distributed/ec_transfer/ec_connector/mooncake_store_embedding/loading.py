@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Bounded Store lookup, capacity admission, and background embedding loading."""
+"""Capacity admission and background Store embedding loading."""
 
 from __future__ import annotations
 
-import time
 import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from .data import StoreLoadSpec as StoreLoadSpec
 from .data import TensorSpec, make_embedding_key
 from .store_client import (
     _MOONCAKE_TENSOR_HEADER,
@@ -26,116 +26,6 @@ from .store_client import (
 if TYPE_CHECKING:
     from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
     from vllm.v1.request import Request
-
-
-@dataclass
-class _Lookup:
-    expected: dict[str, TensorSpec]
-    future: Future[tuple[dict[str, bool], float]]
-
-
-class StoreLookupPrefetcher:
-    def __init__(
-        self,
-        lookup: Callable[[Mapping[str, TensorSpec]], dict[str, bool]],
-        *,
-        max_items: int,
-        ttl_s: float,
-    ) -> None:
-        self._lookup = lookup
-        self._max_items = max_items
-        self._ttl_s = ttl_s
-        self._entries: dict[str, _Lookup] = {}
-        self._retired: list[_Lookup] = []
-        self._executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="ec-store-lookup"
-        )
-
-    def _run(self, expected: Mapping[str, TensorSpec]) -> tuple[dict[str, bool], float]:
-        return self._lookup(expected), time.monotonic()
-
-    def submit(self, tag: str, expected: Mapping[str, TensorSpec]) -> bool:
-        self._prune()
-        if tag in self._entries:
-            return True
-        count = sum(len(entry.expected) for entry in self._entries.values())
-        count += sum(len(entry.expected) for entry in self._retired)
-        if not expected or count + len(expected) > self._max_items:
-            return False
-        snapshot = dict(expected)
-        self._entries[tag] = _Lookup(
-            snapshot, self._executor.submit(self._run, snapshot)
-        )
-        return True
-
-    def take(
-        self,
-        tag: str,
-        expected: Mapping[str, TensorSpec],
-        *,
-        wait: bool = True,
-    ) -> dict[str, bool] | None:
-        """Consume requested keys, retaining unused results until the original TTL."""
-        entry = self._entries.get(tag)
-        if entry is None or (not wait and not entry.future.done()):
-            return None
-        try:
-            # No extra scheduling gate: wait only where normal lookup would run.
-            result, completed_at = entry.future.result()
-        except (EmbeddingStoreOperationError, OSError):
-            self.cancel(tag)
-            return None
-        if time.monotonic() - completed_at > self._ttl_s:
-            self.cancel(tag)
-            return None
-        hints = {
-            key: result[key]
-            for key, spec in expected.items()
-            if entry.expected.get(key) == spec and key in result
-        }
-        for key in expected:
-            entry.expected.pop(key, None)
-            result.pop(key, None)
-        if not entry.expected:
-            self.cancel(tag)
-        return hints
-
-    def cancel(self, tag: str) -> None:
-        entry = self._entries.pop(tag, None)
-        if entry is not None:
-            entry.future.cancel()
-            if not entry.future.done():
-                self._retired.append(entry)
-
-    def _prune(self) -> None:
-        self._retired = [entry for entry in self._retired if not entry.future.done()]
-        now = time.monotonic()
-        for tag, entry in tuple(self._entries.items()):
-            if entry.future.done():
-                try:
-                    _, completed_at = entry.future.result()
-                except Exception:
-                    self.cancel(tag)
-                    continue
-                if now - completed_at > self._ttl_s:
-                    self.cancel(tag)
-
-    def reset(self) -> None:
-        for tag in tuple(self._entries):
-            self.cancel(tag)
-
-    def shutdown(self) -> None:
-        self.reset()
-        self._executor.shutdown(wait=True, cancel_futures=True)
-        self._retired.clear()
-
-
-@dataclass(frozen=True)
-class StoreLoadSpec:
-    identifier: str
-    output: TensorSpec
-    offset: int
-    request_id: str = ""
 
 
 @dataclass
@@ -152,6 +42,11 @@ class EncoderCacheAllocator:
     def __init__(self, manager: EncoderCacheManager, compute_budget: int) -> None:
         self._manager = manager
         self._compute_budget = compute_budget
+        self._active_requests: dict[str, Request | None] = {}
+
+    def request_finished(self, request_id: str) -> None:
+        if request_id in self._active_requests:
+            self._active_requests[request_id] = None
 
     def select_inputs(self, request: Request, num_computed_tokens: int) -> list[int]:
         """Choose an input prefix that fits current cache capacity, including hits."""
@@ -268,7 +163,23 @@ class EncoderCacheAllocator:
                 for i in cached:
                     manager.free_encoder_input(hold, i)
 
+        self._active_requests[request.request_id] = request
         completed: dict[int, bool] = {}
+
+        def transfer_reference(index: int) -> None:
+            target = self._active_requests.get(request.request_id)
+            if target is None or target.is_finished():
+                return
+            identifier = request.mm_features[index].identifier
+            for position in remaining:
+                if request.mm_features[
+                    position
+                ].identifier == identifier and not manager.check_and_update_cache(
+                    target, position
+                ):
+                    raise RuntimeError(
+                        "Restored Store output disappeared before handoff"
+                    )
 
         def release(success: bool, i: int) -> None:
             completed[i] = success
@@ -280,6 +191,7 @@ class EncoderCacheAllocator:
                         raise RuntimeError("Shared Store output was not published")
                 else:
                     manager.cache_output(hold, i)
+                transfer_reference(i)
             elif i not in shared and not manager.try_rollback_allocations(hold, [i]):
                 raise RuntimeError("Cannot roll back an unfinished Store allocation")
             # Keep every admitted target pinned while siblings are queued or
@@ -290,7 +202,9 @@ class EncoderCacheAllocator:
                 if loaded:
                     manager.free_encoder_input(hold, index)
             for index in cached:
+                transfer_reference(index)
                 manager.free_encoder_input(hold, index)
+            self._active_requests.pop(request.request_id, None)
 
         releases: dict[str, Callable[[bool], None]] = {}
         for i in input_ids:
@@ -304,9 +218,8 @@ class StoreLoadScheduler:
     def __init__(
         self,
         buffer_bytes: int,
-        max_items: int,
     ) -> None:
-        self._buffer_bytes, self._max_items = buffer_bytes, max_items
+        self._buffer_bytes = buffer_bytes
         self._sequence = 0
         self._entries: dict[str, _Read] = {}
         self._tried: dict[str, set[str]] = {}
@@ -337,7 +250,7 @@ class StoreLoadScheduler:
                 continue
             tried.add(identifier)
             size = _MOONCAKE_TENSOR_HEADER.size + output.nbytes
-            if len(self._entries) >= self._max_items or size > self._buffer_bytes:
+            if size > self._buffer_bytes:
                 continue
             load_id = str(self._sequence)
             self._sequence += 1
@@ -362,6 +275,12 @@ class StoreLoadScheduler:
                 for identifier, release in releases.items():
                     self._entries[identifier].releases[request_id] = release
         return not any(identifier in self._entries for identifier in expected)
+
+    def consume_misses(self, request_id, identifiers):
+        """Remember request-scoped negative GETs before GPU admission."""
+        if any(identifier in self._entries for identifier in identifiers):
+            raise RuntimeError("Cannot bypass an active Store load")
+        self._tried.setdefault(request_id, set()).update(identifiers)
 
     def pending(self, identifier: str) -> bool:
         return identifier in self._entries
@@ -423,10 +342,19 @@ class StoreLoadScheduler:
             active.append(entry)
             active.sort(key=lambda item: item.spec.offset)
 
-    def metadata(self) -> dict[str, StoreLoadSpec]:
+    def metadata(self, ready=None) -> dict[str, StoreLoadSpec]:
         self._dispatch()
-        starts, self._starts = self._starts, {}
+        starts = {
+            key: spec
+            for key, spec in self._starts.items()
+            if ready is None or ready(key, spec)
+        }
+        for key in starts:
+            del self._starts[key]
         return starts
+
+    def live_load_ids(self):
+        return {entry.load_id for entry in self._entries.values()}
 
     def has_pending(self) -> bool:
         return bool(self._entries)
@@ -441,8 +369,31 @@ class StoreLoadScheduler:
 class StoreLoadWorker:
     """Read on background threads; copy normally admitted inputs on the caller."""
 
-    def __init__(self, client: MooncakeEmbeddingStoreClient, namespace: str) -> None:
+    def __init__(
+        self,
+        client: MooncakeEmbeddingStoreClient,
+        namespace: str,
+        *,
+        prefetch_buffer_bytes: int = 0,
+        max_prefetch_items: int = 128,
+    ) -> None:
         self._client, self._namespace = client, namespace
+        self._publishing_store_identifier: str | None = None
+        self._prefetch_leases: dict[str, str] = {}
+        self._shared_sources: dict[str, object] = {}
+        self._shared_readers: dict[str, object] = {}
+        self._prefetch_buffer = None
+        if prefetch_buffer_bytes:
+            from .prefetch import EmbeddingPrefetchBuffer
+
+            if not 0 < prefetch_buffer_bytes < client._read_buffer_bytes:
+                raise ValueError("Store prefetch arena must fit inside read buffer")
+            self._prefetch_buffer = EmbeddingPrefetchBuffer(
+                self._run,
+                start=client._read_buffer_bytes - prefetch_buffer_bytes,
+                size=prefetch_buffer_bytes,
+                max_items=max_prefetch_items,
+            )
         self._executor = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="ec-store-get"
         )
@@ -450,20 +401,77 @@ class StoreLoadWorker:
         self._copying: dict[str, EmbeddingStoreCopy] = {}
         self._closed = False
 
+    def prefetch(self, requests, finished, device) -> None:
+        if self._prefetch_buffer is None:
+            return
+        for request_id in finished:
+            self._prefetch_buffer.release_request(request_id, refill=False)
+        if requests:
+            try:
+                self._client.prepare_read_buffer(torch.device(device))
+            except (EmbeddingStoreOperationError, OSError):
+                return
+        self._prefetch_buffer.update_window(
+            [
+                StoreLoadSpec(identifier, output, -1, request_id)
+                for request_id, outputs in requests.items()
+                if request_id not in finished
+                for identifier, output in outputs.items()
+            ]
+        )
+
+    def submit_shared(self, load_id, load, descriptor, device):
+        if load_id in self._reads:
+            return
+        from .scheduler_prefetch import SharedPrefetchReader
+
+        source = None
+        if load.success:
+            if descriptor is None:
+                raise RuntimeError("Missing shared prefetch descriptor")
+            source = self._shared_readers.get(descriptor.engine_id)
+            if source is None:
+                source = SharedPrefetchReader(descriptor, device)
+                self._shared_readers[descriptor.engine_id] = source
+        future = Future()
+        future.set_result(load.success)
+        self._shared_sources[load_id] = source
+        self._reads[load_id] = load.spec, future
+
+    def _copy_client(self, load_id):
+        source = self._shared_sources.get(load_id)
+        return source.client if source is not None else self._client
+
+    def _release_prefetch(self, load_id: str, *, copied: bool = False) -> None:
+        identifier = self._prefetch_leases.pop(load_id, None)
+        if identifier is not None:
+            assert self._prefetch_buffer is not None
+            self._prefetch_buffer.release(identifier, copied=copied)
+
     def submit(
         self,
         load_id: str,
         spec: StoreLoadSpec,
         device: torch.device | str,
-        *,
-        lookup_hint: bool | None = None,
     ) -> None:
         if self._closed:
             raise RuntimeError("Store loader is closed")
         if load_id in self._reads:
             return
+        if self._prefetch_buffer is not None:
+            size = _MOONCAKE_TENSOR_HEADER.size + spec.output.nbytes
+            if not 0 <= spec.offset <= self._prefetch_buffer.start - size:
+                raise ValueError("Demand read overlaps the Store prefetch arena")
+            borrowed = self._prefetch_buffer.acquire(spec)
+            if borrowed is not None:
+                actual_spec, future = borrowed
+                self._reads[load_id] = actual_spec, future
+                self._prefetch_leases[load_id] = spec.identifier
+                return
         size = _MOONCAKE_TENSOR_HEADER.size + spec.output.nbytes
-        for other, future in self._reads.values():
+        for other_id, (other, future) in self._reads.items():
+            if other_id in self._shared_sources:
+                continue
             if (not future.done() or future.result()) and (
                 spec.offset
                 < other.offset + _MOONCAKE_TENSOR_HEADER.size + other.output.nbytes
@@ -477,14 +485,13 @@ class StoreLoadWorker:
             rejected.set_result(False)
             self._reads[load_id] = spec, rejected
             return
-        self._reads[load_id] = spec, self._executor.submit(self._run, spec, lookup_hint)
+        self._reads[load_id] = spec, self._executor.submit(self._run, spec)
 
-    def _run(self, spec: StoreLoadSpec, hint: bool | None) -> bool:
+    def _run(self, spec: StoreLoadSpec) -> bool:
         key = make_embedding_key(self._namespace, spec.identifier)
         try:
-            return bool(self._client.exists(key) if hint is None else hint) and (
-                self._client.read_tensor_into_buffer(key, spec.output, spec.offset)
-            )
+            # GET reports a missing object itself; do not issue an EXISTS RPC.
+            return self._client.read_tensor_into_buffer(key, spec.output, spec.offset)
         except (EmbeddingStoreOperationError, OSError):
             return False
 
@@ -495,13 +502,19 @@ class StoreLoadWorker:
     ) -> tuple[dict[str, bool], set[str]]:
         copied: set[str] = set()
         for load_id, copy in tuple(self._copying.items()):
-            if self._client.copy_completed(copy) and cache is not None:
+            if self._copy_client(load_id).copy_completed(copy) and cache is not None:
                 spec, _ = self._reads[load_id]
                 cache[spec.identifier] = copy.tensor
                 if on_loaded is not None:
-                    on_loaded(copy.tensor, spec.identifier)
+                    self._publishing_store_identifier = spec.identifier
+                    try:
+                        on_loaded(copy.tensor, spec.identifier)
+                    finally:
+                        self._publishing_store_identifier = None
+                self._release_prefetch(load_id, copied=True)
                 del self._copying[load_id]
                 del self._reads[load_id]
+                self._shared_sources.pop(load_id, None)
                 copied.add(load_id)
         results = {
             load_id: future.result()
@@ -510,7 +523,9 @@ class StoreLoadWorker:
         }
         for load_id, success in results.items():
             if not success:
+                self._release_prefetch(load_id)
                 del self._reads[load_id]
+                self._shared_sources.pop(load_id, None)
         return results, copied
 
     def consume(
@@ -522,7 +537,7 @@ class StoreLoadWorker:
             spec, future = self._reads[load_id]
             if not future.done() or not future.result():
                 raise RuntimeError("Store input was admitted before its read completed")
-            copy = self._client.copy_tensor_from_buffer(
+            copy = self._copy_client(load_id).copy_tensor_from_buffer(
                 make_embedding_key(self._namespace, spec.identifier),
                 spec.output,
                 spec.offset,
@@ -548,14 +563,28 @@ class StoreLoadWorker:
 
     def reset(self) -> None:
         """Drain GET/H2D and clear tasks at a paused, drained reset boundary."""
+        if self._prefetch_buffer is not None:
+            self._prefetch_buffer.discard_pending()
         for _, future in self._reads.values():
             future.result()
-        for copy in self._copying.values():
-            self._client.copy_completed(copy, wait=True)
+        for load_id, copy in self._copying.items():
+            self._copy_client(load_id).copy_completed(copy, wait=True)
         self._copying.clear()
         self._reads.clear()
+        self._shared_sources.clear()
+        for reader in self._shared_readers.values():
+            reader.close()
+        self._shared_readers.clear()
+        for load_id in tuple(self._prefetch_leases):
+            self._release_prefetch(load_id)
+        if self._prefetch_buffer is not None:
+            self._prefetch_buffer.reset()
 
     def shutdown(self) -> None:
         self._closed = True
         self._executor.shutdown(wait=True)
-        self.reset()
+        try:
+            self.reset()
+        finally:
+            if self._prefetch_buffer is not None:
+                self._prefetch_buffer.shutdown()

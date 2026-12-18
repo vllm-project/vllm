@@ -1,0 +1,419 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only shared-memory and Scheduler-to-Worker state-machine checks."""
+
+import json
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import replace
+
+import pytest
+import torch
+
+from tests.v1.ec_connector.unit.test_cross_encoder_cache import MemoryStore
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
+    TensorSpec,
+    make_embedding_key,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (
+    StoreLoadSpec,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.memfd_prefetch import (  # noqa: E501
+    MemfdSchedulerPrefetch,
+    MemfdWorkerLoader,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.memfd_region import (  # noqa: E501
+    MemfdRegion,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (  # noqa: E501
+    EmbeddingStoreError,
+    MooncakeEmbeddingStoreClient,
+)
+
+pytestmark = pytest.mark.cpu_test
+SPEC = TensorSpec((2, 2), "torch.float32", 16)
+
+
+def wait(predicate):
+    deadline = time.monotonic() + 5
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("CPU future timed out")
+        time.sleep(0.001)
+
+
+def make_pool(size=160, quota=80, workers=4):
+    native = MemoryStore()
+    client = MooncakeEmbeddingStoreClient(native, read_buffer_bytes=size)
+    tensor = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    client.put_tensor(make_embedding_key("test", "a"), tensor)
+    client.put_tensor(make_embedding_key("test", "b"), tensor + 1)
+    pool = MemfdSchedulerPrefetch("test", size, quota, workers=workers, client=client)
+    return pool, native, tensor
+
+
+def test_memfd_fresh_process_and_bidirectional_visibility():
+    region = MemfdRegion(4096)
+    try:
+        region.blocks[10] = 17
+        child = """
+import json,sys
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
+    memfd_region,
+)
+MemfdRegion = memfd_region.MemfdRegion
+MemfdDescriptor = memfd_region.MemfdDescriptor  # noqa: E501
+r=MemfdRegion.attach(MemfdDescriptor(**json.loads(sys.argv[1])))
+assert int(r.blocks[10])==17
+r.blocks[11]=33
+r.cleanup()
+"""
+        from dataclasses import asdict
+
+        subprocess.run(
+            [sys.executable, "-c", child, json.dumps(asdict(region.descriptor))],
+            check=True,
+            timeout=30,
+            close_fds=True,
+        )
+        assert int(region.blocks[11]) == 33
+    finally:
+        region.cleanup()
+
+
+def test_memfd_identity_and_size_validation():
+    region = MemfdRegion(4096)
+    try:
+        with pytest.raises(RuntimeError, match="identity"):
+            MemfdRegion.attach(replace(region.descriptor, size=8192))
+    finally:
+        region.cleanup()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_scheduler_get_worker_copy_and_ack(missing):
+    pool, native, tensor = make_pool()
+    worker_client = MooncakeEmbeddingStoreClient(MemoryStore(), read_buffer_bytes=160)
+    loader = MemfdWorkerLoader(worker_client, "test")
+    identifier = "missing" if missing else "a"
+    spec = StoreLoadSpec(identifier, SPEC, 0, "R")
+    try:
+        pool.add("R", {identifier: SPEC})
+        wait(lambda: pool.stats()["active_reads"] == 0)
+        assert pool.ready("L", spec)
+        shared = pool.dispatch({"L": spec})
+        assert worker_client._read_buffer is None
+        loader.submit_memfd(shared, pool.descriptor, "cpu", pool.stats())
+        cache = {}
+        results, copied = loader.progress(cache, "cpu", lambda *args: None)
+        if missing:
+            assert results == {"L": False} and not copied and not cache
+        else:
+            assert copied == {"L"} and torch.equal(cache["a"], tensor)
+            assert pool.stats()["leased_items"] == 1
+            assert worker_client._read_buffer is None
+        pool.complete(results, copied)
+        assert pool.stats()["leased_items"] == 0
+        assert pool.stats()["demand_bytes"] == 0
+    finally:
+        loader.shutdown()
+        pool.close()
+        worker_client.close()
+    assert not native.registered
+
+
+def test_cancel_does_not_recycle_dispatched_h2d_source():
+    pool, _, _ = make_pool()
+    try:
+        pool.add("R", {"a": SPEC})
+        wait(lambda: pool.stats()["active_reads"] == 0)
+        spec = StoreLoadSpec("a", SPEC, 0, "R")
+        assert pool.ready("L", spec)
+        pool.dispatch({"L": spec})
+        pool.cancel("R")
+        assert pool.stats()["leased_items"] == 1
+        with pytest.raises(RuntimeError, match="acknowledged"):
+            pool.reset()
+        pool.complete({}, {"L"})
+        assert pool.stats()["leased_items"] == 0
+        pool.reset()
+    finally:
+        pool.close()
+
+
+def test_formal_read_without_add_uses_same_shared_pool():
+    pool, _, _ = make_pool()
+    try:
+        spec = StoreLoadSpec("a", SPEC, 0, "R")
+        pool.ready("L", spec)
+        wait(lambda: pool.ready("L", spec))
+        assert pool.stats()["demand_items"] == 1
+        pool.add("R", {"a": SPEC})
+        assert pool.stats()["submitted"] == 0
+        shared = pool.dispatch({"L": spec})
+        assert shared["L"].success
+        pool.complete({}, {"L"})
+        assert pool.stats()["demand_items"] == 0
+    finally:
+        pool.close()
+
+
+def test_quota_pending_refill_after_ack():
+    pool, _, _ = make_pool(size=120, quota=40)
+    try:
+        pool.add("A", {"a": SPEC})
+        pool.add("B", {"b": SPEC})
+        wait(lambda: pool.stats()["active_reads"] == 0)
+        assert pool.stats()["prefetch_bytes"] == 40
+        assert pool.stats()["pending_items"] == 1
+        spec = StoreLoadSpec("a", SPEC, 0, "A")
+        assert pool.ready("L", spec)
+        pool.dispatch({"L": spec})
+        pool.complete({}, {"L"})
+        wait(lambda: pool.stats()["completed"] == 2)
+        assert pool.stats()["prefetch_bytes"] <= 40
+        assert pool.stats()["pending_items"] == 0
+    finally:
+        pool.close()
+
+
+def test_duplicate_requests_share_get_and_hold_until_all_acks():
+    pool, native, _ = make_pool()
+    calls = []
+    original = native.batch_get_into
+
+    def counted(*args):
+        calls.append(args[0])
+        return original(*args)
+
+    native.batch_get_into = counted
+    try:
+        pool.add("R1", {"a": SPEC})
+        pool.add("R2", {"a": SPEC})
+        wait(lambda: pool.stats()["active_reads"] == 0)
+        a, b = StoreLoadSpec("a", SPEC, 0, "R1"), StoreLoadSpec("a", SPEC, 0, "R2")
+        assert pool.ready("L1", a) and pool.ready("L2", b)
+        pool.dispatch({"L1": a, "L2": b})
+        pool.complete({}, {"L1"})
+        assert pool.stats()["leased_items"] == 1
+        pool.complete({}, {"L2"})
+        assert pool.stats()["leased_items"] == 0 and len(calls) == 1
+    finally:
+        pool.close()
+
+
+def test_cancel_inflight_get_retains_ownership_until_native_finishes():
+    pool, native, _ = make_pool()
+    entered, release = threading.Event(), threading.Event()
+    original = native.batch_get_into
+
+    def slow(*args):
+        entered.set()
+        assert release.wait(5)
+        return original(*args)
+
+    native.batch_get_into = slow
+    try:
+        pool.add("R", {"a": SPEC})
+        assert entered.wait(5)
+        pool.cancel("R")
+        assert pool.stats()["active_reads"] == 1
+        assert pool.stats()["retained_bytes"] >= 40
+    finally:
+        release.set()
+        pool.close()
+
+
+def test_uncertain_get_is_fatal_not_cache_miss():
+    pool, native, _ = make_pool()
+    native.batch_get_into = lambda *args: [-901]
+    try:
+        spec = StoreLoadSpec("a", SPEC, 0, "R")
+        pool.ready("L", spec)
+        wait(lambda: pool._normal_loads["L"].future.done())
+        with pytest.raises(EmbeddingStoreError):
+            pool.dispatch({"L": spec})
+        with pytest.raises(EmbeddingStoreError):
+            pool.close()
+        assert pool.client._read_buffer is not None
+        assert pool.region.blocks is not None
+    finally:
+        # Fake native implementation has no actual in-flight transfer.
+        # Only this mock test may manually remove the simulated poison.
+        pool.client._poisoned = False
+        pool.client.close()
+        pool.region.cleanup()
+
+
+def test_worker_private_submit_forbidden():
+    client = MooncakeEmbeddingStoreClient(MemoryStore(), read_buffer_bytes=160)
+    loader = MemfdWorkerLoader(client, "test")
+    try:
+        with pytest.raises(RuntimeError, match="shared loads"):
+            loader.submit("L", StoreLoadSpec("a", SPEC, 0, "R"), "cpu")
+    finally:
+        loader.shutdown()
+        client.close()
+
+
+def test_worker_h2d_completion_ack_controls_shared_range(monkeypatch):
+    pool, _, _ = make_pool()
+    client = MooncakeEmbeddingStoreClient(MemoryStore(), read_buffer_bytes=160)
+    loader = MemfdWorkerLoader(client, "test")
+    done = threading.Event()
+    try:
+        pool.add("R", {"a": SPEC})
+        wait(lambda: pool.stats()["active_reads"] == 0)
+        spec = StoreLoadSpec("a", SPEC, 0, "R")
+        assert pool.ready("L", spec)
+        loader.submit_memfd(
+            pool.dispatch({"L": spec}), pool.descriptor, "cpu", pool.stats()
+        )
+        source = next(iter(loader._shared_readers.values()))
+        monkeypatch.setattr(
+            source.client, "copy_completed", lambda copy, wait=False: done.is_set()
+        )
+        cache = {}
+        results, copied = loader.progress(cache, "cpu", lambda *args: None)
+        assert results == {"L": True} and not copied and not cache
+        pool.complete(results, copied)
+        pool.cancel("R")
+        assert pool.stats()["leased_items"] == 1
+        done.set()
+        results, copied = loader.progress(cache, "cpu", lambda *args: None)
+        assert copied == {"L"}
+        pool.complete(results, copied)
+        assert pool.stats()["leased_items"] == 0
+    finally:
+        done.set()
+        loader.shutdown()
+        pool.close()
+        client.close()
+
+
+def test_actual_worker_entrypoint_copies_shared_load_without_private_get():
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
+        ECMooncakeConnectorMetadata,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import (
+        ECMooncakeWorker,
+    )
+
+    pool, _, value = make_pool()
+    client = MooncakeEmbeddingStoreClient(MemoryStore(), read_buffer_bytes=160)
+    loader = MemfdWorkerLoader(client, "test")
+    worker = ECMooncakeWorker.__new__(ECMooncakeWorker)
+    worker._memfd_prefetch = True
+    worker._producer_pushes = MagicMock()
+    worker._output_store = MagicMock()
+    worker._store_loader = loader
+    worker._buffer_device = "cpu"
+    worker._bind_push_source = MagicMock()
+    try:
+        pool.add("R", {"a": SPEC})
+        wait(lambda: pool.stats()["active_reads"] == 0)
+        spec = StoreLoadSpec("a", SPEC, 0, "R")
+        assert pool.ready("L", spec)
+        metadata = ECMooncakeConnectorMetadata(
+            store_shared_loads=pool.dispatch({"L": spec}),
+            store_shared_region=pool.descriptor,
+            store_prefetch_stats=pool.stats(),
+        )
+        cache = {}
+        worker.start_save_caches(metadata, cache)
+        assert torch.equal(cache["a"], value)
+        assert worker._store_copy_done == {"L"}
+        assert worker._shared_read_buffer_bytes == 160 and client._read_buffer is None
+        pool.complete(worker._store_read_results, worker._store_copy_done)
+        assert worker._bind_push_source.call_count == 1
+    finally:
+        loader.shutdown()
+        pool.close()
+        client.close()
+
+
+def test_actual_scheduler_shared_metadata_and_completion(monkeypatch):
+    from tests.v1.ec_connector.unit.test_cross_encoder_cache import (
+        _empty_store_step,
+        _store_request,
+    )
+    from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import metadata as meta
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler as sched
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
+        memfd_prefetch as shared,
+    )
+    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+    from vllm.v1.outputs import ECConnectorOutput
+
+    monkeypatch.setattr(sched, "ensure_mooncake_available", lambda: None)
+    monkeypatch.setattr(
+        shared,
+        "create_mooncake_embedding_prefetch_client",
+        lambda size: MooncakeEmbeddingStoreClient(
+            MemoryStore(), read_buffer_bytes=size
+        ),
+    )
+    config = create_ec_vllm_config(
+        ec_role="ec_producer", dtype=torch.float32, encoder_output_widths={"image": 2}
+    )
+    config.model_config.multimodal_config = None
+    config.lora_config = None
+    config.ec_transfer_config.ec_connector_extra_config.update(
+        cross_encoder_cache=True,
+        store_prefetch=True,
+        store_prefetch_backend="memfd",
+        store_cpu_buffer_bytes=160,
+        store_prefetch_buffer_bytes=80,
+    )
+    scheduler = sched.ECMooncakeScheduler(config)
+    manager = EncoderCacheManager(16)
+    scheduler.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    scheduler.bind_encoder_cache_allocator(manager, 8)
+    loader_client = MooncakeEmbeddingStoreClient(MemoryStore(), read_buffer_bytes=160)
+    loader = MemfdWorkerLoader(loader_client, "unused")
+    try:
+        pool = scheduler._scheduler_prefetch
+        value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+        pool.client.put_tensor(make_embedding_key(pool.namespace, "a"), value)
+        request = _store_request("R", {"a": SPEC})
+        scheduler.on_new_request(request)
+        wait(lambda: pool.stats()["completed"] == 1)
+        assert manager.num_free_slots == 16  # prefetch requires no GPU admission
+        assert not scheduler.ensure_cache_available(request, 0)
+        step = scheduler.build_connector_meta(_empty_store_step())
+        assert not step.store_loads and len(step.store_shared_loads) == 1
+        assert step.store_prefetch_stats["scheduler_side"] == 1
+        # Exercise the real Scheduler output encoding, not only Python objects.
+        from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+
+        decoder = MsgpackDecoder(type(step))
+        step = decoder.decode(MsgpackEncoder().encode(step))
+        loader.submit_memfd(
+            step.store_shared_loads,
+            step.store_shared_region,
+            "cpu",
+            step.store_prefetch_stats,
+        )
+        cache = {}
+        results, copied = loader.progress(cache, "cpu", lambda *args: None)
+        assert copied and torch.equal(cache["a"], value)
+        scheduler.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=meta.ECMooncakeWorkerMetadata(
+                    store_read_results=results, store_copy_done=copied
+                )
+            )
+        )
+        assert scheduler.ensure_cache_available(request, 0)
+        assert pool.stats()["leased_items"] == 0
+        scheduler.request_finished(request)
+        scheduler.reset()
+        loader.reset()
+    finally:
+        loader.shutdown()
+        scheduler.close()
+        loader_client.close()
