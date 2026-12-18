@@ -161,7 +161,9 @@ class ECSharedRegion:
                     host_error_text(err),
                 )
             else:
-                logger.debug("Registered host memory %.2f MB", self._blocks_nbytes / 1e6)
+                logger.debug(
+                    "Registered host memory %.2f MB", self._blocks_nbytes / 1e6
+                )
                 self._is_pinned = True
 
     def cleanup(self, keep_mapping: bool = False) -> None:
