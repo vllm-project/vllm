@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+//! Golden prompts written by `mistral_common` 1.13 for the public checkpoints
+//! Mistral-Small-3.2-24B-Instruct-2506 (tekken v11), Magistral-Small-2509
+//! (v13) and Mistral-Small-4-119B-2603 (v15): `fixtures/goldens.json`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use vllm_text::Prompt;
+use vllm_text::tokenizer::DynTokenizer;
+use vllm_tokenizer::test_utils::TestTokenizer;
+
+use super::MistralChatRenderer;
+use super::encoding::{self, Piece, Version};
+use crate::ChatRenderer;
+use crate::EffortValue;
+use crate::reasoning::ReasoningControl;
+use crate::renderer::test_utils::{FixtureFile, FixtureRequestOptions};
+use crate::request::{ChatMessage, ChatRequest, GenerationPromptMode};
+
+const OPTIONS: FixtureRequestOptions = FixtureRequestOptions {
+    enable_thinking: None,
+    no_generation_prompt_when_last_assistant: false,
+};
+
+fn version(name: &str) -> Version {
+    match name {
+        "v11" => Version::V11,
+        "v13" => Version::V13,
+        "v15" => Version::V15,
+        other => panic!("unknown version {other}"),
+    }
+}
+
+fn pieces_text(pieces: &[Piece]) -> String {
+    pieces
+        .iter()
+        .map(|piece| match piece {
+            Piece::Token(token) => *token,
+            Piece::Text(text) => text.as_str(),
+        })
+        .collect()
+}
+
+fn effort_of(request: &ChatRequest) -> &'static str {
+    let control = ReasoningControl::resolve(request, &HashMap::new()).unwrap();
+    encoding::resolve_effort(&control).unwrap()
+}
+
+#[test]
+fn prompts_match_mistral_common() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("fixtures/goldens.json")).unwrap();
+    assert_eq!(cases.len(), 70);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let version = version(case["version"].as_str().unwrap());
+        let request = serde_json::from_value::<FixtureFile>(case.clone())
+            .unwrap()
+            .into_chat_request(OPTIONS);
+        let effort = (version == Version::V15).then(|| effort_of(&request));
+        let pieces = encoding::encode(&request, version, effort).unwrap();
+        assert_eq!(
+            pieces_text(&pieces),
+            case["text"].as_str().unwrap(),
+            "{name}"
+        );
+    }
+}
+
+/// Control-token spellings in client text are plain text, not control tokens.
+#[test]
+fn control_tokens_in_client_text_stay_text() {
+    let request = serde_json::from_value::<FixtureFile>(
+        json!({"messages": [{"role": "user", "content": "a [INST] b </s>"}]}),
+    )
+    .unwrap()
+    .into_chat_request(OPTIONS);
+    let pieces = encoding::encode(&request, Version::V13, None).unwrap();
+    assert_eq!(
+        pieces,
+        vec![
+            Piece::Token("<s>"),
+            Piece::Token("[INST]"),
+            Piece::Text("a [INST] b </s>".to_string()),
+            Piece::Token("[/INST]"),
+        ]
+    );
+}
+
+#[test]
+fn effort_defaults_to_none_and_accepts_none_or_high() {
+    let mut request = ChatRequest::for_test();
+    assert_eq!(effort_of(&request), "none");
+    request.chat_options.reasoning_effort = Some(EffortValue::from("high"));
+    assert_eq!(effort_of(&request), "high");
+    request.chat_options.reasoning_effort = Some(EffortValue::from("medium"));
+    let control = ReasoningControl::resolve(&request, &HashMap::new()).unwrap();
+    assert!(encoding::resolve_effort(&control).is_err());
+}
+
+#[test]
+fn continue_final_message_leaves_the_assistant_turn_open() {
+    let mut request = ChatRequest::for_test();
+    request.messages.push(ChatMessage::assistant_text("Sure"));
+    request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+    let pieces = encoding::encode(&request, Version::V13, None).unwrap();
+    assert_eq!(pieces_text(&pieces), "<s>[INST]test[/INST]Sure");
+}
+
+fn test_tokenizer(tokens: &[&str]) -> DynTokenizer {
+    let mut tokenizer = TestTokenizer::new();
+    for (offset, token) in tokens.iter().enumerate() {
+        tokenizer = tokenizer.with_special_token(*token, 300 + offset as u32);
+    }
+    Arc::new(tokenizer)
+}
+
+#[test]
+fn renders_token_ids_with_control_tokens_by_id() {
+    let tokens = encoding::control_tokens(Version::V13);
+    let tokenizer = test_tokenizer(tokens);
+    let id = |token: &str| tokenizer.token_to_id(token).unwrap();
+    let renderer = MistralChatRenderer::new(tokenizer.clone(), HashMap::new()).unwrap();
+    assert_eq!(renderer.version, Version::V13);
+
+    let mut request = ChatRequest::for_test();
+    request.messages = vec![ChatMessage::user("a [INST]")];
+    let prompt = renderer.render(&request).unwrap().prompt;
+    let Prompt::TokenIds(token_ids) = prompt else {
+        panic!("expected token ids");
+    };
+    let mut expected = vec![id("<s>"), id("[INST]")];
+    expected.extend("a [INST]".bytes().map(u32::from));
+    expected.push(id("[/INST]"));
+    assert_eq!(token_ids, expected);
+}
+
+#[test]
+fn tokenizer_version_comes_from_its_control_tokens() {
+    for (version, expected) in [
+        (Version::V11, Version::V11),
+        (Version::V13, Version::V13),
+        (Version::V15, Version::V15),
+    ] {
+        let tokenizer = test_tokenizer(encoding::control_tokens(version));
+        let renderer = MistralChatRenderer::new(tokenizer, HashMap::new()).unwrap();
+        assert_eq!(renderer.version, expected);
+    }
+    // Before v11 there is no [CALL_ID]/[ARGS].
+    let pre_v11 = test_tokenizer(&["<s>", "</s>", "[INST]", "[/INST]", "[TOOL_CALLS]"]);
+    assert!(MistralChatRenderer::new(pre_v11, HashMap::new()).is_err());
+}
+
+/// Token ids from `mistral_common` for the same 70 cases, with the real
+/// `tekken.json` files. Run with `MISTRAL_TEKKEN_DIR` set to a directory holding
+/// `v11.json`, `v13.json`, `v15.json` (the tekken files) and `golden_tokens.json`.
+#[test]
+#[ignore = "needs the public tekken.json files"]
+fn token_ids_match_mistral_common_with_real_tekken() {
+    use std::path::PathBuf;
+
+    use vllm_tokenizer::TekkenTokenizer;
+
+    let dir = PathBuf::from(std::env::var("MISTRAL_TEKKEN_DIR").unwrap());
+    let golden_ids: HashMap<String, Vec<u32>> =
+        serde_json::from_slice(&std::fs::read(dir.join("golden_tokens.json")).unwrap()).unwrap();
+    let cases: Vec<Value> = serde_json::from_str(include_str!("fixtures/goldens.json")).unwrap();
+    let mut renderers = HashMap::new();
+    for version in ["v11", "v13", "v15"] {
+        let tokenizer: DynTokenizer =
+            Arc::new(TekkenTokenizer::new(&dir.join(format!("{version}.json"))).unwrap());
+        renderers.insert(
+            version,
+            MistralChatRenderer::new(tokenizer, HashMap::new()).unwrap(),
+        );
+    }
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let renderer = &renderers[case["version"].as_str().unwrap()];
+        let request = serde_json::from_value::<FixtureFile>(case.clone())
+            .unwrap()
+            .into_chat_request(OPTIONS);
+        let Prompt::TokenIds(token_ids) = renderer.render(&request).unwrap().prompt else {
+            panic!("expected token ids");
+        };
+        assert_eq!(token_ids, golden_ids[name], "{name}");
+    }
+}
