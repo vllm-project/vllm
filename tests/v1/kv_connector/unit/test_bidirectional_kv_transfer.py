@@ -1303,34 +1303,53 @@ def test_host_pull_abort_stops_decode_staging():
     assert_scheduler_empty(scheduler)
 
 
-@pytest.mark.parametrize("source", ["local", "remote", "reset"])
-def test_host_pull_reuses_only_previously_staged_prefix(source):
-    """A local refill after cache reset cannot inherit the old host hint."""
-    previous_remote = source != "local"
-    scheduler, bs = _host_pull_scheduler(num_blocks=4)
-    prev = create_request(
-        request_id=4,
-        block_size=bs,
-        common_prefix_len=2 * bs,
-        num_tokens=2 * bs,
-        num_remote_blocks=2,
-        max_tokens=1,
-        do_remote_prefill=previous_remote,
-    )
-    scheduler.add_request(prev)
-    so = scheduler.schedule()
-    if previous_remote:
-        scheduler.update_from_output(
-            so, create_model_runner_output(reqs=[], finished_recving={prev.request_id})
+@pytest.mark.parametrize(
+    "source,intervening,reuse",
+    [
+        ("local", 0, False),
+        ("reset", 0, False),
+        ("reset", 1, False),
+        ("remote", 0, True),
+        ("remote", 7, True),
+        ("remote", 8, False),
+    ],
+)
+def test_host_pull_reuses_only_previously_staged_prefix(source, intervening, reuse):
+    """An APC hit needs an unchanged row from one of the last eight exports."""
+    scheduler, bs = _host_pull_scheduler(num_blocks=4 + 2 * intervening)
+
+    def run_turn(request_id, common_prefix_len, *, remote=True):
+        req = create_request(
+            request_id=request_id,
+            block_size=bs,
+            common_prefix_len=common_prefix_len,
+            num_tokens=2 * bs,
+            num_remote_blocks=2,
+            max_tokens=1,
+            do_remote_prefill=remote,
         )
+        scheduler.add_request(req)
         so = scheduler.schedule()
-    first = list(so.scheduled_new_reqs[0].block_ids[0])
-    scheduler.update_from_output(so, create_model_runner_output(reqs=[prev]))
-    if previous_remote:
-        so = scheduler.schedule()
-        scheduler.update_from_output(
-            so, create_model_runner_output(reqs=[], finished_sending={prev.request_id})
-        )
+        if remote:
+            scheduler.update_from_output(
+                so, create_model_runner_output([], finished_recving={req.request_id})
+            )
+            so = scheduler.schedule()
+        else:
+            assert so.num_scheduled_tokens[req.request_id] == 2 * bs
+        rows = list(so.scheduled_new_reqs[0].block_ids[0])
+        scheduler.update_from_output(so, create_model_runner_output([req]))
+        if remote:
+            so = scheduler.schedule()
+            assert req.request_id in so.kv_connector_metadata.reqs_to_send
+            scheduler.update_from_output(
+                so, create_model_runner_output([], finished_sending={req.request_id})
+            )
+        return rows
+
+    first = run_turn(4, 2 * bs, remote=source != "local")
+    for i in range(intervening):
+        run_turn(7 + i, 0)
 
     if source == "reset":
         pool = scheduler.kv_cache_manager.block_pool
@@ -1339,19 +1358,8 @@ def test_host_pull_reuses_only_previously_staged_prefix(source):
         assert old_hash is not None
         assert scheduler.reset_prefix_cache()
         assert pool.blocks[old_id].block_hash is None
-        refill = create_request(
-            request_id=6,
-            block_size=bs,
-            num_tokens=2 * bs,
-            common_prefix_len=2 * bs,
-            max_tokens=1,
-        )
-        scheduler.add_request(refill)
-        so = scheduler.schedule()
-        assert so.num_scheduled_tokens[refill.request_id] == 2 * bs
-        first = list(so.scheduled_new_reqs[0].block_ids[0])
+        first = run_turn(6, 2 * bs, remote=False)
         assert first[1] == old_id
-        scheduler.update_from_output(so, create_model_runner_output(reqs=[refill]))
         new_hash = pool.blocks[first[1]].block_hash
         assert new_hash == old_hash and new_hash is not old_hash
 
@@ -1378,7 +1386,7 @@ def test_host_pull_reuses_only_previously_staged_prefix(source):
     meta = so.kv_connector_metadata
     assert isinstance(meta, NixlConnectorMetadata)
     saved = meta.reqs_to_save[curr.request_id].local_block_ids[0]
-    assert list(saved) == (table[2:] if source == "remote" else table)
+    assert list(saved) == (table[2:] if reuse else table)
     scheduler.update_from_output(so, create_model_runner_output(reqs=[curr]))
     so = scheduler.schedule()
     scheduler.update_from_output(

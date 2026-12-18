@@ -3,6 +3,7 @@
 """Pull-specific scheduler-side logic for the NIXL connector."""
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -61,8 +62,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # Only live bidirectional requests need the full table across steps.
         self._host_staging: dict[str, _HostStaging] = {}
-        # Bounded hint for consecutive turns. Do not retain requests or leases.
-        self._last_host_prefix: dict[int, bytes] = {}
+        # Keep hints across interleaved turns without retaining requests or leases.
+        self._recent_host_prefixes: deque[dict[int, bytes]] = deque(maxlen=8)
         if self._bidirectional_host:
             if vllm_config.scheduler_config.async_scheduling:
                 raise ValueError(
@@ -227,8 +228,10 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                                 block.block_hash is not None
                                 and block.block_hash_num_tokens
                                 == (i + 1) * self.block_size
-                                and self._last_host_prefix.get(block.block_id)
-                                is block.block_hash
+                                and any(
+                                    prefix.get(block.block_id) is block.block_hash
+                                    for prefix in reversed(self._recent_host_prefixes)
+                                )
                             ):
                                 ready.add(block.block_id)
                         self._host_staging[request.request_id] = _HostStaging(
@@ -271,7 +274,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         if not self.is_bidirectional_kv_xfer_enabled:
             return super()._build_save_meta(meta, scheduler_output)
         if scheduler_output.preempted_req_ids:
-            self._last_host_prefix.clear()
+            self._recent_host_prefixes.clear()
             for rid in scheduler_output.preempted_req_ids:
                 if (state := self._host_staging.get(rid)) is not None:
                     state.invalidate()
@@ -380,7 +383,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # objects themselves, never an object ID or just a physical ID.
             # Partial blocks and changed allocations must be copied again.
             complete = request.num_computed_tokens // self.block_size
-            self._last_host_prefix = {
+            prefix: dict[int, bytes] = {
                 b.block_id: b.block_hash
                 for i, (b, used, exported) in enumerate(
                     zip(staging.blocks, staging.table, block_ids[0])
@@ -390,6 +393,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                 and b.block_hash is not None
                 and b.block_hash_num_tokens == (i + 1) * self.block_size
             }
+            self._recent_host_prefixes.append(prefix)
         # TODO: check whether block_ids actually ever be 0. If not we could
         # remove the conditional below
         delay_free_blocks = any(len(group) > 0 for group in block_ids)
