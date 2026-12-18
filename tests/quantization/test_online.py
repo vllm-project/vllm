@@ -100,6 +100,9 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsW4A4Nvfp4MoEMethod,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+from vllm.model_executor.layers.quantization.input_hadamard import (
+    InputHadamardLinearMethod,
+)
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
     ModelOptLinearMethod,
@@ -289,6 +292,42 @@ def test_online_linear_methods_resolve_activation_quant_key(
     assert resolved is not None and resolved[3].activation == activation_quant_key
 
 
+@pytest.mark.parametrize(
+    "explicit, strict", [(False, False), (True, False), (False, True)]
+)
+@pytest.mark.parametrize("hadamard_size", [None, 32])
+def test_online_mxfp4_linear_target(
+    default_vllm_config, monkeypatch, explicit, strict, hadamard_size
+):
+    """FlyDSL may run implicit MXFP4 as FP8 only outside strict mode."""
+    spec = QuantSpec(
+        weight=kMxfp4Static,
+        hadamard_size=hadamard_size,
+        **({"activation": kMxfp4Dynamic} if explicit else {}),
+    )
+    args = QuantizationConfigArgs(targets={"*linear*": spec})
+    default_vllm_config.model_config = SimpleNamespace(
+        quantization_config=args, dtype=torch.bfloat16
+    )
+    kernel = linear_kernels.Rdna4Mxfp4LinearKernel
+    monkeypatch.setattr(kernel, "is_supported", Mock(return_value=(True, None)))
+    monkeypatch.setattr(
+        linear_kernels, "_resolve_backend_kernels", Mock(return_value=[kernel])
+    )
+    monkeypatch.setattr(linear_kernels.envs, "VLLM_STRICT_QUANT_SCHEME", strict)
+    config = OnlineQuantizationConfig(args)
+    if explicit or strict:
+        with pytest.raises(ValueError, match="Failed to find a kernel"):
+            config.get_quant_method(_TestLinear(), "linear")
+    else:
+        method = config.get_quant_method(_TestLinear(), "linear")
+        if hadamard_size is not None:
+            assert isinstance(method, InputHadamardLinearMethod)
+            method = method.quant_method
+        assert isinstance(method, Mxfp4OnlineLinearMethod)
+        assert method.kernel.config.activation_quant_key == kFp8DynamicTokenSym
+
+
 @pytest.mark.parametrize("targets", [False, True])
 @pytest.mark.parametrize(
     "spec",
@@ -456,10 +495,6 @@ def test_online_nvfp4_weight_only_linear_matches_dequantized_weight(
 def test_online_hadamard_target_wraps_resolved_method(default_vllm_config) -> None:
     """`hadamard_size` on a `targets` spec wraps the method built with the
     resolved activation key in `InputHadamardLinearMethod`."""
-    from vllm.model_executor.layers.quantization.input_hadamard import (
-        InputHadamardLinearMethod,
-    )
-
     args = QuantizationConfigArgs(
         targets={
             "*linear*": QuantSpec(weight="mxfp4", activation=None, hadamard_size=32)
