@@ -12,19 +12,19 @@ import regex as re
 DEFAULT_GLOBAL_SEGMENT_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_TENANT_ID = "default"
+DEFAULT_CLIENT_SERVER_ADDRESS = "127.0.0.1:50052"
 
 
-MooncakeMode = Literal["embedded", "standalone-store"]
+MooncakeMode = Literal["embedded", "standalone-store", "dummy-client"]
 
 
 @dataclass(slots=True)
 class MooncakeStoreConfig:
     """Configuration for MooncakeDistributedStore.
 
-    `mode` selects the topology: `embedded` (each rank contributes
-    `global_segment_size` in-process) or `standalone-store` (rank
-    contributes 0; an external `mooncake_client` process owns the pool
-    and the SSD tier).
+    `embedded` ranks contribute storage. `standalone-store` ranks run
+    a RealClient without contributing storage. `dummy-client` ranks
+    forward Store requests to a local `mooncake_client` process.
     """
 
     metadata_server: str
@@ -39,9 +39,10 @@ class MooncakeStoreConfig:
     # ``device_name`` of each physical GPU's store client, indexed by
     # physical GPU ID. Replaces ``device_name`` when set.
     device_name_per_gpu: list[str] | None = None
+    client_server_address: str = DEFAULT_CLIENT_SERVER_ADDRESS
 
     def __post_init__(self) -> None:
-        if self.mode not in ("embedded", "standalone-store"):
+        if self.mode not in ("embedded", "standalone-store", "dummy-client"):
             raise ValueError(f"unknown Mooncake mode: {self.mode!r}")
         names = self.device_name_per_gpu
         if names is not None:
@@ -59,21 +60,25 @@ class MooncakeStoreConfig:
             raise ValueError("local_buffer_size must be > 0")
         if self.mode == "embedded" and self.global_segment_size == 0:
             raise ValueError("embedded mode requires global_segment_size > 0")
-        if self.mode == "standalone-store" and self.global_segment_size != 0:
-            raise ValueError("standalone-store mode requires global_segment_size == 0")
+        if self.mode != "embedded" and self.global_segment_size != 0:
+            raise ValueError(f"{self.mode} mode requires global_segment_size == 0")
 
     @staticmethod
     def from_file(file_path: str) -> "MooncakeStoreConfig":
         with open(file_path) as file:
             config = json.load(file)
+        mode = config.get("mode", "embedded")
+        default_segment_size = (
+            0 if mode == "dummy-client" else DEFAULT_GLOBAL_SEGMENT_SIZE
+        )
         return MooncakeStoreConfig(
             metadata_server=config.get("metadata_server", ""),
             master_server_address=config.get("master_server_address", ""),
             protocol=config.get("protocol", "rdma"),
             device_name=config.get("device_name", ""),
-            mode=config.get("mode", "embedded"),
+            mode=mode,
             global_segment_size=_parse_size(
-                config.get("global_segment_size", DEFAULT_GLOBAL_SEGMENT_SIZE)
+                config.get("global_segment_size", default_segment_size)
             ),
             local_buffer_size=_parse_size(
                 config.get("local_buffer_size", DEFAULT_LOCAL_BUFFER_SIZE)
@@ -81,6 +86,9 @@ class MooncakeStoreConfig:
             enable_offload=bool(config.get("enable_offload", False)),
             tenant_id=_normalize_tenant_id(config.get("tenant_id", DEFAULT_TENANT_ID)),
             device_name_per_gpu=config.get("device_name_per_gpu"),
+            client_server_address=config.get(
+                "client_server_address", DEFAULT_CLIENT_SERVER_ADDRESS
+            ),
         )
 
     @staticmethod
@@ -173,10 +181,13 @@ def setup_mooncake_store(
         engine: Inner TransferEngine to reuse. `None` creates one inside setup.
 
     Raises:
+        ValueError: The configuration selects the KV-only DummyClient mode.
         RuntimeError: Store setup failed, or this Mooncake build cannot reuse
             an existing TransferEngine.
 
     """
+    if config.mode == "dummy-client":
+        raise ValueError("dummy-client mode requires MooncakeStoreConnector")
     setup_kwargs: dict[str, Any] = {}
     if config.tenant_id != DEFAULT_TENANT_ID:
         setup_kwargs["tenant_id"] = config.tenant_id
