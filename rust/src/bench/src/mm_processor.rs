@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
+use fs_err as fs;
 use futures::future::join_all;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -672,7 +673,7 @@ fn write_result_json(
         mm_processor_stats,
     };
     let json = serde_json::to_string_pretty(&result).context("failed to serialize result")?;
-    std::fs::write(path, format!("{json}\n")).with_context(|| format!("failed to write {path}"))?;
+    fs::write(path, format!("{json}\n"))?;
     Ok(())
 }
 

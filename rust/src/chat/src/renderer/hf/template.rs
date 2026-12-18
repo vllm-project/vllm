@@ -7,10 +7,10 @@
 //! - thinking-related detection/state is removed
 //! - special tokens are wired to `vllm_text::backends::hf::HfSpecialTokens`
 
+use fs_err as fs;
 use std::collections::HashMap;
 use std::error::Error as _;
 use std::ffi::OsStr;
-use std::fs;
 use std::iter;
 use std::path::Path;
 

@@ -6,13 +6,14 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use base64::Engine as _;
+use fs_err as fs;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use thiserror_ext::AsReport as _;
 use tracing::{info, warn};
 
 use crate::incremental::ByteDecodeStream;
-use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer, parse_checkpoint_json};
+use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer, read_checkpoint_json};
 
 /// Default regex pattern used when loading tiktoken from a BPE file. This is
 /// the same `cl100k_base` pattern that HuggingFace transformers uses as its
@@ -330,13 +331,8 @@ struct LoadedTiktokenConfig {
 
 impl LoadedTiktokenConfig {
     fn load(path: &Path, vocab_size: Option<u32>) -> Result<Self> {
-        let content = std::fs::read_to_string(path).map_err(|error| {
-            backend!(
-                "failed to read tiktoken file {}: {}",
-                path.display(),
-                error.as_report()
-            )
-        })?;
+        let content = fs::read_to_string(path)
+            .map_err(|error| backend!("failed to read tiktoken file: {}", error.as_report()))?;
         let mut encoder: FxHashMap<Vec<u8>, u32> =
             FxHashMap::with_capacity_and_hasher(content.lines().count(), Default::default());
         for line in content.lines() {
@@ -363,10 +359,7 @@ impl LoadedTiktokenConfig {
         let added_tokens_by_id = parent_dir
             .map(|dir| dir.join("tokenizer_config.json"))
             .filter(|p| p.exists())
-            .and_then(|config_path| {
-                let content = std::fs::read_to_string(&config_path).ok()?;
-                parse_checkpoint_json(&content).ok()
-            })
+            .and_then(|config_path| read_checkpoint_json(&config_path).ok())
             .map(|config: TiktokenTokenizerConfig| config.added_tokens_decoder)
             .unwrap_or_default();
 

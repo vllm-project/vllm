@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fs_err as fs;
 use hf_hub::api::tokio::{Api, ApiBuilder, ApiError, ApiRepo, Progress};
 use hf_hub::{Cache, Repo, RepoType};
 use serde::Serialize;
@@ -211,7 +212,7 @@ fn materialize_config(
     overrides: &HfOverrides,
 ) -> anyhow::Result<tempfile::TempPath> {
     let mut config: serde_json::Value = match path {
-        Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+        Some(path) => serde_json::from_slice(&fs::read(path)?)?,
         None => serde_json::json!({}),
     };
     anyhow::ensure!(config.is_object(), "HF model config must be a JSON object");
@@ -502,7 +503,7 @@ impl HubFiles {
         // Like `huggingface_hub`, cache the absence so later loads skip the listing.
         let dir = self.no_exist_dir(&listing.commit);
         if let Err(error) =
-            std::fs::create_dir_all(&dir).and_then(|()| std::fs::File::create(dir.join(filename)))
+            fs::create_dir_all(&dir).and_then(|()| fs::File::create(dir.join(filename)))
         {
             warn!(
                 "failed to record that model '{}' has no '{filename}' in the HF cache, \

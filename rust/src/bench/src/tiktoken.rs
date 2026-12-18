@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use fs_err as fs;
 use rustc_hash::FxHashMap;
 
 use crate::error::{BenchError, Result};
@@ -41,7 +42,7 @@ impl TiktokenTokenizer {
         special_token_ids: Vec<u32>,
         pattern: Option<&str>,
     ) -> Result<Self> {
-        let content = std::fs::read_to_string(model_path)
+        let content = fs::read_to_string(model_path)
             .map_err(|e| BenchError::Tokenizer(format!("Failed to read tiktoken model: {e}")))?;
 
         let mut encoder: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
@@ -360,7 +361,7 @@ fn build_tiktoken(
 
 /// Count base tokens in a tiktoken .model file without fully parsing it.
 fn count_base_tokens(model_path: &Path) -> Result<u32> {
-    let content = std::fs::read_to_string(model_path)
+    let content = fs::read_to_string(model_path)
         .map_err(|e| BenchError::Tokenizer(format!("Failed to read tiktoken model: {e}")))?;
     let count = content
         .lines()

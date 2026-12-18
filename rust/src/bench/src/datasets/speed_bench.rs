@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use fs_err as fs;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -30,7 +31,7 @@ pub async fn download_speed_bench(config: SpeedBenchConfig) -> Result<String> {
     let config_name = config.as_str();
 
     let dir = cache_dir();
-    std::fs::create_dir_all(&dir)?;
+    fs::create_dir_all(&dir)?;
     let cache_path = dir.join(format!("speed-bench-{config_name}.json"));
 
     // Return cached file if it exists
@@ -136,7 +137,7 @@ pub async fn download_speed_bench(config: SpeedBenchConfig) -> Result<String> {
 
     // Save to cache
     let json_str = serde_json::to_string(&all_rows)?;
-    std::fs::write(&cache_path, &json_str)?;
+    fs::write(&cache_path, &json_str)?;
 
     let path_str = cache_path.to_string_lossy().to_string();
     tracing::info!(
@@ -166,11 +167,8 @@ pub fn load_speed_bench_dataset(
     max_input_len: Option<usize>,
     use_token_ids: bool,
 ) -> Result<Vec<SampleRequest>> {
-    let content = std::fs::read_to_string(dataset_path).map_err(|e| {
-        BenchError::Config(format!(
-            "Failed to read SPEED-Bench file '{dataset_path}': {e}"
-        ))
-    })?;
+    let content = fs::read_to_string(dataset_path)
+        .map_err(|e| BenchError::Config(format!("Failed to read SPEED-Bench file: {e}")))?;
 
     let entries: Vec<serde_json::Value> = serde_json::from_str(&content)
         .map_err(|e| BenchError::Config(format!("Invalid JSON in SPEED-Bench file: {e}")))?;

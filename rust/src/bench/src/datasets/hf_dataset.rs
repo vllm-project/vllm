@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use fs_err as fs;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -452,7 +453,7 @@ async fn read_shards(
 
 /// Read up to `limit` rows from a parquet file as JSON objects.
 fn read_parquet_rows(path: &Path, limit: usize) -> Result<Vec<serde_json::Value>> {
-    let file = std::fs::File::open(path)?;
+    let file = fs::File::open(path)?.into_file();
     let reader = SerializedFileReader::new(file)
         .map_err(|e| BenchError::Config(format!("failed to open parquet shard: {e}")))?;
     let iter = reader
@@ -473,7 +474,7 @@ fn read_parquet_rows(path: &Path, limit: usize) -> Result<Vec<serde_json::Value>
 /// Read up to `limit` rows from a native JSON data file: a JSON array of objects, an
 /// object wrapping a single array field, or JSON Lines.
 fn read_json_rows(path: &Path, limit: usize) -> Result<Vec<serde_json::Value>> {
-    let content = std::fs::read_to_string(path)?;
+    let content = fs::read_to_string(path)?;
 
     let doc: Option<serde_json::Value> = serde_json::from_str(&content).ok();
     let mut rows = match doc {
