@@ -8166,7 +8166,7 @@ def test_kv_cache_manager_encapsulation_helpers():
     # Deferred block return round-trip.
     popped = manager.pop_blocks_for_free(req)
     assert popped
-    manager.free_blocks(reversed(popped))
+    manager.free_blocks(popped)
     assert manager.get_num_free_blocks() == initial_free
 
     # Block-ID refcount pinning round-trip.
