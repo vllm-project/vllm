@@ -421,6 +421,10 @@ vllm-bench mm-processor \
 `--max-concurrency` defaults to `1`, matching Python's serial driver; raise it
 to measure a concurrent serving-style workload.
 
+Use `--ignore-eos` to prevent early stopping on EOS during warmup and measurement.
+The console and JSON report the actual number of output tokens
+(`total_output_tokens`) across successful measured requests, excluding warmups.
+
 </details>
 
 ## Supported Backends
@@ -736,6 +740,7 @@ Offline multimodal preprocessing latency benchmark (mirrors `vllm bench mm-proce
 | `--output-json` | — | Path to write aggregate stats as JSON (same schema as Python) |
 | `--random-input-len` | `1024` | Text input length per prompt |
 | `--random-output-len` | `128` | Expected output length per prompt |
+| `--ignore-eos` | `false` | Continue generation after end-of-sequence tokens |
 | `--random-prefix-len` | `0` | Prefix token length per prompt |
 | `--random-range-ratio` | `0.0` | Input/output length range ratio (float or `{"input": i, "output": o}`) |
 | `--random-mm-base-items-per-request` | `1` | Base number of multimodal items per request |

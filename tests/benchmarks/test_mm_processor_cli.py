@@ -15,6 +15,7 @@ import pytest
 
 MODEL_NAME = "Qwen/Qwen2-VL-2B-Instruct"
 NUM_PROMPTS = 3
+OUTPUT_LEN = 4
 
 
 @pytest.mark.benchmark
@@ -33,7 +34,8 @@ def test_bench_mm_processor(tmp_path):
         "--random-input-len",
         "32",
         "--random-output-len",
-        "1",
+        str(OUTPUT_LEN),
+        "--ignore-eos",
         "--random-mm-base-items-per-request",
         "1",
         "--random-mm-num-mm-items-range-ratio",
@@ -64,8 +66,11 @@ def test_bench_mm_processor(tmp_path):
 
     payload = json.loads(output_json.read_text())
     assert payload["config"]["model"] == MODEL_NAME
+    assert payload["config"]["ignore_eos"] is True
     assert payload["completed"] == NUM_PROMPTS
     assert payload["failed"] == 0
+    # Count generated tokens from the measured requests only, excluding warmup.
+    assert payload["total_output_tokens"] == NUM_PROMPTS * OUTPUT_LEN
 
     # The benchmark exists to report per-stage processor timing. A text-only
     # request would complete without producing any of these stats.
