@@ -259,14 +259,17 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         && uv pip install --python /opt/venv/bin/python3 -r requirements/cuda.txt \
         --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
     else \
-        # uv searches --extra-index-url before --index-url, so the CUDA-specific
-        # PyTorch index goes in --extra-index-url to be searched first. With
-        # unsafe-first-match, PyTorch packages then come from that index rather
-        # than PyPI's default CUDA build (for example cu130 in a cu132 image).
-        uv pip install --python /opt/venv/bin/python3 -r requirements/cuda.txt \
-        --index-url https://pypi.org/simple \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
-        --index-strategy unsafe-first-match; \
+        # Scope PyTorch's CUDA index strictly to PyTorch ecosystem packages via
+        # --torch-backend so non-PyTorch deps (e.g. urllib3) always resolve from
+        # PyPI rather than stale mirrors on download.pytorch.org (#72367).
+        CUDA_TAG="cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.')" \
+        && if [ "${PYTORCH_CUDA_INDEX_BASE_URL}" = "https://download.pytorch.org/whl" ]; then \
+            TORCH_INDEX_ARGS="--torch-backend=${CUDA_TAG}"; \
+        else \
+            TORCH_INDEX_ARGS="--extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${CUDA_TAG}"; \
+        fi \
+        && uv pip install --python /opt/venv/bin/python3 -r requirements/cuda.txt \
+            ${TORCH_INDEX_ARGS}; \
     fi
 
 # Track PyTorch lib versions used during build and match in downstream instances.
@@ -413,10 +416,14 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         --index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
     else \
         echo "Installing build requirements..." \
+        && CUDA_TAG="cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.')" \
+        && if [ "${PYTORCH_CUDA_INDEX_BASE_URL}" = "https://download.pytorch.org/whl" ]; then \
+            TORCH_INDEX_ARGS="--torch-backend=${CUDA_TAG}"; \
+        else \
+            TORCH_INDEX_ARGS="--extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${CUDA_TAG}"; \
+        fi \
         && uv pip install --python /opt/venv/bin/python3 -r requirements/build/cuda.txt \
-        --index-url https://pypi.org/simple \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
-        --index-strategy unsafe-first-match; \
+            ${TORCH_INDEX_ARGS}; \
     fi
 
 WORKDIR /workspace
@@ -597,8 +604,14 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         --index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
     else \
         echo "Installing build requirements..." \
+        && CUDA_TAG="cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.')" \
+        && if [ "${PYTORCH_CUDA_INDEX_BASE_URL}" = "https://download.pytorch.org/whl" ]; then \
+            TORCH_INDEX_ARGS="--torch-backend=${CUDA_TAG}"; \
+        else \
+            TORCH_INDEX_ARGS="--extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${CUDA_TAG}"; \
+        fi \
         && uv pip install --python /opt/venv/bin/python3 -r requirements/build/cuda.txt \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
+            ${TORCH_INDEX_ARGS}; \
     fi
 
 WORKDIR /workspace
@@ -709,10 +722,14 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
     else \
         echo "Installing dev requirements..." \
+        && CUDA_TAG="cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.')" \
+        && if [ "${PYTORCH_CUDA_INDEX_BASE_URL}" = "https://download.pytorch.org/whl" ]; then \
+            TORCH_INDEX_ARGS="--torch-backend=${CUDA_TAG}"; \
+        else \
+            TORCH_INDEX_ARGS="--extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${CUDA_TAG}"; \
+        fi \
         && uv pip install --python /opt/venv/bin/python3 -r requirements/dev.txt \
-        --index-url https://pypi.org/simple \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
-        --index-strategy unsafe-first-match; \
+            ${TORCH_INDEX_ARGS}; \
     fi
 
 #################### DEV IMAGE ####################
@@ -905,6 +922,7 @@ ENV VLLM_CUDA_COMPATIBILITY_PATH=/usr/local/cuda/compat
 ARG PYTORCH_CUDA_INDEX_BASE_URL
 COPY requirements/common.txt /tmp/common.txt
 COPY requirements/cuda.txt /tmp/requirements-cuda.txt
+COPY requirements/release/cuda.txt /tmp/requirements-release-cuda.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
     --mount=type=bind,source=requirements/rubin-prerelease.txt,target=/tmp/vllm-requirements/rubin-prerelease.txt,ro \
     if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ] && \
@@ -927,13 +945,30 @@ RUN --mount=type=cache,target=/opt/uv/cache \
             --prerelease=allow --index-strategy unsafe-first-match \
             -r /tmp/vllm-requirements/rubin-prerelease.txt; \
     else \
-        uv pip install --system \
-            -r /tmp/requirements-cuda.txt \
-            --index-url https://pypi.org/simple \
-            --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
-            --index-strategy unsafe-first-match; \
+        CUDA_TAG="cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.')" \
+        && if [ "${PYTORCH_CUDA_INDEX_BASE_URL}" = "https://download.pytorch.org/whl" ]; then \
+            TORCH_INDEX_ARGS="--torch-backend=${CUDA_TAG}"; \
+        else \
+            TORCH_INDEX_ARGS="--extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${CUDA_TAG}"; \
+        fi \
+        && if [ "${CUDA_TAG}" = "cu132" ] && [ "${PYTHON_VERSION}" = "3.14" ] \
+            && [ "${TARGETPLATFORM}" != "linux/arm64" ]; then \
+            # Install hash-verified runtime lockfile (excludes nvidia-cublas and
+            # nvidia-nccl-cu13, which are pinned by CUBLAS_VERSION/NCCL_VERSION below).
+            env -u UV_OVERRIDE uv pip install --system --require-hashes --no-deps \
+                -r /tmp/requirements-release-cuda.txt \
+                ${TORCH_INDEX_ARGS} \
+            && uv pip install --system --no-deps \
+                "nvidia-cublas${CUBLAS_VERSION:+==${CUBLAS_VERSION}}" \
+                "nvidia-nccl-cu13${NCCL_VERSION:+==${NCCL_VERSION}}" \
+            && touch /etc/vllm-release-locked; \
+        else \
+            uv pip install --system \
+                -r /tmp/requirements-cuda.txt \
+                ${TORCH_INDEX_ARGS}; \
+        fi; \
     fi && \
-    rm /tmp/requirements-cuda.txt /tmp/common.txt
+    rm /tmp/requirements-cuda.txt /tmp/requirements-release-cuda.txt /tmp/common.txt
 
 # Install FlashInfer's precompiled kernels for all GPU architectures (the default).
 # `vllm download-kernels` wraps this command but vLLM is only installed in later
@@ -969,9 +1004,11 @@ ARG TIMM_VERSION=">=1.0.17"
 ARG RUNAI_MODEL_STREAMER_VERSION=">=0.17.1"
 ARG GGUF_VERSION=">=0.19.0"
 RUN --mount=type=cache,target=/opt/uv/cache \
-    uv pip install --system accelerate 'modelscope<1.38' \
-        "timm${TIMM_VERSION}" "runai-model-streamer[s3,gcs,azure]${RUNAI_MODEL_STREAMER_VERSION}" \
-        "gguf${GGUF_VERSION}"
+    if [ ! -f /etc/vllm-release-locked ]; then \
+        uv pip install --system accelerate 'modelscope<1.38' \
+            "timm${TIMM_VERSION}" "runai-model-streamer[s3,gcs,azure]${RUNAI_MODEL_STREAMER_VERSION}" \
+            "gguf${GGUF_VERSION}"; \
+    fi
 
 # ============================================================
 # VLLM INSTALLATION (depends on build stage)
@@ -996,21 +1033,9 @@ COPY --from=base /workspace/torch_lib_versions.txt torch_lib_versions.txt
 # warm BuildKit agent can skip the install and ship a stale wheel.
 COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
 RUN --mount=type=bind,from=build,src=/workspace/dist,target=/vllm-workspace/dist \
+    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
-    if [ "${PYTORCH_NIGHTLY}" = "1" ]; then \
-        echo "Installing torch nightly..." \
-        && uv pip install --system $(cat torch_lib_versions.txt | xargs) --pre \
-        --index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
-        && echo "Installing vLLM..." \
-        && uv pip install --system dist/*.whl --verbose \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
-    else \
-        echo "Installing vLLM..." \
-        && uv pip install --system dist/*.whl --verbose \
-        --index-url https://pypi.org/simple \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
-        --index-strategy unsafe-first-match; \
-    fi
+    /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" dist/*.whl
 
 # Expose the Rust frontend bundled in the wheel on the container's PATH.
 RUN ln -s "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/vllm/vllm-rs" /usr/local/bin/vllm-rs \
@@ -1028,9 +1053,9 @@ ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH
 # and bind-mount the wheel for the actual install to keep it out of the image.
 COPY --from=build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
 RUN --mount=type=bind,from=build,src=/tmp/ep_kernels_workspace/dist,target=/vllm-workspace/ep_kernels/dist \
+    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
-    uv pip install --system ep_kernels/dist/*.whl --verbose \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.')
+    /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" ep_kernels/dist/*.whl
 
 # CUDA image changed from /usr/local/nvidia to /usr/local/cuda in 12.8 but will
 # return to /usr/local/nvidia in 13.0 to allow container providers to mount drivers
@@ -1083,6 +1108,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
     if [ "$CUDA_MAJOR" -ge 12 ]; then \
         if [ "${PYTORCH_NIGHTLY}" = "1" ]; then \
             echo "Installing dev requirements plus torch nightly..." \
+            && rm -f /etc/vllm-release-locked \
             && python3 tools/use_existing_torch.py --prefix \
             && cat torch_lib_versions.txt >> requirements/test/cuda.in \
             && uv pip compile --generate-hashes requirements/test/cuda.in -o requirements/test/cuda.txt --index-strategy unsafe-best-match \
@@ -1092,13 +1118,29 @@ RUN --mount=type=cache,target=/opt/uv/cache \
             --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
         else \
             echo "Installing dev requirements..." \
+            && CUDA_TAG="cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.')" \
+            && if [ "${PYTORCH_CUDA_INDEX_BASE_URL}" = "https://download.pytorch.org/whl" ]; then \
+                TORCH_INDEX_ARGS="--torch-backend=${CUDA_TAG}"; \
+            else \
+                TORCH_INDEX_ARGS="--extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/${CUDA_TAG}"; \
+            fi \
             && if [ "$TARGETPLATFORM" = "linux/arm64" ]; then \
                 echo "Recompiling test requirements for arm64..." \
                 && uv pip compile --generate-hashes requirements/test/cuda.in -o requirements/test/cuda.txt --index-strategy unsafe-best-match \
-                --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
+                ${TORCH_INDEX_ARGS}; \
             fi \
-            && uv pip install --system -r requirements/dev.txt \
-            --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
+            && if [ -f /etc/vllm-release-locked ]; then \
+                uv pip freeze --system | sort > /tmp/runtime-before.txt; \
+            fi \
+            && uv pip install --system -r requirements/dev.txt ${TORCH_INDEX_ARGS} \
+            && if [ -f /etc/vllm-release-locked ]; then \
+                uv pip freeze --system | sort > /tmp/runtime-after.txt \
+                && if comm -23 /tmp/runtime-before.txt /tmp/runtime-after.txt | grep .; then \
+                    echo "ERROR: requirements/dev.txt changed runtime packages from vllm-runtime-base; recompile requirements/release/cuda.txt and requirements/test/cuda.txt" >&2; \
+                    exit 1; \
+                fi \
+                && rm -f /tmp/runtime-before.txt /tmp/runtime-after.txt; \
+            fi; \
         fi \
     fi
 
@@ -1170,32 +1212,18 @@ ARG PYTORCH_NIGHTLY
 COPY --from=base /workspace/torch_lib_versions.txt torch_lib_versions.txt
 COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
 RUN --mount=type=bind,from=build,src=/workspace/dist,target=/vllm-workspace/dist \
+    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
-    if [ "${PYTORCH_NIGHTLY}" = "1" ]; then \
-        echo "Installing torch nightly..." \
-        && uv pip install --system $(cat torch_lib_versions.txt | xargs) --pre \
-        --index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
-        && echo "Installing vLLM..." \
-        && uv pip install --system dist/*.whl --verbose \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/nightly/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.'); \
-    else \
-        echo "Installing vLLM..." \
-        && uv pip install --system dist/*.whl --verbose \
-        --index-url https://pypi.org/simple \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
-        --index-strategy unsafe-first-match; \
-    fi
+    /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" dist/*.whl
 
 # Pytorch now installs NVSHMEM, setting LD_LIBRARY_PATH
 ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH
 
 COPY --from=build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
 RUN --mount=type=bind,from=build,src=/tmp/ep_kernels_workspace/dist,target=/vllm-workspace/ep_kernels/dist \
+    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
-    uv pip install --system ep_kernels/dist/*.whl --verbose \
-        --index-url https://pypi.org/simple \
-        --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
-        --index-strategy unsafe-first-match
+    /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" ep_kernels/dist/*.whl
 
 # See the matching comment in the vllm-base stage.
 ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64:${LD_LIBRARY_PATH}
@@ -1275,8 +1303,14 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         fi; \
         # Preserve the stack used to compile vLLM when resolving optional dependencies. \
         uv pip freeze --system > /tmp/kv-installed.txt; \
-        grep -E '^(torch|torchaudio|torchvision|triton|cuda-bindings|cuda-python|cuda-toolkit)==' \
-            /tmp/kv-installed.txt > /tmp/kv-constraints.txt; \
+        if [ -f /etc/vllm-release-locked ]; then \
+            grep -E '^[A-Za-z0-9._-]+==' /tmp/kv-installed.txt \
+                | grep -vE '^(nvidia-nccl-cu[0-9]+|nvidia-cublas|vllm|deep-ep)==' \
+                > /tmp/kv-constraints.txt; \
+        else \
+            grep -E '^(torch|torchaudio|torchvision|triton|cuda-bindings|cuda-python|cuda-toolkit)==' \
+                /tmp/kv-installed.txt > /tmp/kv-constraints.txt; \
+        fi; \
         # Keep vLLM's OpenTelemetry versions over lmcache's caps, as the CI image does. \
         # --override replaces UV_OVERRIDE, so pass the NCCL override file again. \
         uv pip install --system -c /tmp/kv-constraints.txt -r "${KV_REQUIREMENTS}" \

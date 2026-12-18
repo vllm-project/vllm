@@ -4,6 +4,7 @@ psutil
 sentencepiece  # Required for LLaMA tokenizer.
 numpy
 requests >= 2.33.0
+urllib3 >= 2.0.0  # Avoid stale 1.x wheels while allowing Ray's botocore to use 2.0.x
 certifi >= 2026.10.19
 tqdm
 blake3

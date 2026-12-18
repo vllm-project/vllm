@@ -1,0 +1,30 @@
+# Runtime dependencies locked for the default CUDA 13.2 x86_64 release image
+# (vllm-runtime-base -> vllm-base -> vllm-openai).
+# Compiled into requirements/release/cuda.txt via pre-commit (`pip-compile-release-cuda`).
+# requirements/test/cuda.txt is compiled with `-c requirements/release/cuda.txt` so CI
+# runs against the exact runtime package versions shipped in release images.
+
+-r ../cuda.txt
+
+# OpenAI API server extras (installed in vllm-runtime-base)
+accelerate
+modelscope<1.38
+timm>=1.0.30
+runai-model-streamer[s3,gcs,azure]==0.17.1
+gguf>=0.19.0
+
+# Keep aligned with CI-tested pins in requirements/test/cuda.in
+transformers==5.27.0
+grpcio==1.78.0
+
+# Dependabot GHSA floors for runtime transitive dependencies
+# (shared with requirements/test/cuda.in so release images get them too).
+urllib3>=2.8.0
+cryptography>=50.0.0
+pyjwt>=2.14.0
+pyasn1>=0.6.4
+python-multipart>=0.0.31
+anyio>=4.14.2
+httpx2>=2.12.0
+pydantic-settings>=2.14.2
+pygments>=2.20.0
