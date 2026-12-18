@@ -801,6 +801,8 @@ class KimiMoE(nn.Module):
 
 
 class KimiDecoderLayer(nn.Module):
+    use_sharded_dsa_inputs = False
+
     def __init__(
         self,
         config: KimiLinearConfig,
@@ -1040,15 +1042,15 @@ class KimiDecoderLayer(nn.Module):
         )
         assert hidden_states is not None
 
-        M = None
-        if self.use_sequence_parallel:
-            hidden_states = sp_all_gather(hidden_states)
-            # Remove SP padding before attention.
-            hidden_states = hidden_states[: positions.shape[0]]
-            M = hidden_states.shape[0]
-
-        # Attention.
-        hidden_states = self._run_self_attn(positions, hidden_states)
+        M = positions.shape[0] if self.use_sequence_parallel else None
+        if self.use_sharded_dsa_inputs and positions.shape[0] >= 1024:
+            hidden_states = self.self_attn.forward_sharded_inputs(
+                positions, hidden_states
+            )
+        else:
+            if self.use_sequence_parallel:
+                hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
+            hidden_states = self._run_self_attn(positions, hidden_states)
 
         # GEMM-RS returns the local sequence shard; standard O-proj preserves M.
         if self.use_sequence_parallel and hidden_states.shape[0] == M:
@@ -1817,9 +1819,22 @@ class KimiLinearForCausalLM(
         derived from the weights; refresh them after a reload."""
         # The specialized decode packs the DSA projections its own way.
         if self.specialized_decode_config is None:
-            for module in self.model.modules():
-                if isinstance(module, KimiK3DSAAttention):
-                    module.pack_projections()
+            model = self.model
+            extra = self.vllm_config.additional_config
+            shard_inputs = (
+                model.use_sequence_parallel
+                and self.vllm_config.lora_config is None
+                and isinstance(extra, dict)
+                and extra.get("kimi_shardq_a_proj", False)
+            )
+            for layer in model.layers[model.start_layer : model.end_layer]:
+                attn = layer.self_attn
+                if isinstance(attn, KimiK3DSAAttention):
+                    layer.use_sharded_dsa_inputs = (
+                        shard_inputs and attn.pack_sharded_input_weights()
+                    )
+                    if not layer.use_sharded_dsa_inputs:
+                        attn.pack_projections()
         if self.specialized_decode is not None:
             self.specialized_decode.process_weights_after_loading()
 
