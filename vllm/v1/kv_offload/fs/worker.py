@@ -265,7 +265,7 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         self._completion_stream: torch.cuda.Stream | None = None
         # Host callbacks must outlive the transfer: get_finished can drop it
         # after the Future is done and before the host function runs.
-        self._live_completions = []
+        self._future_events = {}
 
     @abstractmethod
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
@@ -326,33 +326,33 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         if device is None or device.type != "cuda":
             self.wait(job_ids)
             return
-        self._live_completions = [
-            completion
-            for completion in self._live_completions
-            if not completion.event.query()
-        ]
+        self._future_events = {
+            future: pending
+            for future, pending in self._future_events.items()
+            if not pending.event.query()
+        }
         compute_stream = torch.accelerator.current_stream()
         for job_id in job_ids:
             transfer = self._transfers.get(job_id)
             if transfer is None:
                 continue
-            for i, completion in enumerate(transfer.completions):
-                if isinstance(completion, Future):
+            for completion in transfer.completions:
+                assert isinstance(completion, Future)
+                pending = self._future_events.get(completion)
+                if pending is None:
                     stream = self._completion_stream
                     if stream is None:
                         stream = torch.cuda.Stream(device=device)
                         self._completion_stream = stream
-                    completion = _HostFutureCompletion(completion, stream, device)
-                    transfer.completions[i] = completion
-                    self._live_completions.append(completion)
-                assert isinstance(completion, _HostFutureCompletion)
-                compute_stream.wait_event(completion.event)
+                    pending = _FutureEvent(completion, stream, device)
+                    self._future_events[completion] = pending
+                compute_stream.wait_event(pending.event)
 
     def shutdown_dispatch(self) -> None:
         self._pool.shutdown(wait=True)
         if self._completion_stream is not None:
             self._completion_stream.synchronize()
-        self._live_completions.clear()
+        self._future_events.clear()
 
 
 def open_direct(path: str, flags: int) -> int:
@@ -527,10 +527,10 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
 _HostFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 
 
-class _HostFutureCompletion:
-    """Future completion whose device event is recorded after a host wait."""
+class _FutureEvent:
+    """Device event recorded after a host function waits for a Future."""
 
-    __slots__ = ("_future", "_host_fn", "event")
+    __slots__ = ("_host_fn", "event")
 
     def __init__(
         self,
@@ -538,7 +538,6 @@ class _HostFutureCompletion:
         stream: torch.cuda.Stream,
         device: torch.device,
     ):
-        self._future = future
         self.event = torch.Event()
 
         def _wait(_userdata: int) -> None:
@@ -550,12 +549,6 @@ class _HostFutureCompletion:
         with torch.accelerator.device_index(device.index):
             CudaRTLibrary().cudaLaunchHostFunc(stream.cuda_stream, self._host_fn)
             self.event.record(stream)
-
-    def done(self) -> bool:
-        return self._future.done()
-
-    def result(self, timeout: float | None = None) -> object:
-        return self._future.result(timeout)
 
 
 class StreamCompletion:
