@@ -29,6 +29,7 @@ from .utils import (
     BeamSearchSequence,
     create_sort_beams_key_function,
     get_beam_search_eos_token_ids,
+    get_watermark_context_start,
 )
 
 logger = init_logger(__name__)
@@ -88,7 +89,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
         temperature = params.temperature
         ignore_eos = params.ignore_eos
         length_penalty = params.length_penalty
-        self.llm_engine.input_processor.resolve_watermarking(params)
+        watermarking = self.llm_engine.input_processor.resolve_watermarking(params)
 
         tokenizer = self.renderer.get_tokenizer()
 
@@ -117,7 +118,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
             logprobs=2 * beam_width,
             max_tokens=1,
             temperature=temperature,
-            watermarking=False,
+            watermarking=watermarking,
             detokenize=False,
             skip_clone=True,  # Internal beam search, safe to skip clone
         )
@@ -284,9 +285,19 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
         else:
             active_indices = list(range(len(all_beams)))
             active_beams = all_beams
-            active_params = self._params_to_seq(  # type: ignore[assignment]
-                base_sampling_params, len(all_beams)
-            )
+            if base_sampling_params.watermarking:
+                # Per-beam params: the beam-so-far must count as generated
+                # context, so each beam carries its own context start.
+                active_params = [
+                    base_sampling_params.clone_with_watermark_context_start(
+                        get_watermark_context_start(beam, base_sampling_params)
+                    )
+                    for beam in all_beams
+                ]
+            else:
+                active_params = self._params_to_seq(  # type: ignore[assignment]
+                    base_sampling_params, len(all_beams)
+                )
 
         # only runs for one step
         # we don't need to use tqdm here
@@ -500,6 +511,9 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                     else None
                 ),
                 skip_clone=True,
+                _watermark_context_start=get_watermark_context_start(
+                    beam, base_params.watermarking
+                ),
             )
             result.append((beam_params, allowed_ids))
 
