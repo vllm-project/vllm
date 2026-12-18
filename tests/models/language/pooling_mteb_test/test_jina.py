@@ -21,11 +21,12 @@ from .mteb_score_utils import mteb_test_rerank_models
 
 EMBEDDING_MODELS = [
     EmbedModelInfo(
-        "jinaai/jina-embeddings-v3",
+        "jinaai/jina-embeddings-v3-hf",
+        # For Sentence Transformers' `custom_st.py`, the model itself is in Transformers
         trust_remote_code=True,
-        mteb_score=0.824413164,
+        mteb_score=0.783338816,
         mteb_tol=2e-3,
-        architecture="XLMRobertaModel",
+        architecture="JinaEmbeddingsV3Model",
         is_matryoshka=True,
         seq_pooling_type="MEAN",
         attn_type="encoder_only",
@@ -77,8 +78,6 @@ def test_embed_models_mteb(hf_runner, vllm_runner, model_info: EmbedModelInfo) -
     def hf_model_callback(model):
         if prompt_prefix:
             model.encode = partial(model.encode, prompt=prompt_prefix)
-        else:
-            model.encode = partial(model.encode, task="text-matching")
 
     mteb_test_embed_models(
         hf_runner,
@@ -93,17 +92,7 @@ def test_embed_models_mteb(hf_runner, vllm_runner, model_info: EmbedModelInfo) -
 def test_embed_models_correctness(
     hf_runner, vllm_runner, model_info: EmbedModelInfo, example_prompts
 ) -> None:
-    def hf_model_callback(model):
-        if "v3" in model_info.name:
-            model.encode = partial(model.encode, task="text-matching")
-
-    correctness_test_embed_models(
-        hf_runner,
-        vllm_runner,
-        model_info,
-        example_prompts,
-        hf_model_callback=hf_model_callback,
-    )
+    correctness_test_embed_models(hf_runner, vllm_runner, model_info, example_prompts)
 
 
 @pytest.mark.flaky(reruns=2)
@@ -112,13 +101,9 @@ def test_rerank_models_mteb(vllm_runner, model_info: RerankModelInfo) -> None:
     mteb_test_rerank_models(vllm_runner, model_info)
 
 
-@pytest.mark.skip(
-    reason="jinaai/jina-embeddings-v3 custom XLMRobertaLoRA model on HF hub "
-    "is incompatible with transformers v5 (missing all_tied_weights_keys)"
-)
 @pytest.mark.parametrize("model_info", EMBEDDING_MODELS)
 @pytest.mark.parametrize("dtype", ["half"])
-@pytest.mark.parametrize("dimensions", [16, 32])
+@pytest.mark.parametrize("dimensions", [32, 64])
 def test_matryoshka(
     hf_runner,
     vllm_runner,
@@ -134,15 +119,13 @@ def test_matryoshka(
     # ST will strip the input texts, see test_embedding.py
     example_prompts = [str(s).strip() for s in example_prompts]
 
-    task = "retrieval" if "v5" in model_info.name else "text-matching"
-
     with hf_runner(
         model_info.name,
         dtype=dtype,
         is_sentence_transformer=True,
         trust_remote_code=model_info.trust_remote_code,
     ) as hf_model:
-        hf_outputs = hf_model.encode(example_prompts, task=task)
+        hf_outputs = hf_model.encode(example_prompts)
         hf_outputs = matryoshka_fy(hf_outputs, dimensions)
 
     with vllm_runner(
