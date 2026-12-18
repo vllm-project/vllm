@@ -328,6 +328,13 @@ def test_preprocess_indented_fenced_tool_call(xlam_tool_parser, prefix):
     assert potential_tool_calls == f"{tool_call}\n"
 
 
+@pytest.mark.timeout(2, func_only=True)
+def test_preprocess_incomplete_indented_fence(xlam_tool_parser):
+    output = "```json\n" + " " * (256 * 1024)
+
+    assert xlam_tool_parser.preprocess_model_output(output) == (output, None)
+
+
 # Simulate streaming to test extract_tool_calls_streaming
 def test_streaming_with_list_structure(xlam_tool_parser):
     # Reset streaming state
