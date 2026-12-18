@@ -2583,10 +2583,13 @@ class MambaManager(SingleTypeKVCacheManager):
                 + int(has_partial_hit)
                 + int(checkpoint_position > 0)
             )
-            num_evictable_computed_blocks = self._get_num_evictable_blocks(
-                new_computed_blocks
-            )
-            return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
+            # A Mamba hit is null padding followed by at most one state.
+            # Only that state can leave the free queue when touched.
+            if new_computed_blocks:
+                state = new_computed_blocks[-1]
+                if not state.is_null and state.ref_cnt == 0:
+                    num_new_blocks += 1
+            return num_new_blocks + num_external_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
