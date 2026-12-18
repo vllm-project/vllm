@@ -58,7 +58,9 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         ),
         load_config=get_draft_load_config(vllm_config),
     )
-    draft_vllm_config = speculative_config.apply_draft_eplb_overrides(draft_vllm_config)
+    draft_vllm_config = speculative_config.apply_draft_linear_and_eplb_overrides(
+        draft_vllm_config
+    )
     # Build the draft's weights and KV cache in its own dtype (see
     # DFlashSpeculatorConfig.resolve_draft_dtype); a no-op when it matches the
     # target's.

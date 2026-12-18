@@ -79,3 +79,18 @@ kernels:
   automatic selection and a warning is logged.
 - If the backend has a kernel but it cannot run on the device or implement the
   layer, startup fails.
+
+### Draft models
+
+A speculative-decoding draft model inherits `--linear-backend` unless
+`linear_backend` is set in `--speculative-config`. This also selects the kernel
+for the quantized copy of the target `lm_head` that `draft_lm_head_quantization`
+creates, which is not in the checkpoint, so a backend chosen for the
+checkpoint's layers may have no kernel for it:
+
+```bash
+vllm serve <model> --linear-backend b12x \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3,"draft_lm_head_quantization":"fp8","linear_backend":"auto"}'
+```
+
+`linear_backend_per_quant` still takes precedence for the draft model.
