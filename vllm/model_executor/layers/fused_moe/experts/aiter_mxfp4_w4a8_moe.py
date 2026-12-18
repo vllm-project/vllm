@@ -326,8 +326,8 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
     """Non-gated ReLU² MXFP4 experts with MXFP8 activations on AITER's
     Triton/Gluon `moe_gemm_a8w4` (gfx1250).
 
-    Hands one unweighted GEMM2 row per route to `post_gemm2_hook`, which applies
-    the router weights and reduces over top-k.
+    With a `post_gemm2_hook`, hands it one unweighted GEMM2 row per route;
+    otherwise GEMM2 applies the router weights and reduces over top-k.
     """
 
     @staticmethod
@@ -443,14 +443,14 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
             weight_mx_scale,
         )
 
-        assert self.post_gemm2_hook is not None and not apply_router_weight_on_input
+        assert not apply_router_weight_on_input
         num_tokens, top_k = topk_ids.shape
         if num_tokens == 0:
             return
         num_local_experts = w1.storage.data.shape[0]
         if expert_map is None:
             expert_map = torch.arange(num_local_experts, device=topk_ids.device)
-        routing_data, gather_idx, row_of_route, _ = _aiter_ep_sort(
+        routing_data, gather_idx, row_of_route, gate_valid = _aiter_ep_sort(
             topk_weights.to(torch.float32),
             topk_ids.to(torch.int32),
             expert_map.to(torch.int32),
@@ -459,7 +459,7 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
             None,
         )
 
-        def gemm(x, x_scale, w, w_precision):
+        def gemm(x, x_scale, w, w_precision, **kwargs):
             return moe_gemm_a8w4(
                 x,
                 w.storage.data,
@@ -467,6 +467,7 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
                 weight_mx_scale(w_precision).storage.data,
                 routing_data=routing_data,
                 swizzle_mx_scale=get_aiter_mx_scale_swizzle(),
+                **kwargs,
             )
 
         x, x_scale = dynamic_mxfp8_quant(
@@ -481,8 +482,23 @@ class AiterTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         act, act_scale = dynamic_mxfp8_quant(
             act.relu_().square_(), quant_dtype=torch.float8_e4m3fn
         )
+        w2_precision = self.quant_config.w2_precision
+        if self.post_gemm2_hook is None:
+            # gate_valid skips the routes to other ranks' experts.
+            output.copy_(
+                gemm(
+                    act,
+                    act_scale,
+                    w2,
+                    w2_precision,
+                    scatter_indx=row_of_route,
+                    gammas=routing_data.gate_scal,
+                    gate_valid=gate_valid,
+                )
+            )
+            return
         # Without scatter indices the kernel returns the rows unreduced.
-        rows = gemm(act, act_scale, w2, self.quant_config.w2_precision)
+        rows = gemm(act, act_scale, w2, w2_precision)
         self._run_post_gemm2_hook(
             permuted_moe_output(
                 rows, topk_weights, topk_ids, expert_map, row_of_route.to(torch.int32)
