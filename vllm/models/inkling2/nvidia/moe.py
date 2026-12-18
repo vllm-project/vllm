@@ -22,6 +22,9 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    mxfp8_e4m3_quantize,
+)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import (
     refill_derived,
@@ -200,19 +203,38 @@ class Inkling2Experts(nn.Module):
         set_weight_attrs(param, {"weight_loader": loader})
         self.register_parameter(name, param)
 
-    def _load_expert_shard(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
+    def _expert_shard(self, loaded: torch.Tensor) -> torch.Tensor:
         start = self.ep_rank * self.num_experts
-        self._load_full(param, loaded[start : start + self.num_experts])
+        return loaded[start : start + self.num_experts]
 
-    def _load_weight(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
-        self._load_expert_shard(param, loaded)
+    def _load_expert_shard(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
+        self._load_full(param, self._expert_shard(loaded))
+
+    def _load_weight(
+        self, param: nn.Parameter, loaded: torch.Tensor, *, local: bool = False
+    ) -> None:
+        self._load_full(param, loaded if local else self._expert_shard(loaded))
         if self.sm100:
             param.data.copy_(shuffle_rows(param.data))
 
-    def _load_block_scales(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
-        self._load_expert_shard(param, loaded)
+    def _load_block_scales(
+        self, param: nn.Parameter, loaded: torch.Tensor, *, local: bool = False
+    ) -> None:
+        self._load_full(param, loaded if local else self._expert_shard(loaded))
         if self.sm100:
             param.data.copy_(swizzle_block_scales(shuffle_rows(param.data)))
+
+    def load_bf16_weight(self, name: str, loaded: torch.Tensor) -> None:
+        """Quantize only this rank's experts, before applying the kernel layout."""
+        weight = self.get_parameter(name)
+        scale = self.get_parameter(f"{name}_scale")
+        expected = (self.ep_size * self.num_experts, *weight.shape[1:])
+        if loaded.shape != expected:
+            raise ValueError(f"{name}: expected {expected}, got {tuple(loaded.shape)}")
+        local = self._expert_shard(loaded).to(weight.device)
+        values, scales = mxfp8_e4m3_quantize(local.flatten(0, 1).contiguous())
+        self._load_weight(weight, values.view_as(weight), local=True)
+        self._load_block_scales(scale, scales.view_as(scale), local=True)
 
     @staticmethod
     def _load_full(param: nn.Parameter, loaded: torch.Tensor) -> None:
