@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast, get_args, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, get_args, overload
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
@@ -165,19 +165,9 @@ class RawChatParams(_BaseChatParams):
     """Raw request-level reasoning effort, resolved before rendering."""
 
 
-_CHAT_PARAM_FIELDS = tuple(f.name for f in fields(_BaseChatParams) if f.init)
-
-
 @dataclass(frozen=True, slots=True)
 class ChatParams(_BaseChatParams):
     """Effective chat parameters without injecting defaults into template kwargs."""
-
-    @classmethod
-    def from_raw(cls, params: RawChatParams, **overrides: Any) -> Self:
-        for name in _CHAT_PARAM_FIELDS:
-            if name not in overrides:
-                overrides[name] = getattr(params, name)
-        return cls(**overrides)
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""

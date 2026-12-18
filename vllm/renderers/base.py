@@ -675,13 +675,15 @@ class BaseRenderer(ABC, Generic[_T]):
                 mm_processor_kwargs, resolved_mm_kwargs
             )
 
-        return ChatParams.from_raw(
-            chat_params,
+        return ChatParams(
             chat_template=template,
             chat_template_content_format=content_format,
             chat_template_kwargs=kwargs,
             media_io_kwargs=media_io_kwargs,
             mm_processor_kwargs=resolved_mm_kwargs,
+            tool_choice=chat_params.tool_choice,
+            parallel_tool_calls=chat_params.parallel_tool_calls,
+            response_format=chat_params.response_format,
         )
 
     def validate_chat_template(
