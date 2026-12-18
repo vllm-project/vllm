@@ -506,12 +506,14 @@ def _endpoint_plugin_ready(plugin: SupportsReady, name: str, state: State) -> bo
     return False
 
 
-async def drain_endpoint_plugins(state: State, shutdown_timeout: float) -> float:
+async def drain_endpoint_plugins(
+    state: State, shutdown_timeout: float, shutdown_deadline: float
+) -> float:
     """Run plugin drains concurrently in their share of `shutdown_timeout`, once
-    the caller has set `state.draining`. Return the seconds left of
-    `shutdown_timeout`; drains still running then are left behind."""
-    start = time.monotonic()
-    shutdown_deadline = start + shutdown_timeout
+    the caller has set `state.draining`. `shutdown_deadline` is the
+    `time.monotonic()` value at which `shutdown_timeout` expires. Return the
+    seconds left until it; drains still running then are left behind."""
+    start = shutdown_deadline - shutdown_timeout
     drain_timeout = getattr(
         getattr(state, "args", None), "endpoint_plugin_drain_timeout", None
     )
@@ -536,7 +538,7 @@ async def drain_endpoint_plugins(state: State, shutdown_timeout: float) -> float
     cancelled = False
     if tasks:
         try:
-            await asyncio.wait(tasks, timeout=drain_timeout)
+            await asyncio.wait(tasks, timeout=max(0.0, deadline - time.monotonic()))
         except asyncio.CancelledError:
             cancelled = True
     pending = [task for task in tasks if not task.done()]
@@ -574,7 +576,7 @@ async def drain_endpoint_plugins(state: State, shutdown_timeout: float) -> float
 _abandoned_tasks: set[asyncio.Task] = set()
 
 
-def _discard_abandoned_stop_task(name: str, task: asyncio.Task) -> None:
+def _discard_abandoned_task(name: str, task: asyncio.Task) -> None:
     _abandoned_tasks.discard(task)
     # Retrieve the exception so the event loop does not report it.
     if not task.cancelled() and (error := task.exception()) is not None:
@@ -608,7 +610,7 @@ async def _stop_endpoint_plugin(lifecycle: _PluginLifecycle, deadline: float) ->
     if not task.done():
         task.cancel()
         _abandoned_tasks.add(task)
-        task.add_done_callback(partial(_discard_abandoned_stop_task, name))
+        task.add_done_callback(partial(_discard_abandoned_task, name))
         return False
     try:
         task.result()

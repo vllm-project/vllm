@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import signal
 import socket
+import time
 from collections.abc import Callable, Generator, MutableSequence
 from functools import partial
 from typing import Any
@@ -306,14 +307,16 @@ async def serve_http(
             else getattr(app.state, "vllm_config", None)
         )
         timeout = vllm_config.shutdown_timeout if vllm_config is not None else 0
-        # Plugin drains and engine shutdown share one deadline for requests.
+        # Plugin drains and engine shutdown share one deadline for requests,
+        # fixed now so that a late event loop cannot move it.
+        deadline = time.monotonic() + timeout
         abort_task = (
-            loop.create_task(_abort_after(engine_client, timeout))
+            loop.create_task(_abort_at(engine_client, deadline))
             if engine_client is not None and timeout > 0
             else None
         )
         try:
-            remaining = await drain_endpoint_plugins(app.state, timeout)
+            remaining = await drain_endpoint_plugins(app.state, timeout, deadline)
 
             if engine_client is not None:
                 mode = "abort" if remaining == 0 else "drain"
@@ -325,7 +328,7 @@ async def serve_http(
                     remaining,
                 )
 
-                # Requests left at the drain deadline are aborted; give EngineCore
+                # Requests left at the shutdown deadline are aborted; give EngineCore
                 # time to process those aborts and tear down before it is killed.
                 engine_timeout = (
                     (remaining + _ENGINE_TEARDOWN_S) if timeout > 0 else timeout
@@ -378,9 +381,10 @@ async def serve_http(
             ssl_cert_refresher.stop()
 
 
-async def _abort_after(engine_client: EngineClient, timeout: float) -> None:
-    """Abort the client's unfinished requests once `timeout` seconds pass."""
-    await asyncio.sleep(timeout)
+async def _abort_at(engine_client: EngineClient, deadline: float) -> None:
+    """Abort the client's unfinished requests at `deadline`, a
+    `time.monotonic()` value."""
+    await asyncio.sleep(max(deadline - time.monotonic(), 0))
     logger.info("[shutdown] API server: shutdown timeout expired; aborting requests")
     try:
         await engine_client.abort_all()

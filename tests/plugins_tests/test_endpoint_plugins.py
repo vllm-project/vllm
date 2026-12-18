@@ -1967,6 +1967,45 @@ async def test_unfinished_requests_are_aborted_at_the_shutdown_deadline(
 
 
 @pytest.mark.asyncio
+async def test_late_event_loop_does_not_move_the_abort_past_the_deadline(
+    monkeypatch,
+):
+    """The abort deadline is fixed when shutdown starts. An event loop blocked
+    for 1.5 seconds right after shutdown starts, before the abort timer first
+    runs, still aborts the unfinished requests 3 seconds after the start. A
+    deadline counted from the timer's first step could not abort before 4.5
+    seconds, so the upper bound leaves 1.5 seconds for a slow host."""
+    events: list[str] = []
+    plugin = _DrainPlugin(events)
+    engine = _EngineWithRequests(events, shutdown_timeout=3)
+    drain_timeout = "--endpoint-plugin-drain-timeout=2"
+    async with _serving(monkeypatch, [plugin], engine, drain_timeout) as (
+        state,
+        task,
+        _,
+    ):
+        await _wait_started(state, task)
+        start = time.monotonic()
+        state.request_shutdown()
+        # Runs after the shutdown sequence's first step, which schedules the
+        # abort timer, and before the timer's first step.
+        asyncio.get_running_loop().call_soon(time.sleep, 1.5)
+        await _wait_closed(task)
+    assert events == [
+        "drain:drain",
+        "settled:drain",
+        "engine_shutdown",
+        "abort_all",
+        "engine_stopped",
+        "stop:drain",
+    ]
+    assert engine.aborted_at is not None
+    assert 3 <= engine.aborted_at - start < 4.5
+    assert engine.shutdown_allowance is not None
+    assert 5.5 < engine.shutdown_allowance <= 6
+
+
+@pytest.mark.asyncio
 async def test_zero_timeout_sets_draining_skips_drains_and_stops(monkeypatch):
     events: list[str] = []
     plugin = _DrainPlugin(events)
