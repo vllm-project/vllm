@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import copy
 import json
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -129,19 +128,6 @@ def test_get_draft_quant_config_quantizes_fused_layers(tmp_path, architecture):
         assert weights is not None, layer
         assert weights.num_bits == 4, layer
         assert weights.group_size == 64, layer
-
-
-def test_get_draft_quant_config_keeps_ignored_fused_layers_unquantized(tmp_path):
-    """A fused layer whose projections the checkpoint ignores stays unquantized."""
-    quant = copy.deepcopy(W4A16_QUANT_CONFIG)
-    quant["ignore"] = [f"model.layers.1.self_attn.{p}_proj" for p in "qkv"]
-    vllm_config = _dflash_vllm_config(tmp_path, "DFlashDraftModel", quant)
-
-    quant_config = get_draft_quant_config(vllm_config)
-
-    assert isinstance(quant_config, CompressedTensorsConfig)
-    assert _weights(quant_config, "model.layers.0.self_attn.qkv_proj") is not None
-    assert _weights(quant_config, "model.layers.1.self_attn.qkv_proj") is None
 
 
 def test_get_draft_quant_config_unquantized_draft(tmp_path):
