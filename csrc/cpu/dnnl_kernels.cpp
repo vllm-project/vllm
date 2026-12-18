@@ -149,7 +149,12 @@ void dynamic_scaled_int8_quant_impl(const scalar_t* input, int8_t* output,
       float max_scalar = max_value.reduce_max();
       float min_scalar = min_value.reduce_min();
       scale_val = (max_scalar - min_scalar) / 255.0f;
-      azp_val = std::nearbyint(-128.0f - min_scalar / scale_val);
+      if (scale_val == 0.0f) {
+        // Constant row: non-zero scale and azp = 0 give q = 0 or +/-1.
+        scale_val = (max_scalar == 0.0f) ? 1.0f : std::fabs(max_scalar);
+      } else {
+        azp_val = std::nearbyint(-128.0f - min_scalar / scale_val);
+      }
       azp[i] = azp_val;
       scale[i] = scale_val;
     } else {
