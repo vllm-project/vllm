@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import inspect
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -73,15 +72,6 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     @property
     def expects_unquantized_inputs(self) -> bool:
         return self._expects_unquantized_inputs
-
-    @property
-    def supports_post_gemm2_hook(self) -> bool:
-        """Whether ``post_gemm2_hook`` can replace the kernel's top-k reduction.
-
-        Requires ``XpuFusedMoe.apply(..., finalize=False)`` from vllm-xpu-kernels,
-        which returns the unweighted GEMM2 rows and their row map.
-        """
-        return "finalize" in inspect.signature(XpuFusedMoe.apply).parameters
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -286,10 +276,10 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         a1q_scale: torch.Tensor | None,
         finalize: bool = True,
     ) -> Any:
-        """Run the fused MoE; with ``finalize=False``, return its unreduced
-        GEMM2 rows and row map instead of writing ``output``."""
+        """Run the fused MoE; with `finalize=False`, return its unreduced
+        GEMM2 rows and row map instead of writing `output`."""
         assert self.fused_moe_impl is not None
-        hooks: dict[str, Any] = {}
+        hooks = {}
         if self._lora_context is not None:
             hooks = self._lora_hooks(
                 self._lora_context,
@@ -298,14 +288,13 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids,
                 expert_map,
             )
-        if not finalize:
-            hooks["finalize"] = False
         return self.fused_moe_impl.apply(
             output=output,
             hidden_states=hidden_states,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             a1q_scale=a1q_scale,
+            finalize=finalize,
             **hooks,
         )
 

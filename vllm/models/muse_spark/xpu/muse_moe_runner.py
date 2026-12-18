@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Muse Spark MoE on XPU: the platform's MoE methods plus the post-expert norm.
 
-The post-expert norm runs before the top-k reduction, so ``XPUExperts`` stops
-after GEMM2 and hands the reduction to it through its ``post_gemm2_hook``.
+The post-expert norm runs before the top-k reduction, so `XPUExperts` stops
+after GEMM2 and hands the reduction to it through its `post_gemm2_hook`.
 """
 
 from collections.abc import Iterable
@@ -33,7 +33,7 @@ class MuseSparkRoutedExperts(NvidiaMuseSparkRoutedExperts):
     """Muse Spark experts on the XPU MoE methods.
 
     Besides the consolidated tensors, loads the per-expert
-    ``<e>.{gate,up,down}_proj.*`` tensors of llm_compressor exports, such as the
+    `<e>.{gate,up,down}_proj.*` tensors of llm_compressor exports, such as the
     auto-round MXFP4 checkpoint, through the generic expert mapping.
     """
 
@@ -64,7 +64,7 @@ class MuseSparkRoutedExperts(NvidiaMuseSparkRoutedExperts):
 
 
 class MuseMoERunner(MuseMoERunnerBase):
-    """Hands the post-expert norm to ``XPUExperts`` once its kernel is built."""
+    """Hands the post-expert norm to `XPUExperts` once its kernel is built."""
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
@@ -76,13 +76,6 @@ class MuseMoERunner(MuseMoERunnerBase):
                 f"{self.routed_experts.layer_name}: the Muse Spark post-expert "
                 f"norm needs XPUExperts, got {type(experts).__name__} from "
                 f"{type(quant_method).__name__}."
-            )
-        if not experts.supports_post_gemm2_hook:
-            raise NotImplementedError(
-                f"{self.routed_experts.layer_name}: the Muse Spark post-expert "
-                "norm needs XpuFusedMoe.apply(finalize=False), which "
-                f"{type(experts).__name__} does not provide; use the default XPU "
-                "MoE backend with a vllm-xpu-kernels build that supports it."
             )
         experts.post_gemm2_hook = self.post_expert_finalize
         logger.info_once(

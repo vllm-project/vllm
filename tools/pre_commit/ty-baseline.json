@@ -11519,6 +11519,14 @@
         "lineCount": 1
       }
     ],
+    "vllm/models/muse_spark/xpu/multimodal.py": [
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 24,
+        "endColumn": 84,
+        "lineCount": 1
+      }
+    ],
     "vllm/models/nemotron_h/common/mtp.py": [
       {
         "rule": "invalid-argument-type",
