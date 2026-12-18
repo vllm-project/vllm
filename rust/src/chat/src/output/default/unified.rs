@@ -52,12 +52,14 @@ impl UnifiedParserState {
     fn process_delta(&mut self, delta: DecodedText) -> Result<Vec<AssistantEvent>> {
         if self.parser_failed {
             self.open_call_index = None;
-            return Ok(text_event(AssistantBlockKind::Text, delta.text).into_iter().collect());
+            let mut events = Vec::new();
+            push_piece_delta(&mut events, AssistantBlockKind::Text, delta);
+            return Ok(events);
         }
 
         // The parser consumes the delta; keep its text for the fallback path
         // that re-emits it as plain text.
-        let fallback_text = delta.text.clone();
+        let fallback = DecodedText::unattributed(delta.text.clone());
         let mut output = UnifiedParserOutput::default();
         match self.parser.parse_into(delta, &mut output) {
             Ok(()) => {
@@ -77,10 +79,10 @@ impl UnifiedParserState {
                 self.open_call_index = None;
 
                 let recovered = self.parser.reset();
-                if recovered.is_empty() && events.is_empty() {
-                    push_text_delta(&mut events, AssistantBlockKind::Text, fallback_text);
+                if recovered.text.is_empty() && events.is_empty() {
+                    push_piece_delta(&mut events, AssistantBlockKind::Text, fallback);
                 } else {
-                    push_text_delta(&mut events, AssistantBlockKind::Text, recovered);
+                    push_piece_delta(&mut events, AssistantBlockKind::Text, recovered);
                 }
                 Ok(events)
             }
@@ -112,7 +114,7 @@ impl UnifiedParserState {
                 self.parser_failed = true;
                 self.open_call_index = None;
                 let recovered = self.parser.reset();
-                push_text_delta(&mut events, AssistantBlockKind::Text, recovered);
+                push_piece_delta(&mut events, AssistantBlockKind::Text, recovered);
             }
         }
 
@@ -127,9 +129,9 @@ impl UnifiedParserState {
     ) -> Result<()> {
         for event in output.events {
             match event {
-                UnifiedParserEvent::Text(delta) => {
+                UnifiedParserEvent::Text(piece) => {
                     self.open_call_index = None;
-                    push_text_delta(events, AssistantBlockKind::Text, delta);
+                    push_piece_delta(events, AssistantBlockKind::Text, piece);
                 }
                 UnifiedParserEvent::Reasoning(piece) => {
                     self.open_call_index = None;
@@ -197,27 +199,8 @@ impl UnifiedParserState {
     }
 }
 
-/// Build one plain text event with no measured tokens, if `delta` is
+/// Push one delta for `piece`, counting its attributed tokens, if its text is
 /// non-empty.
-fn text_event(kind: AssistantBlockKind, delta: String) -> Option<AssistantEvent> {
-    if delta.is_empty() {
-        return None;
-    }
-    Some(AssistantEvent::TextDelta {
-        kind,
-        delta,
-        token_count: None,
-    })
-}
-
-/// Push one plain text delta if it is non-empty.
-fn push_text_delta(events: &mut Vec<AssistantEvent>, kind: AssistantBlockKind, delta: String) {
-    if let Some(event) = text_event(kind, delta) {
-        events.push(event);
-    }
-}
-
-/// Push one attributed delta, counting its tokens, if its text is non-empty.
 fn push_piece_delta(
     events: &mut Vec<AssistantEvent>,
     kind: AssistantBlockKind,
@@ -229,7 +212,7 @@ fn push_piece_delta(
     events.push(AssistantEvent::TextDelta {
         kind,
         delta: piece.text,
-        token_count: Some(piece.attributions.len()),
+        token_count: piece.attributions.len(),
     });
 }
 
@@ -408,8 +391,8 @@ mod tests {
             Ok(self.finish_output.take().unwrap_or_default())
         }
 
-        fn reset(&mut self) -> String {
-            std::mem::take(&mut self.reset_text)
+        fn reset(&mut self) -> DecodedText {
+            DecodedText::unattributed(std::mem::take(&mut self.reset_text))
         }
     }
 
@@ -454,7 +437,7 @@ mod tests {
 
     fn text(delta: &str) -> UnifiedParserOutput {
         let mut output = UnifiedParserOutput::default();
-        output.push_text(delta.to_string());
+        output.push_text(DecodedText::unattributed(delta));
         output
     }
 
@@ -634,7 +617,7 @@ mod tests {
             vec![AssistantEvent::TextDelta {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "thinking".to_string(),
-                token_count: Some(0),
+                token_count: 0,
             }]
         );
     }
@@ -681,7 +664,7 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "thinking".to_string(),
-                    token_count: Some(0),
+                    token_count: 0,
                 },
                 AssistantEvent::ToolCallStart {
                     id: "call_test".to_string(),
@@ -711,7 +694,7 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "visible ".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
                 AssistantEvent::ToolCallStart {
                     id: "call_test".to_string(),
@@ -751,7 +734,7 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: " done".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
             ]
         );
@@ -774,17 +757,17 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "committed".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "buffered".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "later".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
             ]
         );
@@ -805,7 +788,7 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "buffered".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
                 AssistantEvent::Done {
                     usage: done_usage(0),
@@ -845,18 +828,18 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "think".to_string(),
-                    token_count: Some(2),
+                    token_count: 2,
                 },
-                // Non-reasoning deltas carry no token count.
+                // Scripted text carries no attributions, so it counts 0.
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "visible".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "more".to_string(),
-                    token_count: Some(3),
+                    token_count: 3,
                 },
                 AssistantEvent::Done {
                     usage: done_usage(5),
@@ -888,12 +871,12 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "visible".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "tail".to_string(),
-                    token_count: Some(2),
+                    token_count: 2,
                 },
                 AssistantEvent::Done {
                     usage: done_usage(2),
@@ -931,12 +914,12 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "visible".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "tail".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
                 AssistantEvent::LogprobsDelta {
                     logprobs: None,
@@ -981,23 +964,23 @@ mod tests {
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "think".to_string(),
-                    token_count: Some(2),
+                    token_count: 2,
                 },
                 // Committed reasoning still counts before the failure fallback.
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "more".to_string(),
-                    token_count: Some(3),
+                    token_count: 3,
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "buffered".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "later".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 },
                 AssistantEvent::Done {
                     usage: done_usage(5),
@@ -1048,7 +1031,7 @@ mod tests {
             let text = (!prefix.is_empty()).then(|| AssistantEvent::TextDelta {
                 kind: AssistantBlockKind::Text,
                 delta: prefix.to_string(),
-                token_count: None,
+                token_count: 0,
             });
             let done = AssistantEvent::Done {
                 usage: done_usage(0),

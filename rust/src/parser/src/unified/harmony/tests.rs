@@ -42,7 +42,7 @@ impl Parsed {
         let mut parsed = Self::default();
         for event in &output.events {
             match event {
-                UnifiedParserEvent::Text(text) => parsed.content.push_str(text),
+                UnifiedParserEvent::Text(piece) => parsed.content.push_str(&piece.text),
                 UnifiedParserEvent::Reasoning(piece) => {
                     parsed.reasoning.push_str(&piece.text);
                     parsed.reasoning_tokens += piece.attributions.len();
