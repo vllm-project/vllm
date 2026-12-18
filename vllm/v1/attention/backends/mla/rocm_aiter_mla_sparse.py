@@ -1259,7 +1259,7 @@ class ROCMAiterMLASparseMetadataBuilder(
         metadata.reduce_indptr = reduce_indptr
         metadata.reduce_final_map = reduce_final_map
         metadata.reduce_partial_map = reduce_partial_map
-        if num_prefills > 0 and self.use_pcp and self.dcp_world_size > 1:
+        if num_prefills > 0 and metadata.pcp_partitioned and self.dcp_world_size > 1:
             metadata.pcp_dcp_prefill_chunks = self._build_pcp_dcp_prefill_chunks(
                 common_attn_metadata, num_decodes
             )
