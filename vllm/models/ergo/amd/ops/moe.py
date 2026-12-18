@@ -30,6 +30,7 @@ path. `amd_kernels` imports are lazy.
 """
 
 import importlib
+import inspect
 from collections.abc import Callable
 from typing import Any, ClassVar
 
@@ -409,7 +410,7 @@ class AkrExperts:
     @property
     def w2_rows(self) -> bool:
         """w2 in the row layout (`AmdKernelsConfig.ergo_relu2_row_skip`)."""
-        return self.weights.w2_rows
+        return getattr(self.weights, "w2_rows", False)
 
     @classmethod
     def prepare(cls, moe, experts, reason: str | None) -> "AkrExperts | None":
@@ -426,9 +427,15 @@ class AkrExperts:
             )
             if offset is None:
                 reason = "this rank's experts are not one contiguous block"
+        skip: dict[str, Any] = {}
+        if moe.relu2_row_skip:
+            # w2 is re-laid in place for the route's calls
+            skip = {"tokens": moe.max_step_rows, "w2_rows": True}
+            accepted = inspect.signature(prepare_relu2_norm_expert_weights).parameters
+            if reason is None and not skip.keys() <= accepted.keys():
+                reason = "the installed amd_kernels has no w2_rows"
         if reason is None:
             qc = experts.quant_config
-            # with `w2_rows`, w2 is re-laid in place for the route's calls
             weights = prepare_relu2_norm_expert_weights(
                 routed.w13_weight,
                 qc.w1_scale,
@@ -436,8 +443,7 @@ class AkrExperts:
                 qc.w2_scale,
                 moe.top_k,
                 shuffled=True,
-                tokens=moe.max_step_rows if moe.relu2_row_skip else 1,
-                w2_rows=moe.relu2_row_skip,
+                **skip,
             )
             if isinstance(weights, str):
                 reason = weights
