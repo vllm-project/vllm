@@ -631,6 +631,29 @@ def _strip_mimo_v2_attention_chunk_size(
             delattr(cfg, "attention_chunk_size")
 
 
+STARLUX_READOUT_FORMAT = "lodestar-letter-readout-v1"
+
+
+def _startlux_decision_config(hf_config, model_path, revision) -> bool:
+    """Route a StartLux checkpoint to its decision architecture.
+
+    StartLux keeps the plain conditional-generation config and adds a
+    `decision_config.json` whose `format` marks the letter readout. Returns
+    whether the checkpoint was rewritten, so the caller can skip the other
+    Qwen3.5 head rewrites when it was.
+    """
+    if not model_path or not file_or_path_exists(
+        model_path, "decision_config.json", revision
+    ):
+        return False
+    loaded = get_hf_file_to_dict("decision_config.json", model_path, revision)
+    if not isinstance(loaded, dict) or loaded.get("format") != STARLUX_READOUT_FORMAT:
+        return False
+    hf_config.architectures = ["StartLuxDecisionForSequenceClassification"]
+    hf_config.decision_config = loaded
+    return True
+
+
 class MimoV2ModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def __init__(
         self,
@@ -655,6 +678,12 @@ class Qwen3_5ModelArchConfigConvertor(ModelArchConfigConvertorBase):
             "Qwen3_5ForConditionalGeneration"
         ]:
             model_path = hf_config.name_or_path
+            # StartLux-Decision keeps the conditional-generation config and
+            # describes its letter readout in decision_config.json; recognise
+            # it before the generic joint-head paths.
+            if _startlux_decision_config(hf_config, model_path, revision):
+                super().__init__(hf_config, hf_text_config, revision)
+                return
             if model_path and file_or_path_exists(
                 model_path, "joint_head_config.json", revision
             ):

@@ -339,6 +339,10 @@ _SEQUENCE_CLASSIFICATION_MODELS = {
         "ModernBertForSequenceClassification",
     ),
     "RobertaForSequenceClassification": ("roberta", "RobertaForSequenceClassification"),
+    "StartLuxDecisionForSequenceClassification": (
+        "startlux_decision",
+        "StartLuxDecisionForSequenceClassification",
+    ),
     "XLMRobertaForSequenceClassification": (
         "roberta",
         "RobertaForSequenceClassification",
