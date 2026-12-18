@@ -90,6 +90,7 @@ def _make_router_gate_linear(
     quant_config: QuantizationConfig | None = None,
     batch_invariant: bool = False,
     ll_fp32w_available: bool = True,
+    gate_cls=None,
 ):
     for target in (
         "vllm.model_executor.layers.linear",
@@ -114,7 +115,8 @@ def _make_router_gate_linear(
         "vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w.is_available",
         lambda: ll_fp32w_available,
     )
-    return gate_linear.GateLinear(
+    cls = gate_cls or gate_linear.GateLinear
+    return cls(
         input_size=input_size,
         output_size=output_size,
         bias=bias,
@@ -125,15 +127,19 @@ def _make_router_gate_linear(
     )
 
 
+@pytest.mark.parametrize("capability", [120, 121])
 @pytest.mark.parametrize(
     ("input_size", "output_size"),
     [(2048, 64), (3072, 256), (4096, 128), (7168, 384)],
 )
-def test_sm120_gate_linear_enables_ll_fp32w_for_router_shapes(
-    monkeypatch, input_size, output_size
+def test_sm12x_gate_linear_enables_ll_fp32w_for_router_shapes(
+    monkeypatch, capability, input_size, output_size
 ):
     gate = _make_router_gate_linear(
-        monkeypatch, input_size=input_size, output_size=output_size
+        monkeypatch,
+        capability=capability,
+        input_size=input_size,
+        output_size=output_size,
     )
 
     assert not gate.allow_specialized_router_gemm
@@ -141,7 +147,8 @@ def test_sm120_gate_linear_enables_ll_fp32w_for_router_shapes(
     assert not gate.allow_bf16x3_router_gemm
     assert not gate.allow_ll_bf16_gemm
     assert gate.allow_ll_fp32w_gemm
-    assert gate.LL_FP32W_MAX_TOKENS == gate.SM120_LL_FP32W_MAX_TOKENS == 16
+    assert gate._ll_fp32w_max_tokens == 16
+    assert gate._ll_fp32w_fp32_max_tokens == 4
 
 
 def test_sm120_gate_linear_set_out_dtype_enables_ll_fp32w_and_warmup(
@@ -164,9 +171,11 @@ def test_sm120_gate_linear_set_out_dtype_enables_ll_fp32w_and_warmup(
     gate.set_out_dtype(torch.float32)
 
     assert gate.allow_ll_fp32w_gemm
-    assert gate.LL_FP32W_MAX_TOKENS == 16
+    assert gate._ll_fp32w_max_tokens == 16
+    assert gate._ll_fp32w_fp32_max_tokens == 4
     assert warmup_calls == [
-        (((4096, 128),), list(range(1, 17)), (torch.bfloat16, torch.float32))
+        (((4096, 128),), list(range(1, 17)), (torch.bfloat16,)),
+        (((4096, 128),), list(range(1, 5)), (torch.float32,)),
     ]
 
 
@@ -186,7 +195,19 @@ def test_sm120_gate_linear_force_fp32_compute_enables_ll_fp32w(monkeypatch):
     )
     assert gate.weight.dtype == torch.float32
     assert gate.allow_ll_fp32w_gemm
-    assert gate.LL_FP32W_MAX_TOKENS == 16
+    assert gate._ll_fp32w_max_tokens == 16
+
+
+def test_sm120_gate_linear_respects_subclass_max_tokens_override(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+
+    class _CustomGateLinear(GateLinear):
+        LL_FP32W_MAX_TOKENS = 24
+
+    gate = _make_router_gate_linear(monkeypatch, gate_cls=_CustomGateLinear)
+    assert gate.allow_ll_fp32w_gemm
+    assert gate._ll_fp32w_max_tokens == 24
+    assert gate._ll_fp32w_fp32_max_tokens == 4
 
 
 @pytest.mark.parametrize(
@@ -198,6 +219,7 @@ def test_sm120_gate_linear_force_fp32_compute_enables_ll_fp32w(monkeypatch):
         ({"batch_invariant": True},),
         ({"ll_fp32w_available": False},),
         ({"capability": 89},),
+        ({"capability": 110},),
         ({"is_cuda": False},),
         ({"quant_config": _DummyQuantConfig()},),
     ],
@@ -207,12 +229,18 @@ def test_sm120_gate_linear_ll_fp32w_guards(monkeypatch, kwargs):
     assert not gate.allow_ll_fp32w_gemm
 
 
-def test_sm120_gate_linear_dispatch_limit(monkeypatch):
+def test_sm120_gate_linear_dispatch_limits_and_edge_cases(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+        ll_fp32w_router_gemm_dispatch_impl,
+    )
+
     gate = _make_router_gate_linear(monkeypatch, input_size=3072, output_size=256)
+    gate.weight.data.normal_(0.0, 0.02)
     calls = []
 
     def fake_ll_fp32w(x, weight):
-        calls.append(("ll_fp32w", x.shape[0]))
+        assert x.is_contiguous()
+        calls.append(("ll_fp32w", x.shape[0], x.dtype))
         return torch.zeros(x.shape[0], weight.shape[0], dtype=torch.float32)
 
     monkeypatch.setattr(
@@ -220,17 +248,71 @@ def test_sm120_gate_linear_dispatch_limit(monkeypatch):
         fake_ll_fp32w,
     )
 
-    out_16, bias_16 = gate(torch.randn(16, 3072, dtype=torch.bfloat16))
-    assert bias_16 is None
+    def _run(x: torch.Tensor) -> torch.Tensor:
+        return ll_fp32w_router_gemm_dispatch_impl(
+            x,
+            gate.weight,
+            gate._ll_fp32w_max_tokens,
+            gate._ll_fp32w_fp32_max_tokens,
+            gate.allow_bf16x3_router_gemm,
+        )
+
+    # BF16: M=16 dispatches ll_fp32w, M=17 falls back to F.linear.
+    out_16 = _run(torch.randn(16, 3072, dtype=torch.bfloat16))
     assert out_16.shape == (16, 256)
     assert out_16.dtype == torch.float32
-    assert calls == [("ll_fp32w", 16)]
+    assert calls == [("ll_fp32w", 16, torch.bfloat16)]
 
-    out_17, bias_17 = gate(torch.randn(17, 3072, dtype=torch.bfloat16))
-    assert bias_17 is None
+    out_17 = _run(torch.randn(17, 3072, dtype=torch.bfloat16))
     assert out_17.shape == (17, 256)
     assert out_17.dtype == torch.float32
-    assert calls == [("ll_fp32w", 16)]
+    assert len(calls) == 1
+
+    # FP32 activations: M=4 dispatches ll_fp32w, M=5 falls back to F.linear.
+    out_f32_4 = _run(torch.randn(4, 3072, dtype=torch.float32))
+    assert out_f32_4.shape == (4, 256)
+    assert len(calls) == 2
+    assert calls[-1] == ("ll_fp32w", 4, torch.float32)
+
+    out_f32_5 = _run(torch.randn(5, 3072, dtype=torch.float32))
+    assert out_f32_5.shape == (5, 256)
+    assert len(calls) == 2
+
+    # Non-contiguous 2D tensor is made contiguous before kernel dispatch.
+    x_nc = torch.randn(4, 6144, dtype=torch.bfloat16)[:, ::2]
+    assert not x_nc.is_contiguous()
+    out_nc = _run(x_nc)
+    assert out_nc.shape == (4, 256)
+    assert len(calls) == 3
+
+    # Empty batch (M=0) returns empty output without invoking kernel.
+    out_0 = _run(torch.empty(0, 3072, dtype=torch.bfloat16))
+    assert out_0.shape == (0, 256)
+    assert out_0.dtype == torch.float32
+    assert len(calls) == 3
+
+    # 3D tensor falls back to F.linear without invoking 2D kernel.
+    out_3d = _run(torch.randn(2, 3, 3072, dtype=torch.bfloat16))
+    assert out_3d.shape == (2, 3, 256)
+    assert out_3d.dtype == torch.float32
+    assert len(calls) == 3
+
+
+def test_sm120_gate_linear_forward_calls_custom_op(monkeypatch):
+    """GateLinear.forward routes Tier 3 through the registered custom op."""
+    gate = _make_router_gate_linear(monkeypatch, input_size=64, output_size=16)
+    op_calls = []
+
+    def fake_op(x, weight, max_tokens, fp32_max_tokens, allow_bf16x3):
+        op_calls.append((x.shape[0], max_tokens, fp32_max_tokens, allow_bf16x3))
+        return torch.full((x.shape[0], weight.shape[0]), 7.0, dtype=torch.float32)
+
+    monkeypatch.setattr(torch.ops.vllm, "ll_fp32w_router_gemm_dispatch", fake_op)
+    out, bias = gate(torch.randn(8, 64, dtype=torch.bfloat16))
+    assert bias is None
+    assert out.shape == (8, 16)
+    assert torch.all(out == 7.0)
+    assert op_calls == [(8, 16, 4, False)]
 
 
 def test_sm100_gate_linear_keeps_m32_limit_and_warmup(monkeypatch):
@@ -250,7 +332,8 @@ def test_sm100_gate_linear_keeps_m32_limit_and_warmup(monkeypatch):
 
     assert gate.allow_specialized_router_gemm
     assert gate.allow_ll_fp32w_gemm
-    assert gate.LL_FP32W_MAX_TOKENS == 32
+    assert gate._ll_fp32w_max_tokens == 32
+    assert gate._ll_fp32w_fp32_max_tokens == 32
     assert warmup_calls == [
         (((4096, 128),), list(range(1, 33)), (torch.bfloat16, torch.float32))
     ]
