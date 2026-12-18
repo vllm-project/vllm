@@ -51,6 +51,7 @@ class Fp8MoeBackend(Enum):
     OOT = "OOT"
     FLASHINFER_TRTLLM = "FLASHINFER_TRTLLM"
     FLASHINFER_CUTLASS = "FLASHINFER_CUTLASS"
+    FLASHINFER_BATCH_INVARIANT = "FLASHINFER_BATCH_INVARIANT"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
     DEEPGEMM = "DEEPGEMM"
     BATCHED_DEEPGEMM = "BATCHED_DEEPGEMM"
@@ -168,6 +169,13 @@ def backend_to_kernel_cls(
         )
 
         return [FlashInferExperts]
+
+    elif backend == Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_batch_invariant_moe import (  # noqa: E501
+            FlashInferBatchInvariantExperts,
+        )
+
+        return [FlashInferBatchInvariantExperts]
 
     elif backend == Fp8MoeBackend.FLASHINFER_MOE_EP_CUTEDSL:
         from vllm.model_executor.layers.fused_moe.experts.flashinfer_moe_ep import (
@@ -297,6 +305,7 @@ def _resolve_fp8_backend(
         "cutlass": Fp8MoeBackend.VLLM_CUTLASS,
         "flashinfer_trtllm": Fp8MoeBackend.FLASHINFER_TRTLLM,
         "flashinfer_cutlass": Fp8MoeBackend.FLASHINFER_CUTLASS,
+        "flashinfer_batch_invariant": Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT,
         "flashinfer_moe_ep_cutedsl": Fp8MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
         "marlin": Fp8MoeBackend.MARLIN,
         "humming": Fp8MoeBackend.HUMMING,

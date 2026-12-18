@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the FlashInfer batch-invariant bf16 MoE experts on SM10x."""
+"""Tests for FlashInfer batch-invariant MoE experts on SM10x."""
 
 import pytest
 import torch
@@ -284,3 +284,452 @@ def test_flashinfer_batch_invariant_backend_selection(monkeypatch):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setattr(torch.version, "cuda", "12.6")
     assert not FlashInferBatchInvariantExperts._supports_current_device()
+
+
+def _deinterleave_bi_fc1(w: torch.Tensor) -> torch.Tensor:
+    """Convert FlashInfer BI 8-row `[up_0..7, gate_0..7]` to `[gate; up]`."""
+    e, n2, x = w.shape
+    v = w.view(e, n2 // 16, 2, 8, x)
+    up = v[:, :, 0].reshape(e, n2 // 2, x)
+    gate = v[:, :, 1].reshape(e, n2 // 2, x)
+    return torch.cat([gate, up], dim=1).contiguous()
+
+
+def _unswizzle_sf(
+    flat: torch.Tensor, rows: int, k_dim: int, block: int
+) -> torch.Tensor:
+    from flashinfer.batch_invariant.quantization.layout import unswizzle_sf
+
+    return torch.stack(
+        [
+            unswizzle_sf(flat[e].reshape(-1).cpu(), rows, k_dim, block, "128x4")
+            for e in range(flat.shape[0])
+        ]
+    ).to(flat.device)
+
+
+def _build_quant_kernel(scheme: str, moe_config: FusedMoEConfig, w13_bf16, w2_bf16):
+    """Quantize `(w13_bf16, w2_bf16)` in checkpoint `[gate; up]` order and build
+    the real oracle-selected `FusedMoEKernel` for `scheme`."""
+    from flashinfer.fused_moe import (
+        BatchInvariantFp4Config,
+        BatchInvariantFp8BlockConfig,
+        BatchInvariantFp8PerTensorConfig,
+        QuantConfig,
+        QuantFormat,
+    )
+
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_batch_invariant_moe import (  # noqa: E501
+        flashinfer_bi_activation,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+        Fp8MoeBackend,
+        convert_to_fp8_moe_kernel_format,
+        make_fp8_moe_kernel,
+        make_fp8_moe_quant_config,
+        select_fp8_moe_backend,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        convert_weight_to_mxfp4_moe_kernel_format,
+        make_mxfp4_moe_kernel,
+        make_mxfp4_moe_quant_config,
+        select_mxfp4_moe_backend,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
+        select_mxfp8_moe_backend,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+        NvFp4MoeBackend,
+        convert_to_nvfp4_moe_kernel_format,
+        make_nvfp4_moe_kernel,
+        make_nvfp4_moe_quant_config,
+        select_nvfp4_moe_backend,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8Dynamic128Sym,
+        kFp8Static128BlockSym,
+        kFp8StaticTensorSym,
+        kMxfp4Dynamic,
+        kMxfp8Dynamic,
+        kNvfp4Dynamic,
+        kNvfp4DynamicToken,
+        kNvfp4Static,
+    )
+
+    act_cfg = ApplyMoEActivationConfig.from_configs(
+        moe_config, FusedMoEQuantConfig.make()
+    )
+    fi_act = flashinfer_bi_activation(moe_config.activation, act_cfg)
+    gated = moe_config.activation.is_gated
+    e, n1, h = w13_bf16.shape
+    inter = w2_bf16.shape[2]
+    w13_up_gate = (
+        torch.cat([w13_bf16[:, inter:], w13_bf16[:, :inter]], dim=1).contiguous()
+        if gated
+        else w13_bf16
+    )
+
+    class _LayerStub(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.moe_config = moe_config
+            self.activation = moe_config.activation
+            self.weight_block_size = None
+
+    layer = _LayerStub()
+
+    if scheme == "fp8_per_tensor":
+        backend, experts_cls = select_fp8_moe_backend(
+            moe_config, kFp8StaticTensorSym, kFp8StaticTensorSym
+        )
+        assert backend == Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT
+        assert experts_cls is FlashInferBatchInvariantExperts
+        ref_view = BatchInvariantFp8PerTensorConfig.prepare_weights(
+            w13_up_gate,
+            w2_bf16,
+            hidden_states_scale_global=8.0,
+            intermediate_scale_global=8.0,
+            activation=fi_act,
+        )
+        w13_ckpt = (
+            _deinterleave_bi_fc1(ref_view["w1q"].view(torch.uint8)).view(
+                torch.float8_e4m3fn
+            )
+            if gated
+            else ref_view["w1q"].clone()
+        )
+        w2_ckpt = ref_view["w2q"].clone()
+        s1, s2 = ref_view["s_w1"].clone(), ref_view["s_w2"].clone()
+        sx, si = ref_view["s_x"].clone(), ref_view["s_inter"].clone()
+        w13_k, w2_k, s1_k, s2_k = convert_to_fp8_moe_kernel_format(
+            experts_cls, layer, w13_ckpt, w2_ckpt, s1, s2, sx, si
+        )
+        layer.register_parameter("w13_weight", torch.nn.Parameter(w13_k, False))
+        layer.register_parameter("w2_weight", torch.nn.Parameter(w2_k, False))
+        layer.register_parameter("w13_weight_scale", torch.nn.Parameter(s1_k, False))
+        layer.register_parameter("w2_weight_scale", torch.nn.Parameter(s2_k, False))
+        layer.register_parameter("w13_input_scale", torch.nn.Parameter(sx, False))
+        layer.register_parameter("w2_input_scale", torch.nn.Parameter(si, False))
+        qc = make_fp8_moe_quant_config(
+            backend,
+            s1_k,
+            s2_k,
+            sx,
+            si,
+            swiglu_limit=moe_config.swiglu_limit,
+            layer=layer,
+        )
+        kernel = make_fp8_moe_kernel(qc, moe_config, experts_cls, backend)
+        kernel.fused_experts.process_weights_after_loading(layer)
+        return kernel, layer
+
+    if scheme in ("deepseek_fp8", "mxfp8"):
+        is_mx = scheme == "mxfp8"
+        if is_mx:
+            backend, experts_cls = select_mxfp8_moe_backend(moe_config)
+            layer.weight_block_size = [1, 32]
+            q = QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8)
+        else:
+            backend, experts_cls = select_fp8_moe_backend(
+                moe_config, kFp8Static128BlockSym, kFp8Dynamic128Sym
+            )
+            layer.weight_block_size = [128, 128]
+            q = QuantConfig(
+                weight=QuantFormat.DeepSeekFp8, activation=QuantFormat.DeepSeekFp8
+            )
+        assert backend == Fp8MoeBackend.FLASHINFER_BATCH_INVARIANT
+        assert experts_cls is FlashInferBatchInvariantExperts
+        ref_view = BatchInvariantFp8BlockConfig.prepare_weights(
+            w13_up_gate, w2_bf16, quant=q, activation=fi_act
+        )
+        w13_ckpt = (
+            _deinterleave_bi_fc1(ref_view["w1"].view(torch.uint8)).view(
+                torch.float8_e4m3fn
+            )
+            if gated
+            else ref_view["w1"].clone()
+        )
+        w2_ckpt = ref_view["w2"].clone()
+        if is_mx:
+            s1 = _unswizzle_sf(ref_view["w1_sf"], n1, h, 32)
+            if gated:
+                s1 = _deinterleave_bi_fc1(s1)
+            s2 = _unswizzle_sf(ref_view["w2_sf"], h, inter, 32)
+        else:
+            s1 = ref_view["w1_sf"].clone()
+            if gated:
+                half = s1.shape[1] // 2
+                s1 = torch.cat([s1[:, half:], s1[:, :half]], dim=1).contiguous()
+            s2 = ref_view["w2_sf"].clone()
+        w13_k, w2_k, s1_k, s2_k = convert_to_fp8_moe_kernel_format(
+            experts_cls, layer, w13_ckpt, w2_ckpt, s1, s2, None, None
+        )
+        layer.register_parameter("w13_weight", torch.nn.Parameter(w13_k, False))
+        layer.register_parameter("w2_weight", torch.nn.Parameter(w2_k, False))
+        scale_attr = "w13_weight_scale" if is_mx else "w13_weight_scale_inv"
+        scale2_attr = "w2_weight_scale" if is_mx else "w2_weight_scale_inv"
+        layer.register_parameter(scale_attr, torch.nn.Parameter(s1_k, False))
+        layer.register_parameter(scale2_attr, torch.nn.Parameter(s2_k, False))
+        qc = make_fp8_moe_quant_config(
+            backend,
+            s1_k,
+            s2_k,
+            None,
+            None,
+            block_shape=layer.weight_block_size,
+            swiglu_limit=moe_config.swiglu_limit,
+            layer=layer,
+        )
+        kernel = make_fp8_moe_kernel(qc, moe_config, experts_cls, backend)
+        kernel.fused_experts.process_weights_after_loading(layer)
+        return kernel, layer
+
+    if scheme in ("nvfp4_static", "nvfp4_per_token"):
+        per_tok = scheme == "nvfp4_per_token"
+        act_key = kNvfp4DynamicToken if per_tok else kNvfp4Dynamic
+        backend, experts_cls = select_nvfp4_moe_backend(
+            moe_config, kNvfp4Static, act_key
+        )
+        assert backend == NvFp4MoeBackend.FLASHINFER_BATCH_INVARIANT
+        assert experts_cls is FlashInferBatchInvariantExperts
+        ref_view = BatchInvariantFp4Config.prepare_weights(
+            w13_up_gate,
+            w2_bf16,
+            quant=QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4),
+            activation=fi_act,
+        )
+        w13_ckpt = (
+            _deinterleave_bi_fc1(ref_view["gemm1_weights"])
+            if gated
+            else ref_view["gemm1_weights"].clone()
+        )
+        w2_ckpt = ref_view["gemm2_weights"].clone()
+        s1 = _unswizzle_sf(ref_view["gemm1_weights_scale"], n1, h, 16)
+        if gated:
+            s1 = _deinterleave_bi_fc1(s1)
+        s2 = _unswizzle_sf(ref_view["gemm2_weights_scale"], h, inter, 16)
+        g1 = ref_view["gemm1_alpha"].clone()
+        g2 = ref_view["gemm2_alpha"].clone()
+        a13_s = torch.full((1,), 1e-3, dtype=torch.float32, device="cuda")
+        a2_s = torch.full((1,), 1e-3, dtype=torch.float32, device="cuda")
+        (
+            w13_k,
+            s1_k,
+            g1_k,
+            a13_k,
+            w2_k,
+            s2_k,
+            g2_k,
+            a2_k,
+        ) = convert_to_nvfp4_moe_kernel_format(
+            backend,
+            layer,
+            w13_ckpt,
+            s1.view(torch.float8_e4m3fn),
+            g1,
+            a13_s,
+            w2_ckpt,
+            s2.view(torch.float8_e4m3fn),
+            g2,
+            a2_s,
+            is_act_and_mul=gated,
+        )
+        layer.register_parameter("w13_weight", torch.nn.Parameter(w13_k, False))
+        layer.register_parameter("w13_weight_scale", torch.nn.Parameter(s1_k, False))
+        layer.register_parameter("w13_weight_scale_2", torch.nn.Parameter(g1_k, False))
+        layer.register_parameter("w2_weight", torch.nn.Parameter(w2_k, False))
+        layer.register_parameter("w2_weight_scale", torch.nn.Parameter(s2_k, False))
+        layer.register_parameter("w2_weight_scale_2", torch.nn.Parameter(g2_k, False))
+        layer.register_parameter("w13_input_scale", torch.nn.Parameter(a13_k, False))
+        layer.register_parameter("w2_input_scale", torch.nn.Parameter(a2_k, False))
+        qc = make_nvfp4_moe_quant_config(
+            backend,
+            s1_k,
+            s2_k,
+            g1_k,
+            g2_k,
+            a13_k,
+            a2_k,
+            swiglu_limit=moe_config.swiglu_limit,
+            layer=layer,
+        )
+        kernel = make_nvfp4_moe_kernel(
+            qc, moe_config, experts_cls, backend, per_token_activation=per_tok
+        )
+        kernel.fused_experts.process_weights_after_loading(layer)
+        return kernel, layer
+
+    assert scheme in ("mxfp4_mxfp8", "mxfp4"), scheme
+    act_key_map = {
+        "mxfp4_mxfp8": kMxfp8Dynamic,
+        "mxfp4": kMxfp4Dynamic,
+    }
+    act_key = act_key_map[scheme]
+    backend, experts_cls = select_mxfp4_moe_backend(moe_config, activation_key=act_key)
+    ref_view = BatchInvariantFp4Config.prepare_weights(
+        w13_up_gate,
+        w2_bf16,
+        quant=QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP4),
+        activation=fi_act,
+    )
+    w13_ckpt = (
+        _deinterleave_bi_fc1(ref_view["gemm1_weights"])
+        if gated
+        else ref_view["gemm1_weights"].clone()
+    )
+    w2_ckpt = ref_view["gemm2_weights"].clone()
+    s1 = _unswizzle_sf(ref_view["gemm1_weights_scale"], n1, h, 32)
+    if gated:
+        s1 = _deinterleave_bi_fc1(s1)
+    s2 = _unswizzle_sf(ref_view["gemm2_weights_scale"], h, inter, 32)
+    w13_k, w2_k, s1_k, s2_k, _, _ = convert_weight_to_mxfp4_moe_kernel_format(
+        backend, experts_cls, layer, w13_ckpt, w2_ckpt, s1, s2, None, None, act_key
+    )
+    layer.register_parameter("w13_weight", torch.nn.Parameter(w13_k, False))
+    layer.register_parameter("w2_weight", torch.nn.Parameter(w2_k, False))
+    layer.register_parameter("w13_weight_scale", torch.nn.Parameter(s1_k, False))
+    layer.register_parameter("w2_weight_scale", torch.nn.Parameter(s2_k, False))
+    qc = make_mxfp4_moe_quant_config(
+        backend,
+        s1_k,
+        s2_k,
+        swiglu_limit=moe_config.swiglu_limit,
+        layer=layer,
+        moe_config=moe_config,
+        activation_key=act_key,
+    )
+    assert qc is not None
+    kernel = make_mxfp4_moe_kernel(qc, moe_config, experts_cls, backend)
+    kernel.fused_experts.process_weights_after_loading(layer)
+    return kernel, layer
+
+
+def _run_kernel(kernel, layer, a, topk_weights, topk_ids):
+    out = kernel.apply(
+        hidden_states=a,
+        w1=layer.w13_weight,
+        w2=layer.w2_weight,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=layer.moe_config.activation,
+        global_num_experts=layer.moe_config.num_experts,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    assert isinstance(out, torch.Tensor)
+    return out
+
+
+@pytest.mark.parametrize(
+    "scheme,rtol,atol",
+    [
+        ("fp8_per_tensor", 8e-2, 8e-2),
+        ("deepseek_fp8", 8e-2, 8e-2),
+        ("mxfp8", 8e-2, 8e-2),
+        ("nvfp4_static", 2e-1, 2e-1),
+        ("nvfp4_per_token", 2e-1, 2e-1),
+        ("mxfp4_mxfp8", 2e-1, 2e-1),
+        ("mxfp4", 2.5e-1, 2.5e-1),
+    ],
+)
+@torch.inference_mode()
+def test_flashinfer_batch_invariant_quantized_schemes_and_cuda_graph(
+    scheme: str, rtol: float, atol: float
+):
+    """Every quantized scheme matches the fp32 reference, preserves row-wise
+    bitwise batch invariance across prefix/permutation splits, runs with zero
+    host-device syncs, and reflects in-place weight + scale reloads inside a
+    captured CUDA graph."""
+    set_random_seed(29)
+    m, n, k, e, topk = 130, 256, 512, 8, 2
+    a, w13, w2, topk_weights, topk_ids = _random_moe_inputs(
+        m, n, k, e, topk, MoEActivation.SILU
+    )
+    moe_config = _make_moe_config(e, topk, k, n)
+    kernel, layer = _build_quant_kernel(scheme, moe_config, w13, w2)
+
+    ref = _reference(moe_config, a, w13, w2, topk_weights, topk_ids)
+    # Warm up once (populates one-time JIT / constant caches, matching vLLM's
+    # profile_run before steady-state VLLM_GPU_SYNC_CHECK=error).
+    _ = _run_kernel(kernel, layer, a[:2], topk_weights[:2], topk_ids[:2])
+    perm = torch.randperm(m, device="cuda")
+    perm_a = a[perm]
+    perm_tw = topk_weights[perm]
+    perm_ti = topk_ids[perm]
+    torch.accelerator.synchronize()
+
+    prev_sync = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        full = _run_kernel(kernel, layer, a, topk_weights, topk_ids)
+        subs = {
+            rows: _run_kernel(
+                kernel, layer, a[:rows], topk_weights[:rows], topk_ids[:rows]
+            )
+            for rows in (1, 7, 64, 65)
+        }
+        perm_out = _run_kernel(kernel, layer, perm_a, perm_tw, perm_ti)
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_sync)
+
+    for rows, sub in subs.items():
+        assert torch.equal(sub, full[:rows]), (scheme, rows)
+    assert torch.equal(perm_out, full[perm]), scheme
+
+    torch.testing.assert_close(full.float(), ref, rtol=rtol, atol=atol)
+
+    # CUDA graph capture + in-place weight and scale reload (preserving ptrs).
+    graph_in = a[:16].clone()
+    graph_tw = topk_weights[:16].clone()
+    graph_ti = topk_ids[:16].clone()
+    eager16 = _run_kernel(kernel, layer, graph_in, graph_tw, graph_ti).clone()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        captured = _run_kernel(kernel, layer, graph_in, graph_tw, graph_ti)
+    g.replay()
+    assert torch.equal(captured, eager16)
+
+    _, new_w13, new_w2, _, _ = _random_moe_inputs(m, n, k, e, topk, MoEActivation.SILU)
+    fresh_kernel, fresh_layer = _build_quant_kernel(
+        scheme, moe_config, new_w13 * 1.5, new_w2 * 1.5
+    )
+    ptrs_before = {name: p.data_ptr() for name, p in layer.named_parameters()}
+    with torch.no_grad():
+        for name, p in layer.named_parameters():
+            p.copy_(dict(fresh_layer.named_parameters())[name])
+    kernel.fused_experts.process_weights_after_loading(layer)
+    assert {name: p.data_ptr() for name, p in layer.named_parameters()} == ptrs_before
+
+    expected = _run_kernel(fresh_kernel, fresh_layer, graph_in, graph_tw, graph_ti)
+    assert torch.equal(
+        _run_kernel(kernel, layer, graph_in, graph_tw, graph_ti), expected
+    )
+    g.replay()
+    assert torch.equal(captured, expected)
+
+
+@pytest.mark.parametrize("linear_beta", [None, 2.5])
+@torch.inference_mode()
+def test_flashinfer_batch_invariant_situ(linear_beta: float | None):
+    """`MoEActivation.SITU` (with and without `linear_beta`, e.g. Kimi-K3)
+    matches vLLM's `situ_and_mul` reference on BF16 and MXFP4 x MXFP8."""
+    set_random_seed(41)
+    m, n, k, e, topk = 65, 256, 512, 8, 2
+    a, w13, w2, topk_weights, topk_ids = _random_moe_inputs(
+        m, n, k, e, topk, MoEActivation.SITU
+    )
+    moe_config = _make_moe_config(e, topk, k, n, activation=MoEActivation.SITU)
+    moe_config.activation_situ_beta = 1.8
+    moe_config.activation_situ_linear_beta = linear_beta
+
+    ref = _reference(moe_config, a, w13, w2, topk_weights, topk_ids)
+    bf16_out = _Kernel(moe_config, w13, w2)(a, topk_weights, topk_ids)
+    torch.testing.assert_close(bf16_out.float(), ref, atol=2e-2, rtol=2e-2)
+
+    mxfp4_kernel, mxfp4_layer = _build_quant_kernel("mxfp4_mxfp8", moe_config, w13, w2)
+    mxfp4_out = _run_kernel(mxfp4_kernel, mxfp4_layer, a, topk_weights, topk_ids)
+    assert torch.equal(
+        _run_kernel(mxfp4_kernel, mxfp4_layer, a[:7], topk_weights[:7], topk_ids[:7]),
+        mxfp4_out[:7],
+    )
+    torch.testing.assert_close(mxfp4_out.float(), ref, atol=2e-1, rtol=2e-1)
