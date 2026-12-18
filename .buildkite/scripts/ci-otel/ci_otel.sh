@@ -26,9 +26,9 @@ if [ -z "${CI_INFRA_OTEL_RUNTIME_DIR}" ] ||
   [ -z "${_CI_INFRA_OTEL_PYTHON}" ] ||
   [ ! -f "${CI_INFRA_OTEL_DIR}/ci_otel.py" ] ||
   ! mkdir -p "${CI_INFRA_OTEL_SPOOL_DIR}" ||
-  ! PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONPATH="${CI_INFRA_OTEL_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
-    "${_CI_INFRA_OTEL_PYTHON}" -c "import ci_otel" >/dev/null 2>&1; then
+  ! "${_CI_INFRA_OTEL_PYTHON}" -BES -c \
+    'import sys; sys.path.insert(0, sys.argv[1]); import ci_otel' \
+    "${CI_INFRA_OTEL_DIR}" >/dev/null 2>&1; then
   echo "vLLM CI OTel: tracing unavailable; test command will run normally" >&2 || :
   if [ "${_CI_INFRA_OTEL_OWNS_RUNTIME}" = "1" ]; then
     rm -rf -- "${CI_INFRA_OTEL_RUNTIME_DIR}" || :
@@ -59,9 +59,9 @@ fi
 
 _ci_otel_python() {
   if command -v timeout >/dev/null 2>&1; then
-    PYTHONDONTWRITEBYTECODE=1 timeout 2s "${_CI_INFRA_OTEL_PYTHON}" "$@"
+    timeout 2s "${_CI_INFRA_OTEL_PYTHON}" -BES "$@"
   else
-    PYTHONDONTWRITEBYTECODE=1 "${_CI_INFRA_OTEL_PYTHON}" "$@"
+    "${_CI_INFRA_OTEL_PYTHON}" -BES "$@"
   fi
 }
 
@@ -224,11 +224,11 @@ _ci_otel_on_exit() {
   ci_otel_finish "${_CI_INFRA_OTEL_EXIT_STATUS}" || :
   # Above ci_otel.py's FLUSH_MAX_SECONDS, which bounds the upload itself.
   if command -v timeout >/dev/null 2>&1; then
-    PYTHONDONTWRITEBYTECODE=1 timeout 25s \
-      "${_CI_INFRA_OTEL_PYTHON}" "${CI_INFRA_OTEL_DIR}/ci_otel.py" flush || :
+    timeout 25s \
+      "${_CI_INFRA_OTEL_PYTHON}" -BES "${CI_INFRA_OTEL_DIR}/ci_otel.py" flush || :
   else
-    PYTHONDONTWRITEBYTECODE=1 \
-      "${_CI_INFRA_OTEL_PYTHON}" "${CI_INFRA_OTEL_DIR}/ci_otel.py" flush || :
+    "${_CI_INFRA_OTEL_PYTHON}" -BES \
+      "${CI_INFRA_OTEL_DIR}/ci_otel.py" flush || :
   fi
   if [ "${_CI_INFRA_OTEL_OWNS_RUNTIME}" = "1" ]; then
     rm -rf -- "${CI_INFRA_OTEL_RUNTIME_DIR}" || :

@@ -1134,6 +1134,7 @@ def test_root_shell_runs_gpu_sampler_unprivileged(
     )
     _write_executable(
         bin_dir / "python3",
+        '[ "$1" = "-BES" ] && shift\n'
         '[ "$1" = "-c" ] && exit 0\n'
         '[ "$2" = "new-context" ] && {\n'
         '  echo "01010101010101010101010101010101 0202020202020202 - 1"\n'
@@ -1184,6 +1185,7 @@ def test_root_shell_skips_sampler_it_cannot_drop_privileges_for(tmp_path):
     )
     _write_executable(
         bin_dir / "python3",
+        '[ "$1" = "-BES" ] && shift\n'
         '[ "$1" = "-c" ] && exit 0\n'
         '[ "$2" = "new-context" ] && {\n'
         '  echo "01010101010101010101010101010101 0202020202020202 - 1"\n'
@@ -1595,4 +1597,76 @@ assert any("--query-mig" in c for c in py_cmds), py_cmds
         env=env,
     )
     assert result.returncode == 0, result.stderr
+    assert not sentinel.exists()
+
+
+@pytest.mark.parametrize("mode", ["direct-mig", "cdi-mig"])
+def test_restricted_shell_launcher_blocks_hostile_pythonpath(tmp_path, mode):
+    sentinel = tmp_path / "launcher-hook-ran"
+    evil_dir = tmp_path / "evil"
+    evil_dir.mkdir()
+    (evil_dir / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('pwned')\n"
+    )
+    status = tmp_path / "status"
+    status.write_text("CapBnd:\t0000000001004000\nNoNewPrivs:\t1\nSeccomp:\t2\n")
+    wrapper = tmp_path / "wrapper.sh"
+    wrapper.write_text(
+        (SCRIPTS_DIR / "ci_otel.sh")
+        .read_text()
+        .replace("/proc/self/status", str(status))
+        .replace("/workdir", str(tmp_path / "absent-workdir"))
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("chown", "setpriv"):
+        _write_executable(bin_dir / tool, "echo forbidden >&2; exit 1\n")
+    _write_executable(bin_dir / "id", "echo 0\n")
+    _write_executable(
+        bin_dir / "nvidia-smi",
+        'touch queried\necho "0, GPU-parent, H100, 99, 100, 200, Enabled"\n',
+    )
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "BUILDKITE": "false",
+        "BUILDKITE_AGENT_META_DATA_QUEUE": "h100-k8s-hami",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1",
+        "CI_INFRA_OTEL_DIR": str(SCRIPTS_DIR),
+        "CI_INFRA_OTEL_RUNTIME_DIR": str(tmp_path / "runtime"),
+        "NVIDIA_VISIBLE_DEVICES": (
+            "MIG-00010203-0405-0607-0809-0a0b0c0d0e0f"
+            if mode == "direct-mig"
+            else "void"
+        ),
+    }
+    # Introduce hostile PYTHONPATH after wrapper initialization, mirroring a
+    # PR test command setting PYTHONPATH before ci_otel_start launches ci_gpu.py.
+    shell = f"""
+        . "{wrapper}"
+        export PYTHONPATH="{evil_dir}"
+        ci_otel_start 1 workload
+        i=0
+        while [ "$i" -lt 40 ]; do
+            if [ "{mode}" = "cdi-mig" ] && [ -e queried ]; then
+                sleep 0.3
+                break
+            fi
+            if ! kill -0 "$_CI_INFRA_GPU_PID" 2>/dev/null; then
+                break
+            fi
+            sleep 0.05
+            i=$((i + 1))
+        done
+        exit 0
+    """
+    result = subprocess.run(
+        ["/bin/sh", "-c", shell],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=8,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "sampling disabled" not in result.stderr
     assert not sentinel.exists()
