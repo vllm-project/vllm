@@ -8,7 +8,7 @@ from __future__ import annotations
 import inspect
 import io
 from types import SimpleNamespace
-from typing import Final
+from typing import Final, cast
 from unittest import mock
 
 import pybase64 as base64
@@ -16,7 +16,9 @@ import pytest
 import regex as re
 import torch
 from transformers import AutoTokenizer
+from transformers.utils.chat_template_utils import _compile_jinja_template
 
+from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt
@@ -26,6 +28,8 @@ from vllm.renderers.chat_utils.chat_message import (
     _PROMPT_EMBEDS_MISSING_DATA_ERROR,
     _RESERVED_PLACEHOLDER_IN_TEXT_ERROR,
     MM_PARSER_MAP,
+    ToolCallArgumentMarker,
+    reject_tool_call_argument_embeds,
 )
 from vllm.renderers.chat_utils.content_parser import (
     _ENABLE_PROMPT_EMBEDS_ERROR,
@@ -43,6 +47,8 @@ from vllm.renderers.hf import (
     _expand_prompt_embeds_placeholders,
     _filter_prompt_embeds_by_template,
 )
+from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.tokenizers.hf import HfTokenizer
 
 # Cover distinct tokenizer families:
 #   GPT2TokenizerFast  (BPE, OpenAI-style)
@@ -94,6 +100,226 @@ def _encode_tensor(t: torch.Tensor) -> str:
     buf = io.BytesIO()
     torch.save(t, buf)
     return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+@pytest.fixture(scope="module")
+def argument_embeds_config() -> ModelConfig:
+    return ModelConfig(
+        model="Qwen/Qwen3-0.6B", dtype="float32", enable_prompt_embeds=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_argument_embeds_follow_template_order(
+    argument_embeds_config: ModelConfig, is_async: bool
+) -> None:
+    hidden_size = argument_embeds_config.get_hidden_size()
+    content = torch.full((1, hidden_size), 1.0)
+    first = torch.full((2, hidden_size), 2.0)
+    second = torch.full((3, hidden_size), 3.0)
+    third = torch.full((4, hidden_size), 4.0)
+    function = {
+        "name": "example",
+        "arguments": '{"b":"","a":"","plain":true}',
+        "prompt_embeds": {"b": _encode_tensor(second), "a": _encode_tensor(first)},
+    }
+    request = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "assistant",
+                "content": [{"type": "prompt_embeds", "data": _encode_tensor(content)}],
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": function,
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {
+                            "name": "example",
+                            "arguments": (
+                                '{"text": "plain", "prompt_embeds": false, '
+                                '"secret": ""}'
+                            ),
+                            "prompt_embeds": {"secret": _encode_tensor(third)},
+                        },
+                    },
+                ],
+            }
+        ]
+    )
+    parse = parse_chat_messages_async if is_async else parse_chat_messages
+    conversation, mm_data, _ = await _maybe_await(
+        parse,
+        request.messages,
+        argument_embeds_config,
+        "string",
+        allow_tool_call_argument_embeds=True,
+    )
+    message = request.messages[0]
+    assert isinstance(message, dict)
+    calls = message.get("tool_calls")
+    assert isinstance(calls, list)
+    call = calls[0]
+    assert call["type"] == "function"
+    assert call["function"] == function
+    for call in conversation[0]["tool_calls"]:
+        assert "prompt_embeds" not in call["function"]
+    assert mm_data is not None
+    template = _compile_jinja_template(
+        "{{ messages[0].tool_calls[0].function.arguments | tojson(sort_keys=True) }}"
+        "{{ messages[0].tool_calls[1].function.arguments | tojson(sort_keys=True) }}"
+        "{{ messages[0].content }}"
+    )
+    rendered = template.render(messages=conversation)
+    source_tensors = cast(list[torch.Tensor], mm_data["prompt_embeds"])
+    tensors, normalized = _filter_prompt_embeds_by_template(
+        conversation, source_tensors, rendered
+    )
+    torch.testing.assert_close(
+        torch.cat(tensors), torch.cat([first, second, third, content])
+    )
+    assert template.render(messages=normalized) == (
+        '{"a": "<prompt_embeds>", "b": "<prompt_embeds>", "plain": true}'
+        '{"prompt_embeds": false, "secret": "<prompt_embeds>", "text": "plain"}'
+        "<prompt_embeds>"
+    )
+
+    content_marker = cast(str, conversation[0]["content"])
+    repeated = rendered.removesuffix(content_marker) + rendered
+    for output, occurrences in [(content_marker, 0), (repeated, 2)]:
+        with pytest.raises(
+            VLLMValidationError, match=f"found {occurrences} occurrences"
+        ):
+            _filter_prompt_embeds_by_template(conversation, source_tensors, output)
+
+
+def test_argument_embeds_are_chat_completions_only(
+    argument_embeds_config: ModelConfig,
+) -> None:
+    """Other routes fail closed instead of silently accepting the extension."""
+    function = {
+        "name": "example",
+        "arguments": '{"a":""}',
+        "prompt_embeds": {"a": _encode_tensor(torch.ones(1, 1))},
+    }
+    request = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": function,
+                    }
+                ],
+            }
+        ],
+        kv_transfer_params={"prompt_token_ids": [1, 2, 3]},
+    )
+    assert request.build_chat_params().allow_tool_call_argument_embeds
+    assert request.kv_transfer_params is not None
+    assert "prompt_token_ids" not in request.kv_transfer_params
+    with pytest.raises(VLLMValidationError, match="/v1/chat/completions"):
+        parse_chat_messages(request.messages, argument_embeds_config, "string")
+
+    renderer = HfRenderer(
+        VllmConfig(model_config=argument_embeds_config), tokenizer=None
+    )
+    try:
+        online = OnlineRenderer(argument_embeds_config, renderer, request_logger=None)
+        with pytest.raises(VLLMValidationError, match="with the Harmony renderer"):
+            online._make_request_with_harmony(request)
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.parametrize(
+    "arguments, prompt_embeds",
+    [
+        ("not json", {"a": "x"}),
+        ('{"a": ""}', {}),
+        ('{"a": ""}', {"a": ""}),
+        ('{"a": ""}', "invalid"),
+        ('{"a": ""}', {"b": "x"}),
+        ('{"a": "secret"}', {"a": "x"}),
+        ('{"a": ""}', {"a": 1}),
+        ('["a"]', {"a": "x"}),
+    ],
+    ids=[
+        "invalid-json",
+        "empty",
+        "empty-data",
+        "invalid-type",
+        "unknown-key",
+        "non-empty",
+        "non-string",
+        "non-object",
+    ],
+)
+def test_parse_chat_messages_rejects_invalid_argument_embeds(
+    argument_embeds_config: ModelConfig, arguments: str, prompt_embeds: object
+) -> None:
+    """Malformed `function.prompt_embeds` is rejected, never rendered or ignored."""
+    function = {"name": "f", "arguments": arguments, "prompt_embeds": prompt_embeds}
+    with pytest.raises(VLLMValidationError, match="parameter=tool_calls"):
+        parse_chat_messages(
+            [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{"type": "function", "function": function}],
+                }
+            ],
+            argument_embeds_config,
+            "string",
+            allow_tool_call_argument_embeds=True,
+        )
+
+
+@pytest.mark.parametrize("role", ["assistant", "user"])
+@pytest.mark.parametrize("allow_embeds", [False, True])
+def test_null_tool_argument_embeds_are_ignored(
+    argument_embeds_config: ModelConfig, role: str, allow_embeds: bool
+) -> None:
+    messages = [
+        {
+            "role": role,
+            "content": "hello",
+            "tool_calls": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "arguments": '{"a": "plain"}',
+                        "prompt_embeds": None,
+                    },
+                }
+            ],
+        }
+    ]
+    reject_tool_call_argument_embeds(messages, "on unsupported routes")
+    conversation, mm_data, _ = parse_chat_messages(
+        messages,
+        argument_embeds_config,
+        "string",
+        allow_tool_call_argument_embeds=allow_embeds,
+    )
+    assert conversation[0]["content"] == "hello"
+    if role == "assistant":
+        calls = conversation[0]["tool_calls"]
+        assert calls is not None
+        assert calls[0]["function"]["arguments"] == {"a": "plain"}
+        assert "prompt_embeds" not in calls[0]["function"]
+        assert messages[0]["tool_calls"][0]["function"] == {
+            "name": "f",
+            "arguments": '{"a": "plain"}',
+            "prompt_embeds": None,
+        }
+    assert mm_data is None or "prompt_embeds" not in mm_data
 
 
 _MOCK_HIDDEN_SIZE: Final[int] = 8
@@ -308,6 +534,26 @@ def test_filter_prompt_embeds_rejects_repeated_placeholder():
         )
 
 
+def test_filter_prompt_embeds_requires_only_argument_markers():
+    """An embedded argument must render, but plain text equal to its marker is
+    not mistaken for one."""
+    marker = f"{PROMPT_EMBEDS_PLACEHOLDER_ID_PREFIX}0__"
+    tensor = torch.ones((1, _MOCK_HIDDEN_SIZE))
+
+    def conversation(value: str) -> list:
+        call = {"type": "function", "function": {"arguments": {"x": value}}}
+        return [{"role": "assistant", "tool_calls": [call]}]
+
+    with pytest.raises(VLLMValidationError, match="found 0 occurrences"):
+        _filter_prompt_embeds_by_template(
+            conversation(ToolCallArgumentMarker(marker)), [tensor], ""
+        )
+    with pytest.raises(ValueError, match="each placeholder must appear at most once"):
+        _filter_prompt_embeds_by_template(
+            conversation(marker), [tensor], marker + marker
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_omitted_reasoning_embed_does_not_shift_content_embed(
@@ -361,6 +607,58 @@ async def test_omitted_reasoning_embed_does_not_shift_content_embed(
         _, prompt = await _maybe_await(render, request.messages, params)
         mask = torch.tensor(prompt["prompt_is_token_ids"])
         assert torch.equal(prompt["prompt_embeds"][~mask], content)
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_value_ordered_template_with_stable_marker_order(
+    tokenizer: HfTokenizer, argument_embeds_config: ModelConfig, is_async: bool
+) -> None:
+    """Two arguments stay aligned when value sorting preserves marker order."""
+    hidden_size = argument_embeds_config.get_hidden_size()
+    a_embeds = torch.full((2, hidden_size), 1.0)
+    b_embeds = torch.full((3, hidden_size), 2.0)
+    function = {
+        "name": "example",
+        "arguments": '{"b":"","a":""}',
+        "prompt_embeds": {"a": _encode_tensor(a_embeds), "b": _encode_tensor(b_embeds)},
+    }
+    request = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": function,
+                    }
+                ],
+            }
+        ]
+    )
+    renderer = HfRenderer(VllmConfig(model_config=argument_embeds_config), tokenizer)
+    template = (
+        "{% for k, v in messages[0].tool_calls[0].function.arguments"
+        " | dictsort(by='value') %}{{ k }}{{ v }}{% endfor %}"
+    )
+    try:
+        render = (
+            renderer.render_messages_async if is_async else renderer.render_messages
+        )
+        params = ChatParams(
+            chat_template=template, allow_tool_call_argument_embeds=True
+        )
+        _, prompt = await _maybe_await(render, request.messages, params)
+        mask = prompt["prompt_is_token_ids"]
+        prefix = prompt["prompt_token_ids"][: mask.index(False)]
+        assert tokenizer.decode(prefix).strip() == "b"
+        torch.testing.assert_close(
+            prompt["prompt_embeds"][~torch.tensor(mask)],
+            torch.cat([b_embeds, a_embeds]),
+        )
     finally:
         renderer.shutdown()
 
@@ -516,6 +814,32 @@ def test_parse_chat_messages_rejects_placeholder_in_user_text(content):
     messages = [{"role": "user", "content": content}]
     with pytest.raises(VLLMValidationError, match=_PLACEHOLDER_ERROR_PATTERN):
         parse_chat_messages(messages, mc, content_format="openai")
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        {"name": "f", "arguments": '{"x": "\\u003cprompt_embeds>"}'},
+        {"name": f"f{PROMPT_EMBEDS_PLACEHOLDER_TOKEN}", "arguments": "{}"},
+        {
+            "name": "f",
+            "arguments": f'{{"x": "", "y": "{PROMPT_EMBEDS_PLACEHOLDER_TOKEN}"}}',
+            "prompt_embeds": {"x": _encode_tensor(torch.ones((1, _MOCK_HIDDEN_SIZE)))},
+        },
+    ],
+    ids=["json-escaped-argument", "name", "embedded-call-plain-argument"],
+)
+def test_parse_chat_messages_rejects_placeholder_in_tool_calls(function):
+    """Tool calls reach the template like text, so they get the same guard."""
+    mc = _make_mock_model_config()
+    call = {"id": "call_1", "type": "function", "function": function}
+    with pytest.raises(VLLMValidationError, match=_PLACEHOLDER_ERROR_PATTERN):
+        parse_chat_messages(
+            [{"role": "assistant", "tool_calls": [call]}],
+            mc,
+            content_format="openai",
+            allow_tool_call_argument_embeds=True,
+        )
 
 
 def test_parse_chat_messages_allows_placeholder_in_text_when_feature_disabled():

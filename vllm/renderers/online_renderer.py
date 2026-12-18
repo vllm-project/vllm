@@ -58,6 +58,7 @@ from vllm.renderers.chat_utils import (
     ConversationMessage,
     has_non_text_content,
 )
+from vllm.renderers.chat_utils.chat_message import reject_tool_call_argument_embeds
 from vllm.renderers.hf import HfRenderer, resolve_chat_template_content_format
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
@@ -615,6 +616,7 @@ class OnlineRenderer:
         tok_params: TokenizeParams | None = None,
     ):
         """Build Harmony (GPT-OSS) messages and engine prompt from a chat request."""
+        reject_tool_call_argument_embeds(request.messages, "with the Harmony renderer")
         reuse_ids = _reused_prompt_token_ids(
             request,
             self.renderer,

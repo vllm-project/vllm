@@ -189,6 +189,7 @@ class TestImageContentBlocks:
 
         result = _convert(request)
         parts = result.messages[0]["content"]
+        assert isinstance(parts, list)
         assert parts[1] == {
             "type": "image_url",
             "image_url": {"url": "https://example.com/cat.png"},
@@ -2363,7 +2364,8 @@ class TestThinkingConfig:
         assert isinstance(tool_calls, list)
         assert tool_calls[0]["function"]["name"] == "get_weather"
         tool_msgs = [m for m in result.messages if m.get("role") == "tool"]
-        assert tool_msgs and "18C and cloudy" in tool_msgs[0]["content"]
+        assert tool_msgs and isinstance(content := tool_msgs[0]["content"], str)
+        assert "18C and cloudy" in content
 
     def test_between_tools_streaming_matches_non_streaming_settings(self):
         """Streaming preserves the disabled-thinking mapping."""

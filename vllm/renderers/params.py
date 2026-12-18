@@ -160,6 +160,9 @@ class ChatParams:
     reasoning_effort: str | None = None
     """Raw request-level reasoning effort, resolved before rendering."""
 
+    allow_tool_call_argument_embeds: bool = False
+    """Whether prior assistant tool calls may carry argument embeddings."""
+
     def with_defaults(
         self,
         default_chat_template_kwargs: dict[str, Any] | None = None,

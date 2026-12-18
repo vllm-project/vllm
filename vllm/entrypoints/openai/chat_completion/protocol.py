@@ -694,6 +694,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             tool_choice=self.tool_choice if self.tools else None,
             parallel_tool_calls=self.parallel_tool_calls is not False,
             response_format=self.response_format,
+            allow_tool_call_argument_embeds=True,
         )
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:

@@ -46,6 +46,7 @@ from vllm.renderers.chat_utils import (
     parse_chat_messages_async,
     validate_chat_template,
 )
+from vllm.renderers.chat_utils.chat_message import ToolCallArgumentMarker
 from vllm.renderers.chat_utils.content_parser import (
     PROMPT_EMBEDS_PLACEHOLDER_ID_PREFIX,
 )
@@ -125,14 +126,17 @@ def _filter_prompt_embeds_by_template(
     prompt_embeds_tensors: list[torch.Tensor],
     rendered: str,
 ) -> tuple[list[torch.Tensor], list[ConversationMessage]]:
-    """Drop embeddings whose placeholders are omitted by the chat template."""
+    """Check required markers and drop optional markers omitted by the template."""
     markers = [
         f"{PROMPT_EMBEDS_PLACEHOLDER_ID_PREFIX}{index}__"
         for index in range(len(prompt_embeds_tensors))
     ]
+    required_markers: set[str] = set()
 
     def normalize_placeholders(value: Any) -> Any:
         if isinstance(value, str):
+            if isinstance(value, ToolCallArgumentMarker):
+                required_markers.add(value)
             for marker in markers:
                 value = value.replace(marker, PROMPT_EMBEDS_PLACEHOLDER_TOKEN)
             return value
@@ -142,9 +146,16 @@ def _filter_prompt_embeds_by_template(
             return {key: normalize_placeholders(item) for key, item in value.items()}
         return value
 
+    normalized_conversation = normalize_placeholders(copy.deepcopy(conversation))
     visible_markers: list[tuple[int, torch.Tensor]] = []
     for marker, tensor in zip(markers, prompt_embeds_tensors, strict=True):
         occurrences = rendered.count(marker)
+        if marker in required_markers and occurrences != 1:
+            raise VLLMValidationError(
+                "Chat template must render each embedded tool argument exactly "
+                f"once; found {occurrences} occurrences.",
+                parameter="tool_calls",
+            )
         if occurrences > 1:
             raise ValueError(
                 f"Chat template rendered prompt_embeds placeholder {marker!r} "
@@ -155,7 +166,6 @@ def _filter_prompt_embeds_by_template(
     visible_tensors = [
         tensor for _, tensor in sorted(visible_markers, key=lambda item: item[0])
     ]
-    normalized_conversation = normalize_placeholders(copy.deepcopy(conversation))
     return visible_tensors, normalized_conversation
 
 
@@ -1288,6 +1298,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             content_format=self._resolve_content_format(params),
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            allow_tool_call_argument_embeds=params.allow_tool_call_argument_embeds,
         )
 
         # prompt_embeds tensors are carried by the tracker through mm_data,
@@ -1405,6 +1416,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             content_format=self._resolve_content_format(params),
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            allow_tool_call_argument_embeds=params.allow_tool_call_argument_embeds,
         )
 
         prompt_embeds_tensors: list[torch.Tensor] | None = None
