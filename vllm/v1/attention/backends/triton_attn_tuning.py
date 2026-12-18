@@ -481,6 +481,9 @@ def get_split_kv_config(
             layer.kv_quant_mode == KVQuantMode.NONE
             and layer.kv_cache_dtype not in (torch.float16, torch.bfloat16)
         )
+        # Only GQA with up to 8 KV heads per GPU is tuned.
+        or layer.num_heads_kv > 8
+        or layer.num_heads_q < 2 * layer.num_heads_kv
     ):
         return None
     head_size = next_power_of_2(layer.head_size)
