@@ -4,7 +4,9 @@
 quantization config does not import the models."""
 
 from importlib import import_module
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from .nvidia.model import (
@@ -20,8 +22,13 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str):
-    if name in __all__:
-        module = "mtp" if name == "Mistral5MTP" else "model"
-        return getattr(import_module(f"{__name__}.nvidia.{module}"), name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+def _implementation_module(module: str) -> Any:
+    impl = "xpu" if current_platform.is_xpu() else "nvidia"
+    return import_module(f".{impl}.{module}", __name__)
+
+
+def __getattr__(name: str) -> Any:
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = "mtp" if name == "Mistral5MTP" else "model"
+    return getattr(_implementation_module(module), name)

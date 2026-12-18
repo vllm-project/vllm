@@ -967,6 +967,7 @@ class CompilationConfig:
         "vllm::nemotron_shortcut_gdp",
         "vllm::nemotron_shortcut_sdsa_indexer",
         "vllm::mistral5_gdp_attention",
+        "vllm::mistral5_xpu_gdp_attention",
         "vllm::sparse_attn_indexer",
         "vllm::rocm_aiter_sparse_attn_indexer",
         "vllm::deepseek_v4_attention",
