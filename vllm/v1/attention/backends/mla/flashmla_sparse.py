@@ -811,7 +811,9 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
     supports_dcp: bool = True
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
 
-    _compute_fp8_decode_padded_heads = staticmethod(get_sparse_decode_padded_heads)
+    @staticmethod
+    def _compute_fp8_decode_padded_heads(num_heads: int) -> int:
+        return get_sparse_decode_padded_heads(num_heads)
 
     def _compute_fp8_mixed_batch(
         self, num_heads: int, vllm_config: VllmConfig, sliding_window: int | None
