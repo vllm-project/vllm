@@ -1187,10 +1187,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # gdn_replayssm_verify, and the runner commits the ring trackers.
         self.use_replayssm = self.cache_config.use_replayssm
         self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
-        if envs.VLLM_BATCH_INVARIANT and (self.num_spec > 0 or self.use_replayssm):
+        if envs.VLLM_BATCH_INVARIANT and self.use_replayssm:
+            raise ValueError("VLLM_BATCH_INVARIANT=1 does not support GDN ReplaySSM.")
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and self.num_spec > 0
+            and (
+                not current_platform.is_cuda()
+                or not self.enable_fused_gdn_spec_decode
+                or self.num_spec + 1 > MAX_FUSED_GDN_MTP_TOKENS
+            )
+        ):
             raise ValueError(
-                "VLLM_BATCH_INVARIANT=1 does not support speculative decoding or "
-                "ReplaySSM with GDN_ATTN layers."
+                "Batch-invariant GDN speculative decoding requires the fused "
+                "CUDA kernel and a supported verification window."
             )
         if self.use_replayssm and (
             reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
@@ -3676,6 +3686,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 core_attn_out[n_spec:num_actual_tokens],
             )
             return
+        if envs.VLLM_BATCH_INVARIANT and attn_metadata.num_spec_decodes > 0:
+            # The fallback uses a different reduction for speculative rows.
+            raise RuntimeError(
+                "Batch-invariant GDN requires fused MTP decode with a "
+                "contiguous speculative prefix."
+            )
         self._forward_core(
             mixed_qkv=mixed_qkv,
             b=b,
