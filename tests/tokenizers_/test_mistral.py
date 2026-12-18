@@ -2322,11 +2322,14 @@ def test_validate_request_params_rejects_nested_chat_template() -> None:
     assert exc_info.value.parameter == "chat_template"
 
 
-def test_validate_request_params_accepts_chat_template_kwargs() -> None:
+@pytest.mark.parametrize("kwargs", [{}, {"enable_thinking": True}])
+def test_validate_request_params_accepts_chat_template_kwargs(
+    kwargs: dict[str, Any],
+) -> None:
     request = ChatCompletionRequest(
         model="test-model",
         messages=[],
-        chat_template_kwargs={"enable_thinking": True},
+        chat_template_kwargs=kwargs,
     )
     assert validate_request_params(request) is None
 
