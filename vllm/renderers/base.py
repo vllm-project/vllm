@@ -646,29 +646,28 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> ChatParams:
         """Filter unset request kwargs, resolve reasoning effort, and apply defaults."""
         config = template_config or self.chat_template_config
-        # Entrypoints pass request kwargs through. The renderer filters out
-        # None and "auto" before merging defaults. Even without defaults,
-        # drop these keys so templates and parsers see the same kwargs.
-        kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
-        effort = chat_params.reasoning_effort
         template = chat_params.chat_template
         content_format = chat_params.chat_template_content_format
-        defaults = None
+        effort = chat_params.reasoning_effort
+        template_defaults = None
         if config is not None:
-            effort = config.resolve_reasoning_effort(effort)
             template = template or config.chat_template
             content_format = config.resolve_content_format(content_format)
-            defaults = config.default_chat_template_kwargs
+            effort = config.resolve_reasoning_effort(effort)
+            template_defaults = config.default_chat_template_kwargs
+        if template_kwargs:
+            template_defaults = merge_kwargs(template_defaults, template_kwargs)
+
+        # Drop unset values even without defaults so templates and parsers agree.
+        kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
         if effort is not None:
             kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
             kwargs.setdefault("enable_thinking", effort != "none")
-        if template_kwargs:
-            defaults = merge_kwargs(defaults, template_kwargs)
-        if defaults:
-            kwargs = defaults | kwargs
+        if template_defaults:
+            kwargs = template_defaults | kwargs
 
         media_io_kwargs = chat_params.media_io_kwargs
-        if defaults or mm_processor_kwargs:
+        if template_defaults or mm_processor_kwargs:
             media_io_kwargs = merge_media_io_kwargs(None, media_io_kwargs)
         resolved_mm_kwargs = chat_params.mm_processor_kwargs
         if mm_processor_kwargs:
@@ -1681,17 +1680,12 @@ class BaseRenderer(ABC, Generic[_T]):
         if overrides := prompt_extras.pop("media_io_kwargs", None):
             media_io_kwargs = merge_media_io_kwargs(media_io_kwargs, overrides)
 
-        tokenize = self.tokenize_in_chat_template
-        kwargs = chat_params.chat_template_kwargs
-        if (
-            media_io_kwargs is chat_params.media_io_kwargs
-            and kwargs.get("tokenize") is tokenize
-        ):
-            return chat_params
-
         return replace(
             chat_params,
-            chat_template_kwargs={**kwargs, "tokenize": tokenize},
+            chat_template_kwargs={
+                **chat_params.chat_template_kwargs,
+                "tokenize": self.tokenize_in_chat_template,
+            },
             media_io_kwargs=media_io_kwargs,
         )
 

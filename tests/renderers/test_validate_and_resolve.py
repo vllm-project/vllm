@@ -452,20 +452,11 @@ class TestResolveChatParamsTemplateKwargs:
         assert "continue_final_message" not in kwargs
 
     def test_flags_use_merged_kwargs(self, make_renderer) -> None:
-        renderer = make_renderer(
-            chat_template_config=_make_config(
-                default_chat_template_kwargs={
-                    "add_generation_prompt": True,
-                    "continue_final_message": True,
-                }
-            )
-        )
-        request = RawChatParams(
-            chat_template_kwargs={
-                "add_generation_prompt": False,
-                "continue_final_message": None,
-            }
-        )
+        defaults = {"add_generation_prompt": True, "continue_final_message": True}
+        config = _make_config(default_chat_template_kwargs=defaults)
+        renderer = make_renderer(chat_template_config=config)
+        overrides = {"add_generation_prompt": False, "continue_final_message": None}
+        request = RawChatParams(chat_template_kwargs=overrides)
         resolved = _call_resolve(renderer, request)
 
         assert resolved.add_generation_prompt is False
