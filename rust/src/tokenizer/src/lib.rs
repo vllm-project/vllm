@@ -62,14 +62,14 @@ pub trait Tokenizer: Send + Sync {
     /// Decode one token sequence into text.
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String>;
 
-    /// Decode one token ID for per-token metadata, such as logprob token
-    /// strings.
+    /// Return the raw bytes one token ID contributes to decoded text.
     ///
-    /// Unlike sequence decoding, this preserves boundary whitespace encoded in
-    /// token pieces when a backend strips it from an isolated token. Special
-    /// tokens keep their spelling.
-    fn decode_token(&self, token_id: u32) -> Result<String> {
-        self.decode(&[token_id], false)
+    /// Only backends whose decode is the lossy UTF-8 of their tokens' bytes
+    /// joined in order (byte-level BPE, tiktoken) implement this; a token's
+    /// bytes may then hold part of a multi-byte character. Special tokens give
+    /// their spelling. `None` for other backends and for IDs without a token.
+    fn token_bytes(&self, _token_id: u32) -> Option<Vec<u8>> {
+        None
     }
 
     /// Convert one token string into a token ID, returning `None` if the token
