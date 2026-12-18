@@ -112,6 +112,9 @@ class PrefixLMScheduler(Scheduler):
             salt = f"causal:{salt}"
         else:
             assert request.prompt_token_ids is not None
+            # Earlier blocks depend on later embeddings that the token digest misses.
+            if request.prompt_embeds is not None:
+                request.prefix_cache_hit_limit = 0
             own = prefix_lm_salt(request.prompt_token_ids[:prefix_len], None)
             if salt == own or (salt and salt.startswith(f"{own}:")):
                 return
