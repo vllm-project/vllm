@@ -49,6 +49,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.base import (
+    FinishedJob,
     JobSpec,
     KVConnectorScheduler,
     KVConnectorWorker,
@@ -146,7 +147,7 @@ class OffloadingConnectorScheduler(  # unref: ignore[unused-class]
         return False
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        # Job results arrive through on_transfer_done.
+        # Job results arrive through on_transfers_done.
         pass
 
     def request_finished(
@@ -192,15 +193,14 @@ class OffloadingConnectorScheduler(  # unref: ignore[unused-class]
             )
         return specs
 
-    def on_transfer_done(
-        self, job: TransferJob, ok: bool, failed_blocks: Sequence[GroupBlocks]
-    ) -> None:
-        offload_job_id = _decode_cpu_end(job.connector_end.metadata).offload_job_id
-        meta = OffloadingWorkerMetadata(
-            completed_jobs={offload_job_id: self._v1.config.num_workers}
-        )
-        if not ok:
-            meta.failed_jobs.add(offload_job_id)
+    def on_transfers_done(self, finished: Sequence[FinishedJob]) -> None:
+        # One update of the V1 scheduler half per batch, as V1 does per step.
+        meta = OffloadingWorkerMetadata()
+        for done in finished:
+            end = _decode_cpu_end(done.job.connector_end.metadata)
+            meta.completed_jobs[end.offload_job_id] = self._v1.config.num_workers
+            if not done.ok:
+                meta.failed_jobs.add(end.offload_job_id)
         self._v1.update_connector_output(
             KVConnectorOutput(kv_connector_worker_meta=meta)
         )

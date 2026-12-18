@@ -38,6 +38,15 @@ class JobSpec(NamedTuple):
     dst: GPUBlocks | ConnectorEnd
 
 
+class FinishedJob(NamedTuple):
+    """A job every worker has reported. `failed_blocks` lists the GPU blocks
+    a failed load left without valid KV, if the workers named them."""
+
+    job: TransferJob
+    ok: bool
+    failed_blocks: list[GroupBlocks]
+
+
 class KVConnectorScheduler(ABC):
     """Scheduler half of a V2 connector.
 
@@ -45,7 +54,7 @@ class KVConnectorScheduler(ABC):
     interface (`get_num_new_matched_tokens`, `update_state_after_alloc`,
     `request_finished`, ...), called where the scheduler calls them today.
     Transfers do not: no connector metadata is built for workers and no worker
-    output reaches the connector except through `on_transfer_done`.
+    output reaches the connector except through `on_transfers_done`.
     """
 
     @abstractmethod
@@ -53,10 +62,9 @@ class KVConnectorScheduler(ABC):
         """Transfers to start, called at the end of each `schedule()`."""
 
     @abstractmethod
-    def on_transfer_done(
-        self, job: TransferJob, ok: bool, failed_blocks: Sequence[GroupBlocks]
-    ) -> None:
-        """Every worker has reported `job`."""
+    def on_transfers_done(self, finished: Sequence[FinishedJob]) -> None:
+        """Every worker has reported these jobs, given in the order they
+        finished; one call per batch of results that arrived together."""
 
     def take_released_requests(self) -> set[str]:
         """Finished requests held by `request_finished` (`delay_free`) whose

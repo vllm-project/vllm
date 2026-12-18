@@ -4,6 +4,7 @@
 pins their blocks and orders them after the GPU steps that use those blocks,
 and workers report results without any model step."""
 
+import threading
 import time
 from collections.abc import Callable, Collection, Sequence
 
@@ -12,6 +13,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v2.base import (
+    FinishedJob,
     JobSpec,
     KVConnectorScheduler,
     KVConnectorWorker,
@@ -49,18 +51,21 @@ def _wait_for(condition: Callable[[], bool]) -> None:
 
 
 class _Scheduler(KVConnectorScheduler):
+    """Records each batch of finished jobs and each message, in order."""
+
     def __init__(self) -> None:
         self.specs: list[JobSpec] = []
-        self.done: list[tuple[int, bool]] = []
+        self.events: list[object] = []
 
     def take_jobs(self, scheduler_output) -> list[JobSpec]:
         specs, self.specs = self.specs, []
         return specs
 
-    def on_transfer_done(
-        self, job: TransferJob, ok: bool, failed_blocks: Sequence[GroupBlocks]
-    ) -> None:
-        self.done.append((job.job_id, ok))
+    def on_transfers_done(self, finished: Sequence[FinishedJob]) -> None:
+        self.events.append([(done.job.job_id, done.ok) for done in finished])
+
+    def on_message(self, rank: int, payload: bytes) -> None:
+        self.events.append(payload)
 
 
 def _open_channel(
@@ -156,14 +161,14 @@ def test_job_finishes_when_every_worker_reported():
 
         workers[0].send(JobResults([JobResult(job.job_id, True)]))
         assert jobs.apply(_take(channel, 1)) is None
-        assert block.ref_cnt == 2 and not connector.done
+        assert block.ref_cnt == 2 and not connector.events
 
         workers[1].send(JobResults([JobResult(job.job_id, False)]))
         output = jobs.apply(_take(channel, 1))
         assert output is not None
         assert output.finished_recving == {"req"}
         assert output.failed_recving == {"req"}
-        assert connector.done == [(job.job_id, False)]
+        assert connector.events == [[(job.job_id, False)]]
         assert block.ref_cnt == 1 and not jobs.has_jobs()
     finally:
         for worker in workers:
@@ -223,5 +228,109 @@ def test_worker_starts_a_job_only_after_its_step_completed_on_device():
         assert _Worker.submitted == [job]
     finally:
         torch.accelerator.synchronize()
+        runtime.shutdown()
+        channel.close()
+
+
+def test_results_that_arrive_together_reach_the_connector_together():
+    """Jobs finished by consecutive results are handed over in one batch; a
+    connector message between them keeps its place."""
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=False, hash_block_size=16)
+    channel, (worker,) = _open_channel(1)
+    connector = _Scheduler()
+    jobs = KVTransferJobs(connector, "test", [pool])
+    jobs.bind(channel)
+    try:
+        blocks = pool.get_new_blocks(3)
+        jobs.dispatch([_load([b.block_id]) for b in blocks], step=1)
+        j1, j2, j3 = (job.job_id for job in _recv(worker).jobs)
+        worker.send(JobResults([JobResult(j1, True)]))
+        worker.send(ConnectorMessage("test", b"between"))
+        worker.send(JobResults([JobResult(j2, True), JobResult(j3, False)]))
+        output = jobs.apply(_take(channel, 3))
+        assert connector.events == [[(j1, True)], b"between", [(j2, True), (j3, False)]]
+        assert output is not None and output.finished_recving == {"req"}
+    finally:
+        worker.close()
+        channel.close()
+
+
+def _runtime(connector_cls: type[KVConnectorWorker]):
+    # The test connectors ignore the KV cache.
+    runtime = KVConnectorWorkerRuntime(
+        "V2TestConnector",
+        connector_cls,
+        VllmConfig(),
+        None,
+        None,  # type: ignore[arg-type]
+    )
+    return runtime, EngineChannel.open(
+        True, lambda *args: [runtime.init_channel(*args)]
+    )
+
+
+def _job(job_id: int, after_step: int) -> TransferJob:
+    return TransferJob(
+        job_id, "V2TestConnector", None, ConnectorEnd(b""), GPUBlocks([]), after_step
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_job_starts_whether_its_step_completed_before_or_after_it_arrived():
+    """A job whose step already completed starts at once; a job waiting for a
+    step starts when that step completes, with no message after it."""
+    _Worker.submitted, _Worker.messages = [], []
+    runtime, channel = _runtime(_Worker)
+    try:
+        runtime.record_step(1)
+        torch.accelerator.synchronize()
+        channel.send(SubmitJobs([_job(1, 1)]))
+        assert [r for _, r in _take(channel, 1)] == [JobResults([JobResult(1, True)])]
+
+        channel.send(SubmitJobs([_job(2, 2)]))
+        channel.send(ConnectorMessage("V2TestConnector", b"after"))
+        _wait_for(lambda: _Worker.messages == [b"after"])
+        assert [j.job_id for j in _Worker.submitted] == [1]
+        runtime.record_step(2)
+        assert [r for _, r in _take(channel, 1)] == [JobResults([JobResult(2, True)])]
+    finally:
+        torch.accelerator.synchronize()
+        runtime.shutdown()
+        channel.close()
+
+
+class _ThreadedWorker(KVConnectorWorker):
+    """Finishes jobs on its own thread once released, then asks for a poll."""
+
+    release = threading.Event()
+
+    def submit(self, jobs: Sequence[TransferJob]) -> None:
+        self._jobs = list(jobs)
+        threading.Thread(target=self._finish, daemon=True).start()
+
+    def _finish(self) -> None:
+        type(self).release.wait()
+        # Repeated requests before the poll lead to one poll.
+        for _ in range(3):
+            self.request_poll()
+
+    def poll(self) -> None:
+        jobs, self._jobs = self._jobs, []
+        self.complete([JobResult(job.job_id, True) for job in jobs])
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_completion_from_another_thread_reaches_the_engine():
+    """A connector that finishes work on its own thread while the connector
+    thread sleeps gets its poll, and every result arrives exactly once."""
+    _ThreadedWorker.release.clear()
+    runtime, channel = _runtime(_ThreadedWorker)
+    try:
+        channel.send(SubmitJobs([_job(1, 0), _job(2, 0)]))
+        _ThreadedWorker.release.set()
+        reports = [r for _, r in _take(channel, 1)]
+        assert reports == [JobResults([JobResult(1, True), JobResult(2, True)])]
+        assert channel.take() == []
+    finally:
         runtime.shutdown()
         channel.close()

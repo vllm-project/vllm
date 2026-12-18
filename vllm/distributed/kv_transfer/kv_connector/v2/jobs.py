@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v2.base import (
+    FinishedJob,
     JobSpec,
     KVConnectorScheduler,
 )
@@ -127,15 +128,25 @@ class KVTransferJobs:
     def apply(self, reports: Sequence[tuple[int, Report]]) -> KVConnectorOutput | None:
         """Apply workers' reports. Returns the request-level outcomes for the
         scheduler, if any."""
+        # Jobs finished by consecutive results go to the connector together;
+        # a message or failure in between keeps its place.
+        finished: list[FinishedJob] = []
         for rank, report in reports:
             if isinstance(report, JobResults):
                 for result in report.results:
-                    self._apply_result(result)
-            elif isinstance(report, ConnectorMessage):
+                    if (done := self._apply_result(result)) is not None:
+                        finished.append(done)
+                continue
+            if finished:
+                self._connector.on_transfers_done(finished)
+                finished = []
+            if isinstance(report, ConnectorMessage):
                 self._connector.on_message(rank, report.payload)
             else:
                 assert isinstance(report, WorkerFailed)
                 raise RuntimeError(f"KV connector worker {rank} failed: {report.error}")
+        if finished:
+            self._connector.on_transfers_done(finished)
         self._released |= self._connector.take_released_requests()
         if not (self._finished_loads or self._released):
             return None
@@ -147,21 +158,23 @@ class KVTransferJobs:
         self._finished_loads, self._released, self._failed_loads = set(), set(), set()
         return output
 
-    def _apply_result(self, result: JobResult) -> None:
+    def _apply_result(self, result: JobResult) -> FinishedJob | None:
+        """Count `result`; once every worker has reported its job, release
+        the job's pins and update its request."""
         state = self._jobs[result.job_id]
         state.pending_workers -= 1
         if not result.ok:
             state.ok = False
             state.failed_blocks.extend(result.failed_blocks)
         if state.pending_workers:
-            return
+            return None
         del self._jobs[result.job_id]
         for pool, blocks in state.pins:
             pool.free_blocks(blocks)
         job = state.job
-        self._connector.on_transfer_done(job, state.ok, state.failed_blocks)
+        done = FinishedJob(job, state.ok, state.failed_blocks)
         if not job.is_load or job.request_id is None:
-            return
+            return done
         loads = self._loads[job.request_id]
         loads.discard(job.job_id)
         if not state.ok:
@@ -169,3 +182,4 @@ class KVTransferJobs:
         if not loads:
             del self._loads[job.request_id]
             self._finished_loads.add(job.request_id)
+        return done

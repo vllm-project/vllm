@@ -92,8 +92,15 @@ class KVConnectorWorkerRuntime:
         self._channel: WorkerChannel | None = None
         self._steps = queue.SimpleQueue[tuple[int, torch.cuda.Event] | None]()
         self._free_events: list[torch.cuda.Event] = []
+        # Guards the completed step and whether a held job waits for a step,
+        # so that a step completing while the connector thread holds a job
+        # always wakes it.
+        self._step_lock = threading.Lock()
         self._completed_step = 0
+        self._wake_on_step = False
+        self._poll_lock = threading.Lock()
         self._poll_requested = False
+        self._connector_thread_id: int | None = None
         self._waiting: list[TransferJob] = []
         self._stopping = False
         self._threads: list[threading.Thread] = []
@@ -133,8 +140,10 @@ class KVConnectorWorkerRuntime:
             step, event = item
             event.synchronize()
             self._free_events.append(event)
-            if step > self._completed_step:
-                self._completed_step = step
+            with self._step_lock:
+                self._completed_step = max(self._completed_step, step)
+                wake, self._wake_on_step = self._wake_on_step, False
+            if wake:
                 self._wake()
 
     def _wake(self) -> None:
@@ -142,20 +151,28 @@ class KVConnectorWorkerRuntime:
             os.write(self._wake_w, b"\0")
 
     def _request_poll(self) -> None:
-        self._poll_requested = True
+        with self._poll_lock:
+            if self._poll_requested:
+                return
+            self._poll_requested = True
         self._wake()
 
     def _complete(self, results: Sequence[JobResult]) -> None:
-        self._outbox.append(JobResults(list(results)))
-        self._wake()
+        self._post(JobResults(list(results)))
 
     def _send_message(self, payload: bytes) -> None:
-        self._outbox.append(ConnectorMessage(self._name, payload))
-        self._wake()
+        self._post(ConnectorMessage(self._name, payload))
+
+    def _post(self, report: Report) -> None:
+        self._outbox.append(report)
+        # The connector thread sends its outbox before it next waits.
+        if threading.get_ident() != self._connector_thread_id:
+            self._wake()
 
     def _run(self) -> None:
         channel = self._channel
         assert channel is not None
+        self._connector_thread_id = threading.get_ident()
         torch.accelerator.set_device_index(self._device)
         # Copies a connector orders after the current stream need no ordering
         # here: a job starts only after the steps it depends on completed.
@@ -172,8 +189,9 @@ class KVConnectorWorkerRuntime:
                 while (command := channel.recv()) is not None:
                     self._handle(command)
                 self._submit_ready()
-                if self._poll_requested:
-                    self._poll_requested = False
+                with self._poll_lock:
+                    poll, self._poll_requested = self._poll_requested, False
+                if poll:
                     self.connector.poll()
                 while self._outbox:
                     channel.send(self._outbox.popleft())
@@ -201,10 +219,12 @@ class KVConnectorWorkerRuntime:
     def _submit_ready(self) -> None:
         if not self._waiting:
             return
-        completed = self._completed_step
-        ready = [j for j in self._waiting if j.after_step <= completed]
-        if ready:
+        with self._step_lock:
+            completed = self._completed_step
+            ready = [j for j in self._waiting if j.after_step <= completed]
             self._waiting = [j for j in self._waiting if j.after_step > completed]
+            self._wake_on_step = bool(self._waiting)
+        if ready:
             self.connector.submit(ready)
 
     def shutdown(self) -> None:
