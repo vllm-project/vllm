@@ -1715,7 +1715,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         for group_ckpts in (scheduler_output.mamba_prefill_checkpoints or {}).values():
             for row in group_ckpts.values():
-                self._current_batch_write_candidate_block_ids.update(row[1::2])
+                for _, block_id in row:
+                    self._current_batch_write_candidate_block_ids.add(block_id)
 
         # Zero out stale block_ids in pending-store positions.
         # A running request keeps its blocks, so only sliding window groups

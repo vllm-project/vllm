@@ -927,9 +927,9 @@ def test_aligned_boundary_store_flushes_before_block_reuse(reuse_kind):
     if reuse_kind == "cow":
         output.kv_cache_block_copies = [KVCacheBlockCopy(98, 99)]
     elif reuse_kind == "prefill_checkpoint":
-        output.mamba_prefill_checkpoints = {1: {"req": (16, 99)}}
+        output.mamba_prefill_checkpoints = {1: {"req": [(16, 99)]}}
     elif reuse_kind == "fallback_checkpoint":
-        output.mamba_prefill_checkpoints = {1: {"req": (24, 98, 16, 99)}}
+        output.mamba_prefill_checkpoints = {1: {"req": [(24, 98), (16, 99)]}}
     else:
         output.scheduled_cached_reqs.req_ids = ["req"]
         output.scheduled_cached_reqs.new_block_ids = [([], [99])]

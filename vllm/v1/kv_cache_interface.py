@@ -710,8 +710,8 @@ class MambaSpec(MultiComponentSpec):
         )
 
 
-# Prompt (offset, block ID), optionally followed by a full-block fallback.
-MambaPrefillCheckpoint = tuple[int, int] | tuple[int, int, int, int]
+# Per-request (offset, block ID) pairs, most recent first.
+MambaPrefillCheckpoints = list[tuple[int, int]]
 
 
 def get_reusable_prefix_length(

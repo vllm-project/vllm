@@ -11,18 +11,18 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.kv_cache_interface import MambaPrefillCheckpoint
+from vllm.v1.kv_cache_interface import MambaPrefillCheckpoints
 
 
 def align_mamba_prefill_checkpoints(
-    checkpoints: Mapping[int, Mapping[str, MambaPrefillCheckpoint]] | None,
+    checkpoints: Mapping[int, Mapping[str, MambaPrefillCheckpoints]] | None,
     req_ids: Sequence[str],
-) -> dict[int, dict[int, MambaPrefillCheckpoint]] | None:
+) -> dict[int, dict[int, MambaPrefillCheckpoints]] | None:
     """Map scheduler prefill checkpoints from `req_id` to batch row index."""
     if not checkpoints:
         return None
     req_id_to_row = {req_id: row for row, req_id in enumerate(req_ids)}
-    aligned: dict[int, dict[int, MambaPrefillCheckpoint]] = {}
+    aligned: dict[int, dict[int, MambaPrefillCheckpoints]] = {}
     for group_id, group_ckpts in checkpoints.items():
         row_ckpts = {
             req_id_to_row[req_id]: ckpt
@@ -69,18 +69,15 @@ class MambaPrefillCheckpointBuilder:
         ):
             return None
         ckpts = m.mamba_prefill_checkpoints
-        if ckpts.keys().isdisjoint(request_rows):
+        slots = max((len(ckpts.get(row, ())) for row in request_rows), default=0)
+        if not slots:
             return None
-        # Interleave the optional fallback with the tail. Unused slots stay null.
-        slots = 2 if any(len(ckpts.get(row, ())) == 4 for row in request_rows) else 1
         checkpoint_offsets = [0] * (len(request_rows) * slots)
         state_indices = [NULL_BLOCK_ID] * len(checkpoint_offsets)
         for i, row in enumerate(request_rows):
-            if (ckpt := ckpts.get(row)) is not None:
-                index = i * slots
-                checkpoint_offsets[index], state_indices[index] = ckpt[:2]
-                if len(ckpt) == 4:
-                    checkpoint_offsets[index + 1], state_indices[index + 1] = ckpt[2:]
+            for j, (offset, block_id) in enumerate(ckpts.get(row, ())):
+                checkpoint_offsets[i * slots + j] = offset
+                state_indices[i * slots + j] = block_id
         all_query_lens = m.query_start_loc_cpu.diff().tolist()
         query_lens = [all_query_lens[row] for row in request_rows]
         device = m.query_start_loc.device
