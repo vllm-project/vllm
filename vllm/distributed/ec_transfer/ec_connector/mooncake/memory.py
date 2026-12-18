@@ -26,6 +26,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _T = TypeVar("_T")
+_RETAINED_PRODUCER_POOLS = []
 
 
 @dataclass(slots=True)
@@ -285,6 +286,9 @@ class ProducerMemoryPool:
         self._allocator = ContiguousAllocator(capacity)
         self._lock = threading.Lock()
         self._local = threading.local()
+        self._poisoned = False
+        self._readers: dict[int, int] = {}
+        self._retained = []
 
     @property
     def tensor(self) -> torch.Tensor | None:
@@ -302,6 +306,8 @@ class ProducerMemoryPool:
         staged: list[torch.Tensor] = []
         regions: list[tuple[int, int]] = []
         with self._lock:
+            if self._poisoned:
+                raise RuntimeError("Producer pool has unconfirmed I/O")
             allocator.prepare(tensors[0].device, self._transfer)
             pool = allocator.tensor
             if pool is None:
@@ -317,28 +323,58 @@ class ProducerMemoryPool:
                         region[0], tensor.nbytes, tuple(tensor.shape), tensor.dtype
                     )
                 )
-        if pool.device.type == "cuda":
-            stream = getattr(self._local, "stream", None)
-            if stream is None:
-                stream = torch.cuda.Stream(device=pool.device)
-                self._local.stream = stream
-            with torch.cuda.stream(stream):
+        result = StagedSources(staged, regions)
+        try:
+            if pool.device.type == "cuda":
+                stream = getattr(self._local, "stream", None)
+                if stream is None:
+                    stream = torch.cuda.Stream(device=pool.device)
+                    self._local.stream = stream
+                with torch.cuda.stream(stream):
+                    for destination, source in zip(staged, tensors):
+                        destination.copy_(source, non_blocking=True)
+                stream.synchronize()
+            else:
                 for destination, source in zip(staged, tensors):
-                    destination.copy_(source, non_blocking=True)
-            stream.synchronize()
-        else:
-            for destination, source in zip(staged, tensors):
-                destination.copy_(source)
-        return StagedSources(staged, regions)
+                    destination.copy_(source)
+        except BaseException:
+            self.poison(result)
+            with self._lock:
+                self._retained.extend(tensors)
+            raise
+        return result
+
+    def retain(self, staged: StagedSources) -> None:
+        with self._lock:
+            self._readers[id(staged)] = self._readers.get(id(staged), 1) + 1
+
+    def poison(self, staged: StagedSources) -> None:
+        with self._lock:
+            if not self._poisoned:
+                _RETAINED_PRODUCER_POOLS.append(self)
+            self._poisoned = True
+            self._retained.append(staged)
 
     def release(self, staged: StagedSources) -> None:
         if not staged.regions:
             return
         with self._lock:
+            if self._poisoned:
+                return
+            readers = self._readers.get(id(staged), 1) - 1
+            if readers:
+                self._readers[id(staged)] = readers
+                return
+            self._readers.pop(id(staged), None)
             self._free_regions(staged.regions)
+            staged.regions.clear()
 
     def close(self) -> None:
         with self._lock:
+            if self._poisoned or self._readers:
+                raise RuntimeError(
+                    "Cannot close producer pool with unconfirmed readers"
+                )
             self._allocator.close(self._transfer)
 
 

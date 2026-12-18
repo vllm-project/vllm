@@ -328,3 +328,214 @@ def test_store_loads_capacity_prefix_then_retries_deferred_picture(
     assert manager.num_freeable_slots == 8
     manager.free_encoder_input(request, 2)  # Model consumes C.
     assert manager.num_freeable_slots == 16
+
+
+@pytest.mark.parametrize("result", [0, -1700, -800])
+def test_shared_put_pool_keeps_bytes_until_both_readers_finish(result):
+    """P2P completion cannot recycle a slab still being read by Store."""
+    import threading
+
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.memory import (
+        ProducerMemoryPool,
+    )
+
+    class Transfer:
+        def register_memory(self, tensor):
+            return 0
+
+        def unregister_memory(self, tensor):
+            return True
+
+    class SharedStore(MemoryStore):
+        def __init__(self):
+            super().__init__()
+            self.entered, self.finish = threading.Event(), threading.Event()
+            self.observed = {}
+
+        def batch_put_from_multi_buffers(self, keys, pointers, sizes, config):
+            self.entered.set()
+            assert self.finish.wait(5)
+            for key, ptrs, lengths in zip(keys, pointers, sizes, strict=True):
+                for pointer, length in zip(ptrs, lengths, strict=True):
+                    assert any(
+                        base <= pointer and pointer + length <= base + n
+                        for base, n in self.registered.items()
+                    )
+                self.observed[key] = b"".join(
+                    ctypes.string_at(p, n) for p, n in zip(ptrs, lengths, strict=True)
+                )
+            return [result] * len(keys)
+
+    native = SharedStore()
+    client = store_client.MooncakeEmbeddingStoreClient(native)
+    publisher = store_backend.MooncakeEmbeddingStoreBackend(
+        client, KEY, max_pending_bytes=1024, defer_saves=True
+    )
+    pool = ProducerMemoryPool(512, Transfer())
+    values = [
+        torch.arange(4, dtype=torch.float32).reshape(2, 2),
+        torch.arange(4, dtype=torch.float16).reshape(1, 4),
+    ]
+    publisher.prepare_saves({key: SPEC for key in ("a", "b")})
+    for key, value in zip(("a", "b"), values, strict=True):
+        publisher.save_output(key, value)
+    staged = pool.stage(values)
+    assert staged is not None
+    client.register_put_pool(pool.tensor)
+    client.register_put_pool(pool.tensor)  # Same pool must not be registered twice.
+    pool.retain(staged)
+    released = threading.Event()
+
+    def complete(safe):
+        if safe:
+            pool.release(staged)
+        else:
+            pool.poison(staged)
+        released.set()
+
+    try:
+        publisher.submit_deferred(["a", "b"], staged.tensors, complete)
+        assert native.entered.wait(5)
+        pool.release(staged)  # P2P is done, PUT still has a reader.
+        assert pool.stage(values) is None
+        native.finish.set()
+        assert released.wait(5)
+        if result == -800:
+            with pytest.raises(store_client.EmbeddingStoreError):
+                publisher.reap()
+            assert client._poisoned and len(native.registered) == 2
+            with pytest.raises(RuntimeError, match="unconfirmed"):
+                pool.close()
+        else:
+            publisher.reap()
+            again = pool.stage(values)
+            assert again is not None
+            pool.release(again)
+            assert publisher.save_admission_stats()["pending_bytes"] == 0
+            publisher.shutdown()
+            pool.close()
+            assert not native.registered
+        for key, value in zip(("a", "b"), values, strict=True):
+            blob = native.observed[make_embedding_key(KEY, key)]
+            store_client._validate_mooncake_tensor_metadata(
+                key,
+                blob[:24],
+                TensorSpec(tuple(value.shape), str(value.dtype), value.nbytes),
+            )
+            assert blob[24:] == bytes(value.view(torch.uint8).view(-1))
+    finally:
+        native.finish.set()
+        publisher._executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("capacity", [512, 1])
+def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
+    monkeypatch, capacity
+):
+    """Exercise real Worker submission, native boundaries only are replaced."""
+    import threading
+
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import transfer, worker
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
+        ECMooncakeConnectorMetadata,
+        ECMooncakePushSpec,
+    )
+
+    destination = torch.zeros(2, 2)
+    completed, entered, finish = threading.Event(), threading.Event(), threading.Event()
+    observed = []
+
+    class Engine:
+        def get_rpc_port(self):
+            return 12345
+
+        def initialize(self, *args):
+            return 0
+
+        def batch_register_memory(self, addresses, sizes):
+            return 0
+
+        def batch_unregister_memory(self, addresses):
+            return 0
+
+        def unregister_memory(self, address):
+            return 0
+
+        def batch_transfer_sync_write(self, session, sources, destinations, lengths):
+            observed.extend(sources)
+            for source, target, n in zip(sources, destinations, lengths, strict=True):
+                ctypes.memmove(target, source, n)
+            return 0
+
+    class Control:
+        def __init__(self, timeout):
+            pass
+
+        def close(self):
+            pass
+
+        def discover_shards(self, address):
+            return [address]
+
+        def request(self, address, data):
+            if data["op"] == "reserve":
+                return dict(
+                    dst_session="pd",
+                    dst_ptr=destination.data_ptr(),
+                    nbytes=destination.nbytes,
+                    reservation_id="reservation",
+                )
+            if data["op"] == "complete_batch":
+                completed.set()
+                return {"items": [{"completed": True} for _ in data["items"]]}
+            raise AssertionError(data)
+
+    class Native(MemoryStore):
+        def batch_put_from_multi_buffers(self, keys, pointers, sizes, config):
+            entered.set()
+            assert finish.wait(5)
+            assert pointers[0][1] == observed[0]
+            return super().batch_put_from_multi_buffers(keys, pointers, sizes, config)
+
+    native = Native()
+    client = store_client.MooncakeEmbeddingStoreClient(native)
+    monkeypatch.setattr(worker, "ensure_mooncake_available", lambda: None)
+    monkeypatch.setattr(transfer, "TransferEngine", Engine)
+    monkeypatch.setattr(worker, "ControlClient", Control)
+    monkeypatch.setattr(
+        store_client, "create_mooncake_embedding_store_client", lambda **kw: client
+    )
+    config = create_ec_vllm_config(ec_role="ec_producer")
+    config.model_config.multimodal_config = None
+    config.lora_config = None
+    config.ec_transfer_config.ec_buffer_device = "cpu"
+    config.ec_transfer_config.ec_buffer_size = capacity
+    config.ec_transfer_config.ec_connector_extra_config.update(
+        cross_encoder_cache=True, store_prefetch=False
+    )
+    instance = worker.ECMooncakeWorker(config)
+    instance.start_services()
+    value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    metadata = ECMooncakeConnectorMetadata(
+        pushes=[ECMooncakePushSpec("a", 16, (2, 2), "float32", "tcp://pd", "T", "R")],
+        store_candidates={"a": SPEC},
+    )
+    try:
+        instance.start_save_caches(metadata, {})
+        instance.save_caches({"a": value}, "a")
+        instance.build_connector_worker_meta()
+        assert completed.wait(5)  # PD is notified even while PUT is blocked.
+        assert entered.wait(5)
+        assert torch.equal(destination, value)
+        assert (
+            observed[0] != value.data_ptr()
+            if capacity > 1
+            else observed[0] == value.data_ptr()
+        )
+        finish.set()
+    finally:
+        finish.set()
+        instance.close()
+    blob = next(iter(native.objects.values()))
+    assert blob[24:] == bytes(value.view(torch.uint8).view(-1))
+    assert not native.registered

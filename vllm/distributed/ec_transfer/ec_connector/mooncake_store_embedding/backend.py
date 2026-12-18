@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import threading
 import traceback
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -44,10 +44,13 @@ class MooncakeEmbeddingStoreBackend:
         namespace: str,
         *,
         max_pending_bytes: int,
+        defer_saves: bool = False,
     ) -> None:
         self.store_client = store_client
         self.namespace = namespace
         self.max_pending_bytes = max_pending_bytes
+        self._defer_saves = defer_saves
+        self._deferred: set[str] = set()
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="ec-mooncake-store",
@@ -70,6 +73,8 @@ class MooncakeEmbeddingStoreBackend:
                 "byte_limit",
                 "already_present",
                 "put_completed",
+                "shared_pool_objects",
+                "source_fallback_objects",
                 "high_water_pending_items",
                 "high_water_pending_bytes",
             ),
@@ -189,9 +194,13 @@ class MooncakeEmbeddingStoreBackend:
                 _record_tensor_ready_event(tensor),
                 storage_ptr,
             )
-            future = self._executor.submit(
-                self._save, make_embedding_key(self.namespace, identifier), save
-            )
+            if self._defer_saves:
+                future = Future()
+                self._deferred.add(identifier)
+            else:
+                future = self._executor.submit(
+                    self._save, make_embedding_key(self.namespace, identifier), save
+                )
             self._pending[identifier] = (future, save)
             # Keep the storage alive until reaping so its address cannot be reused.
             self._pending_storages[storage_ptr] = (storage, ref_count + 1)
@@ -227,6 +236,98 @@ class MooncakeEmbeddingStoreBackend:
             tensor = None
             save.release()
 
+    def submit_deferred(
+        self,
+        identifiers: list[str],
+        staged: list[torch.Tensor] | None = None,
+        release: Callable[[bool], None] | None = None,
+    ) -> None:
+        """Hand staged bytes to PUT, or retain the original per-object fallback.
+
+        release receives True only after all native readers have settled safely.
+        Submission failure cannot let queued orphan work read released ranges.
+        """
+        with self._pending_lock:
+            positions = {}
+            for index, identifier in enumerate(identifiers):
+                positions.setdefault(identifier, index)
+            selected = [
+                (identifier, self._pending[identifier], index)
+                for identifier, index in positions.items()
+                if identifier in self._deferred
+            ]
+            if not selected:
+                if release is not None:
+                    release(True)
+                return
+            route = (
+                "shared_pool_objects"
+                if staged is not None
+                else "source_fallback_objects"
+            )
+            self._save_admission[route] += len(selected)
+            accepted: Future[bool] = Future()
+
+            def publish():
+                if not accepted.result():
+                    return
+                safe = False
+                failure = None
+                try:
+                    if staged is None:
+                        for identifier, (_, save), _ in selected:
+                            self._save(
+                                make_embedding_key(self.namespace, identifier), save
+                            )
+                    else:
+                        keys = [
+                            make_embedding_key(self.namespace, x[0]) for x in selected
+                        ]
+                        exists = self.store_client.batch_exists(keys)
+                        items = [
+                            (key, staged[index])
+                            for key, hit, (_, _, index) in zip(
+                                keys, exists, selected, strict=True
+                            )
+                            if not hit
+                        ]
+                        results = self.store_client.put_registered_tensors(items)
+                        with self._pending_lock:
+                            self._save_admission["already_present"] += sum(exists)
+                            self._save_admission["put_completed"] += sum(
+                                x == 0 for x in results
+                            )
+                        if any(x < 0 for x in results):
+                            raise EmbeddingStoreOperationError(
+                                f"Shared PUT rejected: {results}"
+                            )
+                    safe = True
+                except (EmbeddingStoreOperationError, OSError) as error:
+                    failure = error
+                    safe = True
+                except BaseException as error:
+                    failure = error
+                    # Keep the lease and its accounting until process exit.
+                    self.store_client._poison([staged, release])
+                finally:
+                    for _, (future, save), _ in selected:
+                        save.release()
+                        if failure is None:
+                            future.set_result(None)
+                        else:
+                            future.set_exception(failure)
+                    if release is not None:
+                        release(safe)
+
+            try:
+                self._executor.submit(publish)
+            except BaseException:
+                accepted.set_result(False)
+                raise
+            for identifier, _, _ in selected:
+                self._deferred.remove(identifier)
+            accepted.set_result(True)
+
     def reap(self) -> None:
         with self._pending_lock:
             for identifier, (future, save) in list(self._pending.items()):
@@ -261,6 +362,7 @@ class MooncakeEmbeddingStoreBackend:
             if self._closed:
                 return
             self._closed = True
+        self.submit_deferred(list(self._deferred))
         self._executor.shutdown(wait=True, cancel_futures=False)
         self.reap()
         self.store_client.close()
