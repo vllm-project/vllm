@@ -371,6 +371,8 @@ class CompletionRequest(OpenAIBaseModel):
         self,
         max_tokens: int,
         default_sampling_params: dict | None = None,
+        *,
+        prompt_index: int | None = None,
     ) -> SamplingParams:
         if default_sampling_params is None:
             default_sampling_params = {}
@@ -408,10 +410,16 @@ class CompletionRequest(OpenAIBaseModel):
                 "skip_special_tokens", True
             )
 
-        extra_args: dict[str, Any] = self.vllm_xargs if self.vllm_xargs else {}
-        if self.kv_transfer_params:
-            # Pass in kv_transfer_params via extra_args
-            extra_args["kv_transfer_params"] = self.kv_transfer_params
+        extra_args: dict[str, Any] = self.vllm_xargs.copy() if self.vllm_xargs else {}
+        if kv_params := self.kv_transfer_params:
+            # Prefill and decode must pair the same prompt of a batch.
+            transfer_id = kv_params.get("transfer_id")
+            if prompt_index is not None and transfer_id:
+                kv_params = {
+                    **kv_params,
+                    "transfer_id": f"{transfer_id}-{prompt_index}",
+                }
+            extra_args["kv_transfer_params"] = kv_params
         if self.ec_transfer_params:
             # Pass in ec_transfer_params via extra_args
             extra_args["ec_transfer_params"] = self.ec_transfer_params

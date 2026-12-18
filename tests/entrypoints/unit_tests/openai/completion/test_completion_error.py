@@ -1491,6 +1491,7 @@ async def test_completion_batch_gets_per_prompt_transfer_id(prompt, expected_ids
         model=MODEL_NAME,
         prompt=prompt,
         max_tokens=1,
+        vllm_xargs={"custom": 1},
         kv_transfer_params={"transfer_id": "xfer-1"},
     )
 
@@ -1501,4 +1502,5 @@ async def test_completion_batch_gets_per_prompt_transfer_id(prompt, expected_ids
         for call in mock_engine.generate.call_args_list
     ]
     assert transfer_ids == expected_ids
+    assert request.vllm_xargs == {"custom": 1}
     assert request.kv_transfer_params == {"transfer_id": "xfer-1"}

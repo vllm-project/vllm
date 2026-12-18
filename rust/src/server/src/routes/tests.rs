@@ -3267,6 +3267,7 @@ async fn render_completion_returns_generate_request_with_body_request_id() {
                 .body(Body::from(
                     json!({
                         "request_id": "body-req",
+                        "kv_transfer_params": {"transfer_id": "xfer"},
                         "model": "render-model",
                         "prompt": "hello",
                         "max_tokens": 8,
@@ -3284,6 +3285,7 @@ async fn render_completion_returns_generate_request_with_body_request_id() {
     let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
 
     assert_eq!(json[0]["request_id"], "cmpl-body-req");
+    assert_eq!(json[0]["kv_transfer_params"]["transfer_id"], "xfer");
     assert_eq!(json[0]["model"], "render-model");
     assert_eq!(json[0]["stream"], false);
     assert_eq!(json[0]["sampling_params"]["max_tokens"], 8);
@@ -3308,6 +3310,7 @@ async fn render_completion_returns_one_generate_request_per_prompt() {
                 .body(Body::from(
                     json!({
                         "request_id": "body-req",
+                        "kv_transfer_params": {"transfer_id": "xfer"},
                         "model": "render-model",
                         "prompt": ["ab", "cde"],
                     })
@@ -3323,6 +3326,8 @@ async fn render_completion_returns_one_generate_request_per_prompt() {
     let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
 
     // Like Python, the prompt index is appended to the request ID of a batch.
+    assert_eq!(json[0]["kv_transfer_params"]["transfer_id"], "xfer-0");
+    assert_eq!(json[1]["kv_transfer_params"]["transfer_id"], "xfer-1");
     let requests = json.as_array().expect("generate requests");
     let requests = requests
         .iter()
@@ -18946,6 +18951,35 @@ async fn completions_stream_n_indexes_chunks_and_sends_one_usage_chunk() {
     let prompt_tokens = usage_chunks[0]["usage"]["prompt_tokens"].as_u64().expect("prompt");
     assert_eq!(usage_chunks[0]["usage"]["completion_tokens"], 5);
     assert_eq!(usage_chunks[0]["usage"]["total_tokens"], prompt_tokens + 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn batched_completion_transfer_ids_follow_prompt_indices() {
+    let (mut app, engine_task, requests) =
+        test_app_with_parallel_samples(two_sample_outputs()).await;
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/completions",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "prompt": [[97], [98]],
+            "kv_transfer_params": {"transfer_id": "xfer", "do_remote_prefill": true},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    engine_task.await.expect("mock engine task");
+
+    let mut requests = requests.await.expect("engine requests");
+    requests.sort_by_key(|request| request.external_req_id.clone());
+    for (index, request) in requests.iter().enumerate() {
+        let extra = request.sampling_params.as_ref().unwrap().extra_args.as_ref().unwrap();
+        assert_eq!(
+            extra["kv_transfer_params"],
+            json!({"transfer_id": format!("xfer-{index}"), "do_remote_prefill": true})
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

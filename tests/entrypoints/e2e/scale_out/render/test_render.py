@@ -305,11 +305,18 @@ async def test_chat_render_generates_unique_request_ids(client):
 async def test_completion_render_request_id_single_prompt(client):
     response = await client.post(
         "/v1/completions/render",
-        json={"model": MODEL_NAME, "prompt": "Hello world", "request_id": "abc"},
+        json={
+            "model": MODEL_NAME,
+            "prompt": "Hello world",
+            "request_id": "abc",
+            "kv_transfer_params": {"transfer_id": "xfer"},
+        },
     )
 
     assert response.status_code == 200
-    assert [r["request_id"] for r in response.json()] == ["cmpl-abc"]
+    (result,) = response.json()
+    assert result["request_id"] == "cmpl-abc"
+    assert result["kv_transfer_params"] == {"transfer_id": "xfer"}
 
 
 @pytest.mark.asyncio
@@ -320,12 +327,18 @@ async def test_completion_render_request_id_multiple_prompts(client):
             "model": MODEL_NAME,
             "prompt": ["Hello world", "Goodbye world"],
             "request_id": "abc",
+            "kv_transfer_params": {"transfer_id": "xfer", "do_remote_prefill": True},
         },
         headers={"X-Request-Id": "hdr"},
     )
 
     assert response.status_code == 200
-    assert [r["request_id"] for r in response.json()] == ["cmpl-hdr-0", "cmpl-hdr-1"]
+    results = response.json()
+    assert [r["request_id"] for r in results] == ["cmpl-hdr-0", "cmpl-hdr-1"]
+    assert [r["kv_transfer_params"] for r in results] == [
+        {"transfer_id": "xfer-0", "do_remote_prefill": True},
+        {"transfer_id": "xfer-1", "do_remote_prefill": True},
+    ]
 
 
 @pytest.mark.asyncio
