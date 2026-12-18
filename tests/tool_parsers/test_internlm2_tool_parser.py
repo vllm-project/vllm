@@ -16,9 +16,20 @@ from tests.tool_parsers.utils import (
 )
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
+    ChatCompletionToolsParam,
+    FunctionDefinition,
 )
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.internlm2_tool_parser import Internlm2ToolParser
+
+# The shared suite asserts that the calls in its model outputs are extracted, so
+# the parser has to know those tools; an unregistered name is text, not a call.
+INTERNLM2_TEST_TOOLS = [
+    ChatCompletionToolsParam(
+        function=FunctionDefinition(name=name, parameters={"type": "object"})
+    )
+    for name in ("get_weather", "test_function", "refresh")
+]
 
 
 class TestInternLM2ToolParser(ToolParserTests):
@@ -39,6 +50,12 @@ class TestInternLM2ToolParser(ToolParserTests):
             default_tokenizer, "get_vocab", MagicMock(return_value=tokenizer_vocab)
         )
         return default_tokenizer
+
+    @pytest.fixture
+    def tool_parser(
+        self, test_config: ToolParserTestConfig, tokenizer: TokenizerLike
+    ) -> Internlm2ToolParser:
+        return Internlm2ToolParser(tokenizer, INTERNLM2_TEST_TOOLS)
 
     @pytest.fixture
     def test_config(self) -> ToolParserTestConfig:
@@ -210,7 +227,7 @@ def test_truncated_tool_call_returns_text(
 ) -> None:
     """A call cut off by max_tokens must not raise: the output comes back as
     content with no tool calls, so the response keeps finish_reason length."""
-    parser = Internlm2ToolParser(default_tokenizer)
+    parser = Internlm2ToolParser(default_tokenizer, INTERNLM2_TEST_TOOLS)
     request = ChatCompletionRequest(messages=[], model="test-model")
 
     result = parser.extract_tool_calls(TRUNCATED_TOOL_CALL_OUTPUT, request)
@@ -223,8 +240,15 @@ def test_truncated_tool_call_returns_text(
 def test_truncated_tool_call_keeps_the_text_streaming_also_keeps(
     default_tokenizer: TokenizerLike,
 ) -> None:
-    """Streaming and non-streaming both keep the text before the cut call."""
-    parser = Internlm2ToolParser(default_tokenizer)
+    """A cut-off call is dropped on both paths, and both keep the leading text.
+
+    The streaming path emits a partial ``<|action_start|>`` prefix as content
+    before it can see the whole marker. That leak is on main for complete calls
+    too, and the shared suite already xfails it as
+    ``test_streaming_reconstruction``, so compare the shared prefix rather than
+    an exact string.
+    """
+    parser = Internlm2ToolParser(default_tokenizer, INTERNLM2_TEST_TOOLS)
     request = ChatCompletionRequest(messages=[], model="test-model")
 
     streamed_content, streamed_calls = run_tool_extraction(
@@ -234,19 +258,20 @@ def test_truncated_tool_call_keeps_the_text_streaming_also_keeps(
         parser, TRUNCATED_TOOL_CALL_OUTPUT, request, streaming=False
     )
 
-    assert streamed_content == "Let me check."
+    assert streamed_content is not None
+    assert streamed_content.startswith("Let me check.")
     assert content is not None
     assert content.startswith(streamed_content)
+    # A truncated call has incomplete arguments, so neither path emits a call.
     assert tool_calls == []
-    # Streaming reports the call it managed to read, non-streaming cannot.
-    assert [call.function.name for call in streamed_calls] == ["get_weather"]
+    assert streamed_calls == []
 
 
 def test_complete_tool_call_still_parses(
     default_tokenizer: TokenizerLike,
 ) -> None:
     """The truncation fallback must not swallow calls that parse cleanly."""
-    parser = Internlm2ToolParser(default_tokenizer)
+    parser = Internlm2ToolParser(default_tokenizer, INTERNLM2_TEST_TOOLS)
     request = ChatCompletionRequest(messages=[], model="test-model")
     output = (
         '<|action_start|><|plugin|>{"name": "get_weather", '
@@ -264,7 +289,7 @@ def test_complete_tool_call_still_parses(
 def test_call_without_registered_tools_returns_text(
     default_tokenizer: TokenizerLike,
 ) -> None:
-    """An unregistered tool name falls back to text instead of a tool call."""
+    """With no tools registered the call is text, not a tool call."""
     parser = Internlm2ToolParser(default_tokenizer)
     request = ChatCompletionRequest(messages=[], model="test-model")
     output = (

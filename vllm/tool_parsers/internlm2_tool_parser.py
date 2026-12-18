@@ -229,8 +229,7 @@ class Internlm2ToolParser(ToolParser):
                 # Return the text as content, the way the streaming path does,
                 # instead of raising and failing the whole response.
                 logger.warning(
-                    "Could not parse InternLM2 tool call from %r, returning text",
-                    model_output,
+                    "Could not parse the InternLM2 tool call, returning the text"
                 )
                 return ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=model_output
