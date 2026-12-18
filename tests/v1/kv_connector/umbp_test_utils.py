@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import torch
 
 from tests.v1.core.utils import new_kv_cache_group
+from vllm.config import CacheConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockTransferPlan,
     KVLayoutDescriptor,
@@ -394,11 +395,7 @@ def _vllm_config(
             kv_connector_module_path=None,
             kv_connector_extra_config=extra,
         ),
-        cache_config=SimpleNamespace(
-            block_size=16,
-            enable_prefix_caching=True,
-            prefix_match_unit=prefix_match_unit,
-        ),
+        cache_config=CacheConfig(block_size=16, prefix_match_unit=prefix_match_unit),
         model_config=SimpleNamespace(
             model="test-model",
             revision="r1",

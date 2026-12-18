@@ -6,6 +6,7 @@ import contextlib
 from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
@@ -605,89 +606,12 @@ class SimpleCPUOffloadScheduler:
     ]:
         """Prepare store specs for the store event."""
         if self._lazy_mode:
-            if self.vllm_config.cache_config.enable_snapshot_cache:
-                return self._prepare_snapshot_lazy_store_specs(scheduler_output)
-            return self._prepare_lazy_store_specs()
+            return self._prepare_lazy_store_specs(scheduler_output)
         else:
             return self._prepare_eager_store_specs(scheduler_output)
 
-    def _prepare_snapshot_lazy_store_specs(
-        self, scheduler_output: SchedulerOutput
-    ) -> tuple[
-        list[int],
-        list[int],
-        list[str],
-        list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None,
-    ]:
-        """Offload cached GPU blocks near eviction up to available CPU capacity.
-
-        Empty GPU blocks and blocks already copied to CPU count toward the
-        target. The scan is best effort because evicting one snapshot can
-        change which blocks the next snapshot will release.
-        """
-        gpu_pool = self._gpu_block_pool
-        if gpu_pool is None or self._target_free <= 0:
-            return [], [], [], None
-        # Steps draining transfers during reset must not pin more blocks.
-        if self._abandoned_store_event_to_blocks or self._abandoned_reqs_to_load:
-            return [], [], [], None
-
-        cpu_pool = self.cpu_block_pool
-        num_cpu_free = cpu_pool.get_num_free_blocks()
-        if not num_cpu_free:
-            self._num_free_at_last_scan = None
-            return [], [], [], None
-
-        num_gpu_free = gpu_pool.get_num_free_blocks()
-        target = self._target_free
-        # A snapshot can release a whole attention prefix. Only look ahead
-        # by another prefix while the CPU cache has space without eviction.
-        if (
-            scheduler_output.scheduled_new_reqs
-            or scheduler_output.finished_req_ids
-            or self._reqs_to_load
-        ):
-            prefix_blocks = cdiv(gpu_pool.max_snapshot_tokens, self.fa_block_size)
-            spare = cpu_pool.get_num_uncached_free_blocks(prefix_blocks)
-            target = max(target, prefix_blocks + spare)
-        elif self._num_free_at_last_scan == num_gpu_free and not any(
-            scheduler_output.scheduled_cached_reqs.new_block_ids
-        ):
-            # Decode reused its blocks and released no old context.
-            return [], [], [], None
-
-        gpu_ids: list[int] = []
-
-        for node in gpu_pool.get_offload_candidates(target):
-            if len(gpu_ids) >= num_cpu_free:
-                break
-
-            bhash = node.block_hash
-            assert bhash is not None
-            cached = cpu_pool.cached_block_hash_to_block.get_one_block(bhash)
-            if cached is None:
-                gpu_ids.append(node.block_id)
-            else:
-                # Keep the CPU copy as its GPU block approaches eviction.
-                cpu_pool.free_block_queue.move_to_end(cached)
-
-        # A transfer can change the eviction order when it completes.
-        pending = gpu_ids or self._store_event_to_blocks or self._reqs_to_load
-        self._num_free_at_last_scan = None if pending else num_gpu_free
-
-        # Batch-allocate CPU blocks.
-        if gpu_ids:
-            cpu_blocks = cpu_pool.get_new_blocks(len(gpu_ids))
-            cpu_ids = [blk.block_id for blk in cpu_blocks]
-            # Touch GPU blocks to prevent eviction during async copy.
-            gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
-        else:
-            cpu_ids = []
-
-        return gpu_ids, cpu_ids, [], None
-
     def _prepare_lazy_store_specs(
-        self,
+        self, scheduler_output: SchedulerOutput
     ) -> tuple[
         list[int],
         list[int],
@@ -696,32 +620,66 @@ class SimpleCPUOffloadScheduler:
     ]:
         """Offload cached GPU blocks near eviction.
 
-        Walks the GPU free queue from its head, counting blocks that are
-        free-or-offloaded (safe for the allocator to evict). Stops when
-        target_free blocks are covered or CPU capacity is reached.
+        Empty blocks and blocks already on CPU count toward the target.
+        Snapshot eviction order is best effort because evicting a snapshot
+        can change which blocks the next one releases.
         """
         gpu_pool = self._gpu_block_pool
         if gpu_pool is None or self._target_free <= 0:
             return [], [], [], None
 
-        free_queue = gpu_pool.free_block_queue
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
+        if not num_cpu_free:
+            self._num_free_at_last_scan = None
+            return [], [], [], None
+
+        snapshots = self.vllm_config.cache_config.enable_snapshot_cache
+        if snapshots:
+            # Steps draining transfers during reset must not pin more blocks.
+            if self._abandoned_store_event_to_blocks or self._abandoned_reqs_to_load:
+                return [], [], [], None
+
+            target = self._target_free
+            num_gpu_free = gpu_pool.get_num_free_blocks()
+            if (
+                scheduler_output.scheduled_new_reqs
+                or scheduler_output.finished_req_ids
+                or self._reqs_to_load
+            ):
+                # One eviction can release a whole attention prefix. Look ahead
+                # by another prefix only while the CPU has unused capacity.
+                prefix_blocks = cdiv(gpu_pool.max_snapshot_tokens, self.fa_block_size)
+                spare = cpu_pool.get_num_uncached_free_blocks(prefix_blocks)
+                target = max(target, prefix_blocks + spare)
+            elif self._num_free_at_last_scan == num_gpu_free and not any(
+                scheduler_output.scheduled_cached_reqs.new_block_ids
+            ):
+                # Decode reused its blocks and released no old context.
+                return [], [], [], None
+            candidates = gpu_pool.get_offload_candidates(target)
+        else:
+            # Stop walking the free queue as soon as CPU capacity is reached.
+            candidates = islice(gpu_pool.free_block_queue, self._target_free)
 
         gpu_ids: list[int] = []
-
-        for covered, node in enumerate(free_queue.iter_blocks_after(None)):
-            if covered >= self._target_free or len(gpu_ids) >= num_cpu_free:
+        for node in candidates:
+            if len(gpu_ids) >= num_cpu_free:
                 break
-
             bhash = node.block_hash
-
-            if (
-                bhash is not None
-                and not node.is_null
-                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
-            ):
+            if bhash is None or node.is_null:
+                continue
+            cached = cpu_pool.cached_block_hash_to_block.get_one_block(bhash)
+            if cached is None:
                 gpu_ids.append(node.block_id)
+            elif snapshots:
+                # Keep the CPU copy as its GPU block approaches eviction.
+                cpu_pool.free_block_queue.move_to_end(cached)
+
+        if snapshots:
+            # A transfer can change the eviction order when it completes.
+            pending = gpu_ids or self._store_event_to_blocks or self._reqs_to_load
+            self._num_free_at_last_scan = None if pending else num_gpu_free
 
         # Batch-allocate CPU blocks.
         if gpu_ids:
