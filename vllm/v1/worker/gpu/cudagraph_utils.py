@@ -361,8 +361,9 @@ class CudaGraphManager:
             # Attention backends size CUDA graph buffers and pick graph-compatible
             # paths by the recorded max (e.g. FA3 max_num_splits, FlashInfer's
             # CUDA graph decode wrappers), so a wider graph would compute wrongly.
-            # TODO(#59537): when multi-token drafters extend past the target's
-            # cap, record their shapes in the recorded max too.
+            # Multi-token drafters whose query block exceeds the target's cap
+            # (e.g. DFlashSpeculator) record their wider shapes on their own
+            # draft VllmConfig so attention backends and graph capture stay aligned.
             decode_shapes = decode_cudagraph_capture_shapes(
                 decode_sizes,
                 self.decode_max_reqs,

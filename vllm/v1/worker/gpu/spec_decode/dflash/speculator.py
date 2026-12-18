@@ -7,7 +7,10 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config, replace
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import (
+    CUDAGraphMode,
+    decode_cudagraph_capture_shapes,
+)
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -157,6 +160,47 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
         self.draft_kv_cache_group_id: int = -1
 
+    def _with_draft_cudagraph_cap(self, config: VllmConfig) -> VllmConfig:
+        """Align the draft's recorded CUDA graph token cap with its query block.
+
+        `CudaGraphManager` caps uniform decode shapes at
+        `decode_cudagraph_capture_max_tokens(compilation_config)`. When
+        `num_query_per_req` exceeds the target's decode query width, recording
+        the draft's shapes on its own shallow-copied `VllmConfig` keeps both
+        draft attention metadata builders and `DFlashCudaGraphManager` aligned
+        without inflating the target model's capture buffers.
+        """
+        cc = config.compilation_config
+        decode_sizes = cc.decode_cudagraph_capture_request_sizes
+        if (
+            self.context_kv_only
+            or self._replicated_pcp_draft
+            or cc.cudagraph_mode.decode_mode() != CUDAGraphMode.FULL
+            or not decode_sizes
+        ):
+            return config
+        max_batched = config.scheduler_config.max_num_batched_tokens
+        decode_budget = min(
+            max_batched,
+            cc.max_decode_cudagraph_capture_tokens or max_batched,
+        )
+        draft_shapes = decode_cudagraph_capture_shapes(
+            decode_sizes,
+            {self.num_query_per_req: self.max_num_reqs},
+            decode_budget,
+        )
+        draft_token_sizes = {n * q for n, q in draft_shapes}
+        draft_max = max(draft_token_sizes, default=0)
+        if draft_max <= (cc.max_cudagraph_capture_size or 0):
+            return config
+        cc = copy.copy(cc)
+        cc.cudagraph_capture_sizes = sorted(
+            set(cc.cudagraph_capture_sizes or ()) | draft_token_sizes
+        )
+        cc.max_cudagraph_capture_size = draft_max
+        config.compilation_config = cc
+        return config
+
     @property
     def attn_vllm_config(self) -> VllmConfig:
         # The draft's attention differs from the target's in causality.
@@ -166,7 +210,8 @@ class DFlashSpeculator(DraftModelSpeculator):
             use_non_causal=self.requires_non_causal,
         )
         # Its KV cache is in the draft's dtype, as in load_dflash_model.
-        return with_draft_dtype(config, self.dtype)
+        config = with_draft_dtype(config, self.dtype)
+        return self._with_draft_cudagraph_cap(config)
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         wants_full = (
@@ -188,11 +233,13 @@ class DFlashSpeculator(DraftModelSpeculator):
         # PIECEWISE cudagraphs are not supported for dflash.
         if wants_full and supports_full:
             cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+            cg_vllm_config = self._with_draft_cudagraph_cap(copy.copy(self.vllm_config))
         else:
             cudagraph_mode = CUDAGraphMode.NONE
+            cg_vllm_config = self.vllm_config
 
         self.query_cudagraph_manager = DFlashCudaGraphManager(
-            self.vllm_config,
+            cg_vllm_config,
             self.device,
             cudagraph_mode,
             decode_query_lens={self.num_query_per_req: self.max_num_reqs},
