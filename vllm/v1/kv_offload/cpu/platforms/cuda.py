@@ -36,12 +36,15 @@ logger = init_logger(__name__)
 #                     VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES.
 #   MIN_N           - minimum batch size where Triton's per-launch cost is
 #                     amortized; below this DMA wins
-# The grid is sized from the device's SM occupancy budget: 10% of its resident
-# block slots (SM count x blocks per SM), with 256 threads per program.
+# The grid is sized from the device's SM occupancy budget: OCCUPANCY_FRACTION
+# of its resident block slots (SM count x blocks per SM), with 256 threads per
+# program. The copy runs on its own stream and can overlap with compute, so the
+# default leaves most of the device to GEMM; deployments where transfers are
+# the bottleneck can raise it via VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION.
 THRESHOLD_BYTES = envs.VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES
 MIN_N = 16
 NUM_WARPS = 8
-OCCUPANCY_FRACTION = 0.1
+OCCUPANCY_FRACTION = envs.VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION
 
 
 @functools.cache
@@ -51,7 +54,8 @@ def _resolve_num_sms(device_index: int) -> int:
     num_sms = int(props.multi_processor_count)
     threads_per_sm = int(props.max_threads_per_multi_processor)
     blocks_per_sm = max(1, threads_per_sm // (32 * NUM_WARPS))
-    return max(1, int(OCCUPANCY_FRACTION * num_sms * blocks_per_sm))
+    fraction = min(max(OCCUPANCY_FRACTION, 0.0), 1.0)
+    return max(1, int(fraction * num_sms * blocks_per_sm))
 
 
 @triton.jit
