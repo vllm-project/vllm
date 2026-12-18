@@ -75,9 +75,9 @@ For an optimized workflow when iterating on C++/CUDA kernels, see the [Increment
 For JIT kernel warmup conventions, see [JIT Kernel Warmup](./jit_kernel_warmup.md).
 
 !!! tip
-    vLLM is compatible with Python versions 3.11 to 3.14. However, vLLM's default [Dockerfile](../../docker/Dockerfile) ships with Python 3.12 and tests in CI (except `mypy`) are run with Python 3.12.
+    vLLM is compatible with Python versions 3.11 to 3.14. However, vLLM's default [Dockerfile](../../docker/Dockerfile) ships with Python 3.14 and tests in CI (except `ty`) are run with Python 3.14.
 
-    Therefore, we recommend developing with Python 3.12 to minimise the chance of your local environment clashing with our CI environment.
+    Therefore, we recommend developing with Python 3.14 to minimise the chance of your local environment clashing with our CI environment.
 
 ### Linting
 
@@ -169,7 +169,7 @@ pytest -s -v tests/test_logger.py
     `python3-dev` with `sudo apt install python3-dev`.
 
 !!! warning "Warnings"
-    Currently, the repository is not fully checked by `mypy`.
+    Currently, only `vllm/` and `tests/` are checked by `ty`.
 
     ---
 
@@ -266,8 +266,8 @@ The PR needs to meet the following code quality standards:
 
 - We adhere to [Google Python style guide](https://google.github.io/styleguide/pyguide.html) and [Google C++ style guide](https://google.github.io/styleguide/cppguide.html).
 - Pass all linter checks.
-- The code needs to be well-documented to ensure future contributors can easily
-  understand the code.
+- Code should be clear and self-explanatory. Use comments and docstrings
+  sparingly, to explain non-obvious reasoning, not to restate the code.
 - Include sufficient tests to ensure the project stays correct and robust. This
   includes both unit tests and integration tests.
 - Document user-visible changes in the same PR; see

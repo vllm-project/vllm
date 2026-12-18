@@ -12,6 +12,7 @@ use crate::EngineId;
 use crate::error::{Error, Result, bail_unexpected_handshake_message};
 use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::{EngineCoreReadyResponse, HandshakeInitMessage, ReadyMessage};
+use crate::protocol::task::GenerationTask;
 use crate::protocol::{decode_msgpack, encode_msgpack};
 
 /// Default model length advertised by reusable mock engine helpers.
@@ -83,8 +84,14 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         enable_expert_parallel: false,
         supports_prompt_logprobs: true,
         allow_missing_mm_embeddings: false,
+        is_kv_consumer: false,
+        writes_aux_objects: false,
         max_mm_embeds_per_request: None,
         device_type: None,
+        kv_connectors: Vec::new(),
+        kv_cache_metrics: false,
+        supported_tasks: vec![GenerationTask::Generate.into()],
+        pooling_task: None,
     }
 }
 
@@ -147,7 +154,7 @@ fn peer_identity(engine_id: impl Into<EngineId>) -> Result<PeerIdentity> {
 }
 
 /// Wait for an endpoint to accept connections before attempting the ZMQ connect.
-async fn wait_for_endpoint(endpoint: &str, connect_timeout: Duration) -> Result<()> {
+pub(crate) async fn wait_for_endpoint(endpoint: &str, connect_timeout: Duration) -> Result<()> {
     if let Some(socket_path) = endpoint.strip_prefix("ipc://") {
         timeout(connect_timeout, async {
             while tokio::net::UnixStream::connect(socket_path).await.is_err() {

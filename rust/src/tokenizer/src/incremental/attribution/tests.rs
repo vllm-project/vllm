@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use super::*;
-use crate::{Result, Tokenizer, test_utils::TestTokenizer};
+use crate::IncrementalDecoder;
+use crate::incremental::tests::decoders;
+use crate::{AddedTokens, Result, Tokenizer, test_utils::TestTokenizer};
 
 const SPECIAL_TOKEN_ID: u32 = 0x100;
 
@@ -11,25 +13,21 @@ const SPECIAL_TOKEN_ID: u32 = 0x100;
 struct PieceBackend;
 
 impl Tokenizer for PieceBackend {
-    fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-        unreachable!()
-    }
-
-    fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
+    fn encode_with(
+        &self,
+        _text: &str,
+        _add_special_tokens: bool,
+        _added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>> {
         unreachable!()
     }
 
     fn decode(&self, token_ids: &[u32], _skip_special_tokens: bool) -> Result<String> {
-        Ok(token_ids
-            .iter()
-            .map(|token_id| match token_id {
-                1 => "abcd",
-                2 => "ab",
-                3 => "<stop>",
-                4 => "",
-                _ => unreachable!("unexpected token id: {token_id}"),
-            })
-            .collect())
+        Ok(token_ids.iter().map(|&id| self.id_to_token(id).unwrap()).collect())
+    }
+
+    fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        self.id_to_token(id).map(String::into_bytes)
     }
 
     fn token_to_id(&self, _token: &str) -> Option<u32> {
@@ -37,7 +35,16 @@ impl Tokenizer for PieceBackend {
     }
 
     fn id_to_token(&self, id: u32) -> Option<String> {
-        Some(id.to_string())
+        Some(
+            match id {
+                1 => "abcd",
+                2 => "ab",
+                3 => "<stop>",
+                4 => "",
+                _ => unreachable!("unexpected token id: {id}"),
+            }
+            .to_owned(),
+        )
     }
 }
 
@@ -46,26 +53,30 @@ impl Tokenizer for PieceBackend {
 struct Utf8SpecialBackend;
 
 impl Tokenizer for Utf8SpecialBackend {
-    fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-        unreachable!()
-    }
-
-    fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
+    fn encode_with(
+        &self,
+        _text: &str,
+        _add_special_tokens: bool,
+        _added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>> {
         unreachable!()
     }
 
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
-        let mut bytes = Vec::new();
-        for &token_id in token_ids {
-            if token_id == SPECIAL_TOKEN_ID {
-                if !skip_special_tokens {
-                    bytes.extend_from_slice(b"<special>");
-                }
-            } else {
-                bytes.push(token_id as u8);
-            }
-        }
+        let bytes: Vec<u8> = token_ids
+            .iter()
+            .filter(|&&id| !(skip_special_tokens && self.is_special_id(id)))
+            .flat_map(|&id| self.token_bytes(id).unwrap())
+            .collect();
         Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        Some(if self.is_special_id(id) {
+            b"<special>".to_vec()
+        } else {
+            vec![id as u8]
+        })
     }
 
     fn token_to_id(&self, _token: &str) -> Option<u32> {
@@ -320,11 +331,17 @@ struct AttributionCase<'a> {
 }
 
 fn run_attribution_case(case: AttributionCase<'_>) {
-    let mut decoder = case.tokenizer.create_decode_stream(
+    for mut decoder in decoders(
+        case.tokenizer,
         &case.prompt_token_ids,
         case.skip_special_tokens,
         case.min_bytes_to_buffer,
-    );
+    ) {
+        check_attribution(&case, &mut *decoder);
+    }
+}
+
+fn check_attribution(case: &AttributionCase<'_>, decoder: &mut dyn IncrementalDecoder) {
     let mut chunks = Vec::new();
 
     for token_id in &case.token_ids {
