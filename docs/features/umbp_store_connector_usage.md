@@ -202,6 +202,12 @@ window. If the first sample already includes a failure and the counter
 stays flat, the query misses that failure. Inspect the raw counter to
 distinguish a missing series from a reported zero.
 
+To see rates and raw counters together, import the
+[UMBP transfers dashboard](https://github.com/vllm-project/vllm/blob/main/examples/observability/dashboards/grafana/umbp_transfers.json)
+in Grafana. If you set `PROMETHEUS_MULTIPROC_DIR` yourself, use a fresh
+directory for each independent server run. Reusing the directory can
+expose failures from a previous run before the first transfer.
+
 ## Limitations
 
 - Pipeline parallelism is supported in `standalone` mode when every stage
