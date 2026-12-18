@@ -41,6 +41,7 @@ def replay(monkeypatch):
         pp: int = 1,
         is_moe: bool = False,
         buckets: tuple[int, ...] = (1, 16, 128, 8192),
+        map_bucket=lambda b: b,
         world=None,
         tp=None,
         ep=None,
@@ -100,6 +101,7 @@ def replay(monkeypatch):
             (fi_utils, "has_flashinfer_autotune_v2", lambda: False),
             (fi_utils, "autotune", fake_autotune),
             (fi_utils, "flashinfer_get_hybrid_num_tokens_buckets", lambda _: buckets),
+            (fi_utils, "flashinfer_map_to_hybrid_bucket_uncapped", map_bucket),
             (warmup, "resolve_rank_flashinfer_autotune_file", lambda _: cache_path),
             (warmup, "_flashinfer_autotune_skip_ops", lambda _: None),
             (warmup, "replayssm_autotune_warmup", lambda _: None),
@@ -143,6 +145,49 @@ def test_cutedsl_cache_hit_replay(replay, tmp_path, entries, jit, expected):
     cache_path = tmp_path / "autotune_configs_dp0_rank0.json"
     cache_path.write_text(json.dumps(dict(entries)))
     assert replay(cache_path, tuner=tuner, jit=jit) == expected
+
+
+@pytest.mark.parametrize(
+    "max_tokens,entries,expected",
+    [
+        (
+            21504,
+            (
+                _entry(16, MOE_CUTE, moe=True),
+                _entry(16384, NON_CUTEDSL),
+                _entry(32768),
+            ),
+            _ev(16, 21504),
+        ),
+        (21504, (_entry(21504, MOE_CUTE, moe=True),), _ev(21504)),
+        (21504, (_entry(65536),), _ev()),
+        (3000, (_entry(3072), _entry(2560, NON_CUTEDSL)), _ev(3000)),
+    ],
+    ids=[
+        "off-grid-21504-maps-to-32768",
+        "off-grid-21504-exact-capped-key",
+        "above-mapped-max-excluded",
+        "off-grid-3000-maps-to-3072",
+    ],
+)
+def test_cutedsl_cache_hit_off_grid_max_tokens(
+    replay, tmp_path, max_tokens, entries, expected
+):
+    """Off-grid replay candidates match both exact and uncapped FlashInfer keys."""
+    tuner = pytest.importorskip("flashinfer.autotuner").AutoTuner()
+    fi_moe_utils = pytest.importorskip("flashinfer.fused_moe.utils")
+    cache_path = tmp_path / "autotune_configs_dp0_rank0.json"
+    cache_path.write_text(json.dumps(dict(entries)))
+    assert (
+        replay(
+            cache_path,
+            tuner=tuner,
+            max_tokens=max_tokens,
+            buckets=fi_moe_utils.get_hybrid_num_tokens_buckets(max_tokens),
+            map_bucket=fi_moe_utils.map_to_hybrid_bucket_uncapped,
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize(

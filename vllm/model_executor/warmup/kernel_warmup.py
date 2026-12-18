@@ -612,6 +612,7 @@ def _warmup_flashinfer_cached_cutedsl_winners(
     cached_buckets: tuple[int, ...] | None = None,
 ) -> None:
     """Replay cached winning tactics per bucket to compile CuTeDSL executors."""
+    import vllm.utils.flashinfer as fi_utils
     from vllm.models.deepseek_v41.attention import autotune_indexer_wq_b
 
     buckets = {
@@ -621,7 +622,13 @@ def _warmup_flashinfer_cached_cutedsl_winners(
         if bucket <= runner.max_num_tokens
     }
     if cached_buckets is not None:
-        buckets.intersection_update(cached_buckets)
+        cached = set(cached_buckets)
+        buckets = {
+            bucket
+            for bucket in buckets
+            if bucket in cached
+            or fi_utils.flashinfer_map_to_hybrid_bucket_uncapped(bucket) in cached
+        }
     buckets_to_warm = sorted(buckets)
     if buckets_to_warm:
         logger.info(
