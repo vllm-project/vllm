@@ -27,7 +27,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
-from vllm.v1.attention.ops.cp_common import symm_mem
+from vllm.v1.attention.ops.cp_common import direct_cp_enabled, symm_mem
 from vllm.v1.attention.ops.gathered_context import PAGE_TOKENS, TABLE_PAGES_ALIGN
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
@@ -78,21 +78,36 @@ def can_gather(*layers: Any) -> bool:
     )
 
 
+def use_direct_gather(vllm_config: "VllmConfig") -> bool:
+    """Use the direct cache exchange only on supported DCP groups."""
+    from vllm.platforms import current_platform
+    from vllm.utils.import_utils import has_cutedsl
+
+    pc = vllm_config.parallel_config
+    return (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+        and pc.cp_kv_cache_interleave_size == 1
+        and not pc.use_ubatching
+        and has_cutedsl()
+        and direct_cp_enabled(get_max_dcp_group(), torch.uint8, None)
+    )
+
+
 def gathers_context(layer: Any, vllm_config: "VllmConfig") -> bool:
     """Whether a layer's prefill rows attend a gathered context: under DCP,
     in rank-local batches (PCP or attention PCP)."""
-    from vllm.platforms import current_platform
     from vllm.v1.attention.ops.shardq import token_sharded_groups
-
-    if not current_platform.is_cuda():
-        return False
 
     parallel_config = vllm_config.parallel_config
     return parallel_config.for_group(
         getattr(layer, "parallel_group", None)
     ).decode_context_parallel_size > 1 and (
-        parallel_config.prefill_context_parallel_size > 1
-        or bool(token_sharded_groups(layer))
+        bool(token_sharded_groups(layer))
+        or (
+            parallel_config.prefill_context_parallel_size > 1
+            and use_direct_gather(vllm_config)
+        )
     )
 
 

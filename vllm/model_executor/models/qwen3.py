@@ -424,6 +424,7 @@ class Qwen3ForCausalLM(
     SupportsEagle3,
     SupportsQuant,
 ):
+    supports_qkv_replication = True
     hf_to_vllm_mapper = Qwen3Model.hf_to_vllm_mapper
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],

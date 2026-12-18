@@ -57,8 +57,8 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.attention.ops.cp_common import symm_mem_available
 from vllm.v1.attention.ops.dcp import MLADCPManager
+from vllm.v1.attention.ops.gathered_context.context import use_direct_gather
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.shardq import make_prefill_planners
 from vllm.v1.hisparse.runtime import (
@@ -1107,11 +1107,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     self.supports_gathered_context
                     and not decode_instance
                     and dcp_size == qp_size == parallel_config.tensor_parallel_size
-                    # Attention PCP shares one symmetric workspace across layers.
-                    and parallel_config.cp_kv_cache_interleave_size == 1
-                    and not parallel_config.use_ubatching
-                    and current_platform.is_device_capability_family(100)
-                    and symm_mem_available
+                    and use_direct_gather(vllm_config)
                 )
             )
             and parallel_config.prefill_context_parallel_size == 1

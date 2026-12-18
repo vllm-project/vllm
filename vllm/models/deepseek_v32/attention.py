@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
+from vllm import ir
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, CUDAGraphMode, ParallelGroup, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -222,7 +223,8 @@ class DeepseekV32Attention(MLAAttention):
             scaling = scaling * mscale * mscale
 
         layer_id = extract_layer_index(prefix)
-        skip_topk = layer_id in compute_skip_topk_layers(config)
+        skip_topk_layers = compute_skip_topk_layers(config)
+        skip_topk = layer_id in skip_topk_layers
 
         num_hidden_layers = getattr(config, "num_hidden_layers", None)
         is_mtp_layer = num_hidden_layers is not None and layer_id >= num_hidden_layers
@@ -260,11 +262,16 @@ class DeepseekV32Attention(MLAAttention):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             use_sparse=True,
-            pcp_groups=ATTENTION_ONLY if is_mtp_layer else pcp_groups,
+            pcp_groups=pcp_groups,
             indexer=indexer,
             topk_indices_buffer=topk_indices_buffer,
             index_group_builder=index_group_builder,
             attn_backend=attn_backend,
+            shardq_eligible=not is_mtp_layer
+            and (
+                vllm_config.parallel_config.decode_context_parallel_size == 1
+                or not skip_topk_layers
+            ),
         )
 
         self.sequence_parallel_moe = (
@@ -527,8 +534,7 @@ class DeepseekV32Attention(MLAAttention):
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         if prepare_mqa_query:
             weight = self.W_UK_T_sp if sequence_parallel else self.W_UK_T
-            ql_nope = q_nope.new_empty((*q_nope.shape[:2], weight.shape[-1]))
-            torch.bmm(q_nope.transpose(0, 1), weight, out=ql_nope.transpose(0, 1))
+            ql_nope = torch.bmm(q_nope.transpose(0, 1), weight).transpose(0, 1)
         else:
             ql_nope = q_nope
 
@@ -666,7 +672,13 @@ class DeepseekV32Attention(MLAAttention):
         if local_tokens is None and self._use_sparse_mha(attn_metadata):
             assert kv_c is not None and k_pe is not None
             mha_q_pe = (
-                self.rotary_emb(positions, q_pe)[0]
+                ir.ops.rotary_embedding_query_only(
+                    positions,
+                    q_pe,
+                    q_pe.shape[-1],
+                    self.rotary_emb.cos_sin_cache,
+                    False,
+                )
                 if mqa_q.dtype != q_pe.dtype
                 else mqa_q
             )

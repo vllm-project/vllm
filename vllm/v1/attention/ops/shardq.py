@@ -349,10 +349,12 @@ def make_prefill_planners(
     # Model-wide PCP already split the rows. Both kinds of PCP need the
     # complete context when this cache is sharded.
     plan_context = None
-    if (
-        dcp_world_size > 1
-        and (groups or vllm_config.parallel_config.prefill_context_parallel_size > 1)
-        and current_platform.is_cuda()
+    if dcp_world_size > 1 and (
+        groups
+        or (
+            vllm_config.parallel_config.prefill_context_parallel_size > 1
+            and context.use_direct_gather(vllm_config)
+        )
     ):
         plan_context = context.make_gathered_context_planner(
             builder.kv_cache_spec, vllm_config, builder.device

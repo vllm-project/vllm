@@ -417,10 +417,13 @@ class Attention(nn.Module, AttentionLayerBase):
             )
         else:
             self.attn_backend = attn_backend
-        assert (
-            self.num_output_heads == num_heads
-            or self.attn_backend.get_name() == "FLASH_ATTN"
-        ), f"-tp.q_proj is not supported by {self.attn_backend.get_name()}."
+        if (
+            self.num_output_heads != num_heads
+            and self.attn_backend.get_name() != "FLASH_ATTN"
+        ):
+            raise ValueError(
+                f"-tp.q_proj is not supported by {self.attn_backend.get_name()}."
+            )
         backend_supports_alibi_sqrt = self.attn_backend.supports_alibi_sqrt()
         use_alibi_sqrt = use_alibi_sqrt if use_alibi_sqrt else False
         if use_alibi_sqrt and not backend_supports_alibi_sqrt:

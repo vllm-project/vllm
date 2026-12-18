@@ -1698,19 +1698,22 @@ class FlashAttentionImpl(AttentionImpl):
         num_heads = output.shape[1]
         group_query = query.shape[1] != num_heads
         heads = slice(self.dcp_rank * num_heads, (self.dcp_rank + 1) * num_heads)
-        dcp_out_spec = (
-            (
-                max(n, self._dcp_max_num_tokens),
-                num_heads * self.dcp_world_size,
-                output.shape[-1],
-            ),
-            self._dcp_dtype,
-        )
-        dcp_out_workspaces = current_workspace_manager().get_simultaneous(
-            *[dcp_out_spec] * (1 + group_query)
-        )
+        has_context = attn_metadata.max_dcp_context_kv_len != 0
+        dcp_out_workspaces = []
+        if has_context or group_query:
+            dcp_out_spec = (
+                (
+                    max(n, self._dcp_max_num_tokens),
+                    num_heads * self.dcp_world_size,
+                    output.shape[-1],
+                ),
+                self._dcp_dtype,
+            )
+            dcp_out_workspaces = current_workspace_manager().get_simultaneous(
+                *[dcp_out_spec] * (has_context + group_query)
+            )
         local_out = dcp_out_workspaces[-1][:n] if group_query else output
-        if attn_metadata.max_dcp_context_kv_len == 0:
+        if not has_context:
             flash_attn_varlen_func(
                 q=query,
                 k=key,

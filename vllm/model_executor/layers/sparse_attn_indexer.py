@@ -689,6 +689,11 @@ def sparse_attn_indexer(
             scales_spec,
             ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
         ]
+        if use_pcp and dcp_world_size > 1:
+            from vllm.v1.attention.ops.gathered_context.context import use_direct_gather
+
+            if not use_direct_gather(get_current_vllm_config()):
+                profile_specs.extend([values_spec, scales_spec] * 2)
         current_workspace_manager().get_simultaneous(*profile_specs)
         if fused_mqa_topk:
             # Allocate the largest fused_mqa_topk workspaces so they are
@@ -859,11 +864,30 @@ def sparse_attn_indexer(
             fp8_dtype,
             use_fp4_cache,
         )
-        k_quant_full, k_scale_full = workspace_manager.get_simultaneous(
-            values_spec, scales_spec
+        # PCP + DCP needs two more pairs: the rank-major all-gather destination
+        # and the de-interleaved result.
+        pcp_chunks = [
+            (c, c.pcp_deinterleave_idx)
+            for c in prefill_chunks
+            if c.pcp_deinterleave_idx is not None
+        ]
+        gather_specs: list[tuple[tuple[int, int], torch.dtype]] = []
+        if pcp_chunks:
+            gathered_rows = max(
+                dcp_world_size * c.local_total_seq_lens for c, _ in pcp_chunks
+            )
+            deinterleaved_rows = max(idx.shape[0] for _, idx in pcp_chunks)
+            for rows in (gathered_rows, deinterleaved_rows):
+                gather_specs.extend(
+                    _gather_workspace_shapes(rows, head_dim, fp8_dtype, use_fp4_cache)
+                )
+        k_quant_full, k_scale_full, *gather_bufs = workspace_manager.get_simultaneous(
+            values_spec,
+            scales_spec,
+            *gather_specs,
         )
-        # Under attention PCP the rows query the query_rows tokens. The caller
-        # may have computed the query and weights of just those.
+        if pcp_chunks:
+            prefill_dcp_world_size = 1
         prefill_q, prefill_q_scale, prefill_weights = q_quant, q_scale, weights
         indices = attn_metadata_narrowed.query_rows
         assert indices is None or candidate_blocks is None
@@ -887,6 +911,23 @@ def sparse_attn_indexer(
                 )
 
             row_start, row_end = chunk.token_start, chunk.token_end
+
+            # PCP + DCP KV all-gather.
+            deinterleave_idx = chunk.pcp_deinterleave_idx
+            if deinterleave_idx is not None:
+                # local_total_seq_lens is the PCP-padded extent here, so every
+                # rank contributes an identically shaped shard.
+                gathered_values, gathered_scales, out_values, out_scales = gather_bufs
+                shard = k_quant[: chunk.local_total_seq_lens]
+                k_quant = dcp_gather_kv_rows(
+                    shard, deinterleave_idx, gathered_values, out_values
+                )
+                k_scale = dcp_gather_kv_rows(
+                    k_scale[: chunk.local_total_seq_lens],
+                    deinterleave_idx,
+                    gathered_scales,
+                    out_scales,
+                )
 
             q_slice = prefill_q[row_start:row_end]
             q_scale_slice = (

@@ -2267,17 +2267,15 @@ class VllmConfig:
                     "and QSA models with indexer_budget."
                 )
 
-        # Translate explicit legacy ShardQ requests during deprecation.
+        # Eligible sparse layers shard prefill across TP by default.
         attention = self.attention_config
         fuse_sp = attention.sparse_mla_shard_q_mode == "fuse_sp"
-        shard_q = attention.sparse_mla_shard_q
-        if shard_q is None:
-            shard_q = fuse_sp
         pc = self.parallel_config
         tp = pc.tensor_parallel_size
         dcp = pc.decode_context_parallel_size
         if (
-            shard_q
+            attention.sparse_mla_shard_q is not False
+            and tp > 1
             and self.model_config is not None
             and hasattr(self.model_config.hf_text_config, "index_topk")
             and pc.prefill_context_parallel_size == 1

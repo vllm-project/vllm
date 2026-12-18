@@ -515,6 +515,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         prefill_backend_cls: type[MLAPrefillBackend] | None = None,
         kv_sharing_target_layer_name: str | None = None,
         writes_shared_kv_cache: bool = False,
+        shardq_eligible: bool = False,
         pcp_groups: frozenset[ParallelGroup] = ATTENTION_ONLY,
         **extra_impl_args,
     ):
@@ -673,16 +674,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             gathers_context,
         )
 
-        # A layer whose impl can split prefill tokens by rank joins the
-        # attention group, and so do its indexer's (attention.indexer). Under
-        # DCP its rows attend a gathered context of the caches.
         indexer_cache = getattr(indexer, "k_cache", None)
         self.token_sharded_groups: frozenset[ParallelGroup] = frozenset()
-        if (
-            getattr(impl, "use_shardq", False)
-            and not non_causal_multi_token_decode
+        impl.use_shardq = (
+            shardq_eligible
+            and impl.use_shardq
             and (impl.dcp_world_size == 1 or can_gather(self, indexer_cache))
-        ):
+        )
+        if impl.use_shardq:
             self.parallel_group = ParallelGroup.ATTENTION
             sizes = parallel_config.prefill_context_parallel_group_sizes
             self.token_sharded_groups = pcp_groups
@@ -1422,7 +1421,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                         query_start_loc=query_start_loc,
                     )
                     return
-                # ROCm PCP+DCP returns LSE only for the decode prefix.
+                # PCP+DCP with all-gather returns LSE only for the decode prefix.
                 n = lse.shape[0]
                 if n:
                     combined = dcp.combine(
