@@ -150,6 +150,8 @@ def _async_output(
         model_runner_output.prompt_token_id_logprobs_dict
     )
     out.pending_aux_output = pending
+    out.failed_np = None
+    out.row_bound_exceeded_np = None
     out._has_fault = None
     return out.get_output()
 

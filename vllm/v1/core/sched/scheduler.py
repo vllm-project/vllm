@@ -36,18 +36,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStat
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
-from vllm.multimodal.inputs import MultiModalKwargsItem
+from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
+    SingleUseEncoderCacheManager,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
+from vllm.v1.core.sched.input_driven import InputDrivenSchedulerMixin, InputStep
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -60,6 +62,7 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
+    PriorityRequestQueue,
     RequestQueue,
     SchedulingPolicy,
     create_request_queue,
@@ -70,6 +73,7 @@ from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
     EngineCoreOutputs,
+    EngineCoreRequest,
     FinishReason,
 )
 from vllm.v1.kv_cache_interface import (
@@ -96,14 +100,25 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.structured_output.request import same_structured_outputs
 from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
 
-class Scheduler(SchedulerInterface):
+class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
+    # Persistent-state facts of the served model; the defaults describe an
+    # ordinary model.
+    has_unrecomputable_state: bool = False
+    compacts_state_history: bool = False
+    state_reads_positions: bool = False
     _encoder_cache_epoch: int = 0
+    # Whether the model's state streams are input-driven: each input runs
+    # whole in one row and no emitted token is fed back.
+    input_driven: bool = False
+    # The most tokens one row of an input-driven model returns.
+    row_bound: int | None = None
 
     def __init__(
         self,
@@ -156,6 +171,44 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.max_num_active_seqs is not None
             else self.max_num_running_reqs
         )
+        # State that can't be recomputed rules out preemption, so the pool must
+        # hold every active request at its largest.
+        self.has_unrecomputable_state = any(
+            not group.manager_config.recomputable
+            for group in kv_cache_config.kv_cache_groups
+        )
+        if self.has_unrecomputable_state:
+            blocks_per_request = sum(
+                group.max_allocated_blocks_per_request(vllm_config)
+                for group in kv_cache_config.kv_cache_groups
+            )
+            max_requests = (kv_cache_config.num_blocks - 1) // blocks_per_request
+            if self.max_num_active_reqs > max_requests:
+                raise ValueError(
+                    f"The KV cache holds {max_requests} requests of state that "
+                    f"can't be recomputed, fewer than the {self.max_num_active_reqs} "
+                    "that can be active. Lower max_num_seqs or enlarge the cache."
+                )
+            # A request with a recomputable group keeps its full history.
+            self.compacts_state_history = all(
+                not group.manager_config.recomputable
+                for group in kv_cache_config.kv_cache_groups
+            )
+            self.state_reads_positions = (
+                vllm_config.model_config.persistent_state_reads_positions
+            )
+            self.state_resumable_stops = (
+                vllm_config.model_config.persistent_state_resumable_stops
+            )
+            self.input_driven = (
+                vllm_config.model_config.persistent_state_stream_mode == "input_driven"
+            )
+            if self.input_driven:
+                # No stop of the mode is resumable.
+                self.state_resumable_stops = frozenset()
+                self.row_bound = (
+                    vllm_config.model_config.persistent_state_max_row_output_tokens
+                )
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
             if self.scheduler_config.max_num_scheduled_tokens is not None
@@ -246,6 +299,10 @@ class Scheduler(SchedulerInterface):
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
+        # req_id -> tokens of the steps still in flight for state requests
+        # already freed. Steps return in order, so these rows come back before
+        # any row of a later request that reuses the id, and are skipped.
+        self.freed_in_flight_tokens: dict[str, int] = {}
         # Scheduling policy
         try:
             self.policy = SchedulingPolicy(self.scheduler_config.policy)
@@ -287,8 +344,28 @@ class Scheduler(SchedulerInterface):
         # Counter for requests waiting for streaming input. Used to calculate
         # number of unfinished requests
         self.num_waiting_for_streaming_input: int = 0
+        # Sessions given their next input that keep their model-runner request
+        # slot, but not their place in `running`, until scheduled again.
+        self.resumed_streaming_sessions: set[Request] = set()
         # Sessions whose streaming update was dropped for exceeding max_model_len.
         self.dropped_streaming_updates: list[Request] = []
+        # State streams an input ended in add_request, freed and awaiting
+        # their terminal output, each with the error that output carries.
+        self.ended_state_streams: list[tuple[Request, RequestError | None]] = []
+        # Plain requests of an input-driven model that add_request refused,
+        # never held, each with the error of its one output.
+        self.refused_requests: list[tuple[Request, RequestError]] = []
+        # Requests whose input a step left unscheduled while it was eligible,
+        # in precedence order.
+        self.deferred_inputs: dict[Request, None] = {}
+        # Requests whose KV allocation failed, to finish as per-request errors
+        # in update_from_output.
+        self.kv_allocation_error_reqs: dict[str, RequestError] = {}
+        # Input-driven requests whose input reused a cached identifier with
+        # another embedding count, to finish once no row is in flight.
+        self.rejected_input_reqs: dict[str, RequestError] = {}
+        # The step state of an input-driven model's scheduling.
+        self._input_step = InputStep() if self.input_driven else None
 
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
@@ -325,11 +402,14 @@ class Scheduler(SchedulerInterface):
         encoder_cache_size = mm_budget.encoder_cache_size if mm_budget else 0
         manager_cls_obj = vllm_config.ec_manager_config.get_encoder_cache_manager_obj()
         if manager_cls_obj is None:
-            manager_cls_obj = (
-                EncoderDecoderCacheManager
-                if self.is_encoder_decoder
-                else EncoderCacheManager
-            )
+            if self.is_encoder_decoder:
+                manager_cls_obj = EncoderDecoderCacheManager
+            elif self.input_driven:
+                # Every input runs whole and releases its items in the step that
+                # schedules it, so no entry is read in a later step.
+                manager_cls_obj = SingleUseEncoderCacheManager
+            else:
+                manager_cls_obj = EncoderCacheManager
         self.encoder_cache_manager = manager_cls_obj.create_manager(
             cache_size=encoder_cache_size, vllm_config=vllm_config
         )
@@ -881,7 +961,30 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
+        inputs = self._input_step
+        if inputs is not None:
+            # An input-driven model's walk replaces the running and waiting
+            # loops.
+            inputs.begin(
+                token_budget=token_budget,
+                input_budget=input_budget,
+                encoder_compute_budget=encoder_compute_budget,
+                draft_slots=draft_slots,
+                scheduled_timestamp=scheduled_timestamp,
+                new_reqs=scheduled_new_reqs,
+                running_reqs=scheduled_running_reqs,
+                req_to_new_blocks=req_to_new_blocks,
+                num_scheduled_tokens=num_scheduled_tokens,
+                scheduled_encoder_inputs=scheduled_encoder_inputs,
+            )
+            self._schedule_inputs(inputs)
+            token_budget = inputs.token_budget
+            input_budget = inputs.input_budget
+            encoder_compute_budget = inputs.encoder_compute_budget
+            if iteration_details is not None:
+                num_scheduled_encoder_inputs += inputs.num_encoder_inputs
+            inputs.end()
+        while inputs is None and req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
@@ -890,6 +993,11 @@ class Scheduler(SchedulerInterface):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
                 # the in-flight steps reach request.max_tokens. We don't schedule
                 # partial draft tokens since this prevents uniform decode optimizations.
+                req_index += 1
+                continue
+
+            # No step for a state request while one of its steps is in flight.
+            if self.has_unrecomputable_state and request.num_in_flight_tokens > 0:
                 req_index += 1
                 continue
 
@@ -927,6 +1035,7 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens,
                 self.max_model_len
+                - request.position_offset
                 - request.num_computed_tokens
                 - self.num_sampled_tokens_per_step,
             )
@@ -1012,6 +1121,17 @@ class Scheduler(SchedulerInterface):
                         self.connector is not None
                         and self.connector.has_pending_block_frees()
                     ):
+                        break
+
+                    if self.has_unrecomputable_state:
+                        # No state request is a preemption victim; this one waits for a
+                        # later step.
+                        logger.warning_once(
+                            "Request %s cannot be scheduled and persistent "
+                            "state is never preempted; it waits for a later "
+                            "step. Lower max_num_seqs or enlarge the cache.",
+                            request.request_id,
+                        )
                         break
 
                     # The request cannot be scheduled.
@@ -1188,7 +1308,11 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        if (
+            inputs is None
+            and not preempted_reqs
+            and self._pause_state != PauseState.PAUSED_ALL
+        ):
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
@@ -1197,9 +1321,24 @@ class Scheduler(SchedulerInterface):
             step_skipped_async_kv: deque[Request] = deque()
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
+            # Resumed sessions left in self.waiting, counted when the scan first
+            # draws from self.waiting.
+            # Only a state model admits a stream before its first input.
+            num_first_inputs: int | None = None if self.has_unrecomputable_state else 0
+
+            def take_request(from_queue: RequestQueue) -> Request:
+                nonlocal num_first_inputs
+                popped = from_queue.pop_request()
+                if (
+                    num_first_inputs
+                    and from_queue is self.waiting
+                    and popped in self.resumed_streaming_sessions
+                ):
+                    num_first_inputs -= 1
+                return popped
 
             def skip_request(from_queue: RequestQueue) -> None:
-                request_to_skip = from_queue.pop_request()
+                request_to_skip = take_request(from_queue)
                 self.deferred_waiting.add(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
                 if holds_blocks and from_queue is not self.kv_holding_waiting:
@@ -1244,6 +1383,13 @@ class Scheduler(SchedulerInterface):
                     not loads_only and input_budget <= draft_slots
                 ):
                     break
+                if request_queue is self.waiting and num_first_inputs is None:
+                    # A state stream's first input waits in self.waiting; a
+                    # resumed session holding blocks waits in kv_holding_waiting.
+                    num_first_inputs = sum(
+                        not self._holds_kv_blocks(session)
+                        for session in self.resumed_streaming_sessions
+                    )
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
@@ -1257,6 +1403,10 @@ class Scheduler(SchedulerInterface):
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.
                     # It drains within the pipeline depth.
+                    skip_request(request_queue)
+                    continue
+
+                if self.has_unrecomputable_state and request.num_in_flight_tokens > 0:
                     skip_request(request_queue)
                     continue
 
@@ -1474,13 +1624,39 @@ class Scheduler(SchedulerInterface):
                 # has arrived (_update_waiting_for_remote_kv).
                 num_replay_tokens = 0
 
+                # A resumed streaming session keeps its model-runner request
+                # slot; any other request entering `running` needs a free one.
+                waits_for_slot = (
+                    not load_kv_async
+                    and request not in self.resumed_streaming_sessions
+                    and num_running + len(self.resumed_streaming_sessions)
+                    >= self.max_num_active_reqs
+                )
+                if waits_for_slot and request_queue is self.kv_holding_waiting:
+                    # Resumed sessions behind it need no free slot.
+                    skip_request(request_queue)
+                    continue
                 if (
-                    load_kv_async
-                    and (
-                        num_async_kv_loads >= max_async_kv_loads
-                        or not self._admits_inflight_kv_load()
+                    waits_for_slot
+                    and request_queue is self.waiting
+                    and num_first_inputs
+                ):
+                    # A first input behind it needs no free slot. It keeps its place and
+                    # is not skipped waiting.
+                    self.deferred_waiting.discard(request)
+                    step_skipped_waiting.appendleft(take_request(request_queue))
+                    continue
+                if (
+                    (
+                        load_kv_async
+                        and (
+                            num_async_kv_loads >= max_async_kv_loads
+                            or not self._admits_inflight_kv_load()
+                        )
                     )
-                ) or (loads_only and not load_kv_async):
+                    or (loads_only and not load_kv_async)
+                    or waits_for_slot
+                ):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
                     if request_queue is not self.async_kv_waiting:
@@ -1776,8 +1952,9 @@ class Scheduler(SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
-                request = request_queue.pop_request()
+                request = take_request(request_queue)
                 self.deferred_waiting.discard(request)
+                self.resumed_streaming_sessions.discard(request)
                 self.running.append(request)
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
@@ -1995,7 +2172,10 @@ class Scheduler(SchedulerInterface):
             encoder_cache_events=self.encoder_cache_manager.take_events() or None,
             encoder_cache_epoch=self._encoder_cache_epoch,
             encoder_input_updates=self._get_encoder_input_updates(
-                num_scheduled_tokens, new_reqs_data, scheduled_encoder_inputs
+                num_scheduled_tokens,
+                new_reqs_data,
+                scheduled_encoder_inputs,
+                cached_reqs_data,
             ),
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
@@ -2048,6 +2228,12 @@ class Scheduler(SchedulerInterface):
 
         if hold is not None:
             hold.on_scheduled(scheduler_output, self.requests)
+
+        if self.has_unrecomputable_state:
+            scheduler_output.new_state_block_ids = (
+                self.kv_cache_manager.take_new_state_pages()
+            )
+
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         if (
@@ -2087,6 +2273,10 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        if self.has_unrecomputable_state:
+            raise RuntimeError(
+                f"Request {request.request_id} holds state that can't be recomputed"
+            )
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._free_request_blocks(request)
@@ -2151,6 +2341,8 @@ class Scheduler(SchedulerInterface):
             # in order.
             if request.has_encoder_inputs:
                 self._free_encoder_inputs(request)
+            if self.input_driven:
+                self._promote_input(request)
 
         # Clear the finished and preempted request IDs.
         # NOTE: We shouldn't just clear() here because it will also affect
@@ -2164,10 +2356,16 @@ class Scheduler(SchedulerInterface):
         """Updates the waiting session with the next streaming update.
 
         Discards the last sampled output token from the prior input chunk.
-        Returns False if the update was dropped for exceeding max_model_len.
+        Returns False if the update was dropped for exceeding max_model_len,
+        or, for a state session, refused at its position limit; the caller
+        then ends the session.
         """
         new_num_tokens = session.num_tokens - 1 + len(update.prompt_token_ids or ())
+        if self.has_unrecomputable_state:
+            new_num_tokens = self._folded_position_length(session, update)
         if new_num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
+            if self.has_unrecomputable_state:
+                return False
             logger.warning(
                 "Dropping streaming update for request %s: session would "
                 "exceed max_model_len=%d.",
@@ -2177,8 +2375,9 @@ class Scheduler(SchedulerInterface):
             self.dropped_streaming_updates.append(session)
             return False
 
-        # Keep all output tokens but the final sampled one.
-        keep_end = session.num_tokens - 1
+        # Keep all output tokens but the final sampled one. An admitted state
+        # session has no tokens yet: its first input becomes its prompt.
+        keep_end = max(session.num_tokens - 1, 0)
         assert keep_end >= session.num_computed_tokens
         del session._all_token_ids[keep_end:]
         del session.block_hashes[keep_end // self.hash_block_size :]
@@ -2191,6 +2390,8 @@ class Scheduler(SchedulerInterface):
             session.num_prompt_tokens,
             keep_end,
         )
+        if self.compacts_state_history and keep_end:
+            self._compact_session(session, keep_end)
 
         if update.mm_features:
             base = session.num_tokens
@@ -2205,13 +2406,43 @@ class Scheduler(SchedulerInterface):
         # Update block hashes for the new tokens.
         session.update_block_hashes()
         session.num_prompt_tokens = len(session.prompt_token_ids)
+        # A priority heap orders a waiting state stream by its arrival time, so the
+        # stream leaves the heap while it changes.
+        heap: RequestQueue | None = None
+        if (
+            self.has_unrecomputable_state
+            and self.policy == SchedulingPolicy.PRIORITY
+            and session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        ):
+            heap = (
+                self.kv_holding_waiting
+                if self._holds_kv_blocks(session)
+                else self.waiting
+            )
+            heap.remove_request(session)
         session.arrival_time = update.arrival_time
-        session.sampling_params = update.sampling_params
+        if heap is not None:
+            heap.add_request(session)
+        if not self.input_driven:
+            # An input-driven stream keeps its admission parameters as its snapshot.
+            session.sampling_params = update.sampling_params
+            session.max_tokens = update.max_tokens
         session.prefix_cache_hit_limit = session.get_prefix_cache_hit_limit()
-        session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
+            # A session preempted before it parked has no slot. A state
+            # session is never preempted and holds its slot from admission.
+            if session.num_computed_tokens > 0 or self.has_unrecomputable_state:
+                self.resumed_streaming_sessions.add(session)
         session.status = RequestStatus.WAITING
+        if self.has_unrecomputable_state and session.use_structured_output:
+            # An admitted stream's grammar may still be compiling when its first input
+            # folds in.
+            structured_output_request = session.structured_output_request
+            assert structured_output_request is not None
+            grammar = structured_output_request.grammar
+            if grammar is None or isinstance(grammar, Exception):
+                session.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
         self._refresh_queued_workload(session)
 
         if self.collect_stats:
@@ -2228,6 +2459,74 @@ class Scheduler(SchedulerInterface):
             )
         self.dropped_streaming_updates.clear()
 
+    def _folded_position_length(self, session: Request, update: StreamingUpdate) -> int:
+        """A state session's position length once `update` is folded in and
+        compacted, computed before the session changes."""
+        # The last sampled token is discarded. An admitted session has none.
+        num_kept = max(session.num_tokens - 1, 0)
+        if self.compacts_state_history and not self.state_reads_positions:
+            # Compaction keeps one frontier token and adds no offset.
+            num_kept = min(num_kept, 1)
+        return session.position_offset + num_kept + len(update.prompt_token_ids or ())
+
+    def _compact_session(self, session: Request, keep_end: int) -> None:
+        """Keep the frontier token and then only the new input."""
+        num_dropped = keep_end - 1
+        assert session.prompt_token_ids is not None
+        del session._all_token_ids[:num_dropped]
+        del session.prompt_token_ids[:num_dropped]
+        session.block_hashes.clear()
+        if self.state_reads_positions:
+            # Positions continue past the dropped tokens.
+            session.position_offset += num_dropped
+        session.num_computed_tokens = 1
+        if session.mm_features:
+            self.encoder_cache_manager.free(session)
+            session.mm_features = []
+
+    @staticmethod
+    def _grammar_compile_error(request: Request) -> RequestError | None:
+        """The error for `request`'s grammar if its compilation failed."""
+        struct_output_req = request.structured_output_request
+        if struct_output_req is None or not isinstance(
+            grammar := struct_output_req.grammar, Exception
+        ):
+            return None
+        return RequestError(
+            code="validation_error",
+            message=f"Invalid structured outputs: {grammar}",
+        )
+
+    def _add_failed_row_errors(
+        self, req_ids: Iterable[str], request_errors: dict[str, RequestError]
+    ) -> None:
+        """Record in `request_errors` the error of each unfinished request in
+        `req_ids`, whose state the model could not advance."""
+        for req_id in req_ids:
+            request = self.requests.get(req_id)
+            if request is None or request.is_finished():
+                continue
+            logger.warning(
+                "Request %s: the model could not advance the request's state.",
+                req_id,
+            )
+            request_errors[req_id] = RequestError(
+                code="model_failure",
+                message="The model could not advance the request's state",
+                retryable=False,
+            )
+
+    def _end_parked_stream(
+        self,
+        request: Request,
+        status: RequestStatus,
+        error: RequestError | None = None,
+    ) -> None:
+        """End a parked state stream that an input ended in add_request; the
+        engine core publishes its terminal output once it is freed."""
+        self.finish_requests(request.request_id, status)
+        self.ended_state_streams.append((request, error))
+
     def _make_cached_request_data(
         self,
         running_reqs: list[Request],
@@ -2241,10 +2540,22 @@ class Scheduler(SchedulerInterface):
         new_block_ids: list[tuple[list[int], ...] | None] = []
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
+        new_mm_features: dict[str, list[MultiModalFeatureSpec]] = {}
+        new_prompt_token_ids: dict[str, list[int]] = {}
+        new_position_offsets: dict[str, int] = {}
 
         for req in running_reqs:
             req_id = req.request_id
             req_ids.append(req_id)
+            if self.input_driven:
+                # Every later input of a stream is a delivery to its kept row; promotion
+                # binds new lists, so the delivery keeps the lists it refers to.
+                assert req.prompt_token_ids is not None
+                new_prompt_token_ids[req_id] = req.prompt_token_ids
+                if req.mm_features:
+                    new_mm_features[req_id] = req.mm_features
+                if self.state_reads_positions:
+                    new_position_offsets[req_id] = req.position_offset
             is_prefill = req.is_prefill_chunk
             # NOTE: In PP+async scheduling, we consume token ids via a direct GPU
             # broadcast path (`input_batch.prev_sampled_token_ids`), so we can
@@ -2280,6 +2591,9 @@ class Scheduler(SchedulerInterface):
             new_block_ids=new_block_ids,
             num_computed_tokens=num_computed_tokens,
             num_output_tokens=num_output_tokens,
+            new_mm_features=new_mm_features,
+            new_prompt_token_ids=new_prompt_token_ids,
+            new_position_offsets=new_position_offsets,
         )
 
     def _reject_on_encoder_cache_embed_mismatch(
@@ -2302,7 +2616,18 @@ class Scheduler(SchedulerInterface):
             input_id,
             requested_num_encoder_embeds,
         )
-        self.encoder_cache_mismatch_reqs.add(request.request_id)
+        if self.input_driven:
+            # The cached count describes another request's item, so only the server log
+            # carries it.
+            self.rejected_input_reqs[request.request_id] = RequestError(
+                code="validation_error",
+                message=f"The input's multimodal identifier {identifier!r}, with "
+                f"{requested_num_encoder_embeds} embeddings, names a cached item "
+                "of another embedding count",
+                retryable=False,
+            )
+        else:
+            self.encoder_cache_mismatch_reqs.add(request.request_id)
         return True
 
     def _reject_on_missing_encoder_input(self, request: Request, input_id: int) -> bool:
@@ -2711,6 +3036,34 @@ class Scheduler(SchedulerInterface):
         self._emit_dropped_streaming_updates(outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
 
+        failed_req_ids = model_runner_output.failed_req_ids
+        row_bound_exceeded_req_ids = model_runner_output.row_bound_exceeded_req_ids
+        # Skip each row that ran for a freed request, so that none of its tokens,
+        # failure or M-RoPE delta reaches a later request with the same id.
+        freed_row_req_ids = (
+            self._take_freed_rows(num_scheduled_tokens)
+            if self.freed_in_flight_tokens
+            else None
+        )
+        if freed_row_req_ids:
+            if failed_req_ids:
+                failed_req_ids = failed_req_ids - freed_row_req_ids
+            if row_bound_exceeded_req_ids:
+                row_bound_exceeded_req_ids = (
+                    row_bound_exceeded_req_ids - freed_row_req_ids
+                )
+        # A recorded KV-allocation error ends its request before any row of this output
+        # acts on it.
+        kv_allocation_error_reqs = self.kv_allocation_error_reqs
+        if kv_allocation_error_reqs:
+            self.kv_allocation_error_reqs = {}
+            if failed_req_ids:
+                failed_req_ids = failed_req_ids - kv_allocation_error_reqs.keys()
+            if row_bound_exceeded_req_ids:
+                row_bound_exceeded_req_ids = (
+                    row_bound_exceeded_req_ids - kv_allocation_error_reqs.keys()
+                )
+
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and self.kv_checksum is not None:
             # Adds the loads that fail verification to failed_recving.
@@ -2740,6 +3093,8 @@ class Scheduler(SchedulerInterface):
         if kv_connector_output and kv_connector_output.mrope_position_deltas:
             # Record before the loop below can finish (and free) a request.
             for req_id, delta in kv_connector_output.mrope_position_deltas.items():
+                if freed_row_req_ids and req_id in freed_row_req_ids:
+                    continue
                 if (request := self.requests.get(req_id)) is not None:
                     request.mrope_position_delta = delta
         # NOTE(woosuk): As len(num_scheduled_tokens) can be up to 1K or more,
@@ -2755,6 +3110,8 @@ class Scheduler(SchedulerInterface):
         }
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
+            if freed_row_req_ids and req_id in freed_row_req_ids:
+                continue
             request = self.requests.get(req_id)
             output_is_stale = False
             if request is not None:
@@ -2766,6 +3123,17 @@ class Scheduler(SchedulerInterface):
                     assert request.num_stale_output_tokens >= 0
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
                 # skip failed or rescheduled requests from KV load failure
+                continue
+            if kv_allocation_error_reqs and req_id in kv_allocation_error_reqs:
+                # Finished below with its KV-allocation error.
+                continue
+            if failed_req_ids and req_id in failed_req_ids:
+                # The model could not advance this row's state: finished as an
+                # error below, without this step's tokens and stop.
+                continue
+            if row_bound_exceeded_req_ids and req_id in row_bound_exceeded_req_ids:
+                # The row overflowed the row bound; finished as an error below, without
+                # its tokens.
                 continue
             if request is None or request.is_finished():
                 # The request is already finished. This can happen if the
@@ -2832,7 +3200,10 @@ class Scheduler(SchedulerInterface):
                     )
 
             # Frees inputs held back by pending output placeholders.
-            if request.has_encoder_inputs:
+            if (
+                request.has_encoder_inputs
+                and not self._encoder_inputs_freed_at_schedule()
+            ):
                 self._free_encoder_inputs(request)
 
             stopped = False
@@ -2844,10 +3215,20 @@ class Scheduler(SchedulerInterface):
             ec_transfer_params = None
             prefill_stats = None
             watermarking = None
+            terminal = False
+            grammar_ended_stream = False
             status_before_stop = request.status
 
             # Check for stop and update request status.
-            if new_token_ids:
+            if self.input_driven:
+                # The row's tokens join nothing; only a stop in them changes the
+                # request.
+                new_token_ids, stopped = self._stop_row(request, new_token_ids)
+                if not stopped and not request.resumable:
+                    # A plain request ends with its row.
+                    request.status = RequestStatus.FINISHED_INPUT_COMPLETE
+                    stopped = True
+            elif new_token_ids:
                 has_output_placeholders = request.num_output_placeholders > 0
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
@@ -2896,6 +3277,10 @@ class Scheduler(SchedulerInterface):
                     req_id,
                 )
                 request.status = RequestStatus.FINISHED_ERROR
+                # A state stream's output still ends it.
+                grammar_ended_stream = (
+                    self.has_unrecomputable_state and request.resumable
+                )
                 request.resumable = False
                 stopped = True
 
@@ -2904,6 +3289,8 @@ class Scheduler(SchedulerInterface):
             should_emit_output = bool(
                 new_token_ids or pooler_output is not None or stopped
             )
+            # A row with no tokens reports too.
+            should_emit_output = should_emit_output or self.input_driven
             if self.aux_output_connector is not None and should_emit_output:
                 routed_experts = self.aux_output_connector.take_output(
                     request, model_runner_output.aux_output_connector_output
@@ -2940,6 +3327,10 @@ class Scheduler(SchedulerInterface):
                 finish_reason = request.get_finished_reason()
                 finished = self._handle_stopped_request(request)
                 if finished:
+                    if self.has_unrecomputable_state:
+                        # A rejected fold ends the stream with a length stop instead.
+                        finish_reason = request.get_finished_reason()
+                        terminal = request.resumable or grammar_ended_stream
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
                     aux_objects = request.aux_objects
                     if (
@@ -2958,8 +3349,14 @@ class Scheduler(SchedulerInterface):
 
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)
+                    if request.status == RequestStatus.WAITING:
+                        # Resumed with a queued input; it keeps its slot.
+                        self.resumed_streaming_sessions.add(request)
                 else:
                     stopped_preempted_reqs.add(request)
+            elif self.input_driven:
+                # The completion report of the row's input.
+                finish_reason = FinishReason.INPUT_COMPLETE
 
             if self.return_sampling_mask:
                 sampling_masks = model_runner_output.sampling_masks
@@ -3005,12 +3402,22 @@ class Scheduler(SchedulerInterface):
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
                         aux_objects=aux_objects,
+                        terminal=terminal,
                     )
                 )
             else:
                 # Invariant: EngineCore returns no partial prefill outputs.
                 assert not prompt_logprobs_tensors
                 assert prompt_token_id_logprobs is None
+
+            if (
+                self.input_driven
+                and not stopped
+                and self._settle_stream(request, outputs[request.client_index])
+            ):
+                stopped_running_reqs.add(request)
+                if not request.is_finished():
+                    continuing_reqs.append(request)
 
         # Remove stopped requests from their queues, then enqueue the ones
         # that continue, so each ends up in exactly one queue.
@@ -3026,6 +3433,15 @@ class Scheduler(SchedulerInterface):
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
+        request_errors.update(kv_allocation_error_reqs)
+        if self.input_driven:
+            # A rejected input ends its request behind the output of its last row in
+            # flight; that row's failure or overflow, recorded below, replaces the
+            # error.
+            for req_id, error in list(self.rejected_input_reqs.items()):
+                if self.requests[req_id].num_in_flight_tokens == 0:
+                    request_errors[req_id] = error
+                    del self.rejected_input_reqs[req_id]
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
@@ -3037,6 +3453,13 @@ class Scheduler(SchedulerInterface):
             # An encoder input the connector can no longer obtain. Failing is
             # retryable: re-issuing the request re-runs the encode.
             error_req_ids.update(self.ec_connector.take_unavailable_requests())
+        if failed_req_ids:
+            # finish_requests ignores an id the scheduler no longer holds.
+            self._add_failed_row_errors(failed_req_ids, request_errors)
+            error_req_ids.update(failed_req_ids)
+        if row_bound_exceeded_req_ids:
+            self._add_row_bound_errors(row_bound_exceeded_req_ids, request_errors)
+            error_req_ids.update(row_bound_exceeded_req_ids)
 
         if error_req_ids:
             error_reqs = self.finish_requests(
@@ -3051,6 +3474,7 @@ class Scheduler(SchedulerInterface):
                         events=request.take_events(),
                         trace_headers=request.trace_headers,
                         error=request_errors.get(request.request_id),
+                        terminal=self.has_unrecomputable_state and request.resumable,
                     )
                 )
 
@@ -3296,9 +3720,24 @@ class Scheduler(SchedulerInterface):
             < limit
         )
 
+    def _is_resumable_stop(self, request: Request) -> bool:
+        """Whether a state stream's stop ends only its turn: a stop-free EOS or
+        a per-turn `max_tokens` stop below the position limit, each only if
+        the model declares it. Every other stop ends the stream."""
+        if request.status == RequestStatus.FINISHED_STOPPED:
+            return request.stop_reason is None and "eos" in self.state_resumable_stops
+        return (
+            request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+            and "max_tokens" in self.state_resumable_stops
+            # check_stop ends at the position limit with the same status.
+            and request.num_tokens + request.position_offset < self.max_model_len
+        )
+
     def _handle_stopped_request(self, request: Request) -> bool:
         """Return True if finished (can be False for resumable requests)."""
         if not request.resumable:
+            return True
+        if self.has_unrecomputable_state and not self._is_resumable_stop(request):
             return True
 
         # Drop the finished turn's in-flight work and resume from the
@@ -3317,8 +3756,13 @@ class Scheduler(SchedulerInterface):
             if update is None:
                 # Streaming request finished.
                 return True
+            # Only an input-driven stream, which never resumes, queues an end.
+            assert isinstance(update, StreamingUpdate)
             if self._update_request_as_session(request, update):
                 return False
+            if self.has_unrecomputable_state:
+                request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+                return True
 
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1
@@ -3357,6 +3801,7 @@ class Scheduler(SchedulerInterface):
         scheduled: dict[str, int],
         new_requests: list[NewRequestData],
         scheduled_encoder_inputs: dict[str, list[int]],
+        cached_requests: CachedRequestData | None = None,
     ) -> dict[str, dict[int, MultiModalKwargsItem | None]]:
         # Installations (including resume/streaming) replace worker features.
         # SHM descriptors and their aliases retain their worker-side payload;
@@ -3364,13 +3809,20 @@ class Scheduler(SchedulerInterface):
         for new_request in new_requests:
             if not new_request.mm_features:
                 continue
-            self._pending_encoder_input_ids[new_request.req_id] = {
-                i
-                for i, feature in enumerate(new_request.mm_features)
-                if feature.data is not None
-                and "address" not in feature.data
-                and feature.shm_encoder_input_source is None
-            }
+            self._pending_encoder_input_ids[new_request.req_id] = (
+                self._installed_encoder_input_ids(new_request.mm_features)
+            )
+        if cached_requests is not None:
+            # A delivery rewrites the row's tokens and empties its features; the
+            # delivered ones are added below.
+            for req_id in cached_requests.new_prompt_token_ids:
+                self._pending_encoder_input_ids[req_id] = set()
+            # Features appended to running requests extend the worker features.
+            for req_id, features in cached_requests.new_mm_features.items():
+                start = len(self.requests[req_id].mm_features) - len(features)
+                self._pending_encoder_input_ids.setdefault(req_id, set()).update(
+                    start + i for i in self._installed_encoder_input_ids(features)
+                )
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
         for req_id in scheduled:
@@ -3380,6 +3832,10 @@ class Scheduler(SchedulerInterface):
                 continue
             encoding = scheduled_encoder_inputs.get(req_id, ())
 
+            if self.input_driven:
+                # A delivery replaces the row's features; promotion resets the progress
+                # this measures.
+                continue
             # schedule() advances progress before execution. Exclude in-flight
             # prefill and speculative placeholders to obtain confirmed progress.
             computed = request.num_computed_tokens - max(
@@ -3395,6 +3851,18 @@ class Scheduler(SchedulerInterface):
                     updates.setdefault(req_id, {})[input_id] = None
                     pending.remove(input_id)
         return updates
+
+    @staticmethod
+    def _installed_encoder_input_ids(
+        mm_features: Iterable[MultiModalFeatureSpec],
+    ) -> set[int]:
+        return {
+            i
+            for i, feature in enumerate(mm_features)
+            if feature.data is not None
+            and "address" not in feature.data
+            and feature.shm_encoder_input_source is None
+        }
 
     def _free_encoder_inputs(self, request: Request) -> None:
         cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(
@@ -3496,6 +3964,8 @@ class Scheduler(SchedulerInterface):
     def add_request(self, request: Request) -> None:
         self._idle_step = None
         existing = self.requests.get(request.request_id)
+        if self.input_driven and self._add_input_driven_request(request, existing):
+            return
         if existing is not None:
             update = StreamingUpdate.from_request(request)
             if existing.status != RequestStatus.WAITING_FOR_STREAMING_REQ:
@@ -3504,7 +3974,22 @@ class Scheduler(SchedulerInterface):
                 existing.streaming_queue.append(update)
             elif update is not None:
                 # Commence next input chunk.
-                self._update_request_as_session(existing, update)
+                if (
+                    not self._update_request_as_session(existing, update)
+                    and self.has_unrecomputable_state
+                ):
+                    self._end_parked_stream(
+                        existing, RequestStatus.FINISHED_LENGTH_CAPPED
+                    )
+            elif self.has_unrecomputable_state:
+                # The close ends a parked state stream, with an error if its grammar
+                # failed to compile.
+                if (error := self._grammar_compile_error(existing)) is not None:
+                    self._end_parked_stream(
+                        existing, RequestStatus.FINISHED_ERROR, error
+                    )
+                else:
+                    self._end_parked_stream(existing, RequestStatus.FINISHED_STOPPED)
             else:
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
@@ -3552,6 +4037,93 @@ class Scheduler(SchedulerInterface):
     ) -> None:
         if self.prefill_hold is not None:
             self.prefill_hold.on_dp_sync(scheduler_states, idle=all_idle)
+
+    def admit_stream(self, request: Request) -> str | None:
+        """Admit `request` as a parked state stream with an empty prompt, or
+        return the refusal reason having changed nothing."""
+        if (reason := self.stream_admission_refusal(request=request)) is not None:
+            return reason
+        request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+        request.streaming_queue = deque()
+        self._enqueue_waiting_request(request)
+        self.requests[request.request_id] = request
+        self.num_waiting_for_streaming_input += 1
+        if self.collect_stats:
+            request.record_event(EngineCoreEventType.QUEUED)
+        return None
+
+    def stream_admission_refusal(
+        self, *, request: Request | EngineCoreRequest | None = None
+    ) -> str | None:
+        """Why a new state stream cannot be admitted now, or None.
+
+        Args:
+            request: The stream to admit. Under the priority policy only the
+                waiting single requests whose priority is at most its own
+                count against it; without it, every waiting request counts.
+
+        """
+        # The row holders and the single requests that wait for a row ahead of the
+        # stream.
+        if self._pause_state != PauseState.UNPAUSED:
+            return "engine_paused"
+        if request is None or self.policy != SchedulingPolicy.PRIORITY:
+            # Each request in `running` or in one waiting queue.
+            num_counted = sum(self.get_request_counts())
+        else:
+            # A state model's single requests wait only in `waiting`.
+            assert isinstance(self.waiting, PriorityRequestQueue)
+            num_counted = (
+                len(self.running)
+                + self.num_waiting_for_streaming_input
+                + len(self.resumed_streaming_sessions)
+                + sum(
+                    not waiting.resumable and waiting.priority <= request.priority
+                    for waiting in self.waiting.iter_unordered()
+                )
+            )
+        if num_counted >= self.max_num_active_reqs:
+            return "active_limit"
+        return None
+
+    def changes_structured_outputs(self, request: Request) -> bool:
+        """Whether `request`, a continuation of a held stream, carries other
+        structured outputs than the stream opened with."""
+        held = self.requests[request.request_id]
+        assert held.sampling_params is not None and request.sampling_params is not None
+        return not same_structured_outputs(
+            request.sampling_params.structured_outputs,
+            held.sampling_params.structured_outputs,
+        )
+
+    def holds_stream(self, request_id: str) -> bool:
+        """Whether `request_id` names a held state stream, not a single request."""
+        request = self.requests.get(request_id)
+        return request is not None and request.resumable
+
+    def open_stream(self, request: Request) -> str | None:
+        """Admit `request`, a state stream opened by an input instead of
+        `admit_stream`, with that input as its first, or return the refusal
+        reason having changed nothing."""
+        if (reason := self.stream_admission_refusal(request=request)) is not None:
+            return reason
+        self.add_request(request)
+        if request.is_finished():
+            # An input-driven opener that its own input ended; its terminal
+            # output waits in ended_state_streams.
+            return None
+        # The reservation starts now, as it would on a first input after
+        # admit_stream, so a second opener sees it.
+        self.resumed_streaming_sessions.add(request)
+        return None
+
+    def held_state_requests(self) -> Iterable[str]:
+        """Ids of the state requests held."""
+        return self.requests.keys()
+
+    def held_state_streams(self) -> Iterable[str]:
+        """Ids of the state streams held: admitted, running or parked."""
+        return (r.request_id for r in self.requests.values() if r.resumable)
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
@@ -3631,6 +4203,7 @@ class Scheduler(SchedulerInterface):
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)
+        self.resumed_streaming_sessions.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
@@ -3644,9 +4217,13 @@ class Scheduler(SchedulerInterface):
             ec_delay_free, ec_xfer_params = self.ec_connector.request_finished(request)
             connector_delay_free_blocks |= ec_delay_free
 
-        self.encoder_cache_manager.free(request)
+        if not self._encoder_inputs_freed_at_schedule():
+            self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
+        self.deferred_inputs.pop(request, None)
         request_id = request.request_id
+        self.kv_allocation_error_reqs.pop(request_id, None)
+        self.rejected_input_reqs.pop(request_id, None)
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
@@ -3662,8 +4239,29 @@ class Scheduler(SchedulerInterface):
     def _free_blocks(self, request: Request):
         assert request.is_finished()
         self._free_request_blocks(request)
+        if self.has_unrecomputable_state and request.num_in_flight_tokens > 0:
+            req_id = request.request_id
+            self.freed_in_flight_tokens[req_id] = (
+                self.freed_in_flight_tokens.get(req_id, 0)
+                + request.num_in_flight_tokens
+            )
         del self.requests[request.request_id]
         self._kv_transfer_req_ids.discard(request.request_id)
+
+    def _take_freed_rows(self, num_scheduled_tokens: dict[str, int]) -> set[str]:
+        """Return the ids whose row in this step ran for a freed request, and
+        count those rows off `freed_in_flight_tokens`."""
+        freed_row_req_ids: set[str] = set()
+        for req_id, num_tokens in list(self.freed_in_flight_tokens.items()):
+            num_scheduled = num_scheduled_tokens.get(req_id)
+            if num_scheduled is None:
+                continue
+            freed_row_req_ids.add(req_id)
+            if num_tokens > num_scheduled:
+                self.freed_in_flight_tokens[req_id] = num_tokens - num_scheduled
+            else:
+                del self.freed_in_flight_tokens[req_id]
+        return freed_row_req_ids
 
     @property
     def pause_state(self) -> PauseState:
@@ -3748,11 +4346,18 @@ class Scheduler(SchedulerInterface):
         if self._pause_state == PauseState.PAUSED_ALL:
             return 0
         num_running, num_waiting = self.get_request_counts()
+        num_awaiting = self.num_waiting_for_streaming_input
         if self._pause_state == PauseState.PAUSED_NEW:
             # Requests holding KV blocks still drain; queued ones stay queued.
             num_waiting = len(self.kv_holding_waiting)
-        num_waiting -= self.num_waiting_for_streaming_input
-        return num_waiting + num_running
+            if self.has_unrecomputable_state:
+                # An admitted stream without input holds no KV blocks, so this
+                # queue does not hold it.
+                num_awaiting = sum(
+                    r.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+                    for r in self.kv_holding_waiting
+                )
+        return num_waiting - num_awaiting + num_running
 
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:
@@ -3815,6 +4420,14 @@ class Scheduler(SchedulerInterface):
         Otherwise, this method will only reset the KV prefix cache when there
         is no running requests taking KV cache.
         """
+        if (
+            self.has_unrecomputable_state
+            and reset_running_requests
+            and (held := ", ".join(self.held_state_requests()))
+        ):
+            raise RuntimeError(
+                f"Cannot reset running requests while state requests are held: {held}"
+            )
         if reset_running_requests:
             # For logging.
             timestamp = time.monotonic()
@@ -4203,11 +4816,8 @@ class Scheduler(SchedulerInterface):
             struct_output_req = request.structured_output_request
             if not struct_output_req or struct_output_req.grammar is None:
                 return False
-            if isinstance(struct_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs[request.request_id] = RequestError(
-                    code="validation_error",
-                    message=f"Invalid structured outputs: {struct_output_req.grammar}",
-                )
+            if (error := self._grammar_compile_error(request)) is not None:
+                self.grammar_compile_error_reqs[request.request_id] = error
                 return False
             # Grammar is ready, promote to waiting state.
             request.status = RequestStatus.WAITING

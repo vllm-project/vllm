@@ -403,6 +403,11 @@ class Worker(WorkerBase):
         if loader := _bound_model_loader(self.model_runner):
             loader.on_wake_up(tags)
 
+    def recapture_model_state_graphs(self) -> None:
+        """Recapture the model state's graphs once memory is resident again."""
+        with self._get_cudagraph_capture_context():
+            self.model_runner.recapture_model_state_graphs()
+
     def discard(self, tags: tuple[str, ...]) -> None:
         if has_kv_transfer_group() and "kv_cache" in tags:
             get_kv_transfer_group().unregister_kv_caches()
@@ -503,6 +508,11 @@ class Worker(WorkerBase):
             )
         if self.vllm_config.attention_config.hisparse_config is not None:
             raise ValueError("kv_cache_host_pinned is not supported with HiSparse.")
+
+    def _prepare_execution_memory(self) -> None:
+        # In the runtime pool, so that sleep mode releases it.
+        with self._maybe_get_memory_pool_context(tag="runtime"):
+            self.model_runner.prepare_execution_memory()
 
     @contextmanager
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
@@ -837,6 +847,7 @@ class Worker(WorkerBase):
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
             with set_current_vllm_config(self.vllm_config):
+                self._prepare_execution_memory()
                 self.model_runner.profile_run(
                     randomize_inputs=self.randomize_dummy_inputs
                 )
@@ -868,6 +879,13 @@ class Worker(WorkerBase):
                 self.init_snapshot,
                 weights_memory=int(self.model_runner.model_memory_usage),
             ) as profile_result,
+            set_current_vllm_config(self.vllm_config),
+        ):
+            # Memory the model keeps for its steps is measured here, before
+            # the split limit: under the limit a cached block at or above it
+            # is not reused for a smaller request, so each mid-size buffer
+            # would keep a segment of its own.
+            self._prepare_execution_memory()
             # Workspaces (e.g. the MoE workspace) grow in steps during this pass,
             # freeing each smaller buffer. Without a split limit, a later small
             # allocation can be carved out of a freed multi-GiB block and pin the
@@ -875,11 +893,11 @@ class Worker(WorkerBase):
             # counted as consumed and taken from the KV cache. Blocks above the
             # limit are never split, so they stay releasable. Exits before
             # memory_profiling measures, restoring the original limit.
-            self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
-            set_current_vllm_config(self.vllm_config),
-        ):
-            self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
-            self._reserve_dbo_workspaces()
+            with self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB):
+                self.model_runner.profile_run(
+                    randomize_inputs=self.randomize_dummy_inputs
+                )
+                self._reserve_dbo_workspaces()
 
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
@@ -1173,13 +1191,11 @@ class Worker(WorkerBase):
             return self._compile_or_warm_up_model()
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
-        if self.cache_config.enable_extensible_kv_cache:
-            # Track the transient peak of the warmup steps themselves; they
-            # reach shapes (spec-decode drafts, encoder batches) profiling
-            # does not, and `measure_kv_cache_blocks` keeps that peak free.
-            # One-off autotuning is excluded by kernel_warmup, and a compile
-            # by the tracker.
-            peak_tracker_token = active_peak_tracker.set(PeakTracker(self.device))
+        # A model may decline the steps that run requests through its state.
+        synthetic_warmup = (
+            not self.model_config.has_persistent_state
+            or self.model_config.persistent_state_accepts_synthetic_warmup
+        )
         warmup_sizes: list[int] = []
 
         if (
@@ -1208,50 +1224,63 @@ class Worker(WorkerBase):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
-        # We skip EPLB here since we don't want to record dummy metrics
-        for size in sorted(warmup_sizes, reverse=True):
-            logger.info("Compile and warming up model for size %d", size)
-            self.model_runner._dummy_run(
-                size,
-                skip_eplb=True,
-                remove_lora=False,
-                randomize_inputs=self.randomize_dummy_inputs,
-            )
-        self.model_runner.maybe_remove_all_loras(self.model_runner.lora_config)
+        peak_tracker_token = None
+        if synthetic_warmup and self.cache_config.enable_extensible_kv_cache:
+            # Track the transient peak of the warmup steps themselves; they
+            # reach shapes (spec-decode drafts, encoder batches) profiling
+            # does not, and `measure_kv_cache_blocks` keeps that peak free.
+            # One-off autotuning is excluded by kernel_warmup, and a compile
+            # by the tracker.
+            peak_tracker_token = active_peak_tracker.set(PeakTracker(self.device))
+        try:
+            # We skip EPLB here since we don't want to record dummy metrics
+            for size in sorted(warmup_sizes, reverse=True):
+                logger.info("Compile and warming up model for size %d", size)
+                self.model_runner._dummy_run(
+                    size,
+                    skip_eplb=True,
+                    remove_lora=False,
+                    randomize_inputs=self.randomize_dummy_inputs,
+                )
+            self.model_runner.maybe_remove_all_loras(self.model_runner.lora_config)
 
-        # Warmup and tune the kernels used during model execution before
-        # cuda graph capture.
-        kernel_warmup(self)
+            # Warmup and tune the kernels used during model execution before
+            # cuda graph capture.
+            kernel_warmup(self)
 
-        # An extensible KV cache is sized from the peak of these full-batch
-        # steps, so they also run when JIT warmup is off (enforce_eager).
-        if (
-            self.vllm_config.kernel_config.enable_jit_warmup
-            or self.cache_config.enable_extensible_kv_cache
-        ):
-            # A workspace resize after capture frees what the graphs point at.
-            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
-        if self.cache_config.enable_extensible_kv_cache:
-            kv_cache = self.model_runner.extensible_kv_cache
-            assert kv_cache is not None
-            # The blocks warmup_kernels committed hold garbage and can take
-            # nearly all the memory warmup may commit: release them, so the
-            # sizing steps and capture run beside only the null block.
-            kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
-            # Blocks committed for the steps' prompts would take the memory they
-            # measure, so their KV goes to the null block.
-            with preserve_serving_state(self.model_runner):
-                run_kv_cache_sizing_warmup(
+            # An extensible KV cache is sized from the peak of these full-batch
+            # steps, so they also run when JIT warmup is off (enforce_eager).
+            if synthetic_warmup and (
+                self.vllm_config.kernel_config.enable_jit_warmup
+                or self.cache_config.enable_extensible_kv_cache
+            ):
+                # A workspace resize after capture frees what the graphs point at.
+                warmup_kernels(
                     self.model_runner, self.execute_model, self.sample_tokens
                 )
-            # Measure before capture, whose persistent allocations would
-            # hide part of the peak from a later peak - current.
-            kv_cache.record_transient_peak()
-            active_peak_tracker.reset(peak_tracker_token)
-            # Sliding-window attention loads the null block under mask, where a
-            # NaN would still propagate: remap it to drop the steps' KV.
-            kv_cache.release_physical()
-            kv_cache.recommit()
+            if synthetic_warmup and self.cache_config.enable_extensible_kv_cache:
+                kv_cache = self.model_runner.extensible_kv_cache
+                assert kv_cache is not None
+                # The blocks warmup_kernels committed hold garbage and can take
+                # nearly all the memory warmup may commit: release them, so the
+                # sizing steps and capture run beside only the null block.
+                kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+                # Blocks committed for the steps' prompts would take the memory
+                # they measure, so their KV goes to the null block.
+                with preserve_serving_state(self.model_runner):
+                    run_kv_cache_sizing_warmup(
+                        self.model_runner, self.execute_model, self.sample_tokens
+                    )
+                # Measure before capture, whose persistent allocations would
+                # hide part of the peak from a later peak - current.
+                kv_cache.record_transient_peak()
+                # Sliding-window attention loads the null block under mask, where
+                # a NaN would still propagate: remap it to drop the steps' KV.
+                kv_cache.release_physical()
+                kv_cache.recommit()
+        finally:
+            if peak_tracker_token is not None:
+                active_peak_tracker.reset(peak_tracker_token)
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
@@ -1355,6 +1384,11 @@ class Worker(WorkerBase):
                 assert sample_hidden_states is not None
                 self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
             del sample_hidden_states
+
+        # Every stage that runs the model is done; the model state may draw
+        # from the global random state, which is reset next.
+        with torch.inference_mode():
+            self.model_runner.model_state.post_warmup()
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

@@ -35,7 +35,8 @@ pub enum StopReason {
     Text(String),
 }
 
-/// Reason a request finished: stop, length, abort, error, or repetition.
+/// Reason a request finished: stop, length, abort, error, repetition, or
+/// input complete.
 ///
 /// This mirrors the Python enum and uses integer encoding for compact wire
 /// representation.
@@ -55,6 +56,10 @@ pub enum EngineCoreFinishReason {
     Error = 3,
     /// A repetitive token pattern was detected.
     Repetition = 4,
+    /// An input of an input-driven persistent-state request was applied: a
+    /// stream's completion report, or a plain request's finish. It has no
+    /// public string of its own and shows as `"stop"`.
+    InputComplete = 5,
 }
 
 /// Event types emitted by engine-core for one request.
@@ -647,6 +652,26 @@ mod tests {
                 new_token_ids: vec![42],
                 ..Default::default()
             }]
+        );
+    }
+
+    /// An input-driven model's completion report finishes with the value 5.
+    #[test]
+    fn engine_core_outputs_decode_input_complete_finish_reason() {
+        let output = OpaqueValue::Array(vec![
+            "req-1".into(),
+            OpaqueValue::Array(vec![42.into()]),
+            OpaqueValue::Nil,
+            OpaqueValue::Nil,
+            5.into(),
+        ]);
+        let frames = [Bytes::from(encode_msgpack(&(0, vec![output])).unwrap())];
+
+        let decoded = EngineCoreOutputs::from_frames(&frames).unwrap();
+
+        assert_eq!(
+            decoded.as_request_batch().unwrap().outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::InputComplete)
         );
     }
 

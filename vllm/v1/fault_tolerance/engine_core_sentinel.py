@@ -175,6 +175,8 @@ class EngineCoreSentinel:
         else:
             aborted = scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
             engine._send_abort_outputs(aborted)
+        # Recovery discards the rows in flight of freed state requests too.
+        scheduler.freed_in_flight_tokens.clear()
 
         with self._status_lock:
             if self.status_type == EngineStatusType.DEAD or getattr(

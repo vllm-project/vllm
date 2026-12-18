@@ -36,6 +36,7 @@ from vllm.compilation.breakable_cudagraph import (
 )
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cudagraph_pool import capture_pool
 from vllm.compilation.wrapper import (
     compile_model_with_stock_torch,
     remove_bytecode_hooks,
@@ -50,6 +51,7 @@ from vllm.distributed.aux_output_connector.worker import (
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
+    graph_capture,
     single_pp_stage,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -212,8 +214,10 @@ from vllm.v1.worker.gpu.ubatch_utils import (
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
+    StatePageInitializer,
     clear_layer_kv_caches,
     copy_kv_cache_blocks_inplace,
+    get_state_group_layouts,
     get_uniform_decode_token_count,
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
@@ -222,6 +226,8 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    _execution_memory_prepared: bool = False
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -250,6 +256,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Lazily initialized in _init_kv_zero_meta() when the KV cache needs
         # zeroing (e.g. hybrid models with fp8 KV cache).
         self.kv_block_zeroer: KVBlockZeroer | None = None
+        # Set with the zeroer for a model with non-recomputable state.
+        self.state_page_initializer: StatePageInitializer | None = None
+        self.persistent_state = self.model_config.has_persistent_state
 
         self.vocab_size = self.model_config.get_vocab_size()
         masked = self.model_config.masked_token_ids
@@ -326,6 +335,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             device=self.device,
             num_prefill_lookahead=num_prefill_lookahead,
             use_dense_all_token_ids=use_dense_all_token_ids,
+            tracks_position_offset=(
+                self.persistent_state
+                and self.model_config.persistent_state_reads_positions
+            ),
         )
 
         # Speculative decoding.
@@ -934,6 +947,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
+        self.model_state._state_group_layouts = get_state_group_layouts(
+            self.kv_cache_config, self.compilation_config.static_forward_context
+        )
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
 
         if is_profiling:
@@ -963,6 +979,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
+        )
+        self.state_page_initializer = StatePageInitializer.from_kv_cache_config(
+            self.device,
+            self.kv_cache_config,
+            self.compilation_config.static_forward_context,
         )
 
     @torch.inference_mode()
@@ -1176,7 +1197,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
     @torch.inference_mode()
+    def prepare_execution_memory(self) -> None:
+        """Let the model state allocate its long-lived working memory, once,
+        before the profiling forward pass and before any KV cache exists."""
+        if self._execution_memory_prepared:
+            return
+        self._execution_memory_prepared = True
+        self.model_state.prepare_execution_memory()
+
+    @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
+        self.prepare_execution_memory()
         if self.vllm_config.aux_output_config.enabled:
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
@@ -1240,12 +1271,44 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def needs_cudagraph_capture(self) -> bool:
         """Whether capture_model() has any CUDA graphs left to capture."""
         return (
-            self.model_state.supports_mm_inputs
-            and self.model_state.encoder_runner.has_cudagraph()
-        ) or (
-            self.cudagraph_manager is not None
-            and self.cudagraph_manager.needs_capture()
+            (
+                self.model_state.supports_mm_inputs
+                and self.model_state.encoder_runner.has_cudagraph()
+            )
+            or (
+                self.cudagraph_manager is not None
+                and self.cudagraph_manager.needs_capture()
+            )
+            or self.model_state_needs_cudagraph_capture()
         )
+
+    def model_state_needs_cudagraph_capture(self) -> bool:
+        """Whether capture_model() captures the model state's own CUDA graphs,
+        whatever `cudagraph_mode` is. The model state is not asked in eager
+        mode."""
+        return (
+            not self.model_config.enforce_eager
+            and self.model_state.needs_cudagraph_capture()
+        )
+
+    @torch.inference_mode()
+    def recapture_model_state_graphs(self) -> None:
+        """Recapture the model state's graphs after a wake."""
+        if not self.model_state_needs_cudagraph_capture():
+            return
+        self.model_state.clear_cudagraphs()
+        self._capture_model_state_cudagraphs(profile_only=False)
+
+    def _capture_model_state_cudagraphs(self, profile_only: bool) -> None:
+        with (
+            graph_capture(self.device) as context,
+            capture_pool(
+                current_platform.get_global_graph_pool(), self.vllm_config
+            ) as pool,
+        ):
+            self.model_state.capture_cudagraphs(
+                graph_pool=pool, stream=context.stream, profile_only=profile_only
+            )
 
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
@@ -1255,7 +1318,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.model_state.encoder_runner.has_cudagraph()
         )
         capture_decoder = self.cudagraph_manager.needs_capture()
-        if not capture_encoder and not capture_decoder:
+        capture_model_state = self.model_state_needs_cudagraph_capture()
+        if not capture_encoder and not capture_decoder and not capture_model_state:
             logger.warning(
                 "Skipping encoder and decoder CUDA graph capture. To enable "
                 "encoder capture, ensure `cudagraph_mm_encoder` is enabled; "
@@ -1310,6 +1374,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         torch.accelerator.empty_cache()
                     self.kv_connector.reset_capture_state()
 
+                if capture_model_state:
+                    self._capture_model_state_cudagraphs(profile_only)
+
             # Warmup activations stay cached on the capture streams, which
             # nothing allocates from after capture; release them.
             torch.accelerator.empty_cache()
@@ -1345,6 +1412,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.adaptive_verification.set_initial_cost_curves(timings)
 
     def _remove_request(self, req_id: str) -> bool:
+        # A state model's model state sees one remove for each add: a request
+        # the runner does not hold, new or already removed, gets no call.
+        if self.persistent_state and req_id not in self.req_states.req_id_to_index:
+            return False
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
@@ -1409,6 +1480,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 all_token_ids=new_req_data.prefill_token_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
+                position_offset=new_req_data.position_offset,
             )
             req_index = self.req_states.req_id_to_index[req_id]
             if self.adaptive_verification is not None:
@@ -1447,12 +1519,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     req_id, req_index, new_req_data.sampling_params
                 )
 
-        if scheduler_output.scheduled_new_reqs:
-            self.req_states.apply_staged_writes()
-            self.model_state.apply_staged_writes()
-            if self.sampler is not None:
-                self.sampler.apply_staged_writes()
-
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         # Add new blocks and update num_computed_tokens for the existing requests.
         reqs = scheduler_output.scheduled_cached_reqs
@@ -1467,6 +1533,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     req_index, req_new_block_ids, overwrite=False
                 )
 
+        # An input delivered to the kept row of an input-driven stream replaces the
+        # row's tokens with the compacted layout, whose first token the row has
+        # computed, and empties the row's features, to which the input's are appended
+        # below. The model-state, block-table and sampler rows stay as they are.
+        for req_id, layout in reqs.new_prompt_token_ids.items():
+            self.req_states.replace_prompt(
+                req_id,
+                layout,
+                num_computed_tokens=1,
+                position_offset=reqs.new_position_offsets.get(req_id, 0),
+            )
+            if self.encoder_cache is not None:
+                self.encoder_cache.mm_features[req_id].clear()
+        if self.encoder_cache is not None:
+            for req_id, new_mm_features in reqs.new_mm_features.items():
+                self.encoder_cache.mm_features[req_id].extend(new_mm_features)
+
         # Update CPU num_computed_prefill_tokens.
         np.minimum(
             self.req_states.num_computed_tokens_np,
@@ -1474,11 +1557,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             out=self.req_states.num_computed_prefill_tokens,
         )
 
+        # One flush of the request state per step, after both new requests and
+        # deliveries are staged. The model state and the sampler stage writes for new
+        # requests only, and the sampler reads the flushed request state back on the
+        # device.
+        if scheduler_output.scheduled_new_reqs or reqs.new_prompt_token_ids:
+            self.req_states.apply_staged_writes()
+        if scheduler_output.scheduled_new_reqs:
+            self.model_state.apply_staged_writes()
+            if self.sampler is not None:
+                self.sampler.apply_staged_writes()
+
         # Zero GPU memory for freshly allocated cache blocks to prevent
         # stale NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
             assert self.kv_block_zeroer is not None
             self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
+        if scheduler_output.new_state_block_ids:
+            assert self.state_page_initializer is not None
+            self.state_page_initializer.initialize(scheduler_output.new_state_block_ids)
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
@@ -1682,12 +1779,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         # Prepare positions and seq_lens.
+        position_offset = self.req_states.position_offset
         prepare_pos_seq_lens(
             idx_mapping,
             query_start_loc,
             self.req_states.num_computed_tokens.gpu,
             self.input_buffers.positions,
             self.input_buffers.seq_lens,
+            position_offset=None if position_offset is None else position_offset.gpu,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
 
@@ -1910,6 +2009,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert sampler_output is not None
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
+    @functools.cached_property
+    def _is_input_driven(self) -> bool:
+        # The stream mode of every state request.
+        return (
+            self.persistent_state
+            and self.model_config.persistent_state_stream_mode == "input_driven"
+        )
+
     def postprocess_sampled(
         self,
         idx_mapping: torch.Tensor,  # May include -1 for masked entries
@@ -1921,11 +2028,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_tokens: torch.Tensor | None = None,
     ) -> None:
         # Update the number of computed tokens.
-        output_bin_counts = None
-        if self.is_last_pp_rank:
-            assert self.sampler is not None
-            output_bin_counts = self.sampler.penalties_state.output_bin_counts
-        if not self.model_state.post_update_done(sampled_tokens):
+        if self._is_input_driven:
+            # A row's tokens are never its input, so the row stores none of them and
+            # advances by its input alone.
+            assert query_start_loc is not None
+            post_update_num_computed_tokens(
+                idx_mapping, self.req_states.num_computed_tokens.gpu, query_start_loc
+            )
+        elif not self.model_state.post_update_done(sampled_tokens):
+            output_bin_counts = None
+            if self.is_last_pp_rank:
+                assert self.sampler is not None
+                output_bin_counts = self.sampler.penalties_state.output_bin_counts
             post_update(
                 idx_mapping,
                 self.req_states.num_computed_tokens.gpu,
@@ -2455,6 +2569,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        input_driven = self._is_input_driven
+        row_bound_exceeded = None
+        if input_driven:
+            # A count outside the row is invalid. Zero it on the device before anything
+            # reads it, the output copy included.
+            row_bound = self.model_config.persistent_state_max_row_output_tokens
+            row_bound_exceeded = (num_sampled < 0) | (num_sampled > row_bound)
+            num_sampled.masked_fill_(row_bound_exceeded, 0)
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2512,6 +2634,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            row_bound_exceeded=row_bound_exceeded,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
@@ -2550,6 +2673,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_rejected,
             input_batch.query_start_loc,
         )
+        if self.persistent_state and (
+            failed_req_ids := self.model_state.take_failed_requests()
+        ):
+            model_runner_output.failed_req_ids = failed_req_ids
+        if input_driven:
+            # postprocess_state may write the flags.
+            async_output.copy_row_statuses()
 
         if self.speculator is not None:
             assert self.sampler is not None
@@ -2701,6 +2831,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
         torch.accelerator.synchronize()
+        try:
+            if hasattr(self, "model_state"):
+                self.model_state.shutdown()
+        except Exception:
+            logger.exception("The model state's shutdown hook failed")
+        finally:
+            # Also when the hook is interrupted.
+            self._release_gpu_tensors()
+
+    def _release_gpu_tensors(self) -> None:
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:
             # https://github.com/ROCm/rocm-systems/issues/13018
@@ -2712,6 +2852,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.cudagraph_manager = None
         self.fast_prefill = None
         self.pooling_runner = None
+        self.state_page_initializer = None
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()
         if hasattr(self, "kv_caches_by_layer"):

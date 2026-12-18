@@ -17,7 +17,7 @@ from collections.abc import Callable, Set
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import torch.nn as nn
 import transformers
@@ -57,6 +57,7 @@ from .interfaces import (
     supports_multimodal,
     supports_multimodal_encoder_tp_data,
     supports_multimodal_raw_input_only,
+    supports_persistent_state,
     supports_pp,
     supports_replayssm,
     supports_transcription,
@@ -1042,6 +1043,14 @@ class _ModelInfo:
     has_inner_state: bool
     is_attention_free: bool
     is_hybrid: bool
+    has_persistent_state: bool
+    persistent_state_reads_positions: bool
+    persistent_state_accepts_synthetic_warmup: bool
+    # A tuple, so the JSON cache round-trips it; sorted, so it is deterministic.
+    persistent_state_resumable_stops: tuple[str, ...]
+    persistent_state_chunked_prefill: bool
+    persistent_state_stream_mode: Literal["turn", "input_driven"]
+    persistent_state_max_row_output_tokens: int | None
     has_noops: bool
     supports_replayssm: bool
     supports_transcription: bool
@@ -1054,6 +1063,7 @@ class _ModelInfo:
 
     @staticmethod
     def from_model_cls(model: type[nn.Module]) -> "_ModelInfo":
+        stream_mode = _stream_mode(model)
         return _ModelInfo(
             architecture=model.__name__,
             is_text_generation_model=is_text_generation_model(model),
@@ -1079,6 +1089,24 @@ class _ModelInfo:
             has_inner_state=has_inner_state(model),
             is_attention_free=is_attention_free(model),
             is_hybrid=is_hybrid(model),
+            has_persistent_state=supports_persistent_state(model),
+            persistent_state_reads_positions=getattr(
+                model, "persistent_state_reads_positions", True
+            ),
+            persistent_state_accepts_synthetic_warmup=getattr(
+                model, "persistent_state_accepts_synthetic_warmup", True
+            ),
+            # No stop of an input-driven stream is resumable.
+            persistent_state_resumable_stops=(
+                () if stream_mode == "input_driven" else _resumable_stops(model)
+            ),
+            persistent_state_chunked_prefill=getattr(
+                model, "persistent_state_chunked_prefill", False
+            ),
+            persistent_state_stream_mode=stream_mode,
+            persistent_state_max_row_output_tokens=getattr(
+                model, "persistent_state_max_row_output_tokens", None
+            ),
             supports_replayssm=supports_replayssm(model),
             supports_transcription=supports_transcription(model),
             supports_transcription_only=(
@@ -1098,6 +1126,51 @@ class _ModelInfo:
                 else None
             ),
         )
+
+
+def _resumable_stops(model: type[nn.Module]) -> tuple[str, ...]:
+    stops = frozenset(getattr(model, "persistent_state_resumable_stops", {"eos"}))
+    if unknown := stops - {"eos", "max_tokens"}:
+        raise ValueError(
+            f"{model.__name__}.persistent_state_resumable_stops may name only "
+            f"'eos' and 'max_tokens', not {sorted(unknown)}"
+        )
+    return tuple(sorted(stops))
+
+
+def _stream_mode(model: type[nn.Module]) -> Literal["turn", "input_driven"]:
+    """The model's persistent-state stream mode, refusing an input-driven
+    model that core cannot serve."""
+    name = model.__name__
+    mode: Any = getattr(model, "persistent_state_stream_mode", "turn")
+    if mode not in ("turn", "input_driven"):
+        raise ValueError(
+            f"{name}.persistent_state_stream_mode may be only 'turn' or "
+            f"'input_driven', not {mode!r}"
+        )
+    if mode == "turn":
+        return mode
+    if getattr(model, "persistent_state_chunked_prefill", False):
+        raise ValueError(
+            "persistent_state_chunked_prefill is not supported for this model: "
+            f"{name} declares persistent_state_stream_mode='input_driven'"
+        )
+    if getattr(model, "supports_explicit_language_detection", False):
+        # The caller names the language, or the model identifies it inside
+        # the stream.
+        raise ValueError(
+            "supports_explicit_language_detection is not supported for this "
+            f"model: {name} declares persistent_state_stream_mode='input_driven'"
+        )
+    bound = getattr(model, "persistent_state_max_row_output_tokens", None)
+    if not isinstance(bound, int) or isinstance(bound, bool) or bound < 1:
+        raise ValueError(
+            f"persistent_state_max_row_output_tokens={bound!r} is not supported "
+            f"for this model: {name} declares "
+            "persistent_state_stream_mode='input_driven', which needs a row "
+            "bound of at least 1"
+        )
+    return mode
 
 
 class _BaseRegisteredModel(ABC):

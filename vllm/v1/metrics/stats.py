@@ -543,14 +543,28 @@ class IterationStats:
         req_stats: RequestStateStats,
         lora_states: "LoRARequestStates",
         lora_name: str | None,
+        input_driven: bool = False,
     ):
         num_new_generation_tokens = len(output.new_token_ids)
+        is_first_token, records_latency = is_prefilling, True
+        if input_driven:
+            # Avoid circular dependency
+            from vllm.v1.engine import FinishReason
+
+            # One latency sample per row, with or without tokens, and none for an output
+            # without a row. At the first row, `arrival_time` is still the first
+            # input's.
+            is_first_token = req_stats.first_token_ts == 0.0
+            records_latency = (
+                num_new_generation_tokens > 0
+                or output.finish_reason == FinishReason.INPUT_COMPLETE
+            )
 
         self.num_generation_tokens += num_new_generation_tokens
-        if is_prefilling:
-            if output.prefill_stats is not None:
-                self.prompt_token_stats.update_from_output(output.prefill_stats)
+        if is_prefilling and output.prefill_stats is not None:
+            self.prompt_token_stats.update_from_output(output.prefill_stats)
 
+        if is_first_token and records_latency:
             first_token_latency = self._time_since(req_stats.arrival_time)
             self.time_to_first_tokens_iter.append(first_token_latency)
             req_stats.first_token_latency = first_token_latency
@@ -582,7 +596,9 @@ class IterationStats:
             )
 
         # Process the batch-level "new tokens" engine core event
-        if is_prefilling:
+        if not records_latency:
+            return
+        if is_first_token:
             req_stats.first_token_ts = engine_core_timestamp
         else:
             itl = engine_core_timestamp - req_stats.last_token_ts

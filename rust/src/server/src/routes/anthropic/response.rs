@@ -118,10 +118,12 @@ pub(super) fn stop_delta(
         {
             (Some(MessagesStopReason::StopSequence), Some(text.clone()))
         }
-        FinishReason::Stop(_) if blocks.has_tool_calls() => {
+        FinishReason::Stop(_) | FinishReason::InputComplete if blocks.has_tool_calls() => {
             (Some(MessagesStopReason::ToolUse), None)
         }
-        FinishReason::Stop(_) => (Some(MessagesStopReason::EndTurn), None),
+        FinishReason::Stop(_) | FinishReason::InputComplete => {
+            (Some(MessagesStopReason::EndTurn), None)
+        }
         FinishReason::Abort | FinishReason::Repetition(_) => (None, None),
     };
     Ok(StopDelta {

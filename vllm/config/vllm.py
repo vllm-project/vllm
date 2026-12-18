@@ -1857,6 +1857,7 @@ class VllmConfig:
         if self.performance_mode != "balanced":
             logger.info_once("Performance mode set to '%s'.", self.performance_mode)
 
+        self._verify_persistent_state_config()
         # Model hooks derive values from max_model_len, so apply the draft's
         # limit first.
         self._limit_max_model_len_to_draft()
@@ -3593,6 +3594,64 @@ class VllmConfig:
 
         mm_config.validate_mm_processor_device(self.ec_transfer_config)
 
+    def _verify_persistent_state_config(self) -> None:
+        # The options that would recompute, share or move a page of state the model's
+        # tokens cannot rebuild, and chunked prefill unless the model declares it.
+        model_config = self.model_config
+        if model_config is None or not model_config.has_persistent_state:
+            return
+        parallel, kv, ec = (
+            self.parallel_config,
+            self.kv_transfer_config,
+            self.ec_transfer_config,
+        )
+        no_warmup = not model_config.persistent_state_accepts_synthetic_warmup
+        input_driven = model_config.persistent_state_stream_mode == "input_driven"
+        unsupported = (
+            ("enable_prefix_caching", self.cache_config.enable_prefix_caching),
+            (
+                "enable_chunked_prefill",
+                self.scheduler_config.enable_chunked_prefill
+                and not model_config.persistent_state_chunked_prefill,
+            ),
+            ("kv_transfer_config", kv is not None and kv.kv_connector is not None),
+            ("ec_transfer_config", ec is not None and ec.ec_connector is not None),
+            ("speculative_config", self.speculative_config is not None),
+            ("pipeline_parallel_size above 1", parallel.pipeline_parallel_size > 1),
+            ("data_parallel_size above 1", parallel.data_parallel_size > 1),
+            ("tensor_parallel_size above 1", parallel.tensor_parallel_size > 1),
+            ("multi-dimensional rotary positions (M-RoPE)", model_config.uses_mrope),
+            (
+                'request_failure_policy="recompute"',
+                parallel.enable_fault_tolerance
+                and parallel.fault_tolerance_config.request_failure_policy
+                == "recompute",
+            ),
+            ("enable_fault_tolerance", no_warmup and parallel.enable_fault_tolerance),
+            ("enable_elastic_ep", no_warmup and parallel.enable_elastic_ep),
+            # An input-driven model's encoder cache keeps no entry that no
+            # request references; a custom manager would.
+            (
+                "ec_manager_config.encoder_cache_manager_cls",
+                input_driven
+                and self.ec_manager_config.encoder_cache_manager_cls is not None,
+            ),
+            # The watermark can refuse a guaranteed allocation.
+            (
+                "--watermark (SchedulerConfig.watermark)",
+                self.scheduler_config.watermark > 0,
+            ),
+        )
+        for option, requested in unsupported:
+            if requested:
+                raise ValueError(f"{option} is not supported for this model")
+        if input_driven and self.scheduler_config.prefill_schedule_interval > 1:
+            logger.warning_once(
+                "prefill_schedule_interval=%d has no effect for this model: "
+                "every step schedules the inputs that fit.",
+                self.scheduler_config.prefill_schedule_interval,
+            )
+
     def _limit_max_model_len_to_draft(self) -> None:
         """Lower max_model_len to the draft model's when the model runner
         can't serve longer sequences.
@@ -4028,6 +4087,10 @@ class VllmConfig:
                 )
                 self.cache_config.enable_prefix_caching = False
 
+        if self.model_config.persistent_state_stream_mode == "input_driven":
+            # Core checks each input of such a model against one step as it arrives;
+            # max_model_len bounds a stream.
+            return
         limit = scheduler.max_unchunked_prompt_len(
             self.speculative_config, self.is_mm_encoder_only
         )

@@ -456,6 +456,15 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         if error_check_ret is not None:
             return error_check_ret
 
+        mode = getattr(self.model_config, "persistent_state_stream_mode", "turn")
+        if mode == "input_driven":
+            # Each chunk would run as a separate request, without the state
+            # that an input-driven stream carries from one chunk to the next.
+            api = "Transcriptions" if self.task_type == "transcribe" else "Translations"
+            return self.create_error_response(
+                f"The {api} API is not supported for this model"
+            )
+
         if not request.model:
             request.model = self.models.model_name()
 

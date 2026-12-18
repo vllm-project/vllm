@@ -86,6 +86,9 @@ class FinishReason(enum.IntEnum):
     error - retryable request-level internal error (e.g., KV load failure).
             Invariant: always converted to 500 Internal Server Error.
     repetition - repetitive token pattern detected (hallucination)
+    input_complete - an input of an input-driven persistent-state request was
+            applied: a stream's completion report, or a plain request's
+            finish. It has no public string of its own and shows as "stop".
 
     """
 
@@ -94,8 +97,11 @@ class FinishReason(enum.IntEnum):
     ABORT = 2
     ERROR = 3
     REPETITION = 4
+    INPUT_COMPLETE = 5
 
     def __str__(self):
+        if self is FinishReason.INPUT_COMPLETE:
+            return "stop"
         return FINISH_REASON_STRINGS[self.value]
 
 
@@ -280,6 +286,10 @@ class EngineCoreRequest(
     # PrefixHashConfig, including any extra keys (LoRA, multimodal, cache salt).
     block_hashes: list[bytes] | None = None
 
+    # Set on every input of an admitted persistent-state stream, including
+    # the close signal, so a late input cannot open a new request.
+    continuation: bool = False
+
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""
@@ -368,6 +378,10 @@ class EngineCoreOutput(
 
     aux_objects: list[tuple[str, int, int]] | None = None
 
+    # The finish ends a persistent-state stream rather than a turn; set by
+    # the engine core. Appended last for array_like compatibility.
+    terminal: bool = False
+
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -439,6 +453,9 @@ class EngineCoreRequestType(enum.Enum):
     WAKEUP = b"\x05"
     # Enter fault recovery at a busy-loop step boundary.
     FT_PAUSE = b"\x06"
+    # Sentinel for a persistent-state stream input that preprocessing or
+    # validation rejected; the core loop ends the stream.
+    REJECTED_STREAM_INPUT = b"\x07"
 
 
 class ReconfigureDistributedRequest(msgspec.Struct):

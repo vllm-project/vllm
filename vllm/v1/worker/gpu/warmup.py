@@ -170,7 +170,8 @@ def _run_step(
 class _WarmupBlockIds:
     """Hands out block IDs within each KV block pool, from 1: block 0 is the
     null block. IDs wrap within the blocks warmup may address, so a request
-    too large for a pool shares blocks rather than leaving it."""
+    too large for a pool shares blocks rather than leaving it. While writes go
+    to the null block, every ID is 0."""
 
     def __init__(self, model_runner: GPUModelRunner) -> None:
         kv_cache_config = model_runner.kv_cache_config
@@ -213,6 +214,11 @@ class _WarmupBlockIds:
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
 
     def alloc(self, block_counts: Sequence[int]) -> "tuple[array[int], ...]":
+        """Block ids for one request: every id is the null block's while
+        writes go there, as in the block tables, so that a model state reading
+        its requests' block ids addresses no page without memory behind it."""
+        if self.writes_to_null_block:
+            return tuple(array("i", [0] * num_blocks) for num_blocks in block_counts)
         block_ids = []
         for pool_id, num_blocks in zip(self._pool_ids, block_counts):
             num_usable = self._capacities[pool_id] - 1
@@ -420,6 +426,7 @@ def run_mixed_prefill_decode_warmup(
         decode_req_id: decode_prompt_len,
     }
     decode_prefill_output.total_num_scheduled_tokens = decode_prompt_len
+    _initialize_state_pages(model_runner, decode_prefill_output)
 
     decode_new_blocks = blocks.alloc(decode_block_deltas)
     cached_decode_req = CachedRequestData.make_empty()
@@ -469,6 +476,7 @@ def run_mixed_prefill_decode_warmup(
         )
         mixed_output.num_scheduled_tokens[req_id] = prefill_len
     mixed_output.total_num_scheduled_tokens = num_tokens
+    _initialize_state_pages(model_runner, mixed_output)
 
     cleanup_output = SchedulerOutput.make_empty()
     cleanup_output.finished_req_ids = {*decode_req_ids, *prefill_req_ids}
@@ -490,6 +498,22 @@ def run_mixed_prefill_decode_warmup(
     finally:
         model_runner.kv_connector.set_disabled(False)
     return True
+
+
+def _initialize_state_pages(
+    model_runner: GPUModelRunner, output: SchedulerOutput
+) -> None:
+    """Initialize the state pages the step's new requests were given."""
+    initializer = model_runner.state_page_initializer
+    if initializer is not None and output.scheduled_new_reqs:
+        output.new_state_block_ids = {
+            group_id: [
+                block_id
+                for req in output.scheduled_new_reqs
+                for block_id in req.block_ids[group_id]
+            ]
+            for group_id in initializer.group_ids
+        }
 
 
 def run_context_prefill_warmup(
@@ -547,6 +571,7 @@ def run_context_prefill_warmup(
     ]
     prefill_output.num_scheduled_tokens = dict.fromkeys(req_ids, query_len)
     prefill_output.total_num_scheduled_tokens = num_reqs * query_len
+    _initialize_state_pages(model_runner, prefill_output)
 
     cleanup_output = SchedulerOutput.make_empty()
     cleanup_output.finished_req_ids = set(req_ids)
@@ -796,6 +821,7 @@ def _warmup_kernels(
     prefill_output.scheduled_new_reqs = new_reqs
     prefill_output.num_scheduled_tokens = {rid: prompt_len for rid in req_ids}
     prefill_output.total_num_scheduled_tokens = prompt_len * num_reqs
+    _initialize_state_pages(model_runner, prefill_output)
 
     # Disable KV connector for warmup run.
     model_runner.kv_connector.set_disabled(True)

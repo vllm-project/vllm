@@ -33,6 +33,10 @@ from vllm.entrypoints.speech_to_text.transcription.protocol import (
 from vllm.entrypoints.speech_to_text.transcription.serving import (
     OpenAIServingTranscription,
 )
+from vllm.entrypoints.speech_to_text.translation.protocol import TranslationRequest
+from vllm.entrypoints.speech_to_text.translation.serving import (
+    OpenAIServingTranslation,
+)
 from vllm.model_executor.models.interfaces import (
     StreamingTranscriptionPostProcessor,
     SupportsTranscription,
@@ -397,3 +401,65 @@ async def test_create_transcription_non_streaming_joins_chunks_by_language():
         assert not isinstance(out_zh, ErrorResponse)
         assert isinstance(out_zh, TranscriptionResponse)
         assert out_zh.text == "你好世界"
+
+
+@pytest.mark.parametrize(
+    ("serving_cls", "request_cls", "method", "api"),
+    [
+        (
+            OpenAIServingTranscription,
+            TranscriptionRequest,
+            "create_transcription",
+            "Transcriptions",
+        ),
+        (
+            OpenAIServingTranslation,
+            TranslationRequest,
+            "create_translation",
+            "Translations",
+        ),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_file_routes_refuse_an_input_driven_model(
+    serving_cls, request_cls, method, api, stream
+):
+    """The file routes would decode each chunk as a separate request, without
+    the state an input-driven stream carries, so they refuse the model before
+    preprocessing the audio."""
+    engine_client = MagicMock()
+    engine_client.model_config = MagicMock()
+    engine_client.model_config.persistent_state_stream_mode = "input_driven"
+    engine_client.errored = False
+
+    models = MagicMock(spec=OpenAIServingModels)
+    models.lora_requests = {}
+    models.skip_model_name_validation = False
+    models.is_base_model.return_value = True
+
+    preprocess_mock = AsyncMock()
+    with (
+        patch(
+            "vllm.model_executor.model_loader.get_model_cls",
+            return_value=_StubTranscriptionModel,
+        ),
+        patch.object(
+            SpeechToTextBaseServing, "_preprocess_speech_to_text", preprocess_mock
+        ),
+    ):
+        serving = serving_cls(engine_client, models, request_logger=None)
+        request = request_cls.model_construct(
+            file=MagicMock(),
+            model="stub-model",
+            language="en",
+            stream=stream,
+            response_format="json",
+        )
+        response = await getattr(serving, method)(b"\x00\x00", request, None)
+
+    assert isinstance(response, ErrorResponse)
+    assert response.error.code == 400
+    assert response.error.message == f"The {api} API is not supported for this model"
+    preprocess_mock.assert_not_called()
+    engine_client.generate.assert_not_called()

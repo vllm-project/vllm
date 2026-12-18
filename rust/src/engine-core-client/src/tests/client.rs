@@ -4090,6 +4090,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         lines.next().expect("missing inline packed logprobs fixture line");
     let multipart_packed_logprobs_frames =
         lines.next().expect("missing multipart packed logprobs fixture line");
+    let input_complete_outputs_hex =
+        lines.next().expect("missing input-complete outputs fixture line");
 
     let request_bytes = hex::decode(request_hex).unwrap();
     let multimodal_request_bytes = hex::decode(multimodal_request_hex).unwrap();
@@ -4273,6 +4275,15 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         )
     "#]]
     .assert_debug_eq(&decoded_outputs);
+
+    let input_complete_outputs = EngineCoreOutputs::from_frames(&[bytes::Bytes::from(
+        hex::decode(input_complete_outputs_hex).unwrap(),
+    )])
+    .unwrap();
+    assert_eq!(
+        input_complete_outputs.as_request_batch().unwrap().outputs[0].finish_reason,
+        Some(EngineCoreFinishReason::InputComplete)
+    );
 
     let decode_frames = |line: &str| {
         line.split_whitespace()

@@ -317,6 +317,12 @@ class SchedulerConfig:
     while a larger value (e.g., 10) reduces host overhead and may increase throughput
     by batching multiple tokens before sending."""
 
+    max_pending_stream_inputs: int = Field(default=8, ge=1)
+    """Inputs of one stream of a model with persistent state that the frontend
+    reads ahead of the turns the consumer has received. At the bound it stops
+    reading the stream's input until a turn's output is delivered. A model
+    without persistent state makes no use of this option."""
+
     @staticmethod
     def default_factory(**kwargs):
         """Create a `SchedulerConfig` with default values for its `InitVar`s."""
@@ -394,6 +400,7 @@ class SchedulerConfig:
             "prefill_hold_max_wait",
             "async_scheduling",
             "stream_interval",
+            "max_pending_stream_inputs",
         }
         return get_compile_factors(self, ignored_factors)
 

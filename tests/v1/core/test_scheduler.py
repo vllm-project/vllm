@@ -77,6 +77,7 @@ from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
 )
@@ -3197,6 +3198,39 @@ def test_scheduler_reset_prefix_cache():
         assert list(scheduler.waiting)[i] == request
 
 
+def test_unrecomputable_state_is_never_preempted():
+    """With state that can't be recomputed, the scheduler starts only when the
+    pool holds every active request at `max_model_len`, and a reset of running
+    requests is refused, naming them, and leaves them alone."""
+
+    def make_scheduler(num_blocks: int) -> Scheduler:
+        spec = AttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+        return create_scheduler(
+            max_num_seqs=2,
+            max_model_len=64,
+            num_blocks=num_blocks,
+            kv_cache_layer_config=FullAttentionManager.layer_config(
+                spec, recomputable=False
+            ),
+        )
+
+    # Two requests of four blocks each, plus the null block.
+    with pytest.raises(ValueError, match="can't be recomputed"):
+        make_scheduler(num_blocks=8)
+
+    scheduler = make_scheduler(num_blocks=9)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+
+    with pytest.raises(RuntimeError, match="state requests are held: 0, 1"):
+        scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert scheduler.running == requests
+
+
 @pytest.mark.parametrize("reset_successful", [False, True])
 def test_aux_output_reset_follows_kv_reset_result(reset_successful: bool):
     scheduler = create_scheduler(enable_prefix_caching=True)
@@ -5737,8 +5771,10 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.finished_req_ids_dict = None
     scheduler.aux_output_connector = None
     scheduler.grammar_compile_error_reqs = {}
+    scheduler.kv_allocation_error_reqs = {}
     scheduler.encoder_cache_mismatch_reqs = set()
     scheduler.dropped_streaming_updates = []
+    scheduler.freed_in_flight_tokens = {}
     scheduler.vllm_config = Mock()
     scheduler.return_sampling_mask = False
     scheduler.recompute_kv_load_failures = False
