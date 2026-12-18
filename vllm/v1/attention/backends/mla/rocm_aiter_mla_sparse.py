@@ -1402,14 +1402,32 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             # The fp8_ds_mla branch of forward_mqa routes to aiter's Triton
             # sparse_mla_fwd, which reads the fp8_dsv32_mla layout on gfx950
             # and, in gfx942's native fnuz, on gfx942.
-            from vllm.platforms.rocm import get_cdna_version
+            from vllm.platforms.rocm import get_cdna_version, on_gfx1250
 
             if get_cdna_version() not in (3, 4):
-                raise NotImplementedError(
-                    "ROCM_AITER_MLA_SPARSE with kv_cache_dtype=fp8_ds_mla "
-                    "requires gfx942 or gfx950 (aiter Triton sparse_mla_fwd, "
-                    "fp8_dsv32_mla layout)."
-                )
+                a0_supported = False
+                if on_gfx1250():
+                    try:
+                        from aiter.ops.triton.attention.sparse_mla import (
+                            is_gfx1250_strict_fp8_ds_mla_supported,
+                        )
+                    except ImportError:
+                        pass  # Older AITER builds do not expose this capability.
+                    else:
+                        a0_supported = is_gfx1250_strict_fp8_ds_mla_supported()
+                if not a0_supported:
+                    raise NotImplementedError(
+                        "ROCM_AITER_MLA_SPARSE with kv_cache_dtype=fp8_ds_mla "
+                        "requires gfx942, gfx950, or AITER gfx1250-strict support."
+                    )
+                if sinks is not None or (
+                    self.kv_lora_rank,
+                    mla_args["qk_rope_head_dim"],
+                ) != (512, 64):
+                    raise NotImplementedError(
+                        "gfx1250-strict fp8_ds_mla requires 512+64 geometry "
+                        "without attention sinks."
+                    )
             if self.pcp_world_size > 1 and self.dcp_world_size > 1:
                 raise ValueError(_PCP_DCP_FP8_DS_MLA_REASON)
         # Dense-MHA prefill gathers cache rows into a bf16 workspace and would
