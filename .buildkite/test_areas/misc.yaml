@@ -966,6 +966,20 @@ steps:
   - pytest -v -s tests/tools/test_check_dead_code.py
   - pytest -v -s tests/tools/test_dependency_pins.py
 
+- label: ":computer: (CPU) Independent review tooling"
+  key: cpu-independent-review
+  depends_on:
+  - image-build-cpu
+  device: cpu-small
+  timeout_in_minutes: 10
+  source_file_dependencies:
+  - setup.py
+  - tools/review_pr.py
+  - tests/tools/test_review_pr.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/tools/test_review_pr.py
+
 - label: ":computer: (CPU) Reasoning + Renderers"
   key: cpu-reasoning-renderers
   automatic_shard: true

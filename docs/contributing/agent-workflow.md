@@ -37,7 +37,7 @@ uv pip install -r requirements/test/cuda.in
 .venv/bin/python -m pytest tests/path/to/test_file.py -v
 ```
 
-Before writing tests, read [`tests/AGENTS.md`](https://github.com/vllm-project/vllm/blob/main/tests/AGENTS.md). For model-specific requirements, see [model tests](model/tests.md).
+Before writing tests, read [`tests/AGENTS.md`](https://github.com/vllm-project/vllm/blob/main/tests/AGENTS.md). For model-specific requirements, see [model tests](model/tests.md). For exact-diff reproduction and optional GPU correctness evidence, see [Reproducible review evidence packets](agent-assisted-review.md).
 
 ## Linting and Style
 
