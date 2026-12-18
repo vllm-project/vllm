@@ -296,7 +296,7 @@ def test_structured_output(
             max_tokens=4096,
             structured_outputs=StructuredOutputsParams(json=unsupported_json_schema),
         )
-        if backend.startswith("xgrammar"):
+        if backend == "xgrammar":
             prompt = (
                 f"Give an example JSON for an employee profile that "
                 f"fits this schema: {unsupported_json_schema}. "

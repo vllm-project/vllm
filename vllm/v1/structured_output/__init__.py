@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import logging
 import multiprocessing
 import threading
 from collections.abc import Iterable, Sequence
@@ -10,19 +11,20 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 
 from vllm.config import VllmConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.utils.import_utils import LazyLoader
 from vllm.v1.structured_output.backend_selection import (
+    BackendName,
+    compile_structured_output,
     create_structured_output_backend,
-    resolve_structured_output_backend,
 )
 from vllm.v1.structured_output.backend_types import (
     StructuredOutputBackend,
     StructuredOutputGrammar,
 )
-from vllm.v1.structured_output.request import get_structured_output_key
 from vllm.v1.structured_output.utils import (
     allocate_token_bitmask,
     strip_speculative_padding,
@@ -58,7 +60,7 @@ class StructuredOutputManager:
     """Engine-level manager for structured output requests."""
 
     def __init__(self, vllm_config: VllmConfig):
-        self.backends: dict[str, StructuredOutputBackend] = {}
+        self.backends: dict[BackendName, StructuredOutputBackend] = {}
         # Guards lazy backend creation and teardown.
         self._backend_lock = threading.Lock()
         self.tokenizer: TokenizerLike | None = None
@@ -152,26 +154,14 @@ class StructuredOutputManager:
             grammar.set_exception(e)
         request.structured_output_request.grammar = grammar
 
-    def _create_grammar(self, request: "Request") -> StructuredOutputGrammar:
-        """Resolve the backend and compile this request's grammar.
-        Can run on a worker thread, so it must be thread-safe.
-        """
-        sampling_params = request.sampling_params
-        assert sampling_params is not None
-        structured_outputs = sampling_params.structured_outputs
-        assert structured_outputs is not None
-        tokenizer = self.tokenizer
-        assert tokenizer is not None
-        backend_name = resolve_structured_output_backend(
-            sampling_params,
-            self.vllm_config.structured_outputs_config.backend,
-            tokenizer,
-        )
+    def _get_backend(self, backend_name: BackendName) -> StructuredOutputBackend:
         backend = self.backends.get(backend_name)
         if backend is None:
             with self._backend_lock:
                 backend = self.backends.get(backend_name)
                 if backend is None:
+                    tokenizer = self.tokenizer
+                    assert tokenizer is not None
                     backend = create_structured_output_backend(
                         backend_name,
                         self.vllm_config,
@@ -179,16 +169,34 @@ class StructuredOutputManager:
                         self.vllm_config.model_config.get_vocab_size(),
                     )
                     self.backends[backend_name] = backend
+        return backend
 
-        # Grammar compilation may still fail; the Future carries that error
-        # to the scheduler so it can fail only this request.
+    def _create_grammar(self, request: "Request") -> StructuredOutputGrammar:
+        """Select a backend and compile this request's grammar.
+        Can run on a worker thread, so it must be thread-safe.
+        """
+        sampling_params = request.sampling_params
+        assert sampling_params is not None
+        tokenizer = self.tokenizer
+        assert tokenizer is not None
+
+        # Grammar compilation may fail; the Future carries that error to the
+        # scheduler so it can fail only this request.
         try:
-            request_type, grammar_spec = get_structured_output_key(structured_outputs)
-            return backend.compile_grammar(
-                request_type,
-                grammar_spec,
-                stop_token_ids=sampling_params.all_stop_token_ids,
+            return compile_structured_output(
+                sampling_params,
+                self.vllm_config.structured_outputs_config.backend,
+                tokenizer,
+                self._get_backend,
+            ).grammar
+        except VLLMValidationError as e:
+            logger.warning(
+                "Failed to compile grammar for request %s: %s",
+                request.request_id,
+                e,
+                exc_info=logger.isEnabledFor(logging.DEBUG),
             )
+            raise
         except Exception:
             logger.exception(
                 "Failed to compile grammar for request %s", request.request_id
