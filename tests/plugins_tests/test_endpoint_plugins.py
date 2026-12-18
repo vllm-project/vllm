@@ -1773,8 +1773,9 @@ async def test_accepted_owner_finishes_before_engine_shutdown(monkeypatch):
         "stop:dummy_admin_endpoint_plugin",
     ]
     assert engine.shutdown_allowance is not None
-    # Drains finished early, and engine shutdown gets at least half of 30 s.
-    assert 15 <= engine.shutdown_allowance < 30
+    # Drains finished early, and engine shutdown gets at least half of 30 s
+    # plus its teardown time.
+    assert 20 <= engine.shutdown_allowance < 35
 
 
 @pytest.mark.asyncio
@@ -1805,7 +1806,7 @@ async def test_drain_timeout_isolates_errors_and_settles_peers(
     assert events.index("settled:healthy") < events.index("settled:hanging")
     assert events.index("settled:hanging") < events.index("engine_shutdown")
     assert events.index("engine_shutdown") < events.index("stop:error")
-    assert engine.shutdown_allowance == 0.5
+    assert engine.shutdown_allowance == 5.5
     assert _messages(plugin_logs, "deadline") == [
         (
             "Endpoint plugin drain deadline expired; cancelling drains still "
@@ -1829,7 +1830,7 @@ async def test_drain_past_half_the_shutdown_timeout_leaves_engine_the_rest(
         await _wait_closed(task)
     assert not plugin.release.is_set()
     assert events == ["drain:drain", "settled:drain", "engine_shutdown", "stop:drain"]
-    assert engine.shutdown_allowance == 0.5
+    assert engine.shutdown_allowance == 5.5
 
 
 @pytest.mark.asyncio
@@ -1851,7 +1852,7 @@ async def test_drain_past_the_drain_timeout_leaves_engine_the_rest(monkeypatch):
         await _wait_closed(task)
     assert not plugin.release.is_set()
     assert events == ["drain:drain", "settled:drain", "engine_shutdown", "stop:drain"]
-    assert engine.shutdown_allowance == 2
+    assert engine.shutdown_allowance == 7
 
 
 @pytest.mark.asyncio
@@ -1892,7 +1893,7 @@ async def test_drain_deadline_warning_is_logged_before_drains_settle(
     finally:
         release.set()
     assert events == ["settled:ignores", "engine_shutdown", "stop:ignores"]
-    assert engine.shutdown_allowance == 0.5
+    assert engine.shutdown_allowance == 5.5
 
 
 @pytest.mark.asyncio
