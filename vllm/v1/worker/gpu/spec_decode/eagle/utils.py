@@ -166,4 +166,11 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
                 if hasattr(module, "topk_indices_buffer"):
                     module.topk_indices_buffer = target_buffer
 
+    if speculative_config.method == "mtp":
+        configure_mtp_draft = getattr(
+            target_language_model, "configure_mtp_draft", None
+        )
+        if configure_mtp_draft is not None:
+            configure_mtp_draft(eagle_model)
+
     return eagle_model

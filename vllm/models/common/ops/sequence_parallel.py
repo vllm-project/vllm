@@ -43,6 +43,20 @@ def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
     return tensor_model_parallel_all_gather(x, 0)
 
 
+def sp_all_gather_packed(
+    tensors: list[torch.Tensor], num_tokens: int
+) -> list[torch.Tensor]:
+    """All-gather token-sharded tensors in one collective.
+
+    The tensors share the token dim (0) and may differ in width (last dim).
+    """
+    if len(tensors) == 1:
+        return [sp_all_gather(tensors[0])[:num_tokens]]
+    widths = [t.shape[-1] for t in tensors]
+    packed = sp_all_gather(torch.cat(tensors, dim=-1))[:num_tokens]
+    return list(packed.split(widths, dim=-1))
+
+
 # Below this many tokens per rank the pipelined copy-engine all-gather costs
 # more than it hides behind the GEMM (B300 TP4, K=8192).
 _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK = 1024
