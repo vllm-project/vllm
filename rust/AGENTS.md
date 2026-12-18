@@ -104,6 +104,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 - Rust error handling:
     - Error types describe the categories their layer actually produces. Use `#[from]` and `?` for one-to-one conversions between typed errors, and an explicit `map_err` where a general type carries several meanings.
     - Where an error that may carry a source chain becomes a string (client message, log or trace field), use the report form from `thiserror-ext` (`ToReportString`, `AsReport`); a leaf error with no source may use `Display`.
+    - Errors keep their full chain through every layer, the gRPC hop to a remote worker included; do not redact or replace the text on the way. Only the HTTP boundary decides what a client sees: `ApiError::to_error_response` runs the message through `sanitize_message`, as Python does, and logs use `to_unsanitized_error_response`.
     - HTTP handlers return `Result<Response, ApiError>` and propagate failures with `?`. Express "unsupported" with an existing typed error variant mapped at the boundary, not an `Option` stacked on a `Result`.
     - For `Error` variants that are primarily free-form text, prefer a struct variant with a `message: String` field. `thiserror_ext::Macro` will auto-derive `foo!(...)` and `bail_foo!(...)` helper macros from that shape.
         - Use `foo!(...)` when you need to construct an error value inside an expression, such as `Err(foo!(...))`, `.ok_or_else(|| foo!(...))`, or `Err::<(), _>(foo!(...))?`.

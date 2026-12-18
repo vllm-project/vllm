@@ -12,8 +12,9 @@ use crate::routes::openai::utils::types::ErrorResponse;
 
 /// Log each `ApiError` response at ERROR.
 ///
-/// There is no stack trace to log in Rust, so this logs the error message.
-/// Errors sent mid-stream are skipped, same as Python.
+/// There is no stack trace to log in Rust, so this logs the error message as
+/// it was before `sanitize_message`, with paths and addresses intact. Errors
+/// sent mid-stream are skipped, same as Python.
 pub async fn log_error_response(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();

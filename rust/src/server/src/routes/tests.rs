@@ -7670,7 +7670,7 @@ async fn render_fetches_loopback_media_host_only_when_listed() {
 
 /// `file:` URLs are read only under `--allowed-local-media-path`: a file under
 /// it renders as the same image sent inline, and one outside it is refused
-/// with Python's 400.
+/// with Python's 400, whose message leaves the path out.
 #[tokio::test]
 async fn render_reads_file_urls_only_under_allowed_local_media_path() {
     use base64::Engine as _;
@@ -7707,9 +7707,13 @@ async fn render_reads_file_urls_only_under_allowed_local_media_path() {
     let outside = format!("file://{}", base.join("outside.png").display());
     let (status, result) = render(&outside).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    // How much of the temporary directory's path is redacted differs by
+    // platform; the file name never shows.
     let message = result["error"]["message"].as_str().unwrap();
-    expect_test::expect!["local media path is not allowed: <dir>/outside.png"]
-        .assert_eq(&message.replace(&base.display().to_string(), "<dir>"));
+    assert!(
+        message.starts_with("local media path is not allowed: ") && !message.contains("outside"),
+        "{message}"
+    );
 
     // Without the flag no local file is read.
     let (status, result) = post_json(
