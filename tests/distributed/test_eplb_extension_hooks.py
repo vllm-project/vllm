@@ -302,21 +302,22 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
                     with listener.accept()[0] as connection:
                         assert connection.recv(1) == b"r"
                         assert entered_collective.wait(20)
+                        # As in EplbState.stop_async_loop(), stop first.
+                        if reason in ("reset", "shutdown"):
+                            stop.set()
                         if reason == "shutdown":
                             policy_process.close()
                         else:
-                            if reason == "reset":
-                                stop.set()
                             connection.sendall(b"g")
                 assert completed.wait(20)
                 worker.join(timeout=1)
                 assert not worker.is_alive()
                 torch.testing.assert_close(mapping, original_mapping)
                 torch.testing.assert_close(weight, original_weight)
-                if reason in ("slow", "reset"):
+                if reason != "planner_error":
                     assert not errors, errors
-                    # A reset on one rank stops the transfer on every rank.
-                    assert (results[0] is None) == (reason == "reset"), results
+                    # A stop on one rank stops the transfer on every rank.
+                    assert (results[0] is None) == (reason != "slow"), results
                 elif rank == 1:
                     assert len(errors) == 1, errors
                     assert isinstance(errors[0].__cause__, EplbPolicyProcessError)
