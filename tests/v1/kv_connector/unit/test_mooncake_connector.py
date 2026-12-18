@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -3160,6 +3161,78 @@ def test_register_kv_caches_shared_mla_storage(transfer_mode, tail):
     )
     if transfer_mode == "request":
         assert worker.region_shared_groups == [(0, 1)]
+
+
+@pytest.mark.parametrize("use_mla", [False, True])
+@pytest.mark.parametrize("transfer_mode", ["request", "layerwise"])
+def test_register_kv_caches_committed_segments_match_single_allocation(
+    use_mla, transfer_mode
+):
+    """Multi-segment committed memory registers exact ranges without changing layout."""
+    block_size = maybe_update_block_size(16)
+    spec = (
+        MLAAttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.float16
+        )
+        if use_mla
+        else AttentionSpec(
+            block_size=block_size, num_kv_heads=4, head_size=64, dtype=torch.float16
+        )
+    )
+    layer_names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
+    capacity_blocks = 8
+    committed_blocks = 4
+    kv_cache_config, single_caches = _allocate_kv_caches(
+        [make_kv_cache_group(layer_names, spec)],
+        num_blocks=capacity_blocks,
+        layout=KVCacheLayout.LBNHC,
+    )
+    committed_segments = tuple(
+        single_caches.memory.span_view(segment, committed_blocks)
+        for segment in single_caches.memory.segments
+    )
+    committed_memory = replace(
+        single_caches.memory, registration_tensors=(committed_segments,)
+    )
+    committed_caches = KVCacheViews(
+        single_caches, committed_memory, single_caches.kernel_block_sizes
+    )
+
+    # One worker at a time: each patches the same engine method.
+    with mooncake_register_worker(kv_cache_config, transfer_mode=transfer_mode) as (
+        single_worker,
+        _,
+    ):
+        single_worker.register_kv_caches(single_caches)
+    with mooncake_register_worker(kv_cache_config, transfer_mode=transfer_mode) as (
+        committed_worker,
+        committed_reg,
+    ):
+        committed_worker.register_kv_caches(committed_caches)
+
+    committed_reg.assert_called_once()
+    assert list(zip(*committed_reg.call_args[0])) == [
+        (seg.data_ptr(), seg.nbytes) for seg in committed_segments
+    ]
+    assert committed_worker.kv_caches_base_addr == single_worker.kv_caches_base_addr
+    assert committed_worker.block_len_per_layer == single_worker.block_len_per_layer
+    assert (
+        committed_worker.kv_block_len_per_layer == single_worker.kv_block_len_per_layer
+    )
+    assert (
+        committed_worker.registered_layer_names == single_worker.registered_layer_names
+    )
+    assert (
+        committed_worker.registered_group_indices
+        == single_worker.registered_group_indices
+    )
+    assert committed_worker.region_row_offsets == [-1, -1]
+    assert not committed_worker.opaque_packed_storages
+    assert not _has_opaque_packed_row(
+        committed_worker.region_row_offsets,
+        committed_worker.kv_block_len_per_layer,
+        committed_worker.block_len_per_layer,
+    )
 
 
 def test_block_ids_for_region_flattens_shared_groups():

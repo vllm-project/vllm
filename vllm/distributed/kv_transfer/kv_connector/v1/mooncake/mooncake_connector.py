@@ -114,6 +114,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheBlockSpan,
     KVCacheSpec,
     KVCacheViews,
     MambaSpec,
@@ -3412,8 +3413,7 @@ class MooncakeConnectorWorker:
 
         config = self.kv_cache_config
         memory = kv_caches.memory
-        # Registration tensors to register, each once, by address.
-        registered: dict[int, torch.Tensor] = {}
+        registered_pools: list[int] = []
         region_base_addresses: list[int] = []
         self.block_len_per_layer = []
         self.kv_block_len_per_layer = []
@@ -3429,7 +3429,7 @@ class MooncakeConnectorWorker:
         # Odd, so never 0 (the "layout on every pull" marker).
         self._kv_layout_id = secrets.randbits(63) | 1
 
-        packed_storages: set[int] = set()
+        packed_segments: set[int] = set()
         packed_view_to_region: dict[tuple[int, int, int, str], int] = {}
         collapsed_views = 0
         self._physical_blocks_per_logical_kv_block = (
@@ -3438,15 +3438,20 @@ class MooncakeConnectorWorker:
         skip_host = config.hisparse_shared_host_pool and (
             self.tp_rank != get_hisparse_host_leader_rank(self.vllm_config)
         )
-        # Rows are addressed from their registration tensor, so a segment's
-        # block rows are rows only when each segment is a registration tensor.
-        row_pools = {
-            pool
-            for pool, tensors in enumerate(memory.registration_tensors)
-            if len(tensors) == sum(segment.pool == pool for segment in memory.segments)
-        }
+        segments_by_pool: dict[int, list[KVCacheBlockSpan]] = defaultdict(list)
+        for segment in memory.segments:
+            segments_by_pool[segment.pool].append(segment)
 
-        for layer_name, cache in kv_caches.items():
+        def containing_segment(span: KVCacheBlockSpan) -> KVCacheBlockSpan:
+            return next(
+                seg
+                for seg in segments_by_pool[span.pool]
+                if seg.block_stride == span.block_stride
+                and seg.offset <= span.offset
+                and span.offset + span.length <= seg.offset + seg.block_stride
+            )
+
+        for layer_name in kv_caches:
             layer_index = extract_layer_index(layer_name)
             layer_spec = self._layer_specs.get(layer_name)
             if layer_spec is None:
@@ -3459,107 +3464,102 @@ class MooncakeConnectorWorker:
             group = config.transfer_groups[group_index]
             page_spans = memory.layer_spans[layer_name]
             pool = page_spans[0].pool
-            page_addr = memory.address(page_spans[0])
-            backing = next(
-                tensor
-                for tensor in memory.registration_tensors[pool]
-                if 0 <= page_addr - tensor.data_ptr() < tensor.nbytes
-            )
-            storage_addr = backing.data_ptr()
-            if not (skip_host and group.host_resident):
-                registered.setdefault(storage_addr, backing)
+            if not (skip_host and group.host_resident) and pool not in registered_pools:
+                registered_pools.append(pool)
             kernel_blocks = self._physical_blocks_per_logical_kv_block[group_index]
-            block_stride = page_spans[0].block_stride // kernel_blocks
-            is_mla_region = isinstance(layer_spec, MLAAttentionSpec)
-            hnc_contiguous = (
-                cache.ndim == 4
-                and cache.stride(2) == cache.shape[3]
-                and cache.stride(1) == cache.shape[2] * cache.shape[3]
+            span_segments = [containing_segment(span) for span in page_spans]
+            can_pack = not isinstance(layer_spec, MambaSpec) and not issubclass(
+                group.manager_cls, CircularBufferManager
             )
-            # A page in a block row stays its own region if contiguous, so hetero
-            # PP can align by name (#56033). A non-contiguous page cannot name a
-            # sub-span, so its row is one region from the registration tensor.
-            use_packed_row = (
-                not isinstance(layer_spec, MambaSpec)
-                and not issubclass(group.manager_cls, CircularBufferManager)
-                and pool in row_pools
-                and (is_mla_region or not hnc_contiguous)
+            # Multiple spans inside one segment (e.g. multi-layer BHLNC) cannot
+            # name one contiguous page; transfer the whole segment row opaquely.
+            is_opaque_row = (
+                can_pack and len(page_spans) > 1 and len(set(span_segments)) == 1
             )
-            if use_packed_row:
-                page_contiguous = (
-                    cache[0].is_contiguous() and 0 < cache[0].nbytes <= block_stride
-                )
-                if page_contiguous:
-                    view_addr = page_addr
-                    kv_block_len = cache[0].nbytes
-                else:
-                    # An opaque row: the whole row, from its registration tensor.
-                    view_addr = storage_addr
-                    kv_block_len = block_stride
-                    self.opaque_packed_storages.add(storage_addr)
-                # Same PP on both sides still aligns by the first layer name.
-                # A remote PP mismatch is rejected at send time, once the
-                # peer's PP size is known.
-                dedupe_key = (
-                    view_addr,
-                    block_stride,
-                    kv_block_len,
-                    layer_name if self._layerwise else "",
-                )
-                region_idx = packed_view_to_region.get(dedupe_key)
-                if region_idx is not None:
-                    collapsed_views += 1
-                    # -1 means these groups share the view. Flatten only them.
-                    groups = list(self.region_shared_groups[region_idx])
-                    if group_index not in groups:
-                        groups.append(group_index)
-                        self.region_shared_groups[region_idx] = tuple(groups)
-                    if len(self.region_shared_groups[region_idx]) > 1:
-                        self.registered_group_indices[region_idx] = (
-                            _SHARED_REGION_GROUP_ID
+            if is_opaque_row:
+                segment = span_segments[0]
+                assert segment.block_stride % kernel_blocks == 0
+                block_stride = segment.block_stride // kernel_blocks
+                segment_addr = memory.address(segment)
+                self.opaque_packed_storages.add(segment_addr)
+                emitted = [(segment_addr, block_stride, block_stride, 0, segment_addr)]
+            else:
+                emitted = []
+                for span, segment in zip(page_spans, span_segments):
+                    assert span.block_stride % kernel_blocks == 0
+                    assert span.length % kernel_blocks == 0
+                    block_len = span.block_stride // kernel_blocks
+                    kv_block_len = span.length // kernel_blocks
+                    if kv_block_len > block_len:
+                        raise RuntimeError(
+                            "Mooncake transfer length exceeds physical block stride "
+                            f"for {layer_name}: kv_block_len={kv_block_len}, "
+                            f"block_len={block_len}."
                         )
-                    continue
-                packed_storages.add(storage_addr)
-                packed_view_to_region[dedupe_key] = len(region_base_addresses)
-                region_base_addresses.append(view_addr)
-                self.block_len_per_layer.append(block_stride)
-                self.kv_block_len_per_layer.append(kv_block_len)
-                self.registered_layer_names.append(layer_name)
-                self.registered_layer_indices.append(layer_index)
-                self.registered_group_indices.append(group_index)
-                self.region_shared_groups.append((group_index,))
-                self.region_row_offsets.append(view_addr - storage_addr)
-                continue
-
-            # One region per span: per head when the layout puts heads apart.
-            block_is_contiguous = len(page_spans) == 1
-            for span in page_spans:
-                base_addr = memory.address(span)
-                block_len = span.block_stride // kernel_blocks
-                region_base_addresses.append(base_addr)
-
-                if isinstance(layer_spec, AttentionSpec) and block_is_contiguous:
-                    assert layer_spec.page_size_bytes % kernel_blocks == 0
-                    kv_block_len = layer_spec.page_size_bytes // kernel_blocks
-                elif isinstance(layer_spec, MambaSpec) and block_is_contiguous:
-                    kv_block_len = layer_spec.page_size_bytes
-                else:
-                    kv_block_len = block_len
-                if kv_block_len > block_len:
-                    raise RuntimeError(
-                        "Mooncake transfer length exceeds physical block stride "
-                        f"for {layer_name}: kv_block_len={kv_block_len}, "
-                        f"block_len={block_len}."
+                    # Only sub-row views of a packed segment can be promoted;
+                    # keeping row_offset=-1 when kv_block_len == block_len
+                    # preserves _has_opaque_packed_row for genuinely opaque rows.
+                    row_offset = (
+                        span.offset - segment.offset
+                        if (
+                            can_pack
+                            and len(page_spans) == 1
+                            and kv_block_len < block_len
+                        )
+                        else -1
                     )
+                    emitted.append(
+                        (
+                            memory.address(span),
+                            block_len,
+                            kv_block_len,
+                            row_offset,
+                            memory.address(segment),
+                        )
+                    )
+
+            dedupe_region = is_opaque_row or (
+                can_pack
+                and len(page_spans) == 1
+                and isinstance(layer_spec, MLAAttentionSpec)
+            )
+            for base_addr, block_len, kv_block_len, row_offset, segment_addr in emitted:
+                if dedupe_region:
+                    dedupe_key = (
+                        base_addr,
+                        block_len,
+                        kv_block_len,
+                        layer_name if self._layerwise else "",
+                    )
+                    region_idx = packed_view_to_region.get(dedupe_key)
+                    if region_idx is not None:
+                        collapsed_views += 1
+                        # -1 means these groups share the view. Flatten only them.
+                        groups = list(self.region_shared_groups[region_idx])
+                        if group_index not in groups:
+                            groups.append(group_index)
+                            self.region_shared_groups[region_idx] = tuple(groups)
+                        if len(self.region_shared_groups[region_idx]) > 1:
+                            self.registered_group_indices[region_idx] = (
+                                _SHARED_REGION_GROUP_ID
+                            )
+                        continue
+                    packed_segments.add(segment_addr)
+                    packed_view_to_region[dedupe_key] = len(region_base_addresses)
+                region_base_addresses.append(base_addr)
                 self.block_len_per_layer.append(block_len)
                 self.kv_block_len_per_layer.append(kv_block_len)
                 self.registered_layer_names.append(layer_name)
                 self.registered_layer_indices.append(layer_index)
                 self.registered_group_indices.append(group_index)
                 self.region_shared_groups.append((group_index,))
-                # Not a view into a shared packed row, so do not promote it.
-                self.region_row_offsets.append(-1)
+                self.region_row_offsets.append(row_offset)
 
+        registered = {
+            tensor.data_ptr(): tensor
+            for pool in registered_pools
+            for tensor in memory.registration_tensors[pool]
+        }
         self.kv_caches_base_addr = region_base_addresses
         self.seen_base_addresses = list(registered)
         self._kv_data_lens = [tensor.nbytes for tensor in registered.values()]
@@ -3567,14 +3567,14 @@ class MooncakeConnectorWorker:
         if not registered:
             raise RuntimeError("No KV cache tensors were registered with Mooncake.")
 
-        if packed_storages and (
-            collapsed_views or len(packed_view_to_region) != len(packed_storages)
+        if packed_segments and (
+            collapsed_views or len(packed_view_to_region) != len(packed_segments)
         ):
             logger.info(
                 "Mooncake packed KV xfer: %s layer regions over %s storage "
                 "regions (%s duplicate views collapsed).",
                 len(packed_view_to_region),
-                len(packed_storages),
+                len(packed_segments),
                 collapsed_views,
             )
 

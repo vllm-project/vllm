@@ -640,13 +640,14 @@ def _hisparse_decoder_caches(
     page: int, shared: bool, gpu_pad: int = 0
 ) -> tuple[KVCacheConfig, KVCacheViews, torch.Tensor, torch.Tensor]:
     """A decoder's two MLA groups: the first in the HiSparse host pool, the
-    second on the device, each page `gpu_pad // 2` bytes into a block
-    `gpu_pad` bytes longer. Returns the host and device pools as
-    `[8, block bytes]` too."""
+    second on the device, starting `gpu_pad // 2` bytes into the allocation with
+    a block stride `gpu_pad` bytes longer than one page. Returns the host pool
+    as `[8, page]` and the raw device buffer as uint8 bytes."""
     config = _make_packed_mla_kv_cache_config(8, num_groups=2)
     config.kv_cache_groups[0].host_resident = True
     config.hisparse_host_num_blocks = 8
     (source,), (indexer,) = (g.layer_names for g in config.kv_cache_groups)
+    offset = gpu_pad // 2
     block = page + gpu_pad
     config.kv_cache_tensors = [
         KVCacheTensor(
@@ -657,11 +658,11 @@ def _hisparse_decoder_caches(
             host_resident=True,
         ),
         KVCacheTensor(
-            size=8 * block,
+            size=offset + 8 * block,
             layers=[indexer],
             layer_stride=8 * block,
             block_stride=block,
-            offset=gpu_pad // 2,
+            offset=offset,
         ),
     ]
     host_pool = hisparse_runtime.HiSparseHostPool(create_vllm_config(), config)
@@ -679,7 +680,7 @@ def _hisparse_decoder_caches(
         config,
         kv_caches,
         host.view(torch.uint8).view(8, page),
-        device.view(torch.uint8).view(8, block),
+        device.view(torch.uint8),
     )
 
 
@@ -729,6 +730,9 @@ def test_hisparse_import_copies_uncached_pages(
     decoder_config = _hisparse_decoder_config(decoder_tp, decoder_nnodes)
     ranks_per_node = decoder_tp // decoder_nnodes
     config, kv_caches, host, gpu = _hisparse_decoder_caches(page, shared, gpu_pad=64)
+    (device_reg,) = kv_caches.memory.registration_tensors[0]
+    (host_reg,) = kv_caches.memory.registration_tensors[1]
+    assert host_reg.nbytes < host.untyped_storage().nbytes()
     source, indexer = caches.values()
     for rank in producer.transfer_topo.handshake_target_ranks(decoder_tp):
         host.fill_(0xCC)
@@ -739,7 +743,7 @@ def test_hisparse_import_copies_uncached_pages(
         if sends_bytes:
             if host_owner:
                 expected_host[[6, 5]] = source[[2, 1]]
-            expected_gpu[[7, 2, 6], 32 : 32 + page] = indexer[[3, 2, 1]]
+            expected_gpu[32:].view(8, page + 64)[[7, 2, 6], :page] = indexer[[3, 2, 1]]
         pull = _make_pull_meta("d", [[6, 5], [7, 2, 6]])
         send = SendBlockMeta("p", pull.transfer_id, [[4, 3, 2, 1]], asyncio.Event())
         with mooncake_register_worker(
@@ -750,7 +754,10 @@ def test_hisparse_import_copies_uncached_pages(
             )
             decoder.register_kv_caches(kv_caches)
             meta = decoder._build_pull_metadata({"d": pull}, include_layout=True)
-            assert (host.data_ptr() in reg.call_args.args[0]) == host_owner
+            expected_regs = [(device_reg.data_ptr(), device_reg.nbytes)]
+            if host_owner:
+                expected_regs.append((host_reg.data_ptr(), host_reg.nbytes))
+            assert set(zip(*reg.call_args.args)) == set(expected_regs)
         assert pull.local_block_ids == [[6, 5], [7, 2, 6]]
         local, remote, error = producer._prepare_transfer_regions(meta)
         assert error is None
@@ -778,6 +785,9 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
     """Empty suffixes acknowledge every peer and release P without touching D."""
     producer, caches, page = hisparse_producer
     config, kv_caches, host, gpu = _hisparse_decoder_caches(page, shared)
+    (device_reg,) = kv_caches.memory.registration_tensors[0]
+    (host_reg,) = kv_caches.memory.registration_tensors[1]
+    assert host_reg.nbytes < host.untyped_storage().nbytes()
     announcement = MooncakeConnectorMetadata()
     announcement.add_new_req("p", [], {"transfer_id": "tx-1"}, False)
     await producer.record_send_reqs(announcement)
@@ -799,9 +809,10 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
                 tp_rank=rank,
             ) as (decoder, reg):
                 decoder.register_kv_caches(kv_caches)
-                assert (host.data_ptr() in reg.call_args.args[0]) == (
-                    rank == 0 or not shared
-                )
+                expected_regs = [(device_reg.data_ptr(), device_reg.nbytes)]
+                if rank == 0 or not shared:
+                    expected_regs.append((host_reg.data_ptr(), host_reg.nbytes))
+                assert set(zip(*reg.call_args.args)) == set(expected_regs)
                 meta = decoder._build_pull_metadata({"d": pull}, include_layout=True)
                 await producer.send_kv_to_decode(b"decoder", sock, meta)
                 response = producer._xfer_resp_decoder.decode(
