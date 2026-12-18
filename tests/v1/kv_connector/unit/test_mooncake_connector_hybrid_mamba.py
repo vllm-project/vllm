@@ -573,7 +573,7 @@ async def test_build_transfer_params_uses_non_overlapping_physical_pages(block_o
 
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
-        "mooncake_connector._contiguous_runs",
+        "transfer_plan._contiguous_runs",
         side_effect=split_contiguous_blocks,
     ):
         (
