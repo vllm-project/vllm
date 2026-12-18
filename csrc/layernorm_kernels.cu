@@ -317,12 +317,18 @@ void fused_add_rms_norm(torch::stable::Tensor& input,     // [..., hidden_size]
                         std::optional<torch::stable::Tensor> weight,
                         double epsilon) {
   STD_TORCH_CHECK(input.scalar_type() == residual.scalar_type());
+  STD_TORCH_CHECK(input.sizes().equals(residual.sizes()),
+                  "input and residual must have the same shape, got ",
+                  dims_str(input.sizes()), " and ", dims_str(residual.sizes()));
   STD_TORCH_CHECK(residual.stride(-1) == 1);
+  int hidden_size = input.size(-1);
   if (weight.has_value()) {
     STD_TORCH_CHECK(weight->scalar_type() == input.scalar_type());
     STD_TORCH_CHECK(weight->is_contiguous());
+    STD_TORCH_CHECK(weight->sizes().equals({hidden_size}),
+                    "weight must have shape [", hidden_size, "], got ",
+                    dims_str(weight->sizes()));
   }
-  int hidden_size = input.size(-1);
   // Each block advances by one token row. A view gives the row stride even
   // with singleton dimensions and rejects layouts that would require a copy.
   auto row_stride = [](const torch::stable::Tensor& t) {
