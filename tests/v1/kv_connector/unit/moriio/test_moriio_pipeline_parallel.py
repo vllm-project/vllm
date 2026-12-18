@@ -138,6 +138,7 @@ def _decode_scheduler(*, send: bool = False) -> _DecodeScheduler:
 def _prefill_scheduler(pp_size: int, tp_size: int, host: str, notify_port: int):
     """The prefill-side state request_finished reads."""
     scheduler = SimpleNamespace(
+        pd_replay=None,
         is_producer=True,
         _unfinished_write_sends=set(),
         _is_hma_required=False,

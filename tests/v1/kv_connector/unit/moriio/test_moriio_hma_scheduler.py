@@ -1369,6 +1369,7 @@ def _report_read_result(scheduler, meta, dst_block_ids, read_failed):
         worker._record_failed_recv("req")
     connector = _FakeConnector(scheduler)
     connector.connector_worker = worker
+    connector.bind_connector_metadata(meta)
     scheduler.update_connector_output(
         KVConnectorOutput(
             invalid_block_ids=connector.get_block_ids_with_load_errors(),

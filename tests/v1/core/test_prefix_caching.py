@@ -7613,6 +7613,63 @@ def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
     assert manager.estimate_cached_tokens(request) == 3 * block_size
 
 
+class _ReleaseClassifier:
+    def reset(self):
+        pass
+
+    def __init__(self, redundant):
+        self.redundant = redundant
+        self.batches = []
+        self.reused = []
+
+    def classify(self, blocks):
+        self.batches.append(list(blocks))
+        return [b.block_id in self.redundant for b in blocks]
+
+    def on_reuse(self, block):
+        self.reused.append(block)
+
+
+def test_freed_classification_preserves_batches_and_refree_order():
+    pool = BlockPool(9, enable_caching=True, hash_block_size=4)
+    blocks = pool.get_new_blocks(5)
+    request = make_request("classify", list(range(20)), 4, sha256)
+    pool.cache_full_blocks(request, blocks, 0, 5, 4, 0)
+    classifier = _ReleaseClassifier({b.block_id for b in blocks[:4]})
+    pool.eviction_order_policy = classifier
+    pool.free_blocks([blocks[1], blocks[0]])
+    pool.free_blocks([blocks[3], blocks[2]])
+    cached = lambda: [
+        b for b in pool.free_block_queue.iter_blocks_after(None) if b.block_hash
+    ]
+    assert cached() == [blocks[3], blocks[2], blocks[1], blocks[0]]
+    pool.touch([blocks[1]])
+    assert classifier.reused == [blocks[1]]
+    pool.free_blocks([blocks[1]])
+    assert cached() == [blocks[1], blocks[3], blocks[2], blocks[0]]
+    assert classifier.batches == [blocks[1::-1], blocks[3:1:-1], [blocks[1]]]
+    assert pool.get_new_blocks(3) == [blocks[1], blocks[2], blocks[3]]
+
+
+def test_freed_classification_uses_each_owning_pool_once():
+    pools = [BlockPool(5, enable_caching=True, hash_block_size=4) for _ in range(2)]
+    request = make_request("multi-pool", list(range(8)), 4, sha256)
+    groups = [p.get_new_blocks(2) for p in pools]
+    classifiers = [_ReleaseClassifier({1}), _ReleaseClassifier({2})]
+    for pool, blocks, classifier in zip(pools, groups, classifiers):
+        pool.cache_full_blocks(request, blocks, 0, 2, 4, 0)
+        pool.eviction_order_policy = classifier
+    pools[0].touch([groups[0][0]])
+    pools[0].free_blocks([groups[1][0], groups[0][1], groups[1][1], groups[0][0]])
+    assert classifiers[0].batches == [[groups[0][1]]]
+    assert classifiers[1].batches == [groups[1]]
+    assert [
+        b for b in pools[1].free_block_queue.iter_blocks_after(None) if b.block_hash
+    ] == groups[1][::-1]
+    pools[0].free_blocks([groups[0][0]])
+    assert classifiers[0].batches[-1] == [groups[0][0]]
+
+
 def _run_mamba_finished_request(
     manager: KVCacheManager, request: Request, chunk_ends: list[int]
 ) -> int:
