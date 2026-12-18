@@ -24,7 +24,6 @@
 """Inference-only Qwen3MoE model compatible with HuggingFace weights."""
 
 from collections.abc import Iterable
-from itertools import islice
 from typing import Any
 
 import torch
@@ -61,6 +60,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.model_executor.specialized_decode import specialized_decode_layers
 from vllm.sequence import IntermediateTensors
 
 from .interfaces import (
@@ -503,9 +503,8 @@ class Qwen3MoeModel(nn.Module, EagleModelMixin):
         aux_hidden_states = self._maybe_add_hidden_state(
             [], self.start_layer, hidden_states, residual
         )
-        for layer_idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            start=self.start_layer,
+        for layer_idx, layer in specialized_decode_layers(
+            self, positions, intermediate_tensors
         ):
             hidden_states, residual = layer(positions, hidden_states, residual)
             self._maybe_add_hidden_state(
@@ -547,6 +546,7 @@ class Qwen3MoeForCausalLM(
     MixtureOfExperts,
     SupportsQuant,
 ):
+    supports_decode_provider = True
     hf_to_vllm_mapper = Qwen3MoeModel.hf_to_vllm_mapper
     packed_modules_mapping = {
         "qkv_proj": [
