@@ -829,6 +829,8 @@ class ECCPUScheduler:
         except _RemoteUnavailable:
             raise
         except Exception as error:
+            # Failed starts never reach the session results poll.
+            self._stats.increase_counter(ECCPUMetricName.REMOTE_FAILURES)
             logger.exception(
                 "EC consumer: failed to start NIXL xfer mm_hash=%s", mm_hash
             )

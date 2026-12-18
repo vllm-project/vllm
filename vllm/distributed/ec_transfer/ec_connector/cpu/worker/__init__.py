@@ -8,7 +8,7 @@ blocks to copy in each direction.
 """
 
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -474,7 +474,7 @@ class ECCPUWorker:
         )
 
     @contextmanager
-    def time_encoder_forward(self) -> Iterator[None]:
+    def time_encoder_forward(self) -> Generator[None, None, None]:
         if not self._is_save_rank:
             yield
             return

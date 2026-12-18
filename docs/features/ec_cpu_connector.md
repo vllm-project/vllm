@@ -182,6 +182,7 @@ sum by (model_name) (rate(vllm:ec_cpu_remote_hits_total[5m]))
 ```
 
 A shared read counts once regardless of how many requests await it.
+Connection and transfer startup failures count as terminal failures.
 Local cache hits bypass the remote read. Retryable responses increment
 `vllm:ec_cpu_remote_retries_total` separately. A window with no terminal
 reads has no defined hit rate.
