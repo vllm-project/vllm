@@ -382,6 +382,26 @@ class AmdKernelsConfig:
     the `--monokernel` decode kernel; the stock online MXFP8 linears are W8A8).
     Off: no copy, both routes stay on the stock linears."""
 
+    ergo_fused_ep_prefill: bool = False
+    """Ergo `moe_fused_ep` route: on token-sharded prefill steps
+    (`VLLM_RESIDUAL_SP_MIN_TOKENS`), run `amd_kernels` fused expert-parallel
+    MoE (`moe.relu2_norm_expert_parallel`, BF16 combine) together with
+    replicated shared-expert weights so the MoE block needs no TP all-gather
+    or reduce-scatter. Requires expert parallelism without EPLB."""
+
+    ergo_fused_ep_shared_mxfp8: bool = False
+    """With `ergo_fused_ep_prefill` on MX-capable ROCm hardware (CDNA4+), store
+    the replicated prefill shared expert as preshuffled MXFP8 and quantize its
+    activations to MXFP8 (~8.1 GiB vs ~15.8 GiB per GPU at TP8 for BF16). Off
+    by default: on real checkpoint layers MXFP8 adds about 2-4% relative error
+    on the shared expert's output against BF16's 0.2-0.3%. Falls back to BF16
+    when MXFP8 is unavailable."""
+
+    ergo_prefill_fp8kv_max_query_len: int = Field(default=4096, gt=0)
+    """Ergo `attn_prefill_fp8kv` route: largest `max_seqlen_q` routed to
+    `amd_kernels` `fp8kv_prefill` (default 4096; raising to 8192 covers
+    8K-token chunked-prefill extends over long FP8 global KV prefixes)."""
+
     @field_validator("disabled_routes", mode="before")
     @classmethod
     def _split_disabled_routes(cls, value: Any) -> Any:

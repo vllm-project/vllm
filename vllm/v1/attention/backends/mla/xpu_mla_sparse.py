@@ -75,7 +75,7 @@ class XPUMLASparseMetadata(SparseMLACommonMetadata):
 
 class XPUMLASparseMetadataBuilder(SparseMLACommonMetadataBuilder[XPUMLASparseMetadata]):
     metadata_cls = XPUMLASparseMetadata
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
 
     def __init__(
         self,
