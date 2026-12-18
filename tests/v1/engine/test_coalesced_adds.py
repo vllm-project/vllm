@@ -18,7 +18,7 @@ from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import RequestOutputKind
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
 from vllm.v1.engine.async_llm import AsyncLLM
-from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
 from vllm.v1.engine.core_client import (
     AsyncMPClient,
     _with_packed_prompt,
@@ -419,8 +419,7 @@ def make_engine() -> tuple[EngineCoreProc, list[Any]]:
     engine = object.__new__(EngineCoreProc)
     engine.input_queue = queue.Queue()
     engine._deferred_inputs = deque()
-    engine._reject_add_in_shutdown = lambda request: False  # type: ignore[method-assign]
-    engine._reject_add_while_paused = lambda request: request == "paused"  # type: ignore[method-assign]
+    engine._reject_add = lambda request: request == "paused"  # type: ignore[method-assign]
     added: list[Any] = []
 
     def add_request(request: Any, request_wave: int = 0) -> None:
@@ -434,6 +433,18 @@ def test_engine_admits_every_request_of_a_batch():
     engine, added = make_engine()
 
     engine._handle_client_request(ADD_BATCH, [("a", 0), ("paused", 0), ("b", 1)])
+
+    assert added == [("a", 0), ("b", 1)]
+
+
+def test_engine_batch_uses_the_add_rejection_check():
+    """ADD_BATCH members go through the same rejection check as ADD."""
+    engine, added = make_engine()
+    del engine._reject_add  # the real EngineCoreProc._reject_add
+    engine.shutdown_state = EngineShutdownState.RUNNING
+    engine.reject_new_requests = False
+
+    engine._handle_client_request(ADD_BATCH, [("a", 0), ("b", 1)])
 
     assert added == [("a", 0), ("b", 1)]
 

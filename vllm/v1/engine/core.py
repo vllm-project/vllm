@@ -2088,9 +2088,7 @@ class EngineCoreProc(EngineCore):
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ADD_BATCH:
             for req, request_wave in request:
-                if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(
-                    req
-                ):
+                if self._reject_add(req):
                     continue
                 self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
