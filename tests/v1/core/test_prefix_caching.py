@@ -61,6 +61,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     DFlashSlidingWindowManager,
     HiSparseDeviceManager,
     HiSparseHostManager,
@@ -8200,6 +8201,28 @@ def test_slab_keeps_whole_blocks_for_active_requests():
     for req in running:
         assert manager.allocate_slots(req, 16) is not None
     assert manager.get_num_free_slabs() == 0
+
+
+def test_ring_reserve_leaves_exclusive_requests_their_own_slabs():
+    config = _make_hybrid_kv_cache_config(16, 5, ["full"])
+    ring = CircularBufferManager.layer_config(
+        AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    )
+    config.kv_cache_groups = [
+        replace(config.kv_cache_groups[0], blocks_per_slab=4),
+        new_kv_cache_group(["ring"], ring, blocks_per_slab=4),
+    ]
+    manager = make_kv_cache_manager(
+        config, max_model_len=64, max_in_flight_tokens=64, hash_block_size=16
+    )
+    reqs = [make_request(str(i), [i] * 16, 16, sha256) for i in range(2)]
+    for req in reqs:
+        assert manager.allocate_slots(req, 16) is not None
+
+    # Each request holds one ring block, so the ring keeps one slab in reserve
+    # and the second request still gets a full-attention slab of its own.
+    first, second = (manager.get_block_ids(req.request_id)[0][0] for req in reqs)
+    assert first // 4 != second // 4
 
 
 @pytest.mark.parametrize("tokens", [80, 128])

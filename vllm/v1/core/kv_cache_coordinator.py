@@ -189,11 +189,8 @@ class KVCacheCoordinator(ABC):
         # enough capacity for one request before taking optional slabs.
         if len(self.device_managers) > 1:
             for m in self.device_managers:
-                peak = m.max_admission_blocks_per_request or cdiv(
-                    max_model_len, m.block_size
-                )
                 m.block_pool.slab_reserve = m.block_pool.slabs_to_cover(
-                    peak, free_blocks=0
+                    m.get_max_blocks_per_request(max_model_len), free_blocks=0
                 )
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers

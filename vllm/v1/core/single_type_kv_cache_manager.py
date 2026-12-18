@@ -363,6 +363,12 @@ class SingleTypeKVCacheManager(ABC):
         """Additional blocks for a speculative step."""
         return cdiv(num_tokens, self.block_size)
 
+    def get_max_blocks_per_request(self, max_model_len: int) -> int:
+        """The most blocks one request holds at once."""
+        return self.max_admission_blocks_per_request or cdiv(
+            max_model_len, self.block_size
+        )
+
     def get_state_headroom_blocks(self, request_id: str, num_tokens: int) -> int:
         """State blocks for other running requests to advance by `num_tokens`."""
         return 0
@@ -1615,6 +1621,9 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         vllm_config: "VllmConfig",
     ) -> int:
         # The ring occupies one block per request for its whole lifetime.
+        return 1
+
+    def get_max_blocks_per_request(self, max_model_len: int) -> int:
         return 1
 
     @classmethod
@@ -3236,6 +3245,9 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         self.blocks_per_request = self.manager_config.params.blocks_per_request
         self.hot_buffer_requests: set[str] = set()
         self.preallocated: dict[str, list[KVCacheBlock]] = {}
+
+    def get_max_blocks_per_request(self, max_model_len: int) -> int:
+        return self.blocks_per_request
 
     def request_hot_buffer(self, request_id: str) -> None:
         self.hot_buffer_requests.add(request_id)
