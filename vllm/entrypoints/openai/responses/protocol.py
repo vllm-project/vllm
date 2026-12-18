@@ -1200,6 +1200,37 @@ class ResponsesRequest(OpenAIBaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def validate_custom_tool_format(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        tools = data.get("tools")
+        if not isinstance(tools, list):
+            return data
+        for tool in tools:
+            if isinstance(tool, dict):
+                tool_dict = tool
+            elif hasattr(tool, "model_dump"):
+                tool_dict = tool.model_dump()
+            else:
+                continue
+            tool_format = tool_dict.get("format")
+            if (
+                tool_dict.get("type") == "custom"
+                and isinstance(tool_format, dict)
+                and tool_format.get("type") == "grammar"
+            ):
+                syntax = tool_format.get("syntax")
+                definition = tool_format.get("definition")
+                if isinstance(definition, str) and syntax in ("lark", "regex"):
+                    from vllm.tool_parsers.utils import compile_custom_tool_grammar
+
+                    compile_custom_tool_grammar(
+                        syntax, definition, str(tool_dict.get("name", ""))
+                    )
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def check_tool_usage(cls, data):
         if not isinstance(data, dict):
             return data

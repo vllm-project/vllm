@@ -14,6 +14,7 @@ from xgrammar import get_model_structural_tag as get_xgrammar_builtin_structural
 from xgrammar.testing import _is_grammar_accept_string
 
 import vllm.envs as envs
+import vllm.logger as vllm_logger
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedFunction,
     ChatCompletionNamedToolChoiceParam,
@@ -101,6 +102,51 @@ def sample_tools_strict() -> list[ChatCompletionToolsParam]:
             },
         )
     ]
+
+
+@pytest.fixture()
+def recorded_warnings(monkeypatch) -> list[str]:
+    """Record `warning_once` calls instead of mutating its process-wide cache."""
+    messages: list[str] = []
+    monkeypatch.setattr(
+        vllm_logger,
+        "_print_warning_once",
+        lambda _logger, message, *_args, **_kwargs: messages.append(message),
+    )
+    return messages
+
+
+# Pure-Python assertion; skip the GPU-only global cleanup in tests/conftest.py.
+@pytest.mark.skip_global_cleanup
+def test_custom_tool_grammar_fallback_is_explicit(
+    recorded_warnings: list[str],
+) -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "input": "hi",
+            "tools": [
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "format": {
+                        "type": "grammar",
+                        "syntax": "lark",
+                        "definition": 'start: "apply_patch"',
+                    },
+                }
+            ],
+        }
+    )
+
+    tag = get_model_structural_tag(
+        "qwen_3_coder",
+        request.tools,
+        request.tool_choice,
+        reasoning=False,
+    )
+
+    assert isinstance(tag, StructuralTag)
+    assert any("not enforced by the sampler" in m for m in recorded_warnings)
 
 
 def test_supported_structural_tag_models_include_vllm_builtins():
