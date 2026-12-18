@@ -89,6 +89,7 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         device_type: None,
         kv_connectors: Vec::new(),
         kv_cache_metrics: false,
+        suffix_corpus_capacity: 0,
     }
 }
 

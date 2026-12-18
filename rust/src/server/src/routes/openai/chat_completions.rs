@@ -12,7 +12,7 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use futures::{StreamExt as _, future};
+use futures::{FutureExt as _, StreamExt as _, future};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, debug, error, info};
@@ -687,6 +687,7 @@ async fn chat_completion_chunk_stream(
                     .await;
                 }
 
+                let _ = stream.next().now_or_never();
                 return Ok(());
             }
             Err(error) => {

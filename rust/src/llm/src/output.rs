@@ -18,6 +18,7 @@ use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_engine_core_client::{
     AbortCause, EngineCoreOutputStream, EngineCoreStreamDelivery, EngineCoreStreamOutput,
+    SuffixCorpusAdmission,
 };
 
 use crate::RequestTimestamps;
@@ -99,6 +100,8 @@ pub struct GeneratePromptInfo {
     pub prompt_logprobs: Option<Logprobs>,
     /// Log probabilities of `prompt_logprob_token_ids`, when requested.
     pub prompt_token_id_logprobs: Option<WireNdArray>,
+    /// Capability for admitting final output on the engine that owns this request.
+    pub suffix_corpus_admission: Option<SuffixCorpusAdmission>,
 }
 
 /// The reason a request finished.
@@ -226,6 +229,11 @@ pub struct GenerateOutput {
 }
 
 impl GenerateOutput {
+    /// Take the capability for admitting this request's final output.
+    pub fn take_suffix_corpus_admission(&mut self) -> Option<SuffixCorpusAdmission> {
+        self.prompt_info.as_mut()?.suffix_corpus_admission.take()
+    }
+
     /// Returns the prompt token IDs when this output carries
     /// [`GeneratePromptInfo`].
     ///
@@ -299,6 +307,7 @@ impl GenerateOutput {
                     prompt_token_ids: ids,
                     prompt_logprobs: None,
                     prompt_token_id_logprobs: None,
+                    suffix_corpus_admission: None,
                 })
             }),
             token_ids,
@@ -339,7 +348,7 @@ impl GenerateOutputStream {
     pub(crate) fn new(
         prompt_token_ids: Arc<[u32]>,
         remote_prefill_cached_tokens: Option<usize>,
-        raw_stream: EngineCoreOutputStream,
+        mut raw_stream: EngineCoreOutputStream,
         request_metrics: RequestMetricsTracker,
         request_guard: RequestGuard,
     ) -> Self {
@@ -349,6 +358,7 @@ impl GenerateOutputStream {
                 prompt_token_ids,
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
+                suffix_corpus_admission: raw_stream.take_suffix_corpus_admission(),
             })),
             raw_stream,
             request_metrics,

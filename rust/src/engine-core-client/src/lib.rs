@@ -16,7 +16,8 @@ mod transport;
 
 pub use client::{
     AbortCause, CoordinatorMode, EngineCoreClient, EngineCoreClientConfig, EngineCoreOutputStream,
-    EngineCoreStreamDelivery, EngineCoreStreamOutput, NotReady, RequestObserver, TransportMode,
+    EngineCoreStreamDelivery, EngineCoreStreamOutput, NotReady, RequestObserver,
+    SuffixCorpusAdmission, TransportMode,
 };
 pub use error::{Error, Result};
 pub use transport::{ENGINE_CORE_DEAD_SENTINEL, EngineId};

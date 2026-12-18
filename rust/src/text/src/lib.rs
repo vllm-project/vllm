@@ -303,12 +303,29 @@ impl TextLlm {
         Ok(streams.pop().expect("one output stream per sample"))
     }
 
+    /// Generate for a gRPC relay whose caller can apply additional output policy.
+    pub async fn generate_for_relay(&self, request: TextRequest) -> Result<impl TextOutputStream> {
+        let mut streams = self.generate_n_with_admission(request, NonZeroU32::MIN, false).await?;
+        Ok(streams.pop().expect("one output stream per sample"))
+    }
+
     /// Tokenize and lower one request once, submit it as `n` parallel samples,
     /// and stream each sample's incrementally decoded text, in index order.
     pub async fn generate_n(
         &self,
         request: TextRequest,
         n: NonZeroU32,
+    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        self.generate_n_with_admission(request, n, true).await
+    }
+
+    /// Submit parallel samples while controlling whether final decoded outputs
+    /// can populate the suffix corpus.
+    pub async fn generate_n_with_admission(
+        &self,
+        request: TextRequest,
+        n: NonZeroU32,
+        admit_suffix_corpus: bool,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
         // Like Python's `render_completion`, record successful renders
         // (tokenization).
@@ -319,18 +336,27 @@ impl TextLlm {
             RenderRequestType::Completion,
             render_start.elapsed(),
         );
-        self.generate_prepared_n(prepared, n).await
+        self.generate_prepared_n_with_admission(prepared, n, admit_suffix_corpus).await
     }
 
     /// Submit one already prepared request as `n` parallel samples and stream
     /// each sample's incrementally decoded text, in index order.
     pub async fn generate_prepared_n(
         &self,
+        prepared: PreparedTextRequest,
+        n: NonZeroU32,
+    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        self.generate_prepared_n_with_admission(prepared, n, true).await
+    }
+
+    async fn generate_prepared_n_with_admission(
+        &self,
         PreparedTextRequest {
             text_request,
             generate_request,
         }: PreparedTextRequest,
         n: NonZeroU32,
+        admit_suffix_corpus: bool,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
         // Like Python's `SamplingParams`, checked against the resolved
         // temperature, after model generation-config defaults. Python raises a
@@ -344,12 +370,13 @@ impl TextLlm {
         Ok(raw_streams
             .into_iter()
             .map(|raw_stream| {
-                output::decoded_text_event_stream(
+                output::decoded_text_event_stream_with_admission(
                     text_request.request_id.clone(),
                     tokenizer.clone(),
                     raw_stream,
                     text_request.decode_options.clone(),
                     text_request.intermediate,
+                    admit_suffix_corpus && n == NonZeroU32::MIN,
                 )
             })
             .collect())

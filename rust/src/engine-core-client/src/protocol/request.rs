@@ -28,6 +28,7 @@ pub enum EngineCoreRequestType {
     Abort = 1,
     StartDpWave = 2,
     Utility = 3,
+    AddSuffixCorpus = 7,
 }
 
 impl EngineCoreRequestType {
@@ -43,6 +44,7 @@ impl EngineCoreRequestType {
             1 => Some(Self::Abort),
             2 => Some(Self::StartDpWave),
             3 => Some(Self::Utility),
+            7 => Some(Self::AddSuffixCorpus),
             _ => None,
         }
     }
@@ -55,6 +57,7 @@ impl EngineCoreRequestType {
             Self::Abort => b"\x01",
             Self::StartDpWave => b"\x02",
             Self::Utility => b"\x03",
+            Self::AddSuffixCorpus => b"\x07",
         })
     }
 }

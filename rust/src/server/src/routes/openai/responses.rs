@@ -26,7 +26,7 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
-use futures::{Stream, StreamExt as _, pin_mut};
+use futures::{FutureExt as _, Stream, StreamExt as _, pin_mut};
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, error, info, trace};
 use vllm_chat::{
@@ -187,6 +187,7 @@ async fn collect_responses(
         return Err(engine_error(error.as_deref()));
     }
     items.on_stream_end(Some(&terminal.finish_reason));
+    let _ = stream.next().now_or_never();
 
     if *enable_log_requests {
         info!(
@@ -408,6 +409,7 @@ async fn responses_event_stream(
     }
     let output = items.into_output_items();
 
+    let received_terminal = terminal.is_some();
     let final_response = match terminal {
         None => {
             error!("responses stream ended before the terminal done event");
@@ -431,6 +433,9 @@ async fn responses_event_stream(
         }
     };
     y.yield_ok(terminal_event(Arc::new(final_response))).await;
+    if received_terminal {
+        let _ = stream.next().now_or_never();
+    }
     Ok(())
 }
 

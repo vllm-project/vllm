@@ -183,6 +183,9 @@ pub struct EngineCoreReadyResponse {
     /// metrics.
     #[serde(default)]
     pub kv_cache_metrics: bool,
+    /// Maximum token capacity for frontend-approved suffix corpus entries.
+    #[serde(default)]
+    pub suffix_corpus_capacity: usize,
 }
 
 impl EngineCoreReadyResponse {
