@@ -6,7 +6,7 @@ and their selectors. Import kernels from here rather than from the scheme
 subpackages; add new kernels and selectors here too.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, TypeVar
@@ -318,7 +318,7 @@ _LINEAR_BACKEND_OVERRIDE: ContextVar[str | None] = ContextVar(
 
 
 @contextmanager
-def override_linear_backend(backend: str | None) -> Iterator[None]:
+def override_linear_backend(backend: str | None) -> Generator[None]:
     """Select kernels as if --linear-backend were `backend` (no-op if None).
 
     For layers vLLM derives at runtime outside the config that selects their
