@@ -434,7 +434,7 @@ impl LoraManager {
             load_inplace,
             ..adapter.to_request()
         };
-        // A cancelled load also leaves further DP updates blocked.
+        // Stays set if the reconciliation below cannot list the ranks' adapters.
         *load_failed = static_dp;
         let loaded = engine_core_client.add_lora(&lora_request).await;
         if static_dp && !matches!(&loaded, Ok(true)) {

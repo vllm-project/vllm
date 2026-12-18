@@ -2838,6 +2838,72 @@ async fn static_dp_lora_load_failure_recovers_only_when_no_rank_kept_the_adapter
     }
 }
 
+/// A LoRA load whose caller goes away still finishes on the engines, so the
+/// registry records it, with or without static DP (where an unrecorded load
+/// would also block every later one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn lora_load_completes_after_the_caller_goes_away() {
+    for data_parallel_size in [1, 2] {
+        let mut ready = default_ready_response();
+        ready.supports_lora = true;
+        ready.effective_data_parallel_size = data_parallel_size;
+        ready.max_loras = 2;
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (state, engine_task) =
+            test_admin_state_with_ready_and_engine_script(ready, move |dealer, push| {
+                boxed_test_future(async move {
+                    let mut hold = Some((received_tx, release_rx));
+                    for name in ["alice", "bob"] {
+                        let frames = recv_engine_message(dealer).await;
+                        let value = decode_value(&frames[1]).unwrap();
+                        let call = value.as_array().unwrap();
+                        assert_eq!(call[2], Value::from("add_lora"), "{name}");
+                        if let Some((received, release)) = hold.take() {
+                            received.send(()).unwrap();
+                            release.await.unwrap();
+                        }
+                        send_outputs(
+                            push,
+                            utility_outputs(call[1].as_u64().unwrap(), utility_result_value(true)),
+                        )
+                        .await;
+                    }
+                })
+            })
+            .await;
+        let app = build_router_with_gates(
+            state.clone(),
+            RouteGates {
+                runtime_lora_updating: true,
+                ..RouteGates::default()
+            },
+        );
+
+        let load = |name: &str| {
+            let body = json!({"lora_name": name, "lora_path": format!("org/{name}")});
+            let mut app = app.clone();
+            async move { post_json(&mut app, "/v1/load_lora_adapter", body).await }
+        };
+        // Drop the first load's handler once the engine holds its `add_lora`.
+        let first = tokio::spawn(load("alice"));
+        received_rx.await.unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        release_tx.send(()).unwrap();
+
+        // The update lock orders `bob` after the dropped `alice` load.
+        let (status, body) = load("bob").await;
+        assert_eq!(status, StatusCode::OK, "DP={data_parallel_size}: {body}");
+        let names = (state.served_loras().await.into_iter())
+            .map(|adapter| adapter.lora_name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["alice", "bob"], "DP={data_parallel_size}");
+        engine_task.finish().await;
+    }
+}
+
 /// Static DP LoRA keeps every rank's adapter slots equal, so a frontend that
 /// reaches only some of the DP ranks (external or hybrid load balancing)
 /// fails startup.
