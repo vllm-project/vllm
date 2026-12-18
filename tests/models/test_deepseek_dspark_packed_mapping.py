@@ -103,6 +103,7 @@ def test_deepseek_dspark_packed_modules_mapping(model_cls, target_cls):
 @pytest.mark.parametrize("skip_wkv", [True, False])
 def test_nvidia_dspark_context_wkv_proj_respects_ignored_layers(
     monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
     dspark_mod,
     skip_wkv: bool,
 ):
@@ -124,9 +125,6 @@ def test_nvidia_dspark_context_wkv_proj_respects_ignored_layers(
     monkeypatch.setattr(dspark_mod, "DSparkMarkovHead", DummyModule)
     monkeypatch.setattr(dspark_mod, "DSparkConfidenceHead", DummyModule)
     monkeypatch.setattr(dspark_mod, "_use_sequence_parallel", lambda _: False)
-    monkeypatch.setattr(
-        dspark_mod, "get_current_vllm_config", lambda: SimpleNamespace()
-    )
     if hasattr(dspark_mod, "maybe_init_gemm_rs"):
         monkeypatch.setattr(dspark_mod, "maybe_init_gemm_rs", lambda *a, **kw: False)
 
@@ -152,10 +150,10 @@ def test_nvidia_dspark_context_wkv_proj_respects_ignored_layers(
         dspark_markov_rank=8,
         enable_confidence_head=False,
     )
+    draft_model_config = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
+    default_vllm_config.model_config = draft_model_config
     vllm_config = SimpleNamespace(
-        speculative_config=SimpleNamespace(
-            draft_model_config=SimpleNamespace(hf_config=hf_config)
-        ),
+        speculative_config=SimpleNamespace(draft_model_config=draft_model_config),
         kernel_config=SimpleNamespace(moe_backend="auto"),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
         quant_config=quant_config,
