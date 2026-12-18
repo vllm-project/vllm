@@ -140,7 +140,7 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> list[int]:
-        kwargs = params.chat_template_kwargs or {}
+        kwargs = params.chat_template_kwargs
 
         if not self._is_inkling2 and params.continue_final_message:
             raise ValueError("Inkling renderer does not support continue_final_message")

@@ -138,9 +138,6 @@ class _BaseChatParams:
     chat_template_content_format: "ChatTemplateContentFormatOption" = "auto"
     """The format of the chat template."""
 
-    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
-    """The kwargs to pass to the chat template."""
-
     media_io_kwargs: dict[str, dict[str, Any]] | None = None
     """Per-modality kwargs for media I/O (loading/decoding images, videos, etc.)."""
 
@@ -161,6 +158,9 @@ class _BaseChatParams:
 class RawChatParams(_BaseChatParams):
     """Request parameters before applying renderer defaults."""
 
+    chat_template_kwargs: dict[str, Any] | None = None
+    """Template kwargs supplied by the request."""
+
     reasoning_effort: str | None = None
     """Raw request-level reasoning effort, resolved before rendering."""
 
@@ -168,6 +168,9 @@ class RawChatParams(_BaseChatParams):
 @dataclass(frozen=True, slots=True)
 class ChatParams(_BaseChatParams):
     """Effective chat parameters without injecting defaults into template kwargs."""
+
+    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
+    """The kwargs to pass to the chat template."""
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""

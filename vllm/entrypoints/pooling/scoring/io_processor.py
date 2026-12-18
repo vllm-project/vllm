@@ -817,7 +817,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         chat_params = self.renderer.resolve_chat_params(
             RawChatParams(
                 chat_template_content_format=chat_template_content_format or "auto",
-                chat_template_kwargs=chat_template_kwargs or {},
+                chat_template_kwargs=chat_template_kwargs,
             ),
             template_config=self.chat_template_config,
         )

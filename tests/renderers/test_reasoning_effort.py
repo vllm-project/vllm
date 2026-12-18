@@ -41,7 +41,7 @@ def _call_resolve(
     effort: str | None = None,
     kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    params = RawChatParams(reasoning_effort=effort, chat_template_kwargs=kwargs or {})
+    params = RawChatParams(reasoning_effort=effort, chat_template_kwargs=kwargs)
     return renderer.resolve_chat_params(params).chat_template_kwargs
 
 

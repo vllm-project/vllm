@@ -155,7 +155,7 @@ class ReadPromptRequest(OpenAIBaseModel):
     cache_salt: str | None = None
 
     def build_chat_params(self) -> RawChatParams:
-        return RawChatParams(chat_template_kwargs=self.chat_template_kwargs or {})
+        return RawChatParams(chat_template_kwargs=self.chat_template_kwargs)
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(

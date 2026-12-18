@@ -67,9 +67,7 @@ def _make_chat_params(
     return RawChatParams(
         chat_template=chat_template,
         chat_template_content_format=chat_template_content_format,  # type: ignore[arg-type]
-        chat_template_kwargs=(
-            chat_template_kwargs if chat_template_kwargs is not None else {}
-        ),
+        chat_template_kwargs=chat_template_kwargs,
         reasoning_effort=reasoning_effort,
         media_io_kwargs=media_io_kwargs,
         mm_processor_kwargs=mm_processor_kwargs,
@@ -488,9 +486,11 @@ class TestResolveChatParamsTemplateKwargs:
     """Request kwargs override resolver kwargs and config defaults when set."""
 
     def test_implicit_flags_do_not_change_template_kwargs(self, make_renderer) -> None:
-        resolved = _call_resolve(make_renderer(), RawChatParams())
+        request = RawChatParams(chat_template_kwargs=None)
+        resolved = _call_resolve(make_renderer(), request)
 
         assert isinstance(resolved, ChatParams)
+        assert resolved.chat_template_kwargs == {}
         assert resolved.add_generation_prompt is True
         assert resolved.continue_final_message is False
         kwargs = resolved.get_apply_chat_template_kwargs()
@@ -510,7 +510,7 @@ class TestResolveChatParamsTemplateKwargs:
         kwargs = resolved.get_apply_chat_template_kwargs()
         assert kwargs["add_generation_prompt"] is False
         assert kwargs["continue_final_message"] is True
-        assert request.chat_template_kwargs["continue_final_message"] is None
+        assert overrides["continue_final_message"] is None
 
     def test_template_kwargs_merged_into_defaults(self, make_renderer) -> None:
         renderer = make_renderer(
