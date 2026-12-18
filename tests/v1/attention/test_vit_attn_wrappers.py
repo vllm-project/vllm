@@ -91,3 +91,30 @@ def test_sdpa_output_layout_without_cu_seqlens():
     output = vit_attn_wrappers.vit_torch_sdpa_wrapper(q, q, q)
 
     assert output.is_contiguous()
+
+
+@pytest.mark.parametrize("enable_gqa", [False, True])
+def test_sdpa_bounded_scores_match_unchunked(monkeypatch, enable_gqa):
+    """Chunking the queries to bound the score matrix does not change the
+    result, and a small budget really splits the call."""
+    torch.manual_seed(0)
+    num_heads, num_kv_heads = 4, (2 if enable_gqa else 4)
+    q = torch.randn(1, 37, num_heads, 16)
+    k = torch.randn(1, 37, num_kv_heads, 16)
+    v = torch.randn(1, 37, num_kv_heads, 16)
+    expected = vit_attn_wrappers.apply_sdpa(q, k, v, enable_gqa=enable_gqa)
+
+    calls = []
+    real_sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    def spy(*args, **kwargs):
+        calls.append(args[0].shape[2])
+        return real_sdpa(*args, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", spy)
+    # One query row of scores is 1 * 4 * 37 * 4 bytes: allow 8 rows per call.
+    monkeypatch.setattr(vit_attn_wrappers, "_SDPA_MAX_SCORE_BYTES", 8 * 4 * 37 * 4)
+    out = vit_attn_wrappers.apply_sdpa(q, k, v, enable_gqa=enable_gqa)
+
+    assert calls == [8, 8, 8, 8, 5]
+    torch.testing.assert_close(out, expected, atol=1e-6, rtol=1e-6)
