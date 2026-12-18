@@ -17,6 +17,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
@@ -65,6 +66,16 @@ class GroupOffloadConfig(NamedTuple):
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
+
+    def num_load_blocks(self, local_tokens: int, end: int) -> int:
+        # Allocation skips whole blocks, even within an offloaded chunk.
+        params = self.manager_config.params
+        if isinstance(params, SlidingWindowManager.Params):
+            reach = self.manager_cls.sliding_window_reach(self.manager_config)
+            local_tokens = max(local_tokens, end - reach)
+        elif isinstance(params, ChunkedLocalAttentionManager.Params):
+            local_tokens = max(local_tokens, end - end % params.attention_chunk_size)
+        return cdiv(end, self.tokens_per_block) - local_tokens // self.tokens_per_block
 
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks
@@ -120,6 +131,8 @@ class SchedulerOffloadConfig(NamedTuple):
     sync_load_budget_bytes: int = 0
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
+    # Per pipeline stage, in offloaded group order. Only needed for windowed hits.
+    load_block_bytes: tuple[tuple[int, ...], ...] = ()
 
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
@@ -264,6 +277,33 @@ class SchedulerOffloadConfig(NamedTuple):
             )
             sync_load_budget_bytes = 0
 
+        load_block_bytes = []
+        if sync_load_budget_bytes and any(
+            g.sliding_window_size_in_chunks is not None for g in kv_group_configs
+        ):
+            layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+            for stage in kv_cache_config.pipeline_stages:
+                groups = kv_cache_config.stage_groups(stage.layers)
+                selected = [groups[g.group_idx] for g in kv_group_configs]
+                # The worker copies the entire slot for packed pages, but
+                # only the unpadded payload for per-layer transfers.
+                packed = layout.is_block_outermost and (
+                    any(len(g.kv_cache_specs) > 1 for g in selected)
+                    or len({g.page_size_bytes for g in selected if g.kv_cache_specs})
+                    > 1
+                )
+                load_block_bytes.append(
+                    tuple(
+                        stage.bytes_per_block
+                        if packed
+                        else sum(
+                            s.unpadded_page_size_bytes
+                            for s in g.kv_cache_specs.values()
+                        )
+                        for g in selected
+                    )
+                )
+
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -275,6 +315,7 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             sync_load_budget_bytes=sync_load_budget_bytes,
+            load_block_bytes=tuple(load_block_bytes),
             # Sized for the pipeline stage with the most bytes per token.
             kv_bytes_per_token=max(
                 sum(
