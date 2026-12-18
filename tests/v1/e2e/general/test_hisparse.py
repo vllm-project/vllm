@@ -23,6 +23,7 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 
@@ -364,6 +365,70 @@ def test_hisparse_extensible_kv_cache(
 
     assert extensible_caches == fixed_caches
     assert extensible == fixed
+
+
+@pytest.mark.skipif(
+    current_platform.get_hisparse_backend_cls() is None,
+    reason="HiSparse is not supported on this platform",
+)
+@create_new_process_for_each_test()
+def test_hisparse_mtp_draft_with_own_kv_cache_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+    vllm_runner: type[VllmRunner],
+):
+    """A bf16 MTP draft next to an fp8_ds_mla target gets its own hot group."""
+    _skip_without_sparse_mla()
+    narrow_dummy_fp8_init(monkeypatch)
+    monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
+
+    def shrink_config(config):
+        config = _shrink_config(config)
+        if not any("MTP" in arch for arch in config.architectures):
+            # 14 indexer pages leave room for the last target page plus the
+            # larger draft page, so both would be packed into one hot group.
+            config.num_hidden_layers = 13
+        return config
+
+    with vllm_runner(
+        MODEL,
+        load_format="dummy",
+        hf_overrides=shrink_config,
+        kv_cache_dtype="fp8_ds_mla",
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(device_buffer_size=512)
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="HiSparseConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"host_pool_gib": 1},
+        ),
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": 1,
+            "kv_cache_dtype": "auto",
+        },
+        block_size=64,
+        max_model_len=320,
+        max_num_seqs=2,
+        num_gpu_blocks_override=256,
+        enforce_eager=True,
+    ) as runner:
+        engine = runner.llm.llm_engine.engine_core.engine_core
+        hot_groups = [
+            group
+            for group in engine.scheduler.kv_cache_config.kv_cache_groups
+            if issubclass(group.manager_cls, HiSparseHotManager)
+        ]
+        page_sizes = [
+            {spec.page_size_bytes for spec in group.kv_cache_specs.values()}
+            for group in hot_groups
+        ]
+        assert all(len(sizes) == 1 for sizes in page_sizes)
+        assert len(set().union(*page_sizes)) == 2
+
+        prompt = [1000 + i for i in range(129)]
+        [(output_ids, _)] = runner.generate_greedy([prompt], max_tokens=8)
+        assert len(output_ids) == len(prompt) + 8
 
 
 @pytest.mark.skipif(

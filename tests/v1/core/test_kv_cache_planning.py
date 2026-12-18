@@ -54,6 +54,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.hisparse.layout import (
+    HISPARSE_DEVICE_SUFFIX,
+    HISPARSE_HOT_SUFFIX,
     get_hisparse_kv_cache_groups,
 )
 from vllm.v1.kv_cache_interface import (
@@ -287,6 +289,73 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         group.manager_config == HiSparseHotManager.config(blocks_per_request=5)
         for group in hot_groups
     )
+
+
+@pytest.mark.parametrize(
+    "draft_index,expected",
+    [
+        (13, [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9], [10, 11], [12], [13]]),
+        (5, [[0, 1], [2, 3], [4], [5], [6, 7], [8, 9], [10, 11], [12, 13]]),
+    ],
+)
+@pytest.mark.parametrize("draft_change", ["kv_cache_dtype", "block_stride_alignment"])
+def test_hisparse_hot_groups_split_on_draft_page_key(
+    monkeypatch, draft_index, expected, draft_change
+):
+    """A draft page size or alignment change starts a new hot group, both ways."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    target = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8_ds_mla",
+        state_content_bytes=656,
+        cache_role=SparseCacheRole.SPARSE,
+        is_index_group_leader=True,
+    )
+    if draft_change == "kv_cache_dtype":
+        draft = replace(
+            target,
+            dtype=torch.bfloat16,
+            cache_dtype_str="auto",
+            state_content_bytes=None,
+        )
+    else:
+        draft = replace(target, block_stride_alignment=1024)
+    indexer = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=132,
+        dtype=torch.uint8,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    # 14 indexer pages (14 x 8448 B) hold two 41984 B target pages, and also
+    # one target page plus the draft page (73728 B in bf16).
+    specs: dict[str, KVCacheLayerConfig] = {}
+    for i in range(14):
+        spec = draft if i == draft_index else target
+        specs[f"model.layers.{i}.self_attn"] = full_layer(spec)
+        specs[f"model.layers.{i}.self_attn.indexer"] = full_layer(indexer)
+    config = VllmConfig(model_config=ModelConfig(max_model_len=2048))
+    config.attention_config.hisparse_config = HiSparseConfig()
+    config.model_config.hf_config.index_topk = 2048
+
+    groups = get_hisparse_kv_cache_groups(config, specs)
+
+    assert groups is not None
+    for manager_cls, suffix in (
+        (HiSparseDeviceManager, HISPARSE_DEVICE_SUFFIX),
+        (HiSparseHotManager, HISPARSE_HOT_SUFFIX),
+    ):
+        assert [g.layer_names for g in groups if g.manager_cls is manager_cls] == [
+            [f"model.layers.{i}.self_attn{suffix}" for i in layers]
+            for layers in expected
+        ]
 
 
 @pytest.mark.parametrize(
