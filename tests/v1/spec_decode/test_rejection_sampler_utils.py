@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,10 +17,12 @@ from vllm.v1.watermarking.spec_decode import (
     _resolve_watermark_key,
     watermarked_rejection_sample,
 )
+from vllm.v1.worker.gpu.sample import topk_topp_triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.states import SamplingStates
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.draft_sampling import DraftSamplingMask
 from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
@@ -41,6 +44,72 @@ if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     )
 
 DEVICE = torch.device(current_platform.device_type)
+
+
+@pytest.mark.skipif(
+    not topk_topp_triton.is_supported(VOCAB_SIZE),
+    reason="Draft masking requires the Triton top-k/top-p filter",
+)
+def test_probabilistic_draft_samples_and_cache_use_truncated_support():
+    draft_vocab_size = VOCAB_SIZE + 1
+    target_vocab_size = VOCAB_SIZE
+    states = SamplingStates(3, target_vocab_size)
+    mask = DraftSamplingMask(3, draft_vocab_size, target_vocab_size, DEVICE)
+    temperatures = torch.tensor([1.0, 0.5, 1.0], device=DEVICE)
+    unmasked = torch.full(
+        (4, draft_vocab_size), -16, device=DEVICE, dtype=torch.bfloat16
+    )
+    unmasked[:, :4] = torch.tensor([0.0, -0.25, -0.5, -0.75], device=DEVICE)
+    logits = unmasked.clone()
+    idx_mapping = torch.tensor([1, 0, 2, -1], device=DEVICE)
+    cache = torch.zeros((3, 1, draft_vocab_size), device=DEVICE, dtype=logits.dtype)
+    seeds = torch.arange(3, device=DEVICE)
+    positions = torch.zeros(4, device=DEVICE, dtype=torch.int64)
+    step = torch.tensor(0, device=DEVICE)
+
+    def draw():
+        mask.apply(logits, idx_mapping, temperatures)
+        return gumbel_sample(
+            logits,
+            idx_mapping,
+            temperatures,
+            seeds,
+            positions,
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=cache,
+            logits_cache_col=step,
+        )
+
+    draw()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        tokens = draw()
+    graph.replay()
+    torch.testing.assert_close(logits, unmasked, atol=0, rtol=0)
+
+    states.add_request(0, SamplingParams(temperature=1.0, top_k=1))
+    states.add_request(1, SamplingParams(temperature=0.5, top_p=0.5))
+    states.add_request(2, SamplingParams(temperature=1.0))
+    states.apply_staged_writes()
+    mask.prepare(states, np.arange(3))
+    workspace = topk_topp_triton.buffers(
+        logits.device, logits.shape[0], draft_vocab_size
+    )
+    old_state = weakref.ref(workspace["state"])
+    more_rows = workspace["state"].numel() + 1
+    del workspace
+    larger_workspace = topk_topp_triton.buffers(
+        logits.device, more_rows, draft_vocab_size
+    )
+    assert old_state() is not None and old_state() is not larger_workspace["state"]
+    graph.replay()
+
+    assert tokens[0].item() in (0, 1)
+    assert tokens[1].item() == 0
+    assert torch.isfinite(cache[:, 0]).sum(dim=-1).tolist() == [1, 2, draft_vocab_size]
+    assert cache[1, 0, 1].item() == -0.25
+    assert torch.isfinite(logits[-1]).all()
 
 
 def _draft_logits(
