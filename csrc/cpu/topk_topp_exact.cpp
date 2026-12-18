@@ -1283,7 +1283,7 @@ void row_pass(const Shape& sh, const float* logits, Work& wk, int row,
                      hi - lo,
                      nullptr,
                      lo};
-  const int64_t seg = static_cast<int64_t>(row) * kMaxSplits + split;
+  const int64_t seg = static_cast<int64_t>(row) * sh.splits + split;
   wk.segment[seg] = compact(chunk, Bracket{}, rp.bracket, rp.row_max, true,
                             wk.seg_x.data() + seg * kSegment,
                             wk.seg_i.data() + seg * kSegment,
@@ -1299,7 +1299,7 @@ void resume_row(const Shape& sh, const float* logits, Work& wk, Scratch& sc,
   const RowPass& rp = wk.row_pass[row];
   Split r;
   for (int s = 0; s < sh.splits; ++s) {
-    const Split& part = wk.segment[static_cast<int64_t>(row) * kMaxSplits + s];
+    const Split& part = wk.segment[static_cast<int64_t>(row) * sh.splits + s];
     r.above += part.above;
     r.m_above += part.m_above;
     r.inside += part.inside;
@@ -1310,7 +1310,7 @@ void resume_row(const Shape& sh, const float* logits, Work& wk, Scratch& sc,
   if (ok) {
     int taken = 0;
     for (int s = 0; s < sh.splits; ++s) {
-      const int64_t seg = static_cast<int64_t>(row) * kMaxSplits + s;
+      const int64_t seg = static_cast<int64_t>(row) * sh.splits + s;
       const int c = static_cast<int>(wk.segment[seg].inside);
       std::memcpy(sc.a.x.data() + taken, wk.seg_x.data() + seg * kSegment,
                   c * sizeof(float));
@@ -1410,13 +1410,6 @@ void cpu_topk_topp_exact(torch::Tensor& logits,
   grow(wk.cut, rows);
   grow(wk.active, rows);
   grow(wk.row_pass, rows);
-  grow(wk.segment, static_cast<size_t>(rows) * kMaxSplits);
-  if (sh.splits > 1) {  // segments of split row passes
-    const size_t seg = static_cast<size_t>(rows) * kMaxSplits * kSegment;
-    grow(wk.seg_x, seg);
-    grow(wk.seg_w, seg);
-    grow(wk.seg_i, seg);
-  }
   grow(wk.scratch, threads);
 
   float* x = logits.data_ptr<float>();
@@ -1424,6 +1417,15 @@ void cpu_topk_topp_exact(torch::Tensor& logits,
   bool any_sum = false;
   for (int row = 0; row < rows && !any_sum; ++row) {
     any_sum = needs_sum(sh, k_ptr, p_ptr, row);
+  }
+  // Only rows that need the row's mass take a split row pass. The workspace
+  // never shrinks, so size it by the splits in use, not kMaxSplits.
+  if (sh.splits > 1 && any_sum) {
+    grow(wk.segment, static_cast<size_t>(items));
+    const size_t seg = static_cast<size_t>(items) * kSegment;
+    grow(wk.seg_x, seg);
+    grow(wk.seg_w, seg);
+    grow(wk.seg_i, seg);
   }
   wk.any_row_pass.store(false, std::memory_order_relaxed);
   narrow_failed().store(false, std::memory_order_relaxed);
