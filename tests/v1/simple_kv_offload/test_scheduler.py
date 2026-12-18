@@ -3600,6 +3600,7 @@ def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> Non
     # still triggers a finish copy so CPU registers the alias.
     simulate_store_completion(sched, finish_meta.store_event)
     alias_tokens = 3 * hash_block_size
+    assert producer.prompt_token_ids is not None
     follow = Request(
         request_id="req-missing-alias",
         prompt_token_ids=producer.prompt_token_ids[: alias_tokens + 1],
