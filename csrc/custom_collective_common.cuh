@@ -114,7 +114,6 @@ DINLINE nv_bfloat16 downcast_s(float val) {
   return __float2bfloat16(val);
 }
 DINLINE nv_bfloat16& assign_add(nv_bfloat16& a, nv_bfloat16 b) {
-  // __hadd falls back to software conversion on devices without native bf16.
   a = __hadd(a, b);
   return a;
 }
