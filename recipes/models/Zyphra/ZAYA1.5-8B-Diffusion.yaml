@@ -4,18 +4,26 @@ meta:
   title: "ZAYA1.5-8B-Diffusion"
   slug: "zaya1.5-8b-diffusion"
   provider: "Zyphra"
-  description: "8.8B-parameter MoE (1.3B active) with compressed convolutional attention and top-1 routing over 16 experts that also drafts blocks of future tokens from mask rows, so vLLM decodes it with self-speculative decoding and no separate draft model."
+  description: "8.8B-parameter MoE (1.3B active) with compressed convolutional attention and top-1 routing over 16 experts that also drafts blocks of future tokens from mask rows, so vLLM decodes it with self-speculative decoding and no separate draft model. Red Hat AI's FP8, MXFP4 and NVFP4 checkpoints of the same weights cut the footprint to 5.6-9.4 GB and decode autoregressively."
   date_added: 2026-12-10
-  date_updated: 2026-12-10
+  date_updated: 2026-12-18
   tasks:
     - text
   performance_headline: "Up to 2.2x autoregressive throughput on one GPU with single-forward self-speculative decoding"
   default_hardware: gb300
+  # On H100 the BF16 variant is not offered; land on the checkpoint that was
+  # verified there.
+  default_variant:
+    h100: mxfp4
   hardware:
     gb300: verified
     gb200: verified
     b300: verified
     h200: verified
+    # b200 and h100 are verified through the Red Hat AI quantized variants
+    # (see the guide); the rest were verified with the BF16 checkpoint.
+    b200: verified
+    h100: verified
     # Restricted profile: the main arm64 image with the two flags below.
     dgx_spark_gb10: verified
     mi355x: verified
@@ -102,6 +110,57 @@ variants:
         install:
           pip: false
 
+  # Red Hat AI checkpoints, quantized from the release weights with LLM
+  # Compressor (GPTQ). They ship no TiDAR draft heads, so they decode
+  # autoregressively: spec_decoding and the FP8 KV cache stay on the BF16
+  # checkpoint they were verified on. The ZAYA image predates the fused CCA
+  # projection mapping that loads them (vllm-project/vllm#75266), so they
+  # serve from the nightly image or wheel instead.
+  fp8:
+    model_id: "RedHatAI/ZAYA1.5-8B-Diffusion-FP8-BLOCK"
+    precision: fp8
+    # 9.42 GB checkpoint x 1.2
+    vram_minimum_gb: 12
+    description: "Red Hat AI W8A8 checkpoint: FP8E4M3 weights with 128x128 block scales and dynamic per-group-128 FP8 activations on every attention and expert linear. 9.4 GB of weights; 98.96% average benchmark recovery."
+    supported_features: [tool_calling, reasoning]
+    supported_hardware: [arch:sm90, arch:sm100, arch:sm103]
+    docker_image: "vllm/vllm-openai:nightly"
+    install:
+      pip:
+        note: "Nightly wheel required: it carries both the model and the fused CCA projection mapping these checkpoints load through. Nightly wheels are built for CUDA 13.2 (cu132) and need a driver that supports it."
+      docker:
+        note: "The ZAYA image the BF16 variant serves from predates the fused CCA projection mapping (vllm-project/vllm#75266); serve this checkpoint from the nightly image or a nightly wheel."
+
+  mxfp4:
+    model_id: "RedHatAI/ZAYA1.5-8B-Diffusion-MXFP4xFP8"
+    precision: mxfp4
+    # 5.64 GB checkpoint x 1.2
+    vram_minimum_gb: 7
+    description: "Red Hat AI W4A8 checkpoint: MXFP4 experts (4-bit weights, per-group-32 E8M0 scales) with FP8 block-quantized attention and dynamic FP8 activations. 5.6 GB of weights; 97.94% average benchmark recovery."
+    supported_features: [tool_calling, reasoning]
+    supported_hardware: [arch:sm90, arch:sm100, arch:sm103]
+    docker_image: "vllm/vllm-openai:nightly"
+    install:
+      pip:
+        note: "Nightly wheel required: it carries both the model and the fused CCA projection mapping these checkpoints load through. Nightly wheels are built for CUDA 13.2 (cu132) and need a driver that supports it."
+      docker:
+        note: "The ZAYA image the BF16 variant serves from predates the fused CCA projection mapping (vllm-project/vllm#75266); serve this checkpoint from the nightly image or a nightly wheel."
+
+  nvfp4:
+    model_id: "RedHatAI/ZAYA1.5-8B-Diffusion-NVFP4"
+    precision: nvfp4
+    # 5.90 GB checkpoint x 1.2
+    vram_minimum_gb: 8
+    description: "Red Hat AI W4A4 checkpoint: NVFP4 experts (4-bit weights, per-group-16 FP8 scales with a global scale, static FP4 activations) with FP8 block-quantized attention. 5.9 GB of weights; 98.12% average benchmark recovery."
+    supported_features: [tool_calling, reasoning]
+    supported_hardware: [arch:sm100, arch:sm103]
+    docker_image: "vllm/vllm-openai:nightly"
+    install:
+      pip:
+        note: "Nightly wheel required: it carries both the model and the fused CCA projection mapping these checkpoints load through. Nightly wheels are built for CUDA 13.2 (cu132) and need a driver that supports it."
+      docker:
+        note: "The ZAYA image the BF16 variant serves from predates the fused CCA projection mapping (vllm-project/vllm#75266); serve this checkpoint from the nightly image or a nightly wheel."
+
 compatible_strategies:
   - single_node_tp
 
@@ -133,6 +192,11 @@ notes:
       features: [fp8_kv_cache]
     body: |
       With an FP8 KV cache vLLM would pick FlashAttention 4 on Hopper, which this model's drafting passes do not support there, so the command keeps FlashAttention 3 (`--attention-config.flash_attn_version=3`). `ZAYA_SF_TRTLLM_ATTN=0` keeps single-forward's FP8 decode off FlashInfer's TRT-LLM kernel, which needs Blackwell.
+  - title: "Autoregressive decoding only"
+    when:
+      variants: [fp8, mxfp4, nvfp4]
+    body: |
+      The quantized checkpoints ship no TiDAR draft heads, so they cannot self-speculate: the Spec Decoding switch is absent and vLLM decodes them autoregressively. Only the BF16 checkpoint drafts from its own mask rows.
 
 troubleshooting:
   - title: "Startup fails with \"engine input registration timed out\""
@@ -147,6 +211,11 @@ troubleshooting:
       features: [spec_decoding]
     body: |
       A kernel compiles on its first use while serving, once per server start. Single-forward compiles one on its first request: a pause of about 0.2 seconds on B200, B300, GB200 and GB300, and 0.5 seconds on MI355X and MI350X. With the FP8 KV cache on B200, B300, GB200 and GB300, double-forward compiles one on its first large batch, which can pause it for a few seconds. H200, DGX Spark and autoregressive decoding have none.
+  - title: "MXFP4xFP8 or NVFP4 startup fails with \"KeyError: 'model.layers.0.self_attn.qkv_proj.proj.weight_scale'\""
+    when:
+      variants: [mxfp4, nvfp4]
+    body: |
+      These checkpoints anchor their attention quantization to the per-projection CCA shards, which vLLM only fuses into the merged `qkv_proj.proj` through the packed-modules mapping added in [vllm-project/vllm#75266](https://github.com/vllm-project/vllm/pull/75266) (first release: 0.36.0). On a build without it the merged projection stays unquantized and the shard scales fail to load. Serve from a current nightly build; the ZAYA image predates the mapping.
 
 guide: |
   ## Overview
@@ -159,9 +228,39 @@ guide: |
 
   Drafts are sampled and verified against the model's own output distribution, so all three modes produce the same distribution at any sampling temperature. The serving defaults (FP8 experts, the MoE and attention backends, CUDA graph sizes) and the draft temperature come from the checkpoint and the model code, so the command needs no tuning flags. On B200, B300, GB200, GB300 and H200, the FP8 KV Cache option stores the KV cache in FP8, which holds about twice as many tokens, for long contexts or many long sessions.
 
+  Red Hat AI publishes three quantized checkpoints of the same weights — [FP8-BLOCK](https://huggingface.co/RedHatAI/ZAYA1.5-8B-Diffusion-FP8-BLOCK), [MXFP4xFP8](https://huggingface.co/RedHatAI/ZAYA1.5-8B-Diffusion-MXFP4xFP8) and [NVFP4](https://huggingface.co/RedHatAI/ZAYA1.5-8B-Diffusion-NVFP4) — selectable as variants in the builder. They ship no TiDAR draft heads, so they decode autoregressively and the Spec Decoding switch is absent for them; the tool-call and reasoning parsers work the same as on BF16. See [Quantized checkpoints](#quantized-checkpoints) below for the schemes and accuracy.
+
+  ## Prerequisites
+
+  - **Hardware**: one datacenter NVIDIA GPU — H100 or H200 (SM90), B200 or GB200 (SM100), or B300 or GB300 (SM103). The BF16 checkpoint also runs on DGX Spark and on AMD MI355X/MI350X; the quantized checkpoints are NVIDIA-only.
+  - **vLLM**: 0.36.0 or newer (nightly builds until it releases). The quantized checkpoints additionally load through the fused CCA projection mapping for compressed-tensors checkpoints ([vllm-project/vllm#75266](https://github.com/vllm-project/vllm/pull/75266)), which the ZAYA image predates — serve them from the nightly image or wheel their Install tabs show.
+
   ## Performance
 
   On one GPU, on a selected set of agentic and reasoning prompts with up to 4,096 output tokens per request at temperature 1, single-forward decoding gives 2.2x the autoregressive throughput at 1 request on GB300, 2.1x on GB200 and 1.8x at 8 requests on MI355X. At 128 concurrent requests it gives 1.7x, 1.6x and 1.25x. These numbers use the default BF16 KV cache.
+
+  ## Quantized checkpoints
+
+  Red Hat AI quantized the release weights with [LLM Compressor](https://github.com/vllm-project/llm-compressor) using GPTQ (block size 128, dampening 0.01), calibrated on `mlabonne/open-perfectblend` with 2,048 samples of 2,048 tokens. In every checkpoint the router MLP and gating (`mlp.gate.*`), the CCA convolutions, the QK-norm temperature, the embeddings and the tied `lm_head` stay unquantized, as does the KV cache.
+
+  | Checkpoint | Attention (CCA) | MoE experts | Weights |
+  |---|---|---|---|
+  | [FP8-BLOCK](https://huggingface.co/RedHatAI/ZAYA1.5-8B-Diffusion-FP8-BLOCK) | FP8E4M3, 128x128 block scales, dynamic per-group-128 FP8 activations | FP8, same scheme | 9.4 GB |
+  | [MXFP4xFP8](https://huggingface.co/RedHatAI/ZAYA1.5-8B-Diffusion-MXFP4xFP8) | FP8E4M3, 128x128 block scales, dynamic per-group-128 FP8 activations | MXFP4 weights (per-group-32 E8M0 scales), dynamic per-group-128 FP8 activations | 5.6 GB |
+  | [NVFP4](https://huggingface.co/RedHatAI/ZAYA1.5-8B-Diffusion-NVFP4) | FP8E4M3, 128x128 block scales, dynamic per-group-128 FP8 activations | NVFP4 weights (per-group-16 scales with a global scale), static FP4 activations | 5.9 GB |
+
+  Accuracy, evaluated with Inspect (pass@1; GPQA-Diamond avg@3) at temperature 1.0 with thinking enabled, 64 requests in flight:
+
+  | Benchmark | BF16 | FP8-BLOCK | MXFP4xFP8 | NVFP4 |
+  |---|---|---|---|---|
+  | GSM8K | 0.932 | 0.932 | 0.933 | 0.926 |
+  | IFEval (prompt-level strict) | 0.906 | 0.896 | 0.884 | 0.908 |
+  | GPQA-Diamond | 0.678 | 0.655 | 0.650 | 0.636 |
+  | MMLU-Pro | 0.677 | 0.676 | 0.657 | 0.662 |
+  | BFCL (V1-V3) | 0.647 | 0.644 | 0.641 | 0.643 |
+  | Average recovery | — | 98.96% | 97.94% | 98.12% |
+
+  FP8-BLOCK and NVFP4 were verified on B200 (DeepGemm FP8 attention kernels with TRT-LLM expert kernels), and MXFP4xFP8 on H100, where the HUMMING backend runs the MXFP4 experts. The B200 and H100 verification badges on this page cover those checkpoints, not the BF16 default; the other GPUs were verified with BF16.
 
   ## Client Usage
 
@@ -178,9 +277,15 @@ guide: |
   print(resp.choices[0].message.content)
   ```
 
+  The model name follows the selected checkpoint: for a quantized variant it is the Red Hat AI repo id, e.g. `RedHatAI/ZAYA1.5-8B-Diffusion-NVFP4`.
+
   ## References
 
   - [Model card](https://huggingface.co/Zyphra/ZAYA1.5-8B-Diffusion)
+  - [RedHatAI/ZAYA1.5-8B-Diffusion-FP8-BLOCK](https://huggingface.co/RedHatAI/ZAYA1.5-8B-Diffusion-FP8-BLOCK)
+  - [RedHatAI/ZAYA1.5-8B-Diffusion-MXFP4xFP8](https://huggingface.co/RedHatAI/ZAYA1.5-8B-Diffusion-MXFP4xFP8)
+  - [RedHatAI/ZAYA1.5-8B-Diffusion-NVFP4](https://huggingface.co/RedHatAI/ZAYA1.5-8B-Diffusion-NVFP4)
   - [vLLM pull request](https://github.com/vllm-project/vllm/pull/73426)
+  - [Compressed-tensors CCA projection fix](https://github.com/vllm-project/vllm/pull/75266)
   - [Zyphra's announcement](https://www.zyphra.com/our-work/zaya1.5-8b-diffusion)
   - [vLLM blog post](https://vllm.ai/blog/2026-12-10-zaya1.5-8b-diffusion)
