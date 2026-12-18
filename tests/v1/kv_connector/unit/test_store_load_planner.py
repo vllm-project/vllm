@@ -434,7 +434,8 @@ def _scheduler_over_a_store(connector_tokens: int = 0, checksum: bool = False):
     )
     vllm_config.kv_transfer_config.enable_kv_checksum = checksum
     scheduler = create_scheduler(vllm_config)
-    store = scheduler.connector.store_load_backend
+    assert scheduler.store_loads is not None
+    store = scheduler.store_loads.store
     assert isinstance(store, HeldKeysStore)
     store.held = {(0, 16), (0, 32)}
     return scheduler, store
