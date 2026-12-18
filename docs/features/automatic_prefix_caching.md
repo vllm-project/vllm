@@ -26,8 +26,7 @@ Prefix state production and local HBM reuse are separate switches:
 ```bash
 vllm serve <model> \
     --no-enable-prefix-caching \
-    --prefix-match-unit 64 \
-    --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both"}'
+    --kv-offloading-size 4
 ```
 
 ## Hybrid Mamba models

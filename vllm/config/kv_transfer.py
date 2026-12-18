@@ -6,6 +6,7 @@ import uuid
 from dataclasses import field
 from typing import Any, Literal, get_args
 
+from vllm import envs
 from vllm.config.utils import CompileFactors, config
 
 KVProducer = Literal["kv_producer", "kv_both"]
@@ -123,6 +124,12 @@ class KVTransferConfig:
     """Checksum transferred KV blocks on the producer and verify them on the
     consumer once loaded. Must be set on both sides; applies to requests with
     do_remote_decode (producer) or do_remote_prefill (consumer) set."""
+
+    @staticmethod
+    def native_offload_connector_name() -> str:
+        if envs.VLLM_USE_SIMPLE_KV_OFFLOAD:
+            return "SimpleCPUOffloadConnector"
+        return "OffloadingConnector"
 
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.

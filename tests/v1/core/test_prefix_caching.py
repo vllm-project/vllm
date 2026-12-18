@@ -8160,3 +8160,31 @@ def test_local_prefix_cache_gate_keeps_state_but_serves_no_hits(
 
     manager.free(req0)
     manager.free(req1)
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_hybrid_mamba_offloads_are_independent_of_local_reuse(local: bool):
+    config = make_kv_cache_config_hybrid_model(16, 64, 0, "mamba")
+    manager = make_kv_cache_manager(
+        replace(config, kv_cache_groups=config.kv_cache_groups[:2]),
+        max_model_len=128,
+        enable_caching=True,
+        enable_local_prefix_caching=local,
+        hash_block_size=4,
+    )
+    tokens = list(range(30))
+    producer = make_request("producer", tokens, 4, sha256)
+    for end in (16, 28):
+        assert manager.allocate_slots(producer, end - producer.num_computed_tokens)
+        producer.num_computed_tokens = end
+        if end == 16:
+            [(group, _, boundary)] = manager.take_boundary_state_offloads()["producer"]
+            assert (group, boundary) == (1, 16)
+        manager.new_step_starts()
+
+    [(group, _, tail)] = manager.finalize_partial_tail_offloads(producer)
+    assert (group, tail) == (1, 28)
+    manager.free(producer)
+    repeat = make_request("repeat", tokens, 4, sha256)
+    assert manager.get_computed_blocks(repeat)[1] == (28 if local else 0)
+    manager.free(repeat)

@@ -170,7 +170,6 @@ class KVCacheManager:
         hash_block_size: int,
         max_in_flight_tokens: int | None = None,
         enable_caching: bool = True,
-        enable_local_prefix_caching: bool = True,
         num_hash_lookahead_tokens: int = 0,
         collect_stats: bool = False,
         enable_kv_cache_events: bool = False,
@@ -178,6 +177,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        enable_local_prefix_caching: bool = True,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap

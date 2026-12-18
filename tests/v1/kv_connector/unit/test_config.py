@@ -14,6 +14,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.engine.arg_utils import EngineArgs
 
 pytestmark = pytest.mark.cpu_test
 
@@ -299,3 +300,16 @@ def test_requires_prefix_cache_state(connector: str, expected: bool):
     """Only connectors that keep their own prefix pool ask for prefix state."""
     ktc = KVTransferConfig(kv_connector=connector, kv_role="kv_both")
     assert KVConnectorFactory.requires_prefix_cache_state(ktc) is expected
+
+
+def test_native_kv_offloading_keeps_prefix_state_without_local_hits(monkeypatch):
+    monkeypatch.setenv("VLLM_USE_SIMPLE_KV_OFFLOAD", "0")
+    config = EngineArgs(
+        model="facebook/opt-125m",
+        enable_prefix_caching=False,
+        kv_offloading_size=4,
+    ).create_engine_config()
+    assert config.kv_transfer_config is not None
+    assert config.kv_transfer_config.kv_connector == "OffloadingConnector"
+    assert config.cache_config.enable_prefix_caching
+    assert not config.cache_config.enable_local_prefix_caching

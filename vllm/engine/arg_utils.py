@@ -3269,29 +3269,33 @@ class EngineArgs:
                 "disabling it for V1 backend."
             )
             self.enable_prefix_caching = False
-
-        if not self.enable_prefix_caching and self.kv_transfer_config is not None:
-            from vllm.distributed.kv_transfer.kv_connector.factory import (
-                KVConnectorFactory,
-            )
-
-            if KVConnectorFactory.requires_prefix_cache_state(
-                self.kv_transfer_config
-            ):
-                # The connector keeps its own prefix pool, so the hashes, Mamba
-                # checkpoints and boundary handoffs it consumes must still be
-                # produced. Only local HBM reuse stays off.
-                logger.info_once(
-                    "Producing prefix state for %s; local HBM prefix caching "
-                    "stays disabled.",
-                    self.kv_transfer_config.kv_connector,
-                )
-                self.enable_prefix_caching = True
-                self.enable_local_prefix_caching = False
-
-        if not self.enable_prefix_caching:
-            # Local HBM caching has nothing to serve without prefix state.
             self.enable_local_prefix_caching = False
+            return
+
+        if self.enable_prefix_caching:
+            return
+
+        self.enable_local_prefix_caching = False
+        transfer = self.kv_transfer_config
+        # VllmConfig resolves the native offload shorthand after cache planning.
+        if self.kv_offloading_size is not None:
+            if self.kv_offloading_backend != "native":
+                return
+            transfer = KVTransferConfig(
+                kv_connector=KVTransferConfig.native_offload_connector_name(),
+                kv_role="kv_both",
+            )
+        if transfer is None or not transfer.is_kv_transfer_instance:
+            return
+
+        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+        if KVConnectorFactory.requires_prefix_cache_state(transfer):
+            logger.info_once(
+                "Producing prefix state for %s with local HBM reuse disabled.",
+                transfer.kv_connector,
+            )
+            self.enable_prefix_caching = True
 
     def _set_default_reasoning_config_args(self):
         if not self.reasoning_parser:
