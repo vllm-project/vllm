@@ -19,12 +19,16 @@ from tests.parser.engine.streaming_helpers import (
     collect_tool_arguments,
     simulate_tool_streaming,
 )
+from vllm.config import ModelConfig
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.qwen3 import (
     TOOL_CALL_END,
     TOOL_CALL_START,
+    Qwen3Parser,
     qwen3_config,
 )
+from vllm.tokenizers import cached_tokenizer_from_config
 
 
 @pytest.fixture
@@ -1534,3 +1538,98 @@ def test_mimo_preserves_verbatim_parameter_values(
     )
     assert collect_function_name(results) == "run"
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
+
+
+@pytest.fixture(scope="module")
+def qwen35_model():
+    config = ModelConfig(model="Qwen/Qwen3.5-0.8B")
+    return config, cached_tokenizer_from_config(config)
+
+
+@pytest.mark.parametrize("choice", ["auto", "none"])
+@pytest.mark.parametrize("opener", [["<tool_call>"], ["<tool_", "call>"]])
+def test_qwen35_streamed_tool_header(qwen35_model, choice, opener):
+    """The same opener can arrive as a control token or ordinary text."""
+    config, tokenizer = qwen35_model
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "What's the weather?"}],
+        tools=[{"type": "function", "function": {"name": "weather"}}],
+        tool_choice=choice,
+    )
+    parser = Qwen3Parser(
+        tokenizer,
+        request.tools,
+        model_config=config,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    chunks = [
+        "Answer: ",
+        *opener,
+        "\n<func",
+        "tion=weather>\n</function>",
+        "</tool_call>",
+    ]
+    results = []
+    for i, text in enumerate(chunks):
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        delta = parser.parse_delta(text, ids, request, finished=i == len(chunks) - 1)
+        results.append((delta, text))
+    if choice == "none":
+        assert collect_content(results) == "".join(chunks)
+        assert collect_function_name(results) is None
+    else:
+        assert collect_content(results).strip() == "Answer:"
+        assert collect_function_name(results) == "weather"
+        assert json.loads(collect_tool_arguments(results)) == {}
+
+
+@pytest.mark.parametrize(
+    ("first", "weather_args"),
+    [
+        ("<function=get_weather", {}),
+        (
+            "<function=get_weather>\n<parameter=city>Paris</parameter>\n</tool_call>",
+            {"city": "Paris"},
+        ),
+    ],
+)
+def test_qwen35_recovers_unclosed_call(qwen35_model, first, weather_args):
+    config, tokenizer = qwen35_model
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "Weather and time in Paris?"}],
+        tools=[
+            {"type": "function", "function": {"name": name}}
+            for name in ("get_weather", "get_time")
+        ],
+        tool_choice="auto",
+    )
+    parser = Qwen3Parser(tokenizer, request.tools, model_config=config)
+    text = (
+        f"<tool_call>\n{first}\n"
+        "<tool_call>\n<function=get_time>\n"
+        "<parameter=zone>CET</parameter>\n</function>\n</tool_call>"
+    )
+    result = parser.extract_tool_calls_from_content(text, request)
+    assert [
+        (call.function.name, json.loads(call.function.arguments))
+        for call in result.tool_calls
+    ] == [("get_weather", weather_args), ("get_time", {"zone": "CET"})]
+
+
+def test_qwen35_literal_tool_opener(qwen35_model):
+    config, tokenizer = qwen35_model
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "Explain this tag."}],
+        tools=[{"type": "function", "function": {"name": "weather"}}],
+    )
+    parser = Qwen3Parser(
+        tokenizer,
+        request.tools,
+        model_config=config,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    chunks = ["Write <tool_", "call> to start a call."]
+    ids = [i for s in chunks for i in tokenizer.encode(s, add_special_tokens=False)]
+    _, text, calls = parser.parse("".join(chunks), request, True, ids)
+    assert text == "".join(chunks)
+    assert not calls

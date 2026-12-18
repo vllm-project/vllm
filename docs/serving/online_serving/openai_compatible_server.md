@@ -92,6 +92,8 @@ To call the server, in your preferred text editor, create a script that uses an 
 
     To disable this behavior, please pass `--generation-config vllm` when launching the server.
 
+Use `--override-generation-config '{"stop_token_ids":[42,43]}'` to specify additional stop tokens on the server. Chat Completions and Responses combine these IDs with the request's `stop_token_ids`. Choose IDs from the served model's vocabulary.
+
 ## Extra Parameters
 
 vLLM supports a set of parameters that are not part of the OpenAI API.

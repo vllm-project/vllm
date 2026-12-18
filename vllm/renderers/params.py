@@ -160,6 +160,9 @@ class ChatParams:
     reasoning_effort: str | None = None
     """Raw request-level reasoning effort, resolved before rendering."""
 
+    thinking_token_budget: int | None = None
+    """Request budget for renderers that derive the thinking switch from it."""
+
     def with_defaults(
         self,
         default_chat_template_kwargs: dict[str, Any] | None = None,
