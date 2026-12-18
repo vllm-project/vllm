@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from openai.types.responses import NamespaceTool
+from tokenizers.decoders import DecodeStream
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
@@ -677,6 +678,23 @@ def test_prompt_suffix_parses_like_full_prompt_or_no_prompt(prompt_token_ids, ex
     reasoning, content, _ = parser.parse("plan<channel|>answer<turn|>", request())
 
     assert (reasoning, content) == expected
+
+
+@pytest.mark.parametrize("history", [0, 5000])
+@pytest.mark.parametrize("prefill", [0, 100, 5000])
+def test_long_prompt_parses_from_its_last_start_anchor(history, prefill):
+    """Only the end of the prompt is decoded, and it parses like the full
+    prompt however far before the end the last start anchor is."""
+    parser = ResponseTemplateParser(
+        FakeTokenizer(GEMMA4_RESPONSE_TEMPLATE), TOOLS, enable_auto_tools=True
+    )
+    prompt = [103] * history + TWO_TURN_PROMPT_TOKEN_IDS + [102] * prefill
+    parser.set_prompt_token_ids(prompt)
+
+    reasoning, content, _ = parser.parse("plan<channel|>answer<turn|>", request())
+
+    assert (reasoning, content) == ("plan", "answer")
+    assert not parser.is_reasoning_end(prompt)
 
 
 def test_gemma4_response_template_reasoning_suppression_matches_registered_parser():
@@ -1495,3 +1513,91 @@ def test_separate_parse_calls_use_distinct_tool_call_ids():
     assert parsed_calls[0].id is not None
     assert parsed_calls[1].id is not None
     assert parsed_calls[0].id != parsed_calls[1].id
+
+
+@pytest.fixture(scope="module")
+def gemma4_fast_tokenizer():
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+    tokenizer.add_special_tokens({"additional_special_tokens": list(VOCAB)})
+    tokenizer.response_template = GEMMA4_RESPONSE_TEMPLATE
+    return tokenizer
+
+
+def test_fast_tokenizer_parses_token_ids(gemma4_fast_tokenizer):
+    """Control tokens the model spells out with ordinary tokens stay text."""
+    tokenizer = gemma4_fast_tokenizer
+
+    def ids(*parts):
+        # Strings are spelled out with ordinary tokens, 1-tuples are one token.
+        return [
+            token_id
+            for part in parts
+            for token_id in (
+                [tokenizer.convert_tokens_to_ids(part[0])]
+                if isinstance(part, tuple)
+                else tokenizer.encode(part, split_special_tokens=True)
+            )
+        ]
+
+    prompt_token_ids = ids(("<|turn>",), "model\n")
+    generation = ids(
+        ("<|channel>",), "thought\nI may write <channel|> or <turn|>", ("<channel|>",),
+        ("<|tool_call>",), "call:set_alarm{hour:7,label:", ('<|"|>',), "a <tool_call|>",
+        ('<|"|>',), "}", ("<tool_call|>",), "Say <turn|> now", ("<turn|>",),
+    )  # fmt: skip
+    text = tokenizer.decode(generation)
+    expected = (
+        "I may write <channel|> or <turn|>",
+        "Say <turn|> now",
+        [("set_alarm", {"hour": 7, "label": "a <tool_call|>"})],
+    )
+
+    def parser():
+        parser = ResponseTemplateParser(tokenizer, TOOLS, enable_auto_tools=True)
+        parser.set_prompt_token_ids(prompt_token_ids)
+        return parser
+
+    reasoning, content, calls = parser().parse(
+        text, request(), enable_auto_tools=True, model_output_token_ids=generation
+    )
+    assert (reasoning, content, normalize_calls(calls)) == expected
+
+    # Deltas of one token, and of several that mix control tokens with others,
+    # with their text decoded as vLLM's detokenizer does.
+    stream = DecodeStream(ids=prompt_token_ids, skip_special_tokens=False)
+    texts = [stream.step(tokenizer.backend_tokenizer, i) or "" for i in generation]
+    for size in (1, 3):
+        streaming = parser()
+        deltas = [
+            streaming.parse_delta(
+                "".join(texts[start : start + size]),
+                generation[start : start + size],
+                request(),
+                finished=start + size >= len(generation),
+            )
+            for start in range(0, len(generation), size)
+        ]
+        assert (
+            "".join(delta.reasoning or "" for delta in deltas if delta),
+            "".join(delta.content or "" for delta in deltas if delta),
+            normalize_calls(
+                [
+                    SimpleNamespace(**call.function.model_dump())
+                    for delta in deltas
+                    if delta
+                    for call in delta.tool_calls
+                ]
+            ),
+        ) == expected
+    # Reasoning ends at its real closer.
+    assert parser().count_reasoning_tokens(generation) == len(
+        ids("I may write <channel|> or <turn|>")
+    )
+
+    # Stop strings cut the text short of the token ids, so the text is parsed.
+    reasoning, _, _ = parser().parse(
+        text, request(stop=["never"]), model_output_token_ids=generation
+    )
+    assert reasoning == "I may write "
