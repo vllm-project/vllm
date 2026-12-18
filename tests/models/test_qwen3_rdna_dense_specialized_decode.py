@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.models.qwen3.amd.specialized_decode.hooks import SpecializedDecodeMixin
 from vllm.models.qwen3.amd.specialized_decode.runtime import (
     DecodeConfig,
     specialized_decode_config,
@@ -25,6 +26,13 @@ from vllm.models.qwen3.amd.specialized_decode.runtime.weights import (
     _row_major_bf16,
     build_layer_bindings,
 )
+
+
+def test_stock_decode_does_not_advertise_specialized_model_state():
+    model = SpecializedDecodeMixin()
+    model.init_specialized_decode(None)
+
+    assert not hasattr(model, "get_model_state_cls")
 
 
 def _make_vllm_config(
