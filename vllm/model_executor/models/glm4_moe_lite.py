@@ -554,6 +554,7 @@ class Glm4MoeLiteForCausalLM(
             dim == 0 for dim in (qk_nope_head_dim, qk_rope_head_dim)
         )
 
+        self.packed_modules_mapping = dict(self.packed_modules_mapping)
         if self.use_mha:
             self.packed_modules_mapping["qkv_proj"] = ["q_proj", "k_proj", "v_proj"]
 
@@ -569,6 +570,9 @@ class Glm4MoeLiteForCausalLM(
                 "q_a_proj",
                 "kv_a_proj_with_mqa",
             ]
+
+        if quant_config is not None:
+            quant_config.packed_modules_mapping = self.packed_modules_mapping
 
         self.model = Glm4MoeLiteModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
