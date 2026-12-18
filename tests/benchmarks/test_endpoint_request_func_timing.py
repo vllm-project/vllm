@@ -183,6 +183,11 @@ class _FakeSession:
 _STREAM_ERROR_MESSAGE = "internal server error during generation"
 
 
+def _ping_chunk() -> bytes:
+    # SSE comments (often used as keep-alive pings) start with a colon.
+    return b": ping\n\n"
+
+
 def _error_chunk(message: str = _STREAM_ERROR_MESSAGE) -> bytes:
     """The error envelope the server sends inside an HTTP 200 stream.
 
@@ -945,4 +950,71 @@ def test_chat_reasoning_only_stream_succeeds(
     output = _run_chat(monkeypatch, client, chunks, n_tokens)
 
     assert output.success, f"{client}/{reasoning_field}: {output.error}"
+    assert len(output.itl) == n_tokens - 1
+
+
+@pytest.mark.parametrize(
+    "endpoint_id,request_func,api_url,chat",
+    STREAMING_ENDPOINTS,
+    ids=[e[0] for e in STREAMING_ENDPOINTS],
+)
+def test_sse_ping_comments_are_skipped(
+    endpoint_id: str,
+    request_func,
+    api_url: str,
+    chat: bool,
+) -> None:
+    """SSE comment lines (e.g. `: ping` keep-alives) must be ignored.
+
+    Every streaming path decodes each event as JSON, so a comment that slips
+    through raises JSONDecodeError and marks the whole request failed. The
+    completions and chat paths already skip colon-prefixed lines; the audio
+    path (and the legacy audio path) must too.
+    """
+    n_tokens = 2
+    chunks = [
+        (0.0, _ping_chunk()),
+        (0.0, _token_chunk(0, chat=chat)),
+        (0.0, _ping_chunk()),
+        (0.0, _token_chunk(1, chat=chat)),
+        (0.0, _usage_chunk(n_tokens)),
+        (0.0, _ping_chunk()),
+        (0.0, b"data: [DONE]\n\n"),
+    ]
+
+    output = _run(request_func, api_url, endpoint_id, chunks, n_tokens)
+
+    assert output.success, output.error
+    assert len(output.itl) == n_tokens - 1
+
+
+@pytest.mark.parametrize(
+    "endpoint_id,func_name,api_url,chat",
+    LEGACY_ENDPOINTS,
+    ids=[e[0] for e in LEGACY_ENDPOINTS],
+)
+def test_legacy_sse_ping_comments_are_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_id: str,
+    func_name: str,
+    api_url: str,
+    chat: bool,
+) -> None:
+    """The legacy audio path must skip SSE comments like the others."""
+    n_tokens = 2
+    chunks = [
+        (0.0, _ping_chunk()),
+        (0.0, _token_chunk(0, chat=chat)),
+        (0.0, _token_chunk(1, chat=chat)),
+        (0.0, _usage_chunk(n_tokens)),
+        (0.0, _ping_chunk()),
+        (0.0, b"data: [DONE]\n\n"),
+    ]
+
+    module = _load_legacy()
+    monkeypatch.setattr(module, "aiohttp", _FakeAiohttp(chunks))
+    request_func = getattr(module, func_name)
+    output = asyncio.run(request_func(_make_input(api_url, n_tokens, endpoint_id)))
+
+    assert output.success, output.error
     assert len(output.itl) == n_tokens - 1

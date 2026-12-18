@@ -787,6 +787,11 @@ async def async_request_openai_audio(
                         for message in messages:
                             if type(message) is bytes:
                                 message = message.decode("utf-8")
+                            # NOTE: SSE comments (often used as pings) start
+                            # with a colon. These are not JSON data payload
+                            # and should be skipped.
+                            if message.startswith(":"):
+                                continue
                             chunk = message.removeprefix("data: ")
                             if chunk != "[DONE]":
                                 timestamp = time.perf_counter()
