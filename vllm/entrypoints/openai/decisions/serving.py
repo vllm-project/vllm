@@ -19,7 +19,7 @@ from .protocol import (
     OutputTokensDetails,
 )
 from .question_types import Question, StructuredDecisionError
-from .strategies import ReadStrategy
+from .strategies import ReadStrategy, logical_input_tokens
 
 
 class BaseServingDecisions(BaseServing):
@@ -120,6 +120,7 @@ class OpenAIServingDecisions(BaseServingDecisions):
             ],
             usage=OpenAIDecisionUsage(
                 input_tokens=input_tokens,
+                logical_input_tokens=logical_input_tokens(reads),
                 output_tokens=output_tokens,
                 total_tokens=input_tokens + output_tokens,
                 input_tokens_details=InputTokensDetails(

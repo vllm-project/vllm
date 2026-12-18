@@ -70,6 +70,8 @@ class StructuredDecisionRequest(OpenAIBaseModel):
 
 class DecisionUsage(OpenAIBaseModel):
     input_tokens: int
+    #: Input tokens of the request without what the read layout repeats.
+    logical_input_tokens: int
     output_tokens: int
 
 
