@@ -835,6 +835,37 @@ def test_find_matched_target_returns_none_on_no_match():
     assert result is None
 
 
+@pytest.mark.parametrize(("up_bits", "observer"), [(4, None), (4, "minmax"), (8, None)])
+def test_fused_layer_checks_resolved_shard_schemes(up_bits, observer):
+    weights = {"type": "int", "strategy": "group", "group_size": 128}
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "pack-quantized",
+            "config_groups": {
+                "gate": {
+                    "targets": [r"re:.*\.gate_proj$"],
+                    "weights": {**weights, "num_bits": 4},
+                },
+                "up": {
+                    "targets": [r"re:.*\.up_proj$"],
+                    "weights": {**weights, "num_bits": up_bits, "observer": observer},
+                    "format": "pack-quantized",
+                },
+            },
+        }
+    )
+    config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    layer = torch.nn.Linear(128, 2)
+    if up_bits == 4:
+        scheme = config.get_scheme_dict(layer, "mlp.gate_up_proj")
+        assert scheme is not None and isinstance(scheme["weights"], QuantizationArgs)
+        assert scheme["weights"].num_bits == 4
+        assert scheme["format"] == "pack-quantized"
+    else:
+        with pytest.raises(ValueError, match=r"mlp\.gate_up_proj"):
+            config.get_scheme_dict(layer, "mlp.gate_up_proj")
+
+
 def test_get_scheme_dict_returns_none_on_no_match():
     config = _make_ct_config(target="matched_layer")
     result = config.get_scheme_dict(

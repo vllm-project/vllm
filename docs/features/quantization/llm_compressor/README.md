@@ -26,6 +26,12 @@ Also includes support for QuIP and SpinQuant-style transforms as well as KV cach
 - **Hugging Face Compatibility**: Works with models from the Hugging Face Hub
 - **MoNE Expert Pruning**: Replace selected MoE experts with constant novice vectors; see [MoNE support](../../../design/expert_substitution.md) for checkpoint requirements and supported backends.
 
+## Mixed precision in fused layers
+
+When configuring `compressed-tensors` groups, use the same quantization scheme for projections that vLLM fuses into one layer.
+For example, if your model fuses `gate_proj` and `up_proj` into `gate_up_proj`, quantize both projections with the same settings.
+You can still choose a different precision for a separate layer such as `down_proj`.
+
 ## Resources
 
 - [LLM Compressor examples](https://github.com/vllm-project/llm-compressor/tree/main/examples)
