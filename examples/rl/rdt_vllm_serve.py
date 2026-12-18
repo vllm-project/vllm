@@ -7,8 +7,8 @@ The trainer reaches the server's weight-sync control plane over the RLHF HTTP
 routes (`HTTPVLLMWeightSyncClient`); generation uses `/v1/completions`. RDT
 still needs the workers to be RayExecutorV2 tensor-transport actors sharing the
 trainer's Ray cluster, so the server is launched with the Ray v2 executor and
-inherits this process's env (`address=auto`). These helpers run only on the
-driver — they are not shipped to or imported by the Ray actors.
+inherits this process's env (`address=auto`). These helpers run on the
+driver; `FleetClient` also runs in the trainer's processes.
 """
 
 import json
@@ -17,8 +17,50 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
+
+from vllm.distributed.weight_transfer import HTTPVLLMWeightSyncClient
+
+
+class FleetClient:
+    """Drives every deployment as one fleet: the trainer's weight sync client
+    for more than one vLLM server."""
+
+    def __init__(self, endpoints: list[str]) -> None:
+        self._clients = [HTTPVLLMWeightSyncClient(e) for e in endpoints]
+
+    def init_weight_transfer_engine(self, init_info: dict) -> None:
+        for rank, client in enumerate(self._clients):
+            client.init_weight_transfer_engine(
+                {**init_info, "replica_rank": rank, "num_replicas": len(self._clients)}
+            )
+
+    def pause_generation(self, mode: str = "keep", clear_cache: bool = True) -> None:
+        for client in self._clients:
+            client.pause_generation(mode, clear_cache)
+
+    def resume_generation(self) -> None:
+        for client in self._clients:
+            client.resume_generation()
+
+    def is_paused(self) -> bool:
+        return all(client.is_paused() for client in self._clients)
+
+    def start_weight_update(self) -> None:
+        for client in self._clients:
+            client.start_weight_update()
+
+    def update_weights(self, update_info: dict) -> None:
+        # side by side: under a route a deployment pulls from another one
+        # while that one pulls from the trainer
+        with ThreadPoolExecutor(len(self._clients)) as pool:
+            list(pool.map(lambda c: c.update_weights(update_info), self._clients))
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        for client in self._clients:
+            client.finish_weight_update(weight_version)
 
 
 def launch_vllm_serve(

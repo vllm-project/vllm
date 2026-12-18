@@ -18,6 +18,7 @@ from vllm.distributed.weight_transfer.sharded_engine import _Bucket
 from vllm.distributed.weight_transfer.sharded_nixl_engine import (
     NIXLConsumerAPI,
     ShardedNIXLWeightTransferInitInfo,
+    _NIXLWorkerServer,
 )
 from vllm.distributed.weight_transfer.sharded_nixl_trainer import (
     ShardedNIXLTrainerInitInfo,
@@ -70,7 +71,7 @@ def test_a_worker_pulls_what_a_rank_gathers_through_its_server():
     assert len(engine._owned_units) == 6
     engine._spawn_server()
     engine._server_names = engine._all_gather_server_names(1, 0)
-    api = NIXLConsumerAPI()
+    api = NIXLConsumerAPI(_NIXLWorkerServer())
     try:
         # as vLLM's init call carries it
         payload = json.loads(json.dumps(engine.get_worker_init_payload()))
@@ -83,7 +84,7 @@ def test_a_worker_pulls_what_a_rank_gathers_through_its_server():
                 api.unpin(arena)
             arena = torch.empty(2 << 14, dtype=torch.uint8, device="cuda")
             api.pin(arena)
-            api.register([buckets])
+            api.register([buckets], None)
         assert arena is not None
         slots = arena.split(1 << 14)
         with ThreadPoolExecutor(max_workers=1) as rank:
@@ -94,6 +95,7 @@ def test_a_worker_pulls_what_a_rank_gathers_through_its_server():
                         _Bucket(0, first + i, first + i, buckets[first + i], 1 << 14),
                         0,
                         slots[i],
+                        None,
                     )
                     for i in range(2)
                 ]

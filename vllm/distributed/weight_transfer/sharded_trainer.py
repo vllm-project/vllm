@@ -39,13 +39,16 @@ from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_BUFFER_BYTES,
     DEFAULT_NUM_BUFFERS,
     DEFAULT_STALL_TIMEOUT_S,
+    FROM_TRAINER,
     PIECE_ALIGNMENT,
+    ROUTE_SHAPES,
     FlatPiece,
     ServerAPI,
     ShardedRouter,
     WireBucket,
     arena_bytes,
     box_slices,
+    build_route,
     flat_layout,
     gather_units,
     meta_nbytes,
@@ -86,11 +89,27 @@ class ShardedTrainerInitInfo:
     stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
     """Seconds without progress before a producer fails the sync; the first
     sync's planning on the workers counts too."""
+    retransmit: str = ""
+    """The shape of inference re-transmit, where a sync sends some deployments
+    to pull from others: `"two_waves"`, `"tree"`, `"ring"`, or empty for none.
+    It needs `workers_per_replica`."""
 
     def __post_init__(self) -> None:
         validate_int("buffer_bytes", self.buffer_bytes, minimum=1)
         validate_int("num_buffers", self.num_buffers, minimum=1)
         validate_int("num_consumers", self.num_consumers, minimum=1)
+        if self.retransmit and self.retransmit not in ROUTE_SHAPES:
+            raise ValueError(
+                f"retransmit={self.retransmit!r}: must be empty or one of "
+                f"{list(ROUTE_SHAPES)}"
+            )
+        per = self.workers_per_replica
+        if self.retransmit and (not per or self.num_consumers % per):
+            raise ValueError(
+                f"retransmit={self.retransmit!r} needs workers_per_replica, and "
+                f"num_consumers={self.num_consumers} a multiple of it: a "
+                "deployment pulls from another one, worker from worker"
+            )
 
 
 def _reduce_storage(ust: torch.UntypedStorage, device: torch.device) -> tuple:
@@ -272,6 +291,8 @@ class _TrainerServer(ServerAPI):
         # consumer -> its buckets in pull order, and their count per unit
         self._buckets: dict[int, list[_ServedBucket]] = {}
         self._needs: dict[int, Counter[int]] = {}
+        # consumer -> where other workers reach it, if it may serve them
+        self._addresses: dict[int, Any] = {}
 
         # per sync
         self._sync_idx = -1
@@ -507,10 +528,13 @@ class _TrainerServer(ServerAPI):
 
     # ---------------- consumer-facing ----------------
 
-    def register_consumer(self, consumer_id: int, buckets: list[WireBucket]) -> None:
+    def register_consumer(
+        self, consumer_id: int, buckets: list[WireBucket], address: Any = None
+    ) -> list[tuple[int, Any]]:
         """Record the buckets `consumer_id` pulls from here, in pull order,
         replacing its earlier registration. A re-plan to other buckets is
         refused while the same worker of another deployment holds the old ones.
+        Return the same worker of the deployments registered before it.
 
         Raises:
             ValueError: a bucket names a tensor this rank does not serve, spans
@@ -568,6 +592,14 @@ class _TrainerServer(ServerAPI):
             for unit in list(self._resident):
                 self._release_if_done(unit)
             self._last_progress = time.monotonic()
+            met = [
+                (other, where)
+                for other, where in self._addresses.items()
+                if other != consumer_id and self._share_key(other) == key
+            ]
+            if address is not None:
+                self._addresses[consumer_id] = address
+            return met
 
     def bucket(self, consumer_id: int, seq: int, sync_idx: int) -> list[torch.Tensor]:
         """Serve one registered bucket of sync `sync_idx` once its unit is
@@ -1058,6 +1090,7 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
                 workers_per_replica=ii.workers_per_replica,
                 buffer_bytes=ii.buffer_bytes,
                 num_buffers=ii.num_buffers,
+                retransmit=bool(ii.retransmit),
                 stall_timeout_s=ii.stall_timeout_s,
                 **self._reach(),
             )
@@ -1082,6 +1115,12 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
                 len(live),
                 self._init_info.num_consumers,
             )
+        # Under a route, this rank serves only the deployments that pull from
+        # the trainer; the others pull from those.
+        route = self._route(live)
+        if route is not None:
+            per = self._init_info.workers_per_replica
+            live = [c for c in live if route[c // per] == FROM_TRAINER]
         if not self.is_sender:
             self._run_gather_loop(None, live)
             return
@@ -1094,7 +1133,9 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
                 # the other ranks are gathering this sync: fail it on their producers
                 self._fail_producers(f"pause or start_weight_update failed: {e!r}")
                 raise
-            update = asdict(ShardedWeightTransferUpdateInfo(sync_idx=self._sync_idx))
+            info = ShardedWeightTransferUpdateInfo(sync_idx=self._sync_idx, route=route)
+            # no route: every deployment pulls from the trainer, as the default
+            update = {k: v for k, v in asdict(info).items() if v is not None}
             executor = ThreadPoolExecutor(max_workers=1)
             try:
                 # the workers pull inside update_weights, alongside the gathers
@@ -1106,6 +1147,21 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
                 # never join the RPC thread: on a gather error workers may block
                 executor.shutdown(wait=False, cancel_futures=True)
             self.client.finish_weight_update()
+
+    def _route(self, live: list[int]) -> list[int] | None:
+        """The route of this sync, over the deployments whose workers are all
+        in `live`, the same on every rank; `None` without re-transmit."""
+        ii = self._init_info
+        if not ii.retransmit:
+            return None
+        per = ii.workers_per_replica
+        alive_ids, replicas = set(live), ii.num_consumers // per
+        alive = [
+            r
+            for r in range(replicas)
+            if all(c in alive_ids for c in range(r * per, (r + 1) * per))
+        ]
+        return build_route(ii.retransmit, alive, replicas)
 
     def _fail_producers_on_error(self, update_future) -> None:
         """A failed `update_weights` (a worker's pull failed) fails the sync

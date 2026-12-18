@@ -65,6 +65,28 @@ Each trainer rank has a **server** on the rank's GPU that packs and serves the r
 
 A trainer rank need not hold the whole model. The source declares each parameter's owners in [`ParamMeta.owners`](base.md#parammeta-ownership-and-layout), the same on every rank, so the engine builds the ownership table from metadata alone. Each rank gathers only the names it owns, and the workers route each piece to a rank that owns the name. Pipeline stages, expert parallelism, and combinations of the two are all the same declaration. Workers spread their pulls across a name's owners (rotating per unit), so no single trainer NIC becomes the bottleneck. The server-name all-gather at `trainer_init` also carries a digest of each rank's metadata and `buffer_bytes`, so a rank that disagrees fails at init.
 
+### Inference re-transmit
+
+With several identical deployments, worker *j* of every deployment pulls the same buckets, and all of them read the same blocks of the trainer at the same time. With `retransmit` set on the trainer, a sync sends some deployments to pull each bucket from worker *j* of another deployment instead, once the bucket has landed there. That worker serves it from the receive slot it landed in: nothing is packed and nothing is copied.
+
+Each sync, every trainer rank builds the same **route** from the deployments whose workers are all live: per deployment, the trainer or the deployment to pull from. The sender puts the route in the sync's update info, and a trainer rank serves only the deployments that pull from the trainer. There are three shapes, here with four deployments:
+
+| `retransmit` | D0 | D1 | D2 | D3 |
+| ------------ | -- | -- | -- | -- |
+| `two_waves` | trainer | trainer | D0 | D1 |
+| `tree` | trainer | D0 | D0 | D1 |
+| `ring` | trainer | D0 | D1 | D2 |
+
+The workers meet at their first `start_weight_update`: a trainer server answers a worker's registration with the same worker of the deployments that registered before it, and the worker registers with each of them. One it cannot reach, because its deployment is gone, it leaves out with a warning. In a sync, a worker releases its own source as soon as a bucket has landed, and keeps the slot until every reader of that sync has read it. Every worker therefore keeps one more receive slot (`num_buffers + 1`).
+
+Requirements:
+
+- Two or more identical deployments, with `workers_per_replica` set on the trainer
+- A client that sends `update_weights` to every deployment at the same time: a deployment pulls from another one while that one is pulling
+- `sharded_rdt`: `num_buffers` of 8 or less, and Ray `>= 2.58.0` on the workers
+
+A deployment shares the fate of its source. A failed pull fails the sync on every deployment, and so does a source that is silent, or a worker whose readers release no slot, for `stall_timeout_s`. With `ring` each deployment reads the one before it, so a slow deployment slows every one after it.
+
 ## Transports
 
 The bytes of a pull always move with one NIXL read, from the server's arena into the worker's receive arena. A transport carries what is around the read:
@@ -81,9 +103,9 @@ The bytes of a pull always move with one NIXL read, from the server's arena into
 Requirements:
 
 - `distributed_executor_backend="ray"`: the workers must be Ray actors
-- Ray `>= 2.56.0` on both the trainer and the workers
+- Ray `>= 2.56.0` on both the trainer and the workers (`>= 2.58.0` on the workers with [re-transmit](#inference-re-transmit))
 
-Each rank's server is a Ray actor, the *producer actor*, which the workers resolve by name in `trainer_actor_namespace`. A pull is a call to it. Ray hands the worker a description of the packed block and reads it into the slot the worker chose; when the worker drops the result, Ray frees it at the server, which frees the block.
+Each rank's server is a Ray actor, the *producer actor*, which the workers resolve by name in `trainer_actor_namespace`. A pull is a call to it. Ray hands the worker a description of the packed block and reads it into the slot the worker chose; when the worker drops the result, Ray frees it at the server, which frees the block. With re-transmit, a worker's actor takes the serving calls of other workers the same way, on a thread group apart from the executor's calls.
 
 ### `sharded_nixl`
 
@@ -95,7 +117,7 @@ Each rank's server runs in the rank's process, on threads and a CUDA stream of i
 
 Each server has a thread that polls its agent for arriving messages, every 200 µs while a sync runs and every 10 ms between syncs; a worker polls only while it waits for an answer.
 
-A pull the server cannot serve is answered with its error, and the worker's `update_weights` raises it. A worker also fails the sync when a pull is out and its server has been silent for `stall_timeout_s`. A sync that fails on one trainer rank fails on all of them: the rank's server tells every other server. A server stops with the trainer engine's `shutdown`.
+A pull the server cannot serve is answered with its error, and the worker's `update_weights` raises it. A worker also fails the sync when a pull is out and its server has been silent for `stall_timeout_s`. A sync that fails on one trainer rank fails on all of them: the rank's server tells every other server. A server stops with the trainer engine's `shutdown`. With re-transmit, a worker's agent takes the same `issue` and `release` messages from other workers. It has no polling thread for them: the worker reads them wherever it waits, and after its own last bucket it stays in the sync, polling, until the workers that pull from it have let go of every bucket, or for `stall_timeout_s` at most. A worker whose sync fails tells the workers it met: their pulls from it fail with its reason, and they serve that sync no further, so none of them waits for a reader that left.
 
 ## Inference Side
 
@@ -117,7 +139,7 @@ A pull the server cannot serve is answered with its error, and the worker's `upd
 Everything else (the servers, the metadata, the ownership table, `buffer_bytes` and `num_buffers`) arrives from the trainer at the init handshake.
 
 !!! warning "Leave headroom for the receive arena"
-    From the first `start_weight_update` on, each worker holds a receive arena on its GPU: `num_buffers` slots of at most `buffer_bytes`, so at most 2 GiB at the defaults. A fallback larger than `buffer_bytes` (an embedding loaded in full, say) is staged as one full tensor while its segments land, and freed once it is loaded. Neither counts against `gpu_memory_utilization`, so leave room for them (see [GPU Memory Utilization](../../../configuration/optimization.md#gpu-memory-utilization)).
+    From the first `start_weight_update` on, each worker holds a receive arena on its GPU: `num_buffers` slots of at most `buffer_bytes` (one more with [re-transmit](#inference-re-transmit)), so at most 2 GiB at the defaults, or 3 GiB with re-transmit. A fallback larger than `buffer_bytes` (an embedding loaded in full, say) is staged as one full tensor while its segments land, and freed once it is loaded. Neither counts against `gpu_memory_utilization`, so leave room for them (see [GPU Memory Utilization](../../../configuration/optimization.md#gpu-memory-utilization)).
 
 ## Trainer Side
 
@@ -188,6 +210,7 @@ To adapt a trainer that is not a plain `nn.Module` (a Megatron export, a raw sha
 | `num_buffers` | 2 | Pulls each worker keeps in flight |
 | `gather_lookahead` | 2 | Units the gather loop runs ahead of the workers; at most `gather_lookahead + 1` units are resident on a trainer rank |
 | `stall_timeout_s` | 300.0 | Seconds without progress before the sync fails. A liveness backstop for a worker that dies mid-sync, not a latency target |
+| `retransmit` | `""` | The route shape of [inference re-transmit](#inference-re-transmit): `"two_waves"`, `"tree"` or `"ring"`; empty for none. It needs `workers_per_replica` |
 
 **Several deployments.** Set `workers_per_replica` on the trainer. Each deployment then sets `replica_rank` (its index, from 0) and `num_replicas` in the init info it forwards to its workers. Two deployments with the same `replica_rank` fail the sync at their first repeated pull. The deployments must be identical (model, parallelism, `buffer_bytes`); a worker whose buckets differ from the same worker of another deployment is refused when it registers. They share the trainer's arena, so a deployment that runs ahead may wait for a slower one.
 
@@ -206,6 +229,7 @@ For example, a 235B model with `pp=2` and one TP=2 deployment has two workers pu
 ## Examples
 
 - [Small MoE on 4 GPUs, `sharded_rdt`](../../../../examples/rl/rlhf_sharded_rdt_small_ep.py): 2 FSDP2 trainer ranks to 2 vLLM DP ranks with expert parallelism, one node. It checks that the sync moved the weights and that a second sync leaves generation unchanged, so it runs unattended in CI. `RDT_BUFFER_BYTES` and `RDT_NUM_BUFFERS` set the transfer settings.
-- [Small MoE on 2 GPUs, `sharded_nixl`](../../../../examples/rl/rlhf_http_sharded_nixl.py): one trainer process to one `vllm serve`, driven over HTTP, one node. It makes the same two checks. `NIXL_BUFFER_BYTES` and `NIXL_NUM_BUFFERS` set the transfer settings.
+- [Small MoE on 2 GPUs, `sharded_nixl`](../../../../examples/rl/rlhf_http_sharded_nixl.py): one trainer process to one or more `vllm serve` (`NIXL_DEPLOYMENTS`), driven over HTTP, one node. It makes the same two checks, and that the deployments agree. `NIXL_BUFFER_BYTES` and `NIXL_NUM_BUFFERS` set the transfer settings, and `NIXL_RETRANSMIT` the route shape.
+- [Two deployments on 4 GPUs, `sharded_rdt`](../../../../examples/rl/rlhf_sharded_rdt_deployments.py): 2 FSDP2 trainer ranks to two `vllm serve` of one worker each, one node. `RDT_RETRANSMIT` sets the route shape.
 
 For a full RL trainer, SkyRL integrates `sharded_rdt` with Megatron and FSDP: [NovaSky-AI/SkyRL#1753](https://github.com/NovaSky-AI/SkyRL/pull/1753).
