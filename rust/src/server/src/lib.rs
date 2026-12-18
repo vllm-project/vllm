@@ -35,7 +35,8 @@ pub use config::{
     AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT,
     DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
     DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
+    ForwardHeaderName, HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging,
+    ServerConfig, TlsConfig,
 };
 pub use fingerprint::FingerprintMode;
 use hyper::body::Incoming;
@@ -43,6 +44,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
+pub use middleware::forwarded_request_metadata;
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
 use thiserror_ext::AsReport as _;
@@ -258,6 +260,7 @@ async fn build_state(
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
         .with_decisions(decisions);
+    state.forward_request_headers = config.forward_request_headers.clone();
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
             .with_server_info(server_info.clone())
@@ -510,13 +513,18 @@ async fn serve(
         let inference_service =
             grpc::InferenceGrpcService::new(grpc::InferenceServiceImpl::new(state.clone()))
                 .max_decoding_message_size(message_limit);
+        let inference_routes = middleware::with_forwarded_headers(
+            tonic::service::Routes::new(inference_service).into_axum_router(),
+            &state,
+            |message| tonic::Status::invalid_argument(message).into_http(),
+        );
         let svc = TonicServer::builder()
             .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
             .layer(middleware::request_runtime_layer(state.clone()))
+            .add_routes(inference_routes.into())
             .add_service(health_service)
             .add_optional_service(control_service)
-            .add_service(inference_service)
             .add_optional_service(kv_events_service);
         Some((addr, grpc_listener, svc, grpc_tls, health_monitor))
     } else {

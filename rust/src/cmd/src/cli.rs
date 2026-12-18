@@ -25,6 +25,7 @@ use anyhow::Context as _;
 use clap::builder::TypedValueParser as _;
 use clap::{ArgAction, Args, Parser, Subcommand};
 use educe::Educe;
+use itertools::Itertools as _;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1214,6 +1215,7 @@ impl SharedRuntimeArgs {
             media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
+            forward_request_headers: Vec::new(),
             api_server_options: self.api_server_options(),
             fingerprint_mode: self.fingerprint_mode_config(),
             cors: self.cors_config(),
@@ -1652,6 +1654,9 @@ pub struct ServeArgs {
     /// `--max-model-len` to the worker's effective context limit.
     #[arg(long, requires = "max_model_len", conflicts_with = "headless")]
     pub remote_generation_url: Option<String>,
+    /// Forward this routing header to the remote generation backend. Repeat for each name.
+    #[arg(long, requires = "remote_generation_url", value_name = "NAME")]
+    pub forward_request_header: Vec<vllm_server::ForwardHeaderName>,
 
     /// Flag to print debug information about CLI argument parsing and exit.
     #[educe(Debug(ignore))]
@@ -1725,7 +1730,10 @@ impl ServeArgs {
             port,
         });
 
-        self.runtime.server_config(listener_mode, grpc_listener_mode)
+        let mut config = self.runtime.server_config(listener_mode, grpc_listener_mode);
+        config.forward_request_headers =
+            self.forward_request_header.iter().unique().cloned().collect();
+        config
     }
 
     /// The context limit for `--remote-generation-url`. Without an engine to

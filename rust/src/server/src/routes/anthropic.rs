@@ -17,7 +17,8 @@ use vllm_chat::ChatTokenUsage;
 
 use self::convert::prepare_chat_request;
 pub(super) use self::convert::prepare_messages_request;
-use self::response::{AnthropicError, convert_output_blocks, convert_usage, stop_delta};
+pub(super) use self::response::AnthropicError;
+use self::response::{convert_output_blocks, convert_usage, stop_delta};
 pub(super) use self::types::MessagesRequest;
 use self::types::{
     ContextManagement, CountTokensResponse, MessagesInput, MessagesResponse, MessagesStopReason,
