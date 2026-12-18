@@ -78,6 +78,7 @@ class KVQuantMode(IntEnum):
     MANIFOLD_2B2B = 16
     MANIFOLD_4B4B = 17
     MANIFOLD_5B5B_FP16 = 18
+    MANIFOLD_S4D_2B2B = 19
 
     @property
     def is_per_token_head(self) -> bool:
@@ -124,6 +125,7 @@ class KVQuantMode(IntEnum):
             KVQuantMode.MANIFOLD_2B2B,
             KVQuantMode.MANIFOLD_4B4B,
             KVQuantMode.MANIFOLD_5B5B_FP16,
+            KVQuantMode.MANIFOLD_S4D_2B2B,
         )
 
 

@@ -77,6 +77,7 @@ logger = init_logger(__name__)
 
 _MANIFOLD_DTYPES: list[CacheDType] = [
     "manifold_2b2b",
+    "manifold_s4d_2b2b",
     "manifold_4b4b",
     "manifold_5b5b_fp16",
 ]
@@ -158,7 +159,7 @@ class ManifoldAttentionBackend(TurboQuantAttentionBackend):
 
     @classmethod
     def supports_head_size(cls, head_size: int) -> bool:
-        return head_size in (64, 128, 256)
+        return head_size in (64, 128, 256, 512)
 
     @classmethod
     def supports_sink(cls) -> bool:
@@ -315,9 +316,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             raise NotImplementedError(
                 "ManifoldAttentionImpl does not support alibi_slopes."
             )
-        if head_size not in (64, 128, 256):
+        if head_size not in (64, 128, 256, 512):
             raise ValueError(
-                f"ManifoldAttentionImpl requires head_size in (64, 128, 256), got {head_size}"  # noqa: E501
+                f"ManifoldAttentionImpl requires head_size in (64, 128, 256, 512), got {head_size}"  # noqa: E501
             )
         self.num_heads = num_heads
         self.head_size = head_size

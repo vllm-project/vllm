@@ -188,10 +188,11 @@ For more detailed and up-to-date examples, see the [`llm-compressor` official ex
 
 ## ManifoldKV (2–5 Bit Training-Free KV-Cache Compression)
 
-ManifoldKV provides training-free, zero-calibration 2-, 4-, and 5-bit paged KV-cache compression on CUDA and Intel XPU using Haar-orthogonal rotations, gated FP16 sub-block DC centering, fused post-RoPE Cauchy-Schwarz preconditioning for QK-norm models, and `BlockPool`-backed 64-token exact BF16 tails (`head_size` in `{64, 128, 256}`).
+ManifoldKV provides training-free, zero-calibration 2-, 4-, and 5-bit paged KV-cache compression on CUDA (with native Ada/Hopper/Blackwell `sm_89+` FP8-MMA Tensor Core decode) and Intel XPU using Haar-orthogonal rotations, gated FP16 sub-block DC centering, fused post-RoPE Cauchy-Schwarz preconditioning for QK-norm models, and `BlockPool`-backed 64-token exact BF16 tails (`head_size` in `{64, 128, 256, 512}`).
 
 - `kv_cache_dtype="manifold_4b4b"`: ~3.66× KV compression (`D=128`), lossless quality
-- `kv_cache_dtype="manifold_2b2b"`: ~6.74× KV compression (`D=128`), maximum concurrency
+- `kv_cache_dtype="manifold_s4d_2b2b"`: ~6.74× KV compression (`D=128`), Signed-4D 16-shape 2-bit vector quantization with L1 codebook LUT (matches 8D $E_8$ quality while beating native FP8 throughput)
+- `kv_cache_dtype="manifold_2b2b"`: ~6.74× KV compression (`D=128`), scalar 2-bit maximum concurrency
 - `kv_cache_dtype="manifold_5b5b_fp16"`: ~2.98× KV compression (`D=128`), near-exact quality
 
 ```bash

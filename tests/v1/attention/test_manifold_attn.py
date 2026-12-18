@@ -1695,3 +1695,94 @@ def test_v2_enterprise_padded_hybrid_cg_sink_and_verify_tail():
     ref = _sdpa_ref(q_cont, k_seq[:76], v_seq[:76], impl.scale)
     rel = (out.float() - ref).pow(2).mean().item() / ref.pow(2).mean().item()
     assert rel < 0.03, f"verify continuation tail rel_err={rel}"
+
+
+def test_v3_s4d_2b_roundtrip_and_decode_parity():
+    """Verify S4D-2b (16-shape 4D VQ) 256/256 roundtrip, lower MSE than scalar 2-bit,
+    and full paged store + decode parity under adversarial DC bias."""
+    from vllm.v1.attention.ops.triton_manifold import (
+        _choose_num_splits,
+        s4d_decode_4d,
+        s4d_encode_4d,
+    )
+
+    dev = _device()
+    # 1. Exact 256/256 byte codeword roundtrip
+    all_bytes = torch.arange(256, device=dev, dtype=torch.uint8).unsqueeze(0)
+    decoded = s4d_decode_4d(all_bytes)  # [1, 1024]
+    re_encoded = s4d_encode_4d(decoded)
+    assert torch.equal(all_bytes, re_encoded), "S4D-2b failed 256/256 roundtrip"
+
+    # 2. Pure N(0, 1) MSE strictly beats scalar 2-bit Lloyd-Max (~0.100 vs ~0.117)
+    torch.manual_seed(3001)
+    x = torch.randn((256, 128), device=dev, dtype=torch.float32)
+    x_rms = x.square().mean(dim=-1, keepdim=True).sqrt()
+    s4d_hat = s4d_decode_4d(s4d_encode_4d(x / x_rms)) * x_rms
+    s4d_mse = (x - s4d_hat).square().mean().item()
+    assert s4d_mse < 0.105, f"S4D-2b N(0,1) MSE too high: {s4d_mse:.5f}"
+
+    # 3. Full store + decode parity with adversarial DC bias (bias=316) & ns=1 vs ns=4
+    Hq, Hk, D, block_size, seq_len = 16, 2, 128, 64, 192
+    preset = get_manifold_preset("manifold_s4d_2b2b")
+    assert preset.use_s4d and preset.k_bits == 2 and preset.v_bits == 2
+    assert slot_size(D, preset, block_size=block_size) == slot_size(
+        D, "manifold_2b2b", block_size=block_size
+    )
+    ss = slot_size(D, preset, block_size=block_size)
+    kv = torch.zeros((4, block_size, Hk, ss), device=dev, dtype=torch.uint8)
+    R = build_rht_matrix(D, dev)
+    k = torch.randn((seq_len, Hk, D), device=dev, dtype=torch.bfloat16) + 316.0
+    v = torch.randn((seq_len, Hk, D), device=dev, dtype=torch.bfloat16) - 128.0
+    sm = torch.arange(seq_len, device=dev, dtype=torch.int64)
+    manifold_store(k, v, kv, sm, R, preset)
+    bt = torch.tensor([[0, 1, 2]], device=dev, dtype=torch.int32)
+    sl = torch.tensor([seq_len], device=dev, dtype=torch.int32)
+    q = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+    scale = 1.0 / math.sqrt(D)
+    out_s1 = manifold_paged_decode_attention(
+        q, kv, bt, sl, R, preset, scale, num_splits=1, max_seq_len=seq_len
+    )
+    out_s4 = manifold_paged_decode_attention(
+        q, kv, bt, sl, R, preset, scale, num_splits=4, max_seq_len=seq_len
+    )
+    assert torch.isfinite(out_s1).all() and torch.isfinite(out_s4).all()
+    rel_s14 = (out_s1.float() - out_s4.float()).norm().item() / (
+        out_s4.float().norm().item() + 1e-6
+    )
+    assert rel_s14 < 5e-3, f"ns=1 vs ns=4 mismatch rel_l2={rel_s14}"
+    ks, vs = manifold_dequant_kv(kv, bt, sl, D, R, preset, out_dtype=torch.float32)
+    ref = _sdpa_ref(q[0], ks[0], vs[0], scale)
+    rel = (out_s1[0].float() - ref).pow(2).mean().item() / ref.pow(2).mean().item()
+    assert rel < 0.02, f"S4D-2b decode vs dequant ref rel_err={rel}"
+
+    # 4. SM-aware split-K heuristic saturates high-SM GPUs and collapses to 1 at high B
+    assert _choose_num_splits(1, 4, 8192, 64, num_sms=188) >= 32
+    assert _choose_num_splits(128, 8, 8192, 64, num_sms=188) == 1
+
+
+def test_v3_head_dim_512_gemma4_mla():
+    """Verify D=512 (Gemma-4 31B / DeepSeek MLA) support end-to-end."""
+    from vllm.v1.attention.backends.manifold_attn import ManifoldAttentionBackend
+
+    assert ManifoldAttentionBackend.supports_head_size(512)
+    dev = _device()
+    torch.manual_seed(3002)
+    Hq, Hk, D, block_size, seq_len = 8, 2, 512, 64, 128
+    preset = get_manifold_preset("manifold_4b4b")
+    ss = slot_size(D, preset, block_size=block_size)
+    kv = torch.zeros((3, block_size, Hk, ss), device=dev, dtype=torch.uint8)
+    R = build_rht_matrix(D, dev)
+    k = torch.randn((seq_len, Hk, D), device=dev, dtype=torch.bfloat16) + 2.0
+    v = torch.randn((seq_len, Hk, D), device=dev, dtype=torch.bfloat16) - 1.5
+    sm = torch.arange(seq_len, device=dev, dtype=torch.int64)
+    manifold_store(k, v, kv, sm, R, preset)
+    bt = torch.tensor([[0, 1]], device=dev, dtype=torch.int32)
+    sl = torch.tensor([seq_len], device=dev, dtype=torch.int32)
+    q = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+    scale = 1.0 / math.sqrt(D)
+    out = manifold_paged_decode_attention(
+        q, kv, bt, sl, R, preset, scale, max_seq_len=seq_len
+    )
+    ref = _sdpa_ref(q[0], k, v, scale)
+    rel = (out[0].float() - ref).pow(2).mean().item() / ref.pow(2).mean().item()
+    assert rel < 0.03, f"D=512 manifold_4b4b decode rel_err={rel}"
