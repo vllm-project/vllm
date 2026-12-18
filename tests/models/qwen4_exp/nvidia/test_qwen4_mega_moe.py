@@ -48,8 +48,11 @@ from vllm.config import (
     LoadConfig,
     LoRAConfig,
     ModelConfig,
+    OffloadConfig,
     ParallelConfig,
+    PrefetchOffloadConfig,
     SpeculativeConfig,
+    UVAOffloadConfig,
     VllmConfig,
 )
 from vllm.config.kernel import PASSTHROUGH_ALL2ALL_BACKEND, QWEN4_MEGA_MOE
@@ -418,6 +421,20 @@ _EXTERNAL_LAUNCHER = {"distributed_executor_backend": "external_launcher"}
         ),
         ({"capability": DeviceCapability(9, 0)}, ("device capability 9.0",)),
         ({"batch_invariant": True}, ("VLLM_BATCH_INVARIANT=1",)),
+        (
+            {
+                "offload_config": OffloadConfig(
+                    prefetch=PrefetchOffloadConfig(
+                        offload_group_size=2, offload_params={"w13_weight", "w2_weight"}
+                    )
+                )
+            },
+            ("CPU weight offloading",),
+        ),
+        (
+            {"offload_config": OffloadConfig(uva=UVAOffloadConfig(cpu_offload_gb=4))},
+            ("CPU weight offloading",),
+        ),
     ],
 )
 def test_deployment_requirements(
@@ -446,7 +463,10 @@ def test_deployment_requirements(
     capability = change.pop("capability", DeviceCapability(10, 0))
     multi_node_nvlink = change.pop("multi_node_nvlink", False)
     auto = change.pop("auto", False)
+    offload_config = change.pop("offload_config", None)
     vllm_config = _deployment(model_config, **{"data_parallel_size": 4, **change})
+    if offload_config is not None:
+        vllm_config.offload_config = offload_config
     unmet = qwen4_mega_moe_deployment_unsupported_reasons(
         vllm_config, capability, multi_node_nvlink=multi_node_nvlink, auto=auto
     )

@@ -186,6 +186,11 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
         reasons.append("elastic EP")
     if vllm_config.lora_config is not None:
         reasons.append("LoRA")
+    # The layer binds the expert weights' device memory at load time; the
+    # offloaders move `param.data` (prefetch after loading, UVA to host memory).
+    offload = vllm_config.offload_config
+    if offload.prefetch.offload_group_size > 0 or offload.uva.cpu_offload_gb > 0:
+        reasons.append("CPU weight offloading")
     # bf16 atomics sum the expert partials, and the kernel variants follow the
     # batch size.
     if envs.VLLM_BATCH_INVARIANT:
