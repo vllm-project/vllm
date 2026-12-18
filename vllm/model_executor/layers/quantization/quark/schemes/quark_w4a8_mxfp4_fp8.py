@@ -38,8 +38,9 @@ class QuarkW4A8_MXFP4_FP8(QuarkScheme):
     """- Weights: MXFP4 with E8M0 scales per block of 32
     - Activations: FP8 E4M3 (static per-tensor quantization)
 
-    Uses FlyDSL on RDNA4 when available, AITER on supported MX hardware,
-    and otherwise preserves the emulation path.
+    By default, uses the AITER Triton kernel on supported MX hardware or
+    FlyDSL on RDNA4. Falls back to emulation if the corresponding kernel
+    is unavailable.
     """
 
     supported_activation_quant_keys = [kFp8StaticTensorSym]
@@ -69,15 +70,25 @@ class QuarkW4A8_MXFP4_FP8(QuarkScheme):
                 from vllm.model_executor.kernels.linear import (
                     Rdna4Mxfp4LinearKernel,
                     _get_linear_backend,
+                    _resolve_linear_activation_key,
                     init_mxfp4_linear_kernel,
                 )
 
                 backend = _get_linear_backend(quantization="mxfp4")
                 kernel_name = Rdna4Mxfp4LinearKernel.__name__
-                if backend == "flydsl" or (
-                    backend == "auto"
-                    and kernel_name not in envs.VLLM_DISABLED_KERNELS
-                    and Rdna4Mxfp4LinearKernel.is_supported()[0]
+                # Quark's local emulation always quantizes inputs as static FP8.
+                # Dispatch other activation requests even without FlyDSL.
+                activation_quant_key = _resolve_linear_activation_key(
+                    activation_quant_key
+                )
+                if (
+                    activation_quant_key != kFp8StaticTensorSym
+                    or backend == "flydsl"
+                    or (
+                        backend == "auto"
+                        and kernel_name not in envs.VLLM_DISABLED_KERNELS
+                        and Rdna4Mxfp4LinearKernel.is_supported()[0]
+                    )
                 ):
                     self.kernel = init_mxfp4_linear_kernel(
                         activation_quant_key, has_static_input_scale=True

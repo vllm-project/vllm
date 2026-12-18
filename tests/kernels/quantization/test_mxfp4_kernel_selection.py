@@ -5,6 +5,7 @@
 Run `pytest tests/kernels/quantization/test_mxfp4_kernel_selection.py`.
 """
 
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -111,6 +112,81 @@ def test_flydsl_rejects_weight_only_mxfp4(explicit):
     assert not Rdna4Mxfp4LinearKernel.can_implement(config)[0]
     assert not Rdna4Mxfp4LinearKernel._supports_quant_scheme(kMxfp4Static, None)
     assert Rdna4Mxfp4LinearKernel.executed_activation_key(None) is None
+
+
+@pytest.mark.parametrize("mode", ["unavailable", "disabled", "emulation"])
+def test_quark_w4a8_rdna4_activation_override(monkeypatch, mode):
+    from vllm.config.quantization import QuantSpec, layer_target_spec_scope
+    from vllm.model_executor.kernels import linear
+    from vllm.model_executor.kernels.linear.mxfp4 import emulation, rdna4_flydsl
+    from vllm.model_executor.layers.quantization.quark.schemes import (
+        quark_w4a8_mxfp4_fp8 as quark,
+    )
+
+    backend = "emulation" if mode == "emulation" else "auto"
+    disabled = [Rdna4Mxfp4LinearKernel.__name__] if mode == "disabled" else []
+    monkeypatch.setattr(envs, "VLLM_DISABLED_KERNELS", disabled)
+    monkeypatch.setattr(current_platform, "_enum", PlatformEnum.ROCM)
+    monkeypatch.setattr(current_platform, "supports_mx", lambda: False)
+    monkeypatch.setattr(linear, "_get_linear_backend", lambda **kw: backend)
+    monkeypatch.setattr(rdna4_flydsl, "has_quark", lambda: True)
+    monkeypatch.setattr(emulation, "has_quark", lambda: True)
+    monkeypatch.setattr(quark, "is_aiter_found_and_supported", lambda: False)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.platforms.rocm",
+        MagicMock(on_rdna4=lambda: True, get_cdna_version=lambda: 0),
+    )
+    with (
+        patch.object(
+            Rdna4Mxfp4LinearKernel,
+            "is_supported",
+            return_value=(mode != "unavailable", None),
+        ),
+        patch.object(
+            Rdna3W4A8MxFp4LinearKernel, "is_supported", return_value=(False, None)
+        ),
+        patch.object(
+            AiterMxfp4LinearKernel, "is_supported", return_value=(False, None)
+        ),
+    ):
+        # The checkpoint's static FP8 scheme retains Quark's own emulation.
+        scheme = quark.QuarkW4A8_MXFP4_FP8(kFp8StaticTensorSym)
+        assert scheme.kernel is None and not scheme.use_aiter_kernel
+
+        with layer_target_spec_scope(QuantSpec(activation=kFp8DynamicTokenSym)):
+            scheme = quark.QuarkW4A8_MXFP4_FP8(kFp8StaticTensorSym)
+            assert isinstance(scheme.kernel, Rdna4Mxfp4EmulationLinearKernel)
+
+        with layer_target_spec_scope(QuantSpec(activation=None)):
+            scheme = quark.QuarkW4A8_MXFP4_FP8(kFp8StaticTensorSym)
+            assert isinstance(scheme.kernel, EmulationMxfp4LinearKernel)
+            assert scheme.kernel.config.activation_quant_key is None
+
+        with (
+            layer_target_spec_scope(QuantSpec(activation=kInt8Dynamic32Sym)),
+            pytest.raises(ValueError, match="Failed to find a kernel"),
+        ):
+            quark.QuarkW4A8_MXFP4_FP8(kFp8StaticTensorSym)
+
+
+def test_quark_w4a8_cdna_keeps_aiter(monkeypatch):
+    from vllm.config.quantization import QuantSpec, layer_target_spec_scope
+    from vllm.model_executor.layers.quantization.quark.schemes import (
+        quark_w4a8_mxfp4_fp8 as quark,
+    )
+
+    monkeypatch.setattr(current_platform, "_enum", PlatformEnum.ROCM)
+    monkeypatch.setattr(current_platform, "supports_mx", lambda: True)
+    monkeypatch.setattr(quark, "is_aiter_found_and_supported", lambda: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.platforms.rocm",
+        MagicMock(on_rdna4=lambda: False, get_cdna_version=lambda: 0),
+    )
+    with layer_target_spec_scope(QuantSpec(activation=kFp8DynamicTokenSym)):
+        scheme = quark.QuarkW4A8_MXFP4_FP8(kFp8StaticTensorSym)
+        assert scheme.kernel is None and scheme.use_aiter_kernel
 
 
 def test_flydsl_converts_implicit_mxfp4_activations_only():
