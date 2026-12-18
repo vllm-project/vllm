@@ -5,8 +5,9 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
+import vllm.envs as envs
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv, round_down
@@ -39,6 +40,30 @@ from vllm.v1.request import Request, RequestStatus
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
+
+_FINISHED_NORMALLY: Final = frozenset(
+    (
+        RequestStatus.FINISHED_STOPPED,
+        RequestStatus.FINISHED_LENGTH_CAPPED,
+        RequestStatus.FINISHED_REPETITION,
+    )
+)
+# How many trailing output tokens are checked for a tool-call end token.
+_TOOL_CALL_END_WINDOW: Final = 8
+
+
+def _ends_in_tool_call(request: Request) -> bool | None:
+    """Whether a finished request's output ends in a tool call, from
+    `SamplingParams.tool_call_end_token_ids`: `None` if unknown, `False` if the
+    request could not call tools (an empty list)."""
+    params = request.sampling_params
+    end_ids = params.tool_call_end_token_ids if params is not None else None
+    if end_ids is None:
+        return None
+    if not end_ids:
+        return False
+    return any(t in end_ids for t in request.output_token_ids[-_TOOL_CALL_END_WINDOW:])
+
 
 @dataclass(slots=True)
 class _LineageEntry:
@@ -2219,6 +2244,12 @@ class MambaManager(SingleTypeKVCacheManager):
             self._lineage: dict[BlockHash, _LineageEntry] = {}
             self._req_hit: dict[str, BlockHash] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
+            # Blocks to deprioritize once the request holding them has freed
+            # them: (block, its hash when queued, steps left to wait).
+            self._pending_demotions: list[tuple[KVCacheBlock, Any, int]] = []
+        # Number of Mamba KV cache groups of the model (one state spans one
+        # block of each), set by the coordinator.
+        self.num_mamba_groups = 1
 
     def add_local_computed_blocks(
         self,
@@ -2899,55 +2930,165 @@ class MambaManager(SingleTypeKVCacheManager):
         return idx
 
     def cache_blocks_on_free(self, request: Request) -> None:
-        """Refresh the states a finished request's lineage keeps, cache the held
-        latest decode-crossed boundary state and update the lineage."""
-        base = None
+        """Cache the held latest decode-crossed boundary state, then, at a
+        finish, refresh the states the next request is predicted to resume from
+        and deprioritize the request's other states.
+
+        The prediction comes from `SamplingParams.prior_reasoning` (how the chat
+        template renders this output in a follow-up prompt) and, when reasoning
+        is dropped at each new user message, from whether the output ends in a
+        tool call. Unset means unknown: refresh the request's own prompt state.
+        Only normal finishes apply the prediction: a preempted request resumes
+        itself, and an aborted one has no follow-up to predict.
+        """
+        base = protected_base = None
         if self.keep_decode_resume_state:
             rid = request.request_id
+            hit = self._req_hit.get(rid)
+            tip = self._req_tip.get(rid)
+            # Prompt states are freed early in decode, so they are pre-aged by it.
+            own = tip[1] if tip else hit
+            d_block = self._cache_decode_resume_state(request)
             if request.is_finished():
-                # Prompt states are freed early in decode, so they are pre-aged
-                # by it. Refresh the request's own prompt state, for a next
-                # request that drops or rewrites this output, and then the chain
-                # base, for one that drops all model content since the base (a
-                # template that strips reasoning at a new user message).
-                tip = self._req_tip.get(rid)
-                own = tip[1] if tip else self._req_hit.get(rid)
-                base = self._inherited_base(request) or own
-                for state in dict.fromkeys((own, base)):
-                    if state is not None and (
-                        cached := self.block_pool.get_cached_block(
-                            state, [self.kv_cache_group_id]
-                        )
-                    ):
-                        self.block_pool.refresh_blocks(cached)
-            blocks = self.req_to_blocks.get(rid, [])
-            idx = self._decode_resume_block_idx(
-                rid,
-                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-                request.num_prompt_tokens,
-            )
-            num_hashed_tokens = (
-                len(request.block_hashes) * self.block_pool.hash_block_size
-            )
-            if (
-                idx is not None
-                and idx < len(blocks)
-                and not blocks[idx].is_null
-                and blocks[idx].block_hash is None
-                and num_hashed_tokens >= (idx + 1) * self.block_size
-            ):
-                self.block_pool.cache_full_blocks(
-                    request=request,
-                    blocks=blocks,
-                    num_cached_blocks=idx,
-                    num_full_blocks=idx + 1,
-                    block_size=self.block_size,
-                    kv_cache_group_id=self.kv_cache_group_id,
-                    materialized=True,
+                params = request.sampling_params
+                policy = (
+                    params.prior_reasoning
+                    if params is not None and request.status in _FINISHED_NORMALLY
+                    else None
                 )
-                self._record_tip(rid, blocks[idx])
+                junction = self._junction_hash(request)
+                # Not this request's state if it resumed there unchanged.
+                own_is_new = own is not None and own not in (hit, junction)
+                if policy is None:
+                    self._refresh_state(own)
+                elif policy == "kept":
+                    # The next prompt repeats the output: it resumes from the
+                    # decode state, if there is one.
+                    if d_block is not None and own_is_new:
+                        self._demote_state(own)
+                    else:
+                        self._refresh_state(own)
+                elif policy == "always_dropped":
+                    # The next prompt drops the output.
+                    self._refresh_state(own)
+                    if d_block is not None:
+                        self._demote_blocks([d_block])
+                else:
+                    # Dropped at each new user message: a tool result resumes
+                    # from the decode state, the next question from the chain
+                    # base (the prompt state of the loop's first request).
+                    inherited = self._inherited_base(request)
+                    base = inherited or own
+                    final = _ends_in_tool_call(request) is False
+                    if base is not None and self._base_worth_keeping(request, base):
+                        protected_base = base
+                    if own != base:
+                        if own_is_new and (final or d_block is not None):
+                            self._demote_state(own)
+                        else:
+                            self._refresh_state(own)
+                    elif protected_base is None:
+                        # Not worth protecting as a base: as with no prediction.
+                        self._refresh_state(own)
+                    if final:
+                        if d_block is not None:
+                            self._demote_blocks([d_block])
+                        # The loop's earlier states are dead too.
+                        if inherited is not None and hit not in (None, base, junction):
+                            self._demote_state(hit)
+                    # Refreshed last, so it outlives the request's other states.
+                    self._refresh_state(protected_base)
         if self.enable_caching:
-            self._update_lineage(request, base)
+            self._update_lineage(request, base, protected_base)
+
+    def _cache_decode_resume_state(self, request: Request) -> KVCacheBlock | None:
+        """Cache the held latest decode-crossed boundary state; return its block
+        if it is cached."""
+        rid = request.request_id
+        blocks = self.req_to_blocks.get(rid, [])
+        idx = self._decode_resume_block_idx(
+            rid,
+            max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+            request.num_prompt_tokens,
+        )
+        if idx is None or idx >= len(blocks) or blocks[idx].is_null:
+            return None
+        num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
+        if (
+            blocks[idx].block_hash is None
+            and num_hashed_tokens >= (idx + 1) * self.block_size
+        ):
+            self.block_pool.cache_full_blocks(
+                request=request,
+                blocks=blocks,
+                num_cached_blocks=idx,
+                num_full_blocks=idx + 1,
+                block_size=self.block_size,
+                kv_cache_group_id=self.kv_cache_group_id,
+                materialized=True,
+            )
+            self._record_tip(rid, blocks[idx])
+        return blocks[idx] if blocks[idx].block_hash is not None else None
+
+    def _junction_hash(self, request: Request) -> BlockHash | None:
+        """Hash of the state at the request's shared-prefix boundary."""
+        align = self.cache_hit_alignment_tokens
+        j_idx = (
+            request.shared_prefix_boundary
+            // align
+            * align
+            // self.block_pool.hash_block_size
+            - 1
+        )
+        if 0 <= j_idx < len(request.block_hashes):
+            return request.block_hashes[j_idx]
+        return None
+
+    def _refresh_state(self, state: BlockHash | None) -> None:
+        if state is not None and (
+            cached := self.block_pool.get_cached_block(state, [self.kv_cache_group_id])
+        ):
+            self.block_pool.refresh_blocks(cached)
+
+    def _demote_state(self, state: BlockHash) -> None:
+        if cached := self.block_pool.get_cached_block(state, [self.kv_cache_group_id]):
+            self._demote_blocks(cached)
+
+    def _demote_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Deprioritize cached blocks: now if free, else once their request has
+        freed them (a finishing request still holds its decode state)."""
+        free = []
+        for block in blocks:
+            if block.ref_cnt == 0:
+                free.append(block)
+            else:
+                self._pending_demotions.append((block, block.block_hash, 2))
+        if free:
+            self.block_pool.deprioritize_blocks(free)
+
+    def _base_worth_keeping(self, request: Request, base: BlockHash) -> bool:
+        """Whether protecting the chain base can save at least one state's worth
+        of recompute: with `VLLM_MAMBA_CHAIN_BASE_MIN_GAP`, only if no state is
+        cached less than one state's size (Mamba groups x block size tokens)
+        before it on the request's prefix."""
+        if not envs.VLLM_MAMBA_CHAIN_BASE_MIN_GAP:
+            return True
+        gids = [self.kv_cache_group_id]
+        cached = self.block_pool.get_cached_block(base, gids)
+        if not cached or (pos := cached[0].block_hash_num_tokens) is None:
+            return False
+        align = self.cache_hit_alignment_tokens
+        hbs = self.block_pool.hash_block_size
+        min_gap = self.num_mamba_groups * self.block_size
+        p = pos - align
+        while p > 0 and pos - p < min_gap:
+            idx = p // hbs - 1
+            if idx < len(request.block_hashes) and self.block_pool.get_cached_block(
+                request.block_hashes[idx], gids
+            ):
+                return False
+            p -= align
+        return True
 
     def _inherited_base(self, request: Request) -> BlockHash | None:
         """The chain base of the lineage entry of the state the request resumed
@@ -2986,32 +3127,26 @@ class MambaManager(SingleTypeKVCacheManager):
                 get_block_hash(block.block_hash),
             )
 
-    def _update_lineage(self, request: Request, base: BlockHash | None) -> None:
-        """Record a finished request's newest state in its lineage and
-        deprioritize the state two turns behind it, unless that is the chain
-        base (evicted after uncached blocks, before normal LRU-cached ones)."""
+    def _update_lineage(
+        self,
+        request: Request,
+        base: BlockHash | None,
+        protected_base: BlockHash | None,
+    ) -> None:
+        """Record a finished request's newest state in its lineage, with its
+        chain base if it has one, and deprioritize the state two turns behind
+        it (evicted after uncached blocks, before normal LRU-cached ones),
+        unless that is the protected chain base."""
         hit_hash = self._req_hit.pop(request.request_id, None)
         tip = self._req_tip.pop(request.request_id, None)
-        if request.status not in (
-            RequestStatus.FINISHED_STOPPED,
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_REPETITION,
-        ):
+        if request.status not in _FINISHED_NORMALLY:
             return
 
         pool = self.block_pool
         gids = [self.kv_cache_group_id]
         lineage = self._lineage
 
-        align = self.cache_hit_alignment_tokens
-        j_idx = (
-            request.shared_prefix_boundary // align * align // pool.hash_block_size - 1
-        )
-        junction_hash = (
-            request.block_hashes[j_idx]
-            if 0 <= j_idx < len(request.block_hashes)
-            else None
-        )
+        junction_hash = self._junction_hash(request)
         if junction_hash is not None:
             lineage.pop(junction_hash, None)
 
@@ -3031,7 +3166,7 @@ class MambaManager(SingleTypeKVCacheManager):
             if (
                 stale is not None
                 and lineage.pop(stale, None) is not None
-                and stale != base
+                and stale != protected_base
                 and (blocks := pool.get_cached_block(stale, gids))
             ):
                 pool.deprioritize_blocks(blocks)
@@ -3051,7 +3186,9 @@ class MambaManager(SingleTypeKVCacheManager):
             last_hash = request.block_hashes[k - 1] if k else None
             tail = request.all_token_ids[k * pool.hash_block_size : num_tokens]
             tail_hash = hash(tuple(tail))
-        lineage[tip_hash] = _LineageEntry(prev, base, num_tokens, k, last_hash, tail_hash)
+        lineage[tip_hash] = _LineageEntry(
+            prev, base, num_tokens, k, last_hash, tail_hash
+        )
 
         if len(lineage) > pool.num_gpu_blocks:
             self._lineage = {
@@ -3065,9 +3202,21 @@ class MambaManager(SingleTypeKVCacheManager):
             self._lineage.clear()
             self._req_hit.clear()
             self._req_tip.clear()
+            self._pending_demotions.clear()
 
     def new_step_starts(self) -> None:
         super().new_step_starts()
+        if self.prefix_caching and self._pending_demotions:
+            pending, self._pending_demotions = self._pending_demotions, []
+            ready = []
+            for block, block_hash, steps in pending:
+                if block.block_hash != block_hash:
+                    continue  # evicted and reused meanwhile
+                if block.ref_cnt == 0:
+                    ready.append(block)
+                elif steps > 1:
+                    self._pending_demotions.append((block, block_hash, steps - 1))
+            self.block_pool.deprioritize_blocks(ready)
         if self._pending_prefill_checkpoints:
             self.block_pool.free_blocks(
                 [blk for _, blk in self._pending_prefill_checkpoints.values()]

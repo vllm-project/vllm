@@ -8,7 +8,7 @@ import math
 from dataclasses import field
 from enum import Enum, IntEnum
 from functools import cached_property
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import msgspec
 import numpy as np
@@ -35,6 +35,9 @@ _MAX_TEMP = 1e-2
 MAX_LOGPROB_TOKEN_IDS = 256
 """Upper bound on `SamplingParams.logprob_token_ids` list length. Must match
 the per-request row width allocated by the sampler's `LogprobTokenIdsState`."""
+
+PriorReasoning = Literal["kept", "dropped_at_user", "always_dropped"]
+"""How a chat template renders an earlier output in a follow-up prompt."""
 
 MAX_STRUCTURED_OUTPUT_JSON_NESTING = 64
 """Upper bound on nested objects and arrays in a structured-output JSON schema
@@ -440,6 +443,18 @@ class SamplingParams(
     _detokenize_logprobs: bool = True
 
     skip_reading_prefix_cache: bool | None = None
+    prior_reasoning: PriorReasoning | None = None
+    """How the chat template renders this request's output in a follow-up
+    prompt: `kept` (repeated verbatim), `dropped_at_user` (reasoning dropped
+    at each new user message, kept after a tool result) or `always_dropped`.
+    `None` means unknown. Prefix caching on hybrid models uses it to keep the
+    states that follow-ups resume from."""
+    tool_call_end_token_ids: list[int] | None = None
+    """Token ids that close a tool call. With `prior_reasoning ==
+    "dropped_at_user"`, a finished output that has one of them among its last
+    tokens counts as a tool call, else as a final answer. `None` means unknown
+    (treated as a tool call); an empty list means the request cannot call tools
+    (a final answer)."""
     thinking_token_budget: int | None = None
     """Maximum number of tokens allowed for thinking operations."""
 
@@ -501,6 +516,8 @@ class SamplingParams(
         repetition_detection: RepetitionDetectionParams | None = None,
         logprob_token_ids: list[int] | None = None,
         routed_experts_prompt_start: int = 0,
+        prior_reasoning: PriorReasoning | None = None,
+        tool_call_end_token_ids: list[int] | None = None,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
     ) -> "SamplingParams":
@@ -569,6 +586,8 @@ class SamplingParams(
             skip_clone=skip_clone,
             repetition_detection=repetition_detection,
             routed_experts_prompt_start=routed_experts_prompt_start,
+            prior_reasoning=prior_reasoning,
+            tool_call_end_token_ids=tool_call_end_token_ids,
             trace_decode_token_ids=trace_decode_token_ids,
         )
 

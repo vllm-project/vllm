@@ -35,6 +35,7 @@ from vllm.outputs import WeightVersionSpan
 from vllm.renderers import TokenizeParams
 from vllm.sampling_params import (
     BeamSearchParams,
+    PriorReasoning,
     RepetitionDetectionParams,
     RequestOutputKind,
     SamplingParams,
@@ -272,6 +273,27 @@ class CompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    prior_reasoning: PriorReasoning | None = Field(
+        default=None,
+        description=(
+            "How the chat template renders this request's output in a "
+            "follow-up prompt: `kept` (verbatim), `dropped_at_user` (reasoning "
+            "dropped at each new user message, kept after a tool result) or "
+            "`always_dropped`. Prefix caching on hybrid models uses it to keep "
+            "the states follow-ups resume from. Chat completions find it from "
+            "the chat template when unset."
+        ),
+    )
+    tool_call_end_token_ids: list[int] | None = Field(
+        default=None,
+        description=(
+            "Token ids that close a tool call, used with `prior_reasoning` "
+            "`dropped_at_user` to tell a tool call from a final answer. An "
+            "empty list means the request cannot call tools. Chat completions "
+            "set it from the tool parser when unset."
+        ),
+    )
+
     repetition_detection: RepetitionDetectionParams | None = Field(
         default=None,
         description="Parameters for detecting repetitive N-gram patterns "
@@ -444,6 +466,8 @@ class CompletionRequest(OpenAIBaseModel):
             repetition_detection=self.repetition_detection,
             thinking_token_budget=self.thinking_token_budget,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
+            prior_reasoning=self.prior_reasoning,
+            tool_call_end_token_ids=self.tool_call_end_token_ids,
         )
 
     @model_validator(mode="before")

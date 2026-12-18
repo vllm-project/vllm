@@ -152,6 +152,11 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+        mamba_managers = [
+            m for m in self.single_type_managers if isinstance(m, MambaManager)
+        ]
+        for manager in mamba_managers:
+            manager.num_mamba_groups = len(mamba_managers)
 
     def get_num_blocks_to_allocate(
         self,

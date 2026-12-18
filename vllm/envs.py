@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     VLLM_RPC_BASE_PATH: str = tempfile.gettempdir()
     VLLM_USE_MODELSCOPE: bool = False
     VLLM_USE_FASTOKENS: bool = False
+    VLLM_MAMBA_CHAIN_BASE_MIN_GAP: bool = False
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
@@ -778,6 +779,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`hf`, `deepseek_v32`, `deepseek_v4`, …). The `fastokens`
     # Python package (>= 0.3.6) must be installed.
     "VLLM_USE_FASTOKENS": lambda: bool(int(os.getenv("VLLM_USE_FASTOKENS", "0"))),
+    # Hybrid prefix caching: protect a tool loop's chain base only if no Mamba
+    # state is cached less than one state's size (Mamba groups x block size
+    # tokens) before it.
+    "VLLM_MAMBA_CHAIN_BASE_MIN_GAP": lambda: bool(
+        int(os.getenv("VLLM_MAMBA_CHAIN_BASE_MIN_GAP", "0"))
+    ),
     # Interval in seconds to log a warning message when the ring buffer is full
     "VLLM_RINGBUFFER_WARNING_INTERVAL": lambda: int(
         os.environ.get("VLLM_RINGBUFFER_WARNING_INTERVAL", "60")

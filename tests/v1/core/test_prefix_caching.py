@@ -7618,6 +7618,8 @@ def _run_mamba_finished_request(
     request: Request,
     chunk_ends: list[int],
     num_output_tokens: int = 0,
+    status: RequestStatus = RequestStatus.FINISHED_STOPPED,
+    deferred_free: bool = False,
 ) -> int:
     blocks, hit, junction = manager.get_computed_blocks(request)
     request.shared_prefix_boundary = junction
@@ -7633,8 +7635,11 @@ def _run_mamba_finished_request(
         request.append_output_token_ids(1000 + token)
         assert manager.allocate_slots(request, 1)
         request.num_computed_tokens += 1
-    request.status = RequestStatus.FINISHED_STOPPED
-    manager.free(request)
+    request.status = status
+    if deferred_free:
+        manager.block_pool.free_blocks(reversed(manager.pop_blocks_for_free(request)))
+    else:
+        manager.free(request)
     return hit
 
 
@@ -7642,8 +7647,7 @@ def test_mamba_deprioritize_superseded_state():
     """States two or more turns behind the latest tip are deprioritized across
     all Mamba groups (evicted after uncached blocks but before normal
     LRU-cached blocks), while the immediate predecessor stays in normal LRU as
-    a rollback fallback. The base of the chain of continuations (the first
-    turn's state, each turn extends the previous one) is exempt."""
+    a rollback fallback."""
     block_size = 16
     manager = make_kv_cache_manager(
         _make_hybrid_kv_cache_config(block_size, 60, ["full", "mamba", "mamba"]),
@@ -7668,12 +7672,62 @@ def test_mamba_deprioritize_superseded_state():
     assert t1_block is not None and older_block is not None
     assert free_blocks.index(t1_block[0]) > free_blocks.index(older_block[0])
 
-    # A third turn makes turn1 two turns behind, but turn1 holds the chain
-    # base, so it is not deprioritized; turn2 becomes the one-turn fallback.
+    # A third turn makes turn1 two turns behind (superseded) and promotes turn2
+    # to the one-turn fallback.
     turn3 = make_request("t3", [1] * 40 + [2] * 40 + [3] * 40, block_size, sha256)
     assert _run_mamba_finished_request(manager, turn3, [112, 120]) == 80
+
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+    num_uncached = sum(b.block_hash is None for b in free_blocks)
+    assert num_uncached > 0
+
+    # Consuming all uncached blocks keeps the deprioritized states alive.
+    pool.get_new_blocks(num_uncached)
+    assert pool.get_cached_block(turn1.block_hashes[1], [1, 2]) is not None
+
+    # The first 2 cached evictions take turn1's superseded states across both
+    # Mamba groups while keeping turn2's fallback and older's prefix intact.
+    pool.get_new_blocks(2)
+    assert pool.get_cached_block(turn1.block_hashes[1], [1]) is None
+    assert pool.get_cached_block(turn1.block_hashes[1], [2]) is None
+    assert pool.get_cached_block(turn2.block_hashes[4], [1, 2]) is not None
+    assert pool.get_cached_block(older.block_hashes[1], [0, 1, 2]) is not None
+
+
+def test_mamba_superseded_state_spares_chain_base():
+    """With `prior_reasoning="dropped_at_user"`, the superseded-state rule
+    spares the base of the chain of continuations (the first turn's state, each
+    turn extends the previous one)."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 60, ["full", "mamba", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+    older = _dau_request("o", [9] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40]) == 0
+    turn1 = _dau_request("t1", [1] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, turn1, [32, 40]) == 0
+    turn2 = _dau_request("t2", [1] * 40 + [2] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, turn2, [64, 80]) == 32
+
+    pool = manager.block_pool
+    # After turn2, turn1 is the immediate predecessor fallback and must stay
+    # behind older's blocks in normal LRU order (not deprioritized yet).
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+    t1_block = pool.get_cached_block(turn1.block_hashes[1], [1])
+    older_block = pool.get_cached_block(older.block_hashes[1], [1])
+    assert t1_block is not None and older_block is not None
+    assert free_blocks.index(t1_block[0]) > free_blocks.index(older_block[0])
+
+    # A third turn makes turn1 two turns behind, but turn1 holds the chain
+    # base, so it is not deprioritized; turn2 becomes the one-turn fallback.
+    turn3 = _dau_request("t3", [1] * 40 + [2] * 40 + [3] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, turn3, [112, 120]) == 80
     # A fourth turn makes turn2 two turns behind (superseded).
-    turn4 = make_request(
+    turn4 = _dau_request(
         "t4", [1] * 40 + [2] * 40 + [3] * 40 + [4] * 40, block_size, sha256
     )
     assert _run_mamba_finished_request(manager, turn4, [144, 160]) == 112
@@ -7777,6 +7831,29 @@ def test_mamba_refresh_keeps_replayed_hits_and_deprioritization():
     assert next(b for b in free_blocks if b.block_hash is not None) is superseded[0]
 
 
+def _dau_request(
+    request_id: str,
+    prompt_token_ids: list[int],
+    block_size: int,
+    hash_fn: Callable,
+    prior_reasoning: str | None = "dropped_at_user",
+    tool_call_end_token_ids: list[int] | None = None,
+) -> Request:
+    """A request whose template drops reasoning at each new user message
+    (by default)."""
+    return make_request(
+        request_id,
+        prompt_token_ids,
+        block_size,
+        hash_fn,
+        sampling_params=SamplingParams(
+            max_tokens=17,
+            prior_reasoning=prior_reasoning,
+            tool_call_end_token_ids=tool_call_end_token_ids,
+        ),
+    )
+
+
 def _make_chain_base_manager(num_blocks: int = 120) -> KVCacheManager:
     return make_kv_cache_manager(
         _make_hybrid_kv_cache_config(16, num_blocks, ["full", "mamba"]),
@@ -7802,11 +7879,11 @@ def test_mamba_refresh_follows_continuations_to_chain_base():
     refreshes the chain's first prompt state, where a template that drops
     reasoning at the next user message resumes."""
     manager = _make_chain_base_manager()
-    first = make_request("r1", [1] * 40, 16, sha256)
+    first = _dau_request("r1", [1] * 40, 16, sha256)
     assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
-    other = make_request("o", [9] * 40, 16, sha256)
+    other = _dau_request("o", [9] * 40, 16, sha256)
     assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
-    second = make_request("r2", list(first.all_token_ids) + [2] * 8, 16, sha256)
+    second = _dau_request("r2", list(first.all_token_ids) + [2] * 8, 16, sha256)
     # Resumes from the first request's decode state at 64.
     assert _run_mamba_finished_request(manager, second, [72, 80], 32) == 64
 
@@ -7822,16 +7899,16 @@ def test_mamba_refresh_chain_base_with_short_outputs():
     the chain, and the base is neither left to age nor deprioritized as a
     superseded tip."""
     manager = _make_chain_base_manager()
-    first = make_request("r1", [1] * 40, 16, sha256)
+    first = _dau_request("r1", [1] * 40, 16, sha256)
     assert _run_mamba_finished_request(manager, first, [32, 40], 4) == 0
     others = []
     prev = first
     for i, hit in enumerate((32, 48)):
-        other = make_request(f"o{i}", [9 - i] * 40, 16, sha256)
+        other = _dau_request(f"o{i}", [9 - i] * 40, 16, sha256)
         assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
         others.append(other)
         tokens = list(prev.all_token_ids) + [2 + i] * 12
-        req = make_request(f"r{i + 2}", tokens, 16, sha256)
+        req = _dau_request(f"r{i + 2}", tokens, 16, sha256)
         end = req.num_prompt_tokens
         assert _run_mamba_finished_request(manager, req, [end - 8, end], 4) == hit
         prev = req
@@ -7847,12 +7924,12 @@ def test_mamba_refresh_own_prompt_state_when_output_rewritten():
     replay the previous output is not a continuation: it refreshes its own
     prompt state, as without the continuation check."""
     manager = _make_chain_base_manager()
-    first = make_request("r1", [1] * 40, 16, sha256)
+    first = _dau_request("r1", [1] * 40, 16, sha256)
     assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
-    other = make_request("o", [9] * 40, 16, sha256)
+    other = _dau_request("o", [9] * 40, 16, sha256)
     assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
     # Same prompt, rewritten output.
-    second = make_request("r2", [1] * 40 + [7] * 20, 16, sha256)
+    second = _dau_request("r2", [1] * 40 + [7] * 20, 16, sha256)
     assert _run_mamba_finished_request(manager, second, [48, 60], 32) == 32
 
     assert _free_position(manager, second, 48) > _free_position(manager, other, 64)
@@ -7862,16 +7939,16 @@ def test_mamba_refresh_stripped_turn_starts_new_chain():
     """A user turn that drops the chain's outputs resumes from the chain base,
     is not a continuation, and starts a new chain at its own prompt state."""
     manager = _make_chain_base_manager()
-    first = make_request("r1", [1] * 40, 16, sha256)
+    first = _dau_request("r1", [1] * 40, 16, sha256)
     assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
-    second = make_request("r2", list(first.all_token_ids) + [2] * 8, 16, sha256)
+    second = _dau_request("r2", list(first.all_token_ids) + [2] * 8, 16, sha256)
     assert _run_mamba_finished_request(manager, second, [72, 80], 32) == 64
     # Stripped: the chain's outputs are gone, the next user message follows.
-    user = make_request("u", [1] * 40 + [4] * 24, 16, sha256)
+    user = _dau_request("u", [1] * 40 + [4] * 24, 16, sha256)
     assert _run_mamba_finished_request(manager, user, [48, 64], 32) == 32
-    other = make_request("o", [9] * 40, 16, sha256)
+    other = _dau_request("o", [9] * 40, 16, sha256)
     assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
-    nxt = make_request("u2", list(user.all_token_ids) + [5] * 8, 16, sha256)
+    nxt = _dau_request("u2", list(user.all_token_ids) + [5] * 8, 16, sha256)
     assert _run_mamba_finished_request(manager, nxt, [104], 32) == 96
 
     # The new chain's base is the user turn's prompt state at 64, not 32.
@@ -7879,15 +7956,16 @@ def test_mamba_refresh_stripped_turn_starts_new_chain():
     assert _free_position(manager, first, 32) < _free_position(manager, other, 32)
 
 
-def test_mamba_refresh_keeps_own_prompt_state_inside_chain():
-    """Inside a chain of continuations, a finished request refreshes its own
-    prompt state as well as the chain base, for a next request that drops or
-    rewrites only its output. The base is refreshed last."""
+def test_mamba_chain_request_demotes_own_prompt_state_after_decode_state():
+    """Inside a chain of continuations, a request that cached a decode state
+    (and may have ended in a tool call) deprioritizes its own prompt state: a
+    tool result resumes from the decode state, the next question from the chain
+    base, which is refreshed."""
     manager = _make_chain_base_manager()
-    first = make_request("r1", [1] * 40, 16, sha256)
+    first = _dau_request("r1", [1] * 40, 16, sha256)
     assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
-    second = make_request("r2", list(first.all_token_ids) + [2] * 16, 16, sha256)
-    other = make_request("o", [9] * 40, 16, sha256)
+    second = _dau_request("r2", list(first.all_token_ids) + [2] * 16, 16, sha256)
+    other = _dau_request("o", [9] * 40, 16, sha256)
     blocks, hit, junction = manager.get_computed_blocks(second)
     assert hit == 64
     second.shared_prefix_boundary = junction
@@ -7911,8 +7989,101 @@ def test_mamba_refresh_keeps_own_prompt_state_inside_chain():
         req.status = RequestStatus.FINISHED_LENGTH_CAPPED
         manager.free(req)
 
-    assert _free_position(manager, second, 80) > _free_position(manager, other, 64)
-    assert _free_position(manager, first, 32) > _free_position(manager, second, 80)
+    manager.new_step_starts()
+    # Evicted before the states of a conversation that finished earlier.
+    assert _free_position(manager, second, 80) < _free_position(manager, other, 32)
+    assert _free_position(manager, first, 32) > _free_position(manager, other, 64)
+
+
+_TOOL_END = 1031  # the last output token of `_run_mamba_finished_request(..., 32)`
+
+
+@pytest.mark.parametrize("deferred_free", [False, True])
+@pytest.mark.parametrize(
+    "prior_reasoning,end_ids,status,expected",
+    [
+        # base, hit, own prompt state, decode state of the second request
+        (None, None, "stopped", ("aged", "fresh", "fresh", "fresh")),
+        ("kept", None, "stopped", ("demoted", "fresh", "demoted", "fresh")),
+        ("kept", None, "aborted", ("demoted", "fresh", "fresh", "fresh")),
+        ("always_dropped", None, "stopped", ("aged", "fresh", "fresh", "demoted")),
+        (
+            "dropped_at_user",
+            [_TOOL_END],
+            "stopped",
+            ("fresh", "fresh", "demoted", "fresh"),
+        ),
+        ("dropped_at_user", None, "stopped", ("fresh", "fresh", "demoted", "fresh")),
+        ("dropped_at_user", [], "stopped", ("fresh", "demoted", "demoted", "demoted")),
+        ("dropped_at_user", [7], "stopped", ("fresh", "demoted", "demoted", "demoted")),
+    ],
+)
+def test_mamba_finish_protects_predicted_resume_state(
+    prior_reasoning, end_ids, status, expected, deferred_free
+):
+    """At a normal finish, the state the next request is predicted to resume
+    from is refreshed and the request's other states are deprioritized, from
+    `prior_reasoning` and, for `dropped_at_user`, whether the output ends in a
+    tool call. The second request continues the first (a tool loop): its base
+    is the first prompt state, its hit the first decode state (freed by the
+    second request, so fresh unless deprioritized)."""
+    manager = _make_chain_base_manager()
+    older = make_request("old", [8] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40], 32) == 0
+    first = _dau_request("r1", [1] * 40, 16, sha256, prior_reasoning, [_TOOL_END])
+    assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
+    other = make_request("o", [9] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
+    tokens = list(first.all_token_ids) + [2] * 16
+    second = _dau_request("r2", tokens, 16, sha256, prior_reasoning, end_ids)
+    status = (
+        RequestStatus.FINISHED_STOPPED
+        if status == "stopped"
+        else RequestStatus.FINISHED_ABORTED
+    )
+    assert (
+        _run_mamba_finished_request(
+            manager, second, [80, 88], 32, status=status, deferred_free=deferred_free
+        )
+        == 64
+    )
+    manager.new_step_starts()
+
+    def age(req: Request, num_tokens: int) -> str:
+        pos = _free_position(manager, req, num_tokens)
+        if pos < _free_position(manager, older, 32):
+            return "demoted"
+        return "fresh" if pos > _free_position(manager, other, 64) else "aged"
+
+    states = ((first, 32), (first, 64), (second, 80), (second, 112))
+    assert tuple(age(req, n) for req, n in states) == expected
+
+
+@pytest.mark.parametrize("min_gap", [False, True])
+def test_mamba_chain_base_min_gap(monkeypatch, min_gap):
+    """With `VLLM_MAMBA_CHAIN_BASE_MIN_GAP`, a chain base is protected only if
+    no state is cached less than one state's size (Mamba groups x block size)
+    before it, since resuming there costs little more."""
+    monkeypatch.setenv("VLLM_MAMBA_CHAIN_BASE_MIN_GAP", str(int(min_gap)))
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 160, ["full", "mamba", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=0,
+    )
+    # A state at 16, one block before the base at 32 (a state is 2 blocks).
+    prefix = make_request("p", [1] * 20, 16, sha256)
+    assert _run_mamba_finished_request(manager, prefix, [16, 20]) == 0
+    first = _dau_request("r1", [1] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 16
+    other = make_request("o", [9] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
+    second = _dau_request("r2", list(first.all_token_ids) + [2] * 16, 16, sha256)
+    assert _run_mamba_finished_request(manager, second, [80, 88], 32) == 64
+
+    base, later = _free_position(manager, first, 32), _free_position(manager, other, 64)
+    assert (base < later) == min_gap
 
 
 def test_mamba_deprioritize_keeps_shared_prefix_junction():

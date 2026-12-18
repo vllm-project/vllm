@@ -42,7 +42,10 @@ With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba c
 - **Eviction order**: `uncached -> deprioritized (FIFO) -> normal LRU cached`. Deprioritized blocks keep their prefix hashes while free blocks remain and are only evicted ahead of normal LRU-cached blocks under memory pressure.
 - **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
 - **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
-- **Chain-base protection**: a request whose prompt starts with the previous request's whole prompt and output (as in a tool loop) belongs to that request's chain, whose base is the first prompt state of the run. When a request finishes, vLLM refreshes its own prompt state and the chain base, and never deprioritizes the base. A next request that drops only the last output resumes from the former. A next request whose chat template drops the chain's reasoning at a new user message resumes from the base.
+- **Resume-point prediction**: when a request finishes, vLLM refreshes its own prompt state. If `prior_reasoning` says how the chat template renders the output in the next prompt (the Python frontend finds this from the template; clients can set it), vLLM instead keeps the state the next request will resume from and deprioritizes the request's other states:
+    - `kept`: the decode state; the prompt state is deprioritized once a decode state exists.
+    - `always_dropped`: the prompt state; the decode state is deprioritized.
+    - `dropped_at_user`: after a tool call, the decode state; the chain base (the first prompt state of the tool loop, where the next question resumes) is refreshed and never deprioritized. After a final answer (no token of `tool_call_end_token_ids` among the last output tokens), the loop's states after the base are deprioritized. With `VLLM_MAMBA_CHAIN_BASE_MIN_GAP=1`, the base is protected only if no state is cached less than one state's size (Mamba groups x block size tokens) before it.
 
 ### FlashInfer ReplaySSM
 
