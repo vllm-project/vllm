@@ -906,6 +906,32 @@ def test_match_equals_block_mode_finder(
             assert (hit, junction) == (expected, expected_junction)
 
 
+@pytest.mark.parametrize("unit", [8, 16])
+def test_snapshot_hit_skips_earlier_hashes(unit: int):
+    """An exact hit needs only the last hash, even inside an attention block."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=128, prefix_match_unit=unit)
+    end = 64 + unit
+    prompt = list(range(end + 1))
+    _run(scheduler, _request(prompt, hash_block_size=unit))
+    request = _request(prompt, hash_block_size=unit)
+    coordinator = scheduler.kv_cache_manager.coordinator
+    expected, hit, _ = coordinator.find_longest_cache_hit(request.block_hashes, end)
+    assert hit == end
+
+    reads = []
+
+    class Hashes(list):
+        def __getitem__(self, index):
+            reads.append(index)
+            return super().__getitem__(index)
+
+    hashes = Hashes(request.block_hashes)
+    blocks, hit, extra = coordinator.find_longest_cache_hit(hashes, end)
+    assert (hit, extra) == (end, 0)
+    assert blocks == expected
+    assert set(reads) == {len(hashes) - 1}
+
+
 def _sessions(
     rng: random.Random,
     num: int,
