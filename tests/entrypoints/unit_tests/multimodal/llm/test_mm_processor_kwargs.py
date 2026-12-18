@@ -9,12 +9,12 @@ import pytest
 from vllm import LLM, SamplingParams
 from vllm.inputs import TextPrompt
 from vllm.outputs import RequestOutput
-from vllm.renderers.chat_utils import ChatCompletionMessageParam
+from vllm.renderers import ChatParams
+from vllm.renderers.chat_utils import ChatCompletionMessageParam, ChatTemplateConfig
 
 
 def _make_mock_llm() -> LLM:
     llm = object.__new__(LLM)
-    llm.chat_template = None
     llm.model_config = SimpleNamespace(
         runner_type="generate", enable_prompt_embeds=False
     )
@@ -268,7 +268,7 @@ def test_preprocess_chat_applies_mm_processor_kwargs_to_renderer() -> None:
         [{"role": "user", "content": "Describe this image."}]
     ]
 
-    renderer = Mock()
+    renderer = Mock(chat_template_config=ChatTemplateConfig())
     renderer.tokenizer = object()
     renderer.default_chat_tok_params = Mock()
     renderer.default_chat_tok_params.with_kwargs.return_value = "tok-params"
@@ -277,7 +277,7 @@ def test_preprocess_chat_applies_mm_processor_kwargs_to_renderer() -> None:
 
     outputs = llm._preprocess_chat(
         messages,
-        mm_processor_kwargs=mm_processor_kwargs,
+        ChatParams(mm_processor_kwargs=mm_processor_kwargs),
     )
 
     assert outputs == ["engine-input"]
@@ -296,14 +296,14 @@ def test_preprocess_chat_omits_mm_processor_kwargs_when_no_override() -> None:
         [{"role": "user", "content": "Describe this image."}]
     ]
 
-    renderer = Mock()
+    renderer = Mock(chat_template_config=ChatTemplateConfig())
     renderer.tokenizer = object()
     renderer.default_chat_tok_params = Mock()
     renderer.default_chat_tok_params.with_kwargs.return_value = "tok-params"
     renderer.render_chat.return_value = (messages, ["engine-input"])
     llm.renderer = renderer
 
-    outputs = llm._preprocess_chat(messages)
+    outputs = llm._preprocess_chat(messages, ChatParams())
 
     assert outputs == ["engine-input"]
     call_args = renderer.render_chat.call_args
@@ -320,7 +320,7 @@ def test_preprocess_chat_defaults_add_special_tokens_to_false() -> None:
         [{"role": "user", "content": "hi"}]
     ]
 
-    renderer = Mock()
+    renderer = Mock(chat_template_config=ChatTemplateConfig())
     renderer.tokenizer = object()
     renderer.default_chat_tok_params = Mock()
     renderer.default_chat_tok_params.with_kwargs.return_value = "tok-params"
@@ -340,7 +340,7 @@ def test_preprocess_chat_tokenization_kwargs_override_add_special_tokens() -> No
         [{"role": "user", "content": "hi"}]
     ]
 
-    renderer = Mock()
+    renderer = Mock(chat_template_config=ChatTemplateConfig())
     renderer.tokenizer = object()
     renderer.default_chat_tok_params = Mock()
     renderer.default_chat_tok_params.with_kwargs.return_value = "tok-params"
@@ -399,8 +399,10 @@ class TestChatAddSpecialTokensDefault:
     def _chat_token_ids(self, llm, **kwargs):
         (engine_input,) = llm._preprocess_chat(
             self.MESSAGES,
-            chat_template=self.BOS_TEMPLATE,
-            add_generation_prompt=False,
+            ChatParams(
+                chat_template=self.BOS_TEMPLATE,
+                chat_template_kwargs=dict(tokenize=False, add_generation_prompt=False),
+            ),
             **kwargs,
         )
         return engine_input["prompt_token_ids"]
@@ -413,7 +415,7 @@ class TestChatAddSpecialTokensDefault:
         assert prompt_token_ids.count(bos) == 1
 
     def test_chat_matches_online_chat_api(self, llava_llm):
-        from vllm.renderers.params import ChatParams, TokenizeParams
+        from vllm.renderers.params import TokenizeParams
 
         # `ChatCompletionRequest.add_special_tokens` defaults to `False`.
         online_tok_params = TokenizeParams(

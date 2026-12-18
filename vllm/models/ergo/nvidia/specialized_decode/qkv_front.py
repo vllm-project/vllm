@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The Ergo attention front for decode batches (1 <= M <= 16) in one launch:
+"""The Ergo attention front for decode batches (1 <= M <= 64) in one launch:
 the QKV projection (split-K BF16 GEMM, mma.sync, FP32 accumulate), the
 per-head RMS norm with its FP32 weight, the interleaved RoPE of sliding
 layers (none on global layers), the q store and the paged K/V insert. It
@@ -78,6 +78,7 @@ MAX_TOKENS = muse.MAX_TOKENS
 SPLITS = 4  # K split of each half
 CLUSTER = 2 * SPLITS
 STAGES = muse.DEEP_STAGES
+MAX_ROWS = 64  # 8 column tiles, the widest variant built and tested
 KINDS = ("bf16", "fp8")
 
 
@@ -87,16 +88,17 @@ class QkvFrontKernel(muse.QkvFrontKernel):
     here."""
 
     def __init__(self, tiles: int, kind: str) -> None:
-        assert tiles in (1, 2) and kind in KINDS
+        assert 1 <= tiles <= MAX_ROWS // 8 and kind in KINDS
         self.tiles, self.kind = tiles, kind
-        self.stages, self.splits = STAGES, SPLITS
+        # Fewer stages above 40 rows: the wider x boxes must fit in SMEM.
+        self.stages, self.splits = (STAGES if tiles <= 5 else 6), SPLITS
         self.elem_bytes = 1 if kind == "fp8" else 2
         self.x_box_bytes = tiles * 8 * muse.BOXK * 2
         self.w_bytes = muse.NBOX * muse.W_BOX_BYTES
         self.stage_bytes = self.w_bytes + muse.NBOX * self.x_box_bytes
         self.max_owned = (8 * tiles + CLUSTER - 1) // CLUSTER
         self.nk = muse.KTILES // SPLITS
-        self.npre = min(self.nk, STAGES)
+        self.npre = min(self.nk, self.stages)
         self.full_unroll = tiles == 2
 
     @cute.jit
@@ -524,7 +526,7 @@ def prepare(kinds=KINDS, rows=range(1, MAX_TOKENS + 1)) -> None:
     CUDA graph capture)."""
     for kind in kinds:
         for m in rows:
-            compile_qkv_front(muse.token_tiles(m), kind)
+            compile_qkv_front((m + 7) // 8, kind)
 
 
 def qkv_front(
@@ -576,6 +578,6 @@ def qkv_front(
 
 
 def _call(device: int, m: int, kind: str, *args) -> None:
-    compile_qkv_front(muse.token_tiles(m), kind)(
-        *args, torch._C._cuda_getCurrentRawStream(device)
+    compile_qkv_front((m + 7) // 8, kind)(
+        *args, torch.cuda.current_stream(device).cuda_stream
     )
