@@ -1408,6 +1408,8 @@ class EngineCoreProc(EngineCore):
         identity = self.engine_index.to_bytes(length=2, byteorder="little")
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
+        # Monotonic time at which shutdown aborts the remaining requests.
+        self._shutdown_deadline = float("inf")
         self.reject_new_requests = False
         # Restores suffix this id, which already has the DP rank.
         kv_transfer_config = vllm_config.kv_transfer_config
@@ -1991,35 +1993,31 @@ class EngineCoreProc(EngineCore):
             mode = "abort" if shutdown_timeout == 0 else "drain"
 
             logger.info(
-                "[shutdown] EngineCore: start mode=%s timeout=%ds",
+                "[shutdown] EngineCore: start mode=%s timeout=%ds "
+                "in-flight requests count=%d",
                 mode,
                 shutdown_timeout,
+                self.scheduler.get_num_unfinished_requests(),
             )
 
-            if shutdown_timeout == 0:
-                num_requests = self.scheduler.get_num_unfinished_requests()
-                if num_requests > 0:
-                    logger.info(
-                        "[shutdown] EngineCore: aborting in-flight requests count=%d",
-                        num_requests,
-                    )
-                aborted_reqs = self.scheduler.finish_requests(
-                    None, RequestStatus.FINISHED_ABORTED
-                )
-                self._send_abort_outputs(aborted_reqs)
-            else:
-                num_requests = self.scheduler.get_num_unfinished_requests()
-                if num_requests > 0:
-                    logger.info(
-                        "[shutdown] EngineCore: draining in-flight requests "
-                        "count=%d timeout=%ds",
-                        num_requests,
-                        shutdown_timeout,
-                    )
-
+            # A repeated signal must not extend the deadline.
+            self._shutdown_deadline = min(
+                self._shutdown_deadline, time.monotonic() + shutdown_timeout
+            )
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
             if (ec_connector := self.scheduler.get_ec_connector()) is not None:
                 ec_connector.request_shutdown()
+
+        if time.monotonic() >= self._shutdown_deadline:
+            aborted_reqs = self.scheduler.finish_requests(
+                None, RequestStatus.FINISHED_ABORTED
+            )
+            if aborted_reqs:
+                logger.info(
+                    "[shutdown] EngineCore: aborting in-flight requests count=%d",
+                    len(aborted_reqs),
+                )
+                self._send_abort_outputs(aborted_reqs)
 
         # Exit when no work remaining
         if not self.has_work():
