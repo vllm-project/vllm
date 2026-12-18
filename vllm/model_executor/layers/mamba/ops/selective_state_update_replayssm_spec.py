@@ -51,6 +51,29 @@ def _replay_ring(
     return S
 
 
+@triton.jit
+def _verify_chunk(S, x, dt, A, B, C, has_next):
+    """Project the incoming state and add causal updates within one chunk."""
+    t = tl.arange(0, dt.shape[0])
+    B = B.to(tl.float32)
+    dt_x = dt[:, None] * x
+    g = tl.cumsum(A * dt, axis=0)
+
+    # Token j contributes (C_i . B_j) * exp(g_i - g_j) * dt_j * x_j to i >= j.
+    causal = t[:, None] >= t[None, :]
+    decay = tl.exp(tl.where(causal, g[:, None] - g[None, :], -float("inf")))
+    cb = tl.sum(C[:, None, :] * B[None, :, :], axis=2)
+    out = tl.exp(g)[:, None] * tl.sum(C[:, None, :] * S[None, :, :], axis=2)
+    out += tl.sum((cb * decay)[:, :, None] * dt_x[None, :, :], axis=1)
+
+    # The final chunk only needs outputs. Acceptance is committed via the ring.
+    if has_next:
+        last_g = tl.sum(A * dt, axis=0)
+        scaled_x = tl.exp(last_g - g)[:, None] * dt_x
+        S = tl.exp(last_g) * S + tl.sum(scaled_x[:, :, None] * B[:, None, :], axis=0)
+    return out, S
+
+
 @triton.heuristics({"HAS_DT_BIAS": lambda args: args["dt_bias_ptr"] is not None})
 @triton.heuristics({"HAS_D": lambda args: args["D_ptr"] is not None})
 @triton.heuristics(
@@ -196,14 +219,13 @@ def _replayssm_spec_kernel(
         ).to(tl.float32)
     writes_B = (pid_m == 0) & (pid_h % nheads_ngroups_ratio == 0)
     MAX_SEQLEN: tl.constexpr = RING_BUFFER_LEN - MAX_WINDOW
-    # Peel off 1 and/or 2 tokens before the full 4-token chunks. For example,
-    # a six-token window uses 2 + 4, so only two updates feed the carry.
-    for level in tl.static_range(3):
-        width = 1 << level
-        begin = MAX_SEQLEN % width
-        stop = MAX_SEQLEN if width == 4 else MAX_SEQLEN % (2 * width)
-        offs_t = tl.arange(0, 1 << level)
-        for start in range(begin, stop, width):
+    # Handle the remainder first, leaving a full final chunk with no carry.
+    # For example, T=6 splits as 2 + 4 and T=7 as 1 + 2 + 4.
+    WIDTHS: tl.constexpr = (1, 2, 4)
+    BOUNDS: tl.constexpr = (0, MAX_SEQLEN % 2, MAX_SEQLEN % 4, MAX_SEQLEN)
+    for i in tl.static_range(len(WIDTHS)):
+        offs_t = tl.arange(0, WIDTHS[i])
+        for start in range(BOUNDS[i], BOUNDS[i + 1], WIDTHS[i]):
             if start < seqlen:
                 t = start + offs_t
                 token = bos + t
@@ -240,17 +262,10 @@ def _replayssm_spec_kernel(
                 if DT_SOFTPLUS:
                     dt = tl.where(dt <= 20.0, softplus(dt), dt)
 
-                # Project the incoming state once per chunk. Token i also receives
-                # (C_i . B_j) * exp(g_i - g_j) * dt_j * x_j from each j <= i.
                 x_f = x.to(tl.float32)
-                dt_x = dt[:, None] * x_f
-                B_f = B.to(tl.float32)
-                g = tl.cumsum(A * dt, axis=0)
-                causal = offs_t[:, None] >= offs_t[None, :]
-                decay = tl.exp(tl.where(causal, g[:, None] - g[None, :], -float("inf")))
-                cb = tl.sum(C[:, None, :] * B_f[None, :, :], axis=2)
-                out = tl.exp(g)[:, None] * tl.sum(C[:, None, :] * S[None, :, :], axis=2)
-                out += tl.sum((cb * decay)[:, :, None] * dt_x[None, :, :], axis=1)
+                end = start + WIDTHS[i]
+                has_next = end < MAX_SEQLEN and end < seqlen
+                out, S = _verify_chunk(S, x_f, dt, A, B, C, has_next)
                 if HAS_D:
                     out += x_f * D[None, :]
                 tl.store(
@@ -260,15 +275,6 @@ def _replayssm_spec_kernel(
                     out,
                     mask=mask_x,
                 )
-
-                # Only a following chunk needs the updated state. The checkpoint
-                # and acceptance trackers still describe the pre-verify state.
-                if start + width < MAX_SEQLEN and start + width < seqlen:
-                    last_g = tl.sum(A * dt, axis=0)
-                    scaled_x = tl.exp(last_g - g)[:, None] * dt_x
-                    S = tl.exp(last_g) * S + tl.sum(
-                        scaled_x[:, :, None] * B_f[:, None, :], axis=0
-                    )
 
                 # Append every verified token; the trackers commit only accepted ones.
                 tl.store(
@@ -367,8 +373,9 @@ def selective_state_update_replayssm_spec(
     if batch == 0:
         return out
 
-    # Expose more parallelism when few heads are available across the batch.
-    block_size_m = min(triton.next_power_of_2(dim), 8 if batch * nheads <= 128 else 16)
+    # H200 sweeps favor more parallel tiles up to 128 request-head pairs.
+    tile_m = 8 if batch * nheads <= 128 else 16
+    block_size_m = min(triton.next_power_of_2(dim), tile_m)
     grid = (triton.cdiv(dim, block_size_m), batch, nheads)
     D_strides = (D.stride(0), D.stride(1)) if D is not None else (0, 0)
     with torch.accelerator.device_index(x.device.index):
