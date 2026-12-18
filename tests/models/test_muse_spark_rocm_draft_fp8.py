@@ -190,6 +190,7 @@ def _load_draft(checkpoints, **spec):
 
     vllm_config = _vllm_config(checkpoints, **spec)
     vllm_config.quant_config = get_draft_quant_config(vllm_config)
+    assert vllm_config.speculative_config is not None
     draft_model_config = vllm_config.speculative_config.draft_model_config
     with set_current_vllm_config(vllm_config):
         return get_model(vllm_config=vllm_config, model_config=draft_model_config)
@@ -341,11 +342,13 @@ def test_fp8_draft_tracks_the_bf16_draft(drafts) -> None:
 def test_fp8_draft_keeps_its_head_when_the_target_head_is_equal(drafts) -> None:
     """Sharing the target's lm_head (equal BF16 weights) leaves the FP8 draft
     its own FP8 head, whose logits stay within FP8 error of the BF16 ones."""
+    from vllm.config.quantization import QuantizationConfigArgs
     from vllm.v1.worker.gpu.spec_decode.eagle.utils import share_target_lm_head
 
     bf16, fp8 = drafts
     own = fp8.lm_head
-    share_target_lm_head(fp8, bf16.lm_head, "fp8")
+    spec = QuantizationConfigArgs(lm_head="fp8_per_channel").lm_head
+    share_target_lm_head(fp8, bf16.lm_head, spec)
     assert fp8.lm_head is own and own.weight.dtype == F8
     gen = torch.Generator(device="cuda").manual_seed(3)
     hidden = torch.randn(9, HIDDEN, generator=gen, device="cuda").bfloat16()

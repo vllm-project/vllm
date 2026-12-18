@@ -581,7 +581,10 @@ def run_reduced_model(llm: LLM, should_profile: bool = False) -> None:
         print("-" * 40)
 
 
-@multi_gpu_test(num_gpus=2)
+# Spawn rather than fork: VLLM_ENABLE_V1_MULTIPROCESSING=0 runs EngineCore
+# in-process, so inheriting an initialized libgomp pool from pytest collection
+# segfaults in GOMP_parallel when profiling the multimodal encoder budget.
+@multi_gpu_test(num_gpus=2, method="spawn")
 @pytest.mark.parametrize(
     "original_model_name,text_layers,num_experts,vision_layers,",
     [("meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8", 4, 4, 2)],
@@ -604,8 +607,6 @@ def test_dummy_maverick(
 ) -> None:
     # Disable multiprocessing allows us to access model executor from LLM engine
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    # The forked test process may inherit CUDA state from test collection.
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
     model_path = create_reduced_maverick_model(
         original_model_name=original_model_name,
