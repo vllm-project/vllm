@@ -186,6 +186,9 @@ class _Hsa:
         """Queue a copy on `engine` that starts once every signal in `deps` is
         0 and decrements `done` when it finishes."""
         dep_array = deps if isinstance(deps, ctypes.Array) else self.deps(deps)
+        # ROCr refuses a dependency array with no dependencies
+        if not len(deps):
+            dep_array = None
         if self.lib.hsa_amd_memory_async_copy_on_engine(
             dst,
             dst_agent,
