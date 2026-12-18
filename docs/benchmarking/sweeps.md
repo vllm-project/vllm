@@ -90,7 +90,7 @@ By default, each parameter combination is benchmarked 3 times to make the result
 
 You can optionally run an unmeasured warmup before each parameter combination by setting `--warmup-num-prompts`. The warmup result is saved as `warmup.json` for inspection, but is excluded from the measured summary.
 
-You can use `--continue-on-error` to record a failed warmup, benchmark run, or server configuration and continue processing the remaining sweep combinations. Failure details are saved in `.failure.json` files.
+You can use `--continue-on-error` to record a failed warmup, benchmark run, or server configuration and continue processing the remaining sweep combinations. If a server fails to start, the sweep saves `SERVE-<name>-failure.json` in the experiment directory and moves on to the next server configuration. Warmup and benchmark failures are saved in `*.failure.json` files.
 
 Both options are also supported by `vllm bench sweep serve_workload`.
 

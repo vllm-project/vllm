@@ -373,3 +373,32 @@ def test_run_comb_warmup_default_is_backward_compatible(
 
     assert calls == [0]
     assert measured == [{"run_number": 0}]
+
+
+def test_workload_sweep_continues_after_server_launch_failure(tmp_path: Path):
+    from vllm.benchmarks.sweep.serve_workload import explore_combs_workloads
+
+    experiment = tmp_path / "experiment"
+    explore_combs_workloads(
+        [str(tmp_path / "missing-server")],
+        [],
+        [],
+        show_stdout=False,
+        server_ready_timeout=1,
+        serve_params=ParameterSweep.read_from_dict({"first": {}, "next": {}}),
+        bench_params=ParameterSweep.from_records([{}]),
+        link_vars=[],
+        workload_var="request_rate",
+        workload_iters=2,
+        experiment_dir=experiment,
+        num_runs=1,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=True,
+    )
+
+    for name in ("first", "next"):
+        failure = json.loads((experiment / f"SERVE-{name}-failure.json").read_text())
+        assert failure["error_type"] == "FileNotFoundError"
+        assert failure["serve_overrides"] == {"_benchmark_name": name}
+    assert (experiment / "summary.csv").exists()
