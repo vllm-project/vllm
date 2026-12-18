@@ -1199,3 +1199,8 @@ def warmup_gemm_rs_ar() -> int:
 def get_gemm_rs_ar() -> GemmRsAr:
     assert _gemm_rs_ar is not None, "GEMM-RS/AR is not initialized"
     return _gemm_rs_ar
+
+
+def current_gemm_rs_ar() -> GemmRsAr | None:
+    """The process-wide GEMM-RS/AR state, or None if not initialized."""
+    return _gemm_rs_ar
