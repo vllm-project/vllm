@@ -267,6 +267,14 @@ def allocate_sdsa_buffers(vllm_config: VllmConfig, top_k: int) -> SdsaBuffers:
     )
     max_tokens = scheduler.max_num_batched_tokens
     decode_rows = 1 + vllm_config.num_speculative_tokens
+    speculative_config = vllm_config.speculative_config
+    if (
+        speculative_config is not None
+        and speculative_config.enable_adaptive_verification
+    ):
+        # Decodes keep 1 + k rows a request (SdsaIndexerMetadata), more than
+        # their tokens.
+        max_tokens = max(max_tokens, scheduler.max_num_seqs * decode_rows)
     spare = (get_tp_group().world_size - 1) * decode_rows
     rows = max_tokens + (group - 1) * scheduler.max_num_seqs + spare
     device = current_platform.device_type
@@ -553,8 +561,11 @@ class SdsaAttention(nn.Module):
             num_query_rows += sum(len(r.plan.query_rows) for r in metadata.dcp_rounds)
         elif prefill is not None:
             num_query_rows += len(prefill.query_rows)
-        # Prefill tiles' padding rows hold no query; zeroed, their scores are 0.
-        new_rows = key.new_empty if prefill is None else key.new_zeros
+        varlen = metadata.decode_token_rows is not None
+        num_query_rows += varlen  # the row of the padding tokens' queries
+        # Prefill tiles' and varlen decodes' rows without a token hold no
+        # query; zeroed, their scores are 0.
+        new_rows = key.new_empty if prefill is None and not varlen else key.new_zeros
         if key_scales is None:  # BF16, as it is
             packed_query = new_rows(num_query_rows, key_cache.shape[2])
             write_index_qk(
@@ -633,12 +644,13 @@ class SdsaAttention(nn.Module):
                         query_scales=_rows(query_scales, chunk),
                         key_scales=key_scales,
                     )
+                    row_lens = metadata.dense_row_lens
                     _top_k(
                         scores,
-                        lengths,
+                        lengths if row_lens is None else row_lens[chunk],
                         self.topk_indices[chunk],
                         topk_workspace,
-                        rows_per_decode,
+                        rows_per_decode if row_lens is None else 1,
                     )
             if count > 0 and metadata.fused_lens is not None:
                 query_rows = packed_query[rows], _rows(query_scales, rows)

@@ -298,18 +298,15 @@ def _pad_spec_window(t: torch.Tensor, dst: torch.Tensor, size: int) -> torch.Ten
 def _spec_window_rows(
     query_start_loc: torch.Tensor, n_rows: int, batch: int, width: int
 ) -> torch.Tensor:
-    """Each spec-decode token's row in the rectangular [batch, width] block."""
-    starts = query_start_loc[:batch].long()
-    lens = query_start_loc[1 : batch + 1].long() - starts
-    # Without output_size, repeat_interleave reads lens.sum() back from the GPU,
-    # which syncs and fails under graph capture; the windows hold n_rows tokens.
-    rows = torch.repeat_interleave(
-        torch.arange(batch, device=lens.device), lens, output_size=n_rows
-    )
-    offsets = torch.arange(n_rows, device=lens.device) - torch.repeat_interleave(
-        starts, lens, output_size=n_rows
-    )
-    return rows * width + offsets
+    """Each of the n_rows spec-decode tokens' row in the rectangular [batch,
+    width] block, from the device query starts (no host sync). The windows may
+    hold fewer tokens (adaptive verification sizes them on the device, then a
+    CUDA graph pads them): the tokens past them go to a sink row, batch * width."""
+    token = torch.arange(n_rows, device=query_start_loc.device)
+    starts = query_start_loc[: batch + 1].long()
+    request = torch.searchsorted(starts[1:], token, right=True)
+    rows = request * width + token - starts[request.clamp(max=batch - 1)]
+    return rows.masked_fill(request == batch, batch * width)
 
 
 def _make_gdp_sharded_weight_loader(
@@ -604,6 +601,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         self.kv_cache = (torch.tensor([]), torch.tensor([]))
         self.num_spec = vllm_config.num_speculative_tokens
         self.vllm_config = vllm_config
+        # Adaptive verification sizes the verify windows on the device only.
+        spec_config = vllm_config.speculative_config
+        self._device_windows = bool(
+            spec_config is not None and spec_config.enable_adaptive_verification
+        )
         # The MTP verify's kernel: the CUDA recurrence where it serves this
         # layer's shapes (gdp_recur.supported), else FlashInfer's. The verify
         # stores a state per window token.
@@ -1038,12 +1040,14 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         mixed_vkq = self._spec_conv(
             attn_metadata, mixed_vkq, conv_weights, conv_state, batch, width
         )
-        dst, slots, read = self._spec_slot_tables(
+        windows, slots, read = self._spec_slot_tables(
             attn_metadata, mixed_vkq.size(0), batch, width
         )
-        if dst is not None:
+        if windows is not None:
+            # One more row: the sink of the padding tokens.
             mixed_vkq, b, a = (
-                _pad_spec_window(t, dst, batch * width) for t in (mixed_vkq, b, a)
+                _pad_spec_window(t, windows[0], batch * width + 1)[:-1]
+                for t in (mixed_vkq, b, a)
             )
         value, key, query = self._split_heads(mixed_vkq, l2norm_qk=False)
         if self._recurrence:
@@ -1073,11 +1077,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             disable_state_update=False,
             use_qk_l2norm=True,
             output=None
-            if out is None or dst is not None
+            if out is None or windows is not None
             else out.view(batch, width, self.num_heads, self.head_dim),
         )
         core_out = core_out.reshape(batch * width, self.num_heads, self.head_dim)
-        return core_out if dst is None else core_out.index_select(0, dst)
+        return core_out if windows is None else core_out.index_select(0, windows[1])
 
     def _spec_slot_tables(
         self,
@@ -1085,10 +1089,12 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         n_rows: int,
         batch: int,
         width: int,
-    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
-        """(dst, slots, read) of the spec window: the padding scatter of ragged
-        windows (None when every row is a full window), the per-token state
-        write slots and the read slot of each row."""
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor, torch.Tensor]:
+        """(windows, slots, read) of the spec window: the tokens' rows in the
+        padded block of ragged windows, to scatter them there (the sink row for
+        padding tokens) and to gather them back (a real row instead), or None
+        when every row is a full window; the per-token state write slots; and
+        the read slot of each row."""
         spec_indices = attn_metadata.spec_state_indices_tensor
         num_accepted = attn_metadata.num_accepted_tokens
         query_start_loc = attn_metadata.spec_query_start_loc
@@ -1100,14 +1106,15 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         cache_key = (n_rows, torch.cuda.is_current_stream_capturing())
         cached = getattr(attn_metadata, "_gdp_spec_slots", None)
         if cached is not None and cached[0] == cache_key:
-            dst, slots, read = cached[1]
+            windows, slots, read = cached[1]
         else:
             # A proposer may draft fewer than num_spec tokens, leaving the
             # windows ragged, while the MTP kernel wants a rectangular
             # [batch, width] block.
-            dst = None
-            if n_rows != batch * width:
+            windows = None
+            if self._device_windows or n_rows != batch * width:
                 dst = _spec_window_rows(query_start_loc, n_rows, batch, width)
+                windows = (dst, dst.clamp(max=batch * width - 1))
 
             # Resume from the snapshot taken after the last accepted token; that
             # is what makes a rejected draft roll back rather than corrupt the
@@ -1123,17 +1130,17 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # which may be longer than this one, and a masked slot would read as
             # -1 and silently restart the recurrence from a zero state.
             read = slots.gather(1, (num_accepted[:batch].long() - 1).unsqueeze(1))
-            if dst is not None:
+            if windows is not None:
                 # Padded steps must neither snapshot nor write the end state; -1
                 # also lands in slots[:, -1] for short rows, skipping that write.
-                padded = torch.ones(batch * width, dtype=torch.bool, device=dst.device)
+                padded = slots.new_ones(batch * width + 1, dtype=torch.bool)
                 # index_fill_ takes the value as a kernel argument; assigning
                 # through padded[dst] copies it from host memory and syncs.
-                padded.index_fill_(0, dst, False)
-                slots = slots.masked_fill(padded.view(batch, width), -1)
-            spec_slots = (cache_key, (dst, slots, read))
+                padded.index_fill_(0, windows[0], False)
+                slots = slots.masked_fill(padded[:-1].view(batch, width), -1)
+            spec_slots = (cache_key, (windows, slots, read))
             attn_metadata._gdp_spec_slots = spec_slots  # type: ignore[attr-defined]
-        return dst, slots, read
+        return windows, slots, read
 
     def _front_fused(
         self,

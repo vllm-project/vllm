@@ -157,6 +157,13 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
             raise ValueError(
                 "Nemotron Shortcut MTP index sharing requires one physical MTP block"
             )
+        if share_indices and speculative_config.enable_adaptive_verification:
+            # SDSA lays decodes out in rows of 1 + k (SdsaIndexerMetadata), not
+            # the token order compact_topk_indices reads.
+            raise ValueError(
+                "Nemotron Shortcut MTP index sharing does not support adaptive "
+                "verification"
+            )
 
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,

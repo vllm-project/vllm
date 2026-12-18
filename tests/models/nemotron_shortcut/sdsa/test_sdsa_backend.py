@@ -113,10 +113,16 @@ def nvfp4_kv_values(kv: torch.Tensor, scales: tuple[float, float]) -> torch.Tens
 
 
 def worker_config(
-    heads, max_model_len, max_tokens, kv_cache_dtype="auto", drafts=0, **compile
+    heads,
+    max_model_len,
+    max_tokens,
+    kv_cache_dtype="auto",
+    drafts=0,
+    adaptive=False,
+    **compile,
 ) -> VllmConfig:
     """A worker's config for one SDSA layer and up to 3 requests, with a stand-in
-    model config."""
+    model config. `adaptive`: adaptive verification sizes the drafts."""
     config = VllmConfig(compilation_config=CompilationConfig(**compile))
     if drafts:  # MTP: a decode request verifies 1 + drafts tokens
         config.speculative_config = SimpleNamespace(
@@ -124,6 +130,7 @@ def worker_config(
             kv_cache_dtype=None,  # the target's
             parallel_drafting=False,
             max_num_new_slots_for_drafting=0,
+            enable_adaptive_verification=adaptive,
         )
     config.cache_config.block_size = PAGE
     config.cache_config.cache_dtype = kv_cache_dtype
@@ -259,17 +266,41 @@ class SdsaFixture:
         keys[page, offset] = values
         scales[page, offset] = block_scales.view(E4M3)
 
-    def step(self, spec: BatchSpec) -> list[torch.Tensor]:
+    def step(
+        self, spec: BatchSpec, num_tokens: int | None = None
+    ) -> list[torch.Tensor]:
         """Write the keys cached before the step, build the step's metadata, and
-        return its inputs. The layer caches the step's new keys itself."""
+        return its inputs. The layer caches the step's new keys itself. A CUDA
+        graph's step has num_tokens tokens, its padding ones after the last
+        request's. Under adaptive verification the host knows only the decodes'
+        token count, spread evenly, and their bound: 1 + drafts each."""
         query_lens = torch.tensor(spec.query_lens, dtype=torch.int32)
         seq_lens = torch.tensor(spec.seq_lens, dtype=torch.int32)
         query_start = torch.zeros(spec.batch_size + 1, dtype=torch.int32)
         query_start[1:] = query_lens.cumsum(0)
         request = torch.arange(spec.batch_size).repeat_interleave(query_lens)
         new = torch.arange(len(request)) - query_start[request]
+        position = (seq_lens - query_lens)[request] + new
+        pad = (num_tokens or len(request)) - len(request)
+        request = torch.cat((request, request.new_zeros(pad)))
         self.request = request.cuda()
-        self.position = ((seq_lens - query_lens)[request] + new).cuda()
+        self.position = torch.cat((position, position.new_full((pad,), -1))).cuda()
+        host_start, max_query_len = query_start, max(spec.query_lens, default=0)
+        speculative = self.config.speculative_config
+        if speculative is not None and speculative.enable_adaptive_verification:
+            bound = 1 + speculative.num_speculative_tokens
+            max_query_len = max(max_query_len, bound)
+            decodes = next(
+                (i for i, n in enumerate(spec.query_lens) if n > bound),
+                spec.batch_size,
+            )
+            verifies = int((query_lens[:decodes] > 0).sum())
+            budget = int(query_lens[:decodes].sum())
+            host_lens = query_lens.clone()
+            host_lens[:verifies] = budget // max(verifies, 1)
+            host_lens[: budget % max(verifies, 1)] += 1
+            host_start = query_start.clone()
+            host_start[1:] = host_lens.cumsum(0)
         cached = (torch.arange(self.length) < (seq_lens - query_lens)[:, None]).cuda()
         if cached.any():
             self.write_cached_keys(cached)
@@ -284,12 +315,12 @@ class SdsaFixture:
         self.lengths[1, : spec.batch_size] = seq_lens
         common = CommonAttentionMetadata(
             query_start_loc=self.lengths[0, : len(query_start)],
-            query_start_loc_cpu=query_start,
+            query_start_loc_cpu=host_start,
             seq_lens=self.lengths[1, : spec.batch_size],
             seq_lens_cpu_upper_bound=seq_lens + self.slack,
             num_reqs=spec.batch_size,
             num_actual_tokens=len(request),
-            max_query_len=max(spec.query_lens, default=0),
+            max_query_len=max_query_len,
             max_seq_len=max(spec.seq_lens, default=0),
             block_table_tensor=self.table[: spec.batch_size],
             slot_mapping=slots,
@@ -376,7 +407,13 @@ class SdsaFixture:
         layer, indexer = self.layer, self.metadata[self.names[0]]
         selected = torch.full((rows, self.sdsa.top_k), -1, device="cuda")
         decodes = indexer.num_decodes * indexer.decode_rows
-        selected[:decodes] = layer.topk_indices[:decodes]
+        token_rows = indexer.decode_token_rows
+        if token_rows is None:
+            selected[:decodes] = layer.topk_indices[:decodes]
+        else:  # varlen decodes: each token's row; a padding token's selects none
+            real = token_rows < decodes
+            rows = token_rows[real]
+            selected[: len(token_rows)][real] = layer.topk_indices[rows].long()
         plan = indexer.prefill
         if plan is not None:
             tile_rows = (plan.query_rows >= 0).nonzero()[:, 0]
@@ -694,6 +731,113 @@ def test_decode_cudagraph_replays_changed_metadata(
         torch.cuda.current_stream().wait_stream(stream)
         fixture.check(inputs, output)
     graph.clear_graphs()
+
+
+@pytest.mark.parametrize(
+    ("route", "kv_cache_dtype"),
+    [("dense", "nvfp4"), ("fused", "auto"), ("split", "fp8")],
+)
+@torch.inference_mode()
+def test_varlen_decodes_match_reference(route, kv_cache_dtype, workspace_init) -> None:
+    """Under adaptive verification the device sizes each decode's drafts and
+    the host knows only their count, spread evenly. A step of decodes only
+    keeps 1 + k query rows a request, its tokens in the last ones; with a
+    prefill each token is a decode of its own. Every token matches the
+    reference."""
+    fused = {"dense": False, "fused": True, "split": (8192, 1 << 30)}[route]
+    config = SdsaConfig(indexer_dtype="nvfp4", decode_fused=fused)
+    worker = worker_config(20, 20480, 312, kv_cache_dtype, drafts=3, adaptive=True)
+    steps = [
+        BatchSpec([4097, 8193, 20000], [4, 1, 2]),
+        BatchSpec([9000, 3, 16384], [2, 3, 4]),
+        BatchSpec([4097, 8193, 20000], [1, 4, 300]),
+    ]
+    fixture = SdsaFixture(worker, config, slack=3)
+    fixture.run(steps[:1])
+    indexer = fixture.metadata[fixture.names[0]]
+    assert (indexer.num_decodes, indexer.decode_rows) == (3, 4)
+    assert indexer.decode_token_rows.tolist() == [0, 1, 2, 3, 7, 10, 11]
+    fixture.run(steps[1:])
+    indexer = fixture.metadata[fixture.names[0]]
+    assert indexer.prefill is not None and indexer.decode_token_rows is None
+    assert (indexer.num_decodes, indexer.decode_rows) == (5, 1)
+
+
+@pytest.mark.parametrize("route", ["dense", "fused"])
+@torch.inference_mode()
+def test_varlen_decode_cudagraph_replays_padded_steps(route, workspace_init) -> None:
+    """Under adaptive verification one full CUDA graph of 12 tokens replays
+    decode steps of 1 to 4 tokens a request, its padding tokens after the last
+    request's, also a step whose host knows only one-token decodes (no drafts),
+    and matches the reference; padding tokens select nothing."""
+    config = SdsaConfig(indexer_dtype="nvfp4", decode_fused=route == "fused")
+    graphs = dict(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    worker = worker_config(20, 8192, 12, "nvfp4", 3, adaptive=True, **graphs)
+    worker.compilation_config.cudagraph_capture_sizes = [12]
+    worker.compilation_config.max_cudagraph_capture_size = 12
+    fixture = SdsaFixture(worker, config)
+    graph = CUDAGraphWrapper(fixture.layer, worker, CUDAGraphMode.FULL)
+    stream = torch.cuda.Stream()  # CUDA graphs capture off the default stream
+    batch = BatchDescriptor(12, 3)
+    steps = [
+        BatchSpec([2047, 4097, 6143], [4, 4, 4]),
+        BatchSpec([6145, 2048, 7], [2, 1, 4]),
+        BatchSpec([4096, 3, 0], [1, 3, 0]),
+        BatchSpec([8191, 5, 4095], [1, 1, 1]),
+        BatchSpec([0, 0, 0], [0, 0, 0]),
+    ]
+    fixture.run(steps[:1])  # kernels compile eagerly
+    for index, spec in enumerate(steps):
+        inputs = fixture.step(spec, num_tokens=12)
+        stream.wait_stream(torch.cuda.current_stream())
+        replay = dict(cudagraph_runtime_mode=CUDAGraphMode.FULL, batch_descriptor=batch)
+        forward = set_forward_context(
+            fixture.metadata, worker, slot_mapping=fixture.slot_mapping, **replay
+        )
+        with torch.cuda.stream(stream), forward:
+            if index == 0:  # captures the graph
+                graph(*inputs)
+            output = graph(*inputs)
+            assert output is not None
+            output = output.clone()
+        torch.cuda.current_stream().wait_stream(stream)
+        fixture.check(inputs, output)
+    graph.clear_graphs()
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+@torch.inference_mode()
+def test_draft_decode_metadata_updates_in_place(adaptive, workspace_init) -> None:
+    """A draft decode step's metadata, updated in place after the runner
+    writes the step's query starts and seq_lens (as a CUDA graph replay of the
+    draft decode does, which runs no build), matches a fresh build of that
+    step: slots across a page boundary, a request padded since the build, and
+    each selector's lengths, in 1 + k rows a request under adaptive
+    verification."""
+    config = SdsaConfig(indexer_dtype="nvfp4", decode_fused=(8192, 1 << 30))
+    worker = worker_config(20, 20480, 312, "nvfp4", 3, adaptive=adaptive)
+    fixture = SdsaFixture(worker, config, slack=3)
+    seq_lens = [2 * PAGE + 1, 9001, 0]
+
+    def metadata_buffers() -> list[torch.Tensor]:
+        indexer, core = (fixture.metadata[name] for name in fixture.names)
+        buffers = [indexer.slot_mapping, core.slot_mapping, indexer.dense_lens]
+        buffers += [indexer.fused_lens, indexer.fused_ends[: 128 * indexer.num_decodes]]
+        for buffer in indexer.dense_row_lens, indexer.decode_token_rows:
+            if buffer is not None:
+                buffers.append(buffer)
+        return [buffer.clone() for buffer in buffers]
+
+    fixture.step(BatchSpec([2 * PAGE, 9000, 300], [1, 1, 1]))
+    # The runner writes the next step's query starts and seq_lens in place.
+    fixture.lengths[0, 3] = 2
+    fixture.lengths[1, :3] = torch.tensor(seq_lens)
+    for name, builder in zip(fixture.names, fixture.builders):
+        builder.update_draft_decode_metadata(fixture.metadata[name])
+    updated = metadata_buffers()
+    fixture.step(BatchSpec(seq_lens, [1, 1, 0]), num_tokens=3)
+    for actual, expected in zip(updated, metadata_buffers()):
+        assert torch.equal(actual, expected)
 
 
 @torch.inference_mode()

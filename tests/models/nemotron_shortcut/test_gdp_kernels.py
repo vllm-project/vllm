@@ -6,13 +6,19 @@ recurrence: per token the state decays once, takes `num_householder` beta-gated
 delta steps, and is read out with the query."""
 
 import threading
+from copy import copy
+from dataclasses import replace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from tests.utils import multi_gpu_only
-from vllm.config import get_current_vllm_config
+from vllm.config import (
+    SpeculativeConfig,
+    get_current_vllm_config,
+    set_current_vllm_config,
+)
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
@@ -46,7 +52,10 @@ def _forward_context(dist_init, workspace_init):
         yield
 
 
-def _mixer(heads: int, num_householder: int = 2) -> NemotronShortcutGDPMixer:
+def _mixer(
+    heads: int, num_householder: int = 2, adaptive: bool = False
+) -> NemotronShortcutGDPMixer:
+    """A mixer; `adaptive`: adaptive verification sizes the verify windows."""
     config = make_config(
         gdp_num_heads=heads,
         gdp_num_groups=heads,
@@ -54,7 +63,13 @@ def _mixer(heads: int, num_householder: int = 2) -> NemotronShortcutGDPMixer:
         gdp_key_head_dim=KEY,
         gdp_num_householder=num_householder,
     )
-    return build(lambda: NemotronShortcutGDPMixer(config, prefix="gdp"))
+    vllm_config = copy(get_current_vllm_config())
+    if adaptive:
+        vllm_config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=3, enable_adaptive_verification=True
+        )
+    with set_current_vllm_config(vllm_config):
+        return build(lambda: NemotronShortcutGDPMixer(config, prefix="gdp"))
 
 
 def _normalize(x: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
@@ -149,17 +164,25 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
     torch.testing.assert_close(pool, expected_pool, atol=2e-4, rtol=2e-3)
 
 
+@pytest.mark.parametrize(
+    ("padding", "adaptive"), [(0, False), (3, False), (None, True)]
+)
 @pytest.mark.parametrize("drafts", [(3, 1, 0, 3), (0, 0)])
-def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
+def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts, padding, adaptive):
     """Rows with fewer drafts than the MTP width (budget-trimmed, or none at all)
     verify without a GPU-to-CPU sync and under graph capture; the replay
-    matches the eager result."""
-    mixer = _mixer(4).to(torch.bfloat16)
+    matches the eager result. A CUDA graph's padding tokens after the windows
+    leave the windows' outputs and states as they are without them, also
+    under adaptive verification when they pad the windows to batch * width
+    tokens (None), the token count of full windows."""
+    mixer = _mixer(4, adaptive=adaptive).to(torch.bfloat16)
     device = mixer.A_log.device
     torch.manual_seed(5)
     width, batch = 4, len(drafts)
     lens = [d + 1 for d in drafts]
-    tokens, slots = sum(lens), batch * width + 1
+    real, slots = sum(lens), batch * width + 1
+    tokens = batch * width if padding is None else real + padding
+    padding = tokens - real
     conv_len = mixer.conv_kernel_size - 1 + width - 1
     conv = torch.randn(slots, conv_len, mixer.conv_dim, device=device).bfloat16()
     conv = conv.transpose(-1, -2).contiguous() if is_conv_state_dim_first() else conv
@@ -188,9 +211,10 @@ def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
     # The branch updates both states, and the conv writes its output over vkq.
     original = [t.clone() for t in (conv, ssm, vkq)]
 
-    def run():
+    def run(n=tokens):
+        part = replace(metadata, num_actual_tokens=n)
         return mixer._spec_branch(
-            metadata, vkq, b.bfloat16(), a, weights, conv_view, ssm
+            part, vkq[:n], b[:n].bfloat16(), a[:n], weights, conv_view, ssm
         )
 
     torch.cuda.set_sync_debug_mode("error")
@@ -199,6 +223,12 @@ def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
     finally:
         torch.cuda.set_sync_debug_mode("default")
     eager_states = conv.clone(), ssm.clone()
+    if padding:
+        for t, saved in zip((conv, ssm, vkq), original):
+            t.copy_(saved)
+        torch.testing.assert_close(eager[:real], run(real), atol=0, rtol=0)
+        torch.testing.assert_close(conv, eager_states[0], atol=0, rtol=0)
+        torch.testing.assert_close(ssm, eager_states[1], atol=0, rtol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = run()
