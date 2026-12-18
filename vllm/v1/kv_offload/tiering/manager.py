@@ -241,7 +241,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     def __init__(
         self,
         num_chunks: int,
-        mmap_region: SharedOffloadRegion,
+        mmap_region: SharedOffloadRegion | None,
         **cpu_manager_kwargs: Any,
     ):
         super().__init__(num_chunks=num_chunks, **cpu_manager_kwargs)
@@ -254,7 +254,11 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         # release to the free pool is deferred until release_deferred_write().
         self._deferred_release_chunk_ids: set[int] = set()
 
-        self._kv_memoryview = mmap_region.create_kv_memoryview()
+        self._kv_memoryview = (
+            mmap_region.create_kv_memoryview()
+            if mmap_region is not None
+            else memoryview(b"")
+        )
 
     def prepare_write(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -332,9 +336,9 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         super().reset_cache()
 
     def get_kv_memoryview(self) -> memoryview:
-        """Return the memoryview over the primary tier's KV cache buffer.
+        """Return the primary KV view, or an empty view if the scheduler has no mapping.
 
-        The view has shape (num_chunks, row_stride_bytes) and is backed by the
+        A mapped view has shape (num_chunks, row_stride_bytes) and is backed by the
         SharedOffloadRegion mmap.  Secondary tiers address chunk *c* as
         `view[c]`.
         """
@@ -344,7 +348,8 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     def shutdown(self) -> None:
         super().shutdown()
         self._kv_memoryview.release()
-        self._mmap_region.cleanup()
+        if self._mmap_region is not None:
+            self._mmap_region.cleanup()
 
 
 class _SecondaryTierFacingParent(ParentManager):
@@ -464,12 +469,15 @@ class TieringOffloadingManager(OffloadingManager):
         self._deferred_releases: dict[JobId, _DeferredRelease] = {}
         # Set by reset_cache() until on_reset_flushed(); see lookup().
         self._promotions_held = False
-        primary_view = self.primary_tier.get_kv_memoryview()
-        assert primary_view.strides is not None
+        primary_chunk_size = 0
+        if self.secondary_tiers:
+            primary_view = self.primary_tier.get_kv_memoryview()
+            assert primary_view.strides is not None
+            primary_chunk_size = primary_view.strides[0]
         self._metrics = TieringMetricsTracker(
             tier_types=[tier.tier_type for tier in self.secondary_tiers],
             num_primary_chunks=self.primary_tier._num_chunks,
-            primary_chunk_size=primary_view.strides[0],
+            primary_chunk_size=primary_chunk_size,
         )
 
         # Pending promotion requests accumulated during lookup() calls; flushed
@@ -1048,8 +1056,9 @@ class TieringOffloadingManager(OffloadingManager):
         wanted = set(keys)
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
-        # A key the re-commit dropped needs no protection.
+        # A key the re-commit dropped needs no protection or promotion.
         self._unpin(state, [k for k in state.commit_pins if k not in wanted])
+        self._drop_unshared_queued_promotions(req_id, keep=wanted)
 
         # A recorded key can be evicted while the plan waits; check every key.
         to_promote: list[tuple[int, OffloadKey]] = []
@@ -1125,6 +1134,7 @@ class TieringOffloadingManager(OffloadingManager):
         if state is not None:
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
+        self._drop_unshared_queued_promotions(req_id)
 
     def _promotion_allocation(
         self,
@@ -1230,6 +1240,45 @@ class TieringOffloadingManager(OffloadingManager):
         tier_pending[ctx_id].keys.append(key)
         self._inflight_promotion_keys.add(key)
         self._unallocated_promotion_keys.add(key)
+
+    def _drop_unshared_queued_promotions(
+        self, req_id: str, keep: Collection[OffloadKey] = ()
+    ) -> None:
+        """Drop the request's promotions not submitted yet, except those in
+        `keep` and those another request's plan waits on."""
+        queued = [
+            key
+            for pending_by_ctx in self._pending_load_submissions.values()
+            if req_id in pending_by_ctx
+            for key in pending_by_ctx[req_id].keys
+            if key not in keep
+        ]
+        shared = {
+            key
+            for state, keys in self._plans_containing(queued)
+            if state.req_context.req_id != req_id
+            for key in keys
+        }
+        self._drop_queued_promotions(req_id, keep={*keep, *shared})
+
+    def _drop_queued_promotions(
+        self, req_id: str, keep: Collection[OffloadKey] = ()
+    ) -> None:
+        """Drop the request's promotions not submitted yet, except those in
+        `keep`."""
+        for tier_idx, pending_by_ctx in list(self._pending_load_submissions.items()):
+            entry = pending_by_ctx.get(req_id)
+            if entry is not None:
+                kept: list[OffloadKey] = []
+                dropped: list[OffloadKey] = []
+                for key in entry.keys:
+                    (kept if key in keep else dropped).append(key)
+                self._forget_promotions(dropped)
+                entry.keys = kept
+                if not entry.keys:
+                    del pending_by_ctx[req_id]
+            if not pending_by_ctx:
+                del self._pending_load_submissions[tier_idx]
 
     def _forget_promotions(self, keys: Collection[OffloadKey]) -> None:
         """Stop tracking promotions of `keys` that finished or never ran."""
@@ -1829,15 +1878,7 @@ class TieringOffloadingManager(OffloadingManager):
         Drops queued (not yet submitted) promotions and cancels
         unmaterialized in-flight promotion jobs.
         """
-        cancelled_keys: set[OffloadKey] = set()
-        # Drop pending submissions for the request.
-        for tier_idx, pending_by_ctx in list(self._pending_load_submissions.items()):
-            entry = pending_by_ctx.pop(req_id, None)
-            if entry is not None:
-                cancelled_keys.update(entry.keys)
-            if not pending_by_ctx:
-                del self._pending_load_submissions[tier_idx]
-        self._forget_promotions(cancelled_keys)
+        self._drop_queued_promotions(req_id)
 
         # Cancel submitted promotions, that are still unmaterialized
         # for the request.
@@ -2090,6 +2131,7 @@ class TieringOffloadingManager(OffloadingManager):
             tier_stats = tier.get_stats()
             if tier_stats is None or tier_stats.is_empty():
                 continue
+            self._metrics.add_tier_label(self._tier_index[tier], tier_stats)
             if stats is None:
                 stats = tier_stats
             else:
