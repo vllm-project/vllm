@@ -106,6 +106,16 @@ class SingleTypeKVCacheManager(ABC):
         return KVCacheLayerConfig(cls.config(**params), spec)
 
     @classmethod
+    def get_num_required_context_tokens(
+        cls, params: Params, hit_length: int, num_request_tokens: int
+    ) -> int:
+        """How far back from a hit this group needs cached context to resume.
+
+        Zero means the remaining prefill provides all required context.
+        """
+        return hit_length
+
+    @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
         """Whether groups managed by this policy participate in prefix caching."""
         return True
@@ -1129,6 +1139,20 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         launch both writes and reads across requests (Inkling's short-conv
         taps) cannot: such a request waits a step, as with Mamba."""
 
+        @property
+        def window_reach(self) -> int:
+            return self.sliding_window - 1 + self.extra_retained_tokens
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        assert isinstance(params, SlidingWindowManager.Params)
+        return params.window_reach
+
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
         params = config.params
@@ -1145,7 +1169,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
     def sliding_window_reach(cls, config: ManagerConfig) -> int:
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
-        return params.sliding_window - 1 + params.extra_retained_tokens
+        return params.window_reach
 
     @classmethod
     def max_admission_blocks(
@@ -1695,6 +1719,17 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     token, and everything from `h` on is recomputed.
     """
 
+    @classmethod
+    def get_num_required_context_tokens(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        assert isinstance(params, DFlashSlidingWindowManager.Params)
+        # The drafter first reads its window after the remaining prefill.
+        return max(0, params.window_reach - (num_request_tokens - hit_length))
+
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
@@ -1919,6 +1954,16 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         attention_chunk_size: int
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        assert isinstance(params, ChunkedLocalAttentionManager.Params)
+        return hit_length % params.attention_chunk_size
 
     @classmethod
     def max_admission_blocks(
@@ -2847,6 +2892,16 @@ class MambaManager(SingleTypeKVCacheManager):
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
         return super().pop_blocks_for_free(request_id)
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        # The state at the last computed token summarizes the prefix.
+        return 1
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
