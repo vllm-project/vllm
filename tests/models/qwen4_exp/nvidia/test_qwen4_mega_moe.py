@@ -328,6 +328,10 @@ def _quantization(quantization_config: dict) -> dict:
     return {"hf_overrides": {"quantization_config": quantization_config}}
 
 
+def _quantization_config(**args) -> dict:
+    return {"quantization_config": QuantizationConfigArgs(**args)}
+
+
 _EXTERNAL_LB = {
     "data_parallel_size": 2,
     "data_parallel_size_local": 1,
@@ -351,8 +355,12 @@ _EXTERNAL_LB = {
         ({"other_model": True}, ("model architecture ['Qwen3MoeForCausalLM']",)),
         (_text_config(hidden_size=4096), ("hidden size 4096",)),
         (
-            _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "FP8_BLOCK_SCALES")),
-            ("routed experts quantized as ['FP8_BLOCK_SCALES']",),
+            _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "W4A16_NVFP4")),
+            ("routed experts run as nvfp4/None",),
+        ),
+        (
+            _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "FP8")),
+            ("routed experts: Cannot determine the checkpoint format",),
         ),
         (
             {"data_parallel_size": 3, "tensor_parallel_size": 2},
@@ -367,14 +375,27 @@ _EXTERNAL_LB = {
         (_EXTERNAL_LB, ()),
         ({**_EXTERNAL_LB, "auto": True}, ("external DP load balancing",)),
         ({**_EXTERNAL_LB, "auto": True, "multi_node_nvlink": True}, ()),
+        # The routed experts run as the checkpoint's NVFP4 W4A4 only without a
+        # quantization_config that requantizes them or overrides their
+        # activation.
         (
-            {
-                "quantization_config": QuantizationConfigArgs(
-                    moe={"activation": "nvfp4_per_token"}
-                )
-            },
-            ("MoE activation override nvfp4_per_token",),
+            _quantization_config(moe={"activation": "nvfp4_per_token"}),
+            ("routed experts run as nvfp4/nvfp4_per_token",),
         ),
+        (
+            _quantization_config(moe={"weight": "nvfp4"}),
+            ("routed experts run as nvfp4/nvfp4_per_token",),
+        ),
+        (
+            _quantization_config(moe={"weight": "mxfp4"}),
+            ("routed experts run as mxfp4/mxfp4",),
+        ),
+        # One requantized layer is enough.
+        (
+            _quantization_config(targets={"*.layers.1.mlp.experts": "mxfp4"}),
+            ("routed experts run as mxfp4/mxfp4",),
+        ),
+        (_quantization_config(targets={"*.self_attn.*": "mxfp8"}), ()),
         (
             {"all2all_backend": "deepep_low_latency", "lora": True},
             ("all2all backend deepep_low_latency", "LoRA"),

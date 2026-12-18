@@ -13,11 +13,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.self_dispatching import (
     SelfDispatchingExperts,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    QuantKey,
-    kNvfp4Dynamic,
-    kNvfp4Static,
-)
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 
 from .adapter import (
     Qwen4MegaMoELayer,
@@ -26,6 +22,7 @@ from .adapter import (
     supports_current_device,
     validate_qwen4_mega_moe_layer,
 )
+from .deployment import SUPPORTED_QUANT_KEYS
 
 
 class Qwen4MegaMoEExperts(SelfDispatchingExperts):
@@ -54,7 +51,7 @@ class Qwen4MegaMoEExperts(SelfDispatchingExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        return (weight_key, activation_key) == (kNvfp4Static, kNvfp4Dynamic)
+        return (weight_key, activation_key) == SUPPORTED_QUANT_KEYS
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
