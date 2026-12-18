@@ -8,10 +8,11 @@ once per second without importing PyTorch or creating a CUDA context.
 Set `CI_INFRA_GPU_SAMPLING=0` in the job environment to disable sampling.
 In a root shell the sampler uses `setpriv` to switch to the owner of `/workdir`
 on Docker agents or to `nobody` elsewhere. If the switch fails, sampling stops.
-The isolated `b200-k8s` and `b200-k8s-hami` pods cannot change users. Only
-when the checkout mount is absent and the pod has the expected capability
-limit, no-new-privileges flag and seccomp filter does the sampler run as the
-pod's existing UID 0 with Python bytecode and site hooks disabled.
+The isolated `b200-k8s`, `b200-k8s-hami`, `mithril-h100-pool`, and
+`h100-k8s-hami` pods cannot change users. Only when the checkout mount is absent
+and the pod has the expected capability limit, no-new-privileges flag and
+seccomp filter does the sampler run as the pod's existing UID 0 with Python
+bytecode and site hooks disabled.
 
 Samples contain device UUID, index, name, utilization percent, and used/total
 device memory in bytes. They are `ci.gpu.sample` OTLP events inside

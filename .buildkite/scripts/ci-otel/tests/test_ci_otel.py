@@ -1397,6 +1397,7 @@ def test_hami_reports_only_matching_slice_memory(monkeypatch):
         assert "gpu.utilization" not in attrs
 
 
+@pytest.mark.parametrize("queue", ["b200-k8s-hami", "h100-k8s-hami"])
 @pytest.mark.parametrize(
     "quota,used,total",
     [
@@ -1408,8 +1409,8 @@ def test_hami_reports_only_matching_slice_memory(monkeypatch):
         ("0", "0", "0"),
     ],
 )
-def test_hami_rejects_unverifiable_memory(monkeypatch, quota, used, total):
-    monkeypatch.setenv("BUILDKITE_AGENT_META_DATA_QUEUE", "b200-k8s-hami")
+def test_hami_rejects_unverifiable_memory(monkeypatch, queue, quota, used, total):
+    monkeypatch.setenv("BUILDKITE_AGENT_META_DATA_QUEUE", queue)
     if quota is None:
         monkeypatch.delenv("VLLM_CI_HAMI_GPUMEM_MIB", raising=False)
     else:
@@ -1427,15 +1428,23 @@ def test_hami_rejects_unverifiable_memory(monkeypatch, quota, used, total):
     [
         ("b200-k8s-hami", None, True),
         ("b200-k8s", None, True),
+        ("h100-k8s-hami", None, True),
+        ("mithril-h100-pool", None, True),
         ("b200-k8s-hami", "CapBnd", False),
+        ("h100-k8s-hami", "CapBnd", False),
+        ("mithril-h100-pool", "CapBnd", False),
         ("b200-k8s-hami", "NoNewPrivs", False),
+        ("h100-k8s-hami", "NoNewPrivs", False),
         ("b200-k8s-hami", "Seccomp", False),
+        ("h100-k8s-hami", "Seccomp", False),
         ("b200-k8s-hami", "workdir", False),
+        ("h100-k8s-hami", "workdir", False),
         ("b200-k8s-hami", "kubernetes", False),
+        ("h100-k8s-hami", "kubernetes", False),
         ("other", None, False),
     ],
 )
-def test_b200_pod_sampler(tmp_path, queue, invalid, expect_samples):
+def test_restricted_k8s_pod_sampler(tmp_path, queue, invalid, expect_samples):
     # Model the restricted pod even on non-Linux test hosts.
     profile = {"CapBnd": "0000000001004000", "NoNewPrivs": "1", "Seccomp": "2"}
     if invalid in profile:
