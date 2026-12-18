@@ -517,14 +517,15 @@ class FusedEpProbe:
 
     def ring_row_layout(self) -> bool:
         """Whether the experts run on the ring placement and every fused-EP
-        layer reads w2 in the row layout."""
+        layer reads w2 in the row layout on the ring's storage (routes balanced
+        over its copies)."""
         from vllm.models.ergo.amd.moe import ErgoMoE
 
         model = self.model_runner.model  # ty: ignore[missing-attribute]
         ring = any(getattr(m, "ring", None) is not None for m in model.modules())
-        layers = [m for m in model.modules() if isinstance(m, ErgoMoE)]
+        layers = [m.akr_fused_ep for m in model.modules() if isinstance(m, ErgoMoE)]
         return ring and all(
-            m.akr_fused_ep is None or m.akr_fused_ep.weights.w2_rows for m in layers
+            f is None or (f.weights.w2_rows and f.ring is not None) for f in layers
         )
 
 

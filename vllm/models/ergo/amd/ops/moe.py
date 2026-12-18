@@ -19,6 +19,9 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   BF16 combine) with replicated shared-expert weights in the shared linears'
   format, removing both the TP all-gather and reduce-scatter around the MoE
   block. Declined for the model when the shared expert cannot be replicated.
+  On the ring placement (`ring_expert_copies`), the launch also holds the
+  rank's copy slots and every rank balances its routes over the copies
+  (`ring_routes`).
 - `shared_ffn` / `dense_ffn`: the shared expert's and the layer-0 dense FFN's
   ReLU² MLP shard at decode sizes (`decoder/bf16_relu2_mlp_h8192`), on a copy
   of their weights in the kernel layout, in the linears' own format (BF16 or
@@ -636,6 +639,115 @@ class AkrExperts:
         )
 
 
+# Below this many rows a rank, moving routes to copies saves less than the
+# copies' extra weight reads cost.
+RING_ROUTES_MIN_ROWS = 256
+# A fused-EP launch's routes at most: its MAX_TOKENS rows a rank x top-8.
+_RING_ROUTES_IDS = 8192
+
+
+@triton.jit(do_not_specialize=["num_ids", "layer", "min_ids"])
+def _ring_routes_kernel(
+    ids_ptr,
+    out_ptr,
+    num_ids,
+    copies_ptr,
+    phase_ptr,
+    layer,
+    rows,
+    min_ids,
+    EXPERTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    RANKS: tl.constexpr,
+    LAYERS: tl.constexpr,
+    IDS: tl.constexpr,
+):
+    offs = tl.arange(0, IDS)
+    e = tl.load(ids_ptr + offs, mask=offs < num_ids, other=-1)
+    routed = (e >= 0) & (e < EXPERTS)
+    # routes per expert; unrouted ids and padding lanes go to bins EXPERTS..
+    # (a masked tl.histogram miscounts on ROCm)
+    hist = tl.histogram(tl.where(routed, e, EXPERTS), 2 * EXPERTS)
+    hist = tl.reshape(hist, [2, EXPERTS])
+    count = tl.sum(tl.where(tl.arange(0, 2)[:, None] == 0, hist, 0), axis=0)
+    half = tl.load(phase_ptr)
+    copy = tl.load(
+        copies_ptr + (half * LAYERS + layer) * EXPERTS + tl.arange(0, EXPERTS)
+    )
+    c = tl.reshape(count, [RANKS, BLOCK])
+    held = tl.reshape(copy >= 0, [RANKS, BLOCK])
+    load = tl.sum(c, axis=1)
+    cap = tl.sum(tl.where(held, c, 0), axis=1)
+    # arc[b, j]: the routes of blocks b, b - 1, .., b - j; at a busiest load T,
+    # block b moves max_j(arc[b, j] - (j + 1) T) to rank b + 1 (`ring_policy.plan`)
+    r = tl.arange(0, RANKS)
+    roll = ((r[:, None] - r[None, :] + RANKS) % RANKS)[:, :, None] == r[None, None, :]
+    arc = tl.cumsum(tl.sum(tl.where(roll, load[None, None, :], 0), axis=2), axis=1)
+    span = r[None, :] + 1
+    # the smallest T the copies allow, by bisection (T <= IDS)
+    lo = (tl.sum(load, axis=0) + RANKS - 1) // RANKS
+    hi = tl.max(load, axis=0)
+    for _ in range(14):
+        mid = (lo + hi) // 2
+        moves = tl.maximum(tl.max(arc - span * mid, axis=1), 0)
+        fits = tl.sum((moves > cap).to(tl.int32), axis=0) == 0
+        hi = tl.where(fits, mid, hi)
+        lo = tl.where(fits, lo, mid + 1)
+    moves = tl.maximum(tl.max(arc - span * lo, axis=1), 0)
+    moves = tl.where(num_ids >= min_ids, moves, 0)
+    # block b's copied experts take its moves, hottest first (ties: lower index)
+    i = tl.arange(0, BLOCK)
+    ci, cj = c[:, :, None], c[:, None, :]
+    ahead = ((cj > ci) | ((cj == ci) & (i[None, None, :] < i[None, :, None]))) & held[
+        :, None, :
+    ]
+    quota = tl.minimum(
+        tl.maximum(moves[:, None] - tl.sum(tl.where(ahead, cj, 0), axis=2), 0), c
+    )
+    quota = tl.reshape(tl.where(held, quota, 0), [EXPERTS])
+    # a route goes to the copy when its hash falls under the expert's quota
+    es = tl.where(routed, e, 0)
+    q = tl.gather(quota, es, 0).to(tl.uint32)
+    n = tl.maximum(tl.gather(count, es, 0), 1).to(tl.uint32)
+    h = (offs.to(tl.uint32) * tl.full([IDS], 0x9E3779B1, tl.uint32)) >> 8
+    home = es // BLOCK * rows + es % BLOCK
+    out = tl.where(h % n < q, tl.gather(copy, es, 0), home)
+    tl.store(out_ptr + offs, tl.where(routed, out, -1), mask=offs < num_ids)
+
+
+def ring_routes(topk_ids: torch.Tensor, ring: Any, layer: int) -> torch.Tensor:
+    """`topk_ids` (global expert ids; < 0: not routed) as ids of a fused-EP
+    launch on `ring`'s storage (`mono.ring.RingPool`; `block + slots` experts a
+    rank, its own then its copies): at their own rows, except that from
+    `RING_ROUTES_MIN_ROWS` rows the rank sends routes of copied experts to the
+    copies so that its routes are balanced over the ranks, by the same flow as
+    the ring's plan over each block's routes. The ranks plan on their own
+    counts: the sum of balanced loads is balanced, and either holder of an
+    expert computes the same output."""
+    from .. import ring_policy as RP
+
+    ids = topk_ids.reshape(-1)
+    assert ids.numel() <= _RING_ROUTES_IDS, ids.shape
+    out = torch.empty_like(ids)
+    _ring_routes_kernel[(1,)](
+        ids,
+        out,
+        ids.numel(),
+        ring.copies,
+        ring.tables[RP.T_PHASE :],
+        layer,
+        ring.block + ring.slots,
+        RING_ROUTES_MIN_ROWS * topk_ids.shape[1],
+        EXPERTS=RP.EXPERTS,
+        BLOCK=ring.block,
+        RANKS=ring.world,
+        LAYERS=RP.LAYERS,
+        IDS=_RING_ROUTES_IDS,
+        num_warps=8,
+    )
+    return out.view(topk_ids.shape)
+
+
 _fused_ep_runtimes: dict[tuple[int, int, int, int, int, int], Any] = {}
 _replicated_shared_warmed: set[tuple[int, tuple[int, ...], tuple[int, ...]]] = set()
 
@@ -651,15 +763,27 @@ class AkrFusedEp:
         weights: Any,
         norm_scale: torch.Tensor,
         max_tokens: int,
+        ring: Any = None,
+        layer: int = 0,
     ) -> None:
         self.runtime = runtime
         self.weights = weights
         self.norm_scale = norm_scale
         self.max_tokens = max_tokens
+        # the ring placement whose copies the routes are balanced over
+        self.ring, self.layer = ring, layer
 
     @classmethod
-    def prepare(cls, moe, experts) -> "AkrFusedEp | None":
-        from amd_kernels.moe import prepare_relu2_norm_expert_parallel
+    def prepare(
+        cls, moe, experts, ring: Any = None, layer: int = 0
+    ) -> "AkrFusedEp | None":
+        """With `ring` (`mono.ring.RingPool`), on its storage: MoE layer
+        `layer`'s experts and copy slots, the routes balanced over the copies
+        (`ring_routes`), when the kernel takes that many experts a rank."""
+        from amd_kernels.moe import (
+            prepare_relu2_norm_expert_parallel,
+            relu2_norm_expert_parallel_blocker,
+        )
 
         routed = moe.experts.routed_experts
         ep = get_ep_group()
@@ -672,14 +796,24 @@ class AkrFusedEp:
             )
             return None
         dev = routed.w13_weight.device
-        key = (
-            id(ep),
-            dev.index or 0,
-            moe.hidden_size,
-            moe.moe_intermediate_size,
-            moe.top_k,
-            epr,
+        shape = dict(
+            hidden=moe.hidden_size, inter=moe.moe_intermediate_size, top_k=moe.top_k
         )
+        if ring is not None and (
+            ring.static  # (the full ring: more experts a rank than any launch takes)
+            or relu2_norm_expert_parallel_blocker(
+                ep.rank_in_group,
+                ep.world_size,
+                ep.cpu_group,
+                dev,
+                experts_per_rank=ring.block + ring.slots,
+                **shape,
+            )
+        ):
+            ring = None
+        if ring is not None:
+            epr = ring.block + ring.slots
+        key = (id(ep), dev.index or 0, *shape.values(), epr)
         first = key not in _fused_ep_runtimes
         rt = _fused_ep_runtimes.get(key)
         if rt is None:
@@ -690,11 +824,9 @@ class AkrFusedEp:
                     world=ep.world_size,
                     group=ep.cpu_group,
                     device=dev,
-                    hidden=moe.hidden_size,
-                    inter=moe.moe_intermediate_size,
-                    top_k=moe.top_k,
                     experts_per_rank=epr,
                     max_tokens=1,
+                    **shape,
                 ),
             )
             if rt is None:
@@ -716,22 +848,33 @@ class AkrFusedEp:
                 return None
             layout["w2_rows"] = True
         qc = experts.quant_config
-        weights = mod.ExpertWeights.from_shuffled(
-            routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale, **layout
-        )
+        if ring is None:
+            w = (routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale)
+            norm_rows = routed.expert_output_norm_scale.data
+        else:
+            ext = ring.ext[layer]
+            w = (ext["w13"], ext["w13s"], ext["w2"], ext["w2s"])
+            norm_rows = ext["enorm"].view(epr, -1)
+        weights = mod.ExpertWeights.from_shuffled(*w, **layout)
         max_tokens = int(getattr(mod, "MAX_TOKENS", 1024))
-        norm_scale = ep.all_gather(
-            routed.expert_output_norm_scale.data.contiguous(), dim=0
-        ).contiguous()
+        # every rank's experts (and copies) in launch order
+        norm_scale = ep.all_gather(norm_rows.contiguous(), dim=0).contiguous()
+        if ring is not None:
+            ring.norm_tables[layer] = norm_scale
+            ring_routes(
+                torch.zeros(1, moe.top_k, dtype=torch.int32, device=dev), ring, layer
+            )
         if first:
             rt.warm_up(weights, fp8_return=False)
             logger.info_once(
-                "Ergo moe_fused_ep: ON (world=%d, epr=%d, max_chunk=%d, BF16 combine)",
+                "Ergo moe_fused_ep: ON (world=%d, epr=%d, max_chunk=%d, "
+                "BF16 combine%s)",
                 ep.world_size,
                 epr,
                 max_tokens,
+                "" if ring is None else "; routes balanced over the ring's copies",
             )
-        return cls(rt, weights, norm_scale, max_tokens)
+        return cls(rt, weights, norm_scale, max_tokens, ring, layer)
 
     def __call__(
         self,
@@ -747,7 +890,7 @@ class AkrFusedEp:
                 None,
                 self.weights,
                 topk_weights,
-                topk_ids,
+                self._ids(topk_ids),
                 self.norm_scale,
                 eps,
                 rows_hint=m,
@@ -761,7 +904,7 @@ class AkrFusedEp:
                 None,
                 self.weights,
                 topk_weights[s:e],
-                topk_ids[s:e],
+                self._ids(topk_ids[s:e]),
                 self.norm_scale,
                 eps,
                 out=out[s:e],
@@ -769,6 +912,13 @@ class AkrFusedEp:
                 fp8_return=False,
             )
         return out
+
+    def _ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        return (
+            topk_ids
+            if self.ring is None
+            else ring_routes(topk_ids, self.ring, self.layer)
+        )
 
 
 # A replicated weight: BF16 [N, K], or MXFP8 (preshuffled codes, E8M0 scales).

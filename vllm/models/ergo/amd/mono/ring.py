@@ -122,6 +122,14 @@ class RingPool:
         if mirror is None:
             mirror = torch.zeros(1, dtype=torch.int32, pin_memory=True)
         self.mirror = mirror
+        # the fused-EP launch's view of the placement (`ErgoMoE.prepare_fused_ep`):
+        # per half and layer the copy of each expert (`ring_policy.copy_ids`), and
+        # the [world * rows, hidden] norm scale tables it registers, whose copy rows
+        # follow the slots
+        self.copies = torch.full(
+            (2, RP.LAYERS, RP.EXPERTS), -1, dtype=torch.int32, device=device
+        )
+        self.norm_tables: dict[int, torch.Tensor] = {}
         # the first placement, before any step is served
         self.install(self.sched.first() if self.rank == 0 else None, lambda: 0, 0)
         if not self.static:
@@ -182,9 +190,24 @@ class RingPool:
                 eng = self.engines[k % len(self.engines)]
                 self.hsa.copy(dst, self.peer_agent, src, self.agent, n, [], done, eng)
             self.hsa.wait_zero(done)
+        rows = blk + self.slots
+        with torch.cuda.stream(self.stream):
+            for i, table in self.norm_tables.items():
+                for b in range(nb):
+                    for e, s in plan[i][b][1]:
+                        table[(b + 1) % nb * rows + blk + s].copy_(table[b * rows + e])
+        self.stream.synchronize()
         dist.barrier(group=self.group)
         q = 1 - self.phase
         if not self.static:
+            ids = np.full((RP.LAYERS, RP.EXPERTS), -1, np.int32)
+            for i in self.layers:
+                ids[i] = RP.copy_ids([p[0] for p in plan[i]], blk, rows)
+            with torch.cuda.stream(self.stream):
+                self.copies[q].copy_(
+                    torch.from_numpy(ids).pin_memory(), non_blocking=True
+                )
+            self.stream.synchronize()
             masks = np.zeros((RP.LAYERS, nb), np.uint32)
             slots = np.full((RP.LAYERS, blk), -1, np.int32)
             for i in self.layers:
