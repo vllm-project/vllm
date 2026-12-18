@@ -1138,6 +1138,161 @@ async def test_stream_error_preserves_message_and_closes_block(block_type):
         assert events[-2][0] == "content_block_stop"
 
 
+class TestAbortHandling:
+    """Aborted generations must surface as Anthropic api_error, never as a
+    completed response with null/omitted stop_reason."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_usage_chunk", [True, False])
+    @pytest.mark.parametrize("block_type", [None, "text", "thinking", "tool_use"])
+    async def test_aborted_stream_emits_error_and_closes_block(
+        self, block_type, with_usage_chunk
+    ):
+        async def source():
+            yield _make_stream_chunk(delta=DeltaMessage(role="assistant"))
+            if block_type == "text":
+                yield _make_stream_chunk(delta=DeltaMessage(content="Hello"))
+                yield _make_stream_chunk(
+                    delta=DeltaMessage(content=" world"), finish_reason="abort"
+                )
+            elif block_type == "thinking":
+                yield _make_stream_chunk(delta=DeltaMessage(reasoning="Thinking"))
+                yield _make_stream_chunk(finish_reason="abort")
+            elif block_type == "tool_use":
+                yield _make_stream_chunk(
+                    delta=DeltaMessage(
+                        tool_calls=[_tc(id="call_1", name="search", args='{"q":')]
+                    )
+                )
+                yield _make_stream_chunk(finish_reason="abort")
+            else:
+                yield _make_stream_chunk(finish_reason="abort")
+            if with_usage_chunk:
+                yield _make_stream_chunk(
+                    choices=[],
+                    usage=UsageInfo(
+                        prompt_tokens=5, total_tokens=7, completion_tokens=2
+                    ),
+                )
+
+        converter = _make_stream_converter()
+        events = _parse_sse_events(
+            [event async for event in converter.message_stream_converter(source())]
+        )
+
+        assert events[0][0] == "message_start"
+        assert events[-1] == (
+            "error",
+            {
+                "type": "error",
+                "error": {"type": "api_error", "message": "Generation aborted"},
+            },
+        )
+        event_types = [event_type for event_type, _ in events]
+        assert "message_delta" not in event_types
+        assert "message_stop" not in event_types
+
+        if block_type is None:
+            assert event_types == ["message_start", "error"]
+        else:
+            assert events[-2][0] == "content_block_stop"
+            if block_type == "text":
+                texts = [
+                    data["delta"]["text"]
+                    for ev_type, data in events
+                    if ev_type == "content_block_delta"
+                    and data["delta"]["type"] == "text_delta"
+                ]
+                assert "".join(texts) == "Hello world"
+            elif block_type == "thinking":
+                assert events[-3][0] == "content_block_delta"
+                assert events[-3][1]["delta"]["type"] == "signature_delta"
+
+    @pytest.mark.asyncio
+    async def test_aborted_stream_flushes_pending_content_after_tool_use(self):
+        async def source():
+            yield _make_stream_chunk(delta=DeltaMessage(role="assistant"))
+            yield _make_stream_chunk(
+                delta=DeltaMessage(
+                    tool_calls=[_tc(id="call_1", name="search", args='{"q":"x"}')]
+                )
+            )
+            yield _make_stream_chunk(
+                delta=DeltaMessage(content="Partial text"),
+                finish_reason="abort",
+            )
+            yield _make_stream_chunk(
+                choices=[],
+                usage=UsageInfo(prompt_tokens=5, total_tokens=8, completion_tokens=3),
+            )
+
+        converter = _make_stream_converter()
+        events = _parse_sse_events(
+            [event async for event in converter.message_stream_converter(source())]
+        )
+
+        event_types = [event_type for event_type, _ in events]
+        assert "message_delta" not in event_types
+        assert "message_stop" not in event_types
+        assert events[-1] == (
+            "error",
+            {
+                "type": "error",
+                "error": {"type": "api_error", "message": "Generation aborted"},
+            },
+        )
+        assert any(
+            ev_type == "content_block_delta"
+            and data["delta"] == {"type": "text_delta", "text": "Partial text"}
+            for ev_type, data in events
+        )
+        assert events[-2][0] == "content_block_stop"
+
+    def test_non_streaming_abort_returns_api_error_response(self):
+        handler = MagicMock(spec=AnthropicServingMessages)
+        handler._merge_inline_system = False
+        handler.disabled_thinking_effort_resolver = MagicMock()
+        handler.disabled_thinking_effort_resolver.resolve_for = AsyncMock(
+            return_value="none"
+        )
+        handler.to_chat_completion_request = (
+            AnthropicServingMessages.to_chat_completion_request
+        )
+        handler.create_error_response = AnthropicServingMessages.create_error_response
+        handler.messages_full_converter = (
+            AnthropicServingMessages.messages_full_converter.__get__(handler)
+        )
+        handler.create_messages = AnthropicServingMessages.create_messages.__get__(
+            handler
+        )
+        handler.create_chat_completion = AsyncMock(
+            return_value=ChatCompletionResponse(
+                id="chatcmpl-abort",
+                model="test-model",
+                choices=[
+                    ChatCompletionResponseChoice(
+                        index=0,
+                        message=ChatMessage(role="assistant", content="partial"),
+                        finish_reason="abort",
+                    )
+                ],
+                usage=UsageInfo(prompt_tokens=10, completion_tokens=2, total_tokens=12),
+            )
+        )
+
+        app = TestClientErrorResponses._make_api_app(handler)
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response = client.post(
+                "/v1/messages", json=TestClientErrorResponses._request_body()
+            )
+
+        assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        assert response.json() == {
+            "type": "error",
+            "error": {"type": "api_error", "message": "Generation aborted"},
+        }
+
+
 class TestMessageStreamConverterToolUseContentBuffering:
     """Regression test for tool_use arguments being silently dropped.
 

@@ -10,6 +10,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from http import HTTPStatus
 from typing import Any, Literal, get_args
 
 import jinja2
@@ -180,6 +181,15 @@ def _is_json(text: str) -> bool:
 
 def wrap_data_with_event(data: str, event: str):
     return f"event: {event}\ndata: {data}\n\n"
+
+
+def _make_sse_error_event(error_type: str, message: str) -> str:
+    error_response = AnthropicStreamEvent(
+        type="error",
+        error=AnthropicError(type=error_type, message=message),
+    )
+    data = error_response.model_dump_json(exclude_unset=True)
+    return wrap_data_with_event(data, "error")
 
 
 class DisabledThinkingEffortResolver:
@@ -947,6 +957,12 @@ class AnthropicServingMessages(OpenAIServingChat):
             return generator
 
         elif isinstance(generator, ChatCompletionResponse):
+            if any(choice.finish_reason == "abort" for choice in generator.choices):
+                return self.create_error_response(
+                    "Generation aborted",
+                    err_type="InternalServerError",
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
             return self.messages_full_converter(generator)
 
         return generator
@@ -1156,6 +1172,8 @@ class AnthropicServingMessages(OpenAIServingChat):
 
                 # last chunk including usage info
                 if len(origin_chunk.choices) == 0:
+                    if finish_reason == "abort":
+                        continue
                     for event in stop_and_flush():
                         yield event
                     anthropic_stop_reason, anthropic_stop_sequence = (
@@ -1321,6 +1339,9 @@ class AnthropicServingMessages(OpenAIServingChat):
                     continue
             for event in stop_and_flush():
                 yield event
+            if finish_reason == "abort":
+                yield _make_sse_error_event("api_error", "Generation aborted")
+                return
             stop_message = AnthropicStreamEvent(type="message_stop")
             data = stop_message.model_dump_json(exclude_unset=True, exclude_none=True)
             yield wrap_data_with_event(data, "message_stop")
@@ -1339,12 +1360,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             else:
                 error_type = "api_error"
                 message = sanitize_message(str(e))
-            error_response = AnthropicStreamEvent(
-                type="error",
-                error=AnthropicError(type=error_type, message=message),
-            )
-            data = error_response.model_dump_json(exclude_unset=True)
-            yield wrap_data_with_event(data, "error")
+            yield _make_sse_error_event(error_type, message)
 
     async def count_tokens(
         self,
