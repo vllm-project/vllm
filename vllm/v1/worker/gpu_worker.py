@@ -7,6 +7,7 @@ import gc
 import os
 import time
 from collections.abc import Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
@@ -76,6 +77,7 @@ from vllm.model_executor.model_loader.base_loader import (
     get_bound_model_loader,
     unbind_model_loader,
 )
+from vllm.model_executor.model_loader.reload.staging import mark_staging_thread
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
@@ -252,6 +254,9 @@ class Worker(WorkerBase):
         # Update targets (is_draft) whose weights may be incomplete.
         self._incomplete_weight_updates: set[bool] = set()
         self._weight_update_is_draft = False
+        # `stage_weights` runs on one background thread; the latest call wins.
+        self._staging_executor: ThreadPoolExecutor | None = None
+        self._staging_future: Future | None = None
         # Set by the engine while a pause has emptied the KV cache.
         self._kv_cache_reclaimable = False
         # Keeps the KV cache lent to the active weight update until it ends.
@@ -434,6 +439,11 @@ class Worker(WorkerBase):
         zero_weights(self.model_runner.get_model())
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
+        if tag == "kv_cache" and self.vllm_config.cache_config.kv_cache_host_pinned:
+            self._check_host_pinned_kv_cache()
+            # The KV cache is registered host memory, outside any pool.
+            return nullcontext()
+
         if (
             current_platform.is_cuda_alike()
             and not self.vllm_config.model_config.enable_cumem_allocator
@@ -450,6 +460,45 @@ class Worker(WorkerBase):
             return nullcontext()
 
         return get_mem_allocator_instance().use_memory_pool(tag=tag)
+
+    def _check_host_pinned_kv_cache(self) -> None:
+        """See CacheConfig.kv_cache_host_pinned. Integrated (unified-memory)
+        GPUs only: on every other part the GPU has its own memory, and the KV
+        cache belongs there."""
+        if not (
+            current_platform.is_cuda()
+            and current_platform.is_integrated_gpu(self.local_rank)
+        ):
+            raise ValueError(
+                "kv_cache_host_pinned is only supported on integrated "
+                "(unified-memory) GPUs such as GB10 / DGX Spark or Thor, whose "
+                "device memory the NIC cannot register for RDMA."
+            )
+        if self.vllm_config.model_config.enable_sleep_mode:
+            # The host mapping cannot be released while keeping the virtual
+            # address that the KV views and captured CUDA graphs point to.
+            raise ValueError(
+                "kv_cache_host_pinned is not supported with enable_sleep_mode."
+            )
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        if kv_transfer_config is None or kv_transfer_config.kv_connector is None:
+            # It only speeds up KV transfers; without them decode just pays the
+            # cost of host memory (7-10% TPOT at long contexts on GB10).
+            raise ValueError(
+                "kv_cache_host_pinned only speeds up KV transfers and needs a KV "
+                "connector (kv_transfer_config)."
+            )
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.kv_buffer_device == "cpu"
+        ):
+            # The KV cache is already in host memory: a host staging buffer
+            # would only add a copy, and the deferred block release needs CUDA.
+            raise ValueError(
+                "kv_cache_host_pinned is not supported with kv_buffer_device='cpu'."
+            )
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            raise ValueError("kv_cache_host_pinned is not supported with HiSparse.")
 
     @contextmanager
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
@@ -1770,6 +1819,7 @@ class Worker(WorkerBase):
         assert self.weight_transfer_engine is not None
         # Parse dict into backend-specific typed dataclass
         typed_init_info = self.weight_transfer_engine.parse_init_info(init_info)
+        self._drop_staging()  # a new trainer session drops the old stage
         self.weight_transfer_engine.init_transfer_engine(typed_init_info)
 
     def shutdown_weight_transfer_engine(self) -> None:
@@ -1778,8 +1828,72 @@ class Worker(WorkerBase):
             raise RuntimeError(
                 "Cannot release a trainer connection during a weight update"
             )
+        self._drop_staging()
         if self.weight_transfer_engine is not None:
             self.weight_transfer_engine.shutdown()
+
+    def stage_weights(self, update_info: dict | list[dict]) -> None:
+        """Start the engine's `stage_weights` on a background thread and return.
+
+        It runs while the engine serves; `start_weight_update` waits for it. A
+        later call overwrites the earlier staged version.
+        """
+        self._check_weight_transfer_engine()
+        engine = self.weight_transfer_engine
+        assert engine is not None
+        if self._weight_update_active:
+            raise RuntimeError(
+                "stage_weights cannot be called during a weight update; call it "
+                "before start_weight_update"
+            )
+        typed_update_info = engine.parse_update_info(
+            self._local_update_info(update_info)
+        )
+        if not engine.supports_staging:
+            return
+        if self._staging_executor is None:
+            device_index = self.device.index if self.device is not None else None
+
+            def init_thread() -> None:
+                # The CUDA device is per thread.
+                if device_index is not None:
+                    torch.accelerator.set_device_index(device_index)
+                mark_staging_thread()
+
+            self._staging_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="vllm-stage-weights",
+                initializer=init_thread,
+            )
+        self._staging_future = self._staging_executor.submit(
+            engine.stage_weights, typed_update_info
+        )
+
+    def staging_status(self) -> tuple[bool, str | None]:
+        """(done, error) of the last `stage_weights`.
+
+        Returns the error instead of raising it: a per-rank RPC error would
+        leave the other ranks' replies unread.
+        """
+        future = self._staging_future
+        if future is None:
+            return True, None
+        if not future.done():
+            return False, None
+        error = future.exception()
+        return True, None if error is None else repr(error)
+
+    def _drop_staging(self) -> None:
+        """Wait for staging in flight and drop it.
+
+        Logs a failed stage instead of raising: the frontends raise it before
+        any rank starts, and a raise here would split the ranks.
+        """
+        if (future := self._staging_future) is None:
+            return
+        self._staging_future = None
+        if (error := future.exception()) is not None:
+            logger.warning("stage_weights failed; applying unstaged: %r", error)
 
     def has_incomplete_weight_update(self) -> bool:
         return bool(self._incomplete_weight_updates)
@@ -1804,6 +1918,7 @@ class Worker(WorkerBase):
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
+        self._drop_staging()
 
         if is_draft and not self.weight_transfer_engine.supports_draft_weight_update:
             raise RuntimeError(
@@ -1880,18 +1995,21 @@ class Worker(WorkerBase):
 
         with set_current_vllm_config(self.vllm_config):
             try:
-                if isinstance(update_info, list):
-                    parallel_config = self.vllm_config.parallel_config
-                    local_update_info = update_info[
-                        parallel_config.data_parallel_index * parallel_config.world_size
-                        + self.rank
-                    ]
-                else:
-                    local_update_info = update_info
-                self.weight_transfer_engine.update_weights(local_update_info)
+                self.weight_transfer_engine.update_weights(
+                    self._local_update_info(update_info)
+                )
             except BaseException:
                 self._end_weight_update(refresh=False)
                 raise
+
+    def _local_update_info(self, update_info: dict | list[dict]) -> dict:
+        """This worker's entry of a list indexed by global worker rank."""
+        if not isinstance(update_info, list):
+            return update_info
+        parallel_config = self.vllm_config.parallel_config
+        return update_info[
+            parallel_config.data_parallel_index * parallel_config.world_size + self.rank
+        ]
 
     def _end_weight_update(self, refresh: bool) -> None:
         assert self.weight_transfer_engine is not None
@@ -1946,6 +2064,8 @@ class Worker(WorkerBase):
         if self.profiler is not None:
             self.profiler.shutdown()
 
+        if staging_executor := getattr(self, "_staging_executor", None):
+            staging_executor.shutdown(wait=False, cancel_futures=True)
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
