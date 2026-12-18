@@ -639,6 +639,8 @@ def _xpu_mxfp8_quantize_impl(
     fp8_max = finfo.max
     eps = 1e-10
 
+    # The kernel reads rows densely; callers may pass column slices.
+    x = x.contiguous()
     x_q = torch.empty_like(x, device=x.device, dtype=dtype)
     shape = x.shape[:-1] + (x.shape[-1] // MXFP8_BLOCK_SIZE,)
     x_s = torch.empty(shape, device=x.device, dtype=torch.float32)
@@ -669,7 +671,7 @@ def _xpu_mxfp8_quantize_fake(
     shape = x.shape[:-1] + (x.shape[-1] // MXFP8_BLOCK_SIZE,)
     x_s = torch.zeros(shape, device=x.device, dtype=torch.float32)
 
-    return x.to(dtype), x_s.to(torch.float8_e8m0fnu)
+    return x.contiguous().to(dtype), x_s.to(torch.float8_e8m0fnu)
 
 
 def _xpu_mxfp4_quantize_impl(
