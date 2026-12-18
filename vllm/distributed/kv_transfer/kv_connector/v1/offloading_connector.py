@@ -267,6 +267,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         super().bind_kv_cache_manager(kv_cache_manager)
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_core_block_ids(kv_cache_manager.get_block_ids)
+            self.connector_scheduler.bind_block_pool(kv_cache_manager.block_pool)
 
     def reset_cache(self) -> bool | None:
         assert self.connector_scheduler is not None

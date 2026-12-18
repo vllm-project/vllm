@@ -204,10 +204,14 @@ class SchedulerOffloadConfig(NamedTuple):
             config.requires_cow_source for config in kv_group_configs
         )
         store_triggers = spec.store_triggers
-        if StoreTrigger.ON_PREEMPTION in store_triggers and has_partial_recurrent_group:
+        if (
+            StoreTrigger.ON_PREEMPTION in store_triggers
+            and has_partial_recurrent_group
+            and (retention_interval != 0 or spec.blocks_per_chunk != 1)
+        ):
             raise ValueError(
-                "store_trigger='on_preemption' is not supported for models with "
-                "Mamba prefix-caching KV cache groups."
+                "store_trigger='on_preemption' with Mamba prefix caching requires "
+                "prefix_cache_retention_interval=0 and blocks_per_chunk=1."
             )
         # Store sub-block tails only when core can reuse them. Recurrent blocks
         # stay unsharded under DCP and must divide the full-attention chunk.
