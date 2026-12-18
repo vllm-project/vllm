@@ -540,7 +540,7 @@ class PyNcclCommunicator:
         assert input_tensor.is_contiguous() and output_tensor.is_contiguous()
         comm, nccl_stream = self._resolve_stream(stream)
         nccl_dtype = ncclDataTypeEnum.from_torch(input_tensor.dtype)
-        row_numel = input_tensor[0].numel() if input_tensor.dim() > 1 else 1
+        row_numel = input_tensor.shape[1:].numel()
         row_bytes = row_numel * input_tensor.element_size()
         send_ptr = input_tensor.data_ptr()
         recv_ptr = output_tensor.data_ptr()
