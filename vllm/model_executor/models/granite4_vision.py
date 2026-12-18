@@ -26,7 +26,7 @@ from transformers.models.llava_next.modeling_llava_next import (
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed.parallel_state import get_pp_group
-from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -58,9 +58,6 @@ from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sequence import IntermediateTensors
 
 from .blip2 import Blip2QFormerModel
-
-logger = init_logger(__name__)
-
 
 # ---------------------------------------------------------------------------
 # Downsampler modules (translated from HF downsampling.py)
@@ -442,6 +439,8 @@ class Granite4VisionForConditionalGeneration(
     Both modes expect a LM-only adapter (no modules_to_save).
     """
 
+    supports_mm_device_do_normalize = True
+
     # LoRA class attributes (matches GraniteForCausalLM)
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -487,6 +486,9 @@ class Granite4VisionForConditionalGeneration(
 
         # ----- Vision tower + projectors (marked as tower) -----
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             # Do NOT use init_vision_tower_for_llava here — it truncates the
             # encoder to vision_feature_layer depth. Deepstack needs ALL hidden
             # states (deepstack_layer_map uses negative indices into the full
@@ -590,7 +592,7 @@ class Granite4VisionForConditionalGeneration(
         vt = self.vision_tower
         vm = vt.vision_model if hasattr(vt, "vision_model") else vt
 
-        hidden_states = vm.embeddings(pixel_values)
+        hidden_states = vm.embeddings(self.input_norm(pixel_values, vt.dtype))
         all_hidden_states = vm.encoder(
             inputs_embeds=hidden_states,
             return_all_hidden_states=True,

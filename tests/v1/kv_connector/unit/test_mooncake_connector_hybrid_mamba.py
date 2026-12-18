@@ -55,6 +55,7 @@ from .utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    kv_cache_views,
     maybe_update_block_size,
     set_mtp_config,
 )
@@ -99,10 +100,17 @@ def make_hybrid_gdn_kv_cache_config(
     )
 
 
-def make_hybrid_gdn_scheduler(kv_role: str) -> MooncakeConnectorScheduler:
+def make_hybrid_gdn_scheduler(
+    kv_role: str,
+    mamba_checkpoint_backoff: bool = False,
+) -> MooncakeConnectorScheduler:
+    extra_config = (
+        {"mamba_checkpoint_backoff": True} if mamba_checkpoint_backoff else None
+    )
     vllm_config = create_vllm_config(
         kv_connector="MooncakeConnector",
         kv_role=kv_role,
+        kv_connector_extra_config=extra_config,
     )
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
     return MooncakeConnectorScheduler(
@@ -128,19 +136,33 @@ def test_hybrid_gdn_remote_prefill_uses_mamba_n_minus_one():
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("mamba_checkpoint_backoff", [False, True])
 @pytest.mark.parametrize(
-    "kv_role,expected_attn_pull_blocks",
+    "kv_role,expected_backoff_blocks,expected_default_blocks",
     [
-        # The local attention prefix is kept; only the suffix and GDN state move.
-        ("kv_consumer", 2),
-        # Roles that prefill locally keep the reconciled lookup: no local hit.
-        ("kv_both", 6),
+        # The local attention prefix (4 blocks = 64) is kept; with checkpoint
+        # backoff only the suffix up to C=80 (1 block) moves, whereas by
+        # default P stops at N-1=95 (2 suffix blocks).
+        ("kv_consumer", 1, 2),
+        # Roles that prefill locally keep the reconciled lookup: no local hit,
+        # pulling up to C=80 (5 blocks) or N-1=95 (6 blocks).
+        ("kv_both", 5, 6),
     ],
 )
 def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
-    kv_role: str, expected_attn_pull_blocks: int
+    kv_role: str,
+    expected_backoff_blocks: int,
+    expected_default_blocks: int,
+    mamba_checkpoint_backoff: bool,
 ):
-    vllm_config = create_vllm_config(kv_connector="MooncakeConnector", kv_role=kv_role)
+    extra_config = (
+        {"mamba_checkpoint_backoff": True} if mamba_checkpoint_backoff else None
+    )
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role=kv_role,
+        kv_connector_extra_config=extra_config,
+    )
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
     vllm_config.cache_config.enable_prefix_caching = True
     block_size = vllm_config.cache_config.block_size
@@ -185,6 +207,9 @@ def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
     assert isinstance(output.kv_connector_metadata, MooncakeConnectorMetadata)
     [pull] = output.kv_connector_metadata.reqs_to_recv["prefill-engine"].values()
     attn_pull, gdn_pull = pull.local_block_ids
+    expected_attn_pull_blocks = (
+        expected_backoff_blocks if mamba_checkpoint_backoff else expected_default_blocks
+    )
     assert len(attn_pull) == expected_attn_pull_blocks
     assert len(gdn_pull) == 1
 
@@ -265,11 +290,10 @@ def test_lookahead_hashes_follow_truncated_prefill(
         enable_prefix_caching=True
     )
     scheduler = scheduler_cls(config, "test-engine", kv_config)
-    if scheduler_cls is not MooncakeConnectorScheduler:
-        # No Mamba checkpoint cut: only the lookahead backoff truncates.
-        scheduler.bind_kv_cache_manager(
-            SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
-        )
+    # No Mamba checkpoint cut: only the lookahead backoff truncates.
+    scheduler.bind_kv_cache_manager(
+        SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
+    )
     init_none_hash(sha256)
     hasher = get_request_block_hasher(hash_block_size, sha256, num_lookahead)
     tokens = list(range(3 * hash_block_size + num_lookahead))
@@ -289,8 +313,7 @@ def test_lookahead_hashes_follow_truncated_prefill(
 
     scheduler.on_new_request(request)
 
-    kept = 2 if scheduler_cls is MooncakeConnectorScheduler else nixl_kept
-    assert request.block_hashes == original_hashes[:kept]
+    assert request.block_hashes == original_hashes[:nixl_kept]
     assert all(a is b for a, b in zip(request.block_hashes, original_hashes))
     shortened_tokens = list(request.all_token_ids)
     request.append_output_token_ids(999)
@@ -344,10 +367,13 @@ def test_register_kv_caches_emits_fa_and_gdn_regions(monkeypatch):
         gdn_cache = gdn_raw[:, : gdn_spec.page_size_bytes]
 
         worker.register_kv_caches(
-            {
-                "model.layers.0.self_attn": fa_cache,
-                "model.layers.1.linear_attn": gdn_cache,
-            }
+            kv_cache_views(
+                worker.kv_cache_config,
+                {
+                    "model.layers.0.self_attn": fa_cache,
+                    "model.layers.1.linear_attn": gdn_cache,
+                },
+            )
         )
 
         assert worker.transfer_topo.is_mamba is True
@@ -390,7 +416,6 @@ def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
         worker = connector.connector_worker
         assert worker is not None
         factor = 4
-        worker._physical_blocks_per_logical_kv_block = factor
 
         fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
         physical_page_bytes = fa_spec.page_size_bytes // factor
@@ -400,8 +425,18 @@ def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
             dtype=torch.uint8,
         )
 
-        worker.register_kv_caches({"model.layers.0.self_attn": fa_cache})
+        worker.register_kv_caches(
+            kv_cache_views(
+                worker.kv_cache_config,
+                {"model.layers.0.self_attn": fa_cache},
+                (
+                    fa_spec.block_size // factor,
+                    kv_cache_config.kv_cache_groups[1].block_size,
+                ),
+            )
+        )
 
+        assert worker._physical_blocks_per_logical_kv_block == [factor, 1]
         assert worker.block_len_per_layer == [physical_page_bytes]
         assert worker.kv_block_len_per_layer == [physical_page_bytes]
 
@@ -441,7 +476,6 @@ async def test_build_transfer_params_uses_non_overlapping_physical_pages(block_o
     }
 
     ratio = 4
-    worker._physical_blocks_per_logical_kv_block = ratio
     fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
     physical_page_bytes = fa_spec.page_size_bytes // ratio
     fa_cache = torch.empty(
@@ -449,7 +483,16 @@ async def test_build_transfer_params_uses_non_overlapping_physical_pages(block_o
         physical_page_bytes,
         dtype=torch.uint8,
     )
-    worker.register_kv_caches({"model.layers.0.self_attn": fa_cache})
+    worker.register_kv_caches(
+        kv_cache_views(
+            worker.kv_cache_config,
+            {"model.layers.0.self_attn": fa_cache},
+            (
+                fa_spec.block_size // ratio,
+                kv_cache_config.kv_cache_groups[1].block_size,
+            ),
+        )
+    )
 
     local_regions = worker._get_transfer_regions(
         worker.kv_caches_base_addr,
@@ -603,10 +646,13 @@ def test_register_kv_caches_deduplicates_shared_backing_memory(monkeypatch):
             worker.transfer_backend, "register_regions", return_value=None
         ) as register_regions:
             worker.register_kv_caches(
-                {
-                    "model.layers.0.self_attn": fa_cache,
-                    "model.layers.1.linear_attn": gdn_cache,
-                }
+                kv_cache_views(
+                    worker.kv_cache_config,
+                    {
+                        "model.layers.0.self_attn": fa_cache,
+                        "model.layers.1.linear_attn": gdn_cache,
+                    },
+                )
             )
 
         assert worker.kv_caches_base_addr == [
@@ -750,7 +796,7 @@ def test_hybrid_gdn_transfer_params_preserve_group_identity(monkeypatch):
 def test_logical_to_kernel_block_ids_expands_fa_not_gdn():
     worker = object.__new__(MooncakeConnectorWorker)
     _stub_worker_shutdown(worker, noop_shutdown)
-    worker._physical_blocks_per_logical_kv_block = 17
+    worker._physical_blocks_per_logical_kv_block = [17, 1]
     worker.kv_cache_config = make_hybrid_gdn_kv_cache_config(block_size=544)
 
     block_ids = [[2], [2]]
@@ -781,7 +827,6 @@ def test_hybrid_gdn_keeps_packed_fa_and_gdn_regions_whole(
         worker = connector.connector_worker
         assert worker is not None
 
-        worker.transfer_topo = SimpleNamespace(is_kv_layout_blocks_first=False)
         regions = worker._get_transfer_regions(
             base_addrs=[0x1000, 0x2000],
             block_lens=[0x100, 0x100],
@@ -805,3 +850,65 @@ def test_hybrid_gdn_keeps_packed_fa_and_gdn_regions_whole(
         worker.shutdown()
         _stub_worker_shutdown(worker, noop_shutdown)
         connector.connector_worker = None
+
+
+def _bind_mooncake_mamba_checkpoints(
+    scheduler: MooncakeConnectorScheduler, backoff: bool = True
+) -> None:
+    block_size = scheduler.block_size
+    scheduler._mamba_checkpoint_backoff = backoff
+    scheduler.bind_kv_cache_manager(
+        SimpleNamespace(
+            get_state_checkpoint_tokens=lambda num_tokens: (
+                (num_tokens - 1) // block_size * block_size
+            )
+        )
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("backoff", [False, True], ids=["default", "backoff"])
+@pytest.mark.parametrize(
+    "num_tokens,expected_backoff,expected_default",
+    [(50, 48, 49), (49, 48, 48), (10, 9, 9)],
+    ids=["cut_to_checkpoint", "n1_is_checkpoint", "no_checkpoint"],
+)
+def test_mooncake_mamba_checkpoint_cut(
+    num_tokens: int, expected_backoff: int, expected_default: int, backoff: bool
+):
+    """With `mamba_checkpoint_backoff`, P stops at the Mamba checkpoint a
+    local prefill would cache, and D loads up to it without relying on P's
+    `remote_num_tokens`. By default both stop at N-1 so D stays decode-only."""
+    expected = expected_backoff if backoff else expected_default
+    p_sched = make_hybrid_gdn_scheduler(kv_role="kv_producer")
+    d_sched = make_hybrid_gdn_scheduler(kv_role="kv_consumer")
+    _bind_mooncake_mamba_checkpoints(p_sched, backoff)
+    _bind_mooncake_mamba_checkpoints(d_sched, backoff)
+
+    p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
+    p_sched.on_new_request(p_req)
+    assert p_req.num_prompt_tokens == expected
+
+    d_req = create_request(num_tokens=num_tokens, do_remote_prefill=True)
+    assert d_sched.get_num_new_matched_tokens(d_req, 0) == (expected, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "remote_num_tokens,expected",
+    [(48, 48), (32, 32), (49, 49), (50, 0)],
+    ids=["agree", "p_cut_lower", "p_without_cut", "p_past_backoff"],
+)
+def test_mooncake_mamba_checkpoint_cut_d_follows_prefiller(
+    remote_num_tokens: int, expected: int
+):
+    """D loads what P computed when `remote_num_tokens` disagrees with D's cut,
+    and recomputes locally when P's recurrent state is past D's backoff."""
+    d_sched = make_hybrid_gdn_scheduler(kv_role="kv_consumer")
+    _bind_mooncake_mamba_checkpoints(d_sched)
+    req = create_request(num_tokens=50, do_remote_prefill=True)
+    assert req.kv_transfer_params is not None
+    req.kv_transfer_params["remote_num_tokens"] = remote_num_tokens
+
+    count, _ = d_sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    assert count == expected
