@@ -596,6 +596,50 @@ def has_flashinfer_sparse_mla_sm120_config(num_q_heads: int, top_k: int) -> bool
 
 
 @functools.cache
+def has_flashinfer_sparse_mla_sm120_dsv41_inline() -> bool:
+    """Return whether FlashInfer ships SM120 DSv4.1 inline-scale sparse MLA.
+
+    Checks both the public ``kv_cache_format`` parameter on
+    ``trtllm_batch_decode_sparse_mla_dsv4`` and the ``dsv4_1_inline`` family in
+    ``flashinfer.mla.supported_sparse_mla_sm120_configs()`` (pure Python, no
+    GPU/JIT needed).
+    """
+    if not has_flashinfer_sparse_mla_sm120():
+        return False
+    try:
+        from flashinfer.decode import trtllm_batch_decode_sparse_mla_dsv4
+        from flashinfer.mla import supported_sparse_mla_sm120_configs
+    except ImportError:
+        return False
+    if (
+        "kv_cache_format"
+        not in inspect.signature(trtllm_batch_decode_sparse_mla_dsv4).parameters
+    ):
+        return False
+    try:
+        configs = supported_sparse_mla_sm120_configs()
+    except Exception:
+        return False
+    return isinstance(configs, dict) and "dsv4_1_inline" in configs
+
+
+@functools.cache
+def has_flashinfer_sparse_mla_sm120_dsv41_inline_config(
+    num_q_heads: int, top_k: int
+) -> bool:
+    """Return whether FlashInfer ships an SM120 DSv4.1 inline-scale
+    specialization for ``(num_q_heads, top_k)``."""
+    if not has_flashinfer_sparse_mla_sm120_dsv41_inline():
+        return False
+    from flashinfer.mla import supported_sparse_mla_sm120_configs
+
+    cfg = supported_sparse_mla_sm120_configs().get("dsv4_1_inline")
+    if cfg is None:
+        return False
+    return bool(cfg.supports_decode(num_heads=int(num_q_heads), topk=int(top_k)))
+
+
+@functools.cache
 def has_flashinfer_topk_varlen_gvr2() -> bool:
     """Return `True` if FlashInfer ships the `gvr_2` varlen top-k backend
     (self-sampling GVR V2, `flashinfer.top_k_varlen(backend="gvr_2")`).

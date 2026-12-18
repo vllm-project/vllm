@@ -20,6 +20,7 @@ from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from vllm.models.deepseek_v41.common.ops import (
     build_flashinfer_mixed_sparse_indices,
     compute_global_topk_indices_and_lens,
+    remap_packed_sparse_indices,
 )
 from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
     dsv41_o_proj,
@@ -60,6 +61,7 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
         "fp8",
         "fp8_e4m3",
         "fp8_ds_mla",
+        "nvfp4_ds_mla",
     ]
 
     @staticmethod
@@ -113,14 +115,25 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
                 return "kv_cache_dtype not supported"
             return None
         if device_capability.major == 12:
-            if kv_cache_dtype not in ("fp8", "fp8_e4m3", "fp8_ds_mla"):
+            if kv_cache_dtype not in ("fp8", "fp8_e4m3", "fp8_ds_mla", "nvfp4_ds_mla"):
                 return "kv_cache_dtype not supported"
-            from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
+            from vllm.utils.flashinfer import (
+                has_flashinfer_sparse_mla_sm120,
+                has_flashinfer_sparse_mla_sm120_dsv41_inline,
+            )
 
             if not has_flashinfer_sparse_mla_sm120():
                 return (
                     "FLASHINFER_MLA_SPARSE_DSV4 SM120 requires FlashInfer's "
                     "sparse MLA decode API"
+                )
+            if (
+                kv_cache_dtype == "nvfp4_ds_mla"
+                and not has_flashinfer_sparse_mla_sm120_dsv41_inline()
+            ):
+                return (
+                    "FLASHINFER_MLA_SPARSE_DSV41 nvfp4_ds_mla on SM120 requires "
+                    "a FlashInfer build supporting dsv4_1_inline sparse MLA"
                 )
             return None
         return "FLASHINFER_MLA_SPARSE_DSV4 requires SM10x or SM12x"
@@ -600,10 +613,24 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
 
     def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
         super().__init__(vllm_config, *args, **kwargs)
-        from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120_config
+        from vllm.utils.flashinfer import (
+            has_flashinfer_sparse_mla_sm120_config,
+            has_flashinfer_sparse_mla_sm120_dsv41_inline_config,
+        )
 
         required_topk = required_sm120_sparse_topk(vllm_config, self.window_size)
-        if not has_flashinfer_sparse_mla_sm120_config(self.padded_heads, required_topk):
+        if self.kv_mxfp8:
+            if not has_flashinfer_sparse_mla_sm120_dsv41_inline_config(
+                self.padded_heads, required_topk
+            ):
+                raise RuntimeError(
+                    "FLASHINFER_MLA_SPARSE_DSV41 on SM120 requires a FlashInfer "
+                    "DSv4.1 inline sparse MLA specialization for "
+                    f"(num_q_heads={self.padded_heads}, top_k={required_topk})."
+                )
+        elif not has_flashinfer_sparse_mla_sm120_config(
+            self.padded_heads, required_topk
+        ):
             raise RuntimeError(
                 "FLASHINFER_MLA_SPARSE_DSV4 on SM120 requires a FlashInfer "
                 "DSV4 sparse MLA decode specialization for "
@@ -747,6 +774,38 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             q = padded_query
         return q.contiguous()
 
+    def _kv_cache_format(self, *, has_extra: bool) -> str | None:
+        if not self.kv_mxfp8:
+            return None
+        if has_extra and self.kv_cache_dtype == "nvfp4_ds_mla":
+            return "fp8_dsv41_inline_fp4_ca"
+        return "fp8_dsv41_inline"
+
+    def _remap_inline_swa_indices(
+        self,
+        swa_indices: torch.Tensor,
+        swa_lens: torch.Tensor,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        swa_kv_cache: torch.Tensor,
+        phase: str,
+    ) -> torch.Tensor:
+        if not self.kv_mxfp8:
+            return swa_indices
+        swa_block_span = packed_block_span(swa_kv_cache)
+        if swa_block_span == swa_metadata.block_size:
+            return swa_indices
+        cache_key = f"sm120_swa_{phase}_{swa_block_span}"
+        cached = swa_metadata.flashinfer_sparse_index_cache.get(cache_key)
+        if cached is not None and cached[0].shape == swa_indices.shape:
+            return cached[0]
+        remapped = remap_packed_sparse_indices(
+            swa_indices,
+            swa_metadata.block_size,
+            swa_block_span,
+        )
+        swa_metadata.flashinfer_sparse_index_cache[cache_key] = (remapped, swa_lens)
+        return remapped
+
     def _forward_decode(
         self,
         q: torch.Tensor,
@@ -762,6 +821,10 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         extra_sparse_indices = None
         extra_sparse_lengths = None
         if not swa_only:
+            if kv_cache is None:
+                raise RuntimeError(
+                    "Compressed sparse MLA decode requires its compressed KV cache."
+                )
             if attn_metadata is None:
                 raise RuntimeError(
                     "Sparse MLA metadata is required for compressed layers."
@@ -777,12 +840,14 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             # Local indices filled by the index-source layer's indexer.
             is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
             block_size = attn_metadata.block_size // self.compress_ratio
+            block_span = packed_block_span(kv_cache) if self.kv_mxfp8 else block_size
             global_indices, extra_sparse_lengths = compute_global_topk_indices_and_lens(
                 self.topk_indices_buffer[:num_decode_tokens],
                 swa_metadata.token_to_req_indices,
                 attn_metadata.block_table[:num_decodes],
                 block_size,
                 is_valid,
+                block_span=block_span,
             )
             extra_sparse_indices = global_indices.view(num_decode_tokens, 1, -1)
 
@@ -791,12 +856,20 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         assert swa_indices is not None
         assert swa_lens is not None
         q = self._prepare_query(q, output)
-        swa_cache = self._as_sparse_cache(self.swa_cache_layer.kv_cache)
+        swa_kv_cache = self.swa_cache_layer.kv_cache
+        swa_indices = self._remap_inline_swa_indices(
+            swa_indices, swa_lens, swa_metadata, swa_kv_cache, "decode"
+        )
+        swa_cache = self._as_sparse_cache(swa_kv_cache)
         extra_cache = self._as_sparse_cache(kv_cache) if kv_cache is not None else None
         if extra_cache is not None and extra_sparse_indices is None:
             raise RuntimeError(
                 "Compressed sparse MLA decode requires compressed sparse indices."
             )
+        kv_cache_format = self._kv_cache_format(has_extra=extra_cache is not None)
+        format_kwargs = (
+            {"kv_cache_format": kv_cache_format} if kv_cache_format is not None else {}
+        )
         flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
             query=q,
             swa_kv_cache=swa_cache,
@@ -810,6 +883,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             swa_topk_lens=swa_lens,
             extra_sparse_indices=extra_sparse_indices,
             extra_sparse_topk_lens=extra_sparse_lengths,
+            **format_kwargs,
         )
 
     def _forward_prefill(
@@ -835,6 +909,10 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         extra_sparse_indices: torch.Tensor | None = None
         extra_sparse_lengths: torch.Tensor | None = None
         if not swa_only:
+            if compressed_k_cache is None:
+                raise RuntimeError(
+                    "Compressed sparse MLA layers require their compressed KV cache."
+                )
             if self.topk_indices_buffer is None:
                 raise RuntimeError(
                     "Compressed-layer prefill requires top-k indices from the indexer."
@@ -857,6 +935,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 num_decode_tokens, num_decode_tokens + num_prefill_tokens
             )
             block_size = attn_metadata.block_size // self.compress_ratio
+            block_span = (
+                packed_block_span(compressed_k_cache) if self.kv_mxfp8 else block_size
+            )
             extra_sparse_indices, extra_sparse_lengths = (
                 compute_global_topk_indices_and_lens(
                     local_topk_indices,
@@ -864,6 +945,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                     attn_metadata.block_table,
                     block_size,
                     swa_metadata.is_valid_token[prefill_token_slice],
+                    block_span=block_span,
                 )
             )
 
@@ -871,15 +953,24 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         assert swa_metadata.prefill_swa_lens is not None
 
         q = self._prepare_query(q, output)
+        prefill_swa_indices = self._remap_inline_swa_indices(
+            swa_metadata.prefill_swa_indices,
+            swa_metadata.prefill_swa_lens,
+            swa_metadata,
+            swa_k_cache,
+            "prefill",
+        )
         swa_kv_paged = self._as_sparse_cache(swa_k_cache)
         if swa_only:
             extra_kv_paged = None
         else:
-            if compressed_k_cache is None:
-                raise RuntimeError(
-                    "Compressed sparse MLA layers require their compressed KV cache."
-                )
+            assert compressed_k_cache is not None
             extra_kv_paged = self._as_sparse_cache(compressed_k_cache)
+
+        kv_cache_format = self._kv_cache_format(has_extra=extra_kv_paged is not None)
+        format_kwargs = (
+            {"kv_cache_format": kv_cache_format} if kv_cache_format is not None else {}
+        )
 
         num_chunks = (
             num_prefills + self.PREFILL_CHUNK_SIZE - 1
@@ -906,7 +997,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             )
 
             q_chunk = q[query_start:query_end]
-            swa_indices_chunk = swa_metadata.prefill_swa_indices[query_start:query_end]
+            swa_indices_chunk = prefill_swa_indices[query_start:query_end]
             swa_lens_chunk = swa_metadata.prefill_swa_lens[query_start:query_end]
             if extra_kv_paged is not None and extra_sparse_indices_chunk is None:
                 raise RuntimeError(
@@ -925,4 +1016,5 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 swa_topk_lens=swa_lens_chunk,
                 extra_sparse_indices=extra_sparse_indices_chunk,
                 extra_sparse_topk_lens=extra_sparse_lengths_chunk,
+                **format_kwargs,
             )
