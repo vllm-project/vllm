@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -54,7 +54,7 @@ def _fusion_pass_under_test(
     custom_ops: list[str],
     monkeypatch: pytest.MonkeyPatch,
     presh_ws_tuned: bool = False,
-) -> Iterator[tuple["RocmAiterActMulMxfp4GemmFusionPass", TestBackend]]:
+) -> Generator[tuple["RocmAiterActMulMxfp4GemmFusionPass", TestBackend]]:
     """Yield the act fusion pass and a TestBackend that runs the given custom ops.
 
     `presh_ws_tuned` pins the tuned preshuffled lookup the pass sees.
@@ -365,7 +365,7 @@ def test_act_mul_pass_does_not_rewrite_a_hadamard_rotated_gemm(
 def _act_mul_pass_built_with(
     custom_ops: list[str],
     monkeypatch: pytest.MonkeyPatch,
-) -> Iterator["RocmAiterActMulMxfp4GemmFusionPass"]:
+) -> Generator["RocmAiterActMulMxfp4GemmFusionPass"]:
     """Yield the act fusion pass built with the given custom ops.
 
     Leaves the torch default device and dtype alone, and builds no TestBackend.
