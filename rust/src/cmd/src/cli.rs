@@ -234,10 +234,11 @@ pub struct RenderArgs {
     exclude_tools_when_tool_choice_none: bool,
     #[arg(
         long,
+        value_enum,
         default_value_t,
         help = "`reasoning_effort` for Anthropic requests with `thinking` disabled or between_tools"
     )]
-    anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
+    anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffortArg,
     /// How message content is exposed to the chat template.
     #[arg(long, default_value_t)]
     chat_template_content_format: ChatTemplateContentFormatOption,
@@ -320,7 +321,7 @@ impl RenderArgs {
             reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
-            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort,
+            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort.into(),
             chat_template_content_format: self.chat_template_content_format,
             max_model_len: self.max_model_len,
             max_logprobs: self.max_logprobs,
@@ -569,11 +570,12 @@ pub struct SharedRuntimeArgs {
 
     #[arg(
         long,
+        value_enum,
         default_value_t,
         help = "`reasoning_effort` for Anthropic requests with `thinking` disabled or between_tools"
     )]
     #[serde(default)]
-    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffortArg,
 
     /// The maximum number of input items allowed per prompt for each
     /// modality, as a JSON object (e.g. `{"image": 16, "video": 2}`).
@@ -1224,7 +1226,7 @@ impl SharedRuntimeArgs {
             reasoning_effort_map: self.reasoning_effort_map.clone().unwrap_or_default(),
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
-            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort,
+            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort.into(),
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
@@ -1383,6 +1385,34 @@ pub enum FingerprintModeArg {
     Hash,
     Custom,
     None,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnthropicDisabledThinkingEffortArg {
+    #[default]
+    Auto,
+    None,
+    Low,
+    Medium,
+    High,
+    #[value(name = "xhigh")]
+    XHigh,
+    Max,
+}
+
+impl From<AnthropicDisabledThinkingEffortArg> for AnthropicDisabledThinkingEffort {
+    fn from(effort: AnthropicDisabledThinkingEffortArg) -> Self {
+        match effort {
+            AnthropicDisabledThinkingEffortArg::Auto => Self::Auto,
+            AnthropicDisabledThinkingEffortArg::None => Self::None,
+            AnthropicDisabledThinkingEffortArg::Low => Self::Low,
+            AnthropicDisabledThinkingEffortArg::Medium => Self::Medium,
+            AnthropicDisabledThinkingEffortArg::High => Self::High,
+            AnthropicDisabledThinkingEffortArg::XHigh => Self::XHigh,
+            AnthropicDisabledThinkingEffortArg::Max => Self::Max,
+        }
+    }
 }
 
 fn default_enable_log_deltas() -> bool {

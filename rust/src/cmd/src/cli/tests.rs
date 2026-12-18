@@ -19,8 +19,9 @@ use vllm_text::backend::hf::{HfToken, ModelSource};
 use vllm_tracing::{LogFormatter, LogLevel};
 
 use super::{
-    ArgsJsonError, BenchCommand, Cli, Command, DtypeArg, FrontendConfig, LogStatsInterval,
-    ServeArgs, SharedRuntimeArgs, parse_int_flag, parse_runtime_args_json,
+    AnthropicDisabledThinkingEffortArg, ArgsJsonError, BenchCommand, Cli, Command, DtypeArg,
+    FrontendConfig, LogStatsInterval, ServeArgs, SharedRuntimeArgs, parse_int_flag,
+    parse_runtime_args_json,
 };
 
 use super::MmProcessorCacheType;
@@ -3208,7 +3209,7 @@ fn anthropic_disabled_thinking_effort_parses_python_values() {
     };
     assert_eq!(
         args.runtime.anthropic_disabled_thinking_effort,
-        AnthropicDisabledThinkingEffort::XHigh
+        AnthropicDisabledThinkingEffortArg::XHigh
     );
 
     let cli = Cli::try_parse_from([
@@ -3229,7 +3230,7 @@ fn anthropic_disabled_thinking_effort_parses_python_values() {
     };
     assert_eq!(
         args.read_args_json().unwrap().anthropic_disabled_thinking_effort,
-        AnthropicDisabledThinkingEffort::XHigh
+        AnthropicDisabledThinkingEffortArg::XHigh
     );
 
     let cli = Cli::try_parse_from([
