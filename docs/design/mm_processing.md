@@ -114,6 +114,9 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `llava-next`               | `LlavaNextForConditionalGeneration`           | `llava-hf/llava-v1.6-mistral-7b-hf`, etc.             |
 | `llava-next-video`         | `LlavaNextVideoForConditionalGeneration`      | `llava-hf/LLaVA-NeXT-Video-7B-hf`, etc.               |
 | `llava-onevision`          | `LlavaOnevisionForConditionalGeneration`      | `llava-hf/llava-onevision-qwen2-0.5b-ov-hf`, etc.     |
+| `minicpm-ocr`              | `MiniCPMOcrForConditionalGeneration`          | `openbmb/MiniCPM-OCR-1.0`                             |
+| `minicpm-v-4.6`            | `MiniCPMV4_6ForConditionalGeneration`         | `openbmb/MiniCPM-V-4_6`                               |
+| `minicpm-v-4.7`            | `MiniCPMV4_7ForConditionalGeneration`         | `openbmb/MiniCPM-V-4.7-1B`                            |
 | `mistral3`                 | `Mistral3ForConditionalGeneration`            | `mistralai/Mistral-Small-3.2-24B-Instruct-2506`, etc. |
 | `nano-nemotron-vl`         | `NemotronH_Nano_VL_V2`                        | `nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16`          |
 | `nano-nemotron-omni`       | `NemotronH_Nano_Omni_Reasoning_V3`            | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4` |
