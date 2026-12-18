@@ -24,7 +24,8 @@ use vllm_chat::AllowedToolsMode;
 
 /// Responses API `input` field: either a plain string (single user message)
 /// or a list of input/output items.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
 pub enum ResponsesInput {
     /// Simple text input; rendered as one user message.
     Text(String),
@@ -294,7 +295,8 @@ pub enum ResponseToolChoiceObject {
 /// are accepted for Codex/Python compatibility, without generating encrypted
 /// state, summaries, or applying a verbosity policy. Other `include` values
 /// that this frontend cannot produce are rejected.
-#[derive(Debug, Clone, Deserialize)]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ResponsesRequest {
     /// Fields echoed back unchanged; see [`ResponseEchoFields`].
     #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
@@ -427,7 +429,7 @@ pub struct ResponsesRequest {
 /// Other item types (`custom_tool_call`, `mcp_call`, ...) fail
 /// deserialization; `item_reference` is kept to report that it requires the
 /// response store.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", remote = "Self")]
 pub enum ResponseInputItem {
     /// Chat-style message item (`EasyInputMessageParam` or
@@ -444,6 +446,12 @@ pub enum ResponseInputItem {
     /// see `tools.rs`.
     AdditionalTools(ResponseInputAdditionalTools),
     ItemReference {},
+}
+
+impl Serialize for ResponseInputItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for ResponseInputItem {
@@ -566,7 +574,7 @@ pub struct ResponseInputFunctionCallOutput {
 
 /// One `tool_search_call` input item (a tool search call in history).
 /// `execution` is not read, so a server-run search replays like a client one.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ResponseInputToolSearchCall {
     pub arguments: Value,
     #[serde(default)]
@@ -578,7 +586,7 @@ pub struct ResponseInputToolSearchCall {
 /// One `tool_search_output` input item (the tools a search loaded, in
 /// history). Its tools are deserialized like the top-level `tools`;
 /// `execution` is not read.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ResponseInputToolSearchOutput {
     pub tools: Vec<ResponsesTool>,
     #[serde(default)]
@@ -589,7 +597,7 @@ pub struct ResponseInputToolSearchOutput {
 
 /// One `additional_tools` input item. Its tools are deserialized like the
 /// top-level `tools`; its `role` (always `developer`) is not read.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ResponseInputAdditionalTools {
     pub tools: Vec<ResponsesTool>,
 }
@@ -892,6 +900,7 @@ mod tests {
             "input": "hello",
         }))
         .unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap()["input"], "hello");
         assert!(matches!(request.input, ResponsesInput::Text(text) if text == "hello"));
         assert!(request.include_reasoning);
         assert_eq!(request.watermarking, None);
@@ -927,6 +936,12 @@ mod tests {
             ],
         }))
         .unwrap();
+        let logged = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            logged["input"][0],
+            json!({"type": "message", "role": "user", "content": "hi"})
+        );
+        assert_eq!(logged["input"][2]["output"], "42");
         let ResponsesInput::Items(items) = request.input else {
             panic!("expected item list");
         };
@@ -1015,6 +1030,12 @@ mod tests {
             ],
         }))
         .unwrap();
+
+        let logged = serde_json::to_value(&request).unwrap();
+        assert_eq!(logged["input"][0]["type"], "tool_search_call");
+        assert_eq!(logged["input"][0]["arguments"]["query"], "github");
+        assert_eq!(logged["input"][1]["type"], "tool_search_output");
+        assert_eq!(logged["input"][1]["tools"], json!([]));
 
         let ResponsesInput::Items(items) = request.input else {
             panic!("expected item list");
