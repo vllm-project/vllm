@@ -1709,7 +1709,7 @@ class MiniCPMV4_6ForConditionalGeneration(
         attention_mask = None
         if self.vpm.prefer_varlen_attention:
             varlen = self.vpm.get_varlen_metadata(patch_attn_mask)
-        elif torch.any(~patch_attn_mask):
+        elif (num_patches < max_patches).any():
             mask_dtype = hidden_states.dtype
             min_val = torch.finfo(mask_dtype).min
             attention_mask = (~patch_attn_mask).to(dtype=mask_dtype) * min_val
