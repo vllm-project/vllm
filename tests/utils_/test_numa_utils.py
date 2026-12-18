@@ -668,6 +668,8 @@ def test_direct_launch_leaves_automatic_binding_to_manager(monkeypatch, tmp_path
     config = VllmConfig(
         parallel_config=ParallelConfig(distributed_executor_backend="uni")
     )
+    # Platforms such as XPU raise the default timeout, disabling direct launch.
+    config.shutdown_timeout = 0
     GPT2Config(
         n_layer=1,
         n_head=1,
