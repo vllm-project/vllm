@@ -5,8 +5,6 @@ use thiserror::Error;
 use thiserror_ext::{Construct, Macro};
 pub use vllm_text::ErrorKind;
 
-use crate::RendererSelection;
-
 pub(crate) type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug, Error, Construct, Macro)]
@@ -58,7 +56,15 @@ pub enum Error {
     #[error(
         "--chat-template is not supported by the `{renderer}` renderer; use --tokenizer-mode hf to render a Jinja chat template"
     )]
-    UnsupportedChatTemplateOption { renderer: RendererSelection },
+    UnsupportedChatTemplateOption { renderer: String },
+    #[error(
+        "unknown renderer `{name}` (expected one of: {})",
+        .available_names.join(", ")
+    )]
+    RendererUnavailableByName {
+        name: String,
+        available_names: Vec<String>,
+    },
     #[error("multimodal input is not supported by this chat renderer")]
     UnsupportedMultimodalRenderer,
     #[error("unsupported multimodal content: {0}")]
@@ -75,6 +81,8 @@ pub enum Error {
     RustFrontendUnsupportedModality { modality: &'static str },
     #[error("At most {limit} {modality}(s) may be provided in one prompt.")]
     MmLimitExceeded { modality: String, limit: usize },
+    #[error("{message}")]
+    MmUuidReference { message: String },
     #[error("invalid inline multimodal features: {message}")]
     InvalidPreprocessedMultimodal { message: String },
     /// The prompt has no placeholder left for some media items: the request's
@@ -88,6 +96,10 @@ pub enum Error {
         remaining: usize,
         modality: llm_multimodal::Modality,
     },
+    #[error(
+        "`{modality}` features without encoder inputs require an engine that consumes encoder outputs from an EC or KV transfer"
+    )]
+    MissingEncoderInput { modality: String },
     #[error(
         "failed to prepare media after the last preprocessed feature range, ending at offset {offset}"
     )]
@@ -161,18 +173,6 @@ pub enum Error {
         #[source]
         error: BoxedError,
     },
-    #[error(
-        "gpt_oss uses native Harmony output parsing; generic {kind} parser override `{selection}` is not supported"
-    )]
-    HarmonyParserOverrideUnsupported {
-        kind: &'static str,
-        selection: String,
-    },
-    #[error("harmony output parsing failed")]
-    HarmonyOutputParsing {
-        #[source]
-        error: BoxedError,
-    },
     #[error("chat request stream `{request_id}` closed before terminal output")]
     StreamClosedBeforeTerminalOutput { request_id: String },
     #[error("tool call stream state is inconsistent: {message}")]
@@ -192,6 +192,12 @@ pub enum Error {
         #[source]
         error: BoxedError,
     },
+    #[error(
+        "Tool calling that constrains output is not supported with beam search: \
+         `tool_choice` `required` or a named function, strict tools or \
+         `--tool-strict-level`, or a tool parser that always constrains output."
+    )]
+    OutputGrammarWithBeamSearch { param: Option<&'static str> },
     #[error(transparent)]
     Text(#[from] vllm_text::Error),
     #[error(transparent)]
@@ -202,8 +208,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     /// Classify this error as a client request-validation failure (with its
-    /// canonical OpenAI `param`, if any), a request that cannot be taken now,
-    /// or an internal server failure.
+    /// canonical OpenAI `param`, if any), media the request names that cannot
+    /// be used, a request that cannot be taken now, or an internal server
+    /// failure.
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Text(error) => error.kind(),
@@ -217,6 +224,9 @@ impl Error {
                 ErrorKind::invalid_param("continue_final_message")
             }
             Self::InvalidReasoningEffort(_) => ErrorKind::invalid_param("reasoning_effort"),
+            Self::OutputGrammarWithBeamSearch { param } => {
+                ErrorKind::InvalidRequest { param: *param }
+            }
             Self::DuplicateToolName { .. } | Self::AllToolsDeferred => {
                 ErrorKind::invalid_param("tools")
             }
@@ -239,8 +249,10 @@ impl Error {
             | Self::UnsupportedModality { .. }
             | Self::RustFrontendUnsupportedModality { .. }
             | Self::MmLimitExceeded { .. }
+            | Self::MmUuidReference { .. }
             | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
+            | Self::MissingEncoderInput { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Unavailable) => {
                 ErrorKind::invalid_request()
             }
@@ -256,6 +268,7 @@ impl Error {
             Self::MissingChatTemplate
             | Self::ChatTemplate(_)
             | Self::UnsupportedChatTemplateOption { .. }
+            | Self::RendererUnavailableByName { .. }
             | Self::MultimodalModelUnsupported { .. }
             | Self::Multimodal(_)
             | Self::IncompatibleParserSelections { .. }
@@ -263,8 +276,6 @@ impl Error {
             | Self::ParserInitialization { .. }
             | Self::UnusableAutoParser { .. }
             | Self::OutputParserInitialization { .. }
-            | Self::HarmonyParserOverrideUnsupported { .. }
-            | Self::HarmonyOutputParsing { .. }
             | Self::StreamClosedBeforeTerminalOutput { .. }
             | Self::ToolCallStreamInvariant { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Backend { .. }) => {
@@ -281,17 +292,24 @@ impl From<llm_multimodal::MediaConnectorError> for Error {
 }
 
 /// Classify a media tracker error: media the request got wrong and a content
-/// part it may not send are the request's. A media host that timed out or
-/// failed, and a decoder that failed on this side, stay server errors, as in
-/// Python; so do a failed tracker task and a broken tracker invariant.
+/// part it may not send are the request's. A media URL that could not be
+/// fetched (malformed, a host that cannot be resolved or reached, that
+/// answered an error status or ran out of the fetch budget, or a download
+/// over the size cap) is unprocessable, as in Python. A decoder that failed
+/// on this side stays a server error; so do a failed tracker task and a
+/// broken tracker invariant.
 fn media_error_kind(error: &llm_multimodal::MultiModalError) -> ErrorKind {
-    use llm_multimodal::MultiModalError;
+    use llm_multimodal::{MediaConnectorError, MediaErrorCode, MediaFault, MultiModalError};
     match error {
-        MultiModalError::Media(error) => match error.fault() {
-            llm_multimodal::MediaFault::Client => ErrorKind::invalid_request(),
-            llm_multimodal::MediaFault::Transient | llm_multimodal::MediaFault::Internal => {
-                ErrorKind::Internal
-            }
+        MultiModalError::Media(error) => match (error.fault(), error) {
+            (MediaFault::Internal, _) => ErrorKind::Internal,
+            (
+                _,
+                MediaConnectorError::InvalidUrl(_) | MediaConnectorError::PayloadTooLarge { .. },
+            ) => ErrorKind::Unprocessable,
+            _ if error.code() == MediaErrorCode::FetchFailed => ErrorKind::Unprocessable,
+            (MediaFault::Client, _) => ErrorKind::invalid_request(),
+            (MediaFault::Transient, _) => ErrorKind::Internal,
         },
         MultiModalError::UnsupportedContent(_) => ErrorKind::invalid_request(),
         MultiModalError::Join(_) | MultiModalError::Validation(_) => ErrorKind::Internal,

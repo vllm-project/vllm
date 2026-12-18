@@ -19,6 +19,7 @@ class _BlockStorage(Protocol):
 
 
 class _ECPrimaryRegion(Protocol):
+    num_blocks: int
     block_size_bytes: int
     blocks: _BlockStorage
 
@@ -33,6 +34,10 @@ class ECCPUPrimaryAdapter:
     @property
     def block_size_bytes(self) -> int:
         return self._region.block_size_bytes
+
+    @property
+    def num_blocks(self) -> int:
+        return self._region.num_blocks
 
     def get(self, key: str) -> CacheEntry | None:
         return self._cache.get(key)

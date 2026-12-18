@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""How Nemotron Shortcut picks its experts implementation (no GPU needed).
+"""How Nemotron Shortcut picks its experts and communication backends.
 
 Every path must end in an experts class that applies the clamp: a generic
 ReLU² backend would run and silently drop it.
@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
@@ -21,7 +22,46 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.models.nemotron_shortcut.nvidia.moe import experts as moe_experts
 from vllm.models.nemotron_shortcut.nvidia.moe import flashinfer as moe_flashinfer
+from vllm.models.nemotron_shortcut.nvidia.moe.clamped_experts import (
+    NemotronShortcutFusedTritonExperts,
+)
 from vllm.models.nemotron_shortcut.nvidia.moe.config import NemotronShortcutMoEConfig
+
+from ..utils import make_config, save_checkpoint_config
+
+
+@pytest.mark.parametrize("quantization", [None, "modelopt_fp4"])
+@pytest.mark.parametrize(
+    "backend", ["auto", "flashinfer_nvlink_one_sided", "deepep_high_throughput"]
+)
+def test_model_communication_restriction(tmp_path, quantization, backend):
+    """BF16 and NVFP4 default to AG/RS without rewriting explicit choices."""
+    save_checkpoint_config(tmp_path, make_config(), image_token_id=127)
+    overrides = {}
+    if quantization is not None:
+        overrides["quantization_config"] = {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "exclude_modules": [],
+            "group_size": 16,
+        }
+    config = VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path),
+            trust_remote_code=True,
+            dtype="bfloat16",
+            hf_overrides=overrides,
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend=backend,
+            distributed_executor_backend="mp",
+        ),
+    )
+    assert config.model_config.quantization == quantization
+    expected = "allgather_reducescatter" if backend == "auto" else backend
+    assert config.parallel_config.all2all_backend == expected
 
 
 def _moe_config(**overrides) -> NemotronShortcutMoEConfig:
@@ -129,6 +169,29 @@ def test_unquantized_experts_prefer_flashinfer(monkeypatch, flashinfer):
     )
     assert method.moe_kernel is not None
     assert type(method.moe_kernel.fused_experts) is expected
+
+
+def test_lora_unquantized_experts_use_fused_triton(monkeypatch):
+    """MoE LoRA runs on vLLM's fused Triton experts, even where FlashInfer is
+    supported."""
+    _supported(monkeypatch, moe_flashinfer.NemotronShortcutFlashInferExperts)
+    config = _moe_config(moe_backend="auto", is_lora_enabled=True)
+    method = moe_experts.NemotronShortcutMoEMethod(config)
+    assert method.moe_kernel is not None
+    assert type(method.moe_kernel.fused_experts) is NemotronShortcutFusedTritonExperts
+
+
+@pytest.mark.parametrize("clamp", [None, 4.0])
+def test_fused_triton_experts_apply_the_clamp(clamp):
+    experts = NemotronShortcutFusedTritonExperts(
+        _moe_config(activation_clamp_value=clamp), FusedMoEQuantConfig.make()
+    )
+    x = torch.randn(64, 32, dtype=torch.bfloat16) * 8
+    out = torch.empty_like(x)
+    experts.activation(MoEActivation.RELU2_NO_MUL, out, x)
+    expected = x.float() if clamp is None else clamp * torch.tanh(x.float() / clamp)
+    expected = torch.relu(expected.to(x.dtype).float()).square().to(x.dtype)
+    torch.testing.assert_close(out, expected)
 
 
 @pytest.mark.parametrize(
