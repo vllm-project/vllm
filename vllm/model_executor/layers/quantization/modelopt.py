@@ -2181,8 +2181,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         # if present, via Marlin (TritonExperts gates its FP8 schemes behind
         # supports_fp8(), cc>=89). None of these paths require native FP8 tensor
         # cores, so SM75 is sufficient. Validated end-to-end on a Tesla T4
-        # (SM75) and A100 (SM80). Pairs with the FlashInfer attention SM80
-        # lower bound so SM75 auto-selects a supported attention backend.
+        # (SM75) and A100 (SM80).
         return 75
 
     @classmethod

@@ -648,6 +648,7 @@ def test_flashinfer_rejects_bf16_on_sm75():
     from vllm.v1.attention.backends import flashinfer as flashinfer_backend
 
     backend = flashinfer_backend.FlashInferBackend
+    assert backend.supports_compute_capability(DeviceCapability(7, 5))
     kwargs = dict(
         head_size=128,
         dtype=torch.float16,
@@ -660,7 +661,9 @@ def test_flashinfer_rejects_bf16_on_sm75():
         device_capability=DeviceCapability(7, 5),
     )
     assert backend.supports_combination(**kwargs) is None
-    assert backend.supports_combination(**{**kwargs, "dtype": torch.bfloat16})
+    assert (
+        backend.supports_combination(**{**kwargs, "dtype": torch.bfloat16}) is not None
+    )
     assert (
         backend.supports_combination(
             **{
