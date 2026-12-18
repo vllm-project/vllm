@@ -21,19 +21,19 @@ MM_PROCESSOR_KWARGS = {
 
 
 @pytest.mark.parametrize(
-    "model_info,mm_device_do_normalize",
-    [(COSMOS3_EDGE, True), (COSMOS3_EDGE, False), (ALPAMAYO2_EDGE, False)],
+    "model_info,compare_normalization",
+    [(COSMOS3_EDGE, True), (ALPAMAYO2_EDGE, False)],
 )
 def test_ppl(
     hf_runner,
     vllm_runner,
     model_info: GenerateModelInfo,
-    mm_device_do_normalize: bool,
+    compare_normalization: bool,
 ):
     vqa_ppl_test(
         hf_runner,
         vllm_runner,
         model_info,
         mm_processor_kwargs=MM_PROCESSOR_KWARGS,
-        vllm_extra_kwargs={"mm_device_do_normalize": mm_device_do_normalize},
+        compare_normalization=compare_normalization,
     )

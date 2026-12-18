@@ -28,20 +28,17 @@ MODELS = [
 
 
 @pytest.mark.parametrize("model_info,mm_processor_kwargs,answer_as_string", MODELS)
-@pytest.mark.parametrize("mm_device_do_normalize", [True, False])
 def test_ppl(
     hf_runner,
     vllm_runner,
     model_info: GenerateModelInfo,
     mm_processor_kwargs: dict | None,
     answer_as_string: bool,
-    mm_device_do_normalize: bool,
 ):
     vqa_ppl_test(
         hf_runner,
         vllm_runner,
         model_info,
         mm_processor_kwargs=mm_processor_kwargs,
-        vllm_extra_kwargs={"mm_device_do_normalize": mm_device_do_normalize},
         answer_as_string=answer_as_string,
     )

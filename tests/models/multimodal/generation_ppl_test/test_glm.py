@@ -31,18 +31,15 @@ def _pixel_size(factor: int):
 
 
 @pytest.mark.parametrize("model_info,factor", MODELS)
-@pytest.mark.parametrize("mm_device_do_normalize", [True, False])
 def test_ppl(
     hf_runner,
     vllm_runner,
     model_info: GenerateModelInfo,
     factor: int,
-    mm_device_do_normalize: bool,
 ):
     vqa_ppl_test(
         hf_runner,
         vllm_runner,
         model_info,
-        vllm_extra_kwargs={"mm_device_do_normalize": mm_device_do_normalize},
         mm_processor_kwargs=_pixel_size(factor),
     )

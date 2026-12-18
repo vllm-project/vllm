@@ -27,6 +27,7 @@ def vqa_ppl_test(
     tol=PPL_TOL,
     answer_as_string=False,
     chat_template: str | None = None,
+    compare_normalization: bool = True,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -88,62 +89,60 @@ def vqa_ppl_test(
         )
         prompts.append(prompt)
 
-    with vllm_runner(
-        model_info.name,
-        revision=model_info.revision,
-        gpu_memory_utilization=0.7,
-        max_num_seqs=1,
-        max_model_len=model_info.max_model_len or 4096,
-        mm_processor_kwargs=mm_processor_kwargs,
-        **vllm_extra_kwargs,
-    ) as vllm_model:
-        # Use max_num_seqs=1 to avoid OOM,
-        # and avoid batch different requests together.
+    def run_vllm(on_device: bool):
+        with vllm_runner(
+            model_info.name,
+            revision=model_info.revision,
+            gpu_memory_utilization=0.7,
+            max_num_seqs=1,
+            max_model_len=model_info.max_model_len or 4096,
+            mm_processor_kwargs=mm_processor_kwargs,
+            mm_device_do_normalize=on_device,
+            **vllm_extra_kwargs,
+        ) as vllm_model:
+            # Use max_num_seqs=1 to avoid OOM,
+            # and avoid batch different requests together.
 
-        model_config = vllm_model.llm.llm_engine.model_config
-        mm_device_do_normalize = model_config.multimodal_config.mm_device_do_normalize
-        requested = vllm_extra_kwargs.get("mm_device_do_normalize")
-        assert requested is None or mm_device_do_normalize == requested
+            model_config = vllm_model.llm.llm_engine.model_config
+            assert model_config.multimodal_config.mm_device_do_normalize == on_device
 
-        # Confirm whether vllm is using the correct architecture
-        if model_info.architecture:
-            assert model_info.architecture in model_config.architectures
+            # Confirm whether vllm is using the correct architecture
+            if model_info.architecture:
+                assert model_info.architecture in model_config.architectures
 
-        nll_sum = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        n_tokens = 0
+            outputs = vllm_model.generate_greedy_logprobs(
+                prompts=prompts,
+                images=images,
+                max_tokens=1,
+                num_logprobs=None,
+                num_prompt_logprobs=0,
+                use_tqdm=False,
+            )
 
-        outputs = vllm_model.generate_greedy_logprobs(
-            prompts=prompts,
-            images=images,
-            max_tokens=1,
-            num_logprobs=None,
-            num_prompt_logprobs=0,
-            use_tqdm=False,
+            assert len(outputs) == len(prompts)
+            ppl, sample_ppls, prompt_ids = _score_prompts(outputs, ignore_token_ids)
+            print("mm_device_do_normalize:", on_device)
+            print(
+                "VLLM:",
+                f"dtype:{model_config.dtype}",
+                f"head_dtype:{model_config.head_dtype}",
+                ppl,
+            )
+            return ppl, sample_ppls, prompt_ids
+
+    print("Model:", model_info.name)
+    host_ppl, host_samples, host_ids = run_vllm(False)
+    vllm_ppls = {False: host_ppl}
+    if compare_normalization:
+        device_ppl, device_samples, device_ids = run_vllm(True)
+        assert device_ids == host_ids
+        mean_abs_relative_error = (device_samples / host_samples - 1).abs().mean()
+        print("Mean absolute PPL change (%):", float(mean_abs_relative_error) * 100)
+        assert mean_abs_relative_error < PPL_TOL, (
+            model_info.name,
+            mean_abs_relative_error,
         )
-
-        for output in outputs:
-            output = cast(TokensTextLogprobsPromptLogprobs, output)
-            token_datas = cast(list[dict[int, Logprob] | None], output[3])
-
-            assert token_datas[0] is None
-            token_log_probs = []
-            for token_data in token_datas[1:]:
-                assert token_data is not None
-                assert len(token_data) == 1
-                token_id, token_log_prob = next(iter(token_data.items()))
-
-                if token_id in ignore_token_ids:
-                    continue
-                token_log_probs.append(token_log_prob.logprob)
-
-            neg_log_likelihood = -torch.tensor(
-                token_log_probs, dtype=torch.float32, device="cpu"
-            ).sum()
-            nll_sum += neg_log_likelihood
-            n_tokens += len(token_log_probs)
-        vllm_ppl = float(torch.exp(nll_sum / n_tokens))
-        vllm_dtype = model_config.dtype
-        head_dtype = model_config.head_dtype
+        vllm_ppls[True] = device_ppl
 
     # Accelerate the PPL test by setting the Transformers PPL score to a
     # constant, if provided in model_info.
@@ -188,15 +187,46 @@ def vqa_ppl_test(
         hf_ppl = model_info.hf_ppl
         hf_dtype = "Constant"
 
-    differ = (vllm_ppl - hf_ppl) / hf_ppl
-    print("Model:", model_info.name)
-    print("mm_device_do_normalize:", mm_device_do_normalize)
-    print("VLLM:", f"dtype:{vllm_dtype}", f"head_dtype:{head_dtype}", vllm_ppl)
     print("Transformers:", hf_dtype, hf_ppl)
-    print("Difference (%):", differ * 100)
+    for on_device, vllm_ppl in vllm_ppls.items():
+        differ = (vllm_ppl - hf_ppl) / hf_ppl
+        print("mm_device_do_normalize:", on_device, "Difference (%):", differ * 100)
+        assert abs(differ) < tol
 
-    assert abs(differ) < tol
-    return vllm_ppl
+
+def _score_prompts(outputs, ignore_token_ids: list[int]):
+    nll_sum = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+    n_tokens = 0
+    sample_ppls = []
+    prompt_ids = []
+
+    for output in outputs:
+        output = cast(TokensTextLogprobsPromptLogprobs, output)
+        token_datas = cast(list[dict[int, Logprob] | None], output[3])
+
+        assert token_datas[0] is None
+        token_ids = []
+        token_log_probs = []
+        for token_data in token_datas[1:]:
+            assert token_data is not None
+            assert len(token_data) == 1
+            token_id, token_log_prob = next(iter(token_data.items()))
+
+            token_ids.append(token_id)
+            if token_id in ignore_token_ids:
+                continue
+            token_log_probs.append(token_log_prob.logprob)
+
+        prompt_ids.append(token_ids)
+        assert token_log_probs
+        neg_log_likelihood = -torch.tensor(
+            token_log_probs, dtype=torch.float32, device="cpu"
+        ).sum()
+        sample_ppls.append(torch.exp(neg_log_likelihood / len(token_log_probs)))
+        nll_sum += neg_log_likelihood
+        n_tokens += len(token_log_probs)
+    vllm_ppl = float(torch.exp(nll_sum / n_tokens))
+    return vllm_ppl, torch.stack(sample_ppls), prompt_ids
 
 
 def _ensure_rgb(image):
