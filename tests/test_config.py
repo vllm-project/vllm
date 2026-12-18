@@ -2281,26 +2281,32 @@ def test_deprecated_dcp_q_replicate(monkeypatch):
     assert q_tp(tensor_parallel_group_sizes={"q_proj": 4}) == 4
 
 
-@pytest.mark.parametrize(
-    "groups, expected",
-    [
-        ({}, {}),
-        ({"attention": 2}, {"attention": 2}),
-        ({"q_proj": 4}, {"attention": 4, "q_proj": 4}),
-    ],
-)
-def test_sparse_mla_parallel_groups_are_opt_in(groups, expected):
-    config = VllmConfig(
-        model_config=ModelConfig(hf_overrides={"index_topk": 2048}),
-        parallel_config=_group_config(pcp=groups),
+@pytest.mark.parametrize("arch", ["Gemma2", "DeepseekV4", "DeepseekV41"])
+def test_unsupported_parallel_groups(tmp_path, arch):
+    from transformers import DeepseekV4Config, Gemma2Config
+
+    gemma = arch == "Gemma2"
+    config_cls = Gemma2Config if gemma else DeepseekV4Config
+    config_cls(architectures=[f"{arch}ForCausalLM"]).save_pretrained(tmp_path)
+    model = ModelConfig(
+        model=str(tmp_path), skip_tokenizer_init=True, max_model_len=128
     )
-    assert config.parallel_config.prefill_context_parallel_group_sizes == expected
+    parallel = (
+        _group_config(tp={"q_proj": 2}, model_dcp=2)
+        if gemma
+        else _group_config(dcp={"indexer": 4})
+    )
+    with pytest.raises(ValueError, match="tp.q_proj" if gemma else "dcp.indexer"):
+        VllmConfig(model_config=model, parallel_config=parallel)
 
 
 @pytest.mark.parametrize(
     "enabled, mode, groups, expected",
     [
-        (None, None, {}, {}),
+        (None, None, {}, {"attention": 4}),
+        (None, None, {"attention": 1}, {"attention": 1}),
+        (None, None, {"attention": 2}, {"attention": 2}),
+        (None, None, {"q_proj": 4}, {"attention": 4, "q_proj": 4}),
         (True, None, {}, {"attention": 4}),
         (None, "fuse_sp", {}, {"attention": 4, "q_proj": 4}),
         (False, "fuse_sp", {}, {}),
@@ -2332,7 +2338,6 @@ def test_deprecated_shard_q_settings(enabled, mode, groups, expected):
 
 
 def test_parallel_group_sizes_override_model_wide_sizes():
-    # The ranks sharing the KV cache hold the same heads.
     config = _group_config(model_dcp=4)
     assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 4
     assert config.for_group(ParallelGroup.ATTENTION).tensor_parallel_size == 1
@@ -2342,7 +2347,6 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     attention = config.for_group(ParallelGroup.ATTENTION)
     assert attention.tensor_parallel_size == 2
     assert attention.decode_context_parallel_size == 2
-    # A group without a size of its own uses its parent's.
     assert config.for_group(ParallelGroup.INDEXER).tensor_parallel_size == 2
     assert config.tensor_parallel_size == 4
 
@@ -2351,7 +2355,6 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     assert config.for_group(None).decode_context_parallel_size == 1
     assert config.max_dcp_size == 4
 
-    # Only attention layers use DCP, so `-dcp.attention` is `-dcp`.
     config = _group_config(dcp={"attention": 4, "indexer": 1})
     assert config.decode_context_parallel_size == 4
     assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 1
@@ -2362,15 +2365,12 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     attention = config.for_group(ParallelGroup.ATTENTION)
     assert attention.tensor_parallel_size == 1
     assert attention.prefill_context_parallel_size == 4
-    # The indexer follows the attention's split of the tokens itself.
     assert config.for_group(ParallelGroup.INDEXER).prefill_context_parallel_size == 1
     assert config.prefill_context_parallel_size == 1
     assert config.world_size == 4
 
 
 def test_parallel_group_paths():
-    """A group's path names its parent, and its last component names it on
-    the CLI."""
     for group in ParallelGroup:
         parent, _, name = group.rpartition(".")
         assert group.parent == (ParallelGroup(parent) if parent else None)

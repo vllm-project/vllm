@@ -555,7 +555,6 @@ def test_layer_takes_mha_for_mha_routes(route, uses_mha):
         (2048, {"hisparse": True}, _MQA),
         # Prefill rows attending as their own batch (PCP+DCP, attention PCP).
         (2048, {"rows": True}, _MQA),
-        # ROCm gathers the sharded context inside forward_mqa.
         (2048, {"pcp": True, "dcp": 2}, _MQA),
         (2048, {"pcp": True}, _DENSE),
         (2048, {"dcp": 2}, _DENSE),
@@ -2128,6 +2127,7 @@ def test_flashmla_forward_bf16_kv_slices_req_id_to_mqa_tokens():
         index_group=None,
         index_group_index=0,
         dcp_world_size=1,
+        pcp_dcp_kv_gather=False,
         need_to_return_lse_for_decode=False,
     )
 
@@ -5950,6 +5950,7 @@ def test_flashmla_fp8_metadata_excludes_zero_token_decode_padding(monkeypatch):
         device=torch.device(DEVICE_TYPE),
         dummy_block_table=torch.zeros(7, 1, device=DEVICE_TYPE),
         max_model_len_tensor=torch.zeros(7, device=DEVICE_TYPE),
+        pcp_dcp_kv_gather=False,
     )
     query_start_loc_cpu = torch.tensor([0, 110, 220, 330, 440, 550, 660, 660])
     common_metadata = SimpleNamespace(
@@ -6176,6 +6177,7 @@ def test_flashmla_fp8_paths_accept_decode_subset(monkeypatch, use_mixed_batch: b
         index_group=None,
         index_group_index=0,
         dcp_world_size=1,
+        pcp_dcp_kv_gather=False,
         need_to_return_lse_for_decode=False,
         _fp8_flash_mla_kernel=run_kernel,
         _convert_logical_to_physical_topk=(
@@ -6283,6 +6285,22 @@ def _build_sparse_dcp_vllm_config(
         )
     )
     return vllm_config
+
+
+def test_flashmla_pcp_dcp_rejects_nvfp4(monkeypatch):
+    cfg = _build_sparse_dcp_vllm_config(monkeypatch, 16, 2, cache_dtype="nvfp4_ds_mla")
+    cfg.parallel_config.prefill_context_parallel_size = 2
+    cfg.parallel_config.cp_kv_cache_interleave_size = 4
+    layer = cfg.compilation_config.static_forward_context["placeholder"]
+    layer.dcp_manager = MagicMock(spec=sparse_mla_module.MLADCPManager)
+    monkeypatch.setattr(
+        sparse_mla_module, "get_dcp_world_size_and_rank", lambda _: (2, 0)
+    )
+    spec = create_standard_kv_cache_spec(cfg)
+    with pytest.raises(NotImplementedError, match="requires fp8_ds_mla"):
+        FlashMLASparseMetadataBuilder(
+            spec, ["placeholder"], cfg, torch.device(DEVICE_TYPE)
+        )
 
 
 @pytest.mark.skipif(

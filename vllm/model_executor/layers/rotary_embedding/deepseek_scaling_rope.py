@@ -5,7 +5,6 @@ import math
 
 import torch
 
-from vllm import ir
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
 
@@ -121,6 +120,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbeddingBase):
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """PyTorch-native implementation equivalent to forward()."""
+        assert key is not None
         return self.forward_static(
             positions,
             query,
@@ -144,21 +144,16 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbeddingBase):
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """A static implementation of forward()."""
-        if offsets is not None:
-            positions = positions + offsets
-        if key is None:
-            query = ir.ops.rotary_embedding_query_only(
-                positions, query, head_size, cos_sin_cache, is_neox_style
-            )
-            return query, None
-
+        assert key is not None
         query_rot = query[..., :rotary_dim]
         key_rot = key[..., :rotary_dim]
         if rotary_dim < head_size:
             query_pass = query[..., rotary_dim:]
             key_pass = key[..., rotary_dim:]
 
-        cos_sin = cos_sin_cache[positions]
+        cos_sin = cos_sin_cache[
+            torch.add(positions, offsets) if offsets is not None else positions
+        ]
         cos, sin = cos_sin.chunk(2, dim=-1)
         if is_neox_style:
             cos = torch.cat((cos, cos), dim=-1).unsqueeze(-2)
@@ -212,7 +207,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbeddingBase):
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if self.use_flashinfer and key is not None:
+        if self.use_flashinfer:
             torch.ops.vllm.flashinfer_rotary_embedding(
                 torch.add(positions, offsets) if offsets is not None else positions,
                 query,
@@ -235,6 +230,7 @@ class DeepseekV4ScalingRotaryEmbedding(DeepseekScalingRotaryEmbedding):
     - Applies RoPE to the last rotary_dim
     - The forward method requires an inverse parameter to indicate
       whether to negate the sin
+    - Supports applying RoPE to query only (without key)
     - cos_sin_cache stored as fp32 for higher precision RoPE
     """
 

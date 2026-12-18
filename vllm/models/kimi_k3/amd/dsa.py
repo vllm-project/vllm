@@ -816,6 +816,7 @@ class KimiK3DSAAttention(nn.Module):
             cache_config,
             quant_config,
             prefix,
+            shardq_eligible=True,
         )
 
     def get_input_quant_key(self) -> None:

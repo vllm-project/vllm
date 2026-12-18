@@ -30,7 +30,7 @@ from tests.v1.core.utils import (
     new_kv_cache_group,
     new_kv_cache_spec,
 )
-from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, ParallelGroup, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
@@ -260,17 +260,23 @@ def test_get_kv_cache_layer_configs_tags_draft_layers(monkeypatch):
             get_attn_backend=lambda: backend,
             is_draft_layer=name == "draft",
             kv_sharing_target_layer_name=None,
-            parallel_group=None,
+            parallel_group=ParallelGroup.INDEXER if name == "indexer" else None,
         )
-        for name in ("target", "draft")
+        for name in ("target", "draft", "indexer")
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=ParallelConfig(),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            distributed_executor_backend="mp",
+            decode_context_parallel_group_sizes={"indexer": 2},
+        ),
     )
 
     layer_configs = attn_utils.get_kv_cache_layer_configs(config)
+    assert layer_configs["indexer"].spec.dcp_sharded
+    assert not layer_configs["target"].spec.dcp_sharded
     assert layer_configs["draft"].is_draft and not layer_configs["target"].is_draft
 
 

@@ -181,6 +181,7 @@ class Base(
     SupportsEagle3,
     EagleModelMixin,
 ):
+    supports_qkv_replication = True
     hf_to_vllm_mapper: WeightsMapper
     supports_aux_hidden_states_over_pp = True
     _tower_model_names: tuple[str, ...] = ()

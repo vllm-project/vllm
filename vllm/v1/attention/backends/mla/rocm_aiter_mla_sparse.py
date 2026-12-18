@@ -1495,13 +1495,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 )
             raise ValueError(reason)
 
-        # Attention PCP queries carry every rank's heads; only Triton takes any
-        # count.
-        self.use_shardq = (
-            self.use_shardq
-            and (kv_cache_dtype == "fp8_ds_mla" or self.use_aiter_sparse_mla)
-            # The ROCm kpool indexer scores every token.
-            and not getattr(indexer, "index_kpool", None)
+        # ShardQ queries carry every rank's heads; only Triton takes any count.
+        self.use_shardq = self.use_shardq and (
+            kv_cache_dtype == "fp8_ds_mla" or self.use_aiter_sparse_mla
         )
         # Below this tile, attention PCP's all-head query covers more heads per
         # KV read; at or above it, it only adds the exchange. Per-tensor fp8

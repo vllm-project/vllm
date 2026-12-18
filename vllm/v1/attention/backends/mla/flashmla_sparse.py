@@ -5,12 +5,13 @@ from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
 from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.distributed.parallel_state import get_pcp_group
+from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -36,7 +37,9 @@ from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
     flat_kv_row_view,
+    gathered_prefill_shards,
     neutralize_dcp_empty_rows_,
+    pcp_shard_rows,
     triton_convert_req_index_to_global_index,
     triton_filter_and_convert_dcp_index,
 )
@@ -482,6 +485,10 @@ class FlashMLASparseMetadataBuilder(
 
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
         self.fp8_use_mixed_batch = layer.impl.fp8_use_mixed_batch
+        pcp_dcp = self.use_pcp and self.dcp_world_size > 1
+        self.pcp_dcp_kv_gather = pcp_dcp and self.plan_context is None
+        if pcp_dcp and cache_config.cache_dtype != "fp8_ds_mla":
+            raise NotImplementedError("PCP+DCP sparse prefill requires fp8_ds_mla.")
         # The separate prefill batch skips the DCP merge. Attention PCP
         # keeps the mixed-batch kernel for its rank-local queries.
         self.pcp_mixed_batch = (
@@ -587,8 +594,26 @@ class FlashMLASparseMetadataBuilder(
             prefill_seq_lens_cpu = seq_lens_cpu[num_decodes:]
             # Chunk prefill requests to fit within workspace size
             max_prefill_buffer_size = get_prefill_workspace_size(self.vllm_config)
+            # Workspace rows per entry, and the prefill rows each entry covers.
+            workspace_rows = prefill_seq_lens_cpu
+            row_bounds = np.arange(num_prefills + 1)
             prefill_block_table = common_attn_metadata.block_table_tensor[num_decodes:]
             prefill_seq_lens = common_attn_metadata.seq_lens[num_decodes:]
+            if self.pcp_dcp_kv_gather:
+                row_req_idx, shard_rows = pcp_shard_rows(
+                    common_attn_metadata,
+                    self.dcp_world_size,
+                    self.cp_kv_cache_interleave_size,
+                )
+                row_bounds, rows_per_rank = gathered_prefill_shards(
+                    row_req_idx[num_decodes:], shard_rows[num_decodes:]
+                )
+                workspace_rows = torch.from_numpy(rows_per_rank.astype(np.int32))
+                max_prefill_buffer_size //= self.dcp_world_size
+                entry_rows = async_tensor_h2d(row_bounds[:-1], device=self.device)
+                prefill_block_table = prefill_block_table.index_select(0, entry_rows)
+                prefill_seq_lens = prefill_seq_lens.index_select(0, entry_rows)
+            num_entries = len(workspace_rows)
 
             # Build prefill_request_id: -1 for decode, request index for
             # prefill. This enables a single
@@ -597,28 +622,28 @@ class FlashMLASparseMetadataBuilder(
                 (num_tokens,), -1, dtype=torch.int32, device=self.device
             )
             # Map prefill tokens to their request IDs (0, 1, 2, ...)
-            for req_idx in range(num_prefills):
+            for req_idx in range(num_entries):
                 # Get query token range for this prefill request
-                req_query_start = query_start_loc_cpu[num_decodes + req_idx]
-                req_query_end = query_start_loc_cpu[num_decodes + req_idx + 1]
+                req_query_start = query_start_loc_cpu[
+                    num_decodes + int(row_bounds[req_idx])
+                ]
+                req_query_end = query_start_loc_cpu[
+                    num_decodes + int(row_bounds[req_idx + 1])
+                ]
                 prefill_request_id[req_query_start:req_query_end] = req_idx
 
             # will be adjusted by chunk loop
             prefill_workspace_starts_cpu = torch.zeros(
-                num_prefills, dtype=torch.int32, pin_memory=True
+                num_entries, dtype=torch.int32, pin_memory=True
             )
-            prefill_workspace_starts_cpu[1:] = torch.cumsum(
-                prefill_seq_lens_cpu[:-1], dim=0
-            )
+            prefill_workspace_starts_cpu[1:] = torch.cumsum(workspace_rows[:-1], dim=0)
             # populated by non-blocking copy after prefill_workspace_starts_cpu is
             # updated by each chunk
             prefill_workspace_starts = torch.empty(
-                num_prefills, dtype=torch.int32, device=self.device
+                num_entries, dtype=torch.int32, device=self.device
             )
 
-            chunk_bounds = split_prefill_chunks(
-                prefill_seq_lens_cpu, max_prefill_buffer_size
-            )
+            chunk_bounds = split_prefill_chunks(workspace_rows, max_prefill_buffer_size)
 
             prefill_chunks = []
             for chunk_start, chunk_end in chunk_bounds:
@@ -631,9 +656,13 @@ class FlashMLASparseMetadataBuilder(
                 offset = prefill_workspace_starts_cpu[chunk_start].item()
                 prefill_workspace_starts_cpu[chunk_start:chunk_end] -= offset
 
-                chunk_tot_seqlen = prefill_seq_lens_cpu[chunk_start:chunk_end].sum()
-                token_start = query_start_loc_cpu[num_decodes + chunk_start].item()
-                token_end = query_start_loc_cpu[num_decodes + chunk_end].item()
+                chunk_tot_seqlen = workspace_rows[chunk_start:chunk_end].sum()
+                token_start = query_start_loc_cpu[
+                    num_decodes + int(row_bounds[chunk_start])
+                ].item()
+                token_end = query_start_loc_cpu[
+                    num_decodes + int(row_bounds[chunk_end])
+                ].item()
                 tokens_slice = slice(token_start, token_end)
 
                 # Create chunk view of gpu tensor
@@ -663,14 +692,19 @@ class FlashMLASparseMetadataBuilder(
             )
 
         if active_num_decodes > 0:
-            # Use padded head count since that's what the kernel will see
-            scheduler_metadata, _ = get_mla_metadata()
+            if self.pcp_dcp_kv_gather:
+                # Decode rows take the mixed-batch kernel call, which returns
+                # the LSE the DCP merge needs.
+                kernel_meta = self._build_fp8_mixed_decode_prefill()
+            else:
+                # Use padded head count since that's what the kernel will see
+                scheduler_metadata, _ = get_mla_metadata()
 
-            kernel_meta = FlashMLASparseMetadata.FP8KernelMetadata(
-                scheduler_metadata=scheduler_metadata,
-                dummy_block_table=self.dummy_block_table[:active_num_decodes],
-                cache_lens=self.max_model_len_tensor[:active_num_decodes],
-            )
+                kernel_meta = FlashMLASparseMetadata.FP8KernelMetadata(
+                    scheduler_metadata=scheduler_metadata,
+                    dummy_block_table=self.dummy_block_table[:active_num_decodes],
+                    cache_lens=self.max_model_len_tensor[:active_num_decodes],
+                )
             fp8_metadata.decode = FP8Meta.Decode(
                 seq_lens=common_attn_metadata.seq_lens[:active_num_decodes],
                 kernel_metadata=kernel_meta,
@@ -864,6 +898,13 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 f"dtypes, got {kv_cache_dtype}"
             )
 
+        from vllm.v1.attention.ops.gathered_context.context import use_direct_gather
+
+        self.pcp_dcp_kv_gather = (
+            self.pcp_world_size > 1
+            and self.dcp_world_size > 1
+            and not use_direct_gather(vllm_config)
+        )
         self.fp8_use_mixed_batch = False
         bf16_prefill = False
         self.workspace_specs: list[tuple[tuple[int, ...], torch.dtype]] = [
@@ -872,8 +913,11 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         if kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS:
             assert vllm_config is not None and vllm_config.model_config is not None
             use_pcp = self.pcp_world_size > 1
-            self.fp8_use_mixed_batch = self._compute_fp8_mixed_batch(
-                num_heads, vllm_config, sliding_window
+            self.fp8_use_mixed_batch = (
+                not self.pcp_dcp_kv_gather
+                and self._compute_fp8_mixed_batch(
+                    num_heads, vllm_config, sliding_window
+                )
             )
             bf16_prefill = not self.fp8_use_mixed_batch or (
                 use_pcp
@@ -883,12 +927,24 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         if bf16_prefill:
             # Reserve the BF16 prefill workspace during initialization. Mixed
             # batch mode attends straight from the fp8 cache and never uses it.
-            self.prefill_workspace_shape = (
-                get_prefill_workspace_size(vllm_config),
-                self.q_head_size,
-            )
+            prefill_workspace_size = get_prefill_workspace_size(vllm_config)
+            shard_rows = prefill_workspace_size
+            if self.pcp_dcp_kv_gather:
+                # PCP+DCP upconverts this rank's KV shard, then all-gathers the
+                # shards into a workspace of the full prefill size.
+                shard_rows //= self.dcp_world_size
+            self.prefill_workspace_shape = (shard_rows, self.q_head_size)
             self.workspace_specs.append((self.prefill_workspace_shape, torch.bfloat16))
-            padded_head_rows = max_tokens * round_up(num_heads, self.prefill_padding)
+            if self.pcp_dcp_kv_gather:
+                self.workspace_specs.append(
+                    ((prefill_workspace_size, self.q_head_size), torch.bfloat16)
+                )
+            prefill_query_heads = num_heads
+            if self.pcp_dcp_kv_gather and self.dcp_world_size > self.pcp_world_size:
+                prefill_query_heads *= vllm_config.parallel_config.tensor_parallel_size
+            padded_head_rows = max_tokens * round_up(
+                prefill_query_heads, self.prefill_padding
+            )
             if self.use_shardq and not self.fp8_use_mixed_batch:
                 world = get_pcp_group(ParallelGroup.ATTENTION).world_size
                 padded_head_rows = max(
@@ -901,7 +957,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 for shape in (
                     (padded_head_rows * self.q_head_size,),
                     (padded_head_rows * self.kv_lora_rank,),
-                    (max_tokens, num_heads, self.kv_lora_rank),
+                    (max_tokens, prefill_query_heads, self.kv_lora_rank),
                 )
             )
         # Reserve capacity without retaining views that prevent old storage
@@ -1076,6 +1132,43 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             return attn_out, lse
         return torch.cat([decode_out, attn_out], dim=0), None
 
+    def _gather_prefill_chunk(
+        self,
+        chunk: "FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk",
+        shard: torch.Tensor,
+        topk_indices: torch.Tensor,
+        attn_metadata: FlashMLASparseMetadata,
+        prefill_meta: "FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill",
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """All-gather this rank's upconverted KV shard so the chunk's rows attend
+        the whole context, and map their top-k onto the rank-major result."""
+        shard_rows = int(chunk.chunk_tot_seqlen)
+        _, _, gathered_kv_workspace, *_ = current_workspace_manager().get_simultaneous(
+            *self.workspace_specs
+        )
+        gathered_kv = gathered_kv_workspace[: self.dcp_world_size * shard_rows]
+        dist.all_gather_into_tensor(
+            gathered_kv, shard, group=get_dcp_group().device_group
+        )
+
+        tokens = chunk.tokens_slice
+        topk_indices, topk_length = triton_convert_req_index_to_global_index(
+            attn_metadata.req_id_per_token[tokens],
+            attn_metadata.block_table,
+            topk_indices,
+            BLOCK_SIZE=attn_metadata.block_size,
+            NUM_TOPK_TOKENS=topk_indices.shape[1],
+            HAS_PREFILL_WORKSPACE=True,
+            prefill_workspace_request_ids=prefill_meta.request_ids[tokens],
+            prefill_workspace_starts=prefill_meta.workspace_starts,
+            prefill_workspace_rank_stride=shard_rows,
+            dcp_size=self.dcp_world_size,
+            dcp_rank=self.dcp_rank,
+            cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
+            return_valid_counts=True,
+        )
+        return gathered_kv, topk_indices, topk_length
+
     def _forward_fp8_kv_separate_prefill_decode(
         self,
         q: torch.Tensor,
@@ -1083,6 +1176,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         topk_indices: torch.Tensor,
         attn_metadata: FlashMLASparseMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The lse covers the decode rows and is only returned under PCP+DCP."""
         fp8_metadata = attn_metadata.fp8_extra_metadata
         assert isinstance(fp8_metadata, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
         num_decodes = fp8_metadata.num_decodes
@@ -1097,7 +1191,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             # rank only exists in PCP-only configs and never reaches the DCP
             # merge collective. Mirror the empty-LSE shape of the regular
             # no-decode fallback (q.shape[1], not self.num_heads).
-            assert self.dcp_world_size == 1
+            assert not self.pcp_dcp_kv_gather
             lse = None
             if self.need_to_return_lse_for_decode:
                 lse = q.new_empty((0, q.shape[1]), dtype=torch.float32)
@@ -1155,13 +1249,17 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         # For BF16 cache: always use global cache slots (no workspace)
         # prefill_workspace_starts has been adjusted in-place per chunk so
         # prefill indices automatically come out chunk-local
+        # Under PCP+DCP the decode rows are converted by the mixed-batch call
+        # and the prefill rows per chunk, against the gathered workspace.
+        lse: torch.Tensor | None = None
         topk_length: torch.Tensor | None = None
         kv_pages, block_stride_rows = _fp8_kv_pages(
             kv_c_and_k_pe_cache, attn_metadata.block_size
         )
-        # Prefill rows attending as their own batch convert per layer.
         own_rows = attn_metadata.topk_start or attn_metadata.kv_gathered
-        if num_prefill_tokens == 0 and not uses_host_cache and not own_rows:
+        if self.pcp_dcp_kv_gather:
+            pass
+        elif num_prefill_tokens == 0 and not uses_host_cache and not own_rows:
             topk_indices, topk_length = self._convert_logical_to_physical_topk(
                 topk_indices,
                 attn_metadata,
@@ -1190,6 +1288,17 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             topk_indices: torch.Tensor,
         ) -> torch.Tensor:
             assert fp8_metadata.decode is not None
+            if self.pcp_dcp_kv_gather:
+                # Attend this rank's KV shard; the LSE feeds the DCP merge.
+                nonlocal lse
+                out, lse = self._forward_fp8_kv_mixed_batch(
+                    q,
+                    kv_c_and_k_pe_cache,
+                    topk_indices,
+                    attn_metadata,
+                    kernel_metadata=fp8_metadata.decode.kernel_metadata,
+                )
+                return out
             if uses_host_cache:
                 return self._host_backed_fp8_decode(
                     q,
@@ -1278,9 +1387,20 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                     )
 
                 chunk_q = q[chunk.tokens_slice]
-                chunk_topk_indices_workspace = topk_indices[chunk.tokens_slice]
-                assert topk_length is not None
-                chunk_topk_length = topk_length[chunk.tokens_slice]
+                if self.pcp_dcp_kv_gather:
+                    chunk_workspace, chunk_topk_indices_workspace, chunk_topk_length = (
+                        self._gather_prefill_chunk(
+                            chunk,
+                            chunk_workspace,
+                            topk_indices[chunk.tokens_slice],
+                            attn_metadata,
+                            fp8_metadata.prefill,
+                        )
+                    )
+                else:
+                    chunk_topk_indices_workspace = topk_indices[chunk.tokens_slice]
+                    assert topk_length is not None
+                    chunk_topk_length = topk_length[chunk.tokens_slice]
 
                 chunk_out, chunk_lse = self._bf16_flash_mla_kernel(
                     chunk_q,
@@ -1292,7 +1412,10 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 attn_out[chunk.tokens_slice].copy_(chunk_out)
                 del chunk_out, chunk_lse
 
-        return attn_out, None
+        if self.pcp_dcp_kv_gather and lse is None:
+            # No decode rows: the DCP merge still expects an LSE, of no rows.
+            lse = q.new_empty((0, q.shape[1]), dtype=torch.float32)
+        return attn_out, lse
 
     def _forward_fp8_kv_mixed_batch(
         self,

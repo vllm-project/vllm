@@ -456,6 +456,7 @@ class LlamaForCausalLM(
     SupportsEagle3,
     SupportsQuant,
 ):
+    supports_qkv_replication = True
     hf_to_vllm_mapper = LlamaModel.hf_to_vllm_mapper
     # LoRA specific attributes
     packed_modules_mapping = {
