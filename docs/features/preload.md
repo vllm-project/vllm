@@ -176,6 +176,9 @@ them by benchmarking. vLLM runs that pass during kernel warmup and persists the
 result per rank in the on-disk FlashInfer autotune cache (under
 `VLLM_CACHE_ROOT`, or `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR`), so a later engine
 with the same configuration loads the tuned configs instead of profiling again.
+The cache key leaves out launch settings that don't change what FlashInfer
+tunes, such as `--enable-sleep-mode` and `--language-model-only`, and includes
+FlashInfer's own environment metadata (library versions and GPU name).
 Normally the first serving engine pays for the pass, and on a large MoE model it
 dominates what is left of the startup time once the weights come from the
 daemon.

@@ -15,6 +15,7 @@ from vllm.model_executor.determinism.batch_invariant_configs import (
     _get_descriptor_matmul_config,
     _get_matmul_config,
     _get_matmul_m_buckets,
+    _get_matmul_split_k,
     resolve_tuned_matmul_configs,
 )
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
@@ -80,11 +81,13 @@ def matmul_kernel_persistent(
     B_LARGE: tl.constexpr,
     C_LARGE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    SEGMENTS: tl.constexpr = 1,
 ):
     start_pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-    k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
+    # Same summation order as the split-K two-pass path for SEGMENTS > 1.
+    k_tiles = tl.cdiv(K, BLOCK_SIZE_K) // SEGMENTS
     num_tiles = num_pid_m * num_pid_n
 
     tile_id_c = start_pid - NUM_SMS
@@ -108,25 +111,32 @@ def matmul_kernel_persistent(
         offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-        for ki in range(k_tiles):
-            if A_LARGE or B_LARGE:
-                offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
-            else:
-                offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
-            a_ptrs = a_ptr + (
-                offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
-            )
-            b_ptrs = b_ptr + (
-                offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
-            )
+        for seg in tl.static_range(SEGMENTS):
+            seg_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            for ki in range(seg * k_tiles, (seg + 1) * k_tiles):
+                if A_LARGE or B_LARGE:
+                    offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
+                else:
+                    offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+                a_ptrs = a_ptr + (
+                    offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
+                )
+                b_ptrs = b_ptr + (
+                    offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+                )
 
-            a = tl.load(
-                a_ptrs, mask=offs_k_for_mask[None, :] < K - ki * BLOCK_SIZE_K, other=0.0
-            )
-            b = tl.load(
-                b_ptrs, mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K, other=0.0
-            )
-            accumulator = tl.dot(a, b, accumulator)
+                a = tl.load(
+                    a_ptrs,
+                    mask=offs_k_for_mask[None, :] < K - ki * BLOCK_SIZE_K,
+                    other=0.0,
+                )
+                b = tl.load(
+                    b_ptrs,
+                    mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K,
+                    other=0.0,
+                )
+                seg_acc = tl.dot(a, b, seg_acc)
+            accumulator = seg_acc if seg == 0 else accumulator + seg_acc
 
         tile_id_c += NUM_SMS
         pid_m, pid_n = _compute_pid(
@@ -291,6 +301,118 @@ def matmul_descriptor_persistent(
     return c
 
 
+@triton.jit
+def matmul_kernel_split_k(
+    a_ptr,
+    b_ptr,
+    ws_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    B_LARGE: tl.constexpr,
+):
+    # Chunk order matches matmul_kernel_persistent with SEGMENTS=SPLIT_K.
+    tile_id = tl.program_id(axis=0)
+    seg = tl.program_id(axis=1)
+    num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    k_tiles = K // (BLOCK_SIZE_K * SPLIT_K)
+    pid_m, pid_n = _compute_pid(
+        tile_id, GROUP_SIZE_M * num_pid_n, num_pid_m, GROUP_SIZE_M
+    )
+    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    offs_am = tl.where(offs_m < M, offs_m, 0)
+    offs_bn = tl.where(offs_n < N, offs_n, 0)
+    if B_LARGE:
+        offs_bn = offs_bn.to(tl.int64)
+    offs_am = tl.max_contiguous(tl.multiple_of(offs_am, BLOCK_SIZE_M), BLOCK_SIZE_M)
+    offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
+    seg_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    for ki in range(seg * k_tiles, (seg + 1) * k_tiles):
+        offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+        a = tl.load(a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+        b = tl.load(b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+        seg_acc = tl.dot(a, b, seg_acc)
+    ws_ptrs = ws_ptr + (seg * M + offs_m[:, None]) * N + offs_n[None, :]
+    tl.store(ws_ptrs, seg_acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+
+
+@triton.jit
+def _split_k_reduce_kernel(
+    ws_ptr,
+    c_ptr,
+    bias_ptr,
+    M,
+    N,
+    stride_cm,
+    stride_cn,
+    stride_bias,
+    SPLIT_K: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+):
+    row = tl.program_id(axis=0)
+    offs_n = tl.program_id(axis=1) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    mask = offs_n < N
+    total = tl.load(ws_ptr + row * N + offs_n, mask=mask)
+    for seg in tl.static_range(1, SPLIT_K):
+        total = total + tl.load(ws_ptr + (seg * M + row) * N + offs_n, mask=mask)
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + offs_n * stride_bias, mask=mask, other=0.0)
+        total += bias.to(tl.float32)
+    c_ptrs = c_ptr + row * stride_cm + offs_n * stride_cn
+    tl.store(c_ptrs, total.to(c_ptr.dtype.element_ty), mask=mask)
+
+
+def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
+    M, K = a.shape
+    N = b.shape[1]
+    ws = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
+    tiles = triton.cdiv(M, config["BLOCK_SIZE_M"]) * triton.cdiv(
+        N, config["BLOCK_SIZE_N"]
+    )
+    matmul_kernel_split_k[(tiles, split_k)](
+        a,
+        b,
+        ws,
+        M,
+        N,
+        K,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        SPLIT_K=split_k,
+        B_LARGE=b.numel() > 2**31,
+        **config,
+    )
+    reduce_block_n = 1024
+    _split_k_reduce_kernel[(M, triton.cdiv(N, reduce_block_n))](
+        ws,
+        c,
+        bias,
+        M,
+        N,
+        c.stride(0),
+        c.stride(1),
+        bias.stride(0) if bias is not None else 1,
+        SPLIT_K=split_k,
+        HAS_BIAS=bias is not None,
+        BLOCK_SIZE_N=reduce_block_n,
+    )
+    return c
+
+
 _MATMUL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -340,6 +462,10 @@ def matmul_persistent(
             ),
         )
 
+    config = _get_matmul_config(M, N, K, dtype, _default_matmul_config(dtype, N))
+    split_k, two_pass = _get_matmul_split_k(M, N, K, dtype)
+    if two_pass:
+        return _matmul_split_k_two_pass(a, b, c, bias, config, split_k)
     matmul_kernel_persistent[grid](
         a,
         b,
@@ -360,7 +486,8 @@ def matmul_persistent(
         B_LARGE=b.numel() > 2**31,
         C_LARGE=c.numel() > 2**31,
         HAS_BIAS=bias is not None,
-        **_get_matmul_config(M, N, K, dtype, _default_matmul_config(dtype, N)),
+        SEGMENTS=split_k,
+        **config,
     )
     return c
 
@@ -392,22 +519,31 @@ class BatchInvariantMatmulKernel(VllmTritonJitKernel[Any]):
             m_nd = max(lo, 2) + (max(lo, 2) % 16 == 0)
             for m in ((1,) if lo == 1 else ()) + (m_nd, ((lo + 15) // 16) * 16):
                 if m <= hi:
+                    split_k, two_pass = _get_matmul_split_k(m, n, k, dtype)
+                    if two_pass:
+                        continue
                     # Preserve _get_matmul_config key order (num_warps before
                     # num_stages): Triton's compute_cache_key hashes str(options).
                     c = tuple(_get_matmul_config(m, n, k, dtype, dcfg).items())
                     lg = (m * k > 2**31, k * n > 2**31, m * n > 2**31)
-                    keys[(dtypes, (spec(m), *tail), lg, c, sms)] = None
+                    keys[(dtypes, (spec(m), *tail), lg, c, sms, split_k)] = None
             lo = hi + 1
         return list(keys)
 
     def warmup_inputs(self, compile_key: Any) -> dict[str, Any]:
-        (dt, out_dt, b_dt), dims, (a_l, b_l, c_l), cfg, sms = compile_key
+        (dt, out_dt, b_dt), dims, (a_l, b_l, c_l), cfg, sms, split_k = compile_key
         m, n, k, sbk, sbn, sbias = dims
         t = TritonWarmupTensor
         pos = (t(dt), t(dt), t(out_dt), t(b_dt) if b_dt is not None else None)
         vals = (*pos, m, n, k, k, 1, sbk, sbn, n, 1, sbias)
-        kw = {"NUM_SMS": sms, "A_LARGE": a_l, "B_LARGE": b_l, "C_LARGE": c_l}
-        kw["HAS_BIAS"] = b_dt is not None
+        kw = {
+            "NUM_SMS": sms,
+            "A_LARGE": a_l,
+            "B_LARGE": b_l,
+            "C_LARGE": c_l,
+            "HAS_BIAS": b_dt is not None,
+            "SEGMENTS": split_k,
+        }
         return dict(zip(self._pos_args, vals), **kw, **dict(cfg))
 
     def compile(self, compile_key: Any) -> None:

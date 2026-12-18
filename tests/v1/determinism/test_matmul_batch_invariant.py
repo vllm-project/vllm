@@ -360,6 +360,54 @@ def test_bmm_graph_replay_preserves_tile_invariance(dtype):
         assert torch.equal(actual.contiguous().view(bit_dtype), eager.view(bit_dtype))
 
 
+_SPLIT_K_SHAPES = [
+    pytest.param(family, n, k, id=f"{family}-{n}x{k}")
+    for family, table in _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS.items()
+    for (n, k), config in table.items()
+    if config.split_k > 1
+]
+
+
+@skip_unsupported
+@pytest.mark.parametrize("family,n,k", _SPLIT_K_SHAPES)
+def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
+    # M <= m_split takes the two-pass kernels, larger M the segmented persistent one.
+    capability = (
+        current_platform.get_device_capability() if current_platform.is_cuda() else None
+    )
+    if _get_tuned_matmul_arch_family(capability) != family:
+        pytest.skip(f"{family} table entry")
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
+    torch.manual_seed(0)
+    x = torch.randn(8192, k, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    w = torch.randn(n, k, dtype=torch.bfloat16, device=DEVICE_TYPE) * 0.02
+    bias = torch.randn(n, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    ms = (1, 2, 3, 7, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 2048)
+    for b in (None, bias):
+        full = bi.linear_batch_invariant(x, w, b)
+        ref = x.float() @ w.float().t() + (0 if b is None else b.float())
+        torch.testing.assert_close(full.float(), ref, rtol=2e-2, atol=2e-2)
+        for m in ms:
+            assert torch.equal(bi.linear_batch_invariant(x[:m], w, b), full[:m]), m
+        for pos in (0, 64, 299):
+            xs = x[:300].clone()
+            xs[pos] = x[5]
+            assert torch.equal(bi.linear_batch_invariant(xs, w, b)[pos], full[5])
+    if current_platform.is_cuda():
+        xs, graph = x[:16].clone(), torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = bi.linear_batch_invariant(xs, w, bias)
+        for rows in (slice(0, 16), slice(16, 32)):
+            xs.copy_(x[rows])
+            graph.replay()
+            assert torch.equal(out, full[rows])
+    # Split-K must change the bits, or the checks above could not fail.
+    table = bi_configs._TUNED_MATMUL_CONFIGS_FOR_DEVICE
+    assert table is not None
+    monkeypatch.setitem(table, (n, k), table[(n, k)]._replace(split_k=1))
+    assert not torch.equal(bi.linear_batch_invariant(x[:16], w, bias), full[:16])
+
+
 @pytest.mark.usefixtures("dist_init")
 def test_matmul_warmup_registry_keys_and_safety(monkeypatch, caplog):
     """Registry covers M buckets, Hopper fallback, fp32 head, bad bias, and errors."""
@@ -384,21 +432,30 @@ def test_matmul_warmup_registry_keys_and_safety(monkeypatch, caplog):
         bad = torch.nn.Linear(512, 1024, bias=False, dtype=bf16)
         bad.bias = torch.nn.Parameter(torch.empty(3, dtype=bf16))
         rep = ReplicatedLinear(4096, 6144, bias=True, params_dtype=bf16)
+        sk = ReplicatedLinear(6144, 2048, bias=False, params_dtype=bf16)
         lm = ParallelLMHead(151936, 4096, bias=False, params_dtype=bf16)
-        for layer in (rep, row, lm, bad):
+        for layer in (rep, row, sk, lm, bad):
             bi.register_batch_invariant_matmul_warmup(layer)
     kern, gm = bi._MATMUL_PERSISTENT_KERNEL, bi_configs._get_matmul_config
     keys = {k for a, _ in reg._registrations[kern] for k in kern.get_warmup_keys(*a)}
     c1 = ((6144, 4096, bf16, bf16), (4096, 12288, bf16, None), (1024, 512, bf16, None))
     c2 = ((151936, 4096, bf16, None), (151936, 4096, torch.float32, None))
-    for n, k, out_dt, b_dt in (*c1, *c2):
+    c3 = ((2048, 6144, bf16, None),)
+    for n, k, out_dt, b_dt in (*c1, *c2, *c3):
         dcfg = bi._default_matmul_config(bf16, n)
         for m in (*range(1, 2050), 8192, 14134, 14135, 14144, 16384):
+            split_k, two_pass = bi_configs._get_matmul_split_k(m, n, k, bf16)
             ct = tuple(gm(m, n, k, bf16, dcfg).items())
             vs = (m, n, k, 1, k, 1)
             dims = tuple(1 if v == 1 else 16 if v % 16 == 0 else 2 for v in vs)
             lg = (m * k > 2**31, k * n > 2**31, m * n > 2**31)
-            assert ((bf16, out_dt, b_dt), dims, lg, ct, 132) in keys
+            key = ((bf16, out_dt, b_dt), dims, lg, ct, 132, split_k)
+            if not two_pass:
+                assert key in keys
+    sk_keys = [k for k in keys if k[-1] == 4]
+    assert sk_keys and kern.warmup_inputs(sk_keys[0])["SEGMENTS"] == 4
+    # Two-pass-only buckets (m <= 64: BLOCK_SIZE_M in {16, 32} and m == 1) are skipped.
+    assert all(k[1][0] != 1 and dict(k[3])["BLOCK_SIZE_M"] >= 64 for k in sk_keys)
     sample_in = kern.warmup_inputs(next(iter(keys)))
     assert list(sample_in)[-2:] == ["num_warps", "num_stages"]
     mp(bi, "compile_triton_warmup", lambda *_: 1 / 0)

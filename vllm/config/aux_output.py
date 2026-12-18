@@ -20,6 +20,15 @@ class AuxOutputConfig:
     """Give the layer axis only the layer visits that route tokens (the MoE
     layers), in layer-visit order, instead of every decoder layer visit."""
 
+    enable_return_hidden_states: bool = False
+    """Store the final hidden states (LM-head input) in shared objects under
+    `object_key_prefix`."""
+
+    return_topk_logprobs: int | None = Field(default=None, gt=0)
+    """Store the top-`k` next-token IDs (`topk_token_ids`, int32 `[k]`) and
+    log-probabilities (`topk_logprobs`, float32 `[k]`, log-softmax of the raw
+    logits) in shared objects under `object_key_prefix`."""
+
     max_bytes: int | None = Field(default=None, gt=0)
     """Initial capacity, or `None` to derive it from the KV cache capacity.
     Grows when every object is referenced."""
@@ -42,18 +51,35 @@ class AuxOutputConfig:
         prefix = self.object_key_prefix
         if prefix is not None and not (prefix and "/" not in prefix):
             raise ValueError("object_key_prefix must be non-empty and without '/'.")
+        if self.aux_fields and prefix is None:
+            raise ValueError(
+                f"Aux output fields {sorted(self.aux_fields)} "
+                "require object_key_prefix."
+            )
         return self
+
+    @property
+    def aux_fields(self) -> frozenset[str]:
+        """Registry-managed auxiliary output fields enabled in shared objects."""
+        fields: list[str] = []
+        if self.enable_return_hidden_states:
+            fields.append("hidden_states")
+        if self.return_topk_logprobs is not None:
+            fields.append("topk_logprobs")
+        return frozenset(fields)
 
     @property
     def enabled(self) -> bool:
         """Whether any execution auxiliary output is enabled."""
-        return self.enable_return_routed_experts
+        return self.enable_return_routed_experts or bool(self.aux_fields)
 
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
         `ignored_factors` if it does not affect the computation graph.
         """
         ignored_factors = {
+            "enable_return_hidden_states",
+            "return_topk_logprobs",
             "max_bytes",
             "object_key_prefix",
             "object_store",
