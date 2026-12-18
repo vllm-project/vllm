@@ -62,7 +62,7 @@ DEFAULT = {
 }
 
 _SM90_OVERRIDES = {
-    "moe": "1-64:triton",
+    "moe": "1-64:grouped",
     "dense_mlp": "1-8:cute",
     "kda": "1-64:split",
     # At four or more rows, use cuBLAS for the vocabulary shard.
@@ -98,12 +98,11 @@ def unsupported_platform(vllm_config, overrides: dict[str, str]) -> list[str]:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     if current_platform.is_cuda():
+        moe_choices = set(batch_table(overrides.get("moe", "")).values())
         if current_platform.is_device_capability_family(90):
             reasons = []
-            if any(
-                c != "triton" for c in batch_table(overrides.get("moe", "")).values()
-            ):
-                reasons.append("Hopper MoE choices other than triton")
+            if moe_choices - {"grouped"}:
+                reasons.append("Hopper MoE choices other than grouped")
             if not has_tilelang():
                 reasons.append("missing TileLang on Hopper")
             return reasons
@@ -112,6 +111,10 @@ def unsupported_platform(vllm_config, overrides: dict[str, str]) -> list[str]:
             attention = vllm_config.attention_config
             backend = attention.backend_per_kind.get("mla_attention", attention.backend)
             checks = (
+                (
+                    bool(moe_choices - {"per_route", "grouped"}),
+                    "Blackwell MoE choices other than per_route or grouped",
+                ),
                 (
                     cache.cache_dtype not in ("fp8", "fp8_e4m3"),
                     "KV cache dtypes other than FP8 E4M3",

@@ -42,6 +42,7 @@ from .test_mooncake_connector import (
 from .utils import (
     create_request,
     create_vllm_config,
+    kv_cache_views,
     make_kv_cache_config,
     maybe_update_block_size,
 )
@@ -232,8 +233,8 @@ def test_metadata_hma_block_ids():
 @pytest.mark.asyncio
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.mooncake"
-    ".mooncake_connector.TransferEngine",
-    FakeMooncakeWrapper,
+    ".mooncake_connector._load_transfer_engine",
+    return_value=FakeMooncakeWrapper,
 )
 async def test_build_transfer_params_multi_group_trimming(monkeypatch):
     """_build_transfer_params trims per-group blocks when local > remote."""
@@ -328,8 +329,8 @@ async def test_build_transfer_params_multi_group_trimming(monkeypatch):
 @pytest.mark.asyncio
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.mooncake"
-    ".mooncake_connector.TransferEngine",
-    FakeMooncakeWrapper,
+    ".mooncake_connector._load_transfer_engine",
+    return_value=FakeMooncakeWrapper,
 )
 async def test_build_transfer_params_group_count_mismatch(monkeypatch):
     """_build_transfer_params reports an error when group counts differ."""
@@ -642,7 +643,7 @@ def hisparse_producer(request):
     with mooncake_register_worker(
         cache_config, vllm_config=config, tp_size=tp, tp_rank=rank
     ) as (worker, _):
-        worker.register_kv_caches(caches)
+        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, caches))
         yield worker, caches, page
 
 
@@ -686,7 +687,10 @@ def test_hisparse_import_copies_uncached_pages(
                 producer.tp_size
             )
             decoder.register_kv_caches(
-                dict(zip(caches, (host, gpu[:, 32 : 32 + page])))
+                kv_cache_views(
+                    decoder.kv_cache_config,
+                    dict(zip(caches, (host, gpu[:, 32 : 32 + page]))),
+                )
             )
             meta = decoder._build_pull_metadata({"d": pull}, include_layout=True)
             assert (host.data_ptr() in reg.call_args.args[0]) == host_owner
@@ -740,7 +744,11 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
                 tp_size=4,
                 tp_rank=rank,
             ) as (decoder, reg):
-                decoder.register_kv_caches(dict(zip(caches, (host, gpu))))
+                decoder.register_kv_caches(
+                    kv_cache_views(
+                        decoder.kv_cache_config, dict(zip(caches, (host, gpu)))
+                    )
+                )
                 assert (host.data_ptr() in reg.call_args.args[0]) == (
                     rank == 0 or not shared
                 )
