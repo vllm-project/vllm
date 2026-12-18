@@ -1071,15 +1071,20 @@ class EngineCore:
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
         self.scheduler.set_pause_state(pause_state)
-        if clear_cache and not reset_connector:
-            # Pending connector stores still read the KV cache that a sleep
-            # discards. Step until they finish, as EngineCoreProc does before
-            # it completes a pause.
-            while self.scheduler.has_requests() or self.batch_queue:
-                _, model_executed = self.step_fn()
-                self.post_step(model_executed)
-                if not model_executed:
-                    time.sleep(0.001)
+        # In-process mode has no background loop to complete a pause. Drain
+        # in-flight batches, and also drain pending scheduler/connector work
+        # unless caches and connector are both about to be reset, so a pause
+        # (such as sleep(level=0)) completes before returning.
+        drain_scheduler = not clear_cache or not reset_connector
+        while (
+            bool(self.batch_queue)
+            or getattr(self, "deferred_step", None) is not None
+            or (drain_scheduler and self.scheduler.has_requests())
+        ):
+            _, model_executed = self.step_fn()
+            self.post_step(model_executed)
+            if not model_executed:
+                time.sleep(0.001)
         self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
 
         return None
@@ -1208,6 +1213,7 @@ class EngineCore:
             self.is_scheduler_paused()
             and not self.scheduler.has_requests()
             and not self.batch_queue
+            and getattr(self, "deferred_step", None) is None
         ):
             raise RuntimeError(
                 "release_kv_cache_memory() requires a completed pause first"

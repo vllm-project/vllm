@@ -1418,6 +1418,110 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
     core.model_executor.sleep.assert_called_once_with(1)
 
 
+@pytest.mark.parametrize("mode", ["abort", "keep"])
+@pytest.mark.parametrize(
+    "with_batch_queue,with_deferred_step",
+    [
+        pytest.param(False, False, id="sync"),
+        pytest.param(True, False, id="async-batch-queue"),
+        pytest.param(True, True, id="async-deferred-step"),
+    ],
+)
+def test_inproc_sleep_level0_drains_for_release_kv_cache_memory(
+    mode: str, with_batch_queue: bool, with_deferred_step: bool
+):
+    """In-process sleep(level=0) drains pending finished requests and in-flight
+    batches so release_kv_cache_memory() succeeds immediately afterwards."""
+    core = object.__new__(EngineCore)
+    core.vllm_config = VllmConfig()
+    core._checkpoint_state = CheckpointState.RUNNING
+    core._kv_cache_reclaimable = False
+    core.model_executor = MagicMock()
+    core.model_executor.is_sleeping = False
+    core.model_executor.vllm_config.cache_config.enable_extensible_kv_cache = False
+    core.check_for_draft_tokens = False
+    core.async_scheduling = with_batch_queue
+    core.deferred_step = (MagicMock(), MagicMock()) if with_deferred_step else None
+
+    pending_finished = True
+    scheduler = MagicMock()
+    scheduler.pause_state = PauseState.UNPAUSED
+
+    def _set_pause_state(ps: PauseState) -> None:
+        scheduler.pause_state = ps
+
+    scheduler.set_pause_state.side_effect = _set_pause_state
+    scheduler.has_requests.side_effect = lambda: pending_finished
+    core.scheduler = scheduler
+    core.batch_queue = (
+        deque([(MagicMock(), MagicMock(), MagicMock())]) if with_batch_queue else None
+    )
+
+    order: list[str] = []
+    core.model_executor.collective_rpc.side_effect = lambda method: order.append(method)
+
+    def _step():
+        nonlocal pending_finished
+        order.append("step")
+        if core.batch_queue:
+            core.batch_queue.pop()
+            if core.deferred_step is not None:
+                so, exec_fut = core.deferred_step
+                core.deferred_step = None
+                core.batch_queue.appendleft((MagicMock(), so, exec_fut))
+        else:
+            pending_finished = False
+        return {}, False
+
+    core.step_fn = _step
+    core._reset_caches = MagicMock()  # type: ignore[method-assign]
+
+    core.sleep(level=0, mode=mode)
+
+    expected_steps = 3 if with_deferred_step else (2 if with_batch_queue else 1)
+    assert order == ["step"] * expected_steps + ["synchronize_device"]
+    assert not scheduler.has_requests()
+    assert not core.batch_queue
+    assert core.deferred_step is None
+
+    core.release_kv_cache_memory()
+    core._reset_caches.assert_called_once_with(reset_connector=True)
+    core.model_executor.discard.assert_called_once_with(("kv_cache",))
+
+
+def test_inproc_sleep_level1_still_drains_inflight_batches_on_reset_connector():
+    """Even when reset_connector=True skips connector-store draining, in-process
+    sleep(level=1) must still drain in-flight batches before sleeping."""
+    core = object.__new__(EngineCore)
+    core.vllm_config = VllmConfig()
+    core._checkpoint_state = CheckpointState.RUNNING
+    core._kv_cache_reclaimable = False
+    core.model_executor = MagicMock()
+    core.model_executor.vllm_config.cache_config.enable_extensible_kv_cache = False
+    core.scheduler = MagicMock()
+    core.scheduler.has_requests.return_value = False
+    core.batch_queue = deque([(MagicMock(), MagicMock(), MagicMock())])
+    core.deferred_step = None
+    core.check_for_draft_tokens = False
+    order: list[str] = []
+
+    def _step():
+        order.append("step")
+        core.batch_queue.pop()
+        return {}, True
+
+    core.step_fn = _step
+    core._reset_caches = lambda reset_connector, reset_mm_cache=True: order.append(
+        "reset_caches"
+    )
+
+    core.sleep(level=1, reset_connector=True)
+
+    assert order == ["step", "reset_caches"]
+    assert not core.batch_queue
+    core.model_executor.sleep.assert_called_once_with(1)
+
+
 @pytest.mark.parametrize("deferred", [False, True])
 def test_pause_synchronizes_device_before_cache_reset(deferred: bool):
     """A resolved pause promises an idle device: the barrier must run before
