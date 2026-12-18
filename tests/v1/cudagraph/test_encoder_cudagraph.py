@@ -2211,6 +2211,9 @@ class TestKimiVLCaptureMaxSeqlen:
                 vision_config=SimpleNamespace(merge_kernel_size=(2, 2), patch_size=14)
             ),
             vision_tower=SimpleNamespace(
+                patch_embed=SimpleNamespace(
+                    input_norm=SimpleNamespace(input_dtype=None)
+                ),
                 encoder=SimpleNamespace(
                     rope_2d=SimpleNamespace(max_height=512, max_width=512)
                 ),
