@@ -39,6 +39,7 @@ VIEW_OPS = frozenset(
         torch.Tensor.chunk,
         torch.Tensor.split,
         torch.Tensor.unbind,
+        torch.Tensor.detach,  # the method only; `torch.detach` has no caller in vllm
     }
 )
 
