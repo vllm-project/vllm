@@ -580,11 +580,15 @@ class RerankModelInfo(ModelInfo):
 class GenerateModelInfo(ModelInfo):
     hf_dtype: str = "auto"
     hf_ppl: float | None = None
+    # Processor arguments for the Transformers run that computes hf_ppl.
+    hf_processor_kwargs: dict[str, Any] | None = None
     pixel_factor: int = 0
     extra_kwargs: dict | None = None
     image_token_id: int | None = None
     # Prompt tokens left out of the PPL besides the image token.
     ignore_token_ids: list[int] | None = None
+    # Build the prompt with the tokenizer, using this image placeholder.
+    image_placeholder: str | None = None
 
 
 def get_vllm_extra_kwargs(model_info: ModelInfo, vllm_extra_kwargs):

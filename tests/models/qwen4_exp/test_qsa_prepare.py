@@ -36,16 +36,12 @@ RTOL = 1.6e-2
 ATOL = 1e-2
 MIXED_BATCH = ([260, 259, 138], [1, 1, 37], [8, 8, 8])
 MAIN_HQ, MAIN_HK, MAIN_D, MAIN_PAGE = 6, 2, 256, 16
-requires_sm89 = pytest.mark.skipif(
-    not current_platform.has_device_capability(89),
-    reason="FP8 scales need SM89+",
-)
 
 
 def _make_block_table(block_counts):
-    num_blocks = sum(block_counts)
+    num_blocks = 1 + sum(block_counts)  # block 0 is the null block
     table = torch.full((len(block_counts), max(block_counts)), -1, dtype=torch.int32)
-    physical_blocks = torch.randperm(num_blocks)
+    physical_blocks = 1 + torch.randperm(num_blocks - 1)
     offset = 0
     for request, count in enumerate(block_counts):
         table[request, :count] = physical_blocks[offset : offset + count]
@@ -195,7 +191,6 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
             *MIXED_BATCH,
             True,
             id="text-nvfp4",
-            marks=requires_sm89,
         ),
         pytest.param(
             True,
@@ -205,7 +200,6 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
             *MIXED_BATCH,
             True,
             id="mrope-nvfp4",
-            marks=requires_sm89,
         ),
     ],
 )
@@ -453,3 +447,81 @@ def test_qsa_fused_prepare_matches_unfused(
         torch.testing.assert_close(
             fused_compressed, unfused_compressed, rtol=RTOL, atol=ATOL
         )
+
+
+@requires_qsa_kernels
+def test_qsa_prepare_ignores_a_ring_on_the_null_block():
+    """Every cache group shares the null block, so a ring there holds other
+    groups' data: cached positions read from it can index outside the RoPE
+    table. Both compression paths must read it as zeros."""
+    device = torch.device("cuda")
+    # The group at positions 0-3 starts in the ring and ends in this step.
+    logical_positions = torch.arange(2, 6, device=device)
+    query_len = logical_positions.numel()
+    query_start_loc = torch.tensor([0, query_len], dtype=torch.int32, device=device)
+    null_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    token_to_req = torch.zeros(query_len, dtype=torch.int32, device=device)
+    compressed_slots = compressed_qsa_slot_mapping(
+        null_table + 1, token_to_req, logical_positions, COMP_PAGE, CR
+    )
+    k_work = torch.tensor([[0, 0], [-1, -1]], dtype=torch.int32, device=device)
+    projected_qk = torch.randn(
+        query_len, (HQ + 1) * D, dtype=torch.bfloat16, device=device
+    )
+    raw_keys = projected_qk[:, HQ * D :]
+    norm_weight = torch.zeros(D, dtype=torch.bfloat16, device=device)
+    cos_sin = torch.randn(32, D // 2, dtype=torch.bfloat16, device=device)
+    main = _make_main_inputs(query_len, fp8_cache=False)
+
+    def compress(ring_position: int, ring_key: float):
+        ring = torch.full(
+            (2, 8, 1, D + 12), ring_key, dtype=torch.bfloat16, device=device
+        )
+        ring_positions = ring[..., ROPE_POS_OFFSET:].view(torch.int64)
+        ring_positions.fill_(ring_position)
+        compressed = torch.zeros(
+            2, COMP_PAGE, 1, D, dtype=torch.bfloat16, device=device
+        )
+        qsa_prepare(
+            projected_qk[:, : HQ * D],
+            raw_keys,
+            logical_positions,
+            cos_sin,
+            norm_weight,
+            norm_weight,
+            EPS,
+            torch.empty(query_len, HQ, D, dtype=torch.bfloat16, device=device),
+            ring,
+            torch.full_like(logical_positions, -1),
+            null_table,
+            query_start_loc,
+            logical_positions,
+            compressed,
+            compressed_slots,
+            k_work,
+            compress_ratio=CR,
+            mrope_section=None,
+            rope_pos_offset=ROPE_POS_OFFSET,
+            **main,
+        )
+        pooled, first_positions = qsa_compress_groups_with_ratio(
+            raw_keys.reshape(-1, 1, D),
+            logical_positions.view(-1, 1, 1).expand(-1, 1, 3),
+            ring[..., :D],
+            null_table,
+            token_to_req,
+            query_start_loc,
+            logical_positions,
+            compressed_slots,
+            CR,
+            ring_positions,
+        )
+        group_end = compressed_slots >= 0
+        return compressed, pooled[group_end], first_positions[group_end]
+
+    # In-range garbage, so that reading it changes the result, not faults.
+    garbage = compress(ring_position=7, ring_key=3.0)
+    zeros = compress(ring_position=0, ring_key=0.0)
+    assert zeros[0].any()
+    for actual, expected in zip(garbage, zeros):
+        assert torch.equal(actual, expected)
