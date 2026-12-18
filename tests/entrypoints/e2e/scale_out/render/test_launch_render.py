@@ -531,6 +531,48 @@ def test_render_skip_model_name_validation(local_chat_model):
     assert response.json()["token_ids"] == [3]
 
 
+def test_render_unknown_model_returns_404_with_runtime_lora_updating(local_chat_model):
+    """Unknown models on a render server must return 404 even when
+    VLLM_ALLOW_RUNTIME_LORA_UPDATING is enabled."""
+    served_name = "test-model"
+    with RemoteLaunchRenderServer(
+        local_chat_model,
+        [
+            "--host",
+            "127.0.0.1",
+            "--tokenizer-mode",
+            "hf",
+            "--served-model-name",
+            served_name,
+        ],
+        env_dict={"VLLM_ALLOW_RUNTIME_LORA_UPDATING": "1"},
+    ) as server:
+        for path, payload in (
+            (
+                "v1/chat/completions/render",
+                {
+                    "model": "nonexistent-model",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                },
+            ),
+            (
+                "tokenize",
+                {"model": "nonexistent-model", "prompt": "Hello"},
+            ),
+        ):
+            response = httpx.post(server.url_for(path), json=payload, timeout=10)
+            assert response.status_code == 404, response.text
+            assert response.json()["error"] == {
+                "message": (
+                    "The model `nonexistent-model` does not exist. "
+                    f"Valid aliases: {served_name}."
+                ),
+                "type": "NotFoundError",
+                "param": "model",
+                "code": 404,
+            }
+
+
 @pytest.mark.asyncio
 async def test_render_is_fast(client):
     """Render should complete quickly since there is no inference."""

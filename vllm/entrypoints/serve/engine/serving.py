@@ -61,6 +61,7 @@ class BaseServing:
             return None
         if (
             envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING
+            and isinstance(self.models, OpenAIServingModels)
             and request.model
             and (load_result := await self.models.resolve_lora(request.model))
         ):
