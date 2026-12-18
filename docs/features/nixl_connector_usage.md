@@ -519,7 +519,8 @@ also invalidates every entry on the prefiller.
 
 Validation currently requires pull mode, prefix caching, and a single KV cache
 group, and does not support `kv_buffer_device="cpu"`, bidirectional transfer,
-or context or pipeline parallelism. The partial last block of a prompt is not
+or decode context or pipeline parallelism (prefill context parallelism is
+supported). The partial last block of a prompt is not
 validated. See the [design](../design/nixl_kv_block_identity.md) for details.
 
 ### For NVIDIA GB-series GPUs
