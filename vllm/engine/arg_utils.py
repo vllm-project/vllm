@@ -73,6 +73,7 @@ from vllm.config import (
     WeightTransferConfig,
     get_attr_docs,
 )
+from vllm.config.attention import DSAPrefillBackend
 from vllm.config.cache import (
     CacheDType,
     KVOffloadingBackend,
@@ -823,6 +824,7 @@ class EngineArgs:
     )
     model_impl: str = ModelConfig.model_impl
     attention_backend: AttentionBackendEnum | None = AttentionConfig.backend
+    dsa_prefill_backend: DSAPrefillBackend | None = AttentionConfig.dsa_prefill_backend
 
     kv_cache_dtype_skip_layers: list[str] = get_field(
         CacheConfig, "kv_cache_dtype_skip_layers"
@@ -1152,6 +1154,9 @@ class EngineArgs:
         )
         attention_group.add_argument(
             "--attention-backend", **attention_kwargs["backend"]
+        )
+        attention_group.add_argument(
+            "--dsa-prefill-backend", **attention_kwargs["dsa_prefill_backend"]
         )
 
         # Mamba arguments
@@ -2870,6 +2875,15 @@ class EngineArgs:
 
         # Attention config overrides
         attention_config = copy.deepcopy(self.attention_config)
+        if self.dsa_prefill_backend is not None:
+            if attention_config.dsa_prefill_backend is not None:
+                raise ValueError(
+                    "dsa_prefill_backend and attention_config.dsa_prefill_backend "
+                    "are mutually exclusive"
+                )
+            attention_config = replace(
+                attention_config, dsa_prefill_backend=self.dsa_prefill_backend
+            )
         if self.attention_backend is not None:
             if attention_config.backend is not None:
                 raise ValueError(
@@ -2880,6 +2894,11 @@ class EngineArgs:
                 attention_config,
                 backend=self.attention_backend,
             )
+        if attention_config.dsa_prefill_backend == "flashmla_sparse_q8" and (
+            not model_config.use_mla
+            or not hasattr(model_config.hf_text_config, "index_topk")
+        ):
+            raise ValueError("flashmla_sparse_q8 requires a sparse MLA model")
 
         # Batch-invariant mode requires deterministic attention behavior.
         # If no backend is explicitly requested, prefer Triton Attention.

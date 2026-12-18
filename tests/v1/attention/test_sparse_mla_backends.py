@@ -6000,6 +6000,7 @@ def test_flashmla_fp8_paths_accept_decode_subset(monkeypatch, use_mixed_batch: b
     )
     impl = SimpleNamespace(
         kv_cache_dtype="fp8_ds_mla",
+        use_q8_prefill=False,
         topk_indices_buffer=topk_indices,
         num_heads=2,
         kv_lora_rank=1,

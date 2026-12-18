@@ -1,0 +1,52 @@
+{
+  "repository": "sgl-project/sglang",
+  "commit": "e4a40a71f84c73196e9b189fbeb01d0752733b43",
+  "comparison_commit": "27bc1a0615b6e49a19ed10b67fa7c07f8447547a",
+  "license": "Apache-2.0",
+  "files": [
+    {
+      "path": "upstream/config.h",
+      "sha256": "9a1c85a2f7b0fee559ba00477786fd247eac874ad4b7345bf2dec1514e655a71",
+      "github_blob_sha": "f81b933655d46d6a63e1feb8e061873d56576667",
+      "source_url": "https://github.com/sgl-project/sglang/blob/e4a40a71f84c73196e9b189fbeb01d0752733b43/python/sglang/kernels/jit/csrc/sparse_mla_q8kv8_prefill_sm90/config.h",
+      "upstream_sha256": "cf5ac5b5f0f8d69f4a6d093a51df08be7f8ec1a7137508c6f6ade32431a5759b"
+    },
+    {
+      "path": "upstream/defines.h",
+      "sha256": "89c365d662f0f15e264999b5556a6627f6c61a254411ab28de79853e4a98bf1a",
+      "github_blob_sha": "fc6758ed98ab5c82136a44ba06779acef321585d",
+      "source_url": "https://github.com/sgl-project/sglang/blob/e4a40a71f84c73196e9b189fbeb01d0752733b43/python/sglang/kernels/jit/csrc/sparse_mla_q8kv8_prefill_sm90/defines.h"
+    },
+    {
+      "path": "upstream/dense_fp8_transpose_v.h",
+      "sha256": "42330889541bf80258014c8984fcc1b2c9dc42bdbc64018a06f6fb58db5fdaf0",
+      "github_blob_sha": "151100a3b43b6a05ef2d0cfd1c23d313d9475655",
+      "source_url": "https://github.com/sgl-project/sglang/blob/e4a40a71f84c73196e9b189fbeb01d0752733b43/python/sglang/kernels/jit/csrc/sparse_mla_q8kv8_prefill_sm90/dense_fp8_transpose_v.h"
+    },
+    {
+      "path": "upstream/dense_fp8_utils.h",
+      "sha256": "34165574c9498c1fc2189b495f36d7177eb6ca113dfdcc68800e3f60fba87443",
+      "github_blob_sha": "3ddcfc1a6a20014364c839529eab86f524c909fb",
+      "source_url": "https://github.com/sgl-project/sglang/blob/e4a40a71f84c73196e9b189fbeb01d0752733b43/python/sglang/kernels/jit/csrc/sparse_mla_q8kv8_prefill_sm90/dense_fp8_utils.h"
+    },
+    {
+      "path": "upstream/helpers.h",
+      "sha256": "331ff0405e757a62c53cc21e0936b399725e8395165803e1d65f392090c811c9",
+      "github_blob_sha": "6bed8ed988b1f14703a38f08d249ca03cda07235",
+      "source_url": "https://github.com/sgl-project/sglang/blob/e4a40a71f84c73196e9b189fbeb01d0752733b43/python/sglang/kernels/jit/csrc/sparse_mla_q8kv8_prefill_sm90/helpers.h"
+    },
+    {
+      "path": "upstream/kernel.cuh",
+      "sha256": "7b7335b30257af2603186ee71714866d6d45180a51ffbbfb65c758ab3e5e36e7",
+      "github_blob_sha": "9e1f47a71eff2480bb5ff73fb14060497a2ea1bf",
+      "source_url": "https://github.com/sgl-project/sglang/blob/e4a40a71f84c73196e9b189fbeb01d0752733b43/python/sglang/kernels/jit/csrc/sparse_mla_q8kv8_prefill_sm90/kernel.cuh",
+      "upstream_sha256": "6806c0002eeecfdd5522b506943def8fabad3a2041508cae07268f3598d1d644"
+    },
+    {
+      "path": "upstream/params.h",
+      "sha256": "e4dd80e30f31c1ac368ce6f5c1bd95e2b2e4d753d0853c1dd4309e498bfcf0c9",
+      "github_blob_sha": "5a522f04e083caaf0c72d537666d7ced2400800f",
+      "source_url": "https://github.com/sgl-project/sglang/blob/e4a40a71f84c73196e9b189fbeb01d0752733b43/python/sglang/kernels/jit/csrc/sparse_mla_q8kv8_prefill_sm90/params.h"
+    }
+  ]
+}

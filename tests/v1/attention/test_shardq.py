@@ -31,6 +31,7 @@ from vllm.distributed.parallel_state import (
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.attention.ops import shardq
+from vllm.v1.attention.ops.mla_q8_prefill import build_q8_prefill_plan
 from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     allocate_shardq_buffers,
@@ -283,6 +284,47 @@ def test_zigzag_split_partitions_tokens(world, lens):
         for idx in per_rank
     ]
     assert max(positions) - min(positions) <= sum(4 * n for n in lens)
+
+
+@pytest.mark.parametrize("decode_lens", [[], [1, 4]])
+@pytest.mark.parametrize("capacity", [9000, 20000])
+def test_q8_prefill_chunks_follow_exchanged_rows(decode_lens, capacity):
+    """Each rank gathers the contexts of its queries, excluding decode and MTP."""
+    prefill_lens = [5, 65, 300, 7000]
+    seq_lens = np.array([100] * len(decode_lens) + [2049, 3000, 4096, 9000])
+    starts = np.r_[0, np.cumsum(decode_lens + prefill_lens)]
+    token_ids, counts = zigzag_split(np.array(prefill_lens), 8)
+    req_ids = np.repeat(np.arange(len(decode_lens), len(seq_lens)), prefill_lens)
+    for local_ids in np.split(token_ids, np.cumsum(counts)[:-1]):
+        plan = build_q8_prefill_plan(
+            starts, seq_lens, sum(decode_lens), local_ids, capacity
+        )
+        next_row = 0
+        local_reqs = req_ids[local_ids]
+        for first, end, row, stop, offsets in plan:
+            assert first >= len(decode_lens)
+            assert row == next_row < stop
+            np.testing.assert_array_equal(
+                offsets, np.r_[0, seq_lens[first:end].cumsum()]
+            )
+            assert offsets[-1] <= capacity
+            np.testing.assert_array_equal(
+                np.flatnonzero((local_reqs >= first) & (local_reqs < end)),
+                np.arange(row, stop),
+            )
+            next_row = stop
+        assert next_row == len(local_ids)
+
+
+@pytest.mark.parametrize(
+    "prefix, capacity, reason",
+    [(3, 4096, "request boundary"), (4, 4095, "reserved workspace")],
+)
+def test_q8_prefill_rejects_partial_request_context(prefix, capacity, reason):
+    with pytest.raises(ValueError, match=reason):
+        build_q8_prefill_plan(
+            np.array([0, 4, 69]), np.array([100, 4096]), prefix, np.arange(8), capacity
+        )
 
 
 @pytest.mark.parametrize("num_spec", [0, 2])

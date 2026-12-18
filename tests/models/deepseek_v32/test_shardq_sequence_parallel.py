@@ -19,15 +19,16 @@ from vllm.platforms import current_platform
 
 
 @pytest.fixture(scope="module")
-def shardq_checkpoint(tmp_path_factory):
+def shardq_checkpoint(tmp_path_factory, request):
     path = tmp_path_factory.mktemp("deepseek_v32_shardq")
+    heads = getattr(request, "param", 16)
     config = DeepseekV32Config(
         vocab_size=1024,
         hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=2,
-        num_attention_heads=16,
-        num_key_value_heads=16,
+        num_attention_heads=heads,
+        num_key_value_heads=heads,
         kv_lora_rank=512,
         q_lora_rank=128,
         qk_nope_head_dim=128,
@@ -433,4 +434,65 @@ def test_rocm_shardq_matches_head_sharded_prefill(
         outputs_1_lst=outputs[1],
         name_0="head-sharded",
         name_1="ShardQ",
+    )
+
+
+@pytest.mark.distributed(num_gpus=8)
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability(90)
+    or current_platform.device_count() < 8,
+    reason="Q8KV8 ShardQ requires eight SM90 GPUs",
+)
+@pytest.mark.parametrize("shardq_checkpoint", [64], indirect=True)
+def test_q8_prefill_with_mtp(
+    vllm_runner, shardq_mtp_checkpoint, caplog_mp_spawn, monkeypatch
+):
+    """The fused target must run Q8 even while the short prompt is decoding."""
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    # Both initial 384-token chunks fit in top-k. Only the next mixed step
+    # meets both the context and prefill thresholds, as the tail is too short.
+    prompts = [
+        {"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in (384, 1420)
+    ]
+    sampling = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=16)
+    outputs = []
+    for backend in (None, "flashmla_sparse_q8"):
+        with (
+            caplog_mp_spawn(logging.INFO) as logs,
+            vllm_runner(
+                shardq_mtp_checkpoint,
+                tensor_parallel_size=8,
+                skip_tokenizer_init=True,
+                dtype="bfloat16",
+                enforce_eager=True,
+                disable_log_stats=False,
+                speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+                max_model_len=2048,
+                max_num_batched_tokens=768,
+                max_num_seqs=2,
+                enable_chunked_prefill=True,
+                enable_prefix_caching=False,
+                block_size=64,
+                kv_cache_dtype="fp8_ds_mla",
+                dsa_prefill_backend=backend,
+                attention_config={
+                    "backend": "FLASHMLA_SPARSE",
+                    "sparse_mla_shard_q_min_tokens": 512,
+                },
+                gpu_memory_utilization=0.1,
+            ) as runner,
+        ):
+            result = runner.llm.generate(prompts, sampling, use_tqdm=False)
+            metrics = {m.name: m for m in runner.llm.get_metrics()}
+            assert metrics["vllm:spec_decode_num_draft_tokens"].value > 0
+            runs = [r.outputs[0] for r in result]
+            assert all(len(r.token_ids) == 8 for r in runs)
+            outputs.append([(list(r.token_ids), "", r.logprobs) for r in runs])
+        assert ("Q8KV8_PREFILL_EXEC" in logs.text) == (backend == "flashmla_sparse_q8")
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="ShardQ",
+        name_1="ShardQ with Q8KV8 prefill",
     )

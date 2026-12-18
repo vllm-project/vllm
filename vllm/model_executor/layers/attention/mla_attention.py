@@ -636,6 +636,21 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             extra_impl_args["topk_indices_buffer"] = topk_indices_buffer
             if index_group_builder is not None:
                 extra_impl_args["index_group_builder"] = index_group_builder
+            if (
+                shardq_eligible
+                and get_current_vllm_config().attention_config.dsa_prefill_backend
+                == "flashmla_sparse_q8"
+            ):
+                # Sink-aware variants share the FlashMLA name but have a
+                # different softmax denominator.
+                if (
+                    self.attn_backend.get_name() != "FLASHMLA_SPARSE"
+                    or self.attn_backend.supports_sink()
+                ):
+                    raise ValueError(
+                        "flashmla_sparse_q8 requires FLASHMLA_SPARSE without sinks"
+                    )
+                extra_impl_args["use_q8_prefill"] = True
 
         impl_cls = cast(type[MLAAttentionImpl], self.attn_backend.get_impl_cls())
         impl = impl_cls(

@@ -703,6 +703,40 @@ def test_attention_config():
         engine_args.create_engine_config()
 
 
+def test_dsa_prefill_backend_cli_alias(tmp_path):
+    """The shorthand must not silently override an explicit nested backend."""
+    from transformers import OPTConfig
+
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    option = ["--model", str(tmp_path), "--dsa-prefill-backend", "flashmla_sparse_q8"]
+    args = EngineArgs.from_cli_args(parser.parse_args(option))
+    assert args.dsa_prefill_backend == "flashmla_sparse_q8"
+    assert args.attention_config.dsa_prefill_backend is None
+    with pytest.raises(ValueError, match="requires a sparse MLA model"):
+        args.create_engine_config()
+    args = EngineArgs.from_cli_args(
+        parser.parse_args(
+            option + ["--attention-config.dsa_prefill_backend", "flashmla_sparse_q8"]
+        )
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        args.create_engine_config()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"sparse_mla_shard_q": False},
+        {"sparse_mla_shard_q_mode": "fuse_sp"},
+        {"hisparse_config": {}},
+    ],
+)
+def test_q8_prefill_rejects_incompatible_shardq_layouts(options):
+    with pytest.raises(ValueError, match="flashmla_sparse_q8 requires"):
+        AttentionConfig(dsa_prefill_backend="flashmla_sparse_q8", **options)
+
+
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("from_cli", [False, True], ids=["python", "cli"])
 def test_attention_backend_rejects_torch_sdpa(from_cli):
