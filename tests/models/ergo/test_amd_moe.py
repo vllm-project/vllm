@@ -208,13 +208,28 @@ def _ulysses_weights_built(model) -> bool:
     )
 
 
+def _reload_refills_ulysses_weights(worker) -> bool:
+    """Reload one layer's O weight, doubled, in kernel format; whether the
+    Ulysses O weight holds it."""
+    from vllm.distributed import get_tensor_model_parallel_rank
+
+    model = worker.model_runner.get_model()
+    attn = model.model.layers[0].attention
+    (name,) = [n for n, p in model.named_parameters() if p is attn.wo.weight]
+    worker.reload_weights([(name, 2 * attn.wo.weight)], is_checkpoint_format=False)
+    tp_size = attn.ulysses_weights[1].shape[1] // attn.wo.weight.shape[1]
+    shard = attn.ulysses_weights[1].chunk(tp_size, dim=1)
+    return torch.equal(shard[get_tensor_model_parallel_rank()], attn.wo.weight)
+
+
 @_spawned_multi_gpu_test(num_gpus=2)
 def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monkeypatch):
     """TP2 + EP scores prompts the same with every forward token-sharded
     (reduce-scatter / all-gather), with and without Ulysses attention, as with
     the all-reduced residual stream, including a five-token prompt run alone,
-    which leaves rank 1 a padding row. The sharded decode steps decode the same
-    captured in CUDA graphs as run eagerly."""
+    which leaves rank 1 a padding row. The sharded decode steps, with and
+    without Ulysses attention, decode the same captured in CUDA graphs as run
+    eagerly, and a weight reload refills the Ulysses weights."""
     # `apply_model` sends a function to the workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
@@ -239,6 +254,7 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
         "sharded": (1, True, "off"),
         "ulysses": (1, True, "full"),
         "graphs": (1, False, "off"),
+        "ulysses_graphs": (1, False, "full"),
     }
     for arm, (min_tokens, eager, ulysses) in arms.items():
         monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", str(min_tokens))
@@ -254,8 +270,8 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
         ) as llm:
             built = llm.llm.apply_model(_ulysses_weights_built)
             assert built == [ulysses == "full"] * 2, built
-            if min_tokens and ulysses == "off":
-                decoded[eager] = _greedy(llm.llm.generate(prompts, greedy))
+            if min_tokens:
+                decoded[ulysses, eager] = _greedy(llm.llm.generate(prompts, greedy))
             if not eager:
                 continue
             llm.llm.apply_model(_count_reduce_scatters)
@@ -265,6 +281,9 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
             calls = llm.llm.apply_model(_num_reduce_scatters)
             assert len(calls) == 2, calls
             assert all((n > 0) is (min_tokens > 0) for n in calls), calls
+            if ulysses == "full":
+                refilled = llm.llm.collective_rpc(_reload_refills_ulysses_weights)
+                assert refilled == [True] * 2, refilled
     ref_token, ref = first["all_reduce"]
     for arm in ("sharded", "ulysses"):
         _assert_close(outputs["all_reduce"], outputs[arm])
@@ -272,8 +291,12 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
         _assert_close(
             torch.tensor([ref.logprob]), torch.tensor([first[arm][1].logprob])
         )
-    assert decoded[True][0] == decoded[False][0], decoded
-    _assert_close(decoded[True][1], decoded[False][1])
+    for ulysses in ("off", "full"):
+        (eager_ids, eager_lps), (graph_ids, graph_lps) = (
+            decoded[ulysses, eager] for eager in (True, False)
+        )
+        assert eager_ids == graph_ids, decoded
+        _assert_close(eager_lps, graph_lps)
 
 
 def _greedy(request_outputs) -> tuple[list[list[int]], torch.Tensor]:

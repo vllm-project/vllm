@@ -18,7 +18,8 @@ def sp_reduce_scatter_fp32(x: torch.Tensor) -> torch.Tensor:
     """
     comm = get_tp_group().device_communicator
     aiter = getattr(comm, "aiter_ar_comm", None)
-    if getattr(comm, "use_aiter_tp_all_gather", False) and not aiter.disabled:
+    use_aiter = getattr(comm, "use_aiter_tp_all_gather", False)
+    if use_aiter and aiter is not None and not aiter.disabled:
         tp_size = get_tensor_model_parallel_world_size()
         sp_pad = (-x.shape[0]) % tp_size
         padded = torch.nn.functional.pad(x, (0, 0, 0, sp_pad)) if sp_pad else x

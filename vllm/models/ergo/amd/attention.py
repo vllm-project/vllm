@@ -105,16 +105,18 @@ class ErgoAttention(nn.Module):
                 and not backend.forward_includes_kv_cache_update
             )
         self.akr = ErgoAttentionKernels(self, is_local)
-        # Set by `build_ulysses_weights`.
+        # Set by `ErgoModel` for `ulysses_prefill`.
+        self.ulysses = False
         self.ulysses_weights: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def process_weights_after_loading(self) -> None:
+        if self.ulysses:
+            self._gather_ulysses_weights()
         self.akr.load(self)
 
-    def build_ulysses_weights(self) -> int:
-        """Gather the full QKV (per rank `[q|k|v]`, in rank order) and O weights;
-        returns their bytes. A reload refills them in place. Runs before
-        `process_weights_after_loading` packs the weights for `amd_kernels`."""
+    def _gather_ulysses_weights(self) -> None:
+        """Gather the full QKV (per rank `[q|k|v]`, in rank order) and O weights,
+        before `akr.load` packs them. A reload refills them in place."""
         if {self.wqkv.weight.dtype, self.wo.weight.dtype} != {torch.bfloat16}:
             raise ValueError("Ergo ulysses_prefill needs BF16 attention weights.")
         qkv = tensor_model_parallel_all_gather(self.wqkv.weight.data.contiguous(), 0)
@@ -124,7 +126,6 @@ class ErgoAttention(nn.Module):
         else:
             for held, new in zip(self.ulysses_weights, (qkv, o)):
                 held.copy_(new)
-        return qkv.nbytes + o.nbytes
 
     def forward(
         self,

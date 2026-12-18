@@ -258,6 +258,8 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 )
         self.sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
         self.ulysses_prefill = ulysses_prefill_enabled(vllm_config)
+        for layer in self.layers:
+            layer.attention.ulysses = self.ulysses_prefill
         self.vocab_table = None
         self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
         if self.use_vocab_table and not replicated_vocab_table_enabled():
@@ -274,6 +276,13 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
 
     def process_weights_after_loading(self) -> None:
         self._prepare_boundaries()
+        if self.ulysses_prefill:
+            nbytes = sum(
+                w.nbytes for m in self.layers for w in m.attention.ulysses_weights
+            )
+            logger.info_once(
+                "Ergo Ulysses prefill: full QKV/O weights %.2f GiB.", nbytes / 2**30
+            )
         if self.use_vocab_table:
             self._prepare_vocab_table()
 
@@ -294,6 +303,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                     )
                     self.sequence_parallel = self.ulysses_prefill = False
                     for m in self.layers:
+                        m.attention.ulysses = False
                         m.attention.ulysses_weights = None
                 ffn.experts.routed_experts.moe_config.skip_final_all_reduce = False
                 ffn.shared_down_proj.reduce_results = True
@@ -628,13 +638,4 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         loaded = AutoWeightsLoader(self).load_weights(
             self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper
         )
-        if self.model.ulysses_prefill:
-            # Built at load so that the KV cache sizing accounts for them.
-            nbytes = sum(
-                layer.attention.build_ulysses_weights() for layer in self.model.layers
-            )
-            logger.info(
-                "Ergo Ulysses prefill: full QKV/O weights built (%.2f GiB).",
-                nbytes / 2**30,
-            )
         return loaded
