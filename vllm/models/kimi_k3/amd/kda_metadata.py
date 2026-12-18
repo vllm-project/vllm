@@ -3,7 +3,7 @@
 """ROCm Kimi-K3 specialization of GDN attention metadata.
 
 The request classification and cudagraph staging intentionally mirror
-``GDNAttentionMetadataBuilder``. Only the FLA chunk metadata is built
+`GDNAttentionMetadataBuilder`. Only the FLA chunk metadata is built
 differently on device rather than on the host.
 """
 
@@ -12,7 +12,6 @@ from dataclasses import replace
 import torch
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
@@ -28,8 +27,6 @@ from vllm.v1.attention.backends.gdn_attn import (
 )
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import KVCacheSpec
-
-logger = init_logger(__name__)
 
 _BLOCK_T = 256
 _MIN_BLOCK_N = 128
