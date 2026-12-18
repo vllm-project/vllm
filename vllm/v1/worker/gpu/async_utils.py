@@ -12,6 +12,7 @@ import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.platforms import current_platform
 from vllm.v1.outputs import (
+    ActivationScores,
     AsyncModelRunnerOutput,
     KVConnectorOutput,
     LogprobsTensors,
@@ -128,6 +129,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        activation_scores: tuple[torch.Tensor, np.ndarray] | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -140,6 +142,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
+        self.activation_scores = activation_scores
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
@@ -176,6 +179,10 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self.sampling_mask_tensors = (
                     sampler_output.sampling_mask_tensors.to_cpu_nonblocking()
                 )
+            self.activation_scores_np: tuple[np.ndarray, np.ndarray] | None = None
+            if activation_scores is not None:
+                scores, cu_num_logits_np = activation_scores
+                self.activation_scores_np = (async_copy_to_np(scores), cu_num_logits_np)
             self.prompt_logprobs_dict = {
                 k: v.to_cpu_nonblocking() if v is not None else None
                 for k, v in self.model_runner_output.prompt_logprobs_dict.items()
@@ -226,6 +233,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
         if self.sampling_mask_tensors is not None:
             self.model_runner_output.sampling_masks = (
                 self.sampling_mask_tensors.tolists(self.num_sampled_tokens_np)
+            )
+
+        if self.activation_scores_np is not None:
+            self.model_runner_output.activation_scores = ActivationScores(
+                *self.activation_scores_np
             )
 
         if self.num_nans is not None:
