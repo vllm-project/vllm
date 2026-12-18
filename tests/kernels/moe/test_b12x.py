@@ -949,6 +949,56 @@ def test_b12x_moe_reload_reprepares_current_parameters(
     assert prepared_inputs[-1][3] is layer.w2_weight_scale
 
 
+@pytest.mark.parametrize("activation_dtype", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize(
+    ("kernel_order", "expected_layout"), [(False, "w31"), (True, "w13")]
+)
+def test_b12x_nvfp4_passes_prepared_w13_layout(
+    monkeypatch: pytest.MonkeyPatch,
+    activation_dtype: str,
+    kernel_order: bool,
+    expected_layout: str,
+) -> None:
+    # Stop at the provider boundary so the real expert preparation can run on CPU.
+    layouts: list[str] = []
+    plan = SimpleNamespace(discards_source_parameters=False)
+
+    def plan_weights(*, w13_layout: str, **kwargs):
+        layouts.append(w13_layout)
+        return plan
+
+    extension = SimpleNamespace(
+        plan_weights=plan_weights,
+        prepare_weights=lambda **_: SimpleNamespace(plan=plan),
+    )
+    monkeypatch.setattr(b12x, "_require_b12x_fused_moe", lambda: extension)
+    monkeypatch.setattr(b12x, "_is_current_stream_capturing", lambda: False)
+
+    experts = B12xExperts(
+        make_dummy_moe_config(num_experts=2, hidden_dim=4, intermediate_size=8),
+        _quant_config("nvfp4", activation_dtype),
+    )
+    layer = SimpleNamespace(
+        activation=MoEActivation.SILU,
+        apply_router_weight_on_input=False,
+        w13_weight=torch.zeros((2, 16, 2), dtype=torch.uint8),
+        w2_weight=torch.zeros((2, 4, 4), dtype=torch.uint8),
+        w13_weight_scale=torch.ones((2, 16, 1), dtype=torch.uint8),
+        w2_weight_scale=torch.ones((2, 4, 1), dtype=torch.uint8),
+        w13_weight_scale_2=torch.ones(2),
+        w2_weight_scale_2=torch.ones(2),
+        w13_input_scale=torch.ones(2),
+        w2_input_scale=torch.ones(2),
+    )
+
+    if kernel_order:
+        layer._b12x_nvfp4_kernel_order = True
+
+    experts.process_weights_after_loading(layer)
+
+    assert layouts == [expected_layout]
+
+
 def test_b12x_source_release_preserves_prepared_storage_owner() -> None:
     layer = torch.nn.Module()
     for name, shape in (
@@ -1610,3 +1660,4 @@ def test_native_b12x_checkpoint_conversion_after_same_address_update(
         assert (w13.data_ptr(), w13_scale.data_ptr()) == addresses
         assert torch.all(w13[:, :128] == replacement)
         assert torch.all(w13_scale[:, :128] == replacement + 2)
+        assert getattr(layer, "_b12x_nvfp4_kernel_order", False) is True
