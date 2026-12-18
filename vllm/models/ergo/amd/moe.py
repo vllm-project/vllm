@@ -613,7 +613,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self._prepare_amd_kernels(experts)
 
     def _prepare_amd_kernels(self, experts) -> None:
-        if self.tp_experts or self.is_sequence_parallel:
+        if self.is_sequence_parallel:
+            return
+        if self.tp_experts:
+            if self.use_colshard:
+                if self.akr_shared_weights:
+                    self.akr_shared = AkrRelu2Mlp.prepare(
+                        "shared_ffn", self.shared_up_proj, self.shared_down_proj
+                    )
+                self.overlap_shared = ROUTES.on("shared_overlap")
             return
         if self.akr_shared_weights:
             self.akr_shared = AkrRelu2Mlp.prepare(
@@ -832,6 +840,18 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             return sp_reduce_scatter(routed), sp_reduce_scatter(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
+        if self.use_colshard and self.overlap_shared and not self.is_sequence_parallel:
+            stream = aux_stream()
+            assert stream is not None
+            stream.wait_stream(torch.cuda.current_stream())
+            router_logits, _ = self.gate(x)
+            routed = self.experts(hidden_states=x, router_logits=router_logits)
+            with torch.cuda.stream(stream):
+                shared = self._shared_partial(x)
+            torch.cuda.current_stream().wait_stream(stream)
+            if self.shared_down_proj.reduce_results:
+                shared = tensor_model_parallel_all_reduce(shared)
+            return routed, shared
         shared = self._shared_expert(x)
         # In K-sharded TP mode the hook swaps the partial shared row for the
         # reduced one; in column-sharded mode shared_down_proj reduces itself.
