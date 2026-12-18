@@ -4,6 +4,7 @@
 import copy
 import getpass
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -2251,6 +2252,14 @@ class VllmConfig:
                     "HiSparse requires --scheduler-reserve-full-isl; remove "
                     "--no-scheduler-reserve-full-isl."
                 )
+            if self.parallel_config.use_ubatching:
+                # Prefill steps stage host rows per step, not per microbatch,
+                # so only decode steps are microbatched.
+                logger.warning_once(
+                    "HiSparse microbatches only decode steps; ignoring "
+                    "dbo_prefill_token_threshold."
+                )
+                self.parallel_config.dbo_prefill_token_threshold = sys.maxsize
             if (
                 self.model_config is not None
                 and not hasattr(self.model_config.hf_text_config, "index_topk")
