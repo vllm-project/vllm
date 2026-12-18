@@ -8,8 +8,10 @@ import pytest
 import torch
 from PIL import Image
 from pydantic import TypeAdapter, ValidationError
+from transformers import BertConfig, BertTokenizer
 
 from vllm import PoolingParams
+from vllm.config import DeviceConfig, ModelConfig, VllmConfig
 from vllm.entrypoints.pooling.embed.io_processor import EmbedIOProcessor
 from vllm.entrypoints.pooling.embed.protocol import (
     CohereEmbedRequest,
@@ -29,6 +31,8 @@ from vllm.inputs import mm_input, tokens_input
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
+from vllm.renderers.hf import HfRenderer
+from vllm.tokenizers.hf import get_cached_tokenizer
 
 
 class TestEmbeddingRequestParsing:
@@ -269,6 +273,54 @@ class TestCohereEmbedRequestParsing:
             )
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("options", "limit", "expected"),
+    [
+        ({}, 4, [1, 3, 4, 2]),
+        ({"truncate": "END", "max_tokens": 4}, 16, [1, 3, 4, 2]),
+        ({"truncate": "START", "max_tokens": 4}, 16, [1, 7, 8, 2]),
+        ({"truncate": "NONE", "max_tokens": 4}, 16, [1, 3, 4, 5, 6, 7, 8, 2]),
+    ],
+    ids=["default-end", "end-max-tokens", "start", "none"],
+)
+def test_cohere_truncation_with_left_tokenizer(tmp_path, options, limit, expected):
+    """Cohere chooses the cut, not the tokenizer's configured truncation side."""
+    words = ["[UNK]", "[CLS]", "[SEP]", *"abcdef", "[PAD]", "[MASK]"]
+    tokenizer = BertTokenizer(
+        vocab={word: i for i, word in enumerate(words)}, truncation_side="left"
+    )
+    tokenizer.save_pretrained(tmp_path)
+    BertConfig(architectures=["BertModel"]).save_pretrained(tmp_path)
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            runner="pooling",
+            max_model_len=limit,
+            enforce_eager=True,
+        ),
+    )
+    renderer = HfRenderer(config, get_cached_tokenizer(tokenizer))
+    try:
+        io_processor = EmbedIOProcessor(config, renderer, None)
+        request = CohereEmbedRequest(texts=["a b c d e f"], **options)
+        ctx = PoolingServeContext(
+            request=request,
+            model_name="test-model",
+            request_id="test",
+            pooling_params=io_processor.create_pooling_params(request),
+            lora_request=None,
+            priorities=None,
+            prompt_extras=None,
+        )
+        (render_params,) = io_processor.get_request_factory_online(ctx)
+        rendered = io_processor.render(render_params)["prompts"]
+        assert rendered.get("prompt_token_ids") == expected
+    finally:
+        renderer.shutdown()
+
+
 class TestResolveTruncation:
     """Unit tests for EmbedIOProcessor._resolve_cohere_truncation."""
 
@@ -285,19 +337,19 @@ class TestResolveTruncation:
         req = self._make_request()
         tokens, side = EmbedIOProcessor._resolve_cohere_truncation(req)
         assert tokens == -1
-        assert side is None
+        assert side == "right"
 
     def test_truncate_end_explicit(self):
         req = self._make_request(truncate="END")
         tokens, side = EmbedIOProcessor._resolve_cohere_truncation(req)
         assert tokens == -1
-        assert side is None
+        assert side == "right"
 
     def test_truncate_end_with_max_tokens(self):
         req = self._make_request(truncate="END", max_tokens=128)
         tokens, side = EmbedIOProcessor._resolve_cohere_truncation(req)
         assert tokens == 128
-        assert side is None
+        assert side == "right"
 
     def test_truncate_none(self):
         req = self._make_request(truncate="NONE")
