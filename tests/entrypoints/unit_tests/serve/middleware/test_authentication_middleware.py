@@ -166,6 +166,20 @@ GUARDED_ROUTES: list[tuple[str, list[str]]] = [
     ("/inference/v1/generate", ["POST"]),
     ("/cohere/v2/chat", ["POST"]),
     ("/health", ["GET"]),
+    # Unauthenticated inference endpoints that must require --api-key auth.
+    # See docs/usage/security.md "Unprotected Endpoints".
+    ("/invocations", ["POST"]),
+    ("/generative_scoring", ["POST"]),
+    ("/pooling", ["POST"]),
+    ("/classify", ["POST"]),
+    ("/score", ["POST"]),
+    ("/rerank", ["POST"]),
+    # Unauthenticated operational control endpoints.
+    ("/scale_elastic_ep", ["POST"]),
+    ("/is_scaling_elastic_ep", ["GET"]),
+    ("/checkpoint/prepare", ["POST"]),
+    ("/abort_requests", ["POST"]),
+    ("/fault_tolerance/apply", ["POST"]),
 ]
 
 
