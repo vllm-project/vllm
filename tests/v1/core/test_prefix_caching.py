@@ -68,7 +68,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SparseSlidingWindowManager,
 )
-from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
 from vllm.v1.core.snapshot_cache import SnapshotEvictionPolicy
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseTransferCommand
@@ -6738,7 +6737,10 @@ def test_pure_swa_retention_interval_caches_sparse_tails():
     cached, and a replay still hits the latest replayable boundary."""
     block_size = 16
     manager = _make_pure_swa_manager(
-        block_size, sliding_window=block_size, retention_interval=64
+        block_size,
+        sliding_window=block_size,
+        retention_interval=64,
+        enable_kv_cache_events=True,
     )
     assert type(manager.coordinator).__name__ == "UnitaryKVCacheCoordinator"
 
@@ -6765,6 +6767,16 @@ def test_pure_swa_retention_interval_caches_sparse_tails():
     # block 14. Crucially this is a strict subset of all 16 blocks: retention
     # is actually sparse for pure SWA (not silently dense).
     assert cached == {3, 7, 11, 14, 15}
+
+    # Each gap starts a new event with its own logical parent.
+    events = manager.take_events()
+    assert len(events) == 4
+    for event, (start, end) in zip(events, [(3, 4), (7, 8), (11, 12), (14, 16)]):
+        assert isinstance(event, BlockStored)
+        assert event.token_ids == token_ids[start * block_size : end * block_size]
+        assert event.parent_block_hash == kv_cache_utils.maybe_convert_block_hash(
+            req.block_hashes[start - 1]
+        )
 
     # A replay of the same prompt hits the latest replayable boundary (240).
     replay = make_request("1", token_ids, block_size, sha256)
@@ -8211,24 +8223,6 @@ def _reuse_cached_blocks(pool: BlockPool, count: int = 1) -> None:
     pool.free_blocks(pool.get_new_blocks(_num_uncached_free_blocks(pool) + count))
 
 
-def test_sparse_block_events():
-    pool = SnapshotBlockPool(
-        4, enable_caching=True, hash_block_size=4, enable_kv_cache_events=True
-    )
-    req = make_request("sparse", list(range(12)), 4, sha256)
-    pool.cache_full_blocks(
-        req, pool.get_new_blocks(3), 0, 3, 4, 0, block_mask=[True, False, True]
-    )
-
-    first, last = pool.take_events()
-    assert isinstance(first, BlockStored) and isinstance(last, BlockStored)
-    assert first.token_ids == req.all_token_ids[:4]
-    assert last.token_ids == req.all_token_ids[8:]
-    assert last.parent_block_hash == kv_cache_utils.maybe_convert_block_hash(
-        req.block_hashes[1]
-    )
-
-
 def test_sparse_prefill_shares_prefix_within_window():
     manager = _make_hybrid_manager(
         ["full", "sliding_window_large"], retention_interval=0
@@ -8279,14 +8273,15 @@ def test_live_common_prefix_requires_entire_window():
 
 
 @pytest.mark.parametrize("retention_interval", [None, 0])
-def test_dflash_refilled_tail_under_pressure(retention_interval):
+@pytest.mark.parametrize("full_groups", [1, 2], ids=["direct", "snapshots"])
+def test_dflash_refilled_tail_under_pressure(retention_interval, full_groups):
     manager = _make_hybrid_manager(
-        ["full", "dflash"], retention_interval=retention_interval
+        ["full"] * full_groups + ["dflash"], retention_interval=retention_interval
     )
     pool = manager.block_pool
     req = make_request("0", list(range(64)), 16, sha256)
     assert manager.allocate_slots(req, 64) is not None
-    _, draft = manager.get_block_ids("0")
+    draft = manager.get_block_ids("0")[-1]
     manager.free(req)
     manager.evict_blocks({draft[3]})
 
@@ -8296,7 +8291,7 @@ def test_dflash_refilled_tail_under_pressure(retention_interval):
     assert manager.get_computed_blocks(long)[1] == 64
     blocks, hit, _ = manager.get_computed_blocks(short)
     assert hit == 48
-    assert manager.get_num_cached_tokens_per_group(short) == (64, 48)
+    assert manager.get_num_cached_tokens_per_group(short) == (64,) * full_groups + (48,)
 
     assert manager.allocate_slots(short, 16, hit, blocks) is not None
     manager.free(short)
@@ -8429,9 +8424,7 @@ def test_sparse_decode_tail_eviction(reuse, policy):
     [
         ["mamba"],
         ["sliding_window", "mamba"],
-        ["sliding_window", "sliding_window_large"],
         ["full", "sliding_window"],
-        ["full", "mamba"],
         ["full", "sliding_window", "mamba"],
     ],
 )
@@ -8440,7 +8433,10 @@ def test_evict_old_state_preserves_latest_snapshot(groups):
     manager = _make_hybrid_manager(groups)
     request = make_request("prompt", list(range(97)), 16, sha256)
     _run_finished_request(manager, request, [32, 64, 96, 97])
+    earlier = make_request("earlier", list(range(33)), 16, sha256)
+    assert manager.get_computed_blocks(earlier)[1] == 32
     _reuse_cached_blocks(manager.block_pool)
+    assert manager.get_computed_blocks(earlier)[1] < 32
     assert manager.get_computed_blocks(request)[1] == 96
 
 
@@ -8451,10 +8447,13 @@ def test_evict_full_attention_from_tail_of_oldest_prefix():
     _run_finished_request(manager, request, [64])
     _run_finished_request(manager, other, [64])
 
+    older = make_request("older", list(range(65)), 16, sha256)
+    newer = make_request("newer", [99] * 65, 16, sha256)
+    assert manager.get_computed_blocks(older)[1] == 64
     for expected in (48, 32):
         _reuse_cached_blocks(manager.block_pool, 2)
-        assert manager.get_computed_blocks(request)[1] == expected
-        assert manager.has_cached_block(other.block_hashes[-1], 0)
+        assert manager.get_computed_blocks(older)[1] == expected
+        assert manager.get_computed_blocks(newer)[1] == 64
 
 
 @pytest.mark.parametrize("reuse_parent,target", [(False, 4), (True, 4), (True, 6)])

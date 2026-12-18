@@ -99,6 +99,7 @@ def make_full_mamba_manager(
     num_prefill_checkpoint_blocks: int = 0,
     prefill_checkpoint_alignment: int | None = None,
     num_hash_lookahead_tokens: int = 0,
+    **kwargs,
 ):
     alignment = (
         (16 if prefill_checkpoint_alignment is None else prefill_checkpoint_alignment)
@@ -147,6 +148,7 @@ def make_full_mamba_manager(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        **kwargs,
     )
 
 
@@ -2997,7 +2999,10 @@ def test_dcp_truncated_partial_hit_reuses_materialized_block_without_chained_cow
     manager.block_pool.free_blocks(retained)
 
 
-def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists():
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
+def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists(
+    enable_snapshot_cache,
+):
     """A partial hit whose only full-attention block was cached in the current
     step must be deferred until next step instead of CoW-copying uncomputed KV."""
     manager = make_full_mamba_manager(
@@ -3007,8 +3012,9 @@ def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists
         mamba_block_size=896,
         num_blocks=64,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
+        enable_snapshot_cache=enable_snapshot_cache,
     )
-    manager.coordinator.retention_interval = 0
 
     prefix_1024 = list(range(1024))
     req0 = make_request("req0", prefix_1024 + [9999], 128, sha256)
@@ -3032,7 +3038,8 @@ def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists
 
     cb1, nc1, _ = manager.get_computed_blocks(req1)
     assert nc1 == 0
-    req1.shared_prefix_boundary = 1024
+    if enable_snapshot_cache:
+        req1.shared_prefix_boundary = 1024
     assert manager.allocate_slots(req1, len(req1.all_token_ids), nc1, cb1) is not None
     b3 = manager.get_blocks("req1").blocks[0][0]
 
@@ -3122,8 +3129,9 @@ def test_same_step_duplicate_block_does_not_defer_materialized_hit():
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("resume_from_hit", [False, True])
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
 def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
-    async_scheduling: bool, resume_from_hit: bool
+    async_scheduling: bool, resume_from_hit: bool, enable_snapshot_cache: bool
 ):
     """Regression test for #70066: a preempted request resuming past its
     original prompt length (prompt=50, resumed to 95, block_size=64,
@@ -3141,8 +3149,9 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         mamba_block_size=mamba_block_size,
         num_blocks=64,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
+        enable_snapshot_cache=enable_snapshot_cache,
     )
-    manager.coordinator.retention_interval = 0
 
     tokens = list(range(200))
     if resume_from_hit:
@@ -3232,7 +3241,10 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
     assert hit_128 is not None and hit_128[0].block_hash_num_tokens == 128
 
 
-def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_block():
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
+def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_block(
+    enable_snapshot_cache,
+):
     """A 2-token resumed prefill `[63, 65)` (`prompt=50, num_tokens=65,
     block_size=64`) has `start + 1 == prefill_end` yet runs as prefill and
     skips block 0's end state at 64. Freeing it must not cache block 0 as
@@ -3246,8 +3258,9 @@ def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_
         mamba_block_size=mamba_block_size,
         num_blocks=32,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
+        enable_snapshot_cache=enable_snapshot_cache,
     )
-    manager.coordinator.retention_interval = 0
 
     tokens = list(range(80))
     request = make_request("resumed_2tok", tokens[:50], hash_block_size, sha256)
