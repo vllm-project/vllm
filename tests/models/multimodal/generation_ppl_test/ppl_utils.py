@@ -27,6 +27,7 @@ def vqa_ppl_test(
     tol=PPL_TOL,
     answer_as_string=False,
     chat_template: str | None = None,
+    processor=None,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -35,19 +36,20 @@ def vqa_ppl_test(
     if mm_processor_kwargs is None:
         mm_processor_kwargs = {}
 
-    processor = (
-        AutoProcessor.from_pretrained(
-            model_info.name,
-            revision=model_info.revision,
-            trust_remote_code=model_info.trust_remote_code,
+    if processor is None:
+        processor = (
+            AutoProcessor.from_pretrained(
+                model_info.name,
+                revision=model_info.revision,
+                trust_remote_code=model_info.trust_remote_code,
+            )
+            if model_info.image_placeholder is None
+            else AutoTokenizer.from_pretrained(
+                model_info.name,
+                revision=model_info.revision,
+                trust_remote_code=model_info.trust_remote_code,
+            )
         )
-        if model_info.image_placeholder is None
-        else AutoTokenizer.from_pretrained(
-            model_info.name,
-            revision=model_info.revision,
-            trust_remote_code=model_info.trust_remote_code,
-        )
-    )
     image_token_id = model_info.image_token_id or processor.image_token_id
     ignore_token_ids = [image_token_id, *(model_info.ignore_token_ids or [])]
 
