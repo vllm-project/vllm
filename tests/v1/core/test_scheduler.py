@@ -2528,6 +2528,9 @@ def test_stop_via_update_from_output():
     assert scheduler.running[0].request_id == requests[1].request_id
     assert requests[0].status == RequestStatus.FINISHED_STOPPED
     assert requests[0].stop_reason == 42
+    # The stop trimmed the last token: the step appended 2 of 3.
+    assert requests[0].num_last_step_tokens == 2
+    assert requests[1].num_last_step_tokens == 2
     assert requests[0].request_id in scheduler.finished_req_ids
     assert list(requests[0].output_token_ids) == [10, 42]
     assert list(requests[1].output_token_ids) == [13, 14]

@@ -3346,6 +3346,8 @@ class Scheduler(SchedulerInterface):
                 del new_token_ids[num_new:]  # Trim new tokens if needed.
                 break
 
+        if not is_stale:
+            request.num_last_step_tokens = len(new_token_ids)
         if not is_stale and request.num_output_placeholders > 0:
             # Resolve all returned tokens, including those trimmed at a stop.
             request.num_output_placeholders -= num_new_tokens

@@ -160,6 +160,11 @@ class NixlBaseConnectorScheduler:
             else None
             for g in kv_cache_config.transfer_groups
         ]
+        # Same test over all cache groups, which request_finished sees.
+        self._is_ssm_cache_group = [
+            isinstance(g.manager_config.params, MambaManager.Params)
+            for g in kv_cache_config.kv_cache_groups
+        ]
 
         # Threshold to decide whether to compute kv cache locally
         # or pull from a remote node: minimum number of remote

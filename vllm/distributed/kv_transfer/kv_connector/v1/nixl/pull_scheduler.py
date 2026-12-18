@@ -249,6 +249,16 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # That step also moved the recurrent state past them: offer nothing,
             # so P prefills the next turn locally.
             return False, None
+        offered_tokens = num_final_tokens if in_flight else None
+        if is_d_node and self._has_mamba and request.num_last_step_tokens > 1:
+            # The exported state slot holds the state before the last step's
+            # tokens (verified states sit in the scratch slots): offer up to it.
+            offered_tokens = request.num_tokens - request.num_last_step_tokens
+            bs = self.block_size
+            if (offered_tokens - 1) // bs != num_final_tokens // bs:
+                # The step reached a block boundary, where align mode moves the
+                # state to another slot: offer nothing.
+                return False, None
 
         # TODO: check whether block_ids actually ever be 0. If not we could
         # remove the conditional below
@@ -273,12 +283,15 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             blocks_expiry_time = time.perf_counter() + request_kv_blocks_ttl
             self._reqs_need_send[request.request_id] = blocks_expiry_time
             remote_num_tokens = request.num_computed_tokens
-            if in_flight:
-                # P aligns D's blocks from the end: drop those past the final KV
-                # while the lists still start at token 0.
-                remote_num_tokens = num_final_tokens
+            if offered_tokens is not None:
+                # P aligns D's blocks from the end: drop those past the offered
+                # KV while the lists still start at token 0 (SSM ones don't).
+                remote_num_tokens = offered_tokens
                 keep = cdiv(remote_num_tokens, self.block_size)
-                block_ids = tuple(group[:keep] for group in block_ids)
+                block_ids = tuple(
+                    group if self._is_ssm_cache_group[i] else group[:keep]
+                    for i, group in enumerate(block_ids)
+                )
             # NOTE HMA will "mark" empty/null blocks in groups with 0s (eg SWA ones),
             # trimming down after allocating for the whole sequence length. Empty
             # blocks are always at the start of the list.

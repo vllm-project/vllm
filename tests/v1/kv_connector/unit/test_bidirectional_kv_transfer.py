@@ -781,6 +781,42 @@ def test_d_node_excludes_in_flight_spec_tokens(has_mamba):
         assert [list(g) for g in kv["remote_block_ids"]] == [[10, 11, 12]]
 
 
+@pytest.mark.parametrize("crosses_block", [False, True])
+def test_d_node_hybrid_offers_exported_ssm_state(crosses_block):
+    """After a spec decode step that accepted drafts, the recurrent state slot
+    NIXL exports still holds the state before that step's tokens. A hybrid D
+    offers P only the tokens that state covers, and nothing when the step
+    reached a block boundary."""
+    vllm_config = create_vllm_config(
+        kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG,
+    )
+    scheduler = create_scheduler(vllm_config)
+    BS = vllm_config.cache_config.block_size
+    num_tokens = 2 * BS + (2 if crosses_block else 5)
+    req = create_request(
+        request_id=503, block_size=BS, num_tokens=num_tokens, do_remote_prefill=True
+    )
+    req.kv_transfer_params["do_remote_prefill"] = False
+    req.status = RequestStatus.FINISHED_STOPPED
+    req.num_computed_tokens = req.num_tokens - 1
+    # The last step appended the bonus token and 2 accepted drafts.
+    req.num_last_step_tokens = 3
+    assert isinstance(scheduler.connector, NixlConnector)
+    conn = scheduler.connector.connector_scheduler
+    assert conn is not None
+    conn._has_mamba = True
+    delay_free, kv = conn.request_finished(req, ([10, 11, 12],))
+    if crosses_block:
+        assert not delay_free
+        assert kv is None
+        assert req.request_id not in conn._reqs_need_send
+    else:
+        assert delay_free
+        assert kv is not None
+        assert kv["remote_num_tokens"] == req.num_tokens - 3
+        assert [list(g) for g in kv["remote_block_ids"]] == [[10, 11, 12]]
+
+
 def test_kv_recompute_threshold_skips_small_transfer():
     """Edge case 3: When remote tokens are below kv_recompute_threshold,
     P should skip the remote pull and compute locally instead of
