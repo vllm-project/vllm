@@ -189,12 +189,6 @@ class HYV4VisionPatchEmbed(nn.Module):
         pos_embeds = self.compute_pos_embeds(grid_thw, patches.dtype)
         return patches + pos_embeds.unsqueeze(0)
 
-    def forward_with_pos_embeds(
-        self, pixel_values: torch.Tensor, pos_embeds: torch.Tensor
-    ) -> torch.Tensor:
-        """Packed path: patch conv plus precomputed position embeddings."""
-        return self._patch_conv(pixel_values) + pos_embeds.unsqueeze(0)
-
 
 class HYV4VisionPatchMerger(nn.Module):
     def __init__(self, config):
@@ -222,7 +216,9 @@ class HYV4VisionPatchMerger(nn.Module):
                 nn.Conv2d(dim * merge, hidden, 1),
             )
             self.mlp = nn.Linear(hidden, output)
-            self.image_sep = nn.Parameter(torch.empty(output))
+            self.image_sep = nn.Parameter(  # unref: ignore[unused-attribute]
+                torch.empty(output)
+            )
             newline_size = hidden
         else:
             raise ValueError(
