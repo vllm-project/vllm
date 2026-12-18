@@ -97,6 +97,31 @@ def kda_dtypes(vllm_config):
     )
 
 
+def online_weight_quantization(vllm_config) -> bool:
+    """Whether online quantization replaces a weight the executor's kernels
+    read in place: a `quantization_config.linear`/`moe`/`targets` entry with a
+    weight key (`lm_head` alone never reaches them)."""
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+
+    quant_config = vllm_config.quant_config
+    online = (
+        quant_config
+        if isinstance(quant_config, OnlineQuantizationConfig)
+        else getattr(quant_config, "online_quantization_config", None)
+    )
+    if not isinstance(online, OnlineQuantizationConfig):
+        return False
+    args = online.args
+    if any(s is not None and s.weight is not None for s in (args.linear, args.moe)):
+        return True
+    return any(
+        isinstance(target, str) or target.weight is not None
+        for target in (args.targets or {}).values()
+    )
+
+
 def unsupported(vllm_config) -> str | None:
     import torch
 
@@ -171,6 +196,14 @@ def unsupported(vllm_config) -> str | None:
         (envs.VLLM_BATCH_INVARIANT, "batch invariance"),
         (vllm_config.model_config.enable_sleep_mode, "sleep mode"),
         (vllm_config.lora_config is not None, "LoRA"),
+        # The kernels read the target's weights in place (BF16: the MoE fronts
+        # cat the shared gate_up and latent down, the projections and embedding
+        # stream raw tensors), so online weight quantization is refused. An
+        # lm_head-only config keeps every weight the kernels read.
+        (
+            online_weight_quantization(vllm_config),
+            "online weight quantization (quantization_config)",
+        ),
         # The decode loop runs in forward; a compiled forward would trace it.
         (compilation.mode == CompilationMode.STOCK_TORCH_COMPILE, "torch.compile"),
         # The loop runs only in FULL decode graphs; eager and PIECEWISE steps run stock.
