@@ -5,14 +5,13 @@
 Provides `torch.ops.vllm.mistral_large5_fused_allreduce_wide_write_read_rms_norm`
 plus lazy workspace initialization and warmup for Blackwell MNNVL GPUs. Whenever
 an invocation is ineligible at run time (large prefill `M > max_tokens`, missing
-MNNVL multicast, non-Blackwell GPU, or `VLLM_MISTRAL_FUSED_AR_WIDE_RESIDUAL=0`),
-it falls back to `get_tp_group().all_reduce(update)` followed by the existing
-Triton `mistral_large5_fused_wide_write_read_rms_norm` kernel.
+MNNVL multicast, or non-Blackwell GPU), it falls back to
+`get_tp_group().all_reduce(update)` followed by the existing Triton
+`mistral_large5_fused_wide_write_read_rms_norm` kernel.
 """
 
 import importlib.util
 import logging
-import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -107,15 +106,12 @@ _ML5_MXFP8_VARIANTS: tuple[tuple[bool, bool, bool, bool, bool, bool], ...] = (
     (True, True, True, True, True, True),
 )
 
+# Steps with more tokens run the all-reduce and the wide residual separately.
+MAX_FUSED_TOKENS = 1024
+
 # Keyed by (id(device_group), hidden_size, num_streams); None caches init failure.
 _WORKSPACE_CACHE: dict[tuple[int, int, int], "AllReduceWideResidual | None"] = {}
 _CAPTURED_FALLBACK_WARNED: set[tuple[bool, bool, bool, bool, bool, bool]] = set()
-
-
-def _max_fused_tokens() -> int:
-    val = int(os.getenv("VLLM_MISTRAL_FUSED_AR_WIDE_MAX_TOKENS", "1024"))
-    assert val > 0, f"Expected VLLM_MISTRAL_FUSED_AR_WIDE_MAX_TOKENS > 0, got {val}"
-    return val
 
 
 def _cutedsl_deps_available() -> bool:
@@ -138,18 +134,12 @@ def is_fused_allreduce_wide_residual_enabled(
 ) -> bool:
     """Whether the fused CuTe DSL all-reduce + wide-residual path should be wired.
 
-    When `VLLM_MISTRAL_FUSED_AR_WIDE_RESIDUAL` is unset (`None`), it is on for
-    TP2 to TP8 without DCP or with DCP equal to TP. Setting the env var to `1`
-    also allows other DCP sizes up to TP8; `0` disables everywhere.
+    It is on for TP2 to TP8 without DCP or with DCP equal to TP.
     """
-    raw = os.getenv("VLLM_MISTRAL_FUSED_AR_WIDE_RESIDUAL")
-    flag = None if raw is None else bool(int(raw))
-    if flag is False:
-        return False
     if tp_size is not None:
         if tp_size <= 1 or tp_size > 8:
             return False
-        if flag is None and dcp_size not in (1, tp_size):
+        if dcp_size not in (1, tp_size):
             return False
     if envs.VLLM_BATCH_INVARIANT or not current_platform.is_cuda():
         return False
@@ -194,7 +184,7 @@ def _get_or_create_workspace(
         op = AllReduceWideResidual(
             hidden_size=hidden_size,
             num_streams=num_streams,
-            max_num_tokens=_max_fused_tokens(),
+            max_num_tokens=MAX_FUSED_TOKENS,
             group=device_group,
             device=torch.device("cuda", torch.accelerator.current_device_index()),
             enable_pdl=current_platform.is_arch_support_pdl(),

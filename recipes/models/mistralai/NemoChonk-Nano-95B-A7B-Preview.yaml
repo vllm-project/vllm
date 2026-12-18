@@ -1,83 +1,190 @@
 # yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
 meta:
-  title: "Mistral 5 NemoChonk Nano Preview"
+  title: "Mistral 5 Nano NemoChonk 95B-A7B (Preview)"
   slug: "nemochonk-nano-95b-a7b-preview"
   provider: "Mistral AI"
-  description: "Hybrid Gated DeltaProduct and sparse MQA mixture-of-experts model with built-in MTP."
+  description: "Mistral 5 Nano Preview: a 95B-total / 6.7B-active multimodal reasoning MoE with linear and sparse attention, a 1M-token context window and built-in MTP, in MXFP4 on a single GPU."
   date_added: 2026-12-17
   date_updated: 2026-12-17
-  tasks: [text]
-  default_hardware: mi355x
+  tasks:
+    - multimodal
+  related_recipes:
+    - mistralai/NemoChonk-Flash-422B-A24B-Preview
+    - mistralai/Mistral-Large-4-1T-A52B
+  default_hardware: b300
   hardware:
+    h200: verified
+    b300: verified
     mi355x: verified
 
 model:
   model_id: "mistralai/NemoChonk-Nano-95B-A7B-Preview"
-  min_vllm_version: "0.36.0"
+  min_vllm_version: "0.37.0"
   nightly_required: true
+  docker_image:
+    nvidia: "vllm/vllm-openai:nightly"
   install:
-    docker: false
-    pip:
-      note: "Run inside the validated ROCm runtime vllm/vllm-openai-rocm@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d with MI355X devices exposed. This installs the tokenizer and overlays the pinned vLLM Python source; no published wheel or standalone image contains the port at validation time."
-      command: |
-        git clone --branch mistral5-nemochonk-gfx950 https://github.com/jamesETsmith/vllm.git vllm-gfx950
-        git -C vllm-gfx950 checkout --detach 6300c42da17dfd4ff0bacff8a1b1cde85c70ecc1
-        python3 -m pip install 'mistral-common[image]==2.0.0rc1'
-        export PYTHONPATH="$PWD/vllm-gfx950${PYTHONPATH:+:$PYTHONPATH}"
+    docker: {}
+    pip: {}
   architecture: moe
-  parameter_count: "95B"
-  active_parameters: "7B"
+  parameter_count: "95.2B"
+  active_parameters: "6.7B"
   context_length: 1048576
   base_args:
-    - "--revision"
-    - "9cd610c3f4de49ebdaed5ca745acee74757713d6"
-    - "--tokenizer-revision"
-    - "9cd610c3f4de49ebdaed5ca745acee74757713d6"
     - "--tokenizer-mode"
     - "mistral"
     - "--config-format"
     - "mistral"
-    - "--load-format"
-    - "mistral"
-    - "--safetensors-load-strategy"
-    - "eager"
-    - "--max-model-len"
-    - "131072"
-  base_env:
-    VLLM_ROCM_USE_AITER: "1"
-    OMP_NUM_THREADS: "1"
+  base_env: {}
 
 features:
-  reasoning:
-    description: "Parse Mistral reasoning separately from the answer."
-    args: ["--reasoning-parser", "mistral"]
   tool_calling:
-    description: "Enable the Mistral tool-call parser and automatic tool choice."
-    args: ["--tool-call-parser", "mistral", "--enable-auto-tool-choice"]
+    description: "Automatic tool choice with the Mistral tool-call parser."
+    args:
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "mistral"
+  reasoning:
+    description: "Return thinking in the `reasoning` field instead of `content`, with the Mistral reasoning parser."
+    args:
+      - "--reasoning-parser"
+      - "mistral"
   spec_decoding:
-    description: "Draft three tokens using the checkpoint's built-in MTP head."
-    args: ["--speculative-config", '{"method":"mtp","num_speculative_tokens":3}']
+    description: "Draft 3 tokens per step with the MTP layer built into the checkpoint."
+    args:
+      - "--speculative-config"
+      - '{"method":"mtp","num_speculative_tokens":3}'
+  text_only:
+    description: "Skip the vision encoder for text-only workloads."
+    args:
+      - "--language-model-only"
 
-opt_in_features: [tool_calling]
+opt_in_features:
+  - text_only
+hardware_opt_in_features:
+  mi355x: [tool_calling]
 
 variants:
   default:
     precision: mxfp4
+    # 63.3 GB of safetensors x 1.2.
     vram_minimum_gb: 76
-    description: "Preview checkpoint with MXFP4 routed experts and MXFP8 linear weights."
-    supported_hardware: [mi355x]
-    tp: { mi355x: 2 }
+    supported_hardware:
+      - arch:sm90
+      - arch:sm100
+      - arch:sm103
+      - mi355x
+    description: "Official checkpoint: MXFP4 routed experts, MXFP8 dense layers and BF16 linear attention."
+    hardware_overrides:
+      mi355x:
+        extra_args:
+          - "--revision"
+          - "9cd610c3f4de49ebdaed5ca745acee74757713d6"
+          - "--tokenizer-revision"
+          - "9cd610c3f4de49ebdaed5ca745acee74757713d6"
+          - "--load-format"
+          - "mistral"
+          - "--safetensors-load-strategy"
+          - "eager"
+          - "--max-model-len"
+          - "131072"
+        extra_env:
+          VLLM_ROCM_USE_AITER: "1"
+          OMP_NUM_THREADS: "1"
+        install:
+          docker: false
+          pip:
+            note: "Run inside vllm/vllm-openai-rocm@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d with two MI355X GPUs exposed. This overlays the tested vLLM source onto that ROCm runtime; run the serve command in the same shell so it inherits PYTHONPATH."
+            command: |
+              git clone --branch mistral5-nemochonk-gfx950 https://github.com/jamesETsmith/vllm.git vllm-gfx950
+              git -C vllm-gfx950 checkout --detach 6300c42da17dfd4ff0bacff8a1b1cde85c70ecc1
+              python3 -m pip install 'mistral-common[image]==2.0.0rc1'
+              export PYTHONPATH="$PWD/vllm-gfx950${PYTHONPATH:+:$PYTHONPATH}"
 
-compatible_strategies: [single_node_tp]
+compatible_strategies:
+  - single_node_tp
+
+# One 80 GB GPU leaves too little room for the 1M-token context.
 strategy_overrides:
   single_node_tp:
-    tp: 2
+    tp:
+      default: 1
+      h100: 2
+      mi355x: 2
 
 guide: |
-  Validated for text serving on two MI355X GPUs with TP2 and MTP3.
-  Full five-shot GSM8K scored 97.65% with the recipe's 131,072-token context
-  cap. The checkpoint advertises a 1M-token window, but that configuration was
-  not validated for Nano on MI355X.
+  ## Overview
+
+  [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+  is a 95.2B Mixture-of-Experts model with 6.7B active parameters that runs on one H200 or
+  Blackwell GPU.
+  It interleaves Gated DeltaProduct linear attention with sparse multi-query
+  attention, and routes to 10 of 512 MXFP4 experts per token. It takes text and
+  images and has a 1,048,576-token context window.
+
+  The weights use the Mistral 5 Ecosystem Open-Weight License, which requires a
+  separate agreement for model-as-a-service businesses and for organizations with
+  annual revenue above $1B.
+
+  ## Prerequisites
+
+  - NVIDIA: vLLM with [PR #75326](https://github.com/vllm-project/vllm/pull/75326)
+    (nightly until it is in a release).
+  - One H200, B200 or B300, or two H100s.
+  - MI355X: two GPUs, the pinned ROCm runtime and source overlay in the MI355X
+    Install instructions, and AITER. The ROCm image alone is not the tested setup.
+
+  ## Tested configurations
+
+  Checked at PR commit `34e8e1e41c` with the generated commands on one B300 and
+  one H200: text, images, `low`/`high`/`max` reasoning, streaming, automatic and
+  required tool calls, JSON-schema output, and finding a fact placed in prompts of
+  95K to 880K tokens (on B300 also with `--language-model-only`). GSM8K (5-shot,
+  1,319 questions, `high` effort) scored 97.0% on B300 and 97.3% on H200. With the
+  default 1M-token context, the KV cache holds about 32M tokens on a B300 and 7.0M
+  on an H200.
+
+  The H100 command uses TP2, which was checked the same way on two B300s: all checks
+  passed, GSM8K scored 97.5%, and each GPU holds 31.3 GiB of weights, which leaves an
+  80 GB GPU room for the full context.
+
+  On two MI355Xs, text serving was verified with TP2, AITER and MTP3 on the
+  [pinned ROCm source](https://github.com/jamesETsmith/vllm/commit/6300c42da17dfd4ff0bacff8a1b1cde85c70ecc1),
+  not the merged revision. Full five-shot GSM8K scored 97.65% with a 131,072-token
+  cap. The checkpoint's 1M-token setting and image serving were not verified on
+  MI355X.
+
+  ## Client usage
+
+  - **Sampling:** use `temperature=1.0`, `top_p=1.0` and `min_p=0.005`. The
+    server doesn't apply `min_p` by default, so send it with each request.
+  - **Reasoning effort:** `low`, `high` (default) or `max`. Other values are
+    rejected, and thinking can't be turned off.
+
+  ```python
+  from openai import OpenAI
+
+  client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
+  resp = client.chat.completions.create(
+      model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      messages=[{
+          "role": "user",
+          "content": [
+              {"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}},
+              {"type": "text", "text": "Summarize this chart."},
+          ],
+      }],
+      temperature=1.0,
+      top_p=1.0,
+      reasoning_effort="high",
+      extra_body={"min_p": 0.005},
+  )
+  print("reasoning:", resp.choices[0].message.reasoning)
+  print("answer:", resp.choices[0].message.content)
+  ```
+
+  ## References
 
   - [Model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
-  - [Validated ROCm source](https://github.com/jamesETsmith/vllm/commit/6300c42da17dfd4ff0bacff8a1b1cde85c70ecc1)
+  - [vLLM support PR](https://github.com/vllm-project/vllm/pull/75326)
+  - [Mistral's vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview)

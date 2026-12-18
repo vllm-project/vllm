@@ -11,36 +11,20 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
-    FusedMoEConfig,
     RoutedScaleMode,
 )
-from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
-from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
-    FusedMoEMethodBase,
-)
-from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
-    UnquantizedMoeBackend,
-)
-from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
-)
-from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
-    UnquantizedFusedMoEMethod,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 RouterBiasSpace = Literal["logit", "score"]
@@ -192,88 +176,6 @@ def sigmoid_bias_routing(
     return topk_weights, topk_ids
 
 
-def clamped_relu2(input: torch.Tensor, clamp_scale: float) -> torch.Tensor:
-    """Apply ML5's tanh-clamped squared ReLU with its BF16 rounding point."""
-    clamped = clamp_scale * torch.tanh(input.float() / clamp_scale)
-    clamped = clamped.to(input.dtype)
-    return torch.relu(clamped).square()
-
-
-class ClampedReLU2TritonExperts(TritonExperts):
-    """Triton experts fallback for ML5 on pre-Blackwell CUDA GPUs."""
-
-    @staticmethod
-    def _supports_activation(activation: MoEActivation) -> bool:
-        return (
-            activation == MoEActivation.CLAMPED_RELU2_NO_MUL
-            or TritonExperts._supports_activation(activation)
-        )
-
-    def activation(
-        self,
-        activation: MoEActivation,
-        output: torch.Tensor,
-        input: torch.Tensor,
-        **kwargs: object,
-    ) -> None:
-        if activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
-            clamp_scale = self.moe_config.activation_clamped_relu2_limit
-            assert clamp_scale is not None, (
-                "clamped_relu2_no_mul needs activation_clamped_relu2_limit"
-            )
-            output.copy_(clamped_relu2(input, clamp_scale))
-            return
-        super().activation(activation, output, input, **kwargs)
-
-
-class ClampedReLU2UnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
-    def __init__(self, moe: FusedMoEConfig) -> None:
-        supported, reason = ClampedReLU2TritonExperts.is_supported_config(
-            ClampedReLU2TritonExperts,
-            moe,
-            None,
-            None,
-            moe.activation_format,
-        )
-        if not supported:
-            raise NotImplementedError(
-                "ML5 MoE Triton fallback does not support this deployment "
-                f"configuration: {reason or 'unknown reason'}"
-            )
-        if moe.moe_backend not in ("auto", "triton"):
-            raise NotImplementedError(
-                "ML5 MoE Triton fallback cannot honor "
-                f"moe_backend={moe.moe_backend!r}; use 'auto' or 'triton'"
-            )
-        FusedMoEMethodBase.__init__(self, moe)
-        self.unquantized_backend = UnquantizedMoeBackend.TRITON
-        self.experts_cls = ClampedReLU2TritonExperts
-        self.supports_pre_processed_weights = True
-
-
-class ClampedReLU2RoutedExperts(RoutedExperts):
-    def _get_quant_method(
-        self,
-        prefix: str,
-        quant_config: QuantizationConfig | None,
-        moe_config: FusedMoEConfig,
-    ) -> FusedMoEMethodBase:
-        if (
-            quant_config is not None
-            and moe_config.moe_backend == "auto"
-            and current_platform.is_cuda()
-            and current_platform.is_device_capability(90)
-        ):
-            moe_config.moe_backend = "humming"
-        if (
-            quant_config is not None
-            or not current_platform.is_cuda()
-            or current_platform.is_device_capability_family(100)
-        ):
-            return super()._get_quant_method(prefix, quant_config, moe_config)
-        return ClampedReLU2UnquantizedFusedMoEMethod(moe_config)
-
-
 class MistralLatentMoE(nn.Module):
     """Shortcut latent MoE with clamped squared-ReLU routed & shared experts."""
 
@@ -320,7 +222,7 @@ class MistralLatentMoE(nn.Module):
             hidden_size,
             latent_size,
             bias=False,
-            quant_config=quant_config,
+            quant_config=None,
             prefix=f"{prefix}.routed_expert_down_proj",
         )
         self.routed_expert_norm = RMSNorm(latent_size, eps=config.rms_norm_eps)
@@ -328,7 +230,7 @@ class MistralLatentMoE(nn.Module):
             latent_size,
             hidden_size,
             bias=False,
-            quant_config=quant_config,
+            quant_config=None,
             prefix=f"{prefix}.routed_expert_up_proj",
         )
 
@@ -366,11 +268,8 @@ class MistralLatentMoE(nn.Module):
             ckpt_names=("w1", "w2", None),
             routed_scale_mode=RoutedScaleMode.ROUTER,
             router_logits_dtype=torch.float32,
-            routed_experts_cls=ClampedReLU2RoutedExperts,
             reduce_results=True,
         )
-        self.latent_size = latent_size
-        self.hidden_size = hidden_size
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size * num_shared,
@@ -379,54 +278,6 @@ class MistralLatentMoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
             reduce_results=reduce_results,
         )
-
-    def routed_prologue(
-        self,
-        shortcut: torch.Tensor,
-        quantized: tuple[torch.Tensor, torch.Tensor] | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute `(routed_input, router_logits)` from the normed shortcut."""
-        router_logits, _ = self.gate(shortcut)
-        down_in: torch.Tensor | QuantizedActivation
-        if quantized is not None:
-            data, scale = quantized
-            down_in = QuantizedActivation(
-                data=data,
-                scale=scale,
-                orig_dtype=shortcut.dtype,
-                orig_shape=shortcut.shape,
-                quant_key=kMxfp8Dynamic,
-            )
-        else:
-            down_in = shortcut
-        routed_input, _ = self.routed_expert_down_proj(down_in)
-        return routed_input, router_logits
-
-    def sp_routed_prologue(
-        self,
-        local_shortcut: torch.Tensor,
-        gather: Callable[[torch.Tensor], torch.Tensor],
-        local_moe: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute `(routed_input, router_logits)` on an SP-residual step."""
-        if local_moe:
-            router_logits = local_router_logits(self.gate, local_shortcut)
-            routed_input, _ = self.routed_expert_down_proj(local_shortcut)
-            return gather(routed_input), router_logits
-        shortcut = gather(local_shortcut)
-        router_logits, _ = self.gate(shortcut)
-        routed_input, _ = self.routed_expert_down_proj(shortcut)
-        return routed_input, router_logits
-
-    def routed_epilogue(
-        self, routed_output: torch.Tensor, reduced: bool
-    ) -> torch.Tensor:
-        """All-reduce if needed, apply latent norm, and project back to hidden_size."""
-        if not reduced:
-            routed_output = tensor_model_parallel_all_reduce(routed_output)
-        routed_output = self.routed_expert_norm(routed_output)
-        routed_output, _ = self.routed_expert_up_proj(routed_output)
-        return routed_output
 
     def forward(
         self,

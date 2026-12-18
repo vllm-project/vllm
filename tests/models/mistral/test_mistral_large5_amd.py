@@ -4,13 +4,20 @@
 
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from vllm.models.mistral.mistral_large5.amd import fp8_scales
+from vllm.models.mistral.mistral_large5.amd.model import map_ml5_weight_name
 from vllm.models.mistral.mistral_large5.amd.mtp import (
     MistralLarge5MTP,
     _shard_eagle_inputs,
+    map_ml5_mtp_weight_name,
+)
+from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
+    MistralLarge5RocmQuantConfig,
 )
 from vllm.models.mistral.mistral_large5.amd.wide_residual import WideResidualConnection
 from vllm.platforms import current_platform
@@ -30,18 +37,70 @@ from vllm.platforms import current_platform
 
 for name in ml5.__all__:
     assert ".amd." in getattr(ml5, name).__module__, name
-for method in (
-    "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
-    "mistral_bf16_mxfp4_mxfp8_routed_experts",
-):
-    current_platform.verify_quantization(method)
-    assert ".amd." in get_quantization_config(method).__module__
+method = "mistral_large5"
+current_platform.verify_quantization(method)
+assert ".amd." in get_quantization_config(method).__module__
 assert not any("mistral_large5.nvidia" in name for name in sys.modules)
 """,
         ],
         check=True,
         timeout=120,
     )
+
+
+def test_amd_checkpoint_weight_mapping():
+    trunk_weight = "layers.5.attention.indexer.wq_b.qscale_weight"
+    draft_weight = "mtp_layers.0.shortcut_moe_pre_norm.weight"
+    assert (
+        map_ml5_weight_name(trunk_weight, [0, 0, 1, 1, 2, 3])
+        == "model.layers.3.self_attn.indexer.wq_b.qscale_weight"
+    )
+    assert map_ml5_weight_name(draft_weight, [0]) is None
+    assert map_ml5_mtp_weight_name(trunk_weight, 52, latent_moe_shortcut=True) is None
+    assert (
+        map_ml5_mtp_weight_name(draft_weight, 52, latent_moe_shortcut=True)
+        == "model.layers.52.mlp.shortcut_norm.weight"
+    )
+
+
+def test_amd_mxfp8_scale_discovery_for_trunk_and_draft(monkeypatch):
+    raw = {"quant_method": "mistral_large5", "mxfp8_linears": True}
+    hf_config = SimpleNamespace(
+        hybrid_layer_pattern="M*",
+        layer_types=["linear_attention", "full_attention"],
+        quantization_config=raw,
+        moe_latent_size=32,
+    )
+    model_config = SimpleNamespace(
+        hf_config=hf_config, model_weights=None, model="preview", revision=None
+    )
+    vllm_config = SimpleNamespace(
+        model_config=model_config,
+        load_config=SimpleNamespace(load_format="mistral"),
+        quant_config=None,
+    )
+    names = {
+        "layers.0.attention.w_beta.weight",
+        "layers.2.routed_expert_up_proj.weight",
+        "layers.2.routed_expert_up_proj.qscale_weight",
+        "mtp_layers.0.routed_expert_up_proj.weight",
+    }
+    monkeypatch.setattr(fp8_scales, "_read_tensor_names", lambda *_a: frozenset(names))
+    fp8_scales.exclude_ml5_modules_without_fp8_scales(vllm_config)
+
+    trunk = MistralLarge5RocmQuantConfig.from_config(raw)
+    assert trunk.is_layer_excluded("model.layers.0.self_attn.w_beta")
+    assert not trunk.is_layer_excluded("model.layers.1.mlp.routed_expert_up_proj")
+    assert trunk.is_layer_excluded("model.layers.1.self_attn.indexer.wq_b")
+
+    draft = MistralLarge5RocmQuantConfig.from_config(
+        {**raw, "quantize_indexer_q_projection": True}
+    )
+    fp8_scales.exclude_ml5_draft_latent_projections_without_fp8_scales(
+        draft, model_config, "mistral"
+    )
+    assert draft.is_layer_excluded("model.layers.52.mlp.routed_expert_up_proj")
+    assert not draft.is_layer_excluded("model.layers.52.self_attn.indexer.wq_b")
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

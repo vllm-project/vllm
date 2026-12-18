@@ -135,6 +135,7 @@ _APPLY_MOE_ACTIVATIONS = frozenset(
         MoEActivation.GELU_NO_MUL,
         MoEActivation.GELU_TANH_NO_MUL,
         MoEActivation.RELU2_NO_MUL,
+        MoEActivation.CLAMPED_RELU2_NO_MUL,
     }
 )
 
@@ -411,6 +412,15 @@ def apply_moe_activation(
         else:
             F.relu(input, inplace=True)
             torch.square(input, out=output)
+    elif activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
+        limit = config.activation_clamped_relu2_limit
+        assert limit is not None, (
+            "CLAMPED_RELU2_NO_MUL requires activation_clamped_relu2_limit "
+            "from FusedMoEConfig"
+        )
+        # The clamp is rounded to the input dtype before squaring.
+        clamped = (limit * torch.tanh(input.float() / limit)).to(input.dtype)
+        output.copy_(F.relu(clamped).square())
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 

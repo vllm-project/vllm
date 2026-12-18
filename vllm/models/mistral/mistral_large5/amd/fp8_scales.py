@@ -12,10 +12,8 @@ unscaled modules to `ModelOptMxFp8Config.exclude_modules`.
 from vllm.config import ModelConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
-    ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
-    MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
+    MistralLarge5RocmQuantConfig,
 )
 from vllm.transformers_utils.config import get_safetensors_params_metadata
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri, list_safetensors
@@ -28,13 +26,10 @@ _LOAD_FORMATS_WITHOUT_CHECKPOINT = ("sharded_state", "runai_streamer_sharded")
 
 
 def _is_mxfp8_hf_quant_dict(qcfg: object) -> bool:
-    if not isinstance(qcfg, dict):
-        return False
-    if qcfg.get("quant_method") != "modelopt":
-        return False
-    quant_section = qcfg.get("quantization")
     return (
-        isinstance(quant_section, dict) and quant_section.get("quant_algo") == "MXFP8"
+        isinstance(qcfg, dict)
+        and qcfg.get("quant_method") == "mistral_large5"
+        and qcfg.get("mxfp8_linears") is True
     )
 
 
@@ -53,12 +48,12 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
     text_config = getattr(hf_config, "text_config", hf_config)
 
     quant_config = vllm_config.quant_config
-    if (
-        isinstance(quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig)
-        or model_config.quantization == ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION
-    ):
-        return
-    has_built_mxfp8 = isinstance(quant_config, ModelOptMxFp8Config)
+    if isinstance(quant_config, MistralLarge5RocmQuantConfig):
+        if not quant_config.mxfp8_linears:
+            return
+        has_built_mxfp8 = True
+    else:
+        has_built_mxfp8 = False
     hf_qcfg = getattr(hf_config, "quantization_config", None)
     text_qcfg = getattr(text_config, "quantization_config", None)
     has_hf_mxfp8 = _is_mxfp8_hf_quant_dict(hf_qcfg) or _is_mxfp8_hf_quant_dict(
@@ -104,13 +99,13 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
         checkpoint,
     )
     if has_built_mxfp8:
-        assert isinstance(quant_config, ModelOptMxFp8Config)
+        assert isinstance(quant_config, MistralLarge5RocmQuantConfig)
         existing = set(quant_config.exclude_modules)
         quant_config.exclude_modules.extend(m for m in modules if m not in existing)
     for qcfg in (hf_qcfg, text_qcfg):
         if _is_mxfp8_hf_quant_dict(qcfg):
             assert isinstance(qcfg, dict)
-            excl = qcfg["quantization"].setdefault("exclude_modules", [])
+            excl = qcfg.setdefault("exclude_modules", [])
             existing = set(excl)
             excl.extend(m for m in modules if m not in existing)
 
@@ -121,8 +116,9 @@ def exclude_ml5_draft_latent_projections_without_fp8_scales(
     load_format: str,
 ) -> None:
     """Serve an ML5 draft head's latent-MoE projections in BF16 when unscaled."""
-    if not isinstance(quant_config, ModelOptMxFp8Config) or isinstance(
-        quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
+    if not (
+        isinstance(quant_config, MistralLarge5RocmQuantConfig)
+        and quant_config.mxfp8_linears
     ):
         return
     if load_format in _LOAD_FORMATS_WITHOUT_CHECKPOINT:

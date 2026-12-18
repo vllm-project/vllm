@@ -30,10 +30,9 @@ from vllm.distributed import (
     get_pp_group,
     tensor_model_parallel_all_reduce,
 )
-from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
@@ -82,13 +81,6 @@ from vllm.models.mistral.mistral_large5.nvidia.indexer import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
-from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
-    ML5_MXFP4_MOE_METHODS,
-)
-from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
-    RoutedMoEOverlap,
-    make_routed_moe_stream,
-)
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
     LocalPrologue,
     SPResidual,
@@ -111,7 +103,6 @@ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-from vllm.utils.torch_utils import _encode_layer_name
 
 _SUBLAYER_WEIGHT = re.compile(r"^layers\.(\d+)\.(.+)$")
 _CONNECTION_LOGIT = re.compile(
@@ -149,7 +140,7 @@ def mxfp8_scale_exponents(scale: torch.Tensor) -> torch.Tensor:
 def quantize_weight_to_mxfp8(
     weight: torch.Tensor, scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a BF16 weight using its FP32 or E8M0 uint8 block scale."""
+    """Quantize a BF16 weight using its FP32 block scale."""
     m, n = scale.shape
     assert weight.shape[0] % m == 0 and weight.shape[1] % n == 0, (
         f"Weight shape {tuple(weight.shape)} is not divisible by scale shape "
@@ -165,43 +156,11 @@ def quantize_weight_to_mxfp8(
         scale = scale.to(device, non_blocking=True)
     elif scale.device != weight.device:
         scale = scale.to(weight.device, non_blocking=True)
-    if scale.dtype == torch.uint8:
-        e8m0 = scale
-        scale_f32 = (scale.to(torch.int32) << 23).view(torch.float32)
-    else:
-        e8m0 = mxfp8_scale_exponents(scale)
-        scale_f32 = scale
     bm, bn = weight.shape[0] // m, weight.shape[1] // n
-    scaled = (weight.view(m, bm, n, bn) / scale_f32.view(m, 1, n, 1)).reshape_as(weight)
+    scaled = (weight.view(m, bm, n, bn) / scale.view(m, 1, n, 1)).reshape_as(weight)
     finfo = torch.finfo(MXFP8_VALUE_DTYPE)
     qweight = scaled.clamp(finfo.min, finfo.max).to(MXFP8_VALUE_DTYPE)
-    return qweight, e8m0
-
-
-def dequantize_fp8_weight_to_bf16(
-    weight: torch.Tensor, scale: torch.Tensor
-) -> torch.Tensor:
-    """Dequantize an FP8 weight + block/tensor scale (FP32 or E8M0) to BF16."""
-    if (
-        weight.device.type == "cpu"
-        and current_platform.is_cuda()
-        and torch.cuda.is_initialized()
-    ):
-        device = torch.device("cuda", current_platform.current_device())
-        weight = weight.to(device, non_blocking=True)
-        scale = scale.to(device, non_blocking=True)
-    elif scale.device != weight.device:
-        scale = scale.to(weight.device, non_blocking=True)
-    if scale.dtype == torch.uint8:
-        scale_f32 = (scale.to(torch.int32) << 23).view(torch.float32)
-    else:
-        scale_f32 = scale.float()
-    if scale_f32.ndim == 0 or scale_f32.numel() == 1:
-        return (weight.float() * scale_f32).to(torch.bfloat16)
-    m, n = scale_f32.shape
-    bm, bn = weight.shape[0] // m, weight.shape[1] // n
-    deq = weight.float().view(m, bm, n, bn) * scale_f32.view(m, 1, n, 1)
-    return deq.reshape_as(weight).to(torch.bfloat16)
+    return qweight, mxfp8_scale_exponents(scale)
 
 
 def _make_empty_wide_residual_intermediate_tensors_factory(
@@ -315,15 +274,12 @@ class MistralLarge5DecoderLayer(nn.Module):
         layer_idx: int,
         topk_indices_buffer: torch.Tensor | None,
         fuse_wide_ar: bool,
-        moe_side_stream: torch.cuda.Stream | None,
         prefix: str,
     ) -> None:
         super().__init__()
         self.spec = spec
         self.layer_idx = layer_idx
-        self.hidden_size = config.hidden_size
         self.fuse_wide_ar = fuse_wide_ar
-        self.routed_moe_overlap: RoutedMoEOverlap | None = None
         num_streams = config.num_residual_streams
         max_forget = config.wide_residual_max_forget
 
@@ -345,18 +301,6 @@ class MistralLarge5DecoderLayer(nn.Module):
                     prefix=f"{prefix}.mlp",
                     reduce_results=not self.fuse_wide_ar,
                 )
-                if moe_side_stream is not None:
-                    self.routed_moe_overlap = RoutedMoEOverlap.register(
-                        self.mlp.experts,
-                        moe_side_stream,
-                        prefix,
-                        vllm_config.compilation_config,
-                        self.mlp.routed_prologue,
-                        self.mlp.routed_epilogue,
-                        self.mlp.latent_size,
-                    )
-                    if self.routed_moe_overlap is not None:
-                        self.mlp.shared_experts.w2.reduce_results = False
             else:
                 self.mlp = ClampedReLU2FeedForward(
                     hidden_size=config.hidden_size,
@@ -367,13 +311,12 @@ class MistralLarge5DecoderLayer(nn.Module):
                     reduce_results=not self.fuse_wide_ar,
                 )
 
-        mixer_reduce = self.routed_moe_overlap is None and not self.fuse_wide_ar
         self.self_attn: MistralGDPAttention | MistralSparseMQAAttention
         if spec.is_linear_attention:
             self.self_attn = MistralGDPAttention(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.self_attn",
-                reduce_results=mixer_reduce,
+                reduce_results=not self.fuse_wide_ar,
             )
         else:
             assert topk_indices_buffer is not None, (
@@ -385,7 +328,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 topk_indices_buffer=topk_indices_buffer,
                 has_indexer=spec.has_indexer,
                 prefix=f"{prefix}.self_attn",
-                reduce_results=mixer_reduce,
+                reduce_results=not self.fuse_wide_ar,
             )
 
         # Populated by MistralLarge5Model to fuse this block's final write with
@@ -459,7 +402,6 @@ class MistralLarge5DecoderLayer(nn.Module):
             if local is not None and num_tokens < local.min_tokens:
                 local = None
         reduce_update = self.fuse_wide_ar and not sp_residual
-        overlap = self.routed_moe_overlap
 
         def reads_for(reads: tuple[WideRead, ...]) -> tuple[WideRead, ...]:
             if gather is None:
@@ -487,37 +429,6 @@ class MistralLarge5DecoderLayer(nn.Module):
         else:
             normed, linear_input = block_input[0]
 
-        quant_data: torch.Tensor | None = None
-        quant_scale: torch.Tensor | None = None
-        if overlap is not None and gather is not None:
-            assert isinstance(self.mlp, MistralLatentMoE)
-            layer_name = _encode_layer_name(overlap.name)
-            overlap_shortcut, router_logits = self.mlp.sp_routed_prologue(
-                stored_normed(block_input[1]),
-                gather,
-                local is not None and local.local_moe,
-            )
-            token = torch.ops.vllm.mistral_large5_routed_moe_fork_routed(
-                overlap_shortcut, router_logits, layer_name
-            )
-        elif overlap is not None:
-            layer_name = _encode_layer_name(overlap.name)
-            normed_shortcut, overlap_down_proj_input = block_input[1]
-            assert normed_shortcut is not None, "The router reads the normed shortcut"
-            overlap_shortcut = normed_shortcut
-            if isinstance(overlap_down_proj_input, QuantizedActivation):
-                quant_data = overlap_down_proj_input.data
-                quant_scale = overlap_down_proj_input.scale
-            token = torch.ops.vllm.mistral_large5_routed_moe_fork(
-                overlap_shortcut,
-                linear_input.data
-                if isinstance(linear_input, QuantizedActivation)
-                else linear_input,
-                quant_data,
-                quant_scale,
-                layer_name,
-            )
-
         if isinstance(self.self_attn, MistralGDPAttention):
             assert normed is not None
             mixer_output = self.self_attn(
@@ -532,17 +443,6 @@ class MistralLarge5DecoderLayer(nn.Module):
             if scatter is not None
             else mixer_output
         )
-        if overlap is not None:
-            torch.ops.vllm.mistral_large5_routed_moe_late_fork(
-                overlap_shortcut, mixer_output, layer_name, 1
-            )
-            if not reduce_update and scatter is None:
-                update = tensor_model_parallel_all_reduce(update)
-                if overlap.runs_side_all_reduce:
-                    torch.ops.vllm.mistral_large5_routed_moe_late_fork(
-                        overlap_shortcut, update, layer_name, 2
-                    )
-
         extra_update: torch.Tensor | None = None
         if self.mlp is not None:
             assert self.ffn_wide_residual is not None
@@ -570,10 +470,6 @@ class MistralLarge5DecoderLayer(nn.Module):
                 (ffn_read,),
                 reduce_update=reduce_update,
             )
-            if overlap is not None and reduce_update and overlap.runs_side_all_reduce:
-                torch.ops.vllm.mistral_large5_routed_moe_late_fork(
-                    overlap_shortcut, residual_streams, layer_name, 2
-                )
             if gather is not None:
                 normed_ffn = stored_normed(ffn_result)
                 ffn_input: torch.Tensor | QuantizedActivation = (
@@ -585,79 +481,29 @@ class MistralLarge5DecoderLayer(nn.Module):
                 ffn_input = ffn_result[1]
             connection = self.ffn_wide_residual
             if isinstance(self.mlp, MistralLatentMoE):
-                if overlap is not None:
-                    shared_output = self.mlp.shared_experts(ffn_input)
-                    if scatter is not None:
-                        shared_output = maybe_scatter_sublayer(
-                            self.mlp.shared_experts, shared_output, scatter
-                        )
-                        routed_output = torch.ops.vllm.mistral_large5_routed_moe_join(
-                            token,
-                            overlap_shortcut,
-                            None,
-                            None,
-                            shared_output,
-                            layer_name,
-                            overlap.latent_size,
-                        )
-                        routed_output = self.mlp.routed_expert_norm(
-                            scatter(routed_output)
-                        )
-                        routed_output, _ = self.mlp.routed_expert_up_proj(routed_output)
-                    elif overlap.runs_side_all_reduce:
-                        routed_output, shared_output = (
-                            torch.ops.vllm.mistral_large5_routed_moe_join_ordered(
-                                token,
-                                overlap_shortcut,
-                                quant_data,
-                                quant_scale,
-                                shared_output,
-                                layer_name,
-                                self.hidden_size,
-                                not reduce_update,
-                            )
-                        )
-                    else:
-                        if not reduce_update:
-                            shared_output = tensor_model_parallel_all_reduce(
-                                shared_output
-                            )
-                        routed_output = torch.ops.vllm.mistral_large5_routed_moe_join(
-                            token,
-                            overlap_shortcut,
-                            quant_data,
-                            quant_scale,
-                            shared_output,
-                            layer_name,
-                            overlap.latent_size,
-                        )
-                        routed_output = self.mlp.routed_epilogue(
-                            routed_output, reduced=False
-                        )
+                use_local_moe = (
+                    gather is not None and local is not None and local.local_moe
+                )
+                if gather is not None:
+                    shortcut = stored_normed(block_input[1])
+                    if not use_local_moe:
+                        shortcut = gather(shortcut)
+                    down_proj_input: torch.Tensor | QuantizedActivation = shortcut
                 else:
-                    use_local_moe = (
-                        gather is not None and local is not None and local.local_moe
+                    shortcut_opt, down_proj_input = block_input[1]
+                    assert shortcut_opt is not None
+                    shortcut = shortcut_opt
+                routed_output, shared_output = self.mlp(
+                    ffn_input,
+                    shortcut,
+                    down_proj_input,
+                    scatter=scatter,
+                    gather_routed=gather if use_local_moe else None,
+                )
+                if scatter is not None:
+                    shared_output = maybe_scatter_sublayer(
+                        self.mlp.shared_experts, shared_output, scatter
                     )
-                    if gather is not None:
-                        shortcut = stored_normed(block_input[1])
-                        if not use_local_moe:
-                            shortcut = gather(shortcut)
-                        down_proj_input: torch.Tensor | QuantizedActivation = shortcut
-                    else:
-                        shortcut_opt, down_proj_input = block_input[1]
-                        assert shortcut_opt is not None
-                        shortcut = shortcut_opt
-                    routed_output, shared_output = self.mlp(
-                        ffn_input,
-                        shortcut,
-                        down_proj_input,
-                        scatter=scatter,
-                        gather_routed=gather if use_local_moe else None,
-                    )
-                    if scatter is not None:
-                        shared_output = maybe_scatter_sublayer(
-                            self.mlp.shared_experts, shared_output, scatter
-                        )
                 if reduce_update:
                     update, extra_update = shared_output, routed_output
                 else:
@@ -727,7 +573,6 @@ class MistralLarge5Model(nn.Module):
                 num_streams=self.num_residual_streams,
                 has_mxfp8=vllm_config.quant_config is not None,
             )
-        moe_side_stream = make_routed_moe_stream(vllm_config)
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             len(self.layer_specs),
@@ -738,7 +583,6 @@ class MistralLarge5Model(nn.Module):
                 layer_idx=int(prefix.rsplit(".", 1)[-1]),
                 topk_indices_buffer=self.topk_indices_buffer,
                 fuse_wide_ar=fuse_wide_ar,
-                moe_side_stream=moe_side_stream,
                 prefix=prefix,
             ),
             prefix=maybe_prefix(prefix, "layers"),
@@ -869,162 +713,42 @@ class MistralLarge5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCachi
         )
 
 
-def _linear_precision_sets_for_module(
-    root: nn.Module,
-    packed_modules_mapping: dict[str, list[str]],
-) -> tuple[set[str], set[str], set[str], set[str]]:
-    """Classify checkpoint-expanded layer paths by target weight precision."""
-    mxfp8_linears: set[str] = set()
-    bf16_linears: set[str] = set()
-    mxfp8_moe_prefixes: set[str] = set()
-    mxfp4_moe_prefixes: set[str] = set()
-    for name, module in root.named_modules():
-        if isinstance(module, LinearBase):
-            parent, dot, leaf = name.rpartition(".")
-            shards = packed_modules_mapping.get(leaf, [leaf])
-            expanded = [f"{parent}{dot}{shard}" for shard in shards]
-            if isinstance(module.quant_method, UnquantizedLinearMethod):
-                bf16_linears.update(expanded)
-            elif hasattr(module, "weight") and module.weight.dtype == MXFP8_VALUE_DTYPE:
-                mxfp8_linears.update(expanded)
-        elif isinstance(module, RoutedExperts) and isinstance(
-            getattr(module, "quant_method", None),
-            ML5_MXFP4_MOE_METHODS,
-        ):
-            mxfp4_moe_prefixes.add(f"{name}.")
-            if name.endswith(".routed_experts"):
-                mxfp4_moe_prefixes.add(name.removesuffix("routed_experts"))
-        elif (
-            hasattr(module, "w13_weight")
-            and module.w13_weight.dtype == MXFP8_VALUE_DTYPE
-        ):
-            mxfp8_moe_prefixes.add(f"{name}.")
-            if name.endswith(".routed_experts"):
-                mxfp8_moe_prefixes.add(name.removesuffix("routed_experts"))
-    return mxfp8_linears, mxfp8_moe_prefixes, mxfp4_moe_prefixes, bf16_linears
-
-
 def prepare_ml5_weights(
     root: nn.Module,
     packed_modules_mapping: dict[str, list[str]],
     weights: Iterable[tuple[str, torch.Tensor]],
     map_name: Callable[[str], str | None],
 ) -> Iterable[tuple[str, torch.Tensor]]:
-    """Convert BF16 + FP32 `qscale_weight` pairs on the fly with CPU staging."""
-    (
-        mxfp8_linears,
-        mxfp8_moe_prefixes,
-        mxfp4_moe_prefixes,
-        bf16_linears,
-    ) = _linear_precision_sets_for_module(root, packed_modules_mapping)
-    mxfp8_moe_prefix_tuple = tuple(mxfp8_moe_prefixes)
-    mxfp4_moe_prefix_tuple = tuple(mxfp4_moe_prefixes)
+    """Map checkpoint names and quantize the weights of MXFP8 layers, which are
+    stored in BF16 next to their `qscale_weight`."""
+    mxfp8_layers: set[str] = set()
+    for name, module in root.named_modules():
+        if isinstance(module, LinearBase) and module.weight.dtype == MXFP8_VALUE_DTYPE:
+            parent, dot, leaf = name.rpartition(".")
+            shards = packed_modules_mapping.get(leaf, [leaf])
+            mxfp8_layers.update(f"{parent}{dot}{shard}" for shard in shards)
 
-    pending_bf16: dict[str, torch.Tensor] = {}
-    pending_scales: dict[str, torch.Tensor] = {}
-    already_fp8: set[str] = set()
-    already_bf16: set[str] = set()
-    pending_bf16_fp8_weights: dict[str, torch.Tensor] = {}
-    pending_bf16_scales: dict[str, torch.Tensor] = {}
-
+    pending: dict[str, dict[str, torch.Tensor]] = {}
     for raw_name, tensor in weights:
         mapped_name = map_name(raw_name)
         if mapped_name is None:
             continue
-
         layer, _, leaf = mapped_name.rpartition(".")
-        is_mxfp8_target = layer in mxfp8_linears or (
-            bool(mxfp8_moe_prefix_tuple) and layer.startswith(mxfp8_moe_prefix_tuple)
-        )
-
-        if is_mxfp8_target:
-            if leaf == "qscale_act":
-                continue
-            if leaf == "qscale_weight":
-                if layer in pending_bf16:
-                    bf16_w = pending_bf16.pop(layer)
-                    qweight, qscale = quantize_weight_to_mxfp8(bf16_w, tensor)
-                    yield f"{layer}.weight", qweight
-                    yield f"{layer}.weight_scale", qscale
-                elif layer in already_fp8:
-                    already_fp8.remove(layer)
-                    yield f"{layer}.weight_scale", mxfp8_scale_exponents(tensor)
-                else:
-                    pending_scales[layer] = (
-                        mxfp8_scale_exponents(tensor).detach().to("cpu", copy=True)
-                    )
-                continue
-            if leaf == "weight":
-                if tensor.dtype == MXFP8_VALUE_DTYPE:
-                    yield mapped_name, tensor
-                    if layer in pending_scales:
-                        yield f"{layer}.weight_scale", pending_scales.pop(layer)
-                    else:
-                        already_fp8.add(layer)
-                else:
-                    if layer in pending_scales:
-                        scale = pending_scales.pop(layer)
-                        qweight, qscale = quantize_weight_to_mxfp8(tensor, scale)
-                        yield mapped_name, qweight
-                        yield f"{layer}.weight_scale", qscale
-                    else:
-                        pending_bf16[layer] = tensor.detach().to("cpu", copy=True)
-                continue
+        if layer not in mxfp8_layers:
             yield mapped_name, tensor
-            continue
+        elif layer not in pending:
+            # The loader may reuse the tensor's memory once it yields the next one.
+            pending[layer] = {leaf: tensor.detach().to("cpu", copy=True)}
+        else:
+            pair = {leaf: tensor, **pending.pop(layer)}
+            qweight, qscale = quantize_weight_to_mxfp8(
+                pair["weight"], pair["qscale_weight"]
+            )
+            yield f"{layer}.weight", qweight
+            yield f"{layer}.weight_scale", qscale
 
-        is_mxfp4_moe_target = bool(mxfp4_moe_prefix_tuple) and layer.startswith(
-            mxfp4_moe_prefix_tuple
-        )
-        if is_mxfp4_moe_target:
-            if leaf in ("qscale_act", "qscale_weight"):
-                continue
-            yield mapped_name, tensor
-            continue
-
-        if layer in bf16_linears:
-            if leaf == "qscale_act":
-                continue
-            if leaf in ("qscale_weight", "weight_scale"):
-                if layer in already_bf16:
-                    continue
-                if layer in pending_bf16_fp8_weights:
-                    fp8_w = pending_bf16_fp8_weights.pop(layer)
-                    yield (
-                        f"{layer}.weight",
-                        dequantize_fp8_weight_to_bf16(fp8_w, tensor),
-                    )
-                else:
-                    pending_bf16_scales[layer] = tensor.detach().to("cpu", copy=True)
-                continue
-            if leaf == "weight":
-                if tensor.dtype == MXFP8_VALUE_DTYPE:
-                    if layer in pending_bf16_scales:
-                        scale = pending_bf16_scales.pop(layer)
-                        yield (
-                            f"{layer}.weight",
-                            dequantize_fp8_weight_to_bf16(tensor, scale),
-                        )
-                    else:
-                        pending_bf16_fp8_weights[layer] = tensor.detach().to(
-                            "cpu", copy=True
-                        )
-                    continue
-                pending_bf16_scales.pop(layer, None)
-                already_bf16.add(layer)
-                yield mapped_name, tensor
-                continue
-
-        yield mapped_name, tensor
-
-    assert not pending_bf16, (
-        f"MXFP8 target layers missing qscale_weight: {sorted(pending_bf16)[:8]}"
-    )
-    assert not pending_scales, (
-        f"MXFP8 qscale_weight missing paired weight: {sorted(pending_scales)[:8]}"
-    )
-    assert not pending_bf16_fp8_weights, (
-        f"Unpaired FP8 weights on BF16 layers: {sorted(pending_bf16_fp8_weights)[:8]}"
+    assert not pending, (
+        f"MXFP8 layers missing a weight or qscale_weight: {sorted(pending)[:8]}"
     )
 
 

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mistral Large 5 W4A8 expert GEMMs using gfx950's native microscaling MFMA."""
 
+from collections.abc import Hashable
 from typing import Any, cast
 from weakref import WeakMethod
 
@@ -27,6 +28,7 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.online.moe_base import OnlineMoEMethodBase
@@ -51,13 +53,6 @@ from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
-ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION = (
-    "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts"
-)
-ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION = (
-    "mistral_bf16_mxfp4_mxfp8_routed_experts"
-)
-PACKED_MXFP4_ROUTED_EXPERTS = "packed_mxfp4_routed_experts"
 MX_BLOCK = 32
 
 
@@ -481,99 +476,46 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
 ML5_MXFP4_MOE_METHODS = (MistralMxfp4Mxfp8BF16MoEMethod,)
 
 
-class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
-    """Use MXFP4 for routed experts; other quantized linears stay MXFP8."""
+class MistralLarge5RocmQuantConfig(ModelOptMxFp8Config):
+    """Use gfx950 packed experts and retain ModelOpt MXFP8 linear exclusions."""
 
-    packed_routed_experts = False
-
-    @classmethod
-    def get_name(cls) -> str:  # ty: ignore[incompatible-method-override]
-        return ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION
+    def __init__(self, mxfp8_linears: bool, exclude_modules: list[str]) -> None:
+        super().__init__(True, None, exclude_modules)
+        self.mxfp8_linears = mxfp8_linears
 
     @classmethod
-    def from_config(
-        cls, config: dict[str, Any]
-    ) -> "MistralModelOptMxfp4Mxfp8RoutedExpertsConfig":  # type: ignore[override]
-        cfg = cast(
-            "MistralModelOptMxfp4Mxfp8RoutedExpertsConfig", super().from_config(config)
-        )
-        cfg.packed_routed_experts = bool(
-            (config.get("quantization") or {}).get(PACKED_MXFP4_ROUTED_EXPERTS, False)
-        )
-        return cfg
-
-    @classmethod
-    def override_quantization_method(  # ty: ignore[incompatible-method-override]
-        cls, hf_quant_cfg: dict[str, Any], user_quant: str | None, hf_config: Any = None
-    ) -> str | None:
-        if cls._extract_modelopt_quant_algo(hf_quant_cfg) != "MXFP8":
-            return None
-        if (
-            hf_quant_cfg.get("quant_method")
-            == ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION
-        ):
-            return None
-        if user_quant == cls.get_name() or (
-            user_quant is None
-            and (hf_quant_cfg.get("quantization") or {}).get(
-                PACKED_MXFP4_ROUTED_EXPERTS, False
-            )
-        ):
-            return cls.get_name()
-        return None
-
-    def get_quant_method(
-        self, layer: torch.nn.Module, prefix: str
-    ) -> QuantizeMethodBase | None:
-        if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
-            return MistralMxfp4Mxfp8BF16MoEMethod(
-                moe=layer.moe_config, packed=self.packed_routed_experts
-            )
-        return super().get_quant_method(layer, prefix)
-
-
-class MistralBf16Mxfp4Mxfp8RoutedExpertsConfig(
-    MistralModelOptMxfp4Mxfp8RoutedExpertsConfig
-):
-    """Use MXFP4 for routed experts and BF16 for the rest of the model."""
-
-    def __init__(
-        self,
-        is_checkpoint_mxfp8_serialized: bool = True,
-        kv_cache_quant_algo: str | None = None,
-        exclude_modules: list[str] | None = None,
-        moe_quant_algo: str | None = None,
-    ) -> None:
-        super().__init__(
-            is_checkpoint_mxfp8_serialized,
-            kv_cache_quant_algo,
-            exclude_modules or [],
-            moe_quant_algo,
-        )
-
-    @classmethod
-    def get_name(cls) -> str:
-        return ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION
+    def get_name(cls) -> QuantizationMethods:
+        return "mistral_large5"
 
     @staticmethod
     def get_config_filenames() -> list[str]:
         return []
 
     @classmethod
+    def from_config(cls, config: dict[str, Any]) -> "MistralLarge5RocmQuantConfig":
+        exclude_modules = ["*lm_head", "*output", *config.get("exclude_modules", [])]
+        if not config.get("quantize_indexer_q_projection", False):
+            exclude_modules.append("*self_attn.indexer.wq_b")
+        return cls(config["mxfp8_linears"], exclude_modules)
+
+    @classmethod
     def override_quantization_method(
         cls, hf_quant_cfg: dict[str, Any], user_quant: str | None, hf_config: Any = None
-    ) -> str | None:
-        if cls._extract_modelopt_quant_algo(hf_quant_cfg) != "MXFP8":
-            return None
-        if user_quant == cls.get_name() or (
-            user_quant is None and hf_quant_cfg.get("quant_method") == cls.get_name()
-        ):
-            return cls.get_name()
+    ) -> None:
+        # The Mistral parser tags ML5 explicitly. Do not claim other ModelOpt models.
         return None
+
+    def routed_expert_weight_key(self) -> QuantKey:
+        return kMxfp4Static
+
+    def get_linear_format(self, prefix: str) -> Hashable:
+        return super().get_linear_format(prefix) if self.mxfp8_linears else None
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
-        if isinstance(layer, LinearBase | ParallelLMHead):
+        if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
+            return MistralMxfp4Mxfp8BF16MoEMethod(moe=layer.moe_config, packed=True)
+        if not self.mxfp8_linears and isinstance(layer, LinearBase | ParallelLMHead):
             return UnquantizedLinearMethod()
         return super().get_quant_method(layer, prefix)

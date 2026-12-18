@@ -1771,6 +1771,10 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                 "Qwen4Exp speculative decoding supports only its native MTP "
                 "checkpoint and linear n-gram proposers"
             )
+        if current_platform.is_cpu():
+            from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config
+
+            verify_cpu_config(vllm_config)
 
 
 class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
@@ -2088,17 +2092,21 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        from vllm.models.mistral.mistral_large5 import configure_checkpoint
-
         HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
-        configure_checkpoint(vllm_config)
 
-        # FlashInfer's autotuner picks MoE tactics with every SM, but the routed
-        # experts can run in a green context holding fewer SMs (see
-        # routed_moe_overlap.py), where such tactics deadlock. Use the pinned
-        # tactic tables unless the user asked for autotuning.
+        is_rocm = current_platform.is_rocm()
+        if is_rocm:
+            from vllm.models.mistral.mistral_large5.amd import verify_device
+            from vllm.models.mistral.mistral_large5.amd.fp8_scales import (
+                exclude_ml5_modules_without_fp8_scales,
+            )
+
+            verify_device()
+            exclude_ml5_modules_without_fp8_scales(vllm_config)
+
+        # Use the checked-in MoE tactic tables unless the user asked for autotuning.
         kernel_config = vllm_config.kernel_config
-        if current_platform.is_cuda() and config_utils.is_runtime_default(
+        if not is_rocm and config_utils.is_runtime_default(
             kernel_config.enable_flashinfer_autotune
         ):
             kernel_config.enable_flashinfer_autotune = False

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 import math
-from collections.abc import Iterable
 from typing import Any
 
 import torch
@@ -42,12 +41,8 @@ def adapt_config_dict(
         config_dict.get("gdp")
     )
 
-    if bool(config_dict.get("quantization")) or bool(
-        (config_dict.get("converted") or {}).get("PackMxfp4RoutedExperts")
-    ):
-        config_dict = _remap_mistral_quantization_args(
-            config_dict, is_dsa=bool(config_dict.get("dsa"))
-        )
+    if bool(config_dict.get("quantization")) and not is_mistral_large_5:
+        config_dict = _remap_mistral_quantization_args(config_dict)
 
     is_mla = bool(config_dict.get("qk_nope_head_dim"))
     if is_mla:
@@ -274,71 +269,10 @@ def _remap_mistral_sliding_window(config: dict) -> dict:
     return config
 
 
-def _is_ocp_mxfp8(quantization: dict[str, Any]) -> bool:
-    return (
-        quantization.get("qformat_weight") == "fp8_e4m3"
-        and quantization.get("qscheme_weight") == "BLOCK"
-        and (quantization.get("block_size_out"), quantization.get("block_size_in"))
-        == (1, 32)
-        and bool(quantization.get("use_ue8m0_for_qscales", False))
-    )
-
-
-def drop_trunk_quantization_without_scales(
-    config: dict[str, Any], param_names: Iterable[str]
-) -> bool:
-    """Treat a packed-MXFP4 checkpoint's trunk as BF16 when it stores no scales.
-
-    Some release checkpoints declare an MXFP8 trunk in `params.json` but store
-    the trunk in BF16: only their packed MXFP4 routed experts are quantized.
-    MXFP8 trunks always ship `qscale_weight` tensors, so their absence means the
-    `quantization` block does not describe the stored weights. Dropping it
-    selects the BF16-trunk path (`mistral_bf16_mxfp4_mxfp8_routed_experts`).
-
-    Returns:
-        Whether the `quantization` block was dropped.
-
-    """
-    if not (
-        (config.get("converted") or {}).get("PackMxfp4RoutedExperts")
-        and config.get("quantization")
-    ):
-        return False
-    names = list(param_names)
-    if not names or any(name.endswith("qscale_weight") for name in names):
-        return False
-    logger.warning_once(
-        "params.json declares a quantized trunk, but the checkpoint stores no "
-        "qscale_weight tensors: loading the trunk as BF16 with packed MXFP4 "
-        "routed experts."
-    )
-    config["quantization"] = None
-    return True
-
-
-def _remap_mistral_quantization_args(config: dict, *, is_dsa: bool = False) -> dict:
+def _remap_mistral_quantization_args(config: dict) -> dict:
     if config.get("quantization"):
         quantization = config.pop("quantization", {})
-        if _is_ocp_mxfp8(quantization):
-            if quantization.get("qformat_classif") is not None:
-                raise NotImplementedError(
-                    "MXFP8 checkpoints with a quantized output head are not supported"
-                )
-            excluded = ["*lm_head", "*output"]
-            if is_dsa and not quantization.get("quantize_indexer_q_projection", False):
-                excluded.append("*self_attn.indexer.wq_b")
-            modelopt_quantization: dict[str, Any] = {
-                "quant_algo": "MXFP8",
-                "kv_cache_quant_algo": None,
-                "exclude_modules": excluded,
-            }
-            if (config.get("converted") or {}).get("PackMxfp4RoutedExperts"):
-                modelopt_quantization["packed_mxfp4_routed_experts"] = True
-            config["quantization_config"] = {
-                "quant_method": "modelopt",
-                "quantization": modelopt_quantization,
-            }
-        elif quantization.get("qformat_weight") == "fp8_e4m3":
+        if quantization.get("qformat_weight") == "fp8_e4m3":
             qscheme_act = quantization.get("qscheme_act")
             qscheme_weight = quantization.get("qscheme_weight")
             assert qscheme_act in ("NO_SCALES", "TENSOR", "BLOCK", None), (
@@ -370,16 +304,6 @@ def _remap_mistral_quantization_args(config: dict, *, is_dsa: bool = False) -> d
             config["quantization_config"] = quantization
         else:
             raise ValueError(f"Found unknown quantization='{quantization}' in config")
-    elif (config.get("converted") or {}).get("PackMxfp4RoutedExperts"):
-        config["quantization_config"] = {
-            "quant_method": "mistral_bf16_mxfp4_mxfp8_routed_experts",
-            "quantization": {
-                "quant_algo": "MXFP8",
-                "kv_cache_quant_algo": None,
-                "exclude_modules": ["*lm_head", "*output"],
-                "packed_mxfp4_routed_experts": True,
-            },
-        }
 
     return config
 
@@ -503,6 +427,27 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
     # router biases, causing generic safetensors dtype inference to pick FP32.
     if config.get("dtype") in (torch.float32, "float32"):
         config["dtype"] = "bfloat16"
+
+    # Checkpoints quantize the routed experts, and optionally the other linears.
+    quantization = config.pop("quantization", None)
+    if (config.get("converted") or {}).get("PackMxfp4RoutedExperts"):
+        config["quantization_config"] = {
+            "quant_method": "mistral_large5",
+            "mxfp8_linears": bool(quantization),
+        }
+        # ROCm's ModelOpt linear loader also supports previews whose indexer
+        # query projection is quantized.
+        if quantization:
+            from vllm.platforms import current_platform
+
+            if current_platform.is_rocm() and quantization.get(
+                "quantize_indexer_q_projection", False
+            ):
+                config["quantization_config"]["quantize_indexer_q_projection"] = True
+    elif quantization:
+        raise ValueError(
+            "Quantized MistralLarge5 checkpoints need packed MXFP4 routed experts."
+        )
 
     # ML5 params.json states its context as `max_seq_len` and has no
     # `max_position_embeddings`, which the generic remap defaults to 128000:

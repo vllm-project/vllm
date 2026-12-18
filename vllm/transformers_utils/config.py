@@ -595,10 +595,7 @@ class MistralConfigParser(ConfigParserBase):
             )
             config_dict["max_position_embeddings"] = max_position_embeddings
 
-        from vllm.transformers_utils.configs.mistral import (
-            adapt_config_dict,
-            drop_trunk_quantization_without_scales,
-        )
+        from vllm.transformers_utils.configs.mistral import adapt_config_dict
 
         # Get missing fields from HF config if available
         try:
@@ -611,10 +608,10 @@ class MistralConfigParser(ConfigParserBase):
         except OSError:  # Not found
             hf_config_dict = {}
 
-        param_mt: dict[str, Any] | None = None
+        param_mt = None
+        model_str = model if isinstance(model, str) else model.as_posix()
         if config_dict.get("dtype") is None:
             with _mistral_patch_hf_hub_constants():
-                model_str = model if isinstance(model, str) else model.as_posix()
                 param_mt = get_safetensors_params_metadata(model_str, revision=revision)
             if param_mt:
                 param_dtypes: set[torch.dtype] = {
@@ -631,16 +628,28 @@ class MistralConfigParser(ConfigParserBase):
                         f"{config_dict['dtype']} dtype."
                     )
 
-        # Trust the stored tensors over a params.json `quantization`
-        # block that a BF16-trunk, packed-MXFP4 checkpoint may carry.
-        if (config_dict.get("converted") or {}).get("PackMxfp4RoutedExperts"):
-            if param_mt is None:
-                with _mistral_patch_hf_hub_constants():
-                    model_str = model if isinstance(model, str) else model.as_posix()
-                    param_mt = get_safetensors_params_metadata(
-                        model_str, revision=revision
+        if config_dict.get("quantization") and (config_dict.get("converted") or {}).get(
+            "PackMxfp4RoutedExperts"
+        ):
+            from vllm.platforms import current_platform
+
+            if current_platform.is_rocm():
+                # Some previews declare an MXFP8 trunk but only store packed
+                # MXFP4 experts. Trust the stored tensors over params.json.
+                if param_mt is None:
+                    with _mistral_patch_hf_hub_constants():
+                        param_mt = get_safetensors_params_metadata(
+                            model_str, revision=revision
+                        )
+                if param_mt and not any(
+                    name.endswith("qscale_weight") for name in param_mt
+                ):
+                    logger.warning_once(
+                        "params.json declares a quantized trunk, but the checkpoint "
+                        "stores no qscale_weight tensors: loading the trunk as BF16 "
+                        "with packed MXFP4 routed experts."
                     )
-            drop_trunk_quantization_without_scales(config_dict, param_mt or {})
+                    config_dict["quantization"] = None
 
         config = adapt_config_dict(config_dict, defaults=hf_config_dict)
 
