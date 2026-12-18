@@ -126,7 +126,6 @@ from vllm.models.minimax_m3.amd.ops.gemma_rmsnorm import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
-from vllm.platforms.rocm import on_gfx950
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
@@ -285,6 +284,9 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             if self.layer_type == "linear_attention"
             else self.self_attn.o_proj
         )
+        # vllm.platforms.rocm probes the GPU arch at import, so import it here.
+        from vllm.platforms.rocm import on_gfx950
+
         # At TP1 the split-K reduce of o_proj / out_proj moves into the next norm.
         self.reduce_split_k = (
             on_gfx950()
