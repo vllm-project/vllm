@@ -227,9 +227,6 @@ class KimiK3ForConditionalGeneration(
     def compute_logits(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         return self.language_model.compute_logits(hidden_states)
 
-    def get_model_state_cls(self) -> type:
-        return self.language_model.get_model_state_cls()
-
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
         text_config = vllm_config.model_config.hf_config.text_config

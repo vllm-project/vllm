@@ -71,25 +71,25 @@ Two more depend on FlashInfer's interface, not its version:
 
 ## Structure
 
-The model state (`runtime/model_state.py`) builds the executor
-(`runtime/decode.py`) once the weights are loaded, and tunes and compiles its
+The step state (`runtime/model_state.py`) builds the executor
+(`runtime/decode.py`) in the model's `warmup()`, and tunes and compiles its
 kernels (`runtime/warmup.py`) before memory profiling. For each forward, the
 model asks the executor for a `DecodeStep`; the backbone runs its embedding and
 Engram hashing as usual, then hands the decoder layers to the step. Only FULL
 CUDA graph captures of pure decode steps of up to 384 rows get one; every other
 forward runs the stock layers, which the executor does not modify.
 
-The DSpark draft model registers when it is built, and the model state builds
+The DSpark draft model registers when it is built, and the step state builds
 its executor (`runtime/draft.py`) right after the target's, on the same fused
 kernel, mailbox and mHC side stream; the draft model's forward asks it for a
 step the same way. No capture size is required: a draft step without a FULL
-graph of at most 8 rows takes no low-batch GEMM, and the model state logs once
+graph of at most 8 rows takes no low-batch GEMM, and the step state logs once
 when `decode_cudagraph_capture_request_sizes` leaves no one-request draft
 graph.
 
 | Package | Contents |
 | --- | --- |
-| `runtime/` | The target's and the draft's executors and their per-step gates, the model state, warm-up, attention-metadata CUDA graphs |
+| `runtime/` | The target's and the draft's executors and their per-step gates, the step state, warm-up, attention-metadata CUDA graphs |
 | `boundary/` | The mHC between sublayers on the fused all-reduce + mHC kernel, and the publishing `wo_b` GEMM |
 | `attention/` | The attention step: low-batch MXFP8 and BF16 projections, the row-sharded indexer, candidate overlap, shared sparse-index tables and the sparse-MLA decode |
 | `moe/` | The MoE step with a deferred or in-layer finalize, and the low-batch routed-expert GEMMs |

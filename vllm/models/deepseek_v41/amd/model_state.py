@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ROCm model state of DeepSeek-V4.1: the gfx950 --monokernel step glue (fused
+"""ROCm step state of DeepSeek-V4.1: the gfx950 --monokernel step glue (fused
 SWA metadata, fused LM head and sampler). Otherwise every override defers to the
 parent.
 """
@@ -13,12 +13,12 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono import swa_group_meta
 from vllm.models.deepseek_v41.amd.mono.glue import step_glue_on
-from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41StepState
 
 logger = init_logger(__name__)
 
 
-class DeepseekV41RocmModelState(DeepseekV41ModelState):
+class DeepseekV41RocmStepState(DeepseekV41StepState):
     _mono_head: Any = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -100,6 +100,17 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
 
         return draft_prepare.prepare_groups(shared, groups)
 
+    def prepare_inputs(
+        self,
+        input_batch: Any,
+        req_states: Any,
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
+    ) -> dict[str, torch.Tensor | None]:
+        if scheduled_encoder_inputs is None:
+            # Dummy steps sample nothing: the head serves only real steps.
+            self._step_batch = None
+        return super().prepare_inputs(input_batch, req_states, scheduled_encoder_inputs)
+
     # -- fused LM head / sampling / verify (mono/lm_head) ------------------
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         if not self._mono_head_supported():
@@ -157,7 +168,7 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         ):
             return "PP/DP/PCP/DCP"
         if par.enable_batch_sharded_sampling:
-            # the runner samples these without compute_sample_logits
+            # the runner samples these without compute_logits
             return "batch-sharded sampling"
         if getattr(cfg, "watermark_config", None) is not None:
             return "watermarking"
@@ -201,7 +212,8 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         head = self._mono_head
         return head is not None and head.post_update_done(sampled_tokens)
 
-    def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        """The step's logits from the fused head, or None to compute them."""
         head, batch, self._step_batch = self._mono_head, self._step_batch, None
         if (
             head is not None
@@ -213,4 +225,4 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
             if head.serve(hidden_states):
                 # The sampler takes the head's tokens; nothing reads these logits.
                 return hidden_states.new_empty((hidden_states.shape[0], 0))
-        return super().compute_sample_logits(hidden_states)
+        return None

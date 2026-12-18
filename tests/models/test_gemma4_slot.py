@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Gemma4ForSlotDecision's config hook and model state."""
+"""Gemma4ForSlotDecision's config hook and runner hooks."""
 
 import pytest
 import torch
@@ -9,7 +9,7 @@ from transformers import Gemma4Config
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
-from vllm.model_executor.models.gemma4_slot import Gemma4SlotDecisionModelState
+from vllm.model_executor.models.gemma4_slot import Gemma4ForSlotDecision
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.cpu_test
@@ -205,11 +205,10 @@ def test_config_keeps_the_hybrid_kv_cache_manager_on(tmp_path, monkeypatch):
         make_vllm_config(tmp_path)
 
 
-def test_model_state_keeps_prefills_out_of_full_cudagraphs(tmp_path):
-    config = make_vllm_config(tmp_path)
-    support = Gemma4SlotDecisionModelState(
-        config, torch.nn.Module(), None, torch.device("cpu")
-    ).get_additional_cg_support()
+def test_model_keeps_prefills_out_of_full_cudagraphs():
+    support = Gemma4ForSlotDecision.get_additional_cg_support(
+        object.__new__(Gemma4ForSlotDecision)
+    )
     compilation_config = CompilationConfig(
         cudagraph_mode=CUDAGraphMode.FULL,
         splitting_ops=list(CompilationConfig._attention_ops),

@@ -21,7 +21,7 @@ ranks keep or drop the path together):
   all-reduce after the MoE hands that layer its quantized input (an
   Mxfp8Carry): SP through the fused reduce-scatter + MXFP8 gather, decode when
   the installed AITER has the fused all-reduce + RMSNorm + MXFP8 quant.
-* `output_step` (MiniMaxM3ModelState.postprocess_state, every sampled step,
+* `output_step` (the text model's `postprocess_state`, every sampled step,
   eager or replayed): the periodic collective epoch reset."""
 
 from __future__ import annotations

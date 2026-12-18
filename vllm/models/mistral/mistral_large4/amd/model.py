@@ -6,8 +6,9 @@ The text model is hosted by `PixtralForConditionalGeneration` for the
 multimodal checkpoint.
 """
 
+import weakref
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import regex as re
 import torch
@@ -44,6 +45,7 @@ from vllm.models.mistral.mistral_large4.amd.specialized_decode import (
     DecodeConfig,
     specialized_decode_config,
 )
+from vllm.models.model import Model
 from vllm.v1.attention.backends.mla.index_group import (
     SparseMLAIndexGroupBuilder,
     get_sparse_mla_index_group_max_rows,
@@ -465,11 +467,12 @@ def _load_weights(
     return loaded
 
 
-class MistralLarge4ForCausalLM(nn.Module, SupportsEagle3):
+class MistralLarge4ForCausalLM(Model, SupportsEagle3):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
         self.config = config
+        self.vllm_config = vllm_config
         if vllm_config.quant_config is not None:
             _map_quant_config_layers(vllm_config.quant_config, prefix)
         self.model = MistralLarge4Model(
@@ -491,12 +494,16 @@ class MistralLarge4ForCausalLM(nn.Module, SupportsEagle3):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def get_model_state_cls(self):
-        from vllm.models.mistral.mistral_large4.amd.model_state import (
-            MistralLarge4ModelState,
-        )
-
-        return MistralLarge4ModelState
+    def warmup(self) -> None:
+        super().warmup()
+        if self.model.specialized_decode_config is None:
+            return
+        # After load, before memory profiling: the repacked weights count.
+        self.model.build_specialized_decode(self.vllm_config)
+        decode = self.model.specialized_decode
+        assert decode is not None
+        finalizer: Any = weakref.finalize(self, decode.close)
+        finalizer.atexit = False
 
     def forward(
         self,

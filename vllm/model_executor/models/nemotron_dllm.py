@@ -11,7 +11,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
@@ -32,17 +31,19 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
+from vllm.models.model import Model
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.utils.torch_version import is_torch_equal_or_newer
+from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.logprob import (
     compute_topk_scores,
     concat_logprob_stashes,
@@ -50,7 +51,7 @@ from vllm.v1.worker.gpu.sample.logprob import (
 )
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.penalties import use_penalty
-from vllm.v1.worker.gpu.states import RequestState
+from vllm.v1.worker.utils import AttentionGroup
 
 from .interfaces import SupportsPP, SupportsQuant
 
@@ -145,13 +146,13 @@ class NemotronLabsDiffusionDecoderLayer(LlamaDecoderLayer):
         )
 
 
-class NemotronLabsDiffusionForBlockDiffusion(nn.Module, SupportsPP, SupportsQuant):
+class NemotronLabsDiffusionForBlockDiffusion(Model, SupportsPP, SupportsQuant):
     """Ministral masked block-diffusion LM for vLLM.
 
     The backbone is a stock `LlamaModel` with Ministral parameters; the
     only architectural deltas live in the attention layer (YaRN factor and
     llama-4 Q scale). Mixed causal/bidirectional attention is driven by
-    `NemotronLabsDiffusionModelState.prepare_attn` via a per-request causal tensor.
+    `prepare_attn` via a per-request causal tensor.
     """
 
     hf_to_vllm_mapper = WeightsMapper(
@@ -165,18 +166,12 @@ class NemotronLabsDiffusionForBlockDiffusion(nn.Module, SupportsPP, SupportsQuan
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
-    def get_model_state_cls(self):
-        if self.ar_mode:
-            from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-
-            return DefaultModelState
-        return NemotronLabsDiffusionModelState
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.config = config
+        self.vllm_config = vllm_config
         self.ar_mode = not vllm_config.model_config.is_diffusion
 
         self.model = LlamaModel(
@@ -216,6 +211,151 @@ class NemotronLabsDiffusionForBlockDiffusion(nn.Module, SupportsPP, SupportsQuan
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+    # Runner hooks: in AR mode each is the default kind's; otherwise the backbone
+    # alternates encoder (causal, writes KV) and denoise (bidirectional) steps.
+    @property
+    def supports_prompt_embeds(self) -> bool:
+        return super().supports_prompt_embeds if self.ar_mode else False
+
+    @property
+    def num_new_sampled_tokens_per_step(self) -> int:
+        return super().num_new_sampled_tokens_per_step if self.ar_mode else 0
+
+    def warmup(self) -> None:
+        super().warmup()
+        if self.ar_mode:
+            return
+        model_config = self.vllm_config.model_config
+        diffusion_config = self.vllm_config.diffusion_config
+        assert diffusion_config is not None
+        options = diffusion_config.model_options
+        assert isinstance(options, NemotronDiffusionOptions)
+        canvas_length = diffusion_config.canvas_length
+        gen_config = model_config.try_get_generation_config()
+        # Default to one unmasked token per step (HF steps == gen_length).
+        max_denoising_steps = (
+            diffusion_config.max_denoising_steps
+            or gen_config.get("max_denoising_steps")
+            or canvas_length
+        )
+        selection = (
+            options.selection_policy
+            or gen_config.get("diffusion_selection_policy")
+            or "confidence_threshold"
+        )
+        if selection not in ("low_confidence", "leftmost", "confidence_threshold"):
+            raise ValueError(f"Unknown diffusion selection_policy: {selection!r}")
+        self._selection_policy = selection
+        # Probability threshold for selection_policy="confidence_threshold"
+        # (SGLang FastDiffuser thresholding); an explicit small value is honored.
+        threshold = options.confidence_threshold
+        if threshold is None:
+            threshold = gen_config.get("diffusion_confidence_threshold")
+        if threshold is None:
+            threshold = 0.9
+        self._confidence_threshold = float(threshold)
+        self.diffusion_states = NemotronLabsDiffusionRequestStates(
+            max_num_reqs=self.max_num_reqs,
+            canvas_length=canvas_length,
+            mask_token_id=getattr(model_config.hf_config, "mask_token_id", 100),
+            max_denoising_steps=max_denoising_steps,
+            device=self.device,
+        )
+        self._req_id_to_index: dict[str, int] = {}
+        # Per-request causal flags, updated in place so FULL CUDA graph replay
+        # sees the latest values.
+        self._causal_buf = torch.zeros(
+            self.max_num_reqs, dtype=torch.bool, device=self.device
+        )
+
+    def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
+        if self.ar_mode:
+            return super().custom_sampler(sampler)
+        return MaskedDiffusionSampler(
+            sampler=sampler,
+            vocab_size=self.vllm_config.model_config.get_vocab_size(),
+            diffusion_states=self.diffusion_states,
+            selection_policy=self._selection_policy,
+            confidence_threshold=self._confidence_threshold,
+            max_logprobs=self.vllm_config.model_config.max_logprobs,
+        ), None
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if self.ar_mode:
+            return super().add_request(req_index, new_req_data)
+        self._req_id_to_index[new_req_data.req_id] = req_index
+        self.diffusion_states.add_request(req_index)
+
+    def remove_request(self, req_id: str) -> None:
+        if self.ar_mode:
+            return super().remove_request(req_id)
+        idx = self._req_id_to_index.pop(req_id, None)
+        if idx is not None:
+            self.diffusion_states.remove_request(idx)
+
+    def prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+    ) -> dict[str, Any]:
+        if self.ar_mode:
+            return super().prepare_attn(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture,
+                ubatch_idx,
+            )
+        assert ubatch_idx == 0, "DBO is not supported"
+        if cudagraph_mode == CUDAGraphMode.FULL:
+            num_reqs = input_batch.num_reqs_after_padding
+            num_tokens = input_batch.num_tokens_after_padding
+        else:
+            num_reqs = input_batch.num_reqs
+            num_tokens = input_batch.num_tokens
+
+        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
+        max_query_len = input_batch.num_scheduled_tokens.max().item()
+
+        # Per-request causal mode: encoder (prefill/commit) = causal,
+        # denoise = bidirectional. Pass a GPU tensor so the attention
+        # backend can handle mixed batches.
+        actual_num_reqs = input_batch.num_reqs
+        slots = input_batch.idx_mapping[:actual_num_reqs]
+        # Invariant: the sampler flips is_encoder_phase to False only after a
+        # request's FINAL prompt chunk, so a prompt spanning multiple chunks
+        # stays causal for every chunk.
+        self._causal_buf[:actual_num_reqs] = self.diffusion_states.is_encoder_phase[
+            slots
+        ]
+        if actual_num_reqs < num_reqs:
+            self._causal_buf[actual_num_reqs:num_reqs] = False
+        causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
+
+        return build_attn_metadata(
+            attn_groups=attn_groups,
+            num_reqs=num_reqs,
+            num_tokens=num_tokens,
+            query_start_loc_gpu=input_batch.query_start_loc,
+            query_start_loc_cpu=query_start_loc_cpu,
+            max_query_len=max_query_len,
+            seq_lens=input_batch.seq_lens,
+            max_seq_len=self.vllm_config.model_config.max_model_len,
+            block_tables=block_tables,
+            slot_mappings=slot_mappings,
+            kv_cache_config=kv_cache_config,
+            causal=causal,
+        )
 
 
 # torch < 2.14 Inductor can reuse an indirect load from inside a reduction loop
@@ -478,161 +618,6 @@ class NemotronLabsDiffusionRequestStates:
 
     def remove_request(self, slot_idx: int) -> None:
         self.is_encoder_phase[slot_idx].fill_(False)
-
-
-class NemotronLabsDiffusionModelState(ModelState):
-    """ModelState for the Ministral masked block-diffusion LM.
-
-    Single backbone in two modes:
-    - encoder mode (prefill/commit): causal attention, writes KV
-    - denoise mode: bidirectional attention over the canvas
-    """
-
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        model: nn.Module,
-        encoder_cache: Any,
-        device: torch.device,
-    ) -> None:
-        super().__init__(vllm_config, model, encoder_cache, device)
-
-        hf_config = self.model_config.hf_config
-        diffusion_config = vllm_config.diffusion_config
-        assert diffusion_config is not None
-        options = diffusion_config.model_options
-        assert isinstance(options, NemotronDiffusionOptions)
-        canvas_length = diffusion_config.canvas_length
-        gen_config = self.model_config.try_get_generation_config()
-        # Default to one unmasked token per step (HF steps == gen_length).
-        max_denoising_steps = (
-            diffusion_config.max_denoising_steps
-            or gen_config.get("max_denoising_steps")
-            or canvas_length
-        )
-        selection = (
-            options.selection_policy
-            or gen_config.get("diffusion_selection_policy")
-            or "confidence_threshold"
-        )
-        if selection not in ("low_confidence", "leftmost", "confidence_threshold"):
-            raise ValueError(f"Unknown diffusion selection_policy: {selection!r}")
-        self.selection_policy = selection
-        # Probability threshold for selection_policy="confidence_threshold"
-        # (SGLang FastDiffuser thresholding). None-checks rather than `or`
-        # so an explicit small value is honored.
-        threshold = options.confidence_threshold
-        if threshold is None:
-            threshold = gen_config.get("diffusion_confidence_threshold")
-        if threshold is None:
-            threshold = 0.9
-        self.confidence_threshold = float(threshold)
-        self.diffusion_states = NemotronLabsDiffusionRequestStates(
-            max_num_reqs=self.max_num_reqs,
-            canvas_length=canvas_length,
-            mask_token_id=getattr(hf_config, "mask_token_id", 100),
-            max_denoising_steps=max_denoising_steps,
-            device=device,
-        )
-        self._req_id_to_index: dict[str, int] = {}
-
-        # Persistent buffer for per-request causal flags, updated in-place
-        # so FULL CUDA graph replay sees the latest values.
-        self._causal_buf = torch.zeros(
-            self.max_num_reqs, dtype=torch.bool, device=device
-        )
-
-    def get_supported_generation_tasks(self):
-        return ("generate",)
-
-    def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
-        return MaskedDiffusionSampler(
-            sampler=sampler,
-            vocab_size=self.model_config.get_vocab_size(),
-            diffusion_states=self.diffusion_states,
-            selection_policy=self.selection_policy,
-            confidence_threshold=self.confidence_threshold,
-            max_logprobs=self.model_config.max_logprobs,
-        ), None
-
-    def add_request(self, req_index: int, new_req_data: Any) -> None:
-        self._req_id_to_index[new_req_data.req_id] = req_index
-        self.diffusion_states.add_request(req_index)
-
-    def remove_request(self, req_id: str) -> None:
-        idx = self._req_id_to_index.pop(req_id, None)
-        if idx is not None:
-            self.diffusion_states.remove_request(idx)
-
-    def prepare_inputs_embeds(
-        self,
-        scheduled_encoder_inputs: dict[str, list[int]],
-        input_batch: InputBatch,
-        req_states: RequestState,
-    ) -> torch.Tensor | None:
-        return None
-
-    def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
-        # Text-only model, no self-conditioning: use the default
-        # input_ids path.
-        return {}
-
-    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
-        return {}
-
-    def prepare_attn(
-        self,
-        input_batch,
-        cudagraph_mode,
-        block_tables,
-        slot_mappings,
-        attn_groups,
-        kv_cache_config,
-        for_capture=False,
-        ubatch_idx: int = 0,
-    ) -> dict[str, Any]:
-        assert ubatch_idx == 0, "DBO is not supported"
-        if cudagraph_mode == CUDAGraphMode.FULL:
-            num_reqs = input_batch.num_reqs_after_padding
-            num_tokens = input_batch.num_tokens_after_padding
-        else:
-            num_reqs = input_batch.num_reqs
-            num_tokens = input_batch.num_tokens
-
-        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
-        max_query_len = input_batch.num_scheduled_tokens.max().item()
-
-        # Per-request causal mode: encoder (prefill/commit) = causal,
-        # denoise = bidirectional. Pass a GPU tensor so the attention
-        # backend can handle mixed batches.
-        actual_num_reqs = input_batch.num_reqs
-        slots = input_batch.idx_mapping[:actual_num_reqs]
-        # Invariant: the sampler flips is_encoder_phase to False only after a
-        # request's FINAL prompt chunk, so a prompt spanning multiple chunks
-        # stays causal for every chunk.
-        self._causal_buf[:actual_num_reqs] = self.diffusion_states.is_encoder_phase[
-            slots
-        ]
-        if actual_num_reqs < num_reqs:
-            self._causal_buf[actual_num_reqs:num_reqs] = False
-        causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
-
-        return build_attn_metadata(
-            attn_groups=attn_groups,
-            num_reqs=num_reqs,
-            num_tokens=num_tokens,
-            query_start_loc_gpu=input_batch.query_start_loc,
-            query_start_loc_cpu=query_start_loc_cpu,
-            max_query_len=max_query_len,
-            seq_lens=input_batch.seq_lens,
-            max_seq_len=self.max_model_len,
-            block_tables=block_tables,
-            slot_mappings=slot_mappings,
-            kv_cache_config=kv_cache_config,
-            causal=causal,
-        )
-
-    num_new_sampled_tokens_per_step: int = 0
 
 
 # Penalty stub for the diffusion path: the runner reads

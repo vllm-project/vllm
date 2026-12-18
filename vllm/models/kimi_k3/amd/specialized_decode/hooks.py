@@ -4,7 +4,7 @@
 model only calls them: `init_specialized_decode` in `__init__` (after the config
 check, which runs before any module allocates weights), `plan_specialized_decode`
 in `forward` and `after_specialized_decode_step` in `compute_logits`. The
-model state (`model_state.KimiK3ModelState`) builds the executor after load."""
+model's `warmup()` builds the executor after load."""
 
 from typing import TYPE_CHECKING
 
@@ -17,7 +17,6 @@ if TYPE_CHECKING:
         SpecializedDecode,
         Step,
     )
-    from vllm.v1.worker.gpu.model_states.interface import ModelState
 
 
 class SpecializedDecodeMixin:
@@ -42,13 +41,6 @@ class SpecializedDecodeMixin:
         self.specialized_decode = SpecializedDecode(
             self.model, self.specialized_decode_config
         )
-
-    def get_model_state_cls(self) -> "type[ModelState]":
-        from vllm.models.kimi_k3.amd.specialized_decode.model_state import (
-            KimiK3ModelState,
-        )
-
-        return KimiK3ModelState
 
     def plan_specialized_decode(
         self, positions: torch.Tensor, intermediate_tensors

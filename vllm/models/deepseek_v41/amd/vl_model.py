@@ -295,10 +295,6 @@ class DeepseekV41ForCausalLM(
             is_multimodal=is_multimodal,
         )
 
-    @staticmethod
-    def get_model_state_cls():
-        return DeepseekV41LLMForCausalLM.get_model_state_cls()
-
     @property
     def token_lookback_depth(self) -> int:
         return self.language_model.token_lookback_depth

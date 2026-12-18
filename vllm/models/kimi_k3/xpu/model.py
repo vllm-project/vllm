@@ -4,7 +4,7 @@
 
 import math
 from collections.abc import Hashable, Iterable
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -53,9 +53,6 @@ from ..common.mm_preprocess import (
     KimiK3ProcessingInfo,
 )
 from .linear import KimiLinearForCausalLM
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.model_states.interface import ModelState
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -425,9 +422,6 @@ class KimiK3ForConditionalGeneration(
 
     def compute_logits(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         return self.language_model.compute_logits(hidden_states)
-
-    def get_model_state_cls(self) -> "type[ModelState]":
-        return self.language_model.get_model_state_cls()
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):

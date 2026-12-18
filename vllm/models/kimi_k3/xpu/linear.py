@@ -1227,11 +1227,6 @@ class KimiLinearForCausalLM(
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
 
-    def get_model_state_cls(self):
-        from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
-
-        return MambaHybridModelState
-
     def process_weights_after_loading(self) -> None:
         for module in self.model.modules():
             if isinstance(module, KimiK3DSAAttention):

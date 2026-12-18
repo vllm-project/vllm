@@ -11,11 +11,11 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
-from vllm.model_executor.models.qwen3_5_slot import Qwen3_5SlotDecisionModelState
+from vllm.model_executor.models.qwen3_5_slot import Qwen3_5ForSlotDecision
+from vllm.models.model import Model
 from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN
-from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 pytestmark = pytest.mark.cpu_test
 
@@ -171,11 +171,10 @@ def test_config_raises_a_budget_below_max_model_len(tmp_path, budget, expected):
     assert config.scheduler_config.max_num_batched_tokens == expected
 
 
-def test_model_state_keeps_prefills_out_of_full_cudagraphs(tmp_path):
-    config = make_vllm_config(tmp_path)
-    support = Qwen3_5SlotDecisionModelState(
-        config, torch.nn.Module(), None, torch.device("cpu")
-    ).get_additional_cg_support()
+def test_model_keeps_prefills_out_of_full_cudagraphs():
+    support = Qwen3_5ForSlotDecision.get_additional_cg_support(
+        object.__new__(Qwen3_5ForSlotDecision)
+    )
     compilation_config = CompilationConfig(
         cudagraph_mode=CUDAGraphMode.FULL,
         splitting_ops=list(CompilationConfig._attention_ops),
@@ -187,9 +186,10 @@ def test_model_state_keeps_prefills_out_of_full_cudagraphs(tmp_path):
 
 
 def make_model_state(monkeypatch):
-    monkeypatch.setattr(MambaHybridModelState, "add_request", lambda *args: None)
-    monkeypatch.setattr(MambaHybridModelState, "remove_request", lambda *args: None)
-    state = object.__new__(Qwen3_5SlotDecisionModelState)
+    monkeypatch.setattr(Model, "add_request", lambda *args: None)
+    monkeypatch.setattr(Model, "remove_request", lambda *args: None)
+    state = object.__new__(Qwen3_5ForSlotDecision)
+    torch.nn.Module.__init__(state)
     state.blocks = {}
 
     def add(req_id, prefix_len, mm_features=()):

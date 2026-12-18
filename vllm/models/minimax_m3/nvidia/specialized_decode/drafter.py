@@ -660,7 +660,7 @@ def _patch_norms(model: nn.Module) -> int:
     return count
 
 
-# The samplers attach_drafter installed in this process; the model state warms them up
+# The samplers attach_drafter installed in this process; the model warms them up
 # at start-up (warm_up_drafters).
 _ATTACHED: list[weakref.ref] = []
 

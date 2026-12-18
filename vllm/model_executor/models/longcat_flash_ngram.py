@@ -5,9 +5,8 @@
 `LongcatFlashNgramForCausalLM` is LongCat-Flash (MLA dual-attention +
 zero-expert MoE + YaRN) plus an n-gram embedding input layer: each position's
 embedding fuses the token embedding with hashed embeddings of the preceding
-`n` tokens. That per-request token history is isolated in a Model-Runner-V2
-`LongcatNgramModelState` (mirroring `DiffusionGemmaModelState`), so
-`get_model_state_cls` makes the model MRV2-only.
+`n` tokens. That per-request token history lives in the model's Model Runner
+V2 hooks, so the model is MRV2-only.
 """
 
 from collections.abc import Iterable
@@ -25,10 +24,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.models.model import Model
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.states import RequestState
 
 from .interfaces import SupportsLoRA, SupportsPP
@@ -202,7 +201,7 @@ class FlashNgramModel(FlashModel):
         return loaded
 
 
-class LongcatFlashNgramForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
+class LongcatFlashNgramForCausalLM(Model, SupportsLoRA, SupportsPP):
     """LongCat-Flash-Lite for causal LM (n-gram embedding)."""
 
     # MTP weights are not part of this model.
@@ -218,6 +217,7 @@ class LongcatFlashNgramForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
         config = vllm_config.model_config.hf_config
         self.config = config
         self.quant_config = vllm_config.quant_config
+        self.model_dtype = vllm_config.model_config.dtype
 
         self.model = FlashNgramModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
@@ -236,13 +236,6 @@ class LongcatFlashNgramForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
             self.model.make_empty_intermediate_tensors
         )
 
-    @staticmethod
-    def get_model_state_cls() -> type[DefaultModelState]:
-        # Later pipeline stages consume intermediate tensors from the previous rank.
-        if not get_pp_group().is_first_rank:
-            return DefaultModelState
-        return LongcatNgramModelState
-
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
@@ -253,7 +246,7 @@ class LongcatFlashNgramForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
         intermediate_tensors=None,
         inputs_embeds: torch.Tensor | None = None,
     ):
-        # inputs_embeds is produced by LongcatNgramModelState.prepare_inputs.
+        # inputs_embeds is produced by prepare_inputs.
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
@@ -268,23 +261,18 @@ class LongcatFlashNgramForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
-
-class LongcatNgramModelState(DefaultModelState):
     # prepare_inputs builds its own inputs_embeds from n-gram token embeddings.
     supports_prompt_embeds = False
 
-    """Per-request n-gram token history for LongCat-Flash-Lite.
-
-    Maintains a small CPU-side per-slot context (last `n-1` processed tokens)
-    and a persistent `inputs_embeds` buffer. `prepare_inputs` computes the
-    fused n-gram embedding per request into the buffer, handed to the model
-    forward as `inputs_embeds`.
-    """
-
-    def __init__(self, vllm_config, model, encoder_cache, device) -> None:
-        super().__init__(vllm_config, model, encoder_cache, device)
-        config = model.config
-        self.ngram = model.model.ngram_embeddings
+    def warmup(self) -> None:
+        """Per-slot n-gram context and the persistent `inputs_embeds` buffer
+        that `prepare_inputs` fills."""
+        super().warmup()
+        # Later pipeline stages consume intermediate tensors from the previous rank.
+        self._ngram_inputs = get_pp_group().is_first_rank
+        if not self._ngram_inputs:
+            return
+        config = self.config
         self.n = int(config.emb_neighbor_num)
         self.ctx_len = self.n - 1
         self.eos_id = int(config.eos_token_id)
@@ -293,21 +281,29 @@ class LongcatNgramModelState(DefaultModelState):
         # negative entry (incl. the -1 fill) marks a context boundary that stops
         # the n-gram walk (matches the kernel's EOS break / fresh-request start).
         self.token_context = torch.full(
-            (self.max_num_reqs, self.ctx_len), -1, dtype=torch.int32, device=device
+            (self.max_num_reqs, self.ctx_len), -1, dtype=torch.int32, device=self.device
         )
 
         self._inputs_embeds_buf = torch.zeros(
             self.max_num_tokens,
             config.hidden_size,
-            dtype=self.dtype,
-            device=device,
+            dtype=self.model_dtype,
+            device=self.device,
         )
+
+    @property
+    def ngram(self) -> NgramEmbedding:
+        ngram = self.model.ngram_embeddings
+        assert ngram is not None
+        return ngram
 
     def _neg_eos(self, toks: list[int]) -> list[int]:
         return [-t if t == self.eos_id else t for t in toks]
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)  # rope positions
+        if not self._ngram_inputs:
+            return
         # Fresh request -> no left-context (-1 fill). On resume, seed from the
         # already-processed token tail. Use prefill_token_ids (full processed
         # sequence incl. generated tokens on resume), like DefaultModelState;
@@ -321,9 +317,16 @@ class LongcatNgramModelState(DefaultModelState):
         async_tensor_h2d(ctx, out=self.token_context[req_index])
 
     def prepare_inputs(
-        self, input_batch: InputBatch, req_states: RequestState
+        self,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
     ) -> dict[str, Any]:
-        model_inputs = super().prepare_inputs(input_batch, req_states)  # positions
+        model_inputs = super().prepare_inputs(
+            input_batch, req_states, scheduled_encoder_inputs
+        )  # positions
+        if not self._ngram_inputs:
+            return model_inputs
         num_tokens = input_batch.num_tokens
         num_padded = input_batch.num_tokens_after_padding
         input_ids = input_batch.input_ids[:num_tokens]
@@ -339,6 +342,8 @@ class LongcatNgramModelState(DefaultModelState):
         # reference the same persistent ``inputs_embeds`` buffer prepare_inputs
         # re-fills (the base class wires this for multimodal models only).
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)  # positions
+        if not self._ngram_inputs:
+            return model_inputs
         model_inputs["inputs_embeds"] = self._inputs_embeds_buf[:num_tokens]
         return model_inputs
 

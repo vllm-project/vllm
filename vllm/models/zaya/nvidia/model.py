@@ -4,7 +4,7 @@
 
 import importlib.util
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -30,6 +30,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.warmup.cutedsl_warmup import (
     register_cutedsl_warmup_provider,
 )
+from vllm.models.model import Model
 from vllm.platforms import current_platform
 
 from .attention import ZayaAttention
@@ -58,6 +59,11 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.short_conv_attn import (
         ShortConvAttentionMetadata,
     )
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.states import RequestState
+    from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
@@ -247,7 +253,7 @@ class ZayaModel(nn.Module):
         return residual_scale(hidden_states, residual, self.norm)[0]
 
 
-class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
+class ZayaForCausalLM(Model, HasInnerState, IsHybrid):
     packed_modules_mapping = {
         "qkv_proj.proj": [
             "qkv_proj.q_proj",
@@ -271,11 +277,8 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         # token's entry, so it is copied whole, not from the accepted token's slot
         return (get_positional_copy_spec, get_positional_copy_spec)
 
-    @staticmethod
-    def get_model_state_cls():
-        from .model_state import ZayaModelState
-
-        return ZayaModelState
+    # Verify requests of the coming real step, for the draft-head prefetch.
+    _num_verify_reqs = 0
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -285,7 +288,7 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
             "single_forward",
             "double_forward",
         )
-        # Set by the speculator; `ZayaModelState` calls it.
+        # Set by the speculator; `compute_logits` calls it.
         self.start_sf_draft_prefetch: Callable[[int], None] | None = None
         if vllm_config.num_speculative_tokens and not self.single_forward:
             raise NotImplementedError(
@@ -296,7 +299,7 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         self.model = ZayaModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        # FULL graphs of mixed steps, captured by `ZayaModelState`
+        # FULL graphs of mixed steps, captured by `capture_inner_cudagraphs`
         self.mixed_graphs: ZayaMixedGraphs | None = None
         if self.single_forward:
             self._init_single_forward(vllm_config)
@@ -793,12 +796,61 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
             )
         return hidden_states[:num_tokens]
 
+    def prepare_inputs(
+        self,
+        input_batch: "InputBatch",
+        req_states: "RequestState",
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
+    ) -> dict[str, Any]:
+        # Real steps only: the runner's sampling call then starts the prefetch.
+        self._num_verify_reqs = (
+            input_batch.num_reqs
+            if scheduled_encoder_inputs is not None and input_batch.num_draft_tokens
+            else 0
+        )
+        return super().prepare_inputs(input_batch, req_states, scheduled_encoder_inputs)
+
+    def initialize_kv_cache(
+        self, kv_cache_config: "KVCacheConfig", block_tables: "BlockTables"
+    ) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.mixed_graphs is not None:
+            # Captured against the previous KV cache (e.g. memory profiling's)
+            self.mixed_graphs.release()
+
+    def capture_inner_cudagraphs(
+        self,
+        input_buffers: "InputBuffers",
+        block_tables: "BlockTables",
+        attn_groups: "list[list[AttentionGroup]]",
+        kv_cache_config: "KVCacheConfig",
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        super().capture_inner_cudagraphs(
+            input_buffers, block_tables, attn_groups, kv_cache_config, stream
+        )
+        if self.mixed_graphs is not None:
+            self.mixed_graphs.capture(
+                self._bound()[0],
+                input_buffers,
+                block_tables,
+                attn_groups,
+                kv_cache_config,
+                stream,
+            )
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._fp8_lm_head is not None:
             # One rank and no logit scale or soft cap, as the logits processor
             logits = self._fp8_lm_head[0](hidden_states)
-            return logits[..., : self.config.vocab_size]
-        return self.logits_processor(self.lm_head, hidden_states)
+            logits = logits[..., : self.config.vocab_size]
+        else:
+            logits = self.logits_processor(self.lm_head, hidden_states)
+        # Overlaps the draft head with rejection sampling of the verify logits.
+        num_verify, self._num_verify_reqs = self._num_verify_reqs, 0
+        if self.start_sf_draft_prefetch is not None and num_verify:
+            self.start_sf_draft_prefetch(num_verify)
+        return logits
 
     _SINGLE_FORWARD_WEIGHTS = {
         "diffusion_output_layer.weight": "single_forward_head.output_weight",

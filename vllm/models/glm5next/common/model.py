@@ -98,6 +98,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm.models.model import Model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -119,7 +120,8 @@ from .multimodal import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.model_states.interface import ModelState
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.block_table import BlockTables
 
     from ..nvidia.specialized_decode.runtime.decode import SpecializedDecode
 
@@ -1243,7 +1245,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
 
 class Glm5NextForCausalLM(
-    nn.Module, HasInnerState, SupportsPP, MixtureOfExperts, IsHybrid, SupportsEagle3
+    Model, HasInnerState, SupportsPP, MixtureOfExperts, IsHybrid, SupportsEagle3
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1268,7 +1270,7 @@ class Glm5NextForCausalLM(
             self.config.vocab_size, scale=_LOGIT_SCALE
         )
         # decode_backend=latency_specialized: a specialized decode executor over
-        # self.model, built by the model state once the weights are loaded.
+        # self.model, built in warmup() once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDecode | None = None
 
@@ -1280,10 +1282,20 @@ class Glm5NextForCausalLM(
         )
         self.specialized_decode.build_logits(self.logits_processor, self.lm_head)
 
-    def get_model_state_cls(self) -> "type[ModelState]":
-        from ..nvidia.model_state import Glm5NextModelState
+    def warmup(self) -> None:
+        """Builds the specialized decode once the weights are loaded."""
+        super().warmup()
+        if self.specialized_decode_config is not None:
+            self.build_specialized_decode()
 
-        return Glm5NextModelState
+    def initialize_kv_cache(
+        self, kv_cache_config: "KVCacheConfig", block_tables: "BlockTables"
+    ) -> None:
+        # Prepares the specialized decode for every bound KV cache (the profiling
+        # cache, then the real one).
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.specialized_decode is not None:
+            self.specialized_decode.prepare_kv()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -1501,9 +1513,6 @@ class Glm5NextForConditionalGeneration(
         # Glm5NextForCausalLM does not implement make_empty_intermediate_tensors,
         # so pipeline parallelism is gated off (consistent with the text-only
         # model) and we intentionally do not alias it here.
-
-    def get_model_state_cls(self) -> "type[ModelState]":
-        return self.language_model.get_model_state_cls()
 
     def forward(
         self,

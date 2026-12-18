@@ -109,6 +109,7 @@ from vllm.models.kimi_k3.nvidia.low_latency_gemm import (
 )
 from vllm.models.kimi_k3.nvidia.mla import MultiHeadLatentAttention
 from vllm.models.kimi_k3.nvidia.ops import attn_res
+from vllm.models.model import Model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import NestedTensors
 from vllm.platforms import current_platform
@@ -127,8 +128,14 @@ from ..common.mm_preprocess import (
 from .specialized_decode.runtime import specialized_decode_config
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.model_states.interface import ModelState
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.utils import AttentionGroup
 
+    from .specialized_decode.recoverssm.state import DeferredRecoverSSMState
     from .specialized_decode.runtime.decode import SpecializedDecode
 
 logger = init_logger(__name__)
@@ -1614,7 +1621,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
 
 class KimiLinearForCausalLM(
-    nn.Module,
+    Model,
     HasInnerState,
     SupportsPP,
     MixtureOfExperts,
@@ -1647,9 +1654,11 @@ class KimiLinearForCausalLM(
             self.config.vocab_size, scale=logit_scale
         )
         # decode_backend=latency_specialized: a specialized decode executor over
-        # self.model, built by the model state once the weights are loaded.
+        # self.model, built in warmup() once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDecode | None = None
+        # The deferred RecoverSSM's pending counts, with the specialized decode.
+        self._deferred_recoverssm: DeferredRecoverSSMState | None = None
         # The final norm is applied in compute_logits unless the specialized decode
         # applies it in forward.
         self.needs_norm_in_logits = True
@@ -1722,10 +1731,61 @@ class KimiLinearForCausalLM(
         # PIECEWISE steps).
         self.needs_norm_in_logits = False
 
-    def get_model_state_cls(self) -> "type[ModelState]":
-        from .model_state import KimiK3ModelState
+    def warmup(self) -> None:
+        """Builds the specialized decode once the weights are loaded and the aux
+        layers set."""
+        super().warmup()
+        if self.specialized_decode_config is None:
+            return
+        self.build_specialized_decode()
+        assert self.specialized_decode is not None
+        if self.vllm_config.cache_config.use_kda_recoverssm:
+            from .specialized_decode.recoverssm.state import DeferredRecoverSSMState
 
-        return KimiK3ModelState
+            self._deferred_recoverssm = DeferredRecoverSSMState(
+                self.max_num_reqs, self.device
+            )
+        self.specialized_decode.bind(self)
+
+    def initialize_kv_cache(
+        self, kv_cache_config: "KVCacheConfig", block_tables: "BlockTables"
+    ) -> None:
+        # Prepares the specialized decode for every bound KV cache (the profiling
+        # cache, then the real one).
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.specialized_decode is not None:
+            self.specialized_decode.prepare_kv()
+
+    def add_request(self, req_index: int, new_req_data: "NewRequestData") -> None:
+        super().add_request(req_index, new_req_data)
+        if self._deferred_recoverssm is not None:
+            self._deferred_recoverssm.add_request(req_index)
+
+    def prepare_attn(
+        self,
+        input_batch: "InputBatch",
+        cudagraph_mode: "CUDAGraphMode",
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: "list[list[AttentionGroup]]",
+        kv_cache_config: "KVCacheConfig",
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+    ) -> dict[str, Any]:
+        # The deferring KDA builders take the step's request slots before the build.
+        if self._deferred_recoverssm is not None:
+            slots = None if for_capture else input_batch.idx_mapping
+            self._deferred_recoverssm.bind(attn_groups, slots)
+        return super().prepare_attn(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture,
+            ubatch_idx,
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self.specialized_decode is not None:
@@ -2236,9 +2296,6 @@ class KimiK3ForConditionalGeneration(
 
     def compute_logits(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         return self.language_model.compute_logits(hidden_states)
-
-    def get_model_state_cls(self) -> "type[ModelState]":
-        return self.language_model.get_model_state_cls()
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):

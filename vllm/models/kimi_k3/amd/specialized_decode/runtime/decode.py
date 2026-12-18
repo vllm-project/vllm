@@ -3,7 +3,7 @@
 """The Kimi-K3 specialized decode executor (layer mode): one routing decision per
 step, then the layer kernels inside the stock layer loop.
 
-Built by the model state once the weights are loaded (`KimiK3ModelState`): checks
+Built by the model's `warmup()` once the weights are loaded: checks
 the loaded weights, builds the per-rank launch state (`runner`) and the layer
 kernels of every width, and compiles every build, before memory profiling and graph
 capture. `prepare_kv` binds it to every KV cache vLLM allocates. Each step
@@ -281,7 +281,7 @@ class SpecializedDecode:
         if self._kv_key() != self._kv:
             raise RuntimeError(
                 "Kimi-K3 specialized decode: the KV cache was re-bound without "
-                "prepare_kv (ModelState.initialize_kv_cache)"
+                "prepare_kv (Model.initialize_kv_cache)"
             )
         return Step(width, md, kernels)
 

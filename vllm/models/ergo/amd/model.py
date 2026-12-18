@@ -7,7 +7,9 @@ projection inputs. Module names follow the checkpoint.
 """
 
 import functools
+import weakref
 from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -38,10 +40,17 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_shard,
 )
+from vllm.models.model import Model
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset, dbo_enabled
 
 from ..configs import ErgoConfig
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.states import RequestState
 from .akr_glue import (
     ROUTES,
     check_package,
@@ -49,7 +58,12 @@ from .akr_glue import (
     replicated_vocab_table_enabled,
 )
 from .akr_spec import ROUTES as spec_routes
-from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
+from .akr_spec import (
+    install_lm_head_method,
+    poll_drafters,
+    register_drafter,
+    warm_up_drafters,
+)
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
@@ -221,7 +235,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         self.norm = RMSNorm(
             config.hidden_size, config.rms_norm_eps, dtype=torch.float32
         )
-        # `--monokernel`: built after loading (`mono.runtime.ErgoMonoModelState`)
+        # `--monokernel`: built in `ErgoForCausalLM.warmup()` (`mono.runtime.ErgoMono`)
         self.mono = None
         parallel_config = vllm_config.parallel_config
         self.num_ubatches = (
@@ -399,7 +413,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         """Refuses a reload before any weight is written (`reload_weights`
         resets the layers before it calls `load_weights`)."""
         if self.mono is not None:
-            # built after the first load (`ErgoMonoModelState`)
+            # built after the first load (`ErgoForCausalLM.warmup`)
             raise NotImplementedError(
                 "Ergo --monokernel keeps copies of weights it derives once "
                 "after loading (the MXFP8 shared expert, TP-sharded experts); "
@@ -487,14 +501,7 @@ def store_aux_hidden_state(residual: torch.Tensor, out: torch.Tensor) -> torch.T
     return out.copy_(residual)
 
 
-@functools.cache
-def _mono_model_state_cls(mono: type, base: type) -> type:
-    """The mono's model state on top of the routes' (the DSpark drafter routes'
-    warm-up and health check): both extend DefaultModelState."""
-    return type("ErgoMonoRocmModelState", (mono, base), {})
-
-
-class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+class ErgoForCausalLM(Model, SupportsEagle3, MixtureOfExperts):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "tok_embeddings.": "model.embed_tokens.",
@@ -516,6 +523,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
+        self.vllm_config = vllm_config
         self.use_mono = vllm_config.kernel_config.monokernel
         if self.use_mono:
             from .mono.runtime import config_refusals
@@ -574,16 +582,49 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.model(input_ids, positions, inputs_embeds)
 
-    def get_model_state_cls(self):
-        # the DSpark drafter routes' warm-up and health check (see akr_spec)
-        base = model_state_cls()
-        if not self.use_mono:
-            return base
-        from .mono.runtime import ErgoMonoModelState
+    # Set by real steps: the runner's sampling call polls the DSpark drafters.
+    _poll_armed = False
 
-        return _mono_model_state_cls(ErgoMonoModelState, base)
+    def warmup(self) -> None:
+        super().warmup()
+        if not self.use_mono:
+            return
+        from .mono.runtime import ErgoMono
+
+        # the widest uniform decode query, as the GPU model runner takes it
+        decode_query_len = (
+            self.vllm_config.num_spec_tokens_for_verification
+            + self.num_new_sampled_tokens_per_step
+        )
+        mono = ErgoMono(self.model, self.vllm_config, decode_query_len)
+        self.model.mono = mono
+        finalizer: Any = weakref.finalize(self, mono.close)
+        finalizer.atexit = False
+
+    def initialize_kv_cache(
+        self, kv_cache_config: "KVCacheConfig", block_tables: "BlockTables"
+    ) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        warm_up_drafters()
+
+    def full_graph_returns_outputs(self) -> bool:
+        # Mono: every consumer of the hidden and aux states reads them within
+        # the step, before any other graph is replayed.
+        return self.use_mono or super().full_graph_returns_outputs()
+
+    def prepare_inputs(
+        self,
+        input_batch: "InputBatch",
+        req_states: "RequestState",
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
+    ) -> dict[str, Any]:
+        self._poll_armed = scheduled_encoder_inputs is not None
+        return super().prepare_inputs(input_batch, req_states, scheduled_encoder_inputs)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        armed, self._poll_armed = self._poll_armed, False
+        if armed:
+            poll_drafters()
         return self.logits_processor(self.lm_head, hidden_states)
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:

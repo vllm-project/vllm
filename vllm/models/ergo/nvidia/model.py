@@ -41,6 +41,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_padding_mask,
     sp_shard,
 )
+from vllm.models.model import Model
 from vllm.sequence import IntermediateTensors
 
 from ..configs import ErgoConfig
@@ -53,7 +54,8 @@ from .ops.norm import residual_norm
 from .specialized_decode import specialized_decode_config
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.model_states.interface import ModelState
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.block_table import BlockTables
 
     from .specialized_decode.decode import SpecializedDecode
 
@@ -306,7 +308,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
         return hidden_states
 
 
-class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+class ErgoForCausalLM(Model, SupportsEagle3, MixtureOfExperts):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "tok_embeddings.": "model.embed_tokens.",
@@ -349,7 +351,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         self.num_shared_experts = 0
         self.num_redundant_experts = example.n_redundant_experts
         # decode_backend=latency_specialized: a specialized decode executor
-        # over self.model, built by the model state once the weights are loaded.
+        # over self.model, built in warmup() once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDecode | None = None
 
@@ -361,14 +363,17 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             self.model, self.specialized_decode_config
         )
 
-    def get_model_state_cls(self) -> "type[ModelState]":
-        if self.specialized_decode_config is None:
-            from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+    def warmup(self) -> None:
+        super().warmup()
+        if self.specialized_decode_config is not None:
+            self.build_specialized_decode()
 
-            return DefaultModelState
-        from .model_state import ErgoModelState
-
-        return ErgoModelState
+    def initialize_kv_cache(
+        self, kv_cache_config: "KVCacheConfig", block_tables: "BlockTables"
+    ) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.specialized_decode is not None:
+            self.specialized_decode.prepare_kv()
 
     def update_physical_experts_metadata(
         self,

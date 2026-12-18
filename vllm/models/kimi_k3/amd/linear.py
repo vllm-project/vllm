@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -85,6 +85,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.hooks import SpecializedDecodeMi
 from vllm.models.kimi_k3.amd.specialized_decode.runtime import (
     specialized_decode_config,
 )
+from vllm.models.model import Model
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
@@ -92,6 +93,10 @@ from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.block_table import BlockTables
 
 # DSA indexer weight rename mapping. Specific rules must come before the
 # generic ".self_attn.indexer." rule: the loop breaks on the first match.
@@ -1362,7 +1367,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
 
 
 class KimiLinearForCausalLM(
-    nn.Module,
+    Model,
     HasInnerState,
     SupportsPP,
     MixtureOfExperts,
@@ -1395,6 +1400,21 @@ class KimiLinearForCausalLM(
         self.logits_processor = LogitsProcessor(
             self.config.vocab_size, scale=logit_scale
         )
+
+    def warmup(self) -> None:
+        """Builds the specialized decode once the weights are loaded."""
+        super().warmup()
+        if self.specialized_decode_config is not None:
+            self.build_specialized_decode()
+
+    def initialize_kv_cache(
+        self, kv_cache_config: "KVCacheConfig", block_tables: "BlockTables"
+    ) -> None:
+        # Prepares the specialized decode for every bound KV cache (the CUDA-graph
+        # memory-profiling cache, then the real one).
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.specialized_decode is not None:
+            self.specialized_decode.prepare_kv()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)

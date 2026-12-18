@@ -4,7 +4,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch import nn
@@ -59,6 +59,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.models.model import Model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
@@ -69,6 +70,10 @@ from .gdn import Qwen4ExpCPUGatedDeltaNet
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.states import RequestState
 
 
 def _remap_qsa_cache_scale_name(
@@ -612,7 +617,7 @@ class Qwen4ExpModel(nn.Module):
 
 
 class Qwen4ExpForCausalLM(
-    nn.Module,
+    Model,
     HasInnerState,
     SupportsMRoPE,
     SupportsPP,
@@ -663,11 +668,115 @@ class Qwen4ExpForCausalLM(
         )
         self.set_moe_parameters(self.model.layers)
 
-    @staticmethod
-    def get_model_state_cls():
-        from .model_state import Qwen4ExpModelState
+    def warmup(self) -> None:
+        """Allocates the PLE n-gram context buffers."""
+        super().warmup()
+        config = self.config
+        self._ple_uses_ngram = bool(config.ple_layer_ids)
+        if not self._ple_uses_ngram:
+            return
+        self._ple_context_len = int(config.ngram_size) - 1
+        if self._ple_context_len <= 0:
+            raise ValueError("N-gram embedding requires context length >= 1.")
+        self._ple_eos_token_id = int(config.eos_token_id)
+        self._ple_context = torch.full(
+            (self.max_num_reqs, self._ple_context_len),
+            self._ple_eos_token_id,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self._ple_context_offsets = torch.arange(
+            -self._ple_context_len, 0, dtype=torch.int64, device=self.device
+        )
+        self._ple_query_start_loc = torch.zeros(
+            self.max_num_reqs + 1, dtype=torch.int32, device=self.device
+        )
 
-        return Qwen4ExpModelState
+    def _prepare_ngram_context(
+        self,
+        input_batch: "InputBatch",
+        req_states: "RequestState",
+    ) -> torch.Tensor:
+        num_reqs = input_batch.num_reqs
+        num_reqs_padded = input_batch.num_reqs_after_padding
+        context = self._ple_context[:num_reqs_padded]
+        context.fill_(self._ple_eos_token_id)
+        if num_reqs == 0:
+            return context
+
+        request_indices = input_batch.idx_mapping[:num_reqs].long()
+        context_end = req_states.num_computed_tokens.gpu[request_indices].long()
+        token_indices = context_end.unsqueeze(1) + self._ple_context_offsets
+        valid_tokens = token_indices >= 0
+        token_indices.clamp_min_(0)
+        context_tokens = req_states.all_token_ids.gpu[
+            request_indices.unsqueeze(1), token_indices
+        ]
+        context[:num_reqs].copy_(
+            torch.where(
+                valid_tokens,
+                context_tokens,
+                context_tokens.new_full((), self._ple_eos_token_id),
+            )
+        )
+        return context
+
+    def prepare_inputs(
+        self,
+        input_batch: "InputBatch",
+        req_states: "RequestState",
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
+    ) -> dict[str, Any]:
+        model_inputs = super().prepare_inputs(
+            input_batch, req_states, scheduled_encoder_inputs
+        )
+        if not self._ple_uses_ngram:
+            return model_inputs
+
+        num_reqs_padded = input_batch.num_reqs_after_padding
+        query_start_loc = self._ple_query_start_loc[: num_reqs_padded + 1]
+        query_start_loc.copy_(input_batch.query_start_loc[: num_reqs_padded + 1])
+        model_inputs.update(
+            query_start_loc=query_start_loc,
+            ngram_context=self._prepare_ngram_context(input_batch, req_states),
+        )
+        return model_inputs
+
+    def prepare_dummy_inputs(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+    ) -> dict[str, Any]:
+        model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+        if not self._ple_uses_ngram:
+            return model_inputs
+
+        query_start_loc = self._ple_query_start_loc[: num_reqs + 1]
+        query_start_loc[0] = 0
+        if num_reqs == 0:
+            if num_tokens > 0:
+                raise ValueError(
+                    "Dummy PLE inputs with tokens require at least one request."
+                )
+        else:
+            tokens_per_req, num_extra_tokens = divmod(num_tokens, num_reqs)
+            query_lens = torch.full(
+                (num_reqs,),
+                tokens_per_req,
+                dtype=query_start_loc.dtype,
+                device=query_start_loc.device,
+            )
+            if num_extra_tokens > 0:
+                query_lens[-num_extra_tokens:] += 1
+            torch.cumsum(query_lens, dim=0, out=query_start_loc[1:])
+
+        ngram_context = self._ple_context[:num_reqs]
+        ngram_context.fill_(self._ple_eos_token_id)
+        model_inputs.update(
+            query_start_loc=query_start_loc,
+            ngram_context=ngram_context,
+        )
+        return model_inputs
 
     def forward(
         self,
@@ -677,7 +786,7 @@ class Qwen4ExpForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
-        # Forward kwargs unchanged so Qwen4ExpModelState.prepare_inputs
+        # Forward kwargs unchanged so prepare_inputs
         # (query_start_loc / ngram_context) reaches Qwen4ExpModel.
         return self.model(
             input_ids,
@@ -872,12 +981,6 @@ class Qwen4ExpForConditionalGeneration(
             "_input_mix_padding",
         ],
     }
-
-    @staticmethod
-    def get_model_state_cls():
-        from .model_state import Qwen4ExpModelState
-
-        return Qwen4ExpModelState
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         nn.Module.__init__(self)

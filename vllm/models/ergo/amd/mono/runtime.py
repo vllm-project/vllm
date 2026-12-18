@@ -9,13 +9,11 @@ The launch runs the routed experts on MXFP8 activations (an unset
 `quantization_config.moe.activation`, or `mxfp8`); the stock layers run them
 on BF16 ones.
 
-Built after the weights load (`ErgoMonoModelState`), collectively over the TP
+Built after the weights load (`ErgoForCausalLM.warmup`), collectively over the TP
 group: every rank agrees on the verdict before anything collective runs, and
 the launches for every width compile then, before graph capture."""
 
 from __future__ import annotations
-
-import weakref
 
 import torch
 
@@ -23,7 +21,6 @@ from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 logger = init_logger(__name__)
 
@@ -638,25 +635,3 @@ class ErgoMono:
 
     def close(self) -> None:
         self.peer.close()
-
-
-class ErgoMonoModelState(DefaultModelState):
-    def __init__(self, vllm_config, model, encoder_cache, device):
-        super().__init__(vllm_config, model, encoder_cache, device)
-        backbone = model.model
-        # the widest uniform decode query, as the GPU model runner takes it
-        decode_query_len = (
-            vllm_config.num_spec_tokens_for_verification
-            + self.num_new_sampled_tokens_per_step
-        )
-        backbone.mono = ErgoMono(backbone, vllm_config, decode_query_len)
-        self._finalizer = weakref.finalize(self, backbone.mono.close)
-        self._finalizer.atexit = False
-
-    def close(self) -> None:
-        self._finalizer()
-
-    def full_graph_returns_outputs(self) -> bool:
-        # Every consumer of the hidden and aux states reads them within the
-        # step, before any other graph is replayed.
-        return True

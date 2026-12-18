@@ -85,11 +85,4 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         draft_model: nn.Module,
         target_model: nn.Module,
     ) -> None:
-        target_language_model = (
-            target_model.get_language_model()
-            if hasattr(target_model, "get_language_model")
-            else target_model
-        )
-        maybe_share_target_embed(
-            draft_model, draft_model.model, target_language_model.model
-        )
+        maybe_share_target_embed(draft_model, draft_model.model, target_model)

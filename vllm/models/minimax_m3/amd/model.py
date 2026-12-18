@@ -17,9 +17,10 @@ The MiniMax-M3-preview config selects a single set of branches:
       "index" attention branch.
 """
 
+import weakref
 from collections.abc import Iterable
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -161,18 +162,22 @@ from vllm.models.minimax_m3.common.sparse_attention import (
     select_main_backend_and_impl_cls,
 )
 from vllm.models.minimax_m3.common.vision_tower import MiniMaxVLVisionModel
+from vllm.models.model import Model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     KVCacheLayerConfig,
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.block_table import BlockTables
+
     from .mono.dispatch import MonoDecode
     from .specialized_decode.runtime.decode import SpecializedDecode
 
@@ -1997,7 +2002,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         )
 
 
-class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
+class MiniMaxM3SparseForCausalLM(Model, SupportsPP, SupportsEagle3):
     """MiniMax M3 (sparse/dense backbone) for causal language modeling."""
 
     packed_modules_mapping = {
@@ -2055,11 +2060,38 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    @staticmethod
-    def get_model_state_cls():
-        from .model_state import MiniMaxM3ModelState
+    def warmup(self) -> None:
+        super().warmup()
+        if self.model.specialized_decode_config is None:
+            return
+        self.model.build_specialized_decode()
+        decode = self.model.specialized_decode
+        assert decode is not None
+        finalizer: Any = weakref.finalize(self, decode.close)
+        finalizer.atexit = False
 
-        return MiniMaxM3ModelState
+    def initialize_kv_cache(
+        self, kv_cache_config: KVCacheConfig, block_tables: "BlockTables"
+    ) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        decode = self.model.specialized_decode
+        if decode is not None:
+            decode.bind_caches()
+
+    def postprocess_state(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_computed_tokens: torch.Tensor | None = None,
+    ) -> None:
+        super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+        decode = self.model.specialized_decode
+        if decode is not None:
+            decode.executor.output_step()
+        # The decode glue's periodic collective epoch reset (glue/runtime.py).
+        glue = self.model.m3_glue
+        if glue is not None:
+            glue.output_step()
 
     def forward(
         self,
@@ -2286,9 +2318,6 @@ class MiniMaxM3SparseForConditionalGeneration(
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
-
-    def get_model_state_cls(self):
-        return self.language_model.get_model_state_cls()
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.language_model.get_expert_mapping()

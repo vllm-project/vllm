@@ -731,7 +731,7 @@ def _assert_ar_runner(obj):
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
     runner = getattr(obj, "worker", obj).model_runner
-    assert type(runner.model_state) is DefaultModelState
+    assert isinstance(runner.model_state, DefaultModelState)
     assert type(runner.sampler) is Sampler
 
 

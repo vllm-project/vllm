@@ -125,9 +125,14 @@ class EncoderOnlyModelState(DefaultModelState):
         self.token_type_ids.pop(req_id, None)
 
     def prepare_inputs(
-        self, input_batch: InputBatch, req_states: RequestState
+        self,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
     ) -> dict[str, torch.Tensor | None]:
-        model_inputs = super().prepare_inputs(input_batch, req_states)
+        model_inputs = super().prepare_inputs(
+            input_batch, req_states, scheduled_encoder_inputs
+        )
         if not self.token_type_ids:
             return model_inputs
 

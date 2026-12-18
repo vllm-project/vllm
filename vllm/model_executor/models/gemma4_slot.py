@@ -9,17 +9,10 @@ from .gemma4_mm import Gemma4ForConditionalGeneration
 from .prefix_lm_utils import PrefixLMMixin
 
 
-class Gemma4SlotDecisionModelState(PrefixLMMixin): ...
-
-
-class Gemma4ForSlotDecision(Gemma4ForConditionalGeneration):
+class Gemma4ForSlotDecision(PrefixLMMixin, Gemma4ForConditionalGeneration):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         for module in self.modules():
             if isinstance(module, Gemma4Attention) and not module.is_sliding:
                 module.attn.doc_range_segments = True
                 module.attn.use_mm_prefix = True
-
-    @staticmethod
-    def get_model_state_cls() -> type[Gemma4SlotDecisionModelState]:
-        return Gemma4SlotDecisionModelState

@@ -14,7 +14,7 @@ The MiniMax-M3-preview config selects a single set of branches:
 
 from collections.abc import Iterable
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -130,6 +130,7 @@ from vllm.models.minimax_m3.common.sparse_attention import (
     select_main_backend_and_impl_cls,
 )
 from vllm.models.minimax_m3.common.vision_tower import MiniMaxVLVisionModel
+from vllm.models.model import Model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -146,7 +147,10 @@ from .specialized_decode import specialized_decode_config
 
 if TYPE_CHECKING:
     from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import GemmRsAr
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.states import RequestState
 
+    from .specialized_decode.peer_logits import PeerPushedLogits
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
 logger = init_logger(__name__)
@@ -1670,8 +1674,13 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         )
 
 
-class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
+class MiniMaxM3SparseForCausalLM(Model, SupportsPP, SupportsEagle3):
     """MiniMax M3 (sparse/dense backbone) for causal language modeling."""
+
+    _peer_logits: "PeerPushedLogits | None" = None
+    # Peer logits serve one call per step (the sampler's): the buffer is safe to
+    # reuse only after the next forward's collectives (prompt logprobs fall back).
+    _peer_logits_armed = False
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -1701,14 +1710,11 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
+        self.vllm_config = vllm_config
         # decode_backend=latency_specialized: a decode executor over self.model, built
-        # by the model state once the weights are loaded.
+        # in warmup() once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDecode | None = None
-        if self.specialized_decode_config is not None:
-            # Only then does the model pick its model state; otherwise the model runner
-            # resolves it as it did before.
-            self.get_model_state_cls = self._specialized_decode_model_state_cls
         self.model = MiniMaxM3Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -1742,13 +1748,51 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         )
         return self.specialized_decode
 
-    @staticmethod
-    def _specialized_decode_model_state_cls():
-        from .specialized_decode.runtime.model_state import (
-            MiniMaxM3SpecializedDecodeModelState,
+    def warmup(self) -> None:
+        """With the specialized decode, build and warm up its executor, then the
+        peer logits and drafters: on every rank in the same order, before memory
+        profiling."""
+        super().warmup()
+        if self.specialized_decode_config is None:
+            return
+        from .specialized_decode import MAX_REQUESTS, MAX_SPECULATIVE_TOKENS
+        from .specialized_decode.peer_logits import (
+            peer_logits,
+            peer_logits_unsupported,
         )
+        from .specialized_decode.runtime.warmup import warm_up
 
-        return MiniMaxM3SpecializedDecodeModelState
+        warm_up(self.build_specialized_decode(), self.vllm_config)
+        reason = peer_logits_unsupported(self.lm_head, self.logits_processor)
+        if reason:
+            logger.info("Target logits stay gathered: %s.", reason)
+        else:
+            self._peer_logits = peer_logits(
+                self.lm_head,
+                self.logits_processor,
+                MAX_REQUESTS * (1 + MAX_SPECULATIVE_TOKENS),
+                "target_logits",
+            )
+            logger.info("Target logits: through peer memory.")
+            self._peer_logits.warm_up()
+        spec = self.vllm_config.speculative_config
+        if spec is not None and spec.num_speculative_tokens:
+            from .specialized_decode.drafter import warm_up_drafters
+
+            warm_up_drafters(int(spec.num_speculative_tokens))
+
+    def prepare_inputs(
+        self,
+        input_batch: "InputBatch",
+        req_states: "RequestState",
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
+    ) -> dict[str, Any]:
+        # Real steps only, and not when the sampler takes local logits instead.
+        self._peer_logits_armed = (
+            scheduled_encoder_inputs is not None
+            and not self.vllm_config.parallel_config.enable_batch_sharded_sampling
+        )
+        return super().prepare_inputs(input_batch, req_states, scheduled_encoder_inputs)
 
     def forward(
         self,
@@ -1771,6 +1815,12 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        # The same on every TP rank: every rank samples every request.
+        armed, self._peer_logits_armed = self._peer_logits_armed, False
+        if self._peer_logits is not None and armed:
+            logits = self._peer_logits(hidden_states)
+            if logits is not None:
+                return logits
         return self.logits_processor(self.lm_head, hidden_states)
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1863,9 +1913,6 @@ class MiniMaxM3SparseForConditionalGeneration(
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
-        # decode_backend=latency_specialized: the language model's model state.
-        if hasattr(self.language_model, "get_model_state_cls"):
-            self.get_model_state_cls = self.language_model.get_model_state_cls
 
     # Expose language model / lm_head for EAGLE3 spec decode.
     @property

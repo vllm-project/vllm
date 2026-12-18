@@ -13,7 +13,7 @@ metadata eagerly.
 
 The specialized decode records the builds of its FlashInfer backends; SM80 and
 SM90 record those of their own SWA and indexer backends and of the stock
-FlashMLA and indexer builders they keep (`DeepseekV41MetadataGraphModelState`).
+FlashMLA and indexer builders they keep (`DeepseekV41MetadataGraphStepState`).
 """
 
 from collections.abc import Callable, Sequence

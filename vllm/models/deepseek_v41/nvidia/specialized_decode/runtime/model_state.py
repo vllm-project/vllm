@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The model states of the specialized decode and of SM80 and SM90.
+"""The step states of the specialized decode and of SM80 and SM90.
 
-`DeepseekV41MetadataGraphModelState` is `DeepseekV41ModelState` plus:
+`DeepseekV41MetadataGraphStepState` is `DeepseekV41StepState` plus:
 
 - CUDA graphs of the attention metadata builds of FULL decode steps
   (`metadata_graphs`), recorded with the inner CUDA graphs and replayed in
@@ -11,30 +11,29 @@
   off to the forward's graph with no eager kernel between them;
 - no replay-start upload for decode steps whose starts are known to be zero.
 
-SM80 and SM90 use it as is. `DeepseekV41SpecializedDecodeModelState` adds
+SM80 and SM90 use it as is. `DeepseekV41SpecializedDecodeStepState` adds
 the decode executors of the target and of the DSpark draft model, built and
-warmed up once the weights are loaded (the model runner creates the model
-state after loading the target and draft models, and before memory
-profiling).
+warmed up in the target's `warmup()`: after the target and draft models load,
+before memory profiling.
 """
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
 import numpy as np
 import torch
-from torch import nn
 
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.models.model import Model
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
-from ...model_state import DeepseekV41ModelState
+from ...model_state import DeepseekV41StepState
 from .. import take_drafts
 from .draft import check_low_batch_graph
 from .metadata_graphs import AttnMetadataCudaGraphs, GraphKey
@@ -68,21 +67,17 @@ def padded_decode_batch(
     )
 
 
-class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
-    """`DeepseekV41ModelState` with recorded metadata builds of FULL decode
+class DeepseekV41MetadataGraphStepState(DeepseekV41StepState):
+    """`DeepseekV41StepState` with recorded metadata builds of FULL decode
     steps. Its users run without micro-batching."""
 
     def __init__(
-        self,
-        vllm_config: VllmConfig,
-        model: nn.Module,
-        encoder_cache: EncoderCache | None,
-        device: torch.device,
+        self, model: Model, vllm_config: VllmConfig, default: Callable[..., Any]
     ):
-        super().__init__(vllm_config, model, encoder_cache, device)
+        super().__init__(model, vllm_config, default)
         self.graphs = AttnMetadataCudaGraphs(
             vllm_config,
-            vllm_config.num_speculative_tokens + self.num_new_sampled_tokens_per_step,
+            vllm_config.num_speculative_tokens + model.num_new_sampled_tokens_per_step,
         )
         # Leading rows of _replay_start known to hold zeros.
         self._zero_replay_starts = 0
@@ -114,10 +109,13 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         return self._replay_start[:num_reqs]
 
     def prepare_inputs(
-        self, input_batch: InputBatch, req_states: RequestState
+        self,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
     ) -> dict[str, torch.Tensor | None]:
         self._req_states = req_states
-        return super().prepare_inputs(input_batch, req_states)
+        return super().prepare_inputs(input_batch, req_states, scheduled_encoder_inputs)
 
     def _stage_lookback(self, input_batch: InputBatch) -> None:
         """Issue the batch's lookback gather on a side stream, beside the
@@ -228,22 +226,13 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         )
 
 
-class DeepseekV41SpecializedDecodeModelState(DeepseekV41MetadataGraphModelState):
+class DeepseekV41SpecializedDecodeStepState(DeepseekV41MetadataGraphStepState):
     def __init__(
-        self,
-        vllm_config: VllmConfig,
-        model: nn.Module,
-        encoder_cache: EncoderCache | None,
-        device: torch.device,
+        self, model: Model, vllm_config: VllmConfig, default: Callable[..., Any]
     ):
-        super().__init__(vllm_config, model, encoder_cache, device)
-        language_model = (
-            model.get_language_model()
-            if hasattr(model, "get_language_model")
-            else model
-        )
-        self.decode = language_model.build_specialized_decode()
-        # The DSpark draft model, loaded before the model state, runs on the
+        super().__init__(model, vllm_config, default)
+        self.decode = model.build_specialized_decode()  # type: ignore[operator]
+        # The DSpark draft model, loaded before the target's warmup, runs on the
         # target's executor.
         drafts = [
             draft.build_specialized_decode(self.decode) for draft in take_drafts()

@@ -20,19 +20,29 @@ from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
     Qwen4ExpForConditionalGenerationConfig,
 )
-from vllm.models.qwen4_exp.amd.model_state import (
-    Qwen4ExpModelState as AmdQwen4ExpModelState,
+from vllm.models.qwen4_exp.amd.model import (
+    Qwen4ExpForCausalLM as AmdQwen4ExpForCausalLM,
 )
 from vllm.models.qwen4_exp.common.hyperconnection import resolve_aux_hidden_state_source
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
     Qwen4ExpForConditionalGeneration,
 )
-from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
 from vllm.platforms import current_platform
-from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from ...utils import spawn_new_process_for_each_test
+
+
+def _ple_model(cls=Qwen4ExpForCausalLM):
+    """A bare text model whose kind's default hooks return no inputs."""
+    model = object.__new__(cls)
+    torch.nn.Module.__init__(model)
+    kind = SimpleNamespace(
+        prepare_inputs=lambda *args: {}, prepare_dummy_inputs=lambda *args: {}
+    )
+    model.__dict__["_core"] = (None, kind)
+    model._ple_uses_ngram = True
+    return model
 
 
 def _text_config(**kwargs) -> Qwen4ExpTextConfig:
@@ -325,14 +335,13 @@ def test_qwen4_exp_mtp_override_sets_draft_config(
 
 
 def test_qwen4_exp_model_state_prepares_ngram_context() -> None:
-    model_state = object.__new__(Qwen4ExpModelState)
-    model_state.uses_ngram_embedding = True
-    model_state.ngram_context_len = 3
-    model_state.ngram_eos_token_id = 99
-    model_state.ngram_context = torch.empty((8, 3), dtype=torch.int32)
-    model_state.ngram_context_offsets = torch.arange(-3, 0, dtype=torch.int64)
-    model_state.ple_query_start_loc = torch.empty(9, dtype=torch.int32)
-    model_state.host_staged_modules = []
+    model_state = _ple_model()
+    model_state._ple_context_len = 3
+    model_state._ple_eos_token_id = 99
+    model_state._ple_context = torch.empty((8, 3), dtype=torch.int32)
+    model_state._ple_context_offsets = torch.arange(-3, 0, dtype=torch.int64)
+    model_state._ple_query_start_loc = torch.empty(9, dtype=torch.int32)
+    model_state._ple_host_staged_modules = []
 
     input_batch = SimpleNamespace(
         num_reqs=2,
@@ -347,8 +356,7 @@ def test_qwen4_exp_model_state_prepares_ngram_context() -> None:
         ),
     )
 
-    with patch.object(MambaHybridModelState, "prepare_inputs", return_value={}):
-        model_inputs = model_state.prepare_inputs(input_batch, req_states)
+    model_inputs = model_state.prepare_inputs(input_batch, req_states, None)
 
     expected_query_start_loc = torch.full((9,), 3, dtype=torch.int32)
     expected_query_start_loc[0] = 0
@@ -367,8 +375,7 @@ def test_qwen4_exp_model_state_prepares_ngram_context() -> None:
     input_batch.num_reqs_after_padding = 1
     input_batch.idx_mapping = torch.tensor([0])
     input_batch.query_start_loc = torch.tensor([0, 3], dtype=torch.int32)
-    with patch.object(MambaHybridModelState, "prepare_inputs", return_value={}):
-        model_inputs = model_state.prepare_inputs(input_batch, req_states)
+    model_inputs = model_state.prepare_inputs(input_batch, req_states, None)
 
     expected_query_start_loc.fill_(3)
     expected_query_start_loc[0] = 0
@@ -383,18 +390,16 @@ def test_qwen4_exp_model_state_prepares_ngram_context() -> None:
 
 
 def test_qwen4_exp_model_state_prepares_stable_dummy_ngram_inputs() -> None:
-    model_state = object.__new__(Qwen4ExpModelState)
-    model_state.uses_ngram_embedding = True
-    model_state.ngram_eos_token_id = 99
-    model_state.ngram_context = torch.empty((8, 3), dtype=torch.int32)
-    model_state.ple_query_start_loc = torch.empty(9, dtype=torch.int32)
+    model_state = _ple_model()
+    model_state._ple_eos_token_id = 99
+    model_state._ple_context = torch.empty((8, 3), dtype=torch.int32)
+    model_state._ple_query_start_loc = torch.empty(9, dtype=torch.int32)
 
-    with patch.object(MambaHybridModelState, "prepare_dummy_inputs", return_value={}):
-        first = model_state.prepare_dummy_inputs(num_reqs=3, num_tokens=4)
-        # Dummy runs establish the addresses used during CUDA graph capture.
-        query_start_loc_ptr = first["query_start_loc"].data_ptr()
-        ngram_context_ptr = first["ngram_context"].data_ptr()
-        second = model_state.prepare_dummy_inputs(num_reqs=3, num_tokens=4)
+    first = model_state.prepare_dummy_inputs(num_reqs=3, num_tokens=4)
+    # Dummy runs establish the addresses used during CUDA graph capture.
+    query_start_loc_ptr = first["query_start_loc"].data_ptr()
+    ngram_context_ptr = first["ngram_context"].data_ptr()
+    second = model_state.prepare_dummy_inputs(num_reqs=3, num_tokens=4)
 
     expected_query_start_loc = torch.full((9,), 4, dtype=torch.int32)
     expected_query_start_loc[:4] = torch.tensor([0, 1, 2, 4], dtype=torch.int32)
@@ -423,27 +428,25 @@ def test_qkv_proj_mapping_allows_bf16_indexer(model_cls) -> None:
 
 
 @pytest.mark.parametrize(
-    "state_cls",
-    [Qwen4ExpModelState, AmdQwen4ExpModelState],
+    "model_cls",
+    [Qwen4ExpForCausalLM, AmdQwen4ExpForCausalLM],
     ids=["nvidia", "amd"],
 )
-def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
+def test_qwen4_exp_model_state_pads_replayed_request_range(model_cls) -> None:
     """The PLE buffers must be valid for the capture-time request range.
 
     A PIECEWISE graph replays with the request count of the piece it was captured
-    for, so its request lookup scans every row of `ple_query_start_loc` up to that
+    for, so its request lookup scans every row of `_ple_query_start_loc` up to that
     count and reads the matching `ngram_context` rows.
     """
-    model_state = object.__new__(state_cls)
-    model_state.uses_ngram_embedding = True
-    model_state.ngram_context_len = 2
-    model_state.ngram_eos_token_id = 99
-    model_state.max_num_reqs = 8
-    model_state.ngram_context = torch.empty((8, 2), dtype=torch.int32)
-    model_state.ngram_context_offsets = torch.arange(-2, 0, dtype=torch.int64)
-    model_state.ple_query_start_loc = torch.zeros(9, dtype=torch.int32)
+    model_state = _ple_model(model_cls)
+    model_state._ple_context_len = 2
+    model_state._ple_eos_token_id = 99
+    model_state._ple_context = torch.empty((8, 2), dtype=torch.int32)
+    model_state._ple_context_offsets = torch.arange(-2, 0, dtype=torch.int64)
+    model_state._ple_query_start_loc = torch.zeros(9, dtype=torch.int32)
     # Empty: the disk-offload staging path is covered by test_ple.py.
-    model_state.host_staged_modules = []
+    model_state._ple_host_staged_modules = []
     req_states = SimpleNamespace(
         # Rows 0 and 1 have prior context, so the context rows are not all sentinel.
         num_computed_tokens=SimpleNamespace(
@@ -460,8 +463,7 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         idx_mapping=torch.arange(3),
         query_start_loc=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
     )
-    with patch.object(MambaHybridModelState, "prepare_inputs", return_value={}):
-        model_state.prepare_inputs(wide_batch, req_states)
+    model_state.prepare_inputs(wide_batch, req_states, None)
 
     # One request, 8 tokens: the 8-token piece was captured with R_cap = 8, but
     # PIECEWISE does not pad requests, so num_reqs_after_padding == num_reqs == 1.
@@ -472,10 +474,9 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         idx_mapping=torch.tensor([0]),
         query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
     )
-    with patch.object(MambaHybridModelState, "prepare_inputs", return_value={}):
-        model_state.prepare_inputs(batch, req_states)
+    model_state.prepare_inputs(batch, req_states, None)
 
-    decoded = model_state.ple_query_start_loc
+    decoded = model_state._ple_query_start_loc
     assert decoded[0] == 0
     assert torch.all(decoded[1:] >= decoded[:-1]), decoded
     # Unused capacity must not capture real tokens.
@@ -488,7 +489,7 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
     # (they are still read for padding tokens).
     expected_context = torch.full((8, 2), 99, dtype=torch.int32)
     expected_context[0] = torch.tensor([99, 0], dtype=torch.int32)
-    torch.testing.assert_close(model_state.ngram_context, expected_context)
+    torch.testing.assert_close(model_state._ple_context, expected_context)
 
     # A request-padded batch (FULL graphs): the runner already pads its own copy,
     # so the buffer tail past it must be padded with the same value.
@@ -499,13 +500,12 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         idx_mapping=torch.tensor([0, 1]),
         query_start_loc=torch.tensor([0, 2, 4, 6, 6], dtype=torch.int32),
     )
-    with patch.object(MambaHybridModelState, "prepare_inputs", return_value={}):
-        model_state.prepare_inputs(padded_batch, req_states)
+    model_state.prepare_inputs(padded_batch, req_states, None)
     torch.testing.assert_close(
-        model_state.ple_query_start_loc,
+        model_state._ple_query_start_loc,
         torch.tensor([0, 2, 4, 6, 6, 6, 6, 6, 6], dtype=torch.int32),
     )
-    assert torch.all(model_state.ngram_context[2:] == 99), model_state.ngram_context
+    assert torch.all(model_state._ple_context[2:] == 99), model_state._ple_context
 
     # A full batch leaves no tail to pad.
     full_batch = SimpleNamespace(
@@ -515,16 +515,14 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         idx_mapping=torch.arange(8),
         query_start_loc=torch.arange(9, dtype=torch.int32),
     )
-    with patch.object(MambaHybridModelState, "prepare_inputs", return_value={}):
-        model_state.prepare_inputs(full_batch, req_states)
+    model_state.prepare_inputs(full_batch, req_states, None)
     torch.testing.assert_close(
-        model_state.ple_query_start_loc, torch.arange(9, dtype=torch.int32)
+        model_state._ple_query_start_loc, torch.arange(9, dtype=torch.int32)
     )
 
     # Capture-time dummy inputs follow the same convention.
-    with patch.object(MambaHybridModelState, "prepare_dummy_inputs", return_value={}):
-        model_state.prepare_dummy_inputs(num_reqs=2, num_tokens=5)
+    model_state.prepare_dummy_inputs(num_reqs=2, num_tokens=5)
     torch.testing.assert_close(
-        model_state.ple_query_start_loc[:3], torch.tensor([0, 2, 5], dtype=torch.int32)
+        model_state._ple_query_start_loc[:3], torch.tensor([0, 2, 5], dtype=torch.int32)
     )
-    assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
+    assert torch.all(model_state._ple_query_start_loc[3:] >= 5)

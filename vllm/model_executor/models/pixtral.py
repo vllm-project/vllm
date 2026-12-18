@@ -664,11 +664,6 @@ class PixtralForConditionalGeneration(
                 hf_config=config.text_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
-        # a text model with its own Model Runner V2 state (e.g. Mistral Large 4's
-        # specialized decode) keeps it under this wrapper
-        if hasattr(self.language_model, "get_model_state_cls"):
-            self.get_model_state_cls = self.language_model.get_model_state_cls
-
         with self._mark_tower_model(vllm_config, "image"):
             self.vision_encoder = VisionTransformer(
                 self.vision_args,

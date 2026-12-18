@@ -285,8 +285,8 @@ class StepRecorder:
         )
         decode = language_model.specialized_decode
         draft_decode = draft.specialized_decode
-        model_state = self.model_runner.model_state
-        graphs = getattr(model_state, "graphs", None)
+        step_state = language_model._step_state
+        graphs = getattr(step_state, "graphs", None)
         return {
             # Prefill steps run the layers from here on a subset of the rows.
             "decoder_replay_start": core.decoder_replay_start,
@@ -294,7 +294,7 @@ class StepRecorder:
             "executor_sublayers": target._layer_probe.executor_sublayers,
             "draft_sublayers": target._layer_probe.draft_sublayers,
             "draft_decode": type(draft_decode).__name__,
-            "model_state": type(model_state).__name__,
+            "step_state": type(step_state).__name__,
             "attention": [type(m.attn).__name__ for m in layers(target)],
             "ffn": [type(m.ffn).__name__ for m in layers(target)],
             "routed_experts": [
@@ -518,7 +518,7 @@ def test_specialized_decode_matches_the_model(vllm_runner, tmp_path):
         assert rank["executor_sublayers"] > 0, "no step ran the executor"
         assert rank["draft_sublayers"] > 0, "no draft step ran the executor"
         assert rank["draft_decode"] == "DraftDecode", rank
-        assert rank["model_state"] == "DeepseekV41SpecializedDecodeModelState", rank
+        assert rank["step_state"] == "DeepseekV41SpecializedDecodeStepState", rank
         assert rank["routed_experts"] == [True] * len(LAYERS), rank
         assert rank["draft_routed_experts"] == [True] * len(rank["draft_attention"])
         assert rank["logits"] == ["SpecializedDecodeLogitsProcessor"], rank
@@ -533,7 +533,7 @@ def test_specialized_decode_matches_the_model(vllm_runner, tmp_path):
         assert rank["executor_sublayers"] == 0, rank
         assert rank["draft_sublayers"] == 0, rank
         assert rank["draft_decode"] == "NoneType", rank
-        assert rank["model_state"] == "DeepseekV41ModelState", rank
+        assert rank["step_state"] == "DeepseekV41StepState", rank
         assert rank["logits"] == ["LogitsProcessor"], rank
         assert rank["draft_logits"] == "LogitsProcessor", rank
         assert rank["markov_sampling"] == "NoneType", rank

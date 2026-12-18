@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bidirectional Ministral backbone for NemotronForDecision checkpoints, and
 its packed read: FlashAttention over the sequences of `nemotron_packed_layout`
-and the model state that feeds it."""
+and the runner hooks that feed it."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -13,6 +13,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.models.llama import (
     LlamaDecoderLayer,
     LlamaForCausalLM,
@@ -28,6 +29,7 @@ from vllm.model_executor.models.nemotron_packed_layout import (
     sequence_groups,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.models.model import Model
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 from vllm.v1.attention.backends import flash_attn
@@ -37,10 +39,11 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadata,
 )
 from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.model_states.encoder_only import EncoderOnlyModelState
-from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
+from vllm.v1.worker.utils import AttentionGroup
 
 
 @dataclass(slots=True)
@@ -141,87 +144,6 @@ class NemotronPackedReadBackend(FlashAttentionBackend):
         return NemotronPackedReadImpl
 
 
-class NemotronPackedReadModelState(EncoderOnlyModelState):
-    """Encoder-only state that also runs packed reads: restarts each
-    question's positions and gives the attention its sequences."""
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        # req_id -> segment lengths and the position of every prompt token
-        self.layouts: dict[str, tuple[list[int], torch.Tensor]] = {}
-
-    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
-        super().add_request(req_index, new_req_data)
-        lengths = segment_lengths(
-            new_req_data.sampling_params, new_req_data.prompt_token_ids
-        )
-        if lengths is not None:
-            self.layouts[new_req_data.req_id] = (lengths, segment_positions(lengths))
-
-    def remove_request(self, req_id: str) -> None:
-        super().remove_request(req_id)
-        self.layouts.pop(req_id, None)
-
-    def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
-        support, backend = super().get_additional_cg_support()
-        if support == AttentionCGSupport.ALWAYS:
-            # A full graph replays the sequences of its capture.
-            return AttentionCGSupport.UNIFORM_BATCH, NemotronPackedReadBackend.__name__
-        return support, backend
-
-    def _scheduled_layouts(
-        self, input_batch: InputBatch
-    ) -> list[tuple[list[int], torch.Tensor] | None] | None:
-        """The layout of each request of the step that runs a whole packed
-        prompt; None when the step has no such request."""
-        if not self.layouts:
-            return None
-        layouts = [
-            layout
-            if (layout := self.layouts.get(req_id)) is not None
-            and input_batch.num_computed_tokens_np[i] == 0
-            and input_batch.num_scheduled_tokens[i] == len(layout[1])
-            else None
-            for i, req_id in enumerate(input_batch.req_ids)
-        ]
-        return layouts if any(layout is not None for layout in layouts) else None
-
-    def prepare_inputs(
-        self, input_batch: InputBatch, req_states: RequestState
-    ) -> dict[str, torch.Tensor | None]:
-        model_inputs = super().prepare_inputs(input_batch, req_states)
-        layouts = self._scheduled_layouts(input_batch)
-        if layouts is not None:
-            # In place: CUDA graphs replay the address of the runner's buffer.
-            for start, layout in zip(input_batch.query_start_loc_np, layouts):
-                if layout is not None:
-                    positions = layout[1]
-                    async_tensor_h2d(
-                        positions,
-                        out=input_batch.positions[start : start + len(positions)],
-                    )
-        return model_inputs
-
-    def _build_encoder_attn_metadata(
-        self, input_batch: InputBatch, cudagraph_mode: CUDAGraphMode, for_capture: bool
-    ) -> dict[str, Any]:
-        attn_metadata = super()._build_encoder_attn_metadata(
-            input_batch, cudagraph_mode, for_capture
-        )
-        layouts = None if for_capture else self._scheduled_layouts(input_batch)
-        if layouts is None:
-            return attn_metadata
-        assert cudagraph_mode != CUDAGraphMode.FULL, "a packed read in a full graph"
-        packed = packed_attention(
-            input_batch.query_start_loc_np[: input_batch.num_reqs + 1].tolist(),
-            [None if layout is None else layout[0] for layout in layouts],
-            self.device,
-        )
-        for metadata in attn_metadata.values():
-            metadata.packed = packed
-        return attn_metadata
-
-
 class NemotronDecisionAttention(MistralAttention):
     def _get_llama_4_attn_scale(self, positions: torch.Tensor) -> torch.Tensor:
         # Ministral3 rounds the scale to the query dtype before multiplying.
@@ -248,8 +170,10 @@ class NemotronDecisionDecoderLayer(LlamaDecoderLayer):
         )
 
 
-class NemotronForDecision(LlamaForCausalLM):
-    """Score the final prompt position with the checkpoint's vocabulary head."""
+class NemotronForDecision(Model, LlamaForCausalLM):
+    """Score the final prompt position with the checkpoint's vocabulary head.
+    Where packed reads run, its hooks restart each question's positions and
+    give the encoder-only attention its sequences."""
 
     hf_to_vllm_mapper = LlamaModel.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_prefix={"encoder.": "model.", "diffusion_head.": "lm_head."}
@@ -261,13 +185,113 @@ class NemotronForDecision(LlamaForCausalLM):
             prefix=prefix,
             layer_type=NemotronDecisionDecoderLayer,
         )
-        if cannot_pack(vllm_config) is None:
-            # Otherwise the model runner resolves the stock encoder-only state.
-            self.get_model_state_cls = self._packed_read_model_state_cls
+        # Otherwise every hook is the stock encoder-only one.
+        self.packs = cannot_pack(vllm_config) is None
 
-    @staticmethod
-    def _packed_read_model_state_cls() -> type[ModelState]:
-        return NemotronPackedReadModelState
+    def warmup(self) -> None:
+        super().warmup()
+        # req_id -> segment lengths and the position of every prompt token
+        self.layouts: dict[str, tuple[list[int], torch.Tensor]] = {}
+        self.encoder_layers = {
+            m.layer_name
+            for m in self.modules()
+            if isinstance(m, Attention) and m.attn_type == AttentionType.ENCODER_ONLY
+        }
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        if not self.packs:
+            return
+        lengths = segment_lengths(
+            new_req_data.sampling_params, new_req_data.prompt_token_ids
+        )
+        if lengths is not None:
+            self.layouts[new_req_data.req_id] = (lengths, segment_positions(lengths))
+
+    def remove_request(self, req_id: str) -> None:
+        super().remove_request(req_id)
+        self.layouts.pop(req_id, None)
+
+    def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
+        support, backend = super().get_additional_cg_support()
+        if self.packs and support == AttentionCGSupport.ALWAYS:
+            # A full graph replays the sequences of its capture.
+            return AttentionCGSupport.UNIFORM_BATCH, NemotronPackedReadBackend.__name__
+        return support, backend
+
+    def _scheduled_layouts(
+        self, input_batch: InputBatch
+    ) -> list[tuple[list[int], torch.Tensor] | None] | None:
+        """The layout of each request of the step that runs a whole packed
+        prompt; None when the step has no such request."""
+        if not self.layouts:
+            return None
+        layouts = [
+            layout
+            if (layout := self.layouts.get(req_id)) is not None
+            and input_batch.num_computed_tokens_np[i] == 0
+            and input_batch.num_scheduled_tokens[i] == len(layout[1])
+            else None
+            for i, req_id in enumerate(input_batch.req_ids)
+        ]
+        return layouts if any(layout is not None for layout in layouts) else None
+
+    def prepare_inputs(
+        self,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
+    ) -> dict[str, torch.Tensor | None]:
+        model_inputs = super().prepare_inputs(
+            input_batch, req_states, scheduled_encoder_inputs
+        )
+        layouts = self._scheduled_layouts(input_batch)
+        if layouts is not None:
+            # In place: CUDA graphs replay the address of the runner's buffer.
+            for start, layout in zip(input_batch.query_start_loc_np, layouts):
+                if layout is not None:
+                    positions = layout[1]
+                    async_tensor_h2d(
+                        positions,
+                        out=input_batch.positions[start : start + len(positions)],
+                    )
+        return model_inputs
+
+    def prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    ) -> dict[str, Any]:
+        attn_metadata = super().prepare_attn(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture,
+            ubatch_idx,
+            model_specific_attn_metadata,
+        )
+        layouts = None if for_capture else self._scheduled_layouts(input_batch)
+        if layouts is None:
+            return attn_metadata
+        assert cudagraph_mode != CUDAGraphMode.FULL, "a packed read in a full graph"
+        packed = packed_attention(
+            input_batch.query_start_loc_np[: input_batch.num_reqs + 1].tolist(),
+            [None if layout is None else layout[0] for layout in layouts],
+            self.device,
+        )
+        for name in self.encoder_layers:
+            attn_metadata[name].packed = packed
+        return attn_metadata
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return AutoWeightsLoader(self).load_weights(

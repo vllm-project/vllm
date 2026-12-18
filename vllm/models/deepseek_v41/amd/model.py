@@ -84,6 +84,7 @@ from vllm.models.deepseek_v41.amd.mhc import (
     supports_mhc_overlap,
     supports_mhc_seam,
 )
+from vllm.models.deepseek_v41.amd.model_state import DeepseekV41RocmStepState
 from vllm.models.deepseek_v41.amd.mono import glue
 from vllm.models.deepseek_v41.amd.mono_decode import (
     MonoDecodeLayer,
@@ -93,6 +94,10 @@ from vllm.models.deepseek_v41.amd.mono_decode import flush as mono_flush
 from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
+from vllm.models.deepseek_v41.nvidia.model_state import (
+    DeepseekV41StepHooks,
+    DeepseekV41StepState,
+)
 from vllm.platforms.rocm import on_gfx942
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -1682,7 +1687,7 @@ class DeepseekV4MixtureOfExperts(MixtureOfExperts):
 
 
 class DeepseekV41LLMForCausalLM(
-    nn.Module,
+    DeepseekV41StepHooks,
     SupportsPP,
     SupportsEagle3,
     SupportsLoRA,
@@ -1708,6 +1713,7 @@ class DeepseekV41LLMForCausalLM(
 
         config = vllm_config.model_config.hf_config
         self.config = config
+        self.vllm_config = vllm_config
         expert_dtype = getattr(config, "expert_dtype", "fp4")
         self.hf_to_vllm_mapper = _make_deepseek_v4_weights_mapper(
             expert_dtype, _linear_scale_param_name(vllm_config, expert_dtype)
@@ -1769,6 +1775,11 @@ class DeepseekV41LLMForCausalLM(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
+        state = self._step_state
+        if isinstance(state, DeepseekV41RocmStepState):
+            logits = state.sample_logits(hidden_states)
+            if logits is not None:
+                return logits
         # amd_kernels route `lm_head` (gemm.bf16_gemm)
         logits = akr_draft.lm_head_logits(
             self.logits_processor, self.lm_head, hidden_states
@@ -1783,15 +1794,12 @@ class DeepseekV41LLMForCausalLM(
     ) -> torch.Tensor:
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
-    @staticmethod
-    def get_model_state_cls():
+    def step_state_cls(self) -> type[DeepseekV41StepState]:
         if envs.VLLM_DSV41_EXPERT_COUNTS:
-            from .expert_counts import ExpertCountsModelState
+            from .expert_counts import ExpertCountsStepState
 
-            return ExpertCountsModelState
-        from .model_state import DeepseekV41RocmModelState
-
-        return DeepseekV41RocmModelState
+            return ExpertCountsStepState
+        return DeepseekV41RocmStepState
 
     @property
     def token_lookback_depth(self) -> int:

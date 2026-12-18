@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FULL CUDA graphs of single-forward mixed prefill+decode steps.
 
-The model captures them (`ZayaModelState.capture_inner_cudagraphs`) and replays
+The model captures them (`ZayaForCausalLM.capture_inner_cudagraphs`) and replays
 one from its forward in place of the step the runner dispatched. Each graph
 runs a step's scheduled rows and every request's canvas on its own inputs; a
 persistent step plan, filled with the graph's inputs in one launch before each

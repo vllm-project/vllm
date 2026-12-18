@@ -200,15 +200,16 @@ of fewer GPUs skips these eleven as "needs 8 GPUs":
 
 ## Step glue and fused LM head (gfx950; `amd/model_state.py`, `glue.py`, `lm_head/`)
 
-`DeepseekV41RocmModelState` (the model's own `get_model_state_cls`) attaches
-these to the model state's methods. Off gfx950, or without `--monokernel`,
+`DeepseekV41RocmStepState` (the step state the model's hooks run) attaches
+these to the step state's methods. Off gfx950, or without `--monokernel`,
 every override defers to the parent.
 
 - `_build_attn_metadata` writes the decode SWA metadata of every SWA group in
   one launch (`swa_group_meta.py`) in place of the builders' own launches.
-- `custom_sampler` / `compute_sample_logits`: the fused LM head. On a decode
-  step it runs vLLM's local-shard GEMM, `lm_head/kernels.local_pick` (greedy
-  pick, vLLM's keyed Gumbel draw, or R draws for the top-p rejection test), one
+- `custom_sampler` / `sample_logits` (from the model's `compute_logits`): the
+  fused LM head. On a decode step it runs vLLM's local-shard GEMM,
+  `lm_head/kernels.local_pick` (greedy pick, vLLM's keyed Gumbel draw, or R
+  draws for the top-p rejection test), one
   all-gather of the per-row words and `kernels.verify` (cross-rank pick and
   draft verification). A step that has logprobs, penalties, logit bias, bad
   words, grammar, a per-request seed, top-k, min-p, masked token ids or more

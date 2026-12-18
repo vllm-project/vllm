@@ -4,7 +4,7 @@
 
 `SpecializedDecode` runs the decoder layers of `DeepseekV4Model` for the
 steps captured into FULL CUDA graphs of pure decode batches of up to
-`FUSED_MHC_MAX_ROWS` rows. Its model state builds it once the weights are
+`FUSED_MHC_MAX_ROWS` rows. Its step state builds it once the weights are
 loaded. `plan` decides per forward whether it runs; the model's forward then
 passes the returned `DecodeStep` to the backbone, which runs its embedding
 and Engram hashing as usual and hands the layers to `DecodeStep.run`. Every
