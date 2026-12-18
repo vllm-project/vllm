@@ -77,7 +77,7 @@ extern "C" {
  * (niql_remote_netdev_rules) and the #21362 review's fixes; rc8.29: niql_load;
  * rc8.28: the team's TCP links; rc8.27: niql_remote_team */
 #define NIQL_ABI_MINOR 9
-#define NIQL_VERSION "1.0.0-rc8.34.2"
+#define NIQL_VERSION "1.0.0-rc8.34.3"
 
 #define NIQL_NO_WAIT ((uint64_t)0)
 #define NIQL_FOREVER UINT64_MAX
@@ -514,9 +514,12 @@ NIQL_API int32_t niql_slice_policy_from(uint32_t residency_us, uint32_t exit_us,
  * /sys/devices/system/cpu/cpuN/cpuidle/stateK/{residency,latency,disable} under
  * sys_root (NULL:
  * ""; tests: a fake tree). A state is enabled when its disable reads 0, or it
- * has none; one whose disable can't be read is not counted (rc8.26.3). 0;
- * -ENOENT when a CPU of the set has no idle-state table, no state is enabled on
- * all of them, or the set is empty; -EINVAL. */
+ * has none; one whose disable can't be read is not counted (rc8.26.3). A CPU's
+ * table ends at the first state whose directory does not exist; a state before
+ * that whose residency or latency can't be read is not counted either, and the
+ * states after it are still read (rc8.34.3). 0; -ENOENT when a CPU of the set
+ * has no idle-state table, no state is enabled on all of them, or the set is
+ * empty; -EINVAL. */
 NIQL_API int32_t niql_idle_deepest(const char* sys_root, const uint64_t* cpus,
                                    uint32_t words, uint32_t* residency_us,
                                    uint32_t* exit_us);

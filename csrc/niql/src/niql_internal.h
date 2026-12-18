@@ -36,6 +36,13 @@
 #if !defined(__linux__) && !defined(__APPLE__)
   #error Unsupported OS: Linux (supported) or Darwin (test-only backend)
 #endif
+/* rc8.34.3 (CodeRabbit on #21362): Darwin has no ENOTUNIQ, the card's-address
+ * answer for several netdevs holding addresses (rc8.28); the test-only backend
+ * gives it a value outside Darwin's own errnos (ELAST is far below 256), so it
+ * never names another error. */
+#if defined(__APPLE__) && !defined(ENOTUNIQ)
+  #define ENOTUNIQ 256
+#endif
 
 /* NIQL_STATS=0 builds the exact atomic and syscall sequence of the original
  * code paths with no counters; 1 (default) adds owner-thread counters and one
