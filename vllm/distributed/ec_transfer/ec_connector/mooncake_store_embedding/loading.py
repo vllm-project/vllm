@@ -407,7 +407,6 @@ class StoreLoadWorker:
         namespace: str,
     ) -> None:
         self._client, self._namespace = client, namespace
-        self._publishing_store_identifier: str | None = None
         self._shared_sources: dict[str, object] = {}
         self._shared_readers: dict[str, object] = {}
         self._executor = ThreadPoolExecutor(
@@ -464,11 +463,7 @@ class StoreLoadWorker:
                 spec, _ = self._reads[load_id]
                 cache[spec.identifier] = copy.tensor
                 if on_loaded is not None:
-                    self._publishing_store_identifier = spec.identifier
-                    try:
-                        on_loaded(copy.tensor, spec.identifier)
-                    finally:
-                        self._publishing_store_identifier = None
+                    on_loaded(copy.tensor, spec.identifier)
                 del self._copying[load_id]
                 del self._reads[load_id]
                 self._shared_sources.pop(load_id, None)
@@ -763,7 +758,6 @@ class EmbeddingPrefetchBuffer:
                 "joined_inflight",
                 "demand_misses",
                 "negative_hits",
-                "discarded_ready",
                 "released_after_copy",
                 "released_on_finish",
                 "released_unused",
@@ -1297,9 +1291,6 @@ class MemfdSchedulerPrefetch:
         return result
 
     def cancel(self, request_id):
-        self.request_finished(request_id)
-
-    def request_finished(self, request_id):
         self.arena.cancel_request(request_id)
         self._metadata_bytes -= self._request_sizes.pop(request_id, 0)
 
@@ -1309,12 +1300,9 @@ class MemfdSchedulerPrefetch:
         result = {
             **arena,
             "normal_active_reads": normal_active,
-            "scheduler_side": 1,
             "borrowed_loads": len(self._leases) + len(self._normal_loads),
             "active_reads": arena["active_reads"] + normal_active,
-            "memfd_shared": 1,
             "scheduler_miss_fastpath": self._scheduler_miss_fastpath_count,
-            "worker_side": 0,
             "metadata_backpressure": self._metadata_backpressure,
             "queued_request_metadata_bytes": self._metadata_bytes,
         }
