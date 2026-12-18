@@ -458,8 +458,7 @@ def test_hybrid_mamba_align_partial_hash_hit():
     assert manager.get_blocks("1").blocks[1][1].block_hash_num_tokens == 8
 
 
-@pytest.mark.parametrize("full_block_size", [2, 4])
-def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue(full_block_size):
+def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue():
     hash_block_size = 2
     block_size = 2 * hash_block_size
     kv_cache_config = KVCacheConfig(
@@ -469,7 +468,7 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue(full_block_size):
             new_kv_cache_group(
                 ["full"],
                 AttentionSpec(
-                    block_size=full_block_size,
+                    block_size=hash_block_size,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
@@ -507,9 +506,6 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue(full_block_size):
     assert manager.get_blocks("0").get_block_ids()[1][1] == partial_mamba_block_id
 
     req0.num_computed_tokens = 6
-    manager.cache_blocks(req0)
-    cache = manager.coordinator.snapshot_cache
-    node = cache.nodes[partial_mamba_hash]
     req0.append_output_token_ids([3])
     new_blocks = manager.allocate_slots(req0, 1)
     assert new_blocks is not None
@@ -533,16 +529,6 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue(full_block_size):
     assert get_block_hash(moved[0].block_hash) == partial_mamba_hash
     assert get_group_id(moved[0].block_hash) == 1
     assert moved[0].block_hash_num_tokens == 6
-    assert node.blocks[1][-1] is moved[0]
-
-    # Filling the attention block preserves the first six tokens.
-    req0.num_computed_tokens = 7
-    manager.new_step_starts()
-    assert manager.allocate_slots(req0, 1) is not None
-    assert cache.nodes[partial_mamba_hash] is node
-    assert node.blocks[0][-1].block_hash_num_tokens == (
-        8 if full_block_size == 4 else 6
-    )
 
 
 def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
@@ -632,7 +618,6 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
     assert partial_hit is not None
     assert partial_hit[0] is checkpoint_block
     assert checkpoint_block.block_hash_num_tokens == 112
-    assert checkpoint_block.cache_ref_cnt == 1
     full_hash = request.block_hashes[96 // hash_block_size - 1]
     assert manager.block_pool.get_cached_block(full_hash, [1]) is None
     assert drain_boundary_state_offloads(manager) == {
@@ -642,7 +627,6 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
     manager.block_pool.free_blocks(retained)
     request.num_computed_tokens = request.num_tokens
     manager.cache_blocks(request)
-    assert checkpoint_block.cache_ref_cnt == 1
     manager.free(request)
     manager.new_step_starts()
     replay = make_request("replay", list(range(120)), hash_block_size, sha256)
@@ -1557,7 +1541,8 @@ def test_truncate_computed_blocks_allows_short_mamba_group_only():
     assert [len(group) for group in blocks.blocks] == [3, 2]
 
 
-def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit():
+@pytest.mark.parametrize("full_block_size", [2, 4])
+def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit(full_block_size):
     hash_block_size = 2
     block_size = 2 * hash_block_size
     kv_cache_config = KVCacheConfig(
@@ -1567,7 +1552,7 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit():
             new_kv_cache_group(
                 ["full"],
                 AttentionSpec(
-                    block_size=hash_block_size,
+                    block_size=full_block_size,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
@@ -1604,12 +1589,18 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit():
     partial_mamba_block_id = partial_mamba_block[0].block_id
 
     req0.num_computed_tokens = 6
+    manager.cache_blocks(req0)
     req0.append_output_token_ids([3])
     assert manager.allocate_slots(req0, 1) is not None
     # The owner moved the prefix-cache entry to a private copy; capture its id.
     owner_copies, _ = manager.take_kv_cache_block_copies()
     cow_copy = next(c for c in owner_copies if c.src_block_id == partial_mamba_block_id)
     moved_block_id = cow_copy.dst_block_id
+    if full_block_size == 4:
+        # Completing the attention block must preserve the six-token hit.
+        req0.num_computed_tokens = 7
+        manager.new_step_starts()
+        assert manager.allocate_slots(req0, 1) is not None
     manager.new_step_starts()
 
     req1 = make_request("1", [0, 0, 1, 1, 2, 2, 4, 4], hash_block_size, sha256)

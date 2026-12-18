@@ -950,15 +950,10 @@ class KVCacheManager:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()
 
-    def acquire_blocks_for_connector(self, request: Request) -> tuple[list[int], ...]:
-        """Return block IDs for transfer. The request holds any reacquired
-        blocks until normal request cleanup releases them.
-        """
+    def acquire_blocks_for_connector(self, request: Request) -> None:
+        """Hold any cached states needed for transfer until request cleanup."""
         for manager in self.coordinator.single_type_managers:
             manager.acquire_blocks_for_connector(request)
-        return self.get_block_ids_for_computed_tokens(
-            request.request_id, request.num_computed_tokens
-        )
 
     def get_block_ids_for_computed_tokens(
         self,

@@ -209,7 +209,9 @@ class KVCacheCoordinator:
             )
             return
 
-        assert self.attention_groups
+        assert self.attention_groups, (
+            "HybridKVCacheCoordinator requires at least one cacheable group."
+        )
         # Only cacheable groups constrain hashing. Scratch groups such as
         # the GLM-5.3-Flash indexer tail may use a different block size.
         for group in self.attention_groups:
@@ -581,18 +583,41 @@ class KVCacheCoordinator:
 
         blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in managers]
         for group in cache.fixed_context_groups:
+            size = group.block_size
+            first, end = group.get_required_context_block_range(pos, pos)
             # Only complete blocks can be inherited from the parent.
-            start = parent_tokens // group.block_size
-            first = 0
-            if not group.manager_cls.requires_full_context:
-                first, _ = group.get_required_context_block_range(pos, pos)
-                start = max(first, start)
+            start = max(first, parent_tokens // size)
             for gid in group.group_ids:
                 first_block[gid] = first
-                blocks = managers[gid].get_cached_blocks(hashes, start, pos, request)
-                if blocks is None:
-                    return None
-                blocks_by_group[gid] = blocks
+                manager = managers[gid]
+                pool = manager.block_pool
+                table = (
+                    manager.req_to_blocks.get(request.request_id, ()) if request else ()
+                )
+                blocks = blocks_by_group[gid]
+                for i in range(start, end):
+                    stop = (i + 1) * size
+                    if (
+                        stop <= pos
+                        and i < len(table)
+                        and table[i].block_hash_num_tokens == stop
+                    ):
+                        blocks.append(table[i])
+                        continue
+
+                    # Detached states, retired windows and partial tails may
+                    # only be available by hash.
+                    key = hashes[min(stop, pos) // self.hash_block_size - 1]
+                    cached = pool.get_cached_block(key, [gid])
+                    if not cached and stop > pos and manager.requires_full_context:
+                        # A complete attention block also covers its shorter prefixes.
+                        index = stop // self.hash_block_size - 1
+                        if index < len(hashes):
+                            cached = pool.get_cached_block(hashes[index], [gid])
+                    # A lookup can only borrow blocks held by existing snapshots.
+                    if not cached or (request is None and not cached[0].cache_ref_cnt):
+                        return None
+                    blocks.append(cached[0])
         if not any(blocks_by_group):
             return None
         return SnapshotNode(parent, pos, first_block, blocks_by_group)
@@ -1191,9 +1216,13 @@ def get_kv_cache_coordinator(
 ) -> KVCacheCoordinator:
     groups = kv_cache_config.kv_cache_groups
     coordinator_cls: type[KVCacheCoordinator]
-    if not enable_caching or not any(group.prefix_cacheable for group in groups):
-        coordinator_cls = KVCacheCoordinatorNoPrefixCache
+    if enable_snapshot_cache and not any(
+        g.prefix_cacheable and not issubclass(g.manager_cls, CrossAttentionManager)
+        for g in groups
+    ):
         enable_caching = False
+    if not enable_caching:
+        coordinator_cls = KVCacheCoordinatorNoPrefixCache
     elif len(groups) == 1:
         coordinator_cls = UnitaryKVCacheCoordinator
         # A single sliding window is already indexed by its blocks.

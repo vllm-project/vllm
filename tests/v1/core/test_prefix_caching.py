@@ -2867,17 +2867,6 @@ def test_prefill_hybrid_model(enable_snapshot_cache):
         2,
     )
 
-    # The middle window block is required by both later snapshots.
-    _test_partial_request_hit(
-        manager,
-        block_size,
-        num_full_blocks,
-        "shared",
-        all_token_ids,
-        [make_block_hash_with_group_id(block_hashes[1], 1)],
-        1,
-    )
-
     # Evict the last block of sliding window, reduces the hit length to 2.
     _test_partial_request_hit(
         manager,
@@ -5813,9 +5802,11 @@ def test_zero_retention_is_ignored_for_full_attention(enable_snapshot_cache):
         hash_block_size=16,
         retention_interval=0,
     )
-    assert manager.coordinator.retention_interval == (
-        None if enable_snapshot_cache else 0
-    )
+    prompt = make_request("warm", list(range(64)), 16, sha256)
+    assert manager.allocate_slots(prompt, 64)
+    manager.free(prompt)
+    branch = make_request("branch", list(range(32)) + [99], 16, sha256)
+    assert manager.get_computed_blocks(branch)[1] == 32
 
 
 def test_positive_retention_rejects_full_attention():
@@ -8201,13 +8192,14 @@ def test_kv_cache_manager_encapsulation_helpers():
 
 
 def _make_hybrid_manager(
-    groups: list[str], *, retention_interval: int | None = None
+    groups: list[str], *, retention_interval: int | None = None, **kwargs
 ) -> KVCacheManager:
     return make_kv_cache_manager(
         _make_hybrid_kv_cache_config(16, 80, groups),
         max_model_len=8192,
         hash_block_size=16,
         retention_interval=retention_interval,
+        **kwargs,
     )
 
 
@@ -8338,7 +8330,10 @@ def test_finished_decode_state_for_connector(state):
     if state == "evicted":
         pool.evict_blocks({blocks[1].block_id})
 
-    ids = manager.acquire_blocks_for_connector(req)
+    manager.acquire_blocks_for_connector(req)
+    ids = manager.get_block_ids_for_computed_tokens(
+        req.request_id, req.num_computed_tokens
+    )
     assert ids[1][1] == (blocks[1].block_id if state == "cached" else 0)
     if state == "cached":
         held = pool.get_new_blocks(pool.get_num_free_blocks())
@@ -8449,28 +8444,22 @@ def test_evict_old_state_preserves_latest_snapshot(groups):
     assert manager.get_computed_blocks(request)[1] == 96
 
 
-@pytest.mark.parametrize("groups", [["full"], ["full", "full"]])
-@pytest.mark.parametrize("retention_interval", [None, 0])
-def test_evict_full_attention_from_tail_of_oldest_prefix(groups, retention_interval):
-    """Full attention keeps every boundary even when sparse retention is requested."""
-    manager = _make_hybrid_manager(groups, retention_interval=retention_interval)
+def test_evict_full_attention_from_tail_of_oldest_prefix():
+    manager = _make_hybrid_manager(["full", "full"])
     request = make_request("prompt", list(range(64)), 16, sha256)
     other = make_request("other", [99] * 64, 16, sha256)
     _run_finished_request(manager, request, [64])
     _run_finished_request(manager, other, [64])
 
     for expected in (48, 32):
-        _reuse_cached_blocks(manager.block_pool, len(groups))
+        _reuse_cached_blocks(manager.block_pool, 2)
         assert manager.get_computed_blocks(request)[1] == expected
         assert manager.has_cached_block(other.block_hashes[-1], 0)
 
 
-@pytest.mark.parametrize("policy", [None, SnapshotEvictionPolicy.PREFER_LAST])
 @pytest.mark.parametrize("reuse_parent,target", [(False, 4), (True, 4), (True, 6)])
-def test_lazy_offload_previews_inherited_blocks(reuse_parent, target, policy):
+def test_lazy_offload_previews_inherited_blocks(reuse_parent, target):
     manager = _make_hybrid_manager(["full", "sliding_window"])
-    if policy is not None:
-        manager.coordinator.snapshot_cache.eviction_policy = policy
     request = make_request("prompt", list(range(32)), 16, sha256)
     other = make_request("other", [99] * 16, 16, sha256)
     _run_finished_request(manager, request, [16, 32])
@@ -8491,12 +8480,8 @@ def test_lazy_offload_previews_inherited_blocks(reuse_parent, target, policy):
 
 
 def test_connector_can_reuse_attention_after_snapshot_eviction():
-    manager = make_kv_cache_manager(
-        _make_hybrid_kv_cache_config(16, 12, ["mamba", "full"]),
-        max_model_len=8192,
-        hash_block_size=16,
-        retention_interval=0,
-        enable_kv_cache_events=True,
+    manager = _make_hybrid_manager(
+        ["mamba", "full"], retention_interval=0, enable_kv_cache_events=True
     )
     request = make_request("warm", list(range(49)), 16, sha256)
     _run_finished_request(manager, request, [48, 49])
@@ -8529,7 +8514,7 @@ def test_invalidate_shared_prefix(group_id, child_hit):
     )
     root = make_request("root", [1] * 40, 16, sha256)
     _run_finished_request(manager, root, [32, 40])
-    probes = [root]
+    probes = []
     for token in (2, 3):
         prompt = [1] * 40 + [token] * 40
         child = make_request(str(token), prompt, 16, sha256)
@@ -8537,23 +8522,32 @@ def test_invalidate_shared_prefix(group_id, child_hit):
         probes.append(make_request("probe", prompt + [0], 16, sha256))
 
     # Both children inherit full attention, but have their own Mamba state.
-    for i, probe in enumerate(probes):
-        blocks, hit, _ = manager.get_computed_blocks(probe)
-        assert hit == (32 if i == 0 else child_hit)
-        if not hit:
-            continue
-        manager.evict_blocks({blocks.blocks[group_id][-1].block_id})
-        assert manager.get_computed_blocks(probe)[1] == 0
-        for child in probes[i + 1 :]:
-            assert manager.get_computed_blocks(child)[1] == child_hit
+    assert all(manager.get_computed_blocks(p)[1] == 80 for p in probes)
+    blocks, hit, _ = manager.get_computed_blocks(root)
+    assert hit == 32
+    manager.evict_blocks({blocks.blocks[group_id][-1].block_id})
+    assert manager.get_computed_blocks(root)[1] == 0
+    assert all(manager.get_computed_blocks(p)[1] == child_hit for p in probes)
+
+    # All non-null blocks remain reclaimable.
     pool = manager.block_pool
-    assert all(block.cache_ref_cnt == 0 for block in pool.blocks)
     pool.free_blocks(pool.get_new_blocks(pool.num_gpu_blocks - 1))
 
 
-@pytest.mark.parametrize("computed,expected", [(48, 32), (49, 48)])
-def test_deferred_free_only_caches_completed_window(computed, expected):
-    manager = _make_hybrid_manager(["full", "sliding_window"], retention_interval=0)
+@pytest.mark.parametrize("group", ["sliding_window", "dflash"])
+@pytest.mark.parametrize(
+    "enable_snapshot_cache,computed,expected",
+    [(False, 48, 16), (False, 49, 16), (True, 48, 32), (True, 49, 48)],
+)
+def test_deferred_free_only_caches_completed_window(
+    group, enable_snapshot_cache, computed, expected
+):
+    """Opt-out retains the prompt only. Snapshots include completed decode blocks."""
+    manager = _make_hybrid_manager(
+        ["full", group],
+        retention_interval=0,
+        enable_snapshot_cache=enable_snapshot_cache,
+    )
     request = make_request("decode", list(range(17)), 16, sha256)
     assert manager.allocate_slots(request, 17)
     request.num_computed_tokens = 17

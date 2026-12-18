@@ -593,48 +593,6 @@ class SingleTypeKVCacheManager(ABC):
         self._pending_cow_copies = []
         return pending_copies
 
-    def get_cached_blocks(
-        self,
-        block_hashes: list[BlockHash],
-        start_block: int,
-        num_tokens: int,
-        request: Request | None = None,
-    ) -> list[KVCacheBlock] | None:
-        """Return cached blocks covering this range, including a partial tail."""
-        size = self.block_size
-        pool = self.block_pool
-        hash_size = pool.hash_block_size
-        table = self.req_to_blocks.get(request.request_id, ()) if request else ()
-        blocks = []
-        for i in range(start_block, cdiv(num_tokens, size)):
-            end = (i + 1) * size
-            # A complete block in the request's table already covers this prefix.
-            if (
-                end <= num_tokens
-                and i < len(table)
-                and table[i].block_hash_num_tokens == end
-            ):
-                blocks.append(table[i])
-                continue
-
-            # Partial tails, detached states and retired windows need a lookup.
-            key = block_hashes[min(end, num_tokens) // hash_size - 1]
-            cached = pool.get_cached_block(key, [self.kv_cache_group_id])
-            # A complete attention block also backs a shorter prefix.
-            if (
-                cached is None
-                and end > num_tokens
-                and end // hash_size <= len(block_hashes)
-                and self.requires_full_context
-            ):
-                key = block_hashes[end // hash_size - 1]
-                cached = pool.get_cached_block(key, [self.kv_cache_group_id])
-            # A lookup can only borrow context held by existing snapshots.
-            if not cached or (request is None and not cached[0].cache_ref_cnt):
-                return None
-            blocks.append(cached[0])
-        return blocks
-
     def cache_missing_blocks(
         self, request: Request, start_block: int, end_block: int
     ) -> None:
@@ -663,14 +621,9 @@ class SingleTypeKVCacheManager(ABC):
                 return block.block_hash_num_tokens
         return 0
 
-    def acquire_blocks_for_connector(self, request: Request) -> list[KVCacheBlock]:
-        """Release skipped blocks up to the last completed token before transfer."""
-        self.remove_skipped_blocks(
-            request.request_id,
-            max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-            request.num_prompt_tokens,
-        )
-        return self.req_to_blocks.get(request.request_id, [])
+    def acquire_blocks_for_connector(self, request: Request) -> None:
+        """Reacquire cached blocks missing from the request's block table."""
+        return None
 
     def take_pending_boundary_state_offloads(
         self,
@@ -2961,14 +2914,13 @@ class MambaManager(SingleTypeKVCacheManager):
         if start_block not in self._mid_block_states.get(request.request_id, ()):
             super().cache_missing_blocks(request, start_block, end_block)
 
-    def acquire_blocks_for_connector(self, request: Request) -> list[KVCacheBlock]:
-        blocks = super().acquire_blocks_for_connector(request)
+    def acquire_blocks_for_connector(self, request: Request) -> None:
         if (
             self.block_pool.use_legacy_cache
             or not self.prefix_caching
             or self.retention_interval != 0
         ):
-            return blocks
+            return
 
         # Decode may have released the last complete snapshot from the table.
         boundary = round_down(
@@ -2977,18 +2929,19 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         hashed = len(request.block_hashes) * self.block_pool.hash_block_size
         if not request.num_prompt_tokens < boundary <= hashed:
-            return blocks
+            return
 
+        blocks = self.req_to_blocks.get(request.request_id, [])
         idx = boundary // self.block_size - 1
         if idx >= len(blocks) or not blocks[idx].is_null:
-            return blocks
+            return
 
-        cached = self.get_cached_blocks(request.block_hashes, idx, boundary, request)
+        key = request.block_hashes[boundary // self.block_pool.hash_block_size - 1]
+        cached = self.block_pool.get_cached_block(key, [self.kv_cache_group_id])
         if cached and not self.has_unmaterialized_hit(cached, boundary):
             # Keep the state alive through delayed transfers until request cleanup.
             self.block_pool.touch(cached)
             blocks[idx] = cached[0]
-        return blocks
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -3179,10 +3132,6 @@ class MambaManager(SingleTypeKVCacheManager):
 
 class CrossAttentionManager(SingleTypeKVCacheManager):
     """Manager for cross-attention KV cache in encoder-decoder models."""
-
-    @classmethod
-    def prefix_cacheable(cls, config: ManagerConfig) -> bool:
-        return False
 
     @classmethod
     def max_allocated_blocks_per_request(

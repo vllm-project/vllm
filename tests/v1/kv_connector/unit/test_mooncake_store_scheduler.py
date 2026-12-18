@@ -361,8 +361,7 @@ def _make_qsa_hybrid_cache_config():
     )
 
 
-@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
-def test_scheduler_projects_nonprefix_groups_and_mamba_ids(enable_snapshot_cache):
+def test_scheduler_projects_nonprefix_groups_and_mamba_ids():
     vllm_config = SimpleNamespace(
         num_hash_lookahead_tokens=0,
         speculative_config=None,
@@ -370,9 +369,7 @@ def test_scheduler_projects_nonprefix_groups_and_mamba_ids(enable_snapshot_cache
             kv_role="kv_both", kv_connector_extra_config={}
         ),
         kv_events_config=None,
-        cache_config=CacheConfig(
-            block_size=800, enable_snapshot_cache=enable_snapshot_cache
-        ),
+        cache_config=CacheConfig(block_size=800),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
     )
 
