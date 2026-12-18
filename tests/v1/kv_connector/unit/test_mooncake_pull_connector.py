@@ -47,7 +47,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
 from vllm.utils.network_utils import get_open_port, make_zmq_path
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
-from .utils import create_vllm_config, make_kv_cache_group
+from .utils import create_vllm_config, kv_cache_views, make_kv_cache_group
 
 BASE_WORKER = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
 LAYER = "model.layers.0.self_attn"
@@ -345,7 +345,7 @@ def producer_layout(block_len: int = 4096, base_addr: int = 0x1000):
         remote_tp_size=1,
         remote_tp_rank=0,
         remote_pp_size=1,
-        physical_blocks_per_logical=1,
+        physical_blocks_per_group=[1],
         producer_cache_replicated=False,
         layout_id=1,
         req_blocks={},
@@ -495,12 +495,16 @@ def pair_factory(
     with patch_pull_worker_dependencies(producer_tp_size, producer_tp_ranks):
         producer = make_worker(producer_config, producer_cache_config)
         producer_kv = make_kv_tensor(num_producer_blocks, producer_storage)
-        producer.register_kv_caches({LAYER: producer_kv})
+        producer.register_kv_caches(
+            kv_cache_views(producer.kv_cache_config, {LAYER: producer_kv})
+        )
 
     with patch_pull_worker_dependencies():
         decoder = make_worker(decoder_config, decoder_cache_config)
         decoder_kv = make_kv_tensor(num_decoder_blocks, decoder_page)
-        decoder.register_kv_caches({LAYER: decoder_kv})
+        decoder.register_kv_caches(
+            kv_cache_views(decoder.kv_cache_config, {LAYER: decoder_kv})
+        )
 
     try:
         yield Pair(

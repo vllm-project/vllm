@@ -10,7 +10,10 @@ to fail.
 import json
 import math
 import os
+import random
+import socket
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
@@ -29,7 +32,7 @@ from tests.utils import (
     multi_gpu_test,
 )
 from vllm import SamplingParams, TextPrompt, TokensPrompt
-from vllm.config import KVTransferConfig
+from vllm.config import ECTransferConfig, KVTransferConfig
 from vllm.config.model import RunnerOption
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
@@ -391,6 +394,59 @@ def test_cp_generation(
     )
 
 
+def _mooncake_control_port() -> int:
+    # Keep both ports out of the range used by Mooncake's bind(0) event sockets.
+    with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+        ephemeral_start = int(f.read().split()[0])
+    ports = range(1024, ephemeral_start - 1)
+    for port in random.sample(ports, min(100, len(ports))):
+        with socket.socket() as first, socket.socket() as second:
+            try:
+                first.bind(("127.0.0.1", port))
+                second.bind(("127.0.0.1", port + 1))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("Could not find two consecutive Mooncake control ports")
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Mooncake PCP requires CUDA")
+@multi_gpu_test(num_gpus=2)
+def test_mooncake_consumer_starts_with_two_pcp_shards(vllm_runner, monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.control import ControlClient
+
+    monkeypatch.setenv("MC_FORCE_TCP", "1")
+    port = _mooncake_control_port()
+    config = ECTransferConfig(
+        ec_connector="ECMooncakeConnector",
+        ec_role="ec_consumer",
+        ec_ip="127.0.0.1",
+        ec_port=port,
+        ec_buffer_device="cpu",
+        ec_buffer_size=1 << 20,
+        ec_connector_extra_config={"mooncake_protocol": "tcp"},
+    )
+    with (
+        vllm_runner(
+            "vllm/tiny-random-DeepseekV2ForCausalLM",
+            revision="c0146ef3550ef77c6520211184cf41184b92346a",
+            prefill_context_parallel_size=2,
+            distributed_executor_backend="mp",
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            max_num_seqs=1,
+            enable_prefix_caching=False,
+            ec_transfer_config=config,
+        ),
+        closing(ControlClient(2000)) as client,
+    ):
+        addresses = [f"tcp://127.0.0.1:{port + rank}" for rank in range(2)]
+        for addr in addresses:
+            assert client.discover_shards(addr) == addresses
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Kimi multimodal PCP requires CUDA"
 )
@@ -406,11 +462,8 @@ def test_cp_generation(
     ],
 )
 @multi_gpu_test(num_gpus=2)
-def test_kimi_image_pcp_matches_unpartitioned(
-    vllm_runner, image_assets, monkeypatch, architecture
-):
+def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, architecture):
     """Compare generation when an image spans multiple prefill chunks."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model = HF_EXAMPLE_MODELS.get_hf_info(architecture).default
     image = image_assets[0].pil_image.resize((560, 560))
     mm_data: MultiModalDataDict
