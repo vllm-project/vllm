@@ -15,6 +15,8 @@ steps:
   - vllm/model_executor/layers
   - tests/compile/passes/distributed/
   commands:
+  - |
+    echo "--- HAMi whole-card check"; (cat /etc/ld.so.preload 2>&1 || true); env | grep -E "CUDA_DISABLE_CONTROL|CUDA_DEVICE_MEMORY_LIMIT|VLLM_CI_HAMI" || echo "no HAMi env"; nvidia-smi --query-gpu=index,memory.total,memory.used --format=csv; python3 -c "import torch; print([torch.cuda.mem_get_info(i) for i in range(torch.cuda.device_count())])"
   - export VLLM_TEST_CLEAN_GPU_MEMORY=1
   - pytest -s -v tests/compile/passes/distributed
   mirror:

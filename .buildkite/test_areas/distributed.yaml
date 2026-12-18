@@ -941,6 +941,7 @@ steps:
 
 - label: ":nvidia: (B200) GEMM-RS/AR"
   key: gemm-rs-ar-2xb200
+  gpu_memory_gib: 8
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
@@ -951,6 +952,8 @@ steps:
     - vllm/cute_utils/
     - tests/kernels/test_gemm_rs_ar.py
   commands:
+    - |
+      echo "--- HAMi whole-card check"; (cat /etc/ld.so.preload 2>&1 || true); env | grep -E "CUDA_DISABLE_CONTROL|CUDA_DEVICE_MEMORY_LIMIT|VLLM_CI_HAMI" || echo "no HAMi env"; nvidia-smi --query-gpu=index,memory.total,memory.used --format=csv; python3 -c "import torch; print([torch.cuda.mem_get_info(i) for i in range(torch.cuda.device_count())])"
     - pytest -v -s tests/kernels/test_gemm_rs_ar.py
   mirror:
     amd:

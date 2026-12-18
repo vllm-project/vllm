@@ -110,6 +110,8 @@ steps:
   - tests/kernels/core/test_minimax_reduce_rms.py
   working_dir: "/vllm-workspace/"
   commands:
+    - |
+      echo "--- HAMi whole-card check"; (cat /etc/ld.so.preload 2>&1 || true); env | grep -E "CUDA_DISABLE_CONTROL|CUDA_DEVICE_MEMORY_LIMIT|VLLM_CI_HAMI" || echo "no HAMi env"; nvidia-smi --query-gpu=index,memory.total,memory.used --format=csv; python3 -c "import torch; print([torch.cuda.mem_get_info(i) for i in range(torch.cuda.device_count())])"
     - pytest -v -s tests/kernels/core/test_minimax_reduce_rms.py
   mirror:
     amd:
@@ -204,6 +206,8 @@ steps:
   - tests/kernels/test_bf16x3_router_gemm_cutedsl.py
   working_dir: "/vllm-workspace/"
   commands:
+    - |
+      echo "--- HAMi whole-card check"; (cat /etc/ld.so.preload 2>&1 || true); env | grep -E "CUDA_DISABLE_CONTROL|CUDA_DEVICE_MEMORY_LIMIT|VLLM_CI_HAMI" || echo "no HAMi env"; nvidia-smi --query-gpu=index,memory.total,memory.used --format=csv; python3 -c "import torch; print([torch.cuda.mem_get_info(i) for i in range(torch.cuda.device_count())])"
     - pytest -v -s tests/kernels/test_bf16x3_router_gemm_cutedsl.py
   mirror:
     amd:
@@ -259,6 +263,8 @@ steps:
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
   working_dir: "/vllm-workspace/"
   commands:
+    - |
+      echo "--- HAMi whole-card check"; (cat /etc/ld.so.preload 2>&1 || true); env | grep -E "CUDA_DISABLE_CONTROL|CUDA_DEVICE_MEMORY_LIMIT|VLLM_CI_HAMI" || echo "no HAMi env"; nvidia-smi --query-gpu=index,memory.total,memory.used --format=csv; python3 -c "import torch; print([torch.cuda.mem_get_info(i) for i in range(torch.cuda.device_count())])"
     - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
     - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py
     - pytest -v -s tests/models/test_deepseek_v4_mega_moe.py
@@ -1148,6 +1154,7 @@ steps:
 
 - label: ":nvidia: (B200) Gate Linear CuTeDSL Kernels"
   key: kernels-gate-linear-cutedsl-b200
+  gpu_memory_gib: 4
   automatic_shard: true
   timeout_in_minutes: 15
   working_dir: "/vllm-workspace/"
@@ -1165,6 +1172,8 @@ steps:
   - vllm/model_executor/kernels/linear/cute_dsl/_ll_fp32w_dotprod.py
   - tests/kernels/test_ll_fp32w_gemm.py
   commands:
+    - |
+      echo "--- HAMi whole-card check"; (cat /etc/ld.so.preload 2>&1 || true); env | grep -E "CUDA_DISABLE_CONTROL|CUDA_DEVICE_MEMORY_LIMIT|VLLM_CI_HAMI" || echo "no HAMi env"; nvidia-smi --query-gpu=index,memory.total,memory.used --format=csv; python3 -c "import torch; print([torch.cuda.mem_get_info(i) for i in range(torch.cuda.device_count())])"
     - nvidia-smi
     - pytest -v -s tests/kernels/test_ll_bf16_gemm.py
     - pytest -v -s tests/kernels/test_ll_fp32w_gemm.py
