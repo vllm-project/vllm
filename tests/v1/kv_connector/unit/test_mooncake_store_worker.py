@@ -5041,12 +5041,9 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
         enable_partial_hash_hits=True,
     )
     hashes = [BlockHash(bytes([i]) * 16) for i in range(512 // hash_block_size)]
-    pool = mooncake_coordinator.ExternalCachedBlockPool(
-        hash_block_size=hash_block_size,
-        exists={(group, bytes(h)) for group in range(2) for h in hashes},
-    )
-    _, hit = coordinator.find_longest_cache_hit(hashes, 511, pool)
-    assert hit == 512 - hash_block_size
+    available = {(group, bytes(h)) for group in range(2) for h in hashes}
+    hit, _ = coordinator.match(hashes, 511, available)
+    assert hit.hit_length == 512 - hash_block_size
 
 
 @pytest.mark.parametrize("alignment, expected", [(8, True), (32, False), (None, False)])

@@ -3,6 +3,8 @@
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
+from vllm.config.cache import PrefixCachingMode
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -25,6 +27,8 @@ from vllm.v1.kv_cache_interface import (
     prefix_lookup_groups,
 )
 from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 def _validate_prefix_cache_retention_interval(
@@ -369,7 +373,7 @@ class KVCacheCoordinator(ABC):
             )
 
     def emit_cached_block_events(
-        self, request: Request, computed_blocks: tuple[list[KVCacheBlock], ...]
+        self, request: Request, computed_blocks: tuple[Sequence[KVCacheBlock], ...]
     ) -> None:
         for group_idx, group_blocks in enumerate(computed_blocks):
             if group_blocks:
@@ -931,7 +935,38 @@ def get_kv_cache_coordinator(
     metrics_collector: KVCacheMetricsCollector | None = None,
     num_hash_lookahead_tokens: int = 0,
     allow_partial_hash_hits: bool = True,
+    prefix_caching_mode: PrefixCachingMode = "block",
 ) -> KVCacheCoordinator:
+    if enable_caching and prefix_caching_mode == "snapshot":
+        from vllm.v1.core.snapshot_prefix_cache import (
+            SnapshotKVCacheCoordinator,
+            snapshot_group_kind,
+        )
+
+        kinds = [
+            snapshot_group_kind(group)
+            for group in kv_cache_config.kv_cache_groups
+            if group.prefix_cacheable
+        ]
+        if kinds != ["kv"]:
+            return SnapshotKVCacheCoordinator(
+                kv_cache_config,
+                max_model_len,
+                max_in_flight_tokens,
+                enable_kv_cache_events,
+                dcp_world_size=dcp_world_size,
+                scheduler_block_size=scheduler_block_size,
+                hash_block_size=hash_block_size,
+                metrics_collector=metrics_collector,
+                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+                allow_partial_hash_hits=allow_partial_hash_hits,
+            )
+        # Every cached block of a single cacheable full-attention group is a
+        # snapshot, and block mode already frees a request's tail blocks first.
+        logger.info_once(
+            "--prefix-caching-mode snapshot with one cacheable full-attention "
+            "KV cache group uses block mode"
+        )
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
             kv_cache_config,

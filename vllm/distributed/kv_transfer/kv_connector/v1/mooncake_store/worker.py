@@ -52,7 +52,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
-    ExternalCachedBlockPool,
     MooncakeStoreCoordinator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
@@ -62,7 +61,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
-    TailKeyBoundary,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     ATTENTION_STORE_LAYOUTS,
@@ -1434,7 +1432,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
 
         # Skip chunks the consumer's per-group spec wouldn't populate
         # locally (e.g. SWA pre-window) even if the producer stored them.
-        load_mask_per_group = self.coord.load_mask(req_meta.block_hashes, token_len)
+        load_mask_per_group = self.coord.load_mask(token_len)
         tail_key_boundaries = {
             boundary.group_id: boundary.num_tokens
             for boundary in (
@@ -2704,8 +2702,7 @@ class MooncakeStoreWorker:
         """Check how many prefix tokens exist in the store.
 
         Checks across all rank-specific key namespaces that may be loaded. A
-        hit covering all `num_tokens` is re-derived below the request end so
-        the last token is recomputed for sampling.
+        hit must leave the last request token for sampling.
         """
         if self._capacity_only:
             return MooncakeLookupResult(0)
@@ -2805,103 +2802,18 @@ class MooncakeStoreWorker:
                 preceding_chunks_present &= present
             pos += count
 
-        hit, load_masks = self._longest_hit(
-            num_tokens, token_len, block_hashes, exists_set
+        match = functools.partial(
+            self.coord.match,
+            block_hashes,
+            num_tokens - 1,
+            chunk_sizes=tuple(db.chunk_size for db in self.token_dbs),
         )
+        hit, load_masks = match(exists_set)
         if self._selective_lease is None:
             return hit
         return self._selective_lease.lease_hit(
-            block_hashes,
-            hit,
-            load_masks,
-            exists_set,
-            functools.partial(self._longest_hit, num_tokens, token_len, block_hashes),
+            block_hashes, hit, load_masks, exists_set, match
         )
-
-    def _longest_hit(
-        self,
-        num_tokens: int,
-        token_len: int,
-        block_hashes: Sequence[BlockHash],
-        exists_set: set[tuple[int, bytes]],
-    ) -> tuple[MooncakeLookupResult, tuple[list[bool], ...]]:
-        """Longest prefix hit and its load masks over the stored group/hash pairs."""
-        cached_block_pool = ExternalCachedBlockPool(
-            self.hash_block_size,
-            exists_set,
-        )
-        load_masks, hit_length = self.coord.find_longest_cache_hit(
-            block_hashes,
-            token_len,
-            cached_block_pool,
-        )
-        if hit_length >= num_tokens:
-            usable_length = self.coord.align_lookup_length(num_tokens - 1)
-            if usable_length <= 0:
-                return MooncakeLookupResult(0), ()
-            load_masks, hit_length = self.coord.find_longest_cache_hit(
-                block_hashes,
-                usable_length,
-                cached_block_pool,
-            )
-        return (
-            MooncakeLookupResult(
-                hit_length,
-                self._tail_key_boundaries(
-                    block_hashes,
-                    hit_length,
-                    cached_block_pool,
-                    load_masks,
-                ),
-            ),
-            load_masks,
-        )
-
-    def _tail_key_boundaries(
-        self,
-        block_hashes: Sequence[BlockHash],
-        hit_length: int,
-        cached_block_pool: ExternalCachedBlockPool,
-        load_masks: tuple[list[bool], ...],
-    ) -> tuple[TailKeyBoundary, ...]:
-        """Return the hash boundary used to store each group's tail block.
-
-        With fine-grained prefix matching, `hit_length` may fall within a
-        physical cache block and may not align with the hash boundary used to
-        store that block. For each KV-cache group, return the token boundary
-        whose hash was used as the store key.
-        """
-        if hit_length <= 0:
-            return ()
-
-        boundaries = []
-        hit_boundary_hash_idx = hit_length // self.hash_block_size - 1
-        for group_id, db in enumerate(self.token_dbs):
-            if not load_masks[group_id] or not load_masks[group_id][-1]:
-                continue
-            chunk_id = cdiv(hit_length, db.chunk_size) - 1
-            boundary_tokens = hit_length
-            contains_hit_boundary = cached_block_pool.contains(
-                group_id, block_hashes[hit_boundary_hash_idx]
-            )
-            if not self.coord.enable_partial_hash_hits:
-                assert contains_hit_boundary
-            if not contains_hit_boundary:
-                next_chunk_hash_idx = min(
-                    (chunk_id + 1) * db.chunk_size // self.hash_block_size,
-                    len(block_hashes),
-                )
-                for hash_idx in range(hit_boundary_hash_idx + 1, next_chunk_hash_idx):
-                    if cached_block_pool.contains(group_id, block_hashes[hash_idx]):
-                        boundary_tokens = (hash_idx + 1) * self.hash_block_size
-                        break
-                else:
-                    raise AssertionError(
-                        f"No tail key found for cache group {group_id} at "
-                        f"hit length {hit_length}"
-                    )
-            boundaries.append(TailKeyBoundary(group_id, boundary_tokens))
-        return tuple(boundaries)
 
     def get_kv_events(self) -> list[BlockStored]:
         if self.enable_kv_events and self.kv_send_thread is not None:
