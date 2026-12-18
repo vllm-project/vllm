@@ -14,10 +14,15 @@ from vllm.model_executor.offloader import (
     get_offloader,
     set_offloader,
 )
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from ...models.utils import check_logprobs_close
 from ...utils import compare_two_settings
+
+requires_accelerator = pytest.mark.skipif(
+    current_platform.is_cpu(), reason="requires an accelerator"
+)
 
 
 @pytest.mark.parametrize("disable_pin_memory", [False, True])
@@ -63,6 +68,53 @@ def test_uva_offloader_skips_meta_weights():
     layer = nn.Linear(8, 8, device="meta")
     offloader.wrap_modules(iter([layer]))
     assert layer.weight.is_meta and offloader.cpu_offload_bytes == 0
+
+
+class _MixedDeviceModule(nn.Module):
+    """Module with an accelerator weight plus CPU and non-persistent state."""
+
+    def __init__(self, device: torch.device):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(4, 4, device=device))
+        self.alias = self.weight
+        self.host_table = nn.Parameter(torch.zeros(4, 4))
+        self.register_buffer("cpu_buffer", torch.ones(4))
+        self.register_buffer("scratch", torch.zeros(4), persistent=False)
+
+    def forward(self):
+        return self.weight, self.alias, self.host_table, self.cpu_buffer, self.scratch
+
+
+@requires_accelerator
+def test_uva_fallback_stages_only_offloaded_parameters(monkeypatch):
+    """The fallback stages the parameters the offloader moved, nothing else."""
+    device_type = current_platform.device_type
+    with monkeypatch.context() as env:
+        env.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+        envs.disable_envs_cache()
+        offloader = UVAOffloader(cpu_offload_max_bytes=1 << 30)
+    envs.disable_envs_cache()
+
+    module = _MixedDeviceModule(torch.device(device_type))
+    host_table_ptr = module.host_table.data_ptr()
+
+    offloader.wrap_modules(iter([module]))
+    # process_weights_after_loading may replace a parameter object after
+    # wrapping; the replacement is restored to CPU by device_loading_context.
+    replacement = nn.Parameter(module.weight.detach().clone())
+    module.weight = replacement
+    module.alias = replacement
+    weight, alias, host_table, cpu_buffer, scratch = module()
+
+    assert weight.device.type == device_type
+    assert alias is weight
+    assert host_table.device.type == "cpu"
+    assert host_table.data_ptr() == host_table_ptr
+    assert cpu_buffer.device.type == device_type
+    assert scratch.device.type == "cpu"
+    assert module.weight.device.type == "cpu"
+    expected_bytes = module.weight.numel() * module.weight.element_size()
+    assert offloader.cpu_offload_bytes == expected_bytes
 
 
 @pytest.mark.parametrize(
