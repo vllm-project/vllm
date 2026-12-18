@@ -475,14 +475,15 @@ def test_custom_allreduce_size_gate_includes_max_size(custom_allreduce, dtype) -
     oversized = torch.empty(
         custom_allreduce.max_size // itemsize + 16 // itemsize, dtype=dtype
     )
-    unaligned_storage = torch.empty(
+    one_element_past = torch.empty(
         custom_allreduce.max_size // itemsize + 1, dtype=dtype
     )
-    unaligned = unaligned_storage[1:]
+    unaligned = one_element_past[1:]
     assert unaligned.numel() * itemsize == custom_allreduce.max_size
     assert unaligned.data_ptr() % 16 != 0
     assert custom_allreduce.should_custom_ar(exact)
     assert not custom_allreduce.should_custom_ar(oversized)
+    assert not custom_allreduce.should_custom_ar(one_element_past)
     # Unaligned views still use custom allreduce through the pre-registered
     # copy buffer; alignment is enforced only on direct kernel accesses.
     assert custom_allreduce.should_custom_ar(unaligned)
