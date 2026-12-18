@@ -15,6 +15,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.utils.platform_utils import num_compute_units
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
@@ -22,6 +23,38 @@ _TOPK_WORKSPACE_BYTES = 1024 * 1024
 # row by row. Up to max rows this beats the tiled kernel; measured with the
 # 168-page decode table on MI300X and MI325X (CDNA3) and MI355X (CDNA4).
 _ROWS_KERNEL_PROFILES = {3: (32, 32, 4), 4: (128, 128, 2)}
+
+
+# FP8 K/V sparse attention on 128-CU CDNA4 (MI350P): (programs below, block_n,
+# splits, warps) by programs before splitting. Entries without a profile keep
+# the CDNA4 rule. Just above 512 programs one split is slower than the CDNA4
+# rule, and up to 768 slower than two splits.
+_FP8_FEW_CUS_PROFILES = (
+    (16,),
+    (24, 128, 16, 2),
+    (32, 32, 16, 4),
+    (48, 64, 16, 1),
+    (64, 32, 16, 2),
+    (96, 64, 8, 1),
+    (128, 32, 8, 2),
+    (192, 32, 8, 1),
+    (256, 32, 4, 2),
+    (384, 32, 4, 1),
+    (513, 128, 1, 1),
+    (640,),
+    (769, 128, 2, 1),
+    (math.inf, 128, 1, 1),
+)
+
+
+def _fp8_few_cus_profile(
+    base_programs: int, cdna_version: int
+) -> tuple[int, ...] | None:
+    """(block_n, splits, warps) for FP8 dots on 128-CU CDNA4, else None."""
+    if cdna_version != 4 or num_compute_units() > 128:
+        return None
+    profile = next(p for limit, *p in _FP8_FEW_CUS_PROFILES if base_programs < limit)
+    return tuple(profile) or None
 
 
 @triton.jit
@@ -1302,7 +1335,12 @@ def qsa_sparse_paged_attention(
         block_m = max(block_m, 16)
     small_profile_limit = 8 if block_m <= 8 else 4
 
-    if fp8_qk_dots and base_programs < 32:
+    few_cus_profile = (
+        _fp8_few_cus_profile(base_programs, cdna_version) if fp8_qk_dots else None
+    )
+    if few_cus_profile:
+        block_n, target_splits, partial_warps = few_cus_profile
+    elif fp8_qk_dots and base_programs < 32:
         block_n, partial_warps = 32, 4
         target_splits = 64 if base_programs <= small_profile_limit else 32
     elif fp8_qk_dots and cdna_version == 3:

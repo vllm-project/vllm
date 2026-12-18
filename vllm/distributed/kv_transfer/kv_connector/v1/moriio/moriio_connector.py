@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
+    KVLoadRange,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
@@ -438,6 +439,36 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(
             request, blocks, num_external_tokens, self.connector_worker
+        )
+
+    @property
+    def supports_load_range(self) -> bool:
+        # WRITE on D with one full-attention group: P skips the range's prefix.
+        sched = self.connector_scheduler
+        groups = self._kv_cache_config.kv_cache_groups
+        return (
+            sched is not None
+            and sched.mode == MoRIIOMode.WRITE
+            and not sched.is_producer
+            and len(groups) == 1
+            and issubclass(groups[0].manager_cls, FullAttentionManager)
+        )
+
+    def update_state_after_alloc_for_range(
+        self, request: "Request", blocks: "KVCacheBlocks", load_range: KVLoadRange
+    ) -> None:
+        assert self.connector_scheduler is not None
+        block_size = resolve_dcp_kv_block_size(
+            self._kv_cache_config.kv_cache_groups[0],
+            self._vllm_config.parallel_config.decode_context_parallel_size,
+        )
+        self.connector_scheduler.update_state_after_alloc(
+            request,
+            blocks,
+            load_range.num_tokens,
+            self.connector_worker,
+            min_skip_blocks=load_range.start_token // block_size,
+            max_blocks=cdiv(load_range.end_token, block_size),
         )
 
     def on_new_request(self, request: "Request") -> None:
@@ -1191,6 +1222,8 @@ class MoRIIOConnectorScheduler:
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
         connector_worker: "MoRIIOConnectorWorker | None" = None,
+        min_skip_blocks: int = 0,
+        max_blocks: int | None = None,
     ):
         """Scheduler-side post-allocation hook (decode leg in WRITE mode).
 
@@ -1482,12 +1515,16 @@ class MoRIIOConnectorScheduler:
                             )
                         )
                     else:
-                        block_notify_list = blocks.get_block_ids()[0]
+                        block_ids = blocks.get_block_ids()[0]
                         # The hashed leading blocks are the local prefix-cache
-                        # hit and already hold this KV; P writes the rest.
-                        num_skip_blocks = len(block_notify_list) - len(
-                            blocks.get_unhashed_block_ids_all_groups()[0]
+                        # hit and already hold this KV; P writes the rest, up
+                        # to the end of a range load.
+                        num_skip_blocks = max(
+                            len(block_ids)
+                            - len(blocks.get_unhashed_block_ids_all_groups()[0]),
+                            min_skip_blocks,
                         )
+                        block_notify_list = block_ids[:max_blocks]
 
                     # Wide-EP multi-pod: a pod binds notify sockets only for
                     # its LOCAL ranks, so the port offset must use the per-pod
