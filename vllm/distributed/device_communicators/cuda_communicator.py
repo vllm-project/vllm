@@ -99,6 +99,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
             FlashInferPcieIpcAllReduce,
         )
+        from vllm.distributed.device_communicators.hierarchical_all_reduce import (
+            HierarchicalAllReduce,
+            pcie_socket_layout,
+        )
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
         from vllm.distributed.device_communicators.quick_all_reduce import (
             QuickAllReduce,
@@ -225,6 +229,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
+        self.hier_ar_comm: HierarchicalAllReduce | None = None
+        if (
+            unique_name.split(":")[0] == "tp"
+            and self.world_size >= 4
+            and tcp_store_group is None
+            and current_platform.is_rocm()
+            and not envs.VLLM_BATCH_INVARIANT
+            and envs.VLLM_ROCM_HIER_AR_MIN_BYTES > 0
+            and (layout := pcie_socket_layout(self.cpu_group, self.device))
+        ):
+            self.hier_ar_comm = HierarchicalAllReduce(
+                group=self.cpu_group,
+                device=self.device,
+                layout=layout,
+                min_bytes=envs.VLLM_ROCM_HIER_AR_MIN_BYTES,
+            )
+
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
 
@@ -349,6 +370,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "FLASHINFER",
             "NCCL_SYMM_MEM",
             "QUICK_REDUCE",
+            "HIERARCHICAL",
             "AITER_CUSTOM",
             "CUSTOM",
             "SYMM_MEM",
@@ -388,6 +410,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("NCCL_SYMM_MEM")
         if self.qr_comm is not None and not self.qr_comm.disabled:
             enabled_ar_backends.append("QUICK_REDUCE")
+        if self.hier_ar_comm is not None and not self.hier_ar_comm.disabled:
+            enabled_ar_backends.append("HIERARCHICAL")
         if (
             self.use_aiter_allreduce
             and self.aiter_ar_comm is not None
@@ -441,6 +465,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = qr_comm.quick_all_reduce(input_)
             assert out is not None
             return out
+        hier_ar_comm = self.hier_ar_comm
+        if hier_ar_comm is not None and hier_ar_comm.should_use(input_):
+            return hier_ar_comm.all_reduce(input_)
         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
             return fi_pcie_ipc_ar_comm.all_reduce(input_)
@@ -933,6 +960,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.pynccl_comm = None
         if self.ca_comm is not None:
             self.ca_comm = None
+        if self.hier_ar_comm is not None:
+            self.hier_ar_comm.destroy()
+            self.hier_ar_comm = None
         # Under PyTorch's NCCL symmetric-memory backend this buffer is
         # deregistered through the device group's NCCL communicator.
         self.symm_mem_comm = None
