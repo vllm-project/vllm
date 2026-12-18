@@ -190,16 +190,22 @@ For example, if the last stage needs more memory for the LM head,
 #### Sizing prefill chunks
 
 With [chunked prefill](#chunked-prefill), different stages can process successive
-chunks of a long prompt concurrently. When vLLM can split prompts freely, it
-recomputes a limit on prefill tokens at each step by dividing the remaining
-uncached prefill tokens across all requests by the number of stages and rounding up.
+chunks of a long prompt concurrently. To limit prefill work at each step, vLLM
+divides the remaining uncached prefill tokens across all requests by the number
+of stages and rounds up.
 `--pp-microbatch-min-tokens` (default `4096`) sets a lower bound on this limit.
 The available token budget or the remaining prompt can still yield a smaller chunk.
 
+The PP limit does not apply when chunked prefill is disabled or when
+`--disable-chunked-mm-input` is set. It also does not apply when prefill chunks
+must meet alignment requirements, such as when prefix caching is enabled for
+models with Mamba layers.
+
 For example, consider a single uncached prompt of 18,000 tokens, four stages,
-and 16,384 tokens available for prefill per step. The first chunk has 4,500 tokens
-(`18000 / 4`). At the next step, `13500 / 4 = 3375`, so the 4,096-token floor
-applies. The five chunks contain `4500, 4096, 4096, 4096, 1212` tokens.
+and `--max-num-batched-tokens 16384`. With no other limits on the prefill budget,
+the first chunk has 4,500 tokens (`18000 / 4`). At the next step,
+`13500 / 4 = 3375`, so the 4,096-token floor applies. The five chunks contain
+`4500, 4096, 4096, 4096, 1212` tokens.
 
 Lower the floor to allow smaller chunks and more overlap on light workloads.
 Set `--pp-microbatch-min-tokens 0` to disable the PP limit while keeping chunked

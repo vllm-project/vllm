@@ -479,10 +479,14 @@ class ParallelConfig:
         str | DistributedExecutorBackend | type[Executor] | None
     ) = None
     """
-    Backend for distributed model workers. Standalone multi-GPU CUDA launches
-    default to multiprocessing (`mp`) when the local GPUs can accommodate the
-    requested world size or `nnodes` is greater than 1. Otherwise, set `nnodes`
-    for multi-node multiprocessing or select `ray` to use a Ray cluster.
+    Backend for model workers. A single GPU worker defaults to `uni`. For multiple
+    GPU workers, vLLM applies the following rules in order when the backend is unset.
+
+    - On CUDA with `nnodes > 1`, use multiprocessing (`mp`).
+    - On CUDA with `nnodes=1`, raise an error if the requested world size exceeds
+      the local GPU count. To use a Ray cluster, explicitly select `ray`.
+    - Use `ray` inside a Ray placement group or when `data_parallel_backend` is `ray`.
+    - Otherwise, use `mp`.
 
     Note:
         [TPU](https://docs.vllm.ai/projects/tpu/en/latest/) platform only supports Ray
