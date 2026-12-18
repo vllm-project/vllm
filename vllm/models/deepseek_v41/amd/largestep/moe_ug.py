@@ -18,7 +18,10 @@ from flydsl.expr.typing import Int64, T
 
 from vllm.models.deepseek_v41.amd.mono.attention.device import kernel_symbol
 from vllm.models.deepseek_v41.amd.mono.common.gfx942 import (
+    FOLD_T0,
+    FOLD_T1,
     fp4x8_fnuz,
+    fp4x8_lut,
     mfma_fp8,
     pair_i64,
     pin_acc,
@@ -89,6 +92,15 @@ def _w_round_loads(w, ws, e, n_rows, tile, kb0, lane):
     return wd, codes
 
 
+def _w_fnuz(wd, fold):
+    """A weight dword's 8 e2m1 values as FNUZ bytes (even K, odd K): the
+    values times 2^-7, or of a fold-encoded copy (`weights942.folded`) times
+    2^-6."""
+    if fold:
+        return fp4x8_lut(wd, FOLD_T0, FOLD_T1)
+    return fp4x8_fnuz(wd)
+
+
 def _x_loads(xb, xs, picks_lane, kb0, lane):
     """A wave's slice of one group's activations: K blocks kb0 .. kb0 +
     KB_WAVE of the token of the lane's pick (column lane % 16 of the MFMA's
@@ -125,15 +137,23 @@ def _byte(words, i):
 # alive as long as the CUDA graphs that launch it (FlyDSL unloads a kernel's
 # code object when its launcher is collected).
 @functools.cache
-def build_moe_ug(tp: int, experts: int = EXPERTS, inter: int | None = None):
+def build_moe_ug(
+    tp: int, experts: int = EXPERTS, inter: int | None = None, fold: bool = False
+):
     """The stage 1 launch for one TP rank: intermediate width `inter` (MOE_INTER /
     tp by default), `experts` experts. Launch with one CTA a unit stride:
-    `BLOCKS` CTAs, each running units bid, bid + BLOCKS, ..."""
+    `BLOCKS` CTAs, each running units bid, bid + BLOCKS, ... `fold`: w13 is
+    a fold-encoded copy (`weights942.fold_copy`)."""
     inter = inter if inter is not None else MOE_INTER // tp
     assert inter % 16 == 0
     n_rows = 2 * inter  # rows of an expert's w13 copy
     col_blocks = inter // 16  # units a group
-    name = kernel_symbol("dsv41_ls_moe_ug", tp=tp, e=experts)
+    # the exponent the w13 copy's FNUZ bytes leave to the block's factor
+    w_exp = 121 if fold else 120
+    params: dict[str, int] = dict(tp=tp, e=experts)
+    if fold:
+        params["fold"] = 1
+    name = kernel_symbol("dsv41_ls_moe_ug", **params)
 
     @fx.struct
     class _Lds:
@@ -211,17 +231,18 @@ def build_moe_ug(tp: int, experts: int = EXPERTS, inter: int | None = None):
                         sx = _byte(cw, kb)
                         for t in range_constexpr(2):
                             wd, codes = ops[t]
-                            even, odd = fp4x8_fnuz(wd[b])
+                            even, odd = _w_fnuz(wd[b], fold)
                             d = mfma_fp8(
                                 pair_i64(even, odd),
                                 bx[kb],
                                 fx.Vector.filled(4, 0.0, fx.Float32),
                             )
-                            # 2^(code_w + 7 + code_x - 254) as f32 bits.
+                            # 2^(code_w + 7 + code_x - 254) as f32 bits (a
+                            # fold-encoded weight: + 6).
                             vals = []
                             for q in range_constexpr(4):
                                 cq = (codes[q] >> (8 * b)) & 0xFF
-                                f = ((cq + sx - 120) << 23).bitcast(fx.Float32)
+                                f = ((cq + sx - w_exp) << 23).bitcast(fx.Float32)
                                 vals.append(fx.Float32(fmath.fma(d[q], f, accs[t][q])))
                             accs[t] = fx.Vector.from_elements(vals, fx.Float32)
                     accs = [pin_acc(a) for a in accs]
