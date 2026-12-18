@@ -140,6 +140,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
         "MistralLarge4ForCausalLM",
+        "MistralLarge5ForCausalLM",
+        "MistralLarge5ForConditionalGeneration",
+        "MistralLarge5MTP",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
         "Qwen4ExpForCausalLM",
@@ -1428,6 +1431,9 @@ class VllmConfig:
     def _verify_aux_output_compatibility(self) -> None:
         """Reject configurations unsupported by enabled auxiliary outputs."""
         if not self.aux_output_config.enabled:
+            return
+        if self.model_config.runner_type == "draft":
+            self.aux_output_config = AuxOutputConfig()
             return
         if self.model_config.runner_type != "generate":
             raise ValueError("AuxOutput Connector only supports generate runners.")
