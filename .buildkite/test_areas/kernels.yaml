@@ -975,7 +975,7 @@ steps:
 
 - label: ":nvidia: (B200) Kernels"
   key: kernels-b200
-  gpu_memory_gib: 48
+  gpu_memory_gib: 29
   automatic_shard: true
   timeout_in_minutes: 30
   working_dir: "/vllm-workspace/"

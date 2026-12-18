@@ -1199,7 +1199,7 @@ steps:
 
 - label: ":nvidia: (B200) Distributed Preload with Mooncake Store"
   key: preload-mooncake-store-2xb200
-  gpu_memory_gib: 32
+  gpu_memory_gib: 29
   automatic_shard: true
   timeout_in_minutes: 30
   working_dir: "/vllm-workspace/"
