@@ -701,7 +701,7 @@ def test_fault_tolerance_reset_drops_the_late_error_of_a_running_async_eplb_cycl
 
 @pytest.mark.parametrize("wait_fails", [False, True], ids=["queued", "wait-fails"])
 def test_async_eplb_keeps_original_rearrangement_epoch(
-    cpu_group, monkeypatch, caplog, wait_fails
+    cpu_group, monkeypatch, caplog_vllm, wait_fails
 ):
     """A reset invalidates a queued signal and suppresses its late wait error."""
     waiting, release = threading.Event(), threading.Event()
@@ -744,7 +744,7 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
         else:
             worker.start()
             expected_log = "coordinated stop"
-        _wait_for(lambda: expected_log in caplog.text)
+        _wait_for(lambda: expected_log in caplog_vllm.text)
         _complete_rearrangement(state, model)
         assert len(plans) == 1
     finally:
