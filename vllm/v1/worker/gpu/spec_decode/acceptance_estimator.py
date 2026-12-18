@@ -239,12 +239,11 @@ def _local_max_sumexp_kernel(
         )
         return
 
-    # Draft logits are pre-temperature, and acceptance is decided on the scaled
-    # distribution the drafter actually sampled from, so scale first. A request
-    # with temp == 0 drafts greedily, so leave its logits alone rather than dividing
-    # by zero, matching what the sampler does.
+    # Below 1, temperature barely moves acceptance at a given unscaled confidence,
+    # so dividing would only inflate the feature by ~1/temp. Above 1, flattening
+    # does lower acceptance, which scaling tracks. temp == 0 is greedy.
     temp = tl.load(temperature_ptr + req_state_idx).to(tl.float32)
-    temp = tl.where(temp > 0.0, temp, 1.0)
+    temp = tl.maximum(temp, 1.0)
 
     offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < vocab_size
