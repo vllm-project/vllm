@@ -1191,6 +1191,70 @@ def test_gfx942_reload_writes_the_copies_in_place(monkeypatch):
     assert all(bool((t == 2).all()) for t in (*first[0], *first[1]))
 
 
+def _plain_experts(seed: int):
+    """Random MXFP4 routed experts of the TP8 width as vLLM loads them, for
+    `weights942.moe_copies`, and each w13 row half's fold base [E, row, K
+    half]: the half's smallest code, with the others at most FOLD_RANGE above
+    it and a nonzero value in every block."""
+    from vllm.models.deepseek_v41.amd.mono.weights942 import FOLD_HALVES, FOLD_RANGE
+
+    g = torch.Generator().manual_seed(seed)
+
+    def ri(lo, hi, *shape):
+        return torch.randint(lo, hi, shape, generator=g, dtype=torch.uint8)
+
+    e, inter, k = 3, 288, 512
+    base = ri(100, 140, e, 2 * inter, FOLD_HALVES, 1)
+    spread = ri(0, FOLD_RANGE + 1, e, 2 * inter, FOLD_HALVES, k // 64)
+    spread[..., 0] = 0
+    w13 = ri(0x10, 0x80, e, 2 * inter, k // 2)
+    w2, w2_s = ri(0, 256, e, 16, inter // 2), ri(119, 125, e, 16, inter // 32)
+    return (w13, (base + spread).flatten(2), w2, w2_s, inter), base[..., 0]
+
+
+def test_gfx942_folded_w13_has_codes_by_expert_and_bases_past_them():
+    """The folded copy of w13 (`weights942.moe_copies` with `fold`) has a
+    row's codes where the plain copy has them, so `w13_s[e]` is expert e's
+    for a reader that slices by expert. Its fold bases are a fifth tensor:
+    bases[e, t, h, r] is the base of K half h of row 16 t + r of expert e.
+    They start at the codes' end, where the ug reads them by the codes'
+    address, and `check_fold_bases` refuses any others."""
+    from vllm.models.deepseek_v41.amd.mono.weights942 import (
+        check_fold_bases,
+        moe_copies,
+    )
+
+    plain, want = _plain_experts(seed=0)
+    inter = plain[-1]
+    _, w13_s, _, _, bases = moe_copies(*plain, fold=True)
+    _, plain_s, _, _ = moe_copies(*plain)
+    assert torch.equal(w13_s, plain_s)
+    # the copy's row 2 i is the loaded gate row i, its row 2 i + 1 up row i
+    row = torch.arange(2 * inter).view(-1, 1, 16)
+    half = torch.arange(2).view(1, 2, 1)
+    assert torch.equal(bases, want[:, row // 2 + row % 2 * inter, half])
+    assert bases.dtype == torch.uint8 and bases.is_contiguous()
+    assert bases.data_ptr() == w13_s.data_ptr() + w13_s.numel()
+    with pytest.raises(ValueError, match="fold bases"):
+        check_fold_bases(w13_s, bases.clone())
+
+
+def test_gfx942_reload_keeps_the_fold_bases_past_the_codes():
+    """A folded copy's codes and fold bases are two views of one buffer. A
+    reload writes it in place like the other copies: the first copy holds
+    the reload's bytes, and its bases still start at its codes' end."""
+    from vllm.models.deepseek_v41.amd.mono.weights942 import moe_copies
+
+    first, second = (moe_copies(*_plain_experts(seed)[0], fold=True) for seed in (1, 2))
+    experts = SimpleNamespace()
+    md._keep_copies(experts, first)
+    md._keep_copies(experts, second)
+    assert experts.mono942 is first
+    assert all(torch.equal(old, new) for old, new in zip(first, second, strict=True))
+    w13_s, bases = first[1], first[4]
+    assert bases.data_ptr() == w13_s.data_ptr() + w13_s.numel()
+
+
 # With --monokernel on gfx942 the indexer layer and the DSpark draft sampling
 # run gfx942 launches from the model folder. vLLM's ROCm indexer op and its
 # DSpark speculator loop stay as they are, and they run every step that the

@@ -614,6 +614,8 @@ def test_hybrid_write_attention_uses_its_own_group_not_the_first_group():
 @pytest.mark.parametrize(
     ("local_block_ids", "block_notify_list", "num_skip_blocks", "group", "written"),
     [
+        # D cached block 0 and its range load ends at block 2.
+        ([[10, 11, 12, 13]], [40, 41, 42], 1, 0, ([11, 12], [41, 42])),
         # One skip count for every group.
         ([[10, 11, 12]], [40, 41, 42, 43], 2, 0, ([12], [42, 43])),
         # One skip count per group: group 1 skips its first three blocks.

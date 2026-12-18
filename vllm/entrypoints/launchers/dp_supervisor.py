@@ -31,12 +31,13 @@ from vllm.utils.system_utils import (
 )
 from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
-from .launcher import NoSignalServer
+from .launcher import _ENGINE_TEARDOWN_S, NoSignalServer
 from .utils.server_utils import get_uvicorn_log_config
 
 logger = init_logger(__name__)
 
-CHILD_EXIT_GRACE_S = 5.0
+# A child gives its engine `_ENGINE_TEARDOWN_S` past the drain, then stops itself.
+CHILD_EXIT_GRACE_S = _ENGINE_TEARDOWN_S + 5.0
 
 
 def infer_multi_port_external_lb_start_rank(args: argparse.Namespace) -> int:
