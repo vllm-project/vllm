@@ -151,6 +151,20 @@ llm = LLM(model="meta-llama/Llama-3.3-70B-Instruct", tensor_parallel_size=4)
 
 For models that are too large to fit on a single GPU (like 70B parameter models), tensor parallelism is essential.
 
+#### Hopper FP8 prefill on dense Qwen3.5
+
+On SM90, dense Qwen3.5 can combine sequence-parallel prefill with FP8
+projections. Use BF16 activations, tensor parallelism and a supported FP8
+checkpoint or online FP8 quantization. For example, set
+`VLLM_RESIDUAL_SP_MIN_TOKENS=4096` and `VLLM_ALLREDUCE_USE_SYMM_MEM=1` with
+`--tensor-parallel-size 2 --quantization fp8_per_tensor --dtype bfloat16 --enforce-eager`.
+
+FP8 overlap requires symmetric memory and compatible PyTorch collectives.
+Small or unsupported projections use the regular sequence-parallel operations.
+The reduction path is limited to two ranks and non-block CUTLASS FP8 kernels.
+Captured decode keeps tensor parallelism. Measure prefill latency with your
+model and prompt lengths before selecting a threshold.
+
 ### Pipeline Parallelism (PP)
 
 Pipeline parallelism distributes model layers across multiple GPUs. Each GPU processes different parts of the model in sequence.
