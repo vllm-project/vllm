@@ -430,15 +430,14 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub override_generation_config: Map<String, Value>,
 
-    /// Maximum time to wait for the expected engines to register on the
-    /// frontend transport.
+    /// Maximum time to wait for each engine startup stage, model loading
+    /// included. No limit when not set.
     #[arg(
         long = "engine-ready-timeout-secs",
-        env = "VLLM_ENGINE_READY_TIMEOUT_S",
-        default_value_t = default_engine_ready_timeout_secs()
+        env = "VLLM_ENGINE_READY_TIMEOUT_S"
     )]
-    #[serde(default = "default_engine_ready_timeout_secs")]
-    pub engine_ready_timeout_secs: u64,
+    #[serde(default)]
+    pub engine_ready_timeout_secs: Option<u64>,
 
     /// Select the tool call parser depending on the model that you're using.
     /// Use `auto` to infer from the model or `none` to disable parsing.
@@ -1034,10 +1033,9 @@ impl FrontendConfig {
 }
 
 impl SharedRuntimeArgs {
-    /// Maximum time to wait for the expected engines to register on the
-    /// frontend transport.
-    pub fn ready_timeout(&self) -> Duration {
-        Duration::from_secs(self.engine_ready_timeout_secs)
+    /// Maximum time to wait for each engine startup stage, if set.
+    pub fn ready_timeout(&self) -> Option<Duration> {
+        self.engine_ready_timeout_secs.map(Duration::from_secs)
     }
 
     /// Maximum time to wait for active requests to drain during shutdown.
@@ -1368,10 +1366,6 @@ pub enum FingerprintModeArg {
     Hash,
     Custom,
     None,
-}
-
-fn default_engine_ready_timeout_secs() -> u64 {
-    600
 }
 
 fn default_enable_log_deltas() -> bool {
@@ -1738,13 +1732,17 @@ impl ServeArgs {
     /// resolve `--max-model-len`, the frontend parses it itself, so `auto` is
     /// rejected.
     pub(super) fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
-        self.managed_engine
-            .max_model_len
-            .as_deref()
+        let max_model_len = self.managed_engine.max_model_len.as_deref();
+        max_model_len
             .and_then(parse_human_readable_int)
             .and_then(|n| u32::try_from(n).ok())
             .and_then(NonZeroU32::new)
-            .context("remote --max-model-len must be a positive token count")
+            .with_context(|| {
+                format!(
+                    "remote --max-model-len must be a positive token count, got `{}`",
+                    max_model_len.unwrap_or_default()
+                )
+            })
     }
 
     pub(super) fn to_engine_core_config(
