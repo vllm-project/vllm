@@ -2813,10 +2813,19 @@ class MambaManager(SingleTypeKVCacheManager):
             self._pending_prefill_checkpoints[request.request_id] = (offset, block)
         return (offset, block)
 
-    def pending_prefill_checkpoint(self, request_id: str) -> KVCacheBlock | None:
-        """This step's detached prefill checkpoint block of the request."""
+    def get_state_block_candidates(self, request_id: str) -> Sequence[KVCacheBlock]:
+        """Blocks that may gain a state hash in this step, including partial tails.
+
+        Call before cache_blocks() advances the first uncached slot. It hashes
+        these blocks in place. Reading a detached checkpoint here does not
+        consume it or transfer its ownership.
+        """
+        first = self.num_cached_block.get(request_id, 0)
+        blocks = self.req_to_blocks.get(request_id, ())
         checkpoint = self._pending_prefill_checkpoints.get(request_id)
-        return checkpoint[1] if checkpoint is not None else None
+        if checkpoint is not None:
+            return [checkpoint[1], *blocks[first:]]
+        return blocks[first:] if first < len(blocks) else ()
 
     def take_pending_prefill_checkpoints(
         self,
