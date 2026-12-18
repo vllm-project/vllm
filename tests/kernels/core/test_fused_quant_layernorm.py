@@ -30,8 +30,8 @@ QUANT_DTYPES = [torch.int8, current_platform.fp8_dtype()]
 VEC_HIDDEN_SIZES = [1024, 1025, 1027, 1029]
 # Avoid combinatorial explosion with full Cartesian product
 NUM_TOKENS_HIDDEN_SIZES = [
-    *[(1, i) for i in [1, 64, 128, *VEC_HIDDEN_SIZES, 5120, 5137]],
-    *[(2048, i) for i in [1, 64, *VEC_HIDDEN_SIZES, 5137]],
+    *[(1, i) for i in [1, 64, 128, *VEC_HIDDEN_SIZES, 5120, 5137, 7168]],
+    *[(2048, i) for i in [1, 64, *VEC_HIDDEN_SIZES, 5137, 7168]],
     *[(4096, i) for i in [1, 64, 5137]],
 ]
 
@@ -424,3 +424,106 @@ def test_rms_norm(
                 True,  # is_scale_transposed
             ),
         )
+
+
+SINGLE_PASS_VARIANT_CONFIGS = [
+    (dtype, quant_dtype, add_residual, group_size, is_transposed, tma_align, has_ub, h)
+    for dtype in [torch.float16, torch.bfloat16]
+    for quant_dtype in QUANT_DTYPES
+    for add_residual in [False, True]
+    for group_size, is_transposed, tma_align, has_ub in [
+        (None, False, 0, False),
+        (None, False, 0, True),
+        ([1, 64], False, 0, False),
+        ([1, 64], True, 0, False),
+        ([1, 128], False, 0, False),
+        ([1, 128], True, 0, False),
+        ([1, 128], True, 4, False),
+    ]
+    for h in [512, 7168]
+    if not (has_ub and quant_dtype != current_platform.fp8_dtype())
+    and not (tma_align != 0 and quant_dtype != current_platform.fp8_dtype())
+]
+
+
+@pytest.mark.parametrize(
+    (
+        "dtype",
+        "quant_dtype",
+        "add_residual",
+        "group_size",
+        "is_scale_transposed",
+        "tma_alignment",
+        "has_scale_ub",
+        "hidden_size",
+    ),
+    SINGLE_PASS_VARIANT_CONFIGS,
+)
+@torch.inference_mode()
+def test_rms_norm_quant_single_pass_variants(
+    default_vllm_config,
+    dtype: torch.dtype,
+    quant_dtype: torch.dtype,
+    add_residual: bool,
+    group_size: list[int] | None,
+    is_scale_transposed: bool,
+    tma_alignment: int,
+    has_scale_ub: bool,
+    hidden_size: int,
+) -> None:
+    """Exercise all 40 single-pass fast-path variants (FP16/BF16, layouts)."""
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    torch.set_default_device(device)
+    torch.accelerator.set_device_index(device)
+
+    num_tokens = 17
+    layer = RMSNorm(hidden_size, EPS).to(dtype=dtype)
+    layer.weight.data.normal_(mean=1.0, std=0.1)
+    scale = 1.0 / hidden_size
+    x = (torch.randn(num_tokens, 2 * hidden_size, dtype=dtype) * scale)[:, :hidden_size]
+    residual = (
+        torch.randn(num_tokens, hidden_size, dtype=dtype) * scale
+        if add_residual
+        else None
+    )
+    if has_scale_ub:
+        rms_x, _ = ref_rms_norm(layer, x, residual)
+        scale_ub = torch.mean(rms_x).to(dtype=torch.float32, device=device)
+    else:
+        scale_ub = None
+
+    ref_out, ref_scales, ref_residual = ref_impl(
+        layer, x, quant_dtype, residual, scale_ub, group_size
+    )
+    ops_residual = residual.clone() if residual is not None else None
+    if group_size is not None:
+        ops_out, ops_scales = ops.rms_norm_per_block_quant(
+            x,
+            layer.weight,
+            EPS,
+            quant_dtype,
+            group_size,
+            scale_ub,
+            ops_residual,
+            is_scale_transposed,
+            tma_alignment,
+        )
+        ops_scales = ops_scales.contiguous()
+    else:
+        ops_out, ops_scales = ops.rms_norm_dynamic_per_token_quant(
+            x, layer.weight, EPS, quant_dtype, scale_ub, ops_residual
+        )
+
+    assert ops_out.dtype == quant_dtype
+    if quant_dtype == torch.int8:
+        assert torch.allclose(ref_scales, ops_scales, rtol=1e-2, atol=1e-6)
+        assert torch.allclose(ref_out, ops_out, atol=1)
+    else:
+        assert torch.allclose(ref_scales, ops_scales, rtol=1e-2, atol=1e-8)
+        ulp = fp8_ulp_distance(ref_out, ops_out)
+        max_outliers = ulp.numel() // 100_000 + 8
+        assert int(ulp.max()) <= 1
+        assert int((ulp > 0).sum().item()) <= max_outliers
+    if add_residual:
+        assert torch.allclose(ref_residual, ops_residual)

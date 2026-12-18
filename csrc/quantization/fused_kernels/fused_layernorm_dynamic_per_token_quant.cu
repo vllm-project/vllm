@@ -3,6 +3,7 @@
 
 #include "../../dispatch_utils.h"
 #include "core/utils.hpp"
+#include "fused_layernorm_single_pass_entry.h"
 #include "layernorm_utils.cuh"
 #include "quant_conversions.cuh"
 
@@ -152,21 +153,47 @@ void rms_norm_dynamic_per_token_quant_dispatch(
       input.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
 
+#ifndef USE_ROCM
+  if constexpr (sizeof(scalar_in_t) == 2) {
+    void* out_ptr = out.data_ptr();
+    auto* scales_ptr = scales.mutable_data_ptr<float>();
+    auto const* in_ptr = input.const_data_ptr<scalar_in_t>();
+    auto const* w_ptr = weight.const_data_ptr<scalar_in_t>();
+    auto const* ub_ptr =
+        scale_ub.has_value() ? scale_ub->const_data_ptr<float>() : nullptr;
+    auto* res_ptr =
+        residual.has_value() ? residual->mutable_data_ptr<scalar_in_t>()
+                             : nullptr;
+    if (vllm::can_use_single_pass_rms_norm_quant(
+            num_tokens, hidden_size, input_stride, out_ptr, in_ptr, w_ptr,
+            res_ptr)) {
+      vllm::launch_single_pass_per_token_quant<scalar_in_t>(
+          out_ptr, out.scalar_type(), scales_ptr, in_ptr, w_ptr, ub_ptr,
+          static_cast<float>(var_epsilon), hidden_size, input_stride, res_ptr,
+          num_tokens, stream);
+      return;
+    }
+  }
+#endif
+
   VLLM_STABLE_DISPATCH_BOOL(residual.has_value(), has_residual, [&] {
     VLLM_STABLE_DISPATCH_QUANT_TYPES(
         out.scalar_type(), "rms_norm_dynamic_per_token_quant_kernel", [&] {
+          auto* out_ptr = out.mutable_data_ptr<scalar_t>();
+          auto* scales_ptr = scales.mutable_data_ptr<float>();
+          auto const* in_ptr = input.const_data_ptr<scalar_in_t>();
+          auto const* w_ptr = weight.const_data_ptr<scalar_in_t>();
+          auto const* ub_ptr =
+              scale_ub.has_value() ? scale_ub->const_data_ptr<float>()
+                                   : nullptr;
+          auto* res_ptr =
+              has_residual ? residual->mutable_data_ptr<scalar_in_t>()
+                           : nullptr;
           vllm::rms_norm_dynamic_per_token_quant_kernel<scalar_in_t, scalar_t,
                                                         has_residual>
-              <<<grid, block, 0, stream>>>(
-                  out.mutable_data_ptr<scalar_t>(),
-                  scales.mutable_data_ptr<float>(),
-                  input.const_data_ptr<scalar_in_t>(),
-                  weight.const_data_ptr<scalar_in_t>(),
-                  scale_ub.has_value() ? scale_ub->const_data_ptr<float>()
-                                       : nullptr,
-                  var_epsilon, hidden_size, input_stride,
-                  has_residual ? residual->mutable_data_ptr<scalar_in_t>()
-                               : nullptr);
+              <<<grid, block, 0, stream>>>(out_ptr, scales_ptr, in_ptr, w_ptr,
+                                           ub_ptr, var_epsilon, hidden_size,
+                                           input_stride, res_ptr);
         });
   });
 }
@@ -240,6 +267,42 @@ void rms_norm_per_block_quant_dispatch(
       input.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
 
+#ifndef USE_ROCM
+  auto const in_dtype = input.scalar_type();
+  if ((in_dtype == torch::headeronly::ScalarType::Half ||
+       in_dtype == torch::headeronly::ScalarType::BFloat16) &&
+      vllm::can_use_single_pass_rms_norm_quant(
+          num_tokens, hidden_size, input_stride, out.data_ptr(),
+          input.const_data_ptr(), weight.const_data_ptr(),
+          residual.has_value() ? residual->data_ptr() : nullptr)) {
+    void* out_ptr = out.data_ptr();
+    auto* scales_ptr = scales.mutable_data_ptr<float>();
+    auto const* ub_ptr =
+        scale_ub.has_value() ? scale_ub->const_data_ptr<float>() : nullptr;
+    if (in_dtype == torch::headeronly::ScalarType::Half) {
+      vllm::launch_single_pass_per_block_quant<c10::Half>(
+          out_ptr, out.scalar_type(), scales_ptr,
+          input.const_data_ptr<c10::Half>(), weight.const_data_ptr<c10::Half>(),
+          ub_ptr, static_cast<float>(var_epsilon), hidden_size, input_stride,
+          residual.has_value() ? residual->mutable_data_ptr<c10::Half>()
+                               : nullptr,
+          group_size, is_scale_transposed, scales.stride(1), num_tokens,
+          stream);
+    } else {
+      vllm::launch_single_pass_per_block_quant<c10::BFloat16>(
+          out_ptr, out.scalar_type(), scales_ptr,
+          input.const_data_ptr<c10::BFloat16>(),
+          weight.const_data_ptr<c10::BFloat16>(), ub_ptr,
+          static_cast<float>(var_epsilon), hidden_size, input_stride,
+          residual.has_value() ? residual->mutable_data_ptr<c10::BFloat16>()
+                               : nullptr,
+          group_size, is_scale_transposed, scales.stride(1), num_tokens,
+          stream);
+    }
+    return;
+  }
+#endif
+
   VLLM_STABLE_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "rms_norm_per_block_quant_fp_dispatch", [&] {
         using scalar_in_t = scalar_t;
@@ -250,20 +313,25 @@ void rms_norm_per_block_quant_dispatch(
                   VLLM_STABLE_DISPATCH_QUANT_TYPES(
                       out.scalar_type(), "rms_norm_per_block_quant_kernel",
                       [&] {
+                        auto* out_ptr = out.mutable_data_ptr<scalar_t>();
+                        auto* scales_ptr = scales.mutable_data_ptr<float>();
+                        auto const* in_ptr =
+                            input.const_data_ptr<scalar_in_t>();
+                        auto const* w_ptr =
+                            weight.const_data_ptr<scalar_in_t>();
+                        auto const* ub_ptr =
+                            scale_ub.has_value()
+                                ? scale_ub->const_data_ptr<float>()
+                                : nullptr;
+                        auto* res_ptr =
+                            has_residual
+                                ? residual->mutable_data_ptr<scalar_in_t>()
+                                : nullptr;
                         vllm::rms_norm_per_block_quant_kernel<
                             scalar_in_t, scalar_t, has_residual,
                             transpose_scale, gs><<<grid, block, 0, stream>>>(
-                            out.mutable_data_ptr<scalar_t>(),
-                            scales.mutable_data_ptr<float>(),
-                            input.const_data_ptr<scalar_in_t>(),
-                            weight.const_data_ptr<scalar_in_t>(),
-                            scale_ub.has_value()
-                                ? scale_ub->const_data_ptr<float>()
-                                : nullptr,
-                            var_epsilon, hidden_size, input_stride,
-                            has_residual
-                                ? residual->mutable_data_ptr<scalar_in_t>()
-                                : nullptr,
+                            out_ptr, scales_ptr, in_ptr, w_ptr, ub_ptr,
+                            var_epsilon, hidden_size, input_stride, res_ptr,
                             scales.stride(1));
                       });
                 });
