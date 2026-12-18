@@ -80,6 +80,10 @@ const GRPC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(7200);
 /// How long the server waits for a keepalive PING reply before dropping the gRPC
 /// connection. 20s matches the gRPC-core default.
 const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Minimum time to drain requests when the LLM is unhealthy at shutdown, even
+/// under `--shutdown-timeout 0`: they have already failed, and only their error
+/// responses are left to send.
+const UNHEALTHY_MIN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn monitor_llm_health(
     mut health: watch::Receiver<bool>,
@@ -236,7 +240,8 @@ async fn build_state(
                 .collect(),
         )
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
-        .with_mm_processor_cache(mm_processor_cache);
+        .with_mm_processor_cache(mm_processor_cache)
+        .with_media_concurrency(config.media_concurrency);
 
     let decisions = match config.decisions_read_strategy {
         Some(DecisionsReadStrategy::NextToken) => (NextTokenReads::probe(&chat))
@@ -320,6 +325,9 @@ async fn connect_engine_core(
             let n_readers = engine.world_size as u32;
             info!(shm_name = %cache.shm_name(), n_readers, "shm mm processor cache reader count set");
             cache.set_n_readers(n_readers);
+            // Only one engine is connected when there is a cache to share.
+            let index = client.engine_indices()[0];
+            cache.set_metrics(METRICS.mm_cache.resolve(client.model_name(), index));
             mm_handouts = Some(Arc::clone(cache) as Arc<dyn MmHandouts>);
         } else {
             warn!("Sending multimodal inputs inline for coordinated data parallel ranks.");
@@ -458,9 +466,7 @@ async fn serve(
 
     info!(model, "starting vLLM server");
 
-    let listener = Listener::bind(&config.listener_mode)
-        .await
-        .context("failed to bind listener for OpenAI server")?;
+    let listener = Listener::bind("OpenAI server", &config.listener_mode).await?;
     let bind_address = listener.local_addr_display()?;
 
     // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
@@ -473,9 +479,7 @@ async fn serve(
     // synchronously here so bind errors (port in use, permission denied, ...)
     // surface before serving rather than being deferred until shutdown.
     let grpc_setup = if let Some(grpc_listener_mode) = &config.grpc_listener_mode {
-        let grpc_listener = Listener::bind(grpc_listener_mode)
-            .await
-            .with_context(|| format!("failed to bind gRPC listener for {grpc_listener_mode:?}"))?;
+        let grpc_listener = Listener::bind("gRPC", grpc_listener_mode).await?;
         let addr = grpc_listener.local_addr_display()?;
         let grpc_tls = server_tls.as_ref().and_then(|tls| tls.grpc.clone());
         let message_limit = state.api_server_options.request_body_limit_bytes.unwrap_or(usize::MAX);
@@ -532,10 +536,14 @@ async fn serve(
         let shutdown = server_shutdown.clone();
         let force_shutdown = force_shutdown.clone();
         let shutdown_deadline = shutdown_deadline.clone();
-        let shutdown_timeout = config.shutdown_timeout;
+        let mut shutdown_timeout = config.shutdown_timeout;
+        let health = state.llm().subscribe_health();
 
         async move {
             shutdown.cancelled().await;
+            if !*health.borrow() {
+                shutdown_timeout = shutdown_timeout.max(UNHEALTHY_MIN_DRAIN_TIMEOUT);
+            }
             let deadline = Instant::now() + shutdown_timeout;
             let _ = shutdown_deadline.set(deadline);
 
