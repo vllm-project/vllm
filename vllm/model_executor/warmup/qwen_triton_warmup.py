@@ -12,6 +12,9 @@ from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointExporter,
+    )
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
@@ -61,6 +64,10 @@ class _QwenGDNWarmupConfig:
     conv_weight: torch.Tensor | None = None
     conv_bias: torch.Tensor | None = None
     conv_activation: str = "silu"
+    # The layer's prefill checkpoint exporter, if prefills export checkpoints.
+    checkpoint_exporter: "MambaPrefillCheckpointExporter | None" = None
+    # The FlashInfer prefill emits its checkpoint states in plan order.
+    checkpoint_recurrent_rows: bool = False
 
     @property
     def conv_dim(self) -> int:
@@ -174,6 +181,14 @@ def _qwen_gdn_warmup_config(
             ),
             conv_bias=layer.conv1d.bias,
             conv_activation=str(layer.activation),
+            checkpoint_exporter=(
+                getattr(layer, "_checkpoint_exporter", None)
+                if getattr(layer, "_exports_checkpoints", False)
+                else None
+            ),
+            checkpoint_recurrent_rows=(
+                getattr(layer, "gdn_prefill_backend", None) == "flashinfer"
+            ),
         )
 
     if found_layer:
@@ -609,6 +624,48 @@ def _warm_state_gather_scatter_kernels(
         scatter_states(state, staged, idx)
 
 
+def _warm_prefill_checkpoint_export_kernel(
+    device: torch.device, config: _QwenGDNWarmupConfig
+) -> None:
+    """Compile the kernel that stores a prefill checkpoint's conv window and
+    recurrent state. Only the scheduler plans checkpoints (a prompt that
+    crosses a cache block), so no warmup step reaches it."""
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointMetadata,
+    )
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    assert config.checkpoint_exporter is not None
+    state_len = config.conv_kernel_size - 1
+    # A null state slot: the kernel compiles, then skips the row.
+    checkpoint = MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=torch.full(
+            (1,), state_len, dtype=torch.int32, device=device
+        ),
+        state_indices=torch.full((1,), NULL_BLOCK_ID, dtype=torch.int32, device=device),
+    )
+    # Strides are constexpr or specialized: lay the buffers out as serving does.
+    config.checkpoint_exporter.export(
+        checkpoint,
+        raw_qkv=torch.empty(
+            (state_len, config.conv_dim), dtype=config.conv_dtype, device=device
+        ),
+        conv_state=config.conv_state,
+        cu_seqlens=torch.tensor([0, state_len], dtype=torch.int32, device=device),
+        recurrent_checkpoint=torch.empty(
+            (1, config.hv, config.v, config.k), dtype=config.state_dtype, device=device
+        ),
+        recurrent_state=torch.empty(
+            (1, config.state_stride_token), dtype=config.state_dtype, device=device
+        ),
+        recurrent_rows=(
+            torch.zeros(1, dtype=torch.int64, device=device)
+            if config.checkpoint_recurrent_rows
+            else None
+        ),
+    )
+
+
 def _synchronize_device(device: torch.device) -> None:
     if device.type == "cuda":
         torch.accelerator.synchronize(device)
@@ -647,6 +704,8 @@ def qwen_triton_warmup(
                 device, gdn_config, model_config.dtype, runner.max_num_reqs
             )
     _warm_state_gather_scatter_kernels(device, gdn_config)
+    if gdn_config.checkpoint_exporter is not None:
+        _warm_prefill_checkpoint_export_kernel(device, gdn_config)
     # ROCm runs the Triton port of the fused MTP decode kernel.
     spec_config = runner.speculative_config
     if (

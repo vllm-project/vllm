@@ -9,6 +9,7 @@ import torch
 
 import vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp as mtp_ops  # noqa: E501
 import vllm.third_party.flash_linear_attention.ops.fused_recurrent_replayssm as replayssm_ops  # noqa: E501
+from vllm.model_executor.layers.mamba import checkpoint as checkpoint_ops
 from vllm.model_executor.layers.mamba.ops import gdn_replayssm
 from vllm.model_executor.warmup.qwen_triton_warmup import (
     _FLA_POST_CONV_WARMUP_LENGTHS,
@@ -18,6 +19,7 @@ from vllm.model_executor.warmup.qwen_triton_warmup import (
     _warm_fused_post_conv_kernel,
     _warm_gated_rms_norm_kernel,
     _warm_gdn_replayssm_verify_kernel,
+    _warm_prefill_checkpoint_export_kernel,
     _warm_replayssm_decode_kernel,
     _warm_state_gather_scatter_kernels,
 )
@@ -105,6 +107,67 @@ def test_qwen_gdn_fused_mtp_warmup_covers_reachable_tile_sizes(
         heads = num_reqs * config.hv
         tiles.add(32 if heads < num_cus else 64 if heads <= 4 * num_cus else v)
     assert tiles == ({32} if max_num_reqs == 1 else {32, 64, v})
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA is required")
+@pytest.mark.parametrize("recurrent_rows", [True, False])
+def test_qwen_gdn_checkpoint_export_warmup_covers_serving_launch(
+    recurrent_rows: bool,
+) -> None:
+    """After the warmup, exporting a prefill's checkpoints compiles nothing,
+    with the checkpoint states in plan order (FlashInfer prefill, an int64 row
+    map sliced out of the plan tensor) or one per row."""
+    device = torch.device("cuda")
+    exporter = checkpoint_ops.MambaPrefillCheckpointExporter(state_len=3)
+    config = replace(
+        _cuda_gdn_config(),
+        checkpoint_exporter=exporter,
+        checkpoint_recurrent_rows=recurrent_rows,
+    )
+    kernel = checkpoint_ops.store_cache_checkpoints_kernel
+
+    def num_compiled() -> int:
+        return sum(len(cache[0]) for cache in kernel.device_caches.values())
+
+    _warm_prefill_checkpoint_export_kernel(device, config)
+    compiled = num_compiled()
+
+    # Two prefills of 200 and 150 tokens behind a decode row, a checkpoint each.
+    query_lens = [1, 200, 150]
+    num_slots = config.conv_state.shape[0]
+    conv_state = torch.zeros_like(config.conv_state)
+    ssm_state = torch.zeros(
+        num_slots, config.hv, config.v, config.k, dtype=torch.float32, device=device
+    )
+    raw_qkv = torch.randn(
+        sum(query_lens), config.conv_dim, dtype=config.conv_dtype, device=device
+    )
+    states = torch.randn(4, config.hv, config.v, config.k, device=device)
+    cu_seqlens = torch.tensor([0, 1, 201, 351], dtype=torch.int32, device=device)
+    plan = torch.tensor([0, 64, 128, 0, 2, 1], dtype=torch.int64, device=device)
+    exporter.export(
+        checkpoint_ops.MambaPrefillCheckpointMetadata(
+            checkpoint_offsets=torch.tensor(
+                [0, 128, 64], dtype=torch.int32, device=device
+            ),
+            state_indices=torch.tensor(
+                [NULL_BLOCK_ID, 5, 3], dtype=torch.int32, device=device
+            ),
+        ),
+        raw_qkv=raw_qkv,
+        conv_state=conv_state,
+        cu_seqlens=cu_seqlens,
+        recurrent_checkpoint=states,
+        recurrent_state=ssm_state,
+        recurrent_rows=plan[3:] if recurrent_rows else None,
+    )
+    torch.accelerator.synchronize(device)
+    assert num_compiled() == compiled
+    rows = [0, 2, 1] if recurrent_rows else [0, 1, 2]
+    for row, slot, end in ((1, 5, 1 + 128), (2, 3, 201 + 64)):
+        torch.testing.assert_close(ssm_state[slot], states[rows[row]])
+        torch.testing.assert_close(conv_state[slot], raw_qkv[end - 3 : end].t())
+    assert not ssm_state[NULL_BLOCK_ID].any()
 
 
 def _num_compiled_replayssm_kernels() -> int:
