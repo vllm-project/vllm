@@ -40,8 +40,8 @@ _B12X_MOE_MODES: dict[
     **{(codec, None): ("w4a16", codec, "w31") for codec in B12X_BLOCK_CODECS},
     ("mxfp4", "mxfp8"): ("w4a8_mx", "fp4_e8m0_k32", "w31"),
     ("mxfp4", None): ("w4a16", "fp4_e8m0_k32", "w31"),
-    ("nvfp4", "nvfp4"): ("nvfp4", "modelopt_nvfp4", "w31"),
-    ("nvfp4", "mxfp8"): ("w4a8_nvfp4", "modelopt_nvfp4", "w31"),
+    ("nvfp4", "nvfp4"): ("nvfp4", "modelopt_nvfp4", "w13"),
+    ("nvfp4", "mxfp8"): ("w4a8_nvfp4", "modelopt_nvfp4", "w13"),
     ("nvfp4", None): ("w4a16", "modelopt_nvfp4", "w13"),
 }
 
@@ -292,11 +292,8 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             raise ValueError(
                 f"unsupported b12x MoE quantization scheme {scheme}"
             ) from exc
-        # Keep NVFP4 block scales CSF-compressed; b12x expands them per call
-        # and needs the FC1 halves in up/gate order.
+        # Keep NVFP4 block scales CSF-compressed; b12x expands them per call.
         self._csf_scales = csf_scales
-        if csf_scales:
-            self._w13_layout = "w13"
         self._prepared_experts: Any | None = None
         self._source_parameters_released = False
         self._unit_scales: dict[torch.device, torch.Tensor] = {}
@@ -527,10 +524,6 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 "b12x MoE with compressed CSF scales does not support weight reloading"
             )
         self._source_parameters_released = False
-        if self._quant_mode in ("nvfp4", "w4a8_nvfp4") and getattr(
-            layer, "_b12x_nvfp4_kernel_order", False
-        ):
-            self._w13_layout = "w13"
         self._refresh_quant_config(layer)
         prepared = self._prepare_experts(
             w1=layer.w13_weight,

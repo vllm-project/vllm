@@ -391,7 +391,6 @@ def convert_to_nvfp4_moe_kernel_format(
             # address. Normalize on each load, before the provider sees it.
             reorder_w13=True,
         )
-        layer._b12x_nvfp4_kernel_order = True
     elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
         (
             w13,
