@@ -106,6 +106,9 @@ def make_full_mamba_manager(
     num_prefill_checkpoint_blocks: int = 0,
     prefill_checkpoint_alignment: int | None = None,
     num_hash_lookahead_tokens: int = 0,
+    max_model_len: int = 8192,
+    max_in_flight_tokens: int | None = None,
+    max_num_batched_tokens: int | None = None,
 ):
     alignment = (
         (16 if prefill_checkpoint_alignment is None else prefill_checkpoint_alignment)
@@ -148,12 +151,14 @@ def make_full_mamba_manager(
     )
     return make_kv_cache_manager(
         kv_cache_config=kv_cache_config,
-        max_model_len=8192,
+        max_model_len=max_model_len,
         enable_caching=True,
         dcp_world_size=dcp_world_size,
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        max_in_flight_tokens=max_in_flight_tokens,
+        max_num_batched_tokens=max_num_batched_tokens,
     )
 
 
@@ -750,7 +755,86 @@ def test_admission_reserves_a_later_chunk_export(usable_blocks):
     assert pool.blocks[checkpoint_id].block_hash_num_tokens == 288
 
 
-def _resume_mid_block(retention_interval, prompt_len):
+@pytest.mark.parametrize("max_in_flight_tokens", [2048, 4096])
+def test_admission_takes_the_largest_phase_peak(max_in_flight_tokens):
+    """A 4064-token prompt resumes at a partial local hit at 96 and runs in
+    chunks ending at 128, 2176 and 4064 under a 2048-token budget. The CoW of
+    the hit costs blocks only in the first chunk (and, with async scheduling,
+    the next one), the detached export @4032 only in the last: their sum over
+    the whole sequence exceeds the 37 usable blocks every chunk fits in."""
+    hash_block_size, block_size, budget = 32, 128, 2048
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=hash_block_size,
+        full_block_size=block_size,
+        mamba_block_size=block_size,
+        num_blocks=38,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=64,
+        max_model_len=4096,
+        max_in_flight_tokens=max_in_flight_tokens,
+        max_num_batched_tokens=budget,
+    )
+    manager.coordinator.retention_interval = 0
+    pool = manager.block_pool
+    scheduler = SimpleNamespace(
+        block_size=block_size,
+        cache_config=SimpleNamespace(block_size=block_size),
+        hash_block_size=hash_block_size,
+        max_num_scheduled_tokens=budget,
+        scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+        num_hash_lookahead_tokens=0,
+        mamba_partial_cache_hit=True,
+        mamba_shared_prefix_checkpoint=False,
+        mamba_has_prefill_checkpoint_blocks=True,
+        mamba_prefill_checkpoint_alignment=64,
+    )
+
+    def step(request, num_tokens, *args, **kwargs):
+        start = request.num_computed_tokens or (args[0] if args else 0)
+        num_new = Scheduler._mamba_block_aligned_split(
+            scheduler, request, min(num_tokens - start, budget), *args[:1]
+        )
+        new_blocks = manager.allocate_slots(request, num_new, *args, **kwargs)
+        checkpoints, retained = manager.take_mamba_prefill_checkpoints()
+        _, cow_retained = manager.take_kv_cache_block_copies()
+        if new_blocks is not None:
+            pool.free_blocks(retained + cow_retained)
+            request.num_computed_tokens = start + num_new
+        manager.new_step_starts()
+        return new_blocks, checkpoints
+
+    primer = make_request("primer", list(range(100)), hash_block_size, sha256)
+    while primer.num_computed_tokens < 100:
+        assert step(primer, 100)[0] is not None
+    manager.free(primer)
+    manager.new_step_starts()
+
+    prompt_len = 4064
+    request = make_request(
+        "follower", list(range(100)) + [7] * (prompt_len - 100), hash_block_size, sha256
+    )
+    computed, num_hit, junction = manager.get_computed_blocks(request)
+    assert num_hit == 96
+    request.shared_prefix_boundary = junction
+    assert pool.get_num_free_blocks() == 37
+
+    new_blocks, _ = step(
+        request, prompt_len, num_hit, computed, full_sequence_must_fit=True
+    )
+    assert new_blocks is not None
+    ends = [request.num_computed_tokens]
+    while request.num_computed_tokens < prompt_len:
+        new_blocks, checkpoints = step(request, prompt_len)
+        assert new_blocks is not None
+        ends.append(request.num_computed_tokens)
+    assert ends == [128, 2176, 4064]
+    offset, checkpoint_id = checkpoints[1][request.request_id]
+    assert 2176 + offset == 4032
+    assert pool.blocks[checkpoint_id].block_hash_num_tokens == 4032
+
+
+def _resume_mid_block(retention_interval, prompt_len, num_blocks=64):
     """A 100-token prompt caches state@96, mid Mamba block 1 (block 64); a
     request extending it to `prompt_len` hits there."""
     manager = make_full_mamba_manager(
@@ -758,7 +842,7 @@ def _resume_mid_block(retention_interval, prompt_len):
         hash_block_size=16,
         full_block_size=16,
         mamba_block_size=64,
-        num_blocks=64,
+        num_blocks=num_blocks,
         num_prefill_checkpoint_blocks=1,
     )
     manager.coordinator.retention_interval = retention_interval
@@ -811,6 +895,36 @@ def test_mid_block_resume_exports_checkpoint_into_detached_block(retention_inter
     assert hit is not None and hit[0].block_id == checkpoint_block_id
     assert manager.block_pool.get_cached_block(request.block_hashes[7], [1]) is None
     manager.block_pool.free_blocks(retained)
+
+
+@pytest.mark.parametrize("retention_interval", [None, 0])
+@pytest.mark.parametrize("num_blocks", [14, 16])
+def test_mid_block_resume_admission_covers_cow_and_export(
+    retention_interval, num_blocks
+):
+    """The resume at 96 ending at 150 runs the CoW of its hit and the export
+    @144 in one step, so admission must reserve both: 14 blocks (the adopted
+    hits included) are taken in that step, and a pool with 13 free blocks
+    must not admit it."""
+    manager, request, computed_blocks = _resume_mid_block(
+        retention_interval, 150, num_blocks=num_blocks
+    )
+    pool = manager.block_pool
+    num_free = pool.get_num_free_blocks()
+    assert num_free == num_blocks - 1
+    new_blocks = manager.allocate_slots(
+        request, 54, 96, computed_blocks, full_sequence_must_fit=True
+    )
+    if num_free < 14:
+        assert new_blocks is None
+        return
+    assert new_blocks is not None
+    assert num_free - pool.get_num_free_blocks() == 14
+    ckpts, retained = manager.take_mamba_prefill_checkpoints()
+    assert ckpts[1][request.request_id][0] == 48
+    _, cow_retained = manager.take_kv_cache_block_copies()
+    assert cow_retained
+    pool.free_blocks(retained + cow_retained)
 
 
 @pytest.mark.parametrize("retention_interval", [None, 0])

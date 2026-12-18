@@ -281,6 +281,21 @@ class SingleTypeKVCacheManager(ABC):
             and num_local_computed_tokens % self.block_size != 0
         )
 
+    def get_num_released_cow_source_blocks(
+        self,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+    ) -> int:
+        """Blocks the estimate charges for the shared tail of a partial local
+        hit: an evictable source is taken from the free queue and held only
+        until its CoW copy has run, after which the private copy replaces it."""
+        if not self._has_partial_local_hit(
+            new_computed_blocks, num_local_computed_tokens
+        ):
+            return 0
+        source = new_computed_blocks[-1]
+        return int(source.ref_cnt == 0 and not source.is_null)
+
     def has_unmaterialized_hit(
         self,
         new_computed_blocks: Sequence[KVCacheBlock],
