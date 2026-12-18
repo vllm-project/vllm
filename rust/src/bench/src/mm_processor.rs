@@ -174,10 +174,7 @@ pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats)
     }
 
     // Spawn the managed headless Python engine (real weights, real encoder).
-    let handshake_port = args
-        .engine
-        .resolve_handshake_port()
-        .context("failed to allocate handshake port")?;
+    let handshake_port = args.engine.resolve_handshake_port()?;
     let mut python_args = args.engine.python_args.clone();
     if args.trust_remote_code {
         python_args.push("--trust-remote-code".to_string());
