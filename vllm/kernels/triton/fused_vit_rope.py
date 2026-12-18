@@ -74,36 +74,30 @@ def fused_vit_complex_rope(
     """Apply 2D complex RoPE to strided `(B, S, H, D)` query and key views."""
     B, S, H_Q, D = xq.shape
     H_K = xk.shape[2]
-    assert xk.shape == (B, S, H_K, D)
-    assert D % 2 == 0
+    assert xk.shape == (B, S, H_K, D) and D % 2 == 0
+    assert xq.stride(-1) == 1 and xk.stride(-1) == 1
     assert freqs_cis.dtype == torch.float32 and freqs_cis.shape == (S, D // 2, 2)
-    if xq.stride(-1) != 1:
-        xq = xq.contiguous()
-    if xk.stride(-1) != 1:
-        xk = xk.contiguous()
 
     q_out = torch.empty((B, S, H_Q, D), dtype=xq.dtype, device=xq.device)
     k_out = torch.empty((B, S, H_K, D), dtype=xk.dtype, device=xk.device)
-    num_tokens = B * S
-    if num_tokens > 0:
-        _fused_vit_complex_rope_kernel[(num_tokens, 2)](
-            xq,
-            xk,
-            freqs_cis.contiguous(),
-            q_out,
-            k_out,
-            S,
-            xq.stride(0),
-            xq.stride(1),
-            xq.stride(2),
-            xk.stride(0),
-            xk.stride(1),
-            xk.stride(2),
-            H_Q=H_Q,
-            H_K=H_K,
-            D=D,
-            BLOCK_H=min(16, triton.next_power_of_2(max(H_Q, H_K))),
-            BLOCK_D=triton.next_power_of_2(D),
-            num_warps=2,
-        )
+    _fused_vit_complex_rope_kernel[(B * S, 2)](
+        xq,
+        xk,
+        freqs_cis.contiguous(),
+        q_out,
+        k_out,
+        S,
+        xq.stride(0),
+        xq.stride(1),
+        xq.stride(2),
+        xk.stride(0),
+        xk.stride(1),
+        xk.stride(2),
+        H_Q=H_Q,
+        H_K=H_K,
+        D=D,
+        BLOCK_H=min(16, triton.next_power_of_2(max(H_Q, H_K))),
+        BLOCK_D=triton.next_power_of_2(D),
+        num_warps=2,
+    )
     return q_out, k_out

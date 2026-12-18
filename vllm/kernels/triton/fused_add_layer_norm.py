@@ -12,7 +12,7 @@ MAX_FUSED_LAYER_NORM_SIZE = 16384
 
 # Grid is (num_rows,) with no runtime row-count scalar, so dynamic token/patch
 # counts never trigger recompilation or break encoder CUDA graph capture.
-# Optional pointers (res_ptr, scale_ptr, w_ptr, b_ptr) accept None directly
+# Optional 1D pointers (scale_ptr, w_ptr, b_ptr) accept None directly
 # and specialize at compile time.
 @triton.jit
 def _fused_add_layer_norm_kernel(
@@ -32,19 +32,15 @@ def _fused_add_layer_norm_kernel(
     mask = cols < N
     offs = row * N + cols
 
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-    if res_ptr is not None or scale_ptr is not None:
-        s = x.to(tl.float32)
-        if scale_ptr is not None:
-            s *= tl.load(scale_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        if res_ptr is not None:
-            s += tl.load(res_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        # Round back to storage dtype before normalizing to match eager numerics.
-        x = s.to(x_ptr.dtype.element_ty)
-        if res_out_ptr is not None:
-            tl.store(res_out_ptr + offs, x, mask=mask)
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if scale_ptr is not None:
+        x *= tl.load(scale_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    x += tl.load(res_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    # Round back to storage dtype before normalizing to match eager numerics.
+    res = x.to(x_ptr.dtype.element_ty)
+    tl.store(res_out_ptr + offs, res, mask=mask)
 
-    xf = x.to(tl.float32)
+    xf = res.to(tl.float32)
     mean = tl.sum(xf, axis=0) / N
     xc = tl.where(mask, xf - mean, 0.0)
     rstd = tl.rsqrt(tl.sum(xc * xc, axis=0) / N + eps)
@@ -59,42 +55,34 @@ def _fused_add_layer_norm_kernel(
 
 def fused_add_layer_norm(
     x: torch.Tensor,
-    residual: torch.Tensor | None,
+    residual: torch.Tensor,
     weight: torch.Tensor | None,
     bias: torch.Tensor | None,
     eps: float,
     scale: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused optional LayerScale + residual-add + LayerNorm over the last dim."""
     orig_shape = x.shape
     N = orig_shape[-1]
     assert N <= MAX_FUSED_LAYER_NORM_SIZE, f"hidden_size={N} exceeds limit"
-    if residual is not None:
-        assert residual.shape == orig_shape and residual.dtype == x.dtype
+    assert residual.shape == orig_shape and residual.dtype == x.dtype
 
     x_2d = x.contiguous().view(-1, N)
-    num_rows = x_2d.shape[0]
-    res_2d = residual.contiguous().view(-1, N) if residual is not None else None
-
+    res_2d = residual.contiguous().view(-1, N)
     normed = torch.empty_like(x_2d)
-    res_out = torch.empty_like(x_2d) if residual is not None else None
+    res_out = torch.empty_like(x_2d)
 
-    if num_rows > 0:
-        num_warps = 8 if N >= 3072 else (4 if N >= 512 else 2)
-        _fused_add_layer_norm_kernel[(num_rows,)](
-            x_2d,
-            res_2d,
-            scale.contiguous() if scale is not None else None,
-            normed,
-            res_out,
-            weight.contiguous() if weight is not None else None,
-            bias.contiguous() if bias is not None else None,
-            eps,
-            N=N,
-            BLOCK_N=triton.next_power_of_2(N),
-            num_warps=num_warps,
-        )
-    return (
-        normed.view(orig_shape),
-        res_out.view(orig_shape) if res_out is not None else None,
+    _fused_add_layer_norm_kernel[(x_2d.shape[0],)](
+        x_2d,
+        res_2d,
+        scale,
+        normed,
+        res_out,
+        weight,
+        bias,
+        eps,
+        N=N,
+        BLOCK_N=triton.next_power_of_2(N),
+        num_warps=8 if N >= 3072 else (4 if N >= 512 else 2),
     )
+    return normed.view(orig_shape), res_out.view(orig_shape)

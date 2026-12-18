@@ -88,15 +88,14 @@ def test_layernorm_native_residual_and_scale(
 
 @_GPU_TRITON
 @pytest.mark.parametrize(
-    ("shape", "dtype", "has_residual", "has_scale", "has_weight", "has_bias"),
+    ("shape", "dtype", "has_scale", "has_weight", "has_bias"),
     [
-        ((0, 128), torch.bfloat16, True, False, True, True),
-        ((3, 100), torch.float32, True, True, True, True),  # tail mask + FMA
-        ((256, 1024), torch.bfloat16, True, True, True, True),  # InternViT LS
-        ((2, 37, 1152), torch.bfloat16, True, False, True, True),  # Qwen3-VL 3D
-        ((64, 1152), torch.float16, True, False, True, False),  # bias=None
-        ((64, 512), torch.bfloat16, False, False, False, False),  # weight=None
-        ((64, 512), torch.float32, False, True, True, True),  # scale-only
+        ((0, 128), torch.bfloat16, False, True, True),  # empty batch
+        ((3, 100), torch.float32, True, True, True),  # tail mask + FMA
+        ((256, 1024), torch.bfloat16, True, True, True),  # InternViT LS
+        ((2, 37, 1152), torch.bfloat16, False, True, True),  # Qwen3-VL 3D
+        ((64, 1152), torch.float16, False, True, False),  # bias=None
+        ((64, 512), torch.bfloat16, False, False, False),  # weight=None
     ],
 )
 @torch.inference_mode()
@@ -104,7 +103,6 @@ def test_fused_add_layer_norm_triton(
     default_vllm_config,
     shape: tuple[int, ...],
     dtype: torch.dtype,
-    has_residual: bool,
     has_scale: bool,
     has_weight: bool,
     has_bias: bool,
@@ -112,7 +110,7 @@ def test_fused_add_layer_norm_triton(
     set_random_seed(13)
     device, N = "cuda", shape[-1]
     x = torch.randn(*shape, dtype=dtype, device=device)
-    residual = torch.randn(*shape, dtype=dtype, device=device) if has_residual else None
+    residual = torch.randn(*shape, dtype=dtype, device=device)
     scale = (
         (torch.randn(N, dtype=dtype, device=device) * 0.1 + 1.0) if has_scale else None
     )
@@ -128,25 +126,19 @@ def test_fused_add_layer_norm_triton(
     s = x.float()
     if scale is not None:
         s = s * scale.float()
-    if residual is not None:
-        s = s + residual.float()
-    ref_res = s.to(dtype) if (has_residual or has_scale) else x
+    ref_res = (s + residual.float()).to(dtype)
     ref_norm = F.layer_norm(ref_res, (N,), weight, bias, 1e-6)
 
     normed, new_res = fused_add_layer_norm(x, residual, weight, bias, 1e-6, scale=scale)
     atol, rtol = _TOLS[dtype]
     torch.testing.assert_close(normed, ref_norm, atol=atol, rtol=rtol)
-    if has_residual:
-        assert new_res is not None
-        if has_scale:
-            torch.testing.assert_close(new_res, ref_res, atol=atol, rtol=rtol)
-        else:
-            torch.testing.assert_close(new_res, ref_res, atol=0, rtol=0)
+    if has_scale:
+        torch.testing.assert_close(new_res, ref_res, atol=atol, rtol=rtol)
     else:
-        assert new_res is None
+        torch.testing.assert_close(new_res, ref_res, atol=0, rtol=0)
 
-    # Also exercise LayerNorm.forward_cuda dispatch when residual is present.
-    if has_residual and shape[0] > 0:
+    # Also exercise LayerNorm.forward_cuda dispatch.
+    if shape[0] > 0:
         layer = LayerNorm(
             N,
             eps=1e-6,

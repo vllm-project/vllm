@@ -311,16 +311,15 @@ class LayerNorm(CustomOp):
         scale: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if (
-            (residual is None and scale is None)
+            residual is None
             or not HAS_TRITON
             or envs.VLLM_BATCH_INVARIANT
             or self.normalized_shape[0] > MAX_FUSED_LAYER_NORM_SIZE
         ):
             return self.forward_native(x, residual, scale)
-        normed, new_residual = fused_add_layer_norm(
+        return fused_add_layer_norm(
             x, residual, self.weight, self.bias, self.eps, scale=scale
         )
-        return normed if new_residual is None else (normed, new_residual)
 
     def forward_xpu(
         self,
