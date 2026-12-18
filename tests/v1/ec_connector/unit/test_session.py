@@ -5,6 +5,7 @@
 import time
 from unittest.mock import MagicMock
 
+import msgspec
 import pytest
 
 from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
@@ -114,13 +115,15 @@ def _xfer_req(
 
 
 def _make_producer_session(
-    cache: EmbeddingCache | None = None, data: MagicMock | None = None
+    cache: EmbeddingCache | None = None,
+    data: MagicMock | None = None,
+    transport: MagicMock | None = None,
 ) -> ProducerSession:
     data = data or _make_data()
     data.get_agent_metadata.return_value = b"meta"
     data.get_mem_descriptor.return_value = b"desc"
     return ProducerSession(
-        transport=MagicMock(),
+        transport=transport or MagicMock(),
         data=data,
         cache=cache or EmbeddingCache(num_blocks=8),
         compat_hash="hash-abc",
@@ -203,12 +206,14 @@ def test_producer_session_notif_unpins_via_cache():
     entry = cache.get("h1")
     assert entry is not None
     assert not entry.evictable  # pinned
+    assert s.has_in_flight()
 
     data.get_new_notifs.return_value = {"agent": [b"sess-1:1:h1"]}
     s._drain_notifs()
 
     assert entry.evictable  # unpinned via cache
     assert s._active_xfers == {}
+    assert not s.has_in_flight()
 
 
 def test_producer_session_sweep_timeouts_unpins_via_cache():
@@ -437,6 +442,30 @@ def test_producer_session_close_unpins_all_overlapping_grants():
     s.close()
     assert entry.evictable
     assert s._active_xfers == {}
+
+
+def test_producer_session_stop_granting_drains_existing_and_nacks_new():
+    """A new read arriving as an existing one completes is refused."""
+    cache = EmbeddingCache(num_blocks=8)
+    for h in ("h1", "h2"):
+        cache.alloc(h, 2)
+        cache.mark_ready(h)
+    data = _make_data()
+    transport = MagicMock()
+    s = _make_producer_session(cache, data, transport)
+    assert s._grant_or_nack(_xfer_req("h1", "sess-1")).status == XferStatus.OK
+
+    s.stop_granting()
+    data.get_new_notifs.return_value = {"agent": [b"sess-1:1:h1"]}
+    req = msgspec.msgpack.encode(_xfer_req("h2", "sess-2", request_id=2))
+    s.poll([(b"peer", req)])
+
+    (_, payload), _ = transport.send.call_args
+    ack = msgspec.msgpack.decode(payload, type=XferAck)
+    assert ack.status == XferStatus.NACK_MISSING
+    assert (ack.session_id, ack.request_id) == ("sess-2", 2)
+    assert s._active_xfers == {}
+    assert not cache.has_held_entries()
 
 
 # ── ConsumerXfer.handle_ack ───────────────────────────────────────────────────

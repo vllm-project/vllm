@@ -336,6 +336,7 @@ class ProducerSession:
         # only their own grant. Storing a deque per key also guards against a
         # peer reusing the same request_id.
         self._active_xfers: dict[str, deque[ProducerXfer]] = {}
+        self._granting = True
 
         self._req_decoder = msgspec.msgpack.Decoder(XferReq)
         self._req_encoder = msgspec.msgpack.Encoder()
@@ -346,6 +347,13 @@ class ProducerSession:
                 self._cache.unpin(xfer.mm_hash)  # release any still-held pins
         self._active_xfers.clear()
         self._transport.close()
+
+    def stop_granting(self) -> None:
+        """Refuse new read grants; existing ones still complete or time out."""
+        self._granting = False
+
+    def has_in_flight(self) -> bool:
+        return bool(self._active_xfers)
 
     def poll_step(self) -> None:
         """Drain the transport without blocking and process what arrived."""
@@ -372,6 +380,14 @@ class ProducerSession:
         self._sweep_timeouts()
 
     def _grant_or_nack(self, req: XferReq) -> XferAck:
+        if not self._granting:
+            # The consumer computes locally on a miss.
+            return XferAck(
+                mm_hash=req.mm_hash,
+                status=XferStatus.NACK_MISSING,
+                session_id=req.session_id,
+                request_id=req.request_id,
+            )
         if req.connector_version != EC_CONNECTOR_VERSION:
             logger.warning(
                 "EC Connector: incompatible version for mm_hash=%s", req.mm_hash

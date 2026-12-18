@@ -7,7 +7,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -94,6 +94,9 @@ def _consumer_scheduler() -> ECMooncakeScheduler:
     conn._is_consumer = True
     conn._local_cache = set()
     conn._failed_saves = set()
+    conn._needed_by = {}
+    conn._needs = {}
+    conn._dropped = []
     conn._store_candidates = []
     conn._cross_encoder_cache = False
     conn._pushes_to_prepare = {}
@@ -148,7 +151,7 @@ def _run_server_thread(
     ready: queue.Queue[Any],
     stop: threading.Event,
     timeout: float,
-) -> Iterator[Any]:
+) -> Generator[Any]:
     server = threading.Thread(target=target, daemon=True)
     server.start()
     try:
@@ -285,6 +288,21 @@ def test_control_client_configures_heartbeats_before_socket_creation(
         (zmq.HEARTBEAT_TIMEOUT, control._HEARTBEAT_TIMEOUT_MS),
         (zmq.HEARTBEAT_TTL, control._HEARTBEAT_TTL_MS),
     ]
+
+
+def test_control_client_without_connections_does_not_spin() -> None:
+    """An idle client's I/O thread must wait, not busy-poll an empty poller."""
+    client = control.ControlClient(timeout_ms=5000)
+    try:
+        thread_id = client._thread.ident
+        assert thread_id is not None
+        cpu_clock = time.pthread_getcpuclockid(thread_id)
+        start = time.clock_gettime(cpu_clock)
+        # Measurement window: a spinning thread uses most of it in CPU time.
+        time.sleep(0.5)
+        assert time.clock_gettime(cpu_clock) - start < 0.1
+    finally:
+        client.close()
 
 
 def test_control_client_reuses_one_monitored_connection_per_peer(
@@ -761,7 +779,7 @@ def test_reset_expires_consumed_ready_and_does_not_plan_load():
     record = conn._transfers.begin_load(_MM_HASH, _TRANSFER_ID, "r1", deadline=1e18)
     assert record is not None
     conn._transfers.take_loads_to_dispatch()
-    assert conn._transfers.complete_load(_MM_HASH)
+    assert conn._transfers.complete_load(_TRANSFER_ID)
     assert conn._transfers.has_state(_MM_HASH, (SchedulerTransferState.READY,))
 
     ecm = EncoderCacheManager(cache_size=16)
@@ -806,7 +824,7 @@ def test_reset_expires_resident_and_does_not_plan_load():
     record = conn._transfers.begin_load(_MM_HASH, _TRANSFER_ID, "r1", deadline=1e18)
     assert record is not None
     conn._transfers.take_loads_to_dispatch()
-    assert conn._transfers.complete_load(_MM_HASH)
+    assert conn._transfers.complete_load(_TRANSFER_ID)
     conn._transfers.release_ready(_MM_HASH, now=0.0)
     assert conn._transfers.has_state(_MM_HASH, (SchedulerTransferState.RESIDENT,))
 
@@ -891,7 +909,7 @@ def test_reset_does_not_reschedule_consumed_reservation():
     record = conn._transfers.begin_load(_MM_HASH, _TRANSFER_ID, "r1", deadline=1e18)
     assert record is not None
     conn._transfers.take_loads_to_dispatch()
-    assert conn._transfers.complete_load(_MM_HASH)
+    assert conn._transfers.complete_load(_TRANSFER_ID)
 
     conn.reset()
 

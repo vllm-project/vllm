@@ -54,9 +54,9 @@ class Fp8PerTensorOnlineLinearMethod(LinearMethodBase):
         layer._already_called_process_weights_after_loading = True
 ```
 
-With runtime weight updates, [Direct Weight Reload](direct_reload.md) is the
-default where it applies; layerwise reload serves the configurations it refuses
-and `VLLM_RELOAD_MODE=layerwise`.
+[Direct Weight Reload](direct_reload.md) is the default where it applies;
+layerwise reload serves the configurations it refuses and
+`VLLM_RELOAD_MODE=layerwise`.
 
 ## Example Usages
 
@@ -102,6 +102,9 @@ weights_iterator = [("q_proj", ...), ("k_proj", ...), ...]
 llm = LLM("Qwen/Qwen3-0.6B")
 llm.collective_rpc("reload_weights", kwargs={"weights_iterator": weights_iterator})
 ```
+
+!!! note
+    `reload_weights` is meant for loading a checkpoint from disk. A trainer that updates an `LLM` in its own process should use the [inproc](engines/inproc.md) weight transfer backend, which reloads directly by default and goes through the same lifecycle as every other backend.
 
 ### Low Level `layerwise` API
 
