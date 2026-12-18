@@ -14,6 +14,7 @@ from vllm.model_executor.models.transformers.fusers import (
     BaseFuser,
     GLUFuser,
     MergedColumnParallelFuser,
+    MHCFuser,
     MLAFuser,
     PackedQKVFuser,
     QKVFuser,
@@ -43,11 +44,12 @@ FUSERS: tuple[type[BaseFuser], ...] = (
     PackedQKVFuser,
     MergedColumnParallelFuser,
     RMSNormFuser,
-    # Put fusers that don't redefine forward after this comment
+    # Put fusers that don't redefine forward from a trace after this comment
     AttentionFuser,
+    MHCFuser,
 )
-"""Every fuser, in priority order: those that redefine the forward first, then those
-that leave it alone. A new fuser is added here."""
+"""Every fuser, in priority order: those that redefine the forward from a trace first,
+then the rest. A new fuser is added here."""
 
 
 @cached(cache={}, key=key)
