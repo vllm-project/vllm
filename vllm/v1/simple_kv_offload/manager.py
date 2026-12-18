@@ -276,6 +276,7 @@ class SimpleCPUOffloadScheduler:
         # Events must be reported by all world_size workers before considered complete.
         self._expected_worker_count = vllm_config.parallel_config.world_size
         self._store_event_pending_counts: dict[int, int] = {}
+        self._store_event_failed: set[int] = set()
 
     @staticmethod
     def _derive_cpu_config(
@@ -1083,15 +1084,37 @@ class SimpleCPUOffloadScheduler:
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, SimpleCPUOffloadWorkerMetadata):
             return
-        for event_idx, count in meta.completed_store_events.items():
-            total = self._store_event_pending_counts.get(event_idx, 0) + count
-            if total >= self._expected_worker_count:
-                self._store_event_pending_counts.pop(event_idx, None)
-                self._process_store_event(event_idx)
-            else:
-                self._store_event_pending_counts[event_idx] = total
+        # A failure is one worker's report, not the event's outcome: peer ranks
+        # may still be copying it. Count it like a completion and remember the
+        # event failed; a failure outranks any completion count, because the
+        # data is not on the host for this event whatever the other ranks say.
+        counts = self._store_event_pending_counts
+        for event_idx, count in meta.failed_store_events.items():
+            if (
+                event_idx not in self._store_event_to_blocks
+                and event_idx not in self._abandoned_store_event_to_blocks
+            ):
+                continue  # already processed
+            counts[event_idx] = counts.get(event_idx, 0) + count
+            self._store_event_failed.add(event_idx)
 
-    def _process_store_event(self, event_idx: int) -> None:
+        for event_idx, count in meta.completed_store_events.items():
+            if (
+                event_idx not in self._store_event_to_blocks
+                and event_idx not in self._abandoned_store_event_to_blocks
+            ):
+                continue  # already processed
+            counts[event_idx] = counts.get(event_idx, 0) + count
+
+        for event_idx, total in list(counts.items()):
+            if total < self._expected_worker_count:
+                continue
+            counts.pop(event_idx)
+            failed = event_idx in self._store_event_failed
+            self._store_event_failed.discard(event_idx)
+            self._process_store_event(event_idx, failed=failed)
+
+    def _process_store_event(self, event_idx: int, failed: bool = False) -> None:
         """Process a fully-completed store event."""
         transfer = self._store_event_to_blocks.pop(event_idx, None)
         if transfer is None:
@@ -1104,16 +1127,27 @@ class SimpleCPUOffloadScheduler:
         if not self._lazy_mode:
             self._in_flight_store_gpu_blocks.difference_update(transfer.gpu_block_ids)
 
-        self._process_store_completion(
-            transfer.gpu_block_ids,
-            transfer.cpu_block_ids,
-            transfer.block_meta,
-        )
-        logger.debug(
-            "Store event %d completed: cached %d blocks to CPU",
-            event_idx,
-            len(transfer.cpu_block_ids),
-        )
+        if failed:
+            # The copy raised: drop the refs, but do not hash the CPU blocks
+            # into the prefix cache -- a later restore would read host memory
+            # that never received the data.
+            logger.warning(
+                "Store event %d failed: %d blocks not cached",
+                event_idx,
+                len(transfer.cpu_block_ids),
+            )
+            self._release_transfer_refs(transfer)
+        else:
+            self._process_store_completion(
+                transfer.gpu_block_ids,
+                transfer.cpu_block_ids,
+                transfer.block_meta,
+            )
+            logger.debug(
+                "Store event %d completed: cached %d blocks to CPU",
+                event_idx,
+                len(transfer.cpu_block_ids),
+            )
 
         # Eager only: update per-req state
         if not self._lazy_mode:
@@ -1538,6 +1572,11 @@ class SimpleCPUOffloadScheduler:
         self._store_event_pending_counts = {
             event_idx: count
             for event_idx, count in self._store_event_pending_counts.items()
+            if event_idx in self._abandoned_store_event_to_blocks
+        }
+        self._store_event_failed = {
+            event_idx
+            for event_idx in self._store_event_failed
             if event_idx in self._abandoned_store_event_to_blocks
         }
         # Seed the fresh counters with outcomes since the last drain so a
