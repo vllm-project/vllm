@@ -893,13 +893,21 @@ _aux_stream: torch.cuda.Stream | None = None
 
 
 def aux_stream() -> torch.cuda.Stream | None:
-    """Ensures aux_stream is initialized only once."""
+    """Ensures aux_stream is initialized only once.
+
+    On NVIDIA GPUs the stream comes from `new_unpooled_stream()`: the
+    `graph_capture()` stream comes from torch's pool, and if it were the aux
+    stream, work forked to the aux stream would run serialized on the capture
+    stream.
+    """
     global _aux_stream
 
     from vllm.platforms import current_platform
 
     if _aux_stream is None and current_platform.is_cuda_alike():
-        _aux_stream = torch.cuda.Stream()
+        _aux_stream = (
+            new_unpooled_stream() if current_platform.is_cuda() else torch.cuda.Stream()
+        )
 
     return _aux_stream
 

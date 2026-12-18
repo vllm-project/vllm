@@ -9,6 +9,7 @@ from vllm.utils.torch_utils import (
     OMP_NUM_THREADS_SET_BY_VLLM,
     LayerName,
     async_tensor_h2d,
+    aux_stream,
     available_cpu_count,
     common_broadcastable_dtype,
     current_stream,
@@ -275,6 +276,18 @@ def test_new_unpooled_stream_falls_back_to_the_pool(monkeypatch) -> None:
     assert not isinstance(stream, torch.cuda.ExternalStream)
     pooled = {torch.cuda.Stream().stream_id for _ in range(64)}
     assert stream.stream_id in pooled
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_aux_stream_is_not_a_pooled_stream(monkeypatch) -> None:
+    """The graph_capture() stream comes from torch's pool: if it were the aux
+    stream, work forked to aux_stream() would run on the capture stream."""
+    monkeypatch.setattr("vllm.utils.torch_utils._aux_stream", None)
+    stream = aux_stream()
+    assert stream is not None
+    assert aux_stream() is stream
+    pooled = {torch.cuda.Stream().stream_id for _ in range(64)}
+    assert stream.stream_id not in pooled
 
 
 def test_set_random_seed_differs_per_data_parallel_index():
