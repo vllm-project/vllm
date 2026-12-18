@@ -22,8 +22,11 @@ MODEL=${MODEL:-meta-llama/Meta-Llama-3.1-8B-Instruct}
 
 # 1. Launch the standalone LMCache server (binds tcp://localhost:5555 by
 #    default). `--l1-size-gb` sets the CPU memory budget for the L1 cache.
+#    `--supported-transfer-mode auto` also enables the engine-driven
+#    transfers that LMCache uses on devices without CUDA IPC, such as XPU.
 echo "Starting LMCache server..."
-lmcache server --host localhost --port 5555 --l1-size-gb 5 &
+lmcache server --host localhost --port 5555 --l1-size-gb 5 --eviction-policy LRU \
+    --supported-transfer-mode auto &
 LMCACHE_SERVER_PID=$!
 trap 'kill $LMCACHE_SERVER_PID 2>/dev/null || true' EXIT
 
