@@ -91,6 +91,26 @@ fn remote_generation_requires_the_worker_context_limit() {
 }
 
 #[test]
+fn remote_generation_rejects_unresolved_context_limit() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "org/model",
+        "--remote-generation-url",
+        "http://worker:50051",
+        "--max-model-len",
+        "auto",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+
+    expect![["remote --max-model-len must be a positive token count, got `auto`"]]
+        .assert_eq(&args.remote_max_model_len().unwrap_err().to_string());
+}
+
+#[test]
 fn bench_serve_args_parse_without_managed_engine_repartition() {
     let cli = Cli::try_parse_from([
         "vllm-rs",
