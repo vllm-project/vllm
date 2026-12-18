@@ -200,6 +200,22 @@ async fn resolved_model_files_read_each_group_from_its_source() {
 }
 
 #[tokio::test]
+async fn slow_bpe_tokenizer_files_get_a_tokenizer_json_hint() {
+    let dir = tempdir().unwrap();
+    for file in ["vocab.json", "merges.txt", "config.json"] {
+        fs::write(dir.path().join(file), "{}").unwrap();
+    }
+
+    let error = ResolvedModelFiles::new(dir.path().to_str().unwrap(), None).await.unwrap_err();
+    let message = thiserror_ext::AsReport::as_report(&error).to_string();
+    assert!(
+        message.contains("Found `vocab.json` and `merges.txt`"),
+        "{message}"
+    );
+    assert!(message.contains("--tokenizer <dir>"), "{message}");
+}
+
+#[tokio::test]
 async fn model_without_tokenizer_resolves_with_tokenizer_and_config_sources() {
     let model = tempdir().unwrap();
     fs::write(model.path().join("model.gguf"), "").unwrap();
@@ -213,6 +229,7 @@ async fn model_without_tokenizer_resolves_with_tokenizer_and_config_sources() {
         message.contains("does not contain a supported tokenizer file"),
         "{message}"
     );
+    assert!(!message.contains("vocab.json"), "{message}");
 
     let files = ResolvedModelFiles::from_sources(&ModelFileSources {
         model: source(model.path(), None),
@@ -295,6 +312,14 @@ async fn offline_resolution_uses_hub_cache_and_reports_cache_misses() {
         let message = thiserror_ext::AsReport::as_report(&error).to_string();
         assert!(message.contains("HF_HUB_OFFLINE is enabled"), "{message}");
         assert!(message.contains("revision 'missing'"), "{message}");
+        assert!(!message.contains("vocab.json"), "{message}");
+
+        let error = ResolvedModelFiles::new("test/slow", Some("release")).await.unwrap_err();
+        let message = thiserror_ext::AsReport::as_report(&error).to_string();
+        assert!(
+            message.contains("Found `vocab.json` and `merges.txt`"),
+            "{message}"
+        );
 
         // A weights-only snapshot serves the model once tokenizer and config come from elsewhere.
         let sources = ModelFileSources {
@@ -330,6 +355,8 @@ async fn offline_resolution_uses_hub_cache_and_reports_cache_misses() {
         ("models--test--model", "tokenizer.json"),
         ("models--test--weights", "model.gguf"),
         ("models--test--config", "config.json"),
+        ("models--test--slow", "vocab.json"),
+        ("models--test--slow", "merges.txt"),
     ] {
         let repo = cache.join(repo);
         fs::create_dir_all(repo.join("refs")).unwrap();
@@ -646,6 +673,33 @@ async fn partial_hub_cache_fetches_missing_files_at_the_cached_commit() {
     // The second load is answered by the cache alone.
     assert_eq!(resolve(), resolved);
     assert_eq!(hub.take_requests(), BTreeMap::new());
+}
+
+#[tokio::test]
+async fn hub_repo_with_only_slow_bpe_files_gets_a_tokenizer_json_hint() {
+    if hub_child().await {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let hub = MockHub::serve(&["config.json", "merges.txt", "vocab.json"], &[]);
+    let resolved = run_child(
+        "hub_repo_with_only_slow_bpe_files_gets_a_tokenizer_json_hint",
+        dir.path(),
+        &hub.endpoint,
+        &[],
+    );
+    assert!(
+        resolved.contains("Found `vocab.json` and `merges.txt`"),
+        "{resolved}"
+    );
+    // The hint comes from the listing; the slow tokenizer files are never downloaded.
+    let requests = hub.take_requests();
+    assert!(
+        !requests
+            .keys()
+            .any(|path| path.ends_with("/vocab.json") || path.ends_with("/merges.txt")),
+        "{requests:?}"
+    );
 }
 
 #[tokio::test]
