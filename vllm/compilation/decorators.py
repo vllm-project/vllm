@@ -50,7 +50,9 @@ IGNORE_COMPILE_KEY = "_ignore_compile_vllm"
 _T = TypeVar("_T", bound=nn.Module)
 
 
-def should_torch_compile_mm_encoder(vllm_config: VllmConfig) -> bool:
+def should_torch_compile_mm_encoder(  # unref: ignore[unused-function]
+    vllm_config: VllmConfig,
+) -> bool:
     """Deprecated: multimodal encoder `torch.compile` support has been
     deprecated and will be removed in v0.37.0. Always returns `False`."""
     logger.warning_once(
