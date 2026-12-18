@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 import torch._dynamo.config as dynamo_config
 
+import vllm.envs as envs
 from tests.utils import (
     large_gpu_mark,
     single_gpu_only,
@@ -15,6 +16,7 @@ from vllm import SamplingParams
 from vllm.logprobs import Logprob
 from vllm.platforms import current_platform
 from vllm.sampling_params import StructuredOutputsParams
+from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.metrics.reader import Counter, Metric, Vector
 
 from ....conftest import VllmRunner
@@ -548,22 +550,27 @@ def _get_count(before: list[Metric], after: list[Metric], name: str) -> int:
 
 
 @single_gpu_only
-def test_remaining_prefill_preserves_greedy_outputs(
+def test_remaining_prefill_orders_requests_and_preserves_greedy_outputs(
     vllm_runner: type[VllmRunner], monkeypatch: pytest.MonkeyPatch
 ):
-    """Check real-model output preservation and prefix-cache reuse.
+    """Check admission-sensitive completion order and output preservation.
 
-    Batch-invariant kernels isolate equality from batch-shape numerical
-    differences. Scheduler unit tests assert admission order; this test
-    does not measure ordering or short-request TTFT improvements.
+    Queue both requests before stepping the in-process engine. With one
+    active request, completion order reflects admission order. Batch-invariant
+    kernels separately isolate output equality from numerical differences.
     """
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
     warm = "The quick brown fox jumps over the lazy dog. " * 12
     prompts = ["Explain the solar system. " * 40, "What is 2 + 2?", warm]
     results = []
-    for scheduler_cls in (
-        "vllm.v1.core.sched.async_scheduler.AsyncScheduler",
-        "vllm.v1.core.sched.remaining_prefill.RemainingPrefillAsyncScheduler",
+    for scheduler_cls, expected_order in (
+        ("vllm.v1.core.sched.async_scheduler.AsyncScheduler", ["long", "short"]),
+        (
+            "vllm.v1.core.sched.remaining_prefill.RemainingPrefillAsyncScheduler",
+            ["short", "long"],
+        ),
     ):
         with vllm_runner(
             MODEL,
@@ -571,13 +578,24 @@ def test_remaining_prefill_preserves_greedy_outputs(
             async_scheduling=True,
             enable_prefix_caching=True,
             enable_chunked_prefill=True,
-            max_num_seqs=2,
+            max_num_seqs=1,
             max_num_batched_tokens=64,
             max_model_len=512,
             dtype="float32",
             enforce_eager=True,
             attention_config={"backend": "FLEX_ATTENTION"},
         ) as model:
+            engine = model.llm.llm_engine
+            assert isinstance(engine.engine_core, InprocClient)
+            params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+            engine.add_request("long", {"prompt_token_ids": [42] * 128}, params)
+            engine.add_request("short", {"prompt_token_ids": [43] * 16}, params)
+            assert engine.get_num_unfinished_requests() == 2
+            completed = []
+            while engine.has_unfinished_requests():
+                completed.extend(o.request_id for o in engine.step() if o.finished)
+            assert completed == expected_order
+
             model.generate_greedy([warm], max_tokens=1)
             outputs = model.llm.generate(
                 prompts, SamplingParams(temperature=0, max_tokens=8)
