@@ -58,13 +58,14 @@ def _is_aligned(tensor: torch.Tensor) -> bool:
 
 
 def _same_cuda_device(*tensors: torch.Tensor | None) -> int | None:
-    if any(t is None or not t.is_cuda for t in tensors):
-        return None
-    first = tensors[0]
-    assert first is not None
-    device = first.get_device()
-    if any(t.get_device() != device for t in tensors):
-        return None
+    device = None
+    for tensor in tensors:
+        if tensor is None or not tensor.is_cuda:
+            return None
+        if device is None:
+            device = tensor.get_device()
+        elif tensor.get_device() != device:
+            return None
     return device
 
 

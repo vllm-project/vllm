@@ -325,7 +325,7 @@ __device__ __forceinline__ void gdn_chunk_fwd_o_wmma_body(
   __syncthreads();
 
   // Stage this chunk's h [V=128, K=128].
-  const T* h_base = h + (size_t)(i_tg * H + i_h) * (kGdnV * kGdnK);
+  const T* h_base = h + ((size_t)i_tg * H + i_h) * (kGdnV * kGdnK);
   for (int idx = tid; idx < 2048; idx += kGdnThreads) {
     reinterpret_cast<uint4*>(sH)[idx] =
         reinterpret_cast<const uint4*>(h_base)[idx];
@@ -1182,7 +1182,7 @@ __global__ void __launch_bounds__(kGdnThreads) gdn_chunk_fwd_o_bfloat16_kernel(
   }
   __syncthreads();
 
-  const __nv_bfloat16* h_base = h + (size_t)(i_tg * H + i_h) * (kGdnV * kGdnK);
+  const __nv_bfloat16* h_base = h + ((size_t)i_tg * H + i_h) * (kGdnV * kGdnK);
   const int vd_local = tid & 63;
   const int i_start = tid >> 6;
   constexpr int kRowsPerThread = kGdnBT / 4;
