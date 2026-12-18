@@ -33,8 +33,13 @@ steps:
   - docker/Dockerfile.rocm_base
   - vllm/models/deepseek_v41/amd/
   - vllm/models/deepseek_v41/nvidia/model_state.py
+  - vllm/v1/attention/ops/metadata.py
+  - vllm/v1/worker/gpu/input_batch.py
+  - vllm/v1/worker/gpu/spec_decode/dflash/
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
+  - tests/models/test_dsv41_mono_head_merged.py
+  - tests/models/test_dsv41_mono_step_glue.py
   - tests/models/common/specialized_decode/reference.py
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py
@@ -43,6 +48,12 @@ steps:
   commands:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
+  # TP4 merged LM-head tail against the stock tail; the step-glue launches
+  # against the per-group launches (1 GPU).
+  - >-
+    pytest -v -s
+    tests/models/test_dsv41_mono_head_merged.py
+    tests/models/test_dsv41_mono_step_glue.py
   # The gfx950 arm of the device helpers. The gfx942 arm is on the MI300 step.
   - pytest -v -s tests/models/deepseek_v41/amd/mono/test_primitives.py
 
@@ -146,6 +157,7 @@ steps:
   - tests/kernels/models/amd/test_dsv41_largestep_moe.py
   - tests/kernels/models/amd/dsv41_largestep_reference.py
   - tests/models/common/specialized_decode/bounds.py
+  - tests/models/common/test_specialized_decode_layers.py
   commands:
   - >-
     pytest -v -s
@@ -158,6 +170,10 @@ steps:
     tests/kernels/models/amd/test_dsv41_mono_gfx942.py
     tests/models/deepseek_v41/amd/mono/test_primitives.py
     tests/kernels/models/amd/test_dsv41_largestep_moe.py
+  # The float64 layer definitions the numerics contract measures against.
+  # CPU-only and plain torch, so it rides the cheapest step that already
+  # watches `specialized_decode/` rather than asking for a GPU of its own.
+  - pytest -v -s tests/models/common/test_specialized_decode_layers.py
 
 # The Triton ops of the step above that also run on gfx950: swa_decode_meta
 # builds every DSv41 decode's SWA metadata there, and fused_markov has its own
@@ -244,6 +260,55 @@ steps:
   commands:
   - pytest -v -s tests/models/test_dsv4_mono_numerics.py
   - pytest -v -s tests/models/test_dsv4_mono_layers.py
+
+- label: ':amd: (MI355) Ergo MonoKernel'
+  key: ergo-monokernel-amd
+  automatic_shard: true
+  dind: false
+  device: mi355_8
+  num_devices: 8
+  timeout_in_minutes: 60
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - docker/Dockerfile.rocm_base
+  - vllm/models/ergo/amd/
+  - vllm/models/ergo/configs.py
+  - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
+  - vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+  - vllm/model_executor/layers/fused_moe/post_expert_norm.py
+  - vllm/model_executor/layers/attention/attention.py
+  - vllm/config/kernel.py
+  - vllm/config/quantization.py
+  - vllm/config/compilation.py
+  - vllm/v1/worker/gpu/cudagraph_utils.py
+  - vllm/v1/worker/gpu/model_states/
+  - vllm/v1/attention/backends/rocm_aiter_fa.py
+  - vllm/model_executor/model_loader/reload/
+  - tests/models/common/specialized_decode/reference.py
+  - tests/models/ergo/amd/mono_reference.py
+  - tests/models/ergo/amd/test_mono_host.py
+  - tests/models/ergo/amd/test_mono_launch.py
+  - tests/models/ergo/amd/test_mono_numerics.py
+  - tests/models/ergo/amd/test_mono_layers.py
+  - tests/models/ergo/amd/test_mono_model.py
+  commands:
+  # the host checks that need AITER or FlyDSL (not in the CPU image, where
+  # the ":cpu: Ergo ROCm MonoKernel (host)" step skips them): the expert
+  # layout against AITER's shuffle, and the compile-only builds
+  - >-
+    pytest -v -s tests/models/ergo/amd/test_mono_host.py
+    -k "aiters_shuffle or scratch_and_peer or unbuildable or launch_compiles"
+  # one layer launch against a float64 reference of the layer
+  - pytest -v -s tests/models/ergo/amd/test_mono_launch.py
+  # one launch, stage by stage, against vLLM's own ops; graph replay
+  - pytest -v -s tests/models/ergo/amd/test_mono_numerics.py
+  # a whole step of ErgoModel.forward with the launch against the stock layers
+  - pytest -v -s tests/models/ergo/amd/test_mono_layers.py
+  # the engine: greedy decodes with --monokernel on and off
+  - pytest -v -s tests/models/ergo/amd/test_mono_model.py
 
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
   key: minimax-m3-monokernel-mi355

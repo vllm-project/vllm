@@ -152,6 +152,21 @@ def test_group_capability_keeps_runtime_causality_per_step():
     assert not metadata.causal
 
 
+@pytest.mark.parametrize("pcp_partitioned", [False, True])
+def test_builder_forwards_pcp_layout_of_each_step(pcp_partitioned):
+    """The MLA cache writer gathers PCP inputs from this flag, so the builder
+    must forward each step's layout unchanged."""
+    common_metadata = _metadata([0, 1, 2], causal=True)
+    common_metadata.is_prefilling = torch.zeros(
+        common_metadata.num_reqs, dtype=torch.bool
+    )
+    common_metadata.pcp_partitioned = pcp_partitioned
+
+    metadata = _builder().build(0, common_metadata)
+
+    assert metadata.pcp_partitioned is pcp_partitioned
+
+
 def test_noncausal_support_is_explicit_and_uniform():
     with pytest.raises(ValueError, match="explicitly supported"):
         _builder(marked=False).build(0, _metadata([0, 8, 16]))
