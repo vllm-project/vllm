@@ -26,6 +26,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
     prepare_input_buffers,
@@ -313,6 +314,35 @@ def test_load_model_disables_mm_support_for_text_only_drafter(monkeypatch):
             "drafter; using text-only draft inputs instead."
         )
     ]
+
+
+def test_load_model_skips_text_only_warning_for_dflash_drafter(monkeypatch):
+    """A DFlash drafter never embeds the prompt: its context is the target's
+    hidden states and embed_input_ids only sees the bonus and mask query
+    tokens, so the text-only-fallback warning would be false."""
+    speculator = object.__new__(DFlashSpeculator)
+    speculator.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(supports_multimodal_inputs=True)
+    )
+    speculator.dcp_size = 1
+    speculator.use_acceptance_estimator = False
+    speculator.use_draft_logits = False
+    draft_model = _TextOnlyDraftModel()
+    warning_messages = []
+    _mock_base_model_load(monkeypatch)
+    monkeypatch.setattr(
+        DFlashSpeculator, "load_draft_model", lambda self, *args: draft_model
+    )
+    monkeypatch.setattr(
+        base_spec_module.logger,
+        "warning_once",
+        lambda message, *args: warning_messages.append(message % args),
+    )
+
+    speculator.load_model(torch.nn.Module())
+
+    assert not speculator.supports_mm_inputs
+    assert warning_messages == []
 
 
 def test_multi_module_mm_support_configured_after_model_load(monkeypatch):
