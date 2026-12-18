@@ -8614,6 +8614,63 @@ def test_mamba_identical_requests_share_retained_checkpoint(detached):
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
+@pytest.mark.parametrize("already_retained", [False, True])
+def test_mamba_checkpoint_sharing_preserves_free_blocks(already_retained):
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+    # Three blocks including the null block leaves two usable blocks.
+    manager = _make_checkpoint_manager(detached=False, num_blocks=3)
+    group_id = _RECURRENT_GROUPS[0]
+    mamba = manager.coordinator.single_type_managers[group_id]
+    assert isinstance(mamba, MambaManager)
+
+    pool = manager.block_pool
+    request = make_request("request", list(range(_CKPT_BLOCK + 1)), _CKPT_BLOCK, sha256)
+    cached, own = pool.get_new_blocks(2)
+    mamba.req_to_blocks[request.request_id] = [own]
+
+    # Register the other copy first so lookup returns it for this hash.
+    for block in (cached, own):
+        pool.cache_full_blocks(
+            request=request,
+            blocks=[block],
+            num_cached_blocks=0,
+            num_full_blocks=1,
+            block_size=_CKPT_BLOCK,
+            kv_cache_group_id=group_id,
+        )
+
+    if already_retained:
+        # The duplicate is still unmaterialized, so the first pin is on own.
+        assert mamba._retain_checkpoint(
+            request.request_id, own, request.num_prompt_tokens
+        )
+        assert mamba._retained_checkpoints[request.request_id][1] is own
+
+    pool.free_blocks([cached])
+    pool.new_step_starts()
+    assert pool.get_num_free_blocks() == 1
+
+    if already_retained:
+        mamba._share_retained_checkpoint(request.request_id)
+    else:
+        assert mamba._retain_checkpoint(
+            request.request_id, own, request.num_prompt_tokens
+        )
+
+    assert mamba._retained_checkpoints[request.request_id][1] is own
+    assert own.ref_cnt == 2  # Block table plus retained reference.
+    assert cached.ref_cnt == 0
+    assert pool.get_num_free_blocks() == 1
+
+    # A subsequent allocation can still reclaim the only free block.
+    reclaimed = pool.get_new_blocks(1)
+    assert reclaimed == [cached]
+    pool.free_blocks(reclaimed)
+    mamba.free(request.request_id)
+    _assert_ref_cnts_balanced(manager)
+
+
 def test_mamba_decode_checkpoint_outlives_retained_prompt_checkpoint():
     """After decode has retired (nulled) the leading table slots, the latest
     state is still evicted after the earlier retained prompt checkpoint."""

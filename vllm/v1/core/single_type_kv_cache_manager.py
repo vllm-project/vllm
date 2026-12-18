@@ -2908,6 +2908,10 @@ class MambaManager(SingleTypeKVCacheManager):
         if (
             shared is None
             or shared is block
+            # Sharing may only pick a copy already outside the free queue:
+            # touching a free one would take it from the pool after the
+            # scheduler checked capacity, keeping both copies occupied.
+            or shared.ref_cnt == 0
             or shared.block_hash_num_tokens != num_tokens
             # A state inside a block may be a running table block's partial
             # tail, which its next step overwrites after a CoW moves the hash
