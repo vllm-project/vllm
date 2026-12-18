@@ -594,6 +594,10 @@ async fn systemone_reads_questions_by_id() {
           },
           "usage": {
             "input_tokens": 540,
+            "input_tokens_details": {
+              "cached_tokens": 0,
+              "cache_write_tokens": 0
+            },
             "output_tokens": 3
           },
           "diagnostics": {

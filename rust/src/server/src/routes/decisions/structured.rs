@@ -17,6 +17,7 @@ use serde_json_fmt::JsonFormat;
 
 use super::next_token::{MAX_QUESTIONS, QuestionRead};
 use super::questions::{Question, QuestionOption, QuestionType, argmax};
+use super::types::InputTokensDetails;
 use crate::error::{ApiError, bail_invalid_request, invalid_request};
 
 /// `POST /v1/systemone` request body.
@@ -124,6 +125,7 @@ pub struct StructuredDecisionResponse {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DecisionUsage {
     pub input_tokens: usize,
+    pub input_tokens_details: InputTokensDetails,
     pub output_tokens: usize,
 }
 
