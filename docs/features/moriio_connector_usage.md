@@ -132,6 +132,7 @@ WRITE mode is used by default. READ mode can be configured by setting `--kv-tran
 - `notify_port`: TCP port used for control and synchronization messages between prefiller and decoder. Used differently in the two modes:
     - WRITE mode: **Block allocation:** the decoder notifies the prefiller about its block ids, so the prefiller can push its computed KV blocks into the correct place on the decoder instance. **Completion:** once all blocks have been transferred, the prefiller notifies the decoder that it's safe to use its blocks.
     - READ mode: **Completion:** once the decoder has read all blocks from the prefiller, it notifies the prefiller so it can free its KV cache blocks.
+- `dp_size_local`: number of DP ranks per pod when each DP rank runs as its own engine, as with `--data-parallel-multi-port-external-lb` (which sets `data_parallel_size_local=1`). Each rank then uses the same ports as the matching rank of a `--data-parallel-size-local` instance. As in that mode, each pod's first rank must be a multiple of `dp_size_local`.
 
 !!! note
     `notify_port` and `handshake_port` are *base* ports: each (PP rank, DP rank, TP rank) worker within an instance uses `base + offset` where the offset is based on the ranks. Make sure the ranges starting at both ports are free on the host.
