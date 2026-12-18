@@ -87,7 +87,7 @@ def extend_full_context_hit(
     return hit
 
 
-def find_longest_cache_hit(
+def lookup_cached_blocks(
     full: list[PrefixLookupGroup],
     limited: list[PrefixLookupGroup],
     block_hashes: Sequence[BlockHash],
@@ -98,7 +98,7 @@ def find_longest_cache_hit(
     *,
     local: bool = False,
 ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-    """Find the longest prefix by block hash for external KV stores.
+    """Look up the longest common prefix by block hash for external KV stores.
 
     The GPU cache uses CheckpointCache for prefix lookup when enabled and
     falls back to this function for configurations without checkpoint indexing.
@@ -130,11 +130,15 @@ def find_longest_cache_hit(
     if len(pools) == 1 and full:
         return tuple(blocks_by_group), hit, 0
 
-    if limited and hit:
-        pool = pools[limited[0].group_ids[0]]
-        hit, first_hit = match_limited_context(
-            limited,
-            pool,
+    # A shorter hit may need older window blocks. Recheck earlier groups
+    # whenever a later group moves the boundary back.
+    group_idx = 0
+    while group_idx < len(limited):
+        group = limited[group_idx]
+        previous = hit
+        hit = extend_group_hit(
+            group,
+            pools[group.group_ids[0]],
             block_hashes,
             0,
             hit,
@@ -142,7 +146,11 @@ def find_longest_cache_hit(
             num_request_tokens,
             blocks_by_group,
         )
-        shared = max(shared, first_hit)
+        shared = max(shared, hit)
+        if group_idx > 0 and hit < previous:
+            group_idx = 0
+        else:
+            group_idx += 1
 
     # Truncate all full-context groups to the common prefix, keeping the
     # last physical block for a partial hit. HiSparse keeps its longer host
@@ -171,107 +179,81 @@ def find_longest_cache_hit(
     return tuple(blocks_by_group), hit, extra
 
 
-def match_limited_context(
-    groups: Sequence[PrefixLookupGroup],
-    block_pool: BlockPool,
+def extend_group_hit(
+    group: PrefixLookupGroup,
+    pool: BlockPool,
     block_hashes: Sequence[BlockHash],
     start: int,
     end: int,
     alignment: int,
     num_request_tokens: int,
     blocks_by_group: list[list[KVCacheBlock]],
-) -> tuple[int, int]:
-    """Find the latest common prefix and the first group's independent hit.
-
-    Start at `end` and reuse the known prefix through `start`. Whenever a
-    group shortens the hit, recheck the earlier groups at the new boundary.
-    A window that was complete at the longer hit may now need older blocks.
-
-    Keep block indices aligned with the request in `blocks_by_group`. For
-    example, a hit at token 16 with 4-token blocks and an 8-token window
-    needs only the last two blocks, so the first two entries are null blocks.
-    """
-    hash_block_size = block_pool.hash_block_size
-    hit_length = end
-    if len(groups) == 1:
-        config, block_size, group_ids = groups[0]
-        if not config.manager_cls.supports_fine_grained_hash_lookup:
-            alignment = max(alignment, block_size)
-            hit_length = round_down(end, alignment)
-
-        # A single state needs one hash probe per boundary, even on a long miss.
-        get_context = config.manager_cls.get_num_required_context_tokens
-        while (
-            hit_length > start
-            and get_context(config.params, hit_length, num_request_tokens) == 1
-        ):
-            key = block_hashes[hit_length // hash_block_size - 1]
-            blocks = block_pool.get_cached_block(key, group_ids)
-            if blocks:
-                index = (hit_length - 1) // block_size
-                for gid, block in zip(group_ids, blocks):
-                    blocks_by_group[gid] = [block_pool.null_block] * index
-                    blocks_by_group[gid].append(block)
-                return hit_length, hit_length
-            hit_length -= alignment
-
-    if hit_length <= start:
-        return start, 0
-    checked_from = [cdiv(hit_length, g.block_size) for g in groups]
-    first_hit_length = 0
-    group_idx = 0
-    while hit_length > start and group_idx < len(groups):
-        group = groups[group_idx]
-        _, block_size, group_ids = group
-        start_block, num_blocks = group.get_required_context_block_range(
-            hit_length, num_request_tokens
+) -> int:
+    """Extend one group's hit beyond the blocks supplied by a checkpoint."""
+    config, size, group_ids = group
+    if issubclass(config.manager_cls, FullAttentionManager):
+        return extend_full_context_hit(
+            group, pool, block_hashes, start, end, alignment, blocks_by_group
         )
-        start_block = max(start_block, start // block_size)
-        # Skip blocks already checked in an overlapping window.
-        # Partial checkpoints at the same block index have different hashes.
-        end_block = (
-            num_blocks
-            if alignment < block_size
-            else min(num_blocks, checked_from[group_idx])
+
+    hash_size = pool.hash_block_size
+    if not config.manager_cls.supports_fine_grained_hash_lookup:
+        alignment = max(alignment, size)
+    hit = round_down(end, alignment)
+
+    # A single state needs one hash probe per boundary, even on a long miss.
+    while hit > start:
+        context = config.manager_cls.get_num_required_context_tokens(
+            config.params, hit, num_request_tokens
         )
-        # Probe the oldest required block first. A miss rules out every
-        # shorter prefix that still includes that block in its window.
-        checked_from[group_idx] = start_block
-        for block_idx in range(start_block, end_block):
-            block_end = min(hit_length, (block_idx + 1) * block_size)
-            block_hash = block_hashes[block_end // hash_block_size - 1]
-            blocks = block_pool.get_cached_block(block_hash, group_ids)
+        if context != 1:
+            break
+        blocks = pool.get_cached_block(block_hashes[hit // hash_size - 1], group_ids)
+        if blocks:
+            index = (hit - 1) // size
+            for gid, block in zip(group_ids, blocks):
+                blocks_by_group[gid] = [pool.null_block] * index
+                blocks_by_group[gid].append(block)
+            return hit
+        hit -= alignment
+
+    # Check the oldest required block first. A miss rules out every
+    # shorter prefix whose window includes that block.
+    checked_from = cdiv(hit, size)
+    while hit > start:
+        first, count = group.get_required_context_block_range(hit, num_request_tokens)
+        # Skip the overlap unless partial blocks can have different hashes.
+        end_block = count if alignment < size else min(count, checked_from)
+        checked_from = first
+        for i in range(max(first, start // size), end_block):
+            block_end = min(hit, (i + 1) * size)
+            blocks = pool.get_cached_block(
+                block_hashes[block_end // hash_size - 1], group_ids
+            )
             if blocks is None:
-                hit_length = (
-                    hit_length - alignment
-                    if alignment < block_size
-                    else round_down(block_idx * block_size, alignment)
+                hit = (
+                    hit - alignment
+                    if alignment < size
+                    else round_down(i * size, alignment)
                 )
-                group_idx = 0
                 break
             for gid, block in zip(group_ids, blocks):
                 group_blocks = blocks_by_group[gid]
-                if block_idx >= len(group_blocks):
-                    missing = num_blocks - len(group_blocks)
-                    group_blocks.extend([block_pool.null_block] * missing)
-                group_blocks[block_idx] = block
+                if i >= len(group_blocks):
+                    group_blocks.extend([pool.null_block] * (count - len(group_blocks)))
+                group_blocks[i] = block
         else:
-            if group_idx == 0 and not first_hit_length:
-                first_hit_length = hit_length
-            group_idx += 1
+            break
 
-    # Discard the unmatched suffix and pad any context the window skipped.
-    hit_length = max(start, hit_length)
-    for group in groups:
-        count = cdiv(hit_length, group.block_size)
-        for gid in group.group_ids:
-            blocks = blocks_by_group[gid]
-            del blocks[count:]
-            if not blocks:
-                blocks_by_group[gid] = [block_pool.null_block] * count
-            elif start and hit_length > start:
-                first, _ = group.get_required_context_block_range(
-                    hit_length, num_request_tokens
-                )
-                blocks[:first] = [block_pool.null_block] * first
-    return hit_length, first_hit_length
+    # Keep block indices aligned with the request. For example, a 16-token
+    # hit with 4-token blocks and an 8-token window starts with two nulls.
+    hit = max(start, hit)
+    count = cdiv(hit, size)
+    for gid in group_ids:
+        blocks = blocks_by_group[gid]
+        del blocks[count:]
+        if not blocks:
+            blocks_by_group[gid] = [pool.null_block] * count
+        elif start and hit > start:
+            blocks[:checked_from] = [pool.null_block] * checked_from
+    return hit

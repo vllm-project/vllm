@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import random
+from itertools import product
 
 import pytest
 import torch
@@ -17,7 +17,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     make_block_hash_with_group_id,
 )
-from vllm.v1.core.prefix_cache_lookup import find_longest_cache_hit
+from vllm.v1.core.prefix_cache_lookup import lookup_cached_blocks
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
@@ -471,7 +471,7 @@ def test_sparse_swa_capped_admission_defers_same_step_hit():
         producer, 100, retention_interval=0, replay_boundaries=(99, 100)
     )
 
-    (hit_blocks,), hit_tokens, _ = find_longest_cache_hit(
+    (hit_blocks,), hit_tokens, _ = lookup_cached_blocks(
         [],
         [PrefixLookupGroup(manager.manager_config, 4, [0])],
         producer.block_hashes,
@@ -566,7 +566,7 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
 
     # The first draft of a 41-token request reads tokens 34..40, so the hit
     # needs drafter blocks from block 8 on, not the 10-token tail's block 7.
-    (blocks,), hit_length, _ = find_longest_cache_hit(
+    (blocks,), hit_length, _ = lookup_cached_blocks(
         [],
         [PrefixLookupGroup(new_dflash_window_layer().manager_config, block_size, [0])],
         block_hashes,
@@ -613,7 +613,7 @@ def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
         for i, block_hash in enumerate(request.block_hashes)
         if block_pool.get_cached_block(block_hash, [0])
     ] == cached
-    _, hit_length, _ = find_longest_cache_hit(
+    _, hit_length, _ = lookup_cached_blocks(
         [],
         [PrefixLookupGroup(layer.manager_config, 4, [0])],
         request.block_hashes,
@@ -837,116 +837,77 @@ def test_chunked_local_attention_records_new_blocks_for_zeroing():
     assert manager.take_new_block_ids() == []
 
 
-def test_chunked_local_attention_possible_cached_prefix():
-    block_size = 2
-    group = PrefixLookupGroup(
-        ChunkedLocalAttentionManager.config(attention_chunk_size=4), block_size, [0]
+def _lookup_limited_context(groups, cached, tail_tokens=0):
+    """Look up a prefix with the given blocks available in each group."""
+    size = groups[0].block_size
+    pool = BlockPool(num_gpu_blocks=100, enable_caching=True, hash_block_size=size)
+    hashes = [BlockHash(str(i).encode()) for i in range(len(cached[0]))]
+    for gid, mask in enumerate(cached):
+        for i, (key, present) in enumerate(zip(hashes, mask, strict=True)):
+            if present:
+                pool.cached_block_hash_to_block.insert(
+                    make_block_hash_with_group_id(key, gid),
+                    pool.blocks[1 + gid * len(hashes) + i],
+                )
+    length = len(hashes) * size + tail_tokens
+    return lookup_cached_blocks(
+        [], groups, hashes, length, size, length, [pool] * len(groups)
     )
-    block_pool = BlockPool(
-        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+
+
+def test_shorter_hit_rechecks_window():
+    # The window covers blocks 1 and 2. Mamba can resume only after block 1,
+    # which shifts the window back to include the missing block 0.
+    groups = [
+        PrefixLookupGroup(SlidingWindowManager.config(sliding_window=4), 2, [0]),
+        PrefixLookupGroup(MambaManager.config(), 2, [1]),
+    ]
+    blocks, hit, shared = _lookup_limited_context(
+        groups, [[False, True, True], [False, True, False]]
+    )
+    assert (hit, shared) == (0, 6)
+    assert blocks == ([], [])
+
+
+def test_chunked_local_attention_possible_cached_prefix():
+    group = PrefixLookupGroup(
+        ChunkedLocalAttentionManager.config(attention_chunk_size=4), 2, [0]
     )
 
     def run_one_case(block_is_cached, tail_token, expect_length):
-        block_hash_list = [
-            BlockHash(str(i).encode()) for i in range(len(block_is_cached))
-        ]
-
-        block_pool.cached_block_hash_to_block._cache.clear()
-
-        # Mock the block pool with the cached blocks
-        for i, (block_hash, is_cached) in enumerate(
-            zip(block_hash_list, block_is_cached)
-        ):
-            if is_cached:
-                block_pool.cached_block_hash_to_block.insert(
-                    make_block_hash_with_group_id(block_hash, 0),
-                    block_pool.blocks[i + 10],
-                )
-
-        (computed_blocks,), _, _ = find_longest_cache_hit(
-            [],
-            [group],
-            block_hash_list,
-            max_length=len(block_hash_list) * block_size + tail_token,
-            alignment=block_size,
-            num_request_tokens=len(block_hash_list) * block_size + tail_token,
-            pools=[block_pool],
+        (computed_blocks,), _, _ = _lookup_limited_context(
+            [group], [block_is_cached], tail_token
         )
         assert len(computed_blocks) == expect_length
 
         assert all(
-            block == block_pool.null_block
-            for block in computed_blocks[: (expect_length - 1) // 2]
+            block.is_null for block in computed_blocks[: (expect_length - 1) // 2]
         )
 
-    run_one_case([True], 0, 1)
-    run_one_case([True], 1, 1)
-    run_one_case([True, False], 0, 2)
-    run_one_case([True, False], 1, 2)
-    run_one_case([True, True], 0, 2)
-    run_one_case([True, True], 1, 2)
-    run_one_case([True, True, False], 0, 2)
-    run_one_case([True, True, False], 1, 2)
-    run_one_case([True, True, True], 0, 3)
-    run_one_case([True, True, True], 1, 3)
-    run_one_case([True, True, True, False], 0, 4)
-    run_one_case([True, True, True, False], 1, 4)
-    run_one_case([random.choice([True, False])] * 8 + [True], 1, 9)
-    run_one_case([random.choice([True, False])] * 8 + [False], 1, 8)
-    run_one_case([random.choice([True, False])] * 8 + [True, True], 1, 10)
-    run_one_case([random.choice([True, False])] * 8 + [True, False], 0, 10)
-    run_one_case([random.choice([True, False])] * 8 + [True, False], 1, 10)
-    run_one_case([random.choice([True, False])] * 8 + [False, True], 0, 10)
-    run_one_case([random.choice([True, False])] * 8 + [False, True], 1, 10)
-    run_one_case([random.choice([True, False])] * 8 + [False, False], 0, 10)
-    run_one_case([random.choice([True, False])] * 8 + [False, False], 1, 10)
+    for tail in (0, 1):
+        run_one_case([True], tail, 1)
+        run_one_case([True, False], tail, 2)
+        run_one_case([True, True], tail, 2)
+        run_one_case([True, True, False], tail, 2)
+        run_one_case([True, True, True], tail, 3)
+        run_one_case([True, True, True, False], tail, 4)
+        for prefix in ([False] * 8, [True] * 8):
+            run_one_case(prefix + [True], tail, 9)
+            run_one_case(prefix + [False], tail, 8)
+            for suffix in product([False, True], repeat=2):
+                run_one_case(prefix + list(suffix), tail, 10)
 
 
 def test_sliding_window_possible_cached_prefix():
-    block_size = 2
-    group = PrefixLookupGroup(
-        SlidingWindowManager.config(sliding_window=4), block_size, [0]
-    )
-    block_pool = BlockPool(
-        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
-    )
+    group = PrefixLookupGroup(SlidingWindowManager.config(sliding_window=4), 2, [0])
 
     def run_one_case(block_is_cached, expect_length):
-        block_hash_list = [
-            BlockHash(str(i).encode()) for i in range(len(block_is_cached))
-        ]
-
-        block_pool.cached_block_hash_to_block._cache.clear()
-
-        # Mock the block pool with the cached blocks
-        for i, (block_hash, is_cached) in enumerate(
-            zip(block_hash_list, block_is_cached)
-        ):
-            if is_cached:
-                block_pool.cached_block_hash_to_block.insert(
-                    make_block_hash_with_group_id(block_hash, 0),
-                    block_pool.blocks[i + 10],
-                )
-
-        (computed_blocks,), _, _ = find_longest_cache_hit(
-            [],
-            [group],
-            block_hash_list,
-            max_length=len(block_hash_list) * block_size,
-            alignment=block_size,
-            num_request_tokens=len(block_hash_list) * block_size,
-            pools=[block_pool],
-        )
+        (computed_blocks,), _, _ = _lookup_limited_context([group], [block_is_cached])
         assert len(computed_blocks) == expect_length
 
-        assert all(
-            block == block_pool.null_block
-            for block in computed_blocks[: expect_length - 2]
-        )
-        for i in range(2):
-            if i < expect_length:
-                block_index = expect_length - i - 1
-                assert computed_blocks[block_index].block_id == block_index + 10
+        assert all(block.is_null for block in computed_blocks[: expect_length - 2])
+        for i in range(max(0, expect_length - 2), expect_length):
+            assert computed_blocks[i].block_id == i + 1
 
     run_one_case([False] * 10, 0)
     run_one_case([True], 1)
@@ -989,7 +950,7 @@ def test_sliding_window_cache_hit_with_finer_hash_alignment():
             make_block_hash_with_group_id(block_hash, 0), block
         )
 
-    computed_blocks, hit_length, _ = find_longest_cache_hit(
+    computed_blocks, hit_length, _ = lookup_cached_blocks(
         [],
         [group],
         block_hashes,

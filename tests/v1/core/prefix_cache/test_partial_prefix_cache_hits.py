@@ -24,7 +24,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     resolve_cache_hit_alignment_tokens,
 )
-from vllm.v1.core.prefix_cache_lookup import find_longest_cache_hit
+from vllm.v1.core.prefix_cache_lookup import lookup_cached_blocks
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -1969,7 +1969,7 @@ def test_full_attention_keeps_proven_partial_hash_boundary():
     req = make_request("0", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
 
     def find():
-        return find_longest_cache_hit(
+        return lookup_cached_blocks(
             [group],
             [],
             req.block_hashes,

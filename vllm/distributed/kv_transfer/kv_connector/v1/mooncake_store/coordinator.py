@@ -16,7 +16,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_dcp_kv_block_size,
 )
 from vllm.v1.core.prefix_cache_lookup import (
-    find_longest_cache_hit,
+    lookup_cached_blocks,
     split_lookup_groups,
 )
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -166,7 +166,7 @@ class MooncakeStoreCoordinator:
         group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
         recv-side callers skip False slots.
         """
-        blocks_per_group, hit_length, _ = find_longest_cache_hit(
+        blocks_per_group, hit_length, _ = lookup_cached_blocks(
             *self.lookup_groups,
             block_hashes,
             max_length,

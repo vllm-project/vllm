@@ -17,8 +17,8 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.prefix_cache_lookup import (
     extend_full_context_hit,
-    find_longest_cache_hit,
-    match_limited_context,
+    extend_group_hit,
+    lookup_cached_blocks,
     split_lookup_groups,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -788,17 +788,20 @@ class KVCacheCoordinator:
             blocks: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
             limit = end
             if self.draft_groups and cache.nodes:
-                # A shorter hit only shrinks the window before the request end.
-                limit, _ = match_limited_context(
-                    self.draft_groups,
-                    self.block_pool,
-                    block_hashes,
-                    0,
-                    min(end, cache.max_tokens),
-                    alignment,
-                    num_request_tokens,
-                    blocks,
-                )
+                # Shortening a hit only shrinks the draft window, so each
+                # group can narrow the search without revisiting earlier ones.
+                limit = min(end, cache.max_tokens)
+                for group in self.draft_groups:
+                    limit = extend_group_hit(
+                        group,
+                        self.block_pool,
+                        block_hashes,
+                        0,
+                        limit,
+                        alignment,
+                        num_request_tokens,
+                        blocks,
+                    )
             key = cache.find_checkpoint(block_hashes, limit, alignment)
             node = cache.nodes[key] if key is not None else None
             hit = shared = node.num_tokens if node else 0
@@ -818,7 +821,7 @@ class KVCacheCoordinator:
                     del blocks[gid][hit // size :]
             return tuple(blocks), hit, shared - hit
 
-        return find_longest_cache_hit(
+        return lookup_cached_blocks(
             self.full_context_groups,
             self.limited_context_groups,
             block_hashes,
@@ -928,17 +931,10 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             node, blocks, self.block_pool.null_block
         )
         hit_lengths = [0] * len(managers)
-        for group in self.full_context_groups:
+        for group in self.attention_groups:
             pool = managers[group.group_ids[0]].block_pool
-            hit = extend_full_context_hit(
-                group, pool, block_hashes, start, end, alignment, blocks
-            )
-            for gid in group.group_ids:
-                hit_lengths[gid] = hit
-        for group in self.limited_context_groups:
-            pool = managers[group.group_ids[0]].block_pool
-            hit, _ = match_limited_context(
-                (group,),
+            hit = extend_group_hit(
+                group,
                 pool,
                 block_hashes,
                 0 if group in self.draft_groups else start,
