@@ -1812,6 +1812,7 @@ def test_fused_marlin_moe_nvfp4_topk_scale_no_overflow(
     hidden = F.linear(a.float(), w1_data.w_ref[0].float())
     gate = hidden[..., :n]
     unweighted = F.linear(F.silu(gate) * hidden[..., n:], w2_data.w_ref[0].float())
+    assert w2_data.global_scale is not None
     if dtype == torch.float16:
         raw_accumulator = unweighted / w2_data.global_scale[0]
         assert raw_accumulator.abs().max() > torch.finfo(torch.float16).max
@@ -1822,6 +1823,53 @@ def test_fused_marlin_moe_nvfp4_topk_scale_no_overflow(
     rtol = 1e-3 if dtype == torch.float16 else 5e-3
     assert torch.isfinite(output).all()
     torch.testing.assert_close(output.float(), ref, atol=0.0, rtol=rtol)
+
+
+@pytest.mark.skipif(current_platform.is_rocm(), reason="Skip for rocm")
+@pytest.mark.usefixtures("default_vllm_config")
+def test_moe_wna16_marlin_gemm_fp16_forces_fp32_reduce():
+    dtype = torch.float16
+    size_m, size_n, size_k = 1, 128, 256
+    global_scale = 2.0**-10
+    w = _stack_marlin_moe_weight_data(
+        [_make_constant_nvfp4_marlin_weight(size_n, size_k, global_scale, dtype)]
+    )
+    a = torch.full((size_m, size_k), 256.0, device="cuda", dtype=dtype)
+    topk_ids = torch.zeros((size_m, 1), device="cuda", dtype=torch.int32)
+    sorted_ids, expert_ids, num_tokens_post_padded = (
+        marlin_moe_module.moe_align_block_size(
+            topk_ids, 8, 1, None, ignore_invalid_experts=True
+        )
+    )
+    out = torch.full((size_m, size_n), float("nan"), device="cuda", dtype=dtype)
+    ops.moe_wna16_marlin_gemm(
+        a,
+        out,
+        w.qweight,
+        None,
+        w.scales,
+        w.global_scale,
+        None,
+        torch.zeros(1024, device="cuda", dtype=torch.int32),
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        torch.ones((size_m,), device="cuda", dtype=torch.float32),
+        8,
+        1,
+        False,
+        scalar_types.float4_e2m1f,
+        size_m,
+        size_n,
+        size_k,
+        False,
+        False,
+        False,
+    )
+    torch.accelerator.synchronize()
+    assert torch.isfinite(out).all()
+    expected = a.float() @ w.w_ref[0].float().T
+    torch.testing.assert_close(out.float(), expected, atol=0, rtol=1e-3)
 
 
 @pytest.mark.skipif(current_platform.is_rocm(), reason="Skip for rocm")
@@ -2028,6 +2076,7 @@ def test_fused_marlin_moe_nvfp4_apply_router_weight_on_input_no_overflow(
 
     weighted = (a * topk_weights.to(dtype)).float()
     linear_hidden = F.linear(weighted, w1_data.w_ref[0].float())
+    assert w1_data.global_scale is not None
     if dtype == torch.float16:
         raw_accumulator = linear_hidden / w1_data.global_scale[0]
         assert raw_accumulator.abs().max() > torch.finfo(torch.float16).max
