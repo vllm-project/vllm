@@ -33,6 +33,7 @@ from triton_kernels.testing import assert_close
 from vllm.model_executor.layers.fused_moe.config import mxfp4_w4a16_moe_quant_config
 from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe import (
     _TK38_SCATTER_COMBINE,
+    OAITritonMxfp4ExpertsMonolithic,
     _sm12x_block_m,
     masked_moe_sum,
     triton_kernel_moe_forward,
@@ -601,6 +602,90 @@ def test_tk38_scatter_combine_matches_index_add(
     out_index_add = run(False)
     out_scatter = run(True)
     torch.testing.assert_close(out_scatter, out_index_add, atol=1e-2, rtol=1e-2)
+
+
+@requires_rdna_scatter_combine
+def test_gfx1201_mxfp4_routing_and_padding():
+    """Exercise both kernels with changing top-4 routes and a padded K tail."""
+    from vllm.model_executor.layers.fused_moe import config as cfg
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.platforms.rocm import on_gfx1201
+
+    if not on_gfx1201():
+        pytest.skip("Requires gfx1201 WMMA")
+
+    torch.manual_seed(42)
+    opt_flags.reset_opt_flags_constraints()
+    layer = torch.nn.Module()
+    pcs, biases = [], []
+    for name, mult in (("w13", 2), ("w2", 1)):
+        packed = torch.randint(
+            256, (32, mult * 2880, 1440), device="cuda", dtype=torch.uint8
+        )
+        scales = torch.randint(
+            118, 121, (32, mult * 2880, 90), device="cuda", dtype=torch.uint8
+        )
+        weight, flex, scale = mxfp4_utils._swizzle_mxfp4(
+            F.pad(packed, (0, 96, 0, 192 * mult)),
+            F.pad(scales, (0, 6, 0, 192 * mult)),
+        )
+        setattr(layer, f"{name}_weight_triton", weight)
+        pcs.append(
+            PrecisionConfig(**mx_scale_kwargs(scale), flex_ctx=FlexCtx(rhs_data=flex))
+        )
+        biases.append(
+            F.pad(torch.randn(32, mult * 2880, device="cuda") * 0.1, (0, mult * 192))
+        )
+
+    quant = mxfp4_w4a16_moe_quant_config(*pcs, *biases)
+    config = cfg.FusedMoEConfig(
+        num_experts=32,
+        num_local_experts=32,
+        num_logical_experts=32,
+        experts_per_token=4,
+        hidden_dim=3072,
+        intermediate_size=3072,
+        hidden_dim_unpadded=2880,
+        intermediate_size_per_partition_unpadded=2880,
+        device="cuda",
+        activation=MoEActivation.SWIGLUOAI,
+        in_dtype=torch.bfloat16,
+        routing_method=cfg.RoutingMethodType.Renormalize,
+        has_bias=True,
+        moe_parallel_config=cfg.FusedMoEParallelConfig.make_no_parallel(),
+    )
+    experts = OAITritonMxfp4ExpertsMonolithic(config, quant)
+    experts.process_weights_after_loading(layer)
+    assert experts._rdna_scales is not None
+    weights = (layer.w13_weight_triton, layer.w2_weight_triton)
+    for m in (15, 32, 33, 128, 129, 512):
+        x = F.pad(torch.randn(m, 2880, dtype=torch.bfloat16, device="cuda"), (0, 192))
+        logits = torch.randn(m, 32, device="cuda")
+        replay = torch.empty((m, 4), device="cuda", dtype=torch.int32)
+        expected = triton_kernel_moe_forward(
+            x, *weights, logits, 4, True, quant_config=quant, routing_replay_out=replay
+        )
+        actual_ids = torch.empty_like(replay)
+        actual = experts.apply(
+            x,
+            *weights,
+            logits,
+            config.activation,
+            32,
+            None,
+            None,
+            False,
+            routing_replay_out=actual_ids,
+        )
+        torch.testing.assert_close(actual_ids, replay, rtol=0, atol=0)
+        if m <= 32:
+            assert_close(ref=expected, tri=actual, maxtol=0.025, rmstol=0.005)
+        else:
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    layer.w2_weight_triton.storage.data[0, -1, 0] = 1
+    experts.process_weights_after_loading(layer)
+    assert experts._rdna_scales is None
 
 
 @requires_rdna_scatter_combine
