@@ -77,6 +77,8 @@ def make_request(
     resumable=False,
     pooling=False,
     mm_features=None,
+    prompt_embeds=None,
+    prompt_is_token_ids=None,
 ):
     """A PrefixLM request with the strategy's salt, or causal if prefix_len is None.
     A pooling request sends the prefix length in `PoolingParams.extra_kwargs`."""
@@ -96,6 +98,8 @@ def make_request(
         sampling_params=sampling_params,
         pooling_params=pooling_params,
         mm_features=mm_features,
+        prompt_embeds=prompt_embeds,
+        prompt_is_token_ids=prompt_is_token_ids,
         cache_salt=salt,
         resumable=resumable,
         block_hasher=get_request_block_hasher(16, sha256),
@@ -148,8 +152,12 @@ def test_hits_stop_at_the_prefix_and_prompts_prefill_whole(cls):
     ) == {"p48": (0, 70), "causal": (0, 70)}
 
 
-def test_hits_stop_at_the_prefix_with_sliding_window_layers():
-    scheduler = make_scheduler(layer=SLIDING_WINDOW, retention=0)
+@pytest.mark.parametrize("pooling", [False, True])
+def test_hits_stop_at_the_prefix_with_sliding_window_layers(pooling):
+    """Generate and classify requests without a salt get their prefix's salt,
+    and their hits stop at the last full block of the prefix."""
+    runner = "pooling" if pooling else "auto"
+    scheduler = make_scheduler(layer=SLIDING_WINDOW, retention=0, runner=runner)
     managers = [
         group.manager_config.manager_cls.__name__
         for group in scheduler.kv_cache_config.kv_cache_groups
@@ -159,9 +167,12 @@ def test_hits_stop_at_the_prefix_with_sliding_window_layers():
     # The questions share their first 24 tokens: blocks [0, 64) match.
     q1, q2 = (prefix + list(range(200, 224)) + [i] * 6 for i in (1, 2))
 
-    assert step(scheduler, make_request("q1", q1, 40)) == {"q1": (0, 70)}
+    r1 = make_request("q1", q1, 40, salt=None, pooling=pooling)
+    assert step(scheduler, r1) == {"q1": (0, 70)}
+    assert r1.cache_salt == prefix_lm_salt(prefix, None)
     # The hit stops at the last full block of the prefix, not at 64.
-    assert step(scheduler, make_request("q2", q2, 40)) == {"q2": (32, 38)}
+    r2 = make_request("q2", q2, 40, salt=None, pooling=pooling)
+    assert step(scheduler, r2) == {"q2": (32, 38)}
 
 
 @pytest.mark.parametrize("pooling", [False, True])
@@ -179,19 +190,32 @@ def test_prefix_lm_len_reads_both_kinds_of_params(pooling, value, expected):
     assert prefix_lm_len(params, list(range(70))) == expected
 
 
-def test_pooling_requests_send_the_prefix_in_extra_kwargs():
-    """A classify read sends its prefix length in `PoolingParams.extra_kwargs`,
-    and the scheduler salts it by the prefix and stops hits there."""
-    scheduler = make_scheduler(layer=SLIDING_WINDOW, retention=0, runner="pooling")
-    prefix = list(range(100, 140))
-    # The questions share their first 24 tokens: blocks [0, 64) match.
-    q1, q2 = (prefix + list(range(200, 224)) + [i] * 6 for i in (1, 2))
+@pytest.mark.parametrize("pooling", [False, True])
+def test_requests_with_prompt_embeds_read_no_cached_blocks(pooling):
+    """The prefix digest covers token ids, and an embedding's hash covers only
+    its own block, so two prefixes that differ in one embedding would share the
+    blocks before it although under the mask those blocks depend on it."""
+    runner = "pooling" if pooling else "auto"
+    scheduler = make_scheduler(layer=SLIDING_WINDOW, retention=0, runner=runner)
+    prompt = list(range(100, 170))
+    is_token_ids = [i != 36 for i in range(70)]
 
-    r1 = make_request("q1", q1, 40, salt=None, pooling=True)
-    assert step(scheduler, r1) == {"q1": (0, 70)}
-    assert r1.cache_salt == prefix_lm_salt(prefix, None)
-    r2 = make_request("q2", q2, 40, salt=None, pooling=True)
-    assert step(scheduler, r2) == {"q2": (32, 38)}
+    def read(req_id, value):
+        embeds = torch.zeros(70, 4)
+        embeds[36] = value
+        request = make_request(
+            req_id,
+            prompt,
+            40,
+            pooling=pooling,
+            prompt_embeds=embeds,
+            prompt_is_token_ids=is_token_ids,
+        )
+        return step(scheduler, request)
+
+    assert read("approved", 1.0) == {"approved": (0, 70)}
+    # Without the limit, this read hits blocks [0, 32) of the first.
+    assert read("denied", -1.0) == {"denied": (0, 70)}
 
 
 def test_waiting_prompt_holds_the_queue():
