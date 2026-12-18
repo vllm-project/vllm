@@ -583,13 +583,20 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 return quant_method_cls(moe=layer.moe_config, **kwargs)
 
             assert issubclass(quant_method_cls, OnlineLinearBase)
+            if quant_method_cls is Mxfp4OnlineLinearMethod:
+                # The normalized spec also marks an inferred default explicit.
+                override = self.get_activation_override(type(layer), prefix)
+                with layer_target_spec_scope(override):
+                    linear_method = quant_method_cls(**kwargs)
+            else:
+                linear_method = quant_method_cls(**kwargs)
             if quant_spec.hadamard_size is not None:
                 return InputHadamardLinearMethod(
-                    quant_method_cls(**kwargs),
+                    linear_method,
                     quant_spec.hadamard_size,
                     rotate_weight=True,
                 )
-            return quant_method_cls(**kwargs)
+            return linear_method
 
         if isinstance(layer, LinearBase):
             return UnquantizedLinearMethod()

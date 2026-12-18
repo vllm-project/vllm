@@ -2021,7 +2021,9 @@ async def test_zero_timeout_sets_draining_skips_drains_and_stops(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_watchdog_exit_during_drain_settles_before_stop(monkeypatch):
+async def test_server_exit_during_drain_settles_before_stop(monkeypatch):
+    """The watchdog does not end an intentional shutdown; an HTTP server exit
+    during the drain still lets the drain settle before `stop`."""
     events: list[str] = []
     plugin = _DrainPlugin(events)
     engine = _ServingEngineClient(events)
@@ -2032,6 +2034,9 @@ async def test_watchdog_exit_during_drain_settles_before_stop(monkeypatch):
             await plugin.entered.wait()
         engine.errored, engine.is_running = True, False
         terminate_if_errored(state.server, engine)
+        assert not state.server.should_exit
+        assert state.server.fatal_engine_error is None
+        state.server.request_exit()
         await _wait_closed(task)
     assert events == ["drain:drain", "settled:drain", "stop:drain"]
 
@@ -2066,8 +2071,7 @@ async def test_repeated_shutdown_cancellation_waits_for_drain_cleanup(monkeypatc
         release_cleanup.set()
         with pytest.raises(asyncio.CancelledError):
             await state.shutdown_task
-        engine.errored, engine.is_running = True, False
-        terminate_if_errored(state.server, engine)
+        state.server.request_exit()
         await _wait_closed(task)
     assert events == ["settled:drain", "stop:drain"]
 
