@@ -3,6 +3,8 @@
 
 """Unit tests for `vllm.v1.worker.xpu_model_runner` (XPU worker / CUDA shims)."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
@@ -57,7 +59,12 @@ def test_torch_cuda_wrapper_event_is_a_class() -> None:
         assert isinstance(torch.cuda.Event, type)
         assert Prefetcher.__annotations__["_prefetch_done"] == torch.cuda.Event | None
 
-        event = torch.cuda.Event(blocking=True, external=False)
+        with patch.object(
+            torch.xpu.Event, "__new__", wraps=torch.xpu.Event.__new__
+        ) as spy_new:
+            event = torch.cuda.Event(blocking=True, external=False)
+
+        spy_new.assert_called_once_with(torch.cuda.Event, blocking=True)
         assert isinstance(event, torch.xpu.Event)
         event.record()
         event.synchronize()
