@@ -236,6 +236,15 @@ impl Tokenizer for TestTokenizer {
         Ok(ids)
     }
 
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<(Vec<u32>, Vec<u32>)> {
+        let ids = self.encode(text, true)?;
+        let mut mask = vec![0; ids.len()];
+        if self.bos_token_id.is_some() {
+            mask[0] = 1;
+        }
+        Ok((ids, mask))
+    }
+
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         let mut output = String::new();
         let mut pending_bytes = Vec::new();

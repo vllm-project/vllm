@@ -50,6 +50,23 @@ trait_set! {
     pub trait TextOutputStream = Stream<Item = Result<DecodedTextEvent>> + Send + 'static;
 }
 
+/// The portion of the prompt to echo in completion text and logprobs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PromptEcho {
+    pub text: String,
+    /// Positions inserted by the tokenizer, absent if all tokens are visible.
+    pub special_tokens_mask: Vec<u32>,
+}
+
+impl From<&str> for PromptEcho {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Text request preparation shared by inference and render-only frontends.
 pub struct TextRequestProcessor {
     /// Tokenizer/model metadata backend responsible for prompt encode/decode
@@ -147,6 +164,46 @@ impl TextRequestProcessor {
             Prompt::TokenIds(prompt_token_ids) => Ok(prompt_token_ids),
             Prompt::Text(_) => unreachable!("prompt was just replaced with token IDs"),
         }
+    }
+
+    /// Keep the original text unless truncation removed tokens. A tokenizer
+    /// round trip can change even a prompt that fits exactly.
+    pub fn tokenize_for_echo(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+        truncation: PromptTruncation,
+    ) -> Result<(Vec<u32>, PromptEcho)> {
+        let tokenizer = self.tokenizer();
+        let (mut ids, mut mask) = if add_special_tokens {
+            tokenizer.encode_with_special_tokens_mask(text)?
+        } else {
+            (tokenizer.encode(text, false)?, Vec::new())
+        };
+        let original_len = ids.len();
+        truncation.apply(&mut ids, self.max_model_len)?;
+        if ids.len() == original_len {
+            return Ok((ids, text.into()));
+        }
+
+        truncation.apply(&mut mask, self.max_model_len)?;
+        let echo = if mask.contains(&1) {
+            let visible: Vec<_> = ids
+                .iter()
+                .zip(&mask)
+                .filter_map(|(&id, &added)| (added == 0).then_some(id))
+                .collect();
+            PromptEcho {
+                text: tokenizer.decode(&visible, false)?,
+                special_tokens_mask: mask,
+            }
+        } else {
+            PromptEcho {
+                text: tokenizer.decode(&ids, false)?,
+                ..Default::default()
+            }
+        };
+        Ok((ids, echo))
     }
 
     /// Prepare one request's prompt tokens without generation-specific lowering.

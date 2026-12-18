@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use fastokens::decoders::Decoder as FastokensDecoder;
+use fastokens::post_processors::ProcessedEncoding;
 use fastokens::{AddedTokenPolicy, Tokenizer as FastokensTokenizer};
 use thiserror_ext::AsReport as _;
 use tokenizers::{
@@ -286,6 +287,26 @@ impl Tokenizer for HuggingFaceTokenizer {
                 };
                 t.encode_with_policy(text, add_special_tokens, policy)
                     .map_err(|error| backend!("encoding failed: {}", error.as_report()))
+            }
+        }
+    }
+
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<(Vec<u32>, Vec<u32>)> {
+        match &self.backend {
+            Backend::Hf { tokenizer, .. } => {
+                let encoding = tokenizer
+                    .encode(text, true)
+                    .map_err(|error| backend!("encoding failed: {}", error.as_report()))?;
+                Ok((
+                    encoding.get_ids().to_vec(),
+                    encoding.get_special_tokens_mask().to_vec(),
+                ))
+            }
+            Backend::Fastokens(t) | Backend::FastokensByteLevel { tokenizer: t, .. } => {
+                let encoding = t
+                    .encode_unpadded::<ProcessedEncoding>(text, true, AddedTokenPolicy::All)
+                    .map_err(|error| backend!("encoding failed: {}", error.as_report()))?;
+                Ok((encoding.ids, encoding.special_tokens_mask))
             }
         }
     }
@@ -587,6 +608,33 @@ mod tests {
     fn fastokens_ordinary_matches_original_encode_with_added_empty() {
         for fused in [false, true] {
             assert_ordinary_matches_added_empty(HuggingFaceTokenizer::new_fastokens, fused);
+        }
+    }
+
+    #[test]
+    fn special_tokens_mask_distinguishes_inserted_and_literal_tokens() {
+        let dir = tempdir().unwrap();
+        let mut json = ordinary_test_tokenizer_json(false, true);
+        json["post_processor"] = json!({
+            "type": "TemplateProcessing",
+            "single": [
+                {"SpecialToken": {"id": SPECIAL_TOKEN, "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}}
+            ],
+            "pair": [],
+            "special_tokens": {
+                (SPECIAL_TOKEN): {"id": SPECIAL_TOKEN, "ids": [257], "tokens": [SPECIAL_TOKEN]}
+            }
+        });
+        let path = write_tokenizer_json(dir.path(), "tokenizer.json", &json);
+        for load in [
+            HuggingFaceTokenizer::new_hf,
+            HuggingFaceTokenizer::new_fastokens,
+        ] {
+            let tokenizer = load(&path).unwrap();
+            let (ids, mask) = tokenizer.encode_with_special_tokens_mask(SPECIAL_TOKEN).unwrap();
+            assert_eq!(ids, [257, 257]);
+            assert_eq!(mask, [1, 0]);
         }
     }
 

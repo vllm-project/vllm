@@ -55,6 +55,12 @@ pub trait Tokenizer: Send + Sync {
         self.encode_with(text, add_special_tokens, AddedTokens::All)
     }
 
+    /// Encode with special tokens, marking only those inserted by the tokenizer.
+    /// Tokenizers that add no tokens need no mask.
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<(Vec<u32>, Vec<u32>)> {
+        Ok((self.encode(text, true)?, Vec::new()))
+    }
+
     /// Equivalent to `encode(text, false)`, except that every added,
     /// special, and control-token matcher is bypassed.
     fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
