@@ -16,6 +16,7 @@ from benchmarks.adaptive_prefill.simulate import probe_after_drain
 
 class Handler(BaseHTTPRequestHandler):
     mode = "single"
+    release_stall = threading.Event()
 
     def log_message(self, *args):
         pass
@@ -30,6 +31,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         if self.mode == "truncated":
+            return
+        if self.mode == "stall_long" and len(payload["prompt"]) == 8:
+            self.release_stall.wait(5)
             return
         count = payload["max_tokens"]
         chunks = [count] if self.mode == "multi" else [1] * count
@@ -70,6 +74,7 @@ class TestAfterDrainProbe(unittest.TestCase):
 class TestStreamingBenchmark(unittest.TestCase):
     def setUp(self):
         Handler.mode = "single"
+        Handler.release_stall.clear()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever)
         self.thread.start()
@@ -94,6 +99,7 @@ class TestStreamingBenchmark(unittest.TestCase):
         )
 
     def tearDown(self):
+        Handler.release_stall.set()
         self.server.shutdown()
         self.thread.join()
         self.server.server_close()
@@ -123,6 +129,21 @@ class TestStreamingBenchmark(unittest.TestCase):
         Handler.mode = "multi"
         result = asyncio.run(run(self.args))
         self.assertIsNone(result["decode_token_gap_p99_ms"])
+
+    def test_workload_deadline_preserves_completed_requests(self):
+        Handler.mode = "stall_long"
+        self.args.timeout = 1
+        result = asyncio.run(run(self.args))
+        self.assertEqual(result["failures"], 1)
+        self.assertFalse(result["all_long_requests_completed"])
+        self.assertIsNone(result["output_tokens_per_s"])
+        self.assertIsNotNone(result["short_ttft_p95_ms"])
+        self.assertEqual(result["requests"][0]["error"], "Workload deadline reached")
+        self.assertEqual(
+            [row["output_tokens"] for row in result["requests"][1:]], [3, 3]
+        )
+        with self.assertRaises(ValueError):
+            compare(result, result)
 
     def test_truncated_stream_fails_closed(self):
         Handler.mode = "truncated"
