@@ -11,23 +11,19 @@ import torch
 from PIL import Image
 from utils import _extract_step_logprobs, skip_unsupported
 
+from tests.utils import large_gpu_mark
 from vllm import LLM, SamplingParams
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.inputs import TextPrompt
 from vllm.platforms import current_platform
-from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 from vllm.v1.attention.ops.vit_attn_wrappers import vit_flash_attn_wrapper
 
 VLM_TEST_MODEL = os.getenv("VLLM_VLM_TEST_MODEL", "Qwen/Qwen3-VL-2B-Instruct")
-# Qwen3-VL-2B needs ~6 GiB for weights + peak activations before any KV cache.
-_VLM_MIN_GPU_GIB = 10
-skip_if_gpu_too_small_for_vlm = pytest.mark.skipif(
-    VLM_TEST_MODEL == "Qwen/Qwen3-VL-2B-Instruct"
-    and current_platform.is_cuda_alike()
-    and current_platform.get_device_total_memory() < _VLM_MIN_GPU_GIB * GiB_bytes,
-    reason=f"Default VLM test model needs a GPU with >= {_VLM_MIN_GPU_GIB} GiB; "
-    "set VLLM_VLM_TEST_MODEL to use a smaller model",
+# The default model needs ~6 GiB for weights and peak activations; a custom
+# VLLM_VLM_TEST_MODEL is not skipped.
+skip_if_gpu_too_small_for_vlm = large_gpu_mark(
+    min_gb=10 if VLM_TEST_MODEL == "Qwen/Qwen3-VL-2B-Instruct" else 0
 )
 skip_if_not_vision_fa3 = pytest.mark.skipif(
     not current_platform.is_cuda() or get_flash_attn_version(head_size=64) != 3,
