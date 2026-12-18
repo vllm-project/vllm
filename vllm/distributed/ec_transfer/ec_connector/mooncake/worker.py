@@ -785,26 +785,23 @@ class ECMooncakeWorker:
                             pass  # The original PUT path remains available.
                         else:
                             pool = self._producer_memory
-                            pool.retain(staged)
 
-                            def release_put(safe, lease=staged):
-                                if safe:
-                                    pool.release(lease)
-                                else:
-                                    pool.poison(lease)
+                            def retain_put(indices):
+                                lease = pool.retain(staged, indices)
 
-                            try:
-                                backend.submit_deferred(
-                                    [
-                                        push.spec.mm_hash
-                                        for push in written_pushes.values()
-                                    ],
-                                    sources,
-                                    release_put,
-                                )
-                            except BaseException:
-                                pool.release(staged)
-                                raise
+                                def release_put(safe):
+                                    if safe:
+                                        pool.release(lease)
+                                    else:
+                                        pool.poison(lease)
+
+                                return release_put
+
+                            backend.submit_deferred(
+                                [push.spec.mm_hash for push in written_pushes.values()],
+                                sources,
+                                retain=retain_put,
+                            )
                             shared_put = True
                     by_session: dict[str, list[tuple[int, int]]] = {}
                     session_records: dict[str, dict[str, ProducerPushRecord]] = {}
