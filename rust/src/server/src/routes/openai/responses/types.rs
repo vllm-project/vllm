@@ -110,6 +110,21 @@ pub enum TextVerbosity {
     High,
 }
 
+/// One value of the Responses API `include` list.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub enum ResponseInclude {
+    /// The logprobs of the answer's `output_text` parts.
+    #[serde(rename = "message.output_text.logprobs")]
+    OutputTextLogprobs,
+    /// Encrypted reasoning state, which this frontend accepts for Codex and
+    /// never generates.
+    #[serde(rename = "reasoning.encrypted_content")]
+    ReasoningEncryptedContent,
+    /// A value this frontend cannot produce; validation rejects it.
+    #[serde(untagged)]
+    Unsupported(String),
+}
+
 /// Responses API `truncation` strategy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -292,8 +307,9 @@ pub enum ResponseToolChoiceObject {
 /// function tools alone it is accepted and echoed.
 /// `reasoning.encrypted_content`, `reasoning.summary`, and `text.verbosity`
 /// are accepted for Codex/Python compatibility, without generating encrypted
-/// state, summaries, or applying a verbosity policy. Other `include` values
-/// that this frontend cannot produce are rejected.
+/// state, summaries, or applying a verbosity policy. `include` may also select
+/// `message.output_text.logprobs`; other values that this frontend cannot
+/// produce are rejected.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponsesRequest {
     /// Fields echoed back unchanged; see [`ResponseEchoFields`].
@@ -352,6 +368,8 @@ pub struct ResponsesRequest {
     pub top_k: Option<u32>,
     #[serde(default)]
     pub min_p: Option<f32>,
+    /// Ranked candidates to report per sampled token of the output text that
+    /// `include` selects, 0–20.
     #[serde(default)]
     pub top_logprobs: Option<i32>,
     #[serde(default)]
@@ -359,7 +377,7 @@ pub struct ResponsesRequest {
     #[serde(default)]
     pub truncation: Option<ResponseTruncation>,
     #[serde(default)]
-    pub include: Option<Vec<String>>,
+    pub include: Option<Vec<ResponseInclude>>,
     #[serde(default)]
     pub presence_penalty: Option<f32>,
     #[serde(default)]
@@ -673,23 +691,44 @@ pub enum ResponseItemStatus {
 }
 
 /// One `output_text` content part of an output message item.
-#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseOutputContentPart {
     OutputText {
         text: String,
         annotations: Vec<Value>,
-        /// Empty on `response.content_part.added`, like Python; omitted
-        /// elsewhere.
-        ///
-        /// TODO: populated when `include=message.output_text.logprobs` is
-        /// implemented.
-        logprobs: Option<Vec<Value>>,
+        /// The rows of the part's sampled tokens when `include` selects
+        /// `message.output_text.logprobs`, and empty otherwise. The
+        /// `response.content_part.*` events always carry an empty list, as
+        /// OpenAI does.
+        logprobs: Vec<ResponseLogprob>,
     },
     Refusal {
         refusal: String,
     },
+}
+
+/// The logprob row of one sampled token of an `output_text` part.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseLogprob {
+    pub token: String,
+    /// Raw bytes of the token, so tokens that split a multi-byte character
+    /// join back into it.
+    pub bytes: Vec<u8>,
+    pub logprob: f64,
+    /// Up to `top_logprobs` of the most likely tokens at this position, in
+    /// rank order. The sampled token appears only if it ranks among them.
+    pub top_logprobs: Vec<ResponseTopLogprob>,
+}
+
+/// One ranked candidate of a [`ResponseLogprob`] position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseTopLogprob {
+    pub token: String,
+    /// Raw bytes of the token, so tokens that split a multi-byte character
+    /// join back into it.
+    pub bytes: Vec<u8>,
+    pub logprob: f64,
 }
 
 /// One item in the `output` array of a response (or streamed through
@@ -839,8 +878,8 @@ pub struct ResponsesResponse {
     /// Echoed request tools.
     pub tools: Vec<ResponsesTool>,
     pub top_p: f32,
-    #[serde(default)]
-    pub top_logprobs: Option<i32>,
+    /// The requested candidate count per position; 0 when omitted.
+    pub top_logprobs: i32,
     pub truncation: ResponseTruncation,
     #[serde(default)]
     pub usage: Option<ResponseUsage>,
@@ -1061,7 +1100,7 @@ mod tests {
                 content: vec![ResponseOutputContentPart::OutputText {
                     text: "hi".to_string(),
                     annotations: vec![],
-                    logprobs: None,
+                    logprobs: vec![],
                 }],
             }],
             parallel_tool_calls: true,
@@ -1074,7 +1113,7 @@ mod tests {
             tool_choice: ResponseToolChoice::Value(ToolChoiceValue::Auto),
             tools: vec![],
             top_p: 1.0,
-            top_logprobs: None,
+            top_logprobs: 0,
             truncation: ResponseTruncation::Disabled,
             usage: Some(ResponseUsage {
                 input_tokens: 3,
@@ -1122,7 +1161,8 @@ mod tests {
                     {
                       "type": "output_text",
                       "text": "hi",
-                      "annotations": []
+                      "annotations": [],
+                      "logprobs": []
                     }
                   ]
                 }
@@ -1137,7 +1177,7 @@ mod tests {
               "tool_choice": "auto",
               "tools": [],
               "top_p": 1.0,
-              "top_logprobs": null,
+              "top_logprobs": 0,
               "truncation": "disabled",
               "usage": {
                 "input_tokens": 3,
