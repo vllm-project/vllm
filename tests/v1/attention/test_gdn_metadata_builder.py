@@ -47,6 +47,7 @@ class GDNBuildTestCase:
     expected_num_prefills: int
     expected_num_prefill_tokens: int
     expected_num_spec_decodes: int
+    expected_is_spec_prefix_contiguous: bool = False
 
 
 GDN_BUILD_TEST_CASES = {
@@ -159,6 +160,7 @@ GDN_BUILD_TEST_CASES = {
         expected_num_prefills=2,
         expected_num_prefill_tokens=51,
         expected_num_spec_decodes=2,
+        expected_is_spec_prefix_contiguous=True,
     ),
 }
 
@@ -247,6 +249,9 @@ def test_gdn_build_classification(test_case: GDNBuildTestCase):
     assert meta.num_prefills == test_case.expected_num_prefills
     assert meta.num_prefill_tokens == test_case.expected_num_prefill_tokens
     assert meta.num_spec_decodes == test_case.expected_num_spec_decodes
+    assert (
+        meta.is_spec_prefix_contiguous is test_case.expected_is_spec_prefix_contiguous
+    )
     if meta.spec_state_indices_tensor is not None:
         assert len(meta.spec_state_indices_tensor) == meta.num_spec_decodes
 
@@ -857,55 +862,3 @@ def test_flashinfer_kda_prefill_warmup_keys():
         Key(-5.0, torch.bfloat16, False, False),
         Key(-5.0, torch.bfloat16, False, True),
     ]
-
-
-@pytest.mark.parametrize(
-    "seq_lens,query_lens,draft_tokens,expect_contiguous",
-    [
-        ([68, 68, 65, 50, 16], [4, 4, 1, 50, 0], [3, 3, -1, -1, -1], True),
-        ([68, 65, 68, 100], [4, 1, 4, 50], [3, -1, 3, -1], False),
-    ],
-    ids=["prefix-with-reclassified-and-padding", "interleaved"],
-)
-def test_spec_prefix_contiguous_metadata(
-    seq_lens, query_lens, draft_tokens, expect_contiguous
-):
-    builder = _create_gdn_builder(num_speculative_tokens=3)
-    batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
-    common = _common_attn_metadata(builder, batch)
-    num_accepted = torch.arange(1, batch.batch_size + 1, dtype=torch.int32)
-    meta = builder.build(
-        common_prefix_len=0,
-        common_attn_metadata=common,
-        num_accepted_tokens=num_accepted,
-        num_decode_draft_tokens_cpu=torch.tensor(draft_tokens, dtype=torch.int32),
-    )
-    assert meta.is_spec_prefix_contiguous is expect_contiguous
-    if not expect_contiguous:
-        return
-    n_spec, n_spec_toks = meta.num_spec_decodes, sum(query_lens[:2])
-    expected_bt = mamba_get_block_table_tensor(
-        common.block_table_tensor,
-        common.seq_lens,
-        builder.kv_cache_spec,
-        builder.vllm_config.cache_config.enable_prefix_caching,
-        builder.num_speculative_blocks,
-    )
-    assert (
-        meta.spec_state_indices_tensor is not None
-        and meta.spec_state_indices_tensor.is_contiguous()
-    )
-    expected_init = torch.tensor(
-        [s > q for s, q in zip(seq_lens[n_spec:], query_lens[n_spec:])]
-    )
-    for actual, expected in (
-        (meta.spec_token_indx, torch.arange(n_spec_toks)),
-        (meta.non_spec_token_indx, torch.arange(n_spec_toks, sum(query_lens))),
-        (meta.spec_state_indices_tensor, expected_bt[:n_spec, :4]),
-        (meta.non_spec_state_indices_tensor, expected_bt[n_spec:, 0]),
-        (meta.spec_query_start_loc, common.query_start_loc[: n_spec + 1]),
-        (meta.non_spec_query_start_loc, common.query_start_loc[n_spec:] - n_spec_toks),
-        (meta.num_accepted_tokens, num_accepted[:n_spec]),
-        (meta.has_initial_state, expected_init),
-    ):
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)

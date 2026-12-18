@@ -2341,8 +2341,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
-        output_gate: torch.Tensor | None = None,
-    ) -> int:
+        *,
+        skip_spec: bool = False,
+    ) -> None:
         """Core conv1d + recurrent attention (standard path).
 
         Args:
@@ -2350,11 +2351,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             b: beta gating vector                   (num_tokens, num_heads)
             a: alpha gating vector                  (num_tokens, num_heads)
             core_attn_out: Pre-allocated output buffer for attention results.
-            output_gate: Optional gate tensor; enables fused CUDA MTP decode
-                (including gated norm) on contiguous spec-prefix mixed batches.
-
-        Returns:
-            Number of leading `core_attn_out` rows already gated-normed.
+            skip_spec: If True, skip the contiguous spec prefix (already
+                computed by the caller) and run only the non-spec tail.
 
         """
         forward_context = get_forward_context()
@@ -2365,7 +2363,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             attn_metadata = attn_metadata_raw.get(self.prefix)
         if attn_metadata is None:
             self._warmup_prefill_kernels(mixed_qkv, 0)
-            return 0
+            return
 
         assert isinstance(attn_metadata, GDNAttentionMetadata)
 
@@ -2375,14 +2373,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decodes > 0
         ):
-            self._forward_core_decode_non_spec(
+            return self._forward_core_decode_non_spec(
                 mixed_qkv=mixed_qkv,
                 b=b,
                 a=a,
                 core_attn_out=core_attn_out,
                 attn_metadata=attn_metadata,
             )
-            return 0
 
         has_initial_state = attn_metadata.has_initial_state
         spec_query_start_loc = attn_metadata.spec_query_start_loc
@@ -2444,8 +2441,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             a_non_spec = a.index_select(0, non_spec_token_indx)
             b_non_spec = b.index_select(0, non_spec_token_indx)
 
+        assert not skip_spec or attn_metadata.is_spec_prefix_contiguous
+        run_spec = spec_sequence_masks is not None and not skip_spec
+
         # 1.1: Process the multi-query part
-        if spec_sequence_masks is not None:
+        if run_spec:
             # spec_state_indices_tensor is always set when spec_sequence_masks is set
             assert spec_state_indices_tensor is not None
             mixed_qkv_spec = causal_conv1d_update(
@@ -2481,7 +2481,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             and not envs.VLLM_BATCH_INVARIANT
         ):
-            # Pure prefill: conv + post-conv prep in one kernel.
+            # Prefill portion: conv + post-conv prep in one kernel.
             assert mixed_qkv_non_spec is not None
             assert a_non_spec is not None and b_non_spec is not None
             prefill_post_conv = gdn_prefill_conv(
@@ -2695,8 +2695,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2. Recurrent attention
 
         # 2.1: Process the multi-query part
-        num_normed = 0
-        if spec_sequence_masks is not None and self.use_replayssm:
+        if run_spec and self.use_replayssm:
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             assert mixed_qkv_spec is not None
@@ -2735,25 +2734,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 None if spec_slice is not None else spec_out.unsqueeze(0),
                 None,
             )
-        elif (
-            spec_slice is not None
-            and output_gate is not None
-            and self._can_use_fused_gdn_mtp_decode(attn_metadata)
-        ):
-            assert (
-                mixed_qkv_spec is not None and a_spec is not None and b_spec is not None
-            )
-            self._forward_core_decode_spec_post_conv_fused_norm(
-                mixed_qkv=mixed_qkv_spec,
-                b=b_spec,
-                a=a_spec,
-                output_gate=output_gate[spec_slice],
-                core_attn_out=core_attn_out[spec_slice],
-                attn_metadata=attn_metadata,
-            )
-            core_attn_out_spec, last_recurrent_state = None, None
-            num_normed = spec_slice.stop
-        elif spec_sequence_masks is not None:
+        elif run_spec:
             query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
             core_attn_out_spec, last_recurrent_state = (
                 fused_sigmoid_gating_delta_rule_update(
@@ -2991,7 +2972,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 core_attn_out.index_copy_(
                     0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
                 )
-        return num_normed
 
     def _split_conv_output(
         self, conv_output: torch.Tensor
@@ -3617,33 +3597,56 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert isinstance(attn_metadata, GDNAttentionMetadata)
         # No zero fill in either branch: the kernels write every actual row,
         # and padding rows only feed row-wise ops (same as forward_cuda).
-        if (
-            self._can_use_fused_gdn_mtp_decode(attn_metadata)
-            and attn_metadata.num_prefills == 0
+        if self._can_use_fused_gdn_mtp_decode(attn_metadata) and (
+            attn_metadata.num_prefills == 0 or attn_metadata.is_spec_prefix_contiguous
         ):
+            if attn_metadata.num_prefills == 0:
+                self._forward_core_decode_spec_fused_norm(
+                    mixed_qkv=mixed_qkv,
+                    b=b,
+                    a=a,
+                    output_gate=output_gate,
+                    core_attn_out=core_attn_out,
+                    attn_metadata=attn_metadata,
+                )
+                return
+            # Slice in the caller so pure-spec FULL CUDA-graph capture stays
+            # untouched; running spec first keeps spec conv -> MTP PDL adjacent.
+            n_spec = attn_metadata.num_spec_decode_tokens
             self._forward_core_decode_spec_fused_norm(
+                mixed_qkv=mixed_qkv[:n_spec],
+                b=b[:n_spec],
+                a=a[:n_spec],
+                output_gate=output_gate[:n_spec],
+                core_attn_out=core_attn_out[:n_spec],
+                attn_metadata=attn_metadata,
+            )
+            self._forward_core(
                 mixed_qkv=mixed_qkv,
                 b=b,
                 a=a,
-                output_gate=output_gate,
                 core_attn_out=core_attn_out,
-                attn_metadata=attn_metadata,
+                skip_spec=True,
+            )
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            self._rms_norm_gated_cuda(
+                core_attn_out[n_spec:num_actual_tokens],
+                output_gate[n_spec:num_actual_tokens],
+                core_attn_out[n_spec:num_actual_tokens],
             )
             return
-        num_normed = self._forward_core(
+        self._forward_core(
             mixed_qkv=mixed_qkv,
             b=b,
             a=a,
             core_attn_out=core_attn_out,
-            output_gate=output_gate,
         )
         num_actual_tokens = attn_metadata.num_actual_tokens
-        if num_normed < num_actual_tokens:
-            self._rms_norm_gated_cuda(
-                core_attn_out[num_normed:num_actual_tokens],
-                output_gate[num_normed:num_actual_tokens],
-                core_attn_out[num_normed:num_actual_tokens],
-            )
+        self._rms_norm_gated_cuda(
+            core_attn_out[:num_actual_tokens],
+            output_gate[:num_actual_tokens],
+            core_attn_out[:num_actual_tokens],
+        )
 
 
 @eager_break_during_capture

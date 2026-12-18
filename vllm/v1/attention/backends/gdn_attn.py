@@ -585,6 +585,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 non_spec_query_start_loc_cpu = None
             elif bool(spec_sequence_masks_cpu[:num_spec_decodes].all()):
                 # Spec rows lead the batch: slice instead of repeat_interleave/argsort.
+                # Keep token index views populated for other GDNAttentionMetadata
+                # consumers (KDA, Kimi, CPU/XPU) that still gather by index.
                 is_spec_prefix_contiguous = True
                 token_indx = torch.arange(
                     int(query_start_loc_cpu[-1]),
