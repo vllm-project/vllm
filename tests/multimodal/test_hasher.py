@@ -131,11 +131,40 @@ def test_hash_collision_video_num_frames():
         }
         video = MediaWithBytes((frames, metadata), source)
         items = MultiModalDataParser()._parse_video_data([video])
+        assert items is not None
         return items.get_all_items_for_hash()[0]
 
     hasher = MultiModalHasher
     assert hasher.hash_kwargs("blake3", video=item_for_hash(2)) != hasher.hash_kwargs(
         "blake3", video=item_for_hash(4)
+    )
+
+
+def test_hash_video_raw_frames_include_metadata():
+    """Raw-frame videos, which keep their metadata in a side list, hash that
+    metadata too, like videos wrapped with their original bytes already do."""
+    frames = np.zeros((4, 8, 8, 3), dtype=np.uint8)
+
+    def item_for_hash(fps: float):
+        metadata = {
+            "total_num_frames": 4,
+            "fps": fps,
+            "duration": 4.0 / fps,
+            "video_backend": "opencv",
+            "frames_indices": [0, 1, 2, 3],
+            "do_sample_frames": False,
+        }
+        items = MultiModalDataParser()._parse_video_data([(frames, metadata)])
+        assert items is not None
+        return items.get_all_items_for_hash()[0]
+
+    hasher = MultiModalHasher
+    assert hasher.hash_kwargs("blake3", video=item_for_hash(2.0)) != hasher.hash_kwargs(
+        "blake3", video=item_for_hash(1.0)
+    )
+    # The same metadata still gives a stable key.
+    assert hasher.hash_kwargs("blake3", video=item_for_hash(2.0)) == hasher.hash_kwargs(
+        "blake3", video=item_for_hash(2.0)
     )
 
 
@@ -155,6 +184,7 @@ def test_hash_video_tensor_frames():
         }
         video = MediaWithBytes((frames, metadata), source)
         items = MultiModalDataParser()._parse_video_data([video])
+        assert items is not None
         return items.get_all_items_for_hash()[0]
 
     np_frames = np.zeros((2, 8, 8, 3), dtype=np.uint8)
@@ -164,6 +194,37 @@ def test_hash_video_tensor_frames():
     assert hasher.hash_kwargs("blake3", video=item_for_hash(np_frames)) == (
         hasher.hash_kwargs("blake3", video=item_for_hash(torch_frames))
     )
+
+
+def test_hash_video_io_config():
+    """Decode settings that altered the frames must change a video's hash even
+    when the encoded bytes are identical, and must survive parsing."""
+    source = b"x" * 100
+    frames = np.zeros((4, 8, 8, 3), dtype=np.uint8)
+    metadata = {
+        "total_num_frames": 4,
+        "fps": 2.0,
+        "duration": 2.0,
+        "video_backend": "opencv",
+        "frames_indices": [0, 1, 2, 3],
+        "do_sample_frames": False,
+    }
+
+    def item_for_hash(io_config):
+        video = MediaWithBytes((frames, metadata), source, io_config)
+        items = MultiModalDataParser()._parse_video_data([video])
+        assert items is not None
+        return items.get_all_items_for_hash()[0]
+
+    hasher = MultiModalHasher
+    eight = hasher.hash_kwargs("blake3", video=item_for_hash({"num_frames": 8}))
+    thirty_two = hasher.hash_kwargs("blake3", video=item_for_hash({"num_frames": 32}))
+    same = hasher.hash_kwargs("blake3", video=item_for_hash({"num_frames": 8}))
+    plain = hasher.hash_kwargs("blake3", video=item_for_hash(None))
+
+    assert eight != thirty_two
+    assert eight == same
+    assert eight != plain
 
 
 def test_hash_non_contiguous_array():
@@ -235,8 +296,16 @@ def _rgba_png_bytes() -> bytes:
     return buf.getvalue()
 
 
-def test_hash_collision_media_io_config():
-    data = _rgba_png_bytes()
+def _rgb_trns_png_bytes() -> bytes:
+    image = Image.new("RGB", (8, 8), (255, 0, 0))
+    buf = BytesIO()
+    image.save(buf, format="PNG", transparency=(255, 0, 0))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("png_bytes", [_rgba_png_bytes, _rgb_trns_png_bytes])
+def test_hash_collision_media_io_config(png_bytes):
+    data = png_bytes()
     white = ImageMediaIO(rgba_background_color=(255, 255, 255)).load_bytes(data)
     black = ImageMediaIO(rgba_background_color=(0, 0, 0)).load_bytes(data)
     white2 = ImageMediaIO(rgba_background_color=(255, 255, 255)).load_bytes(data)
@@ -268,3 +337,43 @@ def test_hash_media_io_noop_config_preserves_hash():
     assert hasher.hash_kwargs("blake3", image=loaded) == hasher.hash_kwargs(
         "blake3", image=plain
     )
+
+
+# The digest input is a concatenation of byte chunks, so it has to be uniquely
+# decodable. Each case below is a pair of distinct processor kwargs that used to
+# serialize to the same bytes, which made two requests share an mm hash -- and
+# therefore share both the processor cache entry and the prefix-cache block key.
+IMAGE = b"\x89PNG\r\n\x1a\n"
+
+
+def _hash(**mm_processor_kwargs: object) -> str:
+    return MultiModalHasher.hash_kwargs(
+        "blake3", model_id="m", image=IMAGE, **mm_processor_kwargs
+    )
+
+
+def test_hash_collision_kwargs_key_value_boundary():
+    # Both used to flatten to b"ab" + b"c".
+    assert _hash(**{"ab": "c"}) != _hash(**{"a": "bc"})
+
+
+def test_hash_collision_nested_vs_flattened_key():
+    nested = _hash(size={"shortest_edge": 224})
+    flattened = _hash(**{"size.shortest_edge": 224})
+    assert nested != flattened
+
+
+def test_hash_collision_sequence_vs_mapping():
+    assert _hash(fps=[2, 4]) != _hash(fps={"0": 2, "1": 4})
+
+
+@pytest.mark.parametrize("empty", ["", b"", []])
+def test_hash_collision_none_vs_empty(empty):
+    assert _hash(video_pruning_rate=None) != _hash(video_pruning_rate=empty)
+
+
+def test_hash_collision_empty_container_vs_omitted():
+    omitted = _hash()
+    assert _hash(size={}) != omitted
+    assert _hash(size=[]) != omitted
+    assert _hash(size={}) != _hash(size=[])

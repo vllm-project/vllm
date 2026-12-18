@@ -33,7 +33,7 @@ from terratorch.vllm import (
 from transformers import BatchFeature
 
 from vllm.config import VllmConfig
-from vllm.config.multimodal import BaseDummyOptions
+from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import ModalityData, MultiModalDataDict, MultiModalInput, mm_input
 from vllm.logger import init_logger
 from vllm.model_executor.layers.pooler import IdentityPooler
@@ -153,7 +153,7 @@ class TerratorchInputBuilder(BaseDummyInputsBuilder[TerratorchProcessingInfo]):
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions],
+        mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
         # Dummy data is generated based on the 'input' section
         # defined in the HF configuration file
@@ -247,6 +247,18 @@ class TerratorchMultiModalProcessor(BaseMultiModalProcessor[TerratorchProcessing
 class Terratorch(nn.Module, IsAttentionFree, SupportsMultiModal):
     supports_multimodal_raw_input_only = True
     is_pooling_model = True
+
+    @classmethod
+    def get_model_state_cls(cls):
+        from terratorch.vllm import TerratorchModelState
+
+        return TerratorchModelState
+
+    def get_language_model(self) -> "Terratorch":
+        # Terratorch is a pure pooling model with no inner language model.
+        # Returning self satisfies the SupportsMultiModal contract without
+        # requiring a separate subclass workaround.
+        return self
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
