@@ -374,6 +374,9 @@ def _split_k_reduce_kernel(
     tl.store(c_ptrs, total.to(c_ptr.dtype.element_ty), mask=mask)
 
 
+_SPLIT_K_REDUCE_BLOCK_N = 1024
+
+
 def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
     M, K = a.shape
     N = b.shape[1]
@@ -396,8 +399,7 @@ def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
         B_LARGE=b.numel() > 2**31,
         **config,
     )
-    reduce_block_n = 1024
-    _split_k_reduce_kernel[(M, triton.cdiv(N, reduce_block_n))](
+    _split_k_reduce_kernel[(M, triton.cdiv(N, _SPLIT_K_REDUCE_BLOCK_N))](
         ws,
         c,
         bias,
@@ -408,7 +410,7 @@ def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
         bias.stride(0) if bias is not None else 1,
         SPLIT_K=split_k,
         HAS_BIAS=bias is not None,
-        BLOCK_SIZE_N=reduce_block_n,
+        BLOCK_SIZE_N=_SPLIT_K_REDUCE_BLOCK_N,
     )
     return c
 
@@ -494,8 +496,15 @@ def matmul_persistent(
 
 class BatchInvariantMatmulKernel(VllmTritonJitKernel[Any]):
     kernel: Any = staticmethod(matmul_kernel_persistent)
-    _fn = getattr(matmul_kernel_persistent, "fn", matmul_kernel_persistent)
-    _pos_args = tuple(inspect.signature(_fn).parameters)[:14]
+    _kernels: Any = {
+        "persistent": matmul_kernel_persistent,
+        "split_k": matmul_kernel_split_k,
+        "reduce": _split_k_reduce_kernel,
+    }
+    _pos = {
+        k: tuple(inspect.signature(getattr(fn, "fn", fn)).parameters)[:n]
+        for (k, fn), n in zip(_kernels.items(), (14, 10, 8))
+    }
 
     @property
     def supports_parallel_compile(self) -> bool:
@@ -520,20 +529,40 @@ class BatchInvariantMatmulKernel(VllmTritonJitKernel[Any]):
             for m in ((1,) if lo == 1 else ()) + (m_nd, ((lo + 15) // 16) * 16):
                 if m <= hi:
                     split_k, two_pass = _get_matmul_split_k(m, n, k, dtype)
-                    if two_pass:
-                        continue
                     # Preserve _get_matmul_config key order (num_warps before
                     # num_stages): Triton's compute_cache_key hashes str(options).
                     c = tuple(_get_matmul_config(m, n, k, dtype, dcfg).items())
+                    sm = spec(m)
+                    if two_pass:
+                        sk_d = (sm, *tail[:4])
+                        keys[("split_k", dtype, sk_d, k * n > 2**31, split_k, c)] = None
+                        rd_d = (sm, tail[0], tail[4])
+                        keys[("reduce", dtypes[1:], rd_d, split_k)] = None
+                        continue
                     lg = (m * k > 2**31, k * n > 2**31, m * n > 2**31)
-                    keys[(dtypes, (spec(m), *tail), lg, c, sms, split_k)] = None
+                    keys[(dtypes, (sm, *tail), lg, c, sms, split_k)] = None
             lo = hi + 1
         return list(keys)
 
     def warmup_inputs(self, compile_key: Any) -> dict[str, Any]:
+        t = TritonWarmupTensor
+        if compile_key[0] == "split_k":
+            _, dt, (m, n, k, sbk, sbn), b_l, split_k, cfg = compile_key
+            vals = (t(dt), t(dt), t(torch.float32), m, n, k, k, 1, sbk, sbn)
+            kw = {"SPLIT_K": split_k, "B_LARGE": b_l}
+            return dict(zip(self._pos["split_k"], vals), **kw, **dict(cfg))
+        if compile_key[0] == "reduce":
+            _, (out_dt, b_dt), (m, n, sbias), split_k = compile_key
+            b_t = t(b_dt) if b_dt is not None else None
+            vals = (t(torch.float32), t(out_dt), b_t, m, n, n, 1, sbias)
+            kw = {"SPLIT_K": split_k, "HAS_BIAS": b_dt is not None}
+            return dict(
+                zip(self._pos["reduce"], vals),
+                **kw,
+                BLOCK_SIZE_N=_SPLIT_K_REDUCE_BLOCK_N,
+            )
         (dt, out_dt, b_dt), dims, (a_l, b_l, c_l), cfg, sms, split_k = compile_key
         m, n, k, sbk, sbn, sbias = dims
-        t = TritonWarmupTensor
         pos = (t(dt), t(dt), t(out_dt), t(b_dt) if b_dt is not None else None)
         vals = (*pos, m, n, k, k, 1, sbk, sbn, n, 1, sbias)
         kw = {
@@ -544,10 +573,12 @@ class BatchInvariantMatmulKernel(VllmTritonJitKernel[Any]):
             "HAS_BIAS": b_dt is not None,
             "SEGMENTS": split_k,
         }
-        return dict(zip(self._pos_args, vals), **kw, **dict(cfg))
+        return dict(zip(self._pos["persistent"], vals), **kw, **dict(cfg))
 
     def compile(self, compile_key: Any) -> None:
-        self.kernel.warmup(grid=(1,), **self.warmup_inputs(compile_key))
+        tag = compile_key[0] if isinstance(compile_key[0], str) else "persistent"
+        grid = (1,) if tag == "persistent" else (1, 1)
+        self._kernels[tag].warmup(grid=grid, **self.warmup_inputs(compile_key))
 
     def compile_many(self, compile_keys: Iterable[Any]) -> None:
         if not (keys := list(compile_keys)):

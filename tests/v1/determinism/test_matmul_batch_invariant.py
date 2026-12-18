@@ -433,14 +433,15 @@ def test_matmul_warmup_registry_keys_and_safety(monkeypatch, caplog):
         bad.bias = torch.nn.Parameter(torch.empty(3, dtype=bf16))
         rep = ReplicatedLinear(4096, 6144, bias=True, params_dtype=bf16)
         sk = ReplicatedLinear(6144, 2048, bias=False, params_dtype=bf16)
+        gemma = ReplicatedLinear(8192, 3840, bias=True, params_dtype=bf16)
         lm = ParallelLMHead(151936, 4096, bias=False, params_dtype=bf16)
-        for layer in (rep, row, sk, lm, bad):
+        for layer in (rep, row, sk, gemma, lm, bad):
             bi.register_batch_invariant_matmul_warmup(layer)
     kern, gm = bi._MATMUL_PERSISTENT_KERNEL, bi_configs._get_matmul_config
     keys = {k for a, _ in reg._registrations[kern] for k in kern.get_warmup_keys(*a)}
     c1 = ((6144, 4096, bf16, bf16), (4096, 12288, bf16, None), (1024, 512, bf16, None))
     c2 = ((151936, 4096, bf16, None), (151936, 4096, torch.float32, None))
-    c3 = ((2048, 6144, bf16, None),)
+    c3 = ((2048, 6144, bf16, None), (3840, 8192, bf16, bf16))
     for n, k, out_dt, b_dt in (*c1, *c2, *c3):
         dcfg = bi._default_matmul_config(bf16, n)
         for m in (*range(1, 2050), 8192, 14134, 14135, 14144, 16384):
@@ -449,17 +450,24 @@ def test_matmul_warmup_registry_keys_and_safety(monkeypatch, caplog):
             vs = (m, n, k, 1, k, 1)
             dims = tuple(1 if v == 1 else 16 if v % 16 == 0 else 2 for v in vs)
             lg = (m * k > 2**31, k * n > 2**31, m * n > 2**31)
-            key = ((bf16, out_dt, b_dt), dims, lg, ct, 132, split_k)
             if not two_pass:
-                assert key in keys
-    sk_keys = [k for k in keys if k[-1] == 4]
-    assert sk_keys and kern.warmup_inputs(sk_keys[0])["SEGMENTS"] == 4
-    # Two-pass-only buckets (m <= 64: BLOCK_SIZE_M in {16, 32} and m == 1) are skipped.
-    assert all(k[1][0] != 1 and dict(k[3])["BLOCK_SIZE_M"] >= 64 for k in sk_keys)
-    sample_in = kern.warmup_inputs(next(iter(keys)))
-    assert list(sample_in)[-2:] == ["num_warps", "num_stages"]
+                assert ((bf16, out_dt, b_dt), dims, lg, ct, 132, split_k) in keys
+            else:
+                assert ("split_k", bf16, dims[:5], k * n > 2**31, split_k, ct) in keys
+                rd_d = (dims[0], dims[1], dims[5])
+                assert ("reduce", (out_dt, b_dt), rd_d, split_k) in keys
+    sk_p = [k for k in keys if not isinstance(k[0], str) and k[-1] == 4]
+    assert sk_p and kern.warmup_inputs(sk_p[0])["SEGMENTS"] == 4
+    assert all(k[1][0] != 1 and dict(k[3])["BLOCK_SIZE_M"] >= 64 for k in sk_p)
+    sk_tp = [k for k in keys if k[0] == "split_k"]
+    rd_in = [kern.warmup_inputs(k) for k in keys if k[0] == "reduce"]
+    assert list(kern.warmup_inputs(sk_p[0]))[-2:] == ["num_warps", "num_stages"]
+    assert list(kern.warmup_inputs(sk_tp[0]))[-2:] == ["num_warps", "num_stages"]
+    assert {r["HAS_BIAS"] for r in rd_in} == {False, True}
+    assert all(r["BLOCK_SIZE_N"] == 1024 for r in rd_in)
     mp(bi, "compile_triton_warmup", lambda *_: 1 / 0)
-    mp(kern, "kernel", type("K", (), {"warmup": staticmethod(lambda **_: 1 / 0)})())
+    bad_k = type("K", (), {"warmup": staticmethod(lambda **_: 1 / 0)})()
+    mp(kern, "_kernels", {k: bad_k for k in kern._kernels})
     with caplog.at_level("WARNING"):
         reg.warmup()
     assert "Skipping batch-invariant matmul warmup" in caplog.text
@@ -468,7 +476,7 @@ def test_matmul_warmup_registry_keys_and_safety(monkeypatch, caplog):
 @skip_if_not_cuda
 @pytest.mark.usefixtures("dist_init")
 def test_warmup_batch_invariant_matmul_zero_live_jits(monkeypatch):
-    """Registry warmup eliminates live matmul_kernel_persistent JITs."""
+    """Registry warmup eliminates live persistent, split-K, and reduce JITs."""
     from triton import knobs
 
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
@@ -477,20 +485,29 @@ def test_warmup_batch_invariant_matmul_zero_live_jits(monkeypatch):
     reg = JitWarmupRegistry(cfg)
     with vcfg.set_current_vllm_config(cfg), reg.activate(), torch.device("cuda"):
         lin = ReplicatedLinear(2048, 4096, bias=True, params_dtype=bf16)
+        down = ReplicatedLinear(6144, 2048, bias=False, params_dtype=bf16)
         lm = ParallelLMHead(151936, 2048, bias=False, params_dtype=bf16)
-        for mod in (lin, lm):
+        for mod in (lin, down, lm):
             mod.quant_method.process_weights_after_loading(mod)
     reg.warmup()
     live: list[str] = []
+    watched = {
+        "matmul_kernel_persistent",
+        "matmul_kernel_split_k",
+        "_split_k_reduce_kernel",
+    }
 
     def _hook(**kw):
-        if getattr(kw.get("fn"), "name", "") == "matmul_kernel_persistent":
-            live.append(str(kw.get("compile", {}).get("key", "")))
+        if (name := getattr(kw.get("fn"), "name", "")) in watched:
+            live.append(f"{name}:{kw.get('compile', {}).get('key', '')}")
 
     monkeypatch.setattr(knobs.runtime, "jit_post_compile_hook", _hook)
     x = torch.randn((2048, 2048), dtype=bf16, device="cuda")
-    for m in (1, 2, 4, 8, 16, 17, 32, 33, 64, 256, 512, 513, 1024, 1025, 2048):
+    x_down = torch.randn((128, 6144), dtype=bf16, device="cuda")
+    for m in (1, 2, 4, 8, 16, 17, 32, 33, 64, 65, 128, 256, 512, 513, 1024, 1025, 2048):
         bi.linear_batch_invariant(x[:m], lin.weight, lin.bias)
         bi.linear_batch_invariant(x[:m], lm.weight, None)
+        if m <= 128:
+            bi.linear_batch_invariant(x_down[:m], down.weight, None)
     torch.accelerator.synchronize()
     assert not live, f"Unexpected live matmul JITs: {live}"
