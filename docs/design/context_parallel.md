@@ -148,9 +148,9 @@ vLLM provides two merge backends to combine partial outputs and return each rank
 
 ## Combining PCP and DCP
 
-Stacking PCP and DCP accelerates long-prompt prefill while keeping the KV cache sequence-sharded across `PCP` (`DCP = PCP`) or across the full `PCP x TP` plane (`DCP = PCP * TP`).
+Stacking PCP and DCP accelerates long-prompt prefill while keeping the KV cache sequence-sharded across `PCP` (`DCP = PCP`) or across the full `PCP x TP` plane (`DCP = PCP * TP`). Combined `PCP + DCP` is currently supported on compatible sparse MLA models and backends using the `ag_rs` merge path.
 
-**Why combined `PCP + DCP` targets sparse MLA.** Combined mode requires a compatible sparse MLA model and backend using the `ag_rs` merge path. In dense MLA, each rank sizes its DCP chunked-context KV gather from its local query chunk; once PCP splits prompts unevenly across ranks, different PCP ranks can compute mismatched gather sizes and deadlock on collectives. Sparse MLA solves this by deriving a uniform, bounded KV gather plan from the global request view so every rank joins identically sized collectives.
+**Uniform global KV gather in sparse MLA.** Because PCP assigns different Head-Tail query fragments to each rank, sizing DCP historical KV gathers from rank-local query chunks could cause ranks to issue mismatched collectives. Sparse MLA avoids this by deriving a uniform, bounded KV gather plan from the global request view—computing shared chunk boundaries and padded shard lengths across the DCP group—so every rank participates in identically sized collectives regardless of its local fragment length.
 
 **How prefill and decode compose.** Prefill keeps the $2 \times \mathrm{PCP}$ Head-Tail Virtual Batch—except when ceiling-rounded chunking would leave an empty trailing chunk, in which case the scheduled prefill is replicated across PCP ranks so no rank drops a chunk. Each layer runs the cross-PCP KV gather stage on partitioned prefill inputs (latent KV, RoPE keys, and indexer keys), intersects the PCP write mask with DCP slot ownership so each token lands on one `dcp_rank`, and gathers historical KV uniformly via the global plan.
 
@@ -163,7 +163,7 @@ When `DCP = PCP`, ranks in a DCP group already share the same TP head slice, so 
 ## Key Design Tradeoffs and Further Reading
 
 - **Lockstep collectives**: Every rank in a PCP or DCP group must take identical collective branches on every step. Decisions such as skipping DCP context attention must rely strictly on rank-invariant global sequence lengths—never on whether one rank's local shard is empty.
-- **Model scope**: PCP runs on Model Runner V2 and targets MLA models; standalone DCP supports MLA and GQA subject to head layout and backend capability; combined `PCP + DCP` targets compatible sparse MLA models with `ag_rs`.
+- **Model scope**: PCP runs on Model Runner V2 and targets MLA models; standalone DCP supports MLA and GQA subject to head layout and backend capability; combined `PCP + DCP` is currently supported for compatible sparse MLA models with `ag_rs`.
 - **Hybrid KV cache groups**: In models with multiple KV cache groups, DCP sequence sharding and Virtual Block Size expansion apply only to sharding-capable full-attention-class groups, including RSWA. Replicated groups such as Mamba retain their own unsharded granularity, and other layer groups must satisfy DCP compatibility constraints.
 - **CUDA Graphs**: Under PCP, Virtual Batches align token counts across ranks for collective execution; supported pure-decode batches can also pad the request dimension for full CUDA graphs, while prefill and mixed batches use piecewise CUDA graphs or eager execution. Under standalone DCP, full versus piecewise capture depends on the attention backend and graph mode.
 
