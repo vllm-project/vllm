@@ -5,7 +5,7 @@ use vllm_tokenizer::{DecodedText, DynTokenizer};
 
 use super::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
-    Result,
+    ReasoningParserContext, Result,
 };
 
 /// Reasoning parser for Mistral models using `[THINK]`/`[/THINK]` delimiters.
@@ -21,16 +21,13 @@ impl MistralReasoningParser {
                 .build()?,
         })
     }
+
+    pub fn create(ctx: ReasoningParserContext) -> Result<Box<dyn ReasoningParser>> {
+        Ok(Box::new(Self::new(ctx.tokenizer)?))
+    }
 }
 
 impl ReasoningParser for MistralReasoningParser {
-    fn create(tokenizer: DynTokenizer) -> Result<Box<dyn ReasoningParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tokenizer)?))
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
     }

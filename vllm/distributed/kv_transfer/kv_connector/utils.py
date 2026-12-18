@@ -26,11 +26,12 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.kv_cache_layout import _LAYER_DIM_H, _LAYER_DIM_N
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
     from vllm.sampling_params import SamplingParams
 
@@ -99,6 +100,28 @@ def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:
     if num_scratch := min(num_spec_blocks, len(blocks) - 1):
         blocks = blocks[:-num_scratch]
     return blocks[-1:]
+
+
+def draft_layer_names(vllm_config: VllmConfig) -> frozenset[str]:
+    """Layers of the speculative decoding draft model."""
+    if vllm_config.speculative_config is None:
+        return frozenset()
+    layers = get_layers_from_vllm_config(
+        vllm_config,
+        AttentionLayerBase,  # type: ignore[type-abstract]
+    )
+    return frozenset(name for name, layer in layers.items() if layer.is_draft_layer)
+
+
+def sliding_window_transfer_blocks(group: KVCacheGroup) -> int:
+    """The trailing blocks of a group a P/D KV transfer keeps: one more than
+    the tokens a sliding-window group retains span, as they need not align with
+    blocks, or 0 to keep all of them."""
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+    if issubclass(group.manager_cls, SlidingWindowManager):
+        return cdiv(group.sliding_window_reach, group.block_size) + 1
+    return 0
 
 
 def get_kv_connector_cache_layout(vllm_config: VllmConfig | None = None):
@@ -175,9 +198,11 @@ class KVOutputAggregator:
         finished_recving = set[str]()
         aggregated_kv_connector_stats = None
         aggregated_kv_connector_worker_meta = None
+        aggregated_kv_checksums: list[KVChecksumRecord] = []
         combined_kv_cache_events = None
         invalid_block_ids = set[int]()
         mrope_position_deltas: dict[str, int] = {}
+        failed_sync_recving = set[str]()
 
         salvaged, self._salvaged_outputs = self._salvaged_outputs, []
 
@@ -234,6 +259,9 @@ class KVOutputAggregator:
                     )
                 )
 
+            # Merge kv_checksums from all workers.
+            aggregated_kv_checksums.extend(kv_output.kv_checksums or ())
+
             # Combine kv_cache_events from all workers.
             if combined_kv_cache_events is None:
                 # Use the first worker's kv_cache events as start event list.
@@ -248,6 +276,7 @@ class KVOutputAggregator:
                 combined_kv_cache_events.increment_workers(1)
 
             invalid_block_ids |= kv_output.invalid_block_ids
+            failed_sync_recving |= kv_output.failed_sync_recving
             self._failed_recving_pending |= kv_output.failed_recving
             # Every rank computes the same deltas for the requests it adds.
             if kv_output.mrope_position_deltas:
@@ -269,7 +298,9 @@ class KVOutputAggregator:
             invalid_block_ids=invalid_block_ids,
             failed_recving=failed_recving,
             mrope_position_deltas=mrope_position_deltas or None,
+            failed_sync_recving=failed_sync_recving,
             expected_finished_count=self._expected_finished_count,
+            kv_checksums=aggregated_kv_checksums or None,
         )
 
         return output

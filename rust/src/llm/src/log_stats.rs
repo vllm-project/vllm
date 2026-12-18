@@ -28,6 +28,8 @@ struct EngineMetrics {
     prefix_cache_hits: U64Counter,
     external_prefix_cache_queries: U64Counter,
     external_prefix_cache_hits: U64Counter,
+    mm_cache_queries: U64Counter,
+    mm_cache_hits: U64Counter,
     num_preemptions: U64Counter,
     request_success: RequestSuccessCounters,
     spec_decode_num_drafts: U64Counter,
@@ -58,6 +60,8 @@ struct CounterSnapshot {
     prefix_cache_hits: u64,
     external_prefix_cache_queries: u64,
     external_prefix_cache_hits: u64,
+    mm_cache_queries: u64,
+    mm_cache_hits: u64,
     num_preemptions: u64,
     num_finished_reqs: u64,
     spec_decode_num_drafts: u64,
@@ -72,6 +76,7 @@ struct CounterSnapshot {
 /// Derived spec-decoding values for one logging interval.
 struct SpecDecodingLogStats {
     mean_acceptance_length: f64,
+    mean_draft_length: f64,
     accepted_throughput: f64,
     draft_throughput: f64,
     accepted_tokens: u64,
@@ -146,6 +151,8 @@ fn resolve_engine_metrics(model_name: &str, engine_indices: &[u32]) -> Vec<Engin
                     .prefix_cache
                     .external_hits
                     .get_or_create_owned(&el),
+                mm_cache_queries: m.mm_cache.queries.get_or_create_owned(&el),
+                mm_cache_hits: m.mm_cache.hits.get_or_create_owned(&el),
                 num_preemptions: m.scheduler.state.num_preemptions.get_or_create_owned(&el),
                 request_success: RequestSuccessCounters::resolve(model_name, engine),
                 spec_decode_num_drafts: m.scheduler.spec_decode.num_drafts.get_or_create_owned(&el),
@@ -273,6 +280,10 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
             curr.external_prefix_cache_hits.wrapping_sub(prev.external_prefix_cache_hits);
         let external_prefix_cache_hit_rate =
             cache_hit_rate(delta_external_hits, delta_external_queries);
+
+        let delta_mm_queries = curr.mm_cache_queries.wrapping_sub(prev.mm_cache_queries);
+        let delta_mm_hits = curr.mm_cache_hits.wrapping_sub(prev.mm_cache_hits);
+        let mm_cache_hit_rate = cache_hit_rate(delta_mm_hits, delta_mm_queries);
         let spec_decoding_log_stats =
             spec_decoding_log_stats(&curr, &prev, elapsed, &raw_log_stats);
         let mfu_log_stats = mfu_log_stats(&curr, &prev, elapsed, engines.len());
@@ -318,6 +329,9 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
             )
             .unwrap();
         }
+        if delta_mm_queries > 0 {
+            write!(msg, ", MM cache hit rate: {mm_cache_hit_rate:.1}%").unwrap();
+        }
 
         log_stats_line!("{msg}");
 
@@ -327,12 +341,14 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
                 msg,
                 "SpecDecoding metrics: \
                  Mean acceptance length: {:.2}, \
+                 Mean draft length: {:.2}, \
                  Accepted throughput: {:.2} tokens/s, \
                  Drafted throughput: {:.2} tokens/s, \
                  Accepted: {} tokens, \
                  Drafted: {} tokens, \
                  Verified: {} tokens",
                 spec_stats.mean_acceptance_length,
+                spec_stats.mean_draft_length,
                 spec_stats.accepted_throughput,
                 spec_stats.draft_throughput,
                 spec_stats.accepted_tokens,
@@ -353,7 +369,8 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
             log_stats_line!("{msg}");
         }
 
-        // TODO: Decide on best way to surface CUDAGraph interval samples.
+        // `--cudagraph-metrics` summaries are not logged here; the vllm:cudagraph_*
+        // Prometheus metrics carry the same steps.
 
         if let Some(mfu_stats) = mfu_log_stats {
             log_stats_line!(
@@ -380,6 +397,8 @@ fn read_counters(engines: &[EngineMetrics]) -> CounterSnapshot {
         snap.prefix_cache_hits += e.prefix_cache_hits.get();
         snap.external_prefix_cache_queries += e.external_prefix_cache_queries.get();
         snap.external_prefix_cache_hits += e.external_prefix_cache_hits.get();
+        snap.mm_cache_queries += e.mm_cache_queries.get();
+        snap.mm_cache_hits += e.mm_cache_hits.get();
         snap.num_preemptions += e.num_preemptions.get();
         snap.num_finished_reqs += e.request_success.total();
         snap.spec_decode_num_drafts += e.spec_decode_num_drafts.get();
@@ -475,18 +494,27 @@ fn spec_decoding_log_stats(
     } else {
         f64::NAN
     };
-    let per_position_acceptance_rates = if raw_log_stats.spec_num_drafts > 0 {
-        raw_log_stats
-            .spec_accepted_tokens_per_pos
-            .iter()
-            .map(|accepted_tokens| *accepted_tokens as f64 / raw_log_stats.spec_num_drafts as f64)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Over the drafts that reached each position: a draft can be shorter than
+    // num_speculative_tokens, e.g. under dynamic speculative decoding. A position
+    // no draft reached is NaN, like the Python frontend.
+    let per_position_acceptance_rates = raw_log_stats
+        .spec_draft_tokens_per_pos
+        .iter()
+        .enumerate()
+        .map(|(position, draft_tokens)| {
+            let accepted_tokens =
+                raw_log_stats.spec_accepted_tokens_per_pos.get(position).copied().unwrap_or(0);
+            if *draft_tokens > 0 {
+                accepted_tokens as f64 / *draft_tokens as f64
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
 
     Some(SpecDecodingLogStats {
         mean_acceptance_length: 1.0 + accepted_tokens as f64 / num_drafts as f64,
+        mean_draft_length: draft_tokens as f64 / num_drafts as f64,
         accepted_throughput,
         draft_throughput,
         accepted_tokens,
@@ -547,7 +575,12 @@ fn format_position_rates(output: &mut String, rates: &[f64]) {
         if position > 0 {
             output.push_str(", ");
         }
-        write!(output, "{rate:.3}").unwrap();
+        if rate.is_nan() {
+            // Python formats NaN as "nan", Rust as "NaN".
+            output.push_str("nan");
+        } else {
+            write!(output, "{rate:.3}").unwrap();
+        }
     }
 }
 
@@ -597,10 +630,10 @@ mod tests {
 
     #[test]
     fn spec_decoding_log_stats_uses_interval_deltas() {
+        // Two of the four drafts stopped short of the last position.
         let raw_log_stats = SchedulerLogStatsInterval {
-            spec_num_drafts: 4,
+            spec_draft_tokens_per_pos: vec![4, 4, 2],
             spec_accepted_tokens_per_pos: vec![4, 2, 1],
-            ..Default::default()
         };
         let prev = CounterSnapshot {
             spec_decode_num_drafts: 10,
@@ -620,12 +653,13 @@ mod tests {
         let stats = spec_decoding_log_stats(&curr, &prev, 2.0, &raw_log_stats).unwrap();
 
         assert_eq!(stats.mean_acceptance_length, 4.0);
+        assert_eq!(stats.mean_draft_length, 5.0);
         assert_eq!(stats.accepted_throughput, 6.0);
         assert_eq!(stats.draft_throughput, 10.0);
         assert_eq!(stats.accepted_tokens, 12);
         assert_eq!(stats.draft_tokens, 20);
         assert_eq!(stats.verified_tokens, 15);
-        assert_eq!(stats.per_position_acceptance_rates, vec![1.0, 0.5, 0.25]);
+        assert_eq!(stats.per_position_acceptance_rates, vec![1.0, 0.5, 0.5]);
         assert_eq!(stats.draft_acceptance_rate, 60.0);
     }
 
@@ -657,5 +691,14 @@ mod tests {
         format_position_rates(&mut output, &[1.0, 0.5, 0.25]);
 
         assert_eq!(output, "1.000, 0.500, 0.250");
+    }
+
+    #[test]
+    fn format_position_rates_prints_undrafted_positions_like_python() {
+        let mut output = String::new();
+
+        format_position_rates(&mut output, &[0.5, f64::NAN]);
+
+        assert_eq!(output, "0.500, nan");
     }
 }
