@@ -15,6 +15,9 @@ from statistics import median
 # Below this sample size, small errors in fixed step cost dominate the
 # per-token estimate. Timing still drives step backoff for these batches.
 _MIN_PREFILL_SAMPLE_UNITS = 64
+_ABSOLUTE_DRAIN_GRANT_TOKENS = 1024
+_SCALED_DRAIN_PROBE_TOKENS = 128
+_SMALL_DRAIN_STEPS_BEFORE_PROBE = 6
 
 
 @dataclass
@@ -24,6 +27,8 @@ class PrefillBudget:
     max_tokens: int
     request_limit_ms: float | None = None
     aged_prefill_ids: frozenset[str] = frozenset()
+    drain_only: bool = False
+    drain_grant_tokens: int = 0
     used_ms: float = field(default=0.0, init=False)
     _costs: dict[str, float] = field(default_factory=dict, init=False)
 
@@ -35,6 +40,8 @@ class PrefillBudget:
         # A conservative context-weighted bootstrap, refined by device feedback.
         unit_ms = self.token_ms * (1.0 + context / 8192)
         available = max(0.0, self.limit_ms - self.used_ms)
+        if self.drain_grant_tokens and not self._costs:
+            return min(tokens, self.max_tokens, self.drain_grant_tokens)
         if (
             request_id in self.aged_prefill_ids
             and not self._costs
@@ -65,6 +72,8 @@ class PendingStep:
     units: float
     decode_reqs: int
     reserved_ms: float
+    drain_only: bool = False
+    drain_grant_tokens: int = 0
 
 
 class AdaptivePrefillController:
@@ -100,6 +109,7 @@ class AdaptivePrefillController:
         self._prefill_costs: deque[float] = deque(maxlen=5)
         self._prefill_sample: tuple[float, float] | None = None
         self.scale = 1.0
+        self._small_drain_steps = 0
         self.credit_ms = 0.0
         self.last_progress: dict[str, float] = {}
         self.pending: dict[int, PendingStep] = {}
@@ -119,6 +129,7 @@ class AdaptivePrefillController:
         prefill_ids: set[str],
         *,
         running_prefill_ids: set[str] | None = None,
+        allow_drain_recovery: bool = False,
     ) -> PrefillBudget:
         self.last_progress = {
             rid: self.last_progress.get(rid, now) for rid in prefill_ids
@@ -175,6 +186,37 @@ class AdaptivePrefillController:
             # With no decode in the pipeline, allow the next prefill step its
             # own time budget instead of repeatedly splitting one queued budget.
             allowance = max(allowance, step_allowance)
+        drain_only = (
+            allow_drain_recovery
+            and bool(prefill_ids)
+            and not decode_reqs
+            and not any(step.decode_reqs for step in self.pending.values())
+        )
+        absolute_overhead = drain_only and self.step_ms >= self.target_ms
+        scaled_overhead = (
+            drain_only
+            and self.step_ms >= self.target_ms * self.scale
+            and self._small_drain_steps >= _SMALL_DRAIN_STEPS_BEFORE_PROBE
+        )
+        drain_grant_tokens = 0
+        if absolute_overhead:
+            # Fixed overhead already exceeds the soft target. Batch useful
+            # progress into one bounded grant until that step completes.
+            allowance = 0.0
+            aged = frozenset()
+            if not self.pending:
+                drain_grant_tokens = _ABSOLUTE_DRAIN_GRANT_TOKENS
+        elif scaled_overhead and len(self.pending) < 2:
+            prior = next(iter(self.pending.values()), None)
+            if prior is None or (
+                0 < prior.units < _MIN_PREFILL_SAMPLE_UNITS
+                and not prior.drain_grant_tokens
+            ):
+                # Probe behind at most one ordinary tiny step. Never queue a
+                # second probe before its predecessor returns.
+                allowance = 0.0
+                aged = frozenset()
+                drain_grant_tokens = _SCALED_DRAIN_PROBE_TOKENS
         if len(self.pending) >= 2:
             allowance = 0.0
         return PrefillBudget(
@@ -183,6 +225,8 @@ class AdaptivePrefillController:
             max_tokens,
             allowance / max(1, len(prefill_ids)),
             aged_prefill_ids=aged if len(self.pending) < 2 else frozenset(),
+            drain_only=drain_only,
+            drain_grant_tokens=drain_grant_tokens,
         )
 
     def commit(
@@ -201,14 +245,30 @@ class AdaptivePrefillController:
                 self.last_progress[rid] = now
         cost = units * budget.token_ms
         self.credit_ms = max(0.0, self.credit_ms - cost)
-        self.pending[step_id] = PendingStep(units, decode_reqs, cost)
+        self.pending[step_id] = PendingStep(
+            units,
+            decode_reqs,
+            cost,
+            budget.drain_only,
+            budget.drain_grant_tokens if units else 0,
+        )
 
     def complete(self, step_id: int, device_ms: float | None) -> None:
         step = self.pending.pop(step_id, None)
-        if step is None or device_ms is None:
+        if step is None:
             return
-        if not math.isfinite(device_ms) or device_ms <= 0:
+        if device_ms is None or not math.isfinite(device_ms) or device_ms <= 0:
+            self._small_drain_steps = 0
             return
+        if (
+            step.drain_only
+            and not step.decode_reqs
+            and 0 < step.units < _MIN_PREFILL_SAMPLE_UNITS
+            and not step.drain_grant_tokens
+        ):
+            self._small_drain_steps += 1
+        else:
+            self._small_drain_steps = 0
         if device_ms > self.target_ms:
             self.scale = max(0.1, self.scale * 0.7)
         elif device_ms < self.target_ms * 0.8:
