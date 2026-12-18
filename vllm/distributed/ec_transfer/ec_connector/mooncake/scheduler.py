@@ -611,8 +611,6 @@ class ECMooncakeScheduler:
                 meta.store_prefetch_stats = pool.stats()
             else:
                 meta.store_loads = self._store_loading.metadata()
-            # The Worker prioritizes formal work at submit(); do not send a
-            # duplicate PRIORITY ahead of later ADD/CANCEL events on the IPC pipe.
         self._store_candidates.clear()
         for push_spec in self._pushes_to_prepare.values():
             meta.pushes.append(push_spec)
