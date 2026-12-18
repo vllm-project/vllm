@@ -45,6 +45,7 @@ from vllm.distributed import get_ep_group
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, available, covered
+from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -959,15 +960,21 @@ def _replicate(
     )
 
 
-def _replicated_gemm(x: torch.Tensor, w: ReplicatedWeight) -> torch.Tensor:
+def _replicated_gemm(
+    x: torch.Tensor, w: ReplicatedWeight, relu2: bool = False
+) -> torch.Tensor:
+    """`x @ w.T`; with `relu2` (MXFP8 `w` only), of ReLU²(x), applied in the
+    activation quant."""
     if not isinstance(w, tuple):
         return torch.ops.vllm.rocm_unquantized_gemm(x, w, None)
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
         mxfp8_e4m3_quantize,
+        mxfp8_e4m3_quantize_relu2,
     )
 
-    xq, xs = mxfp8_e4m3_quantize(x.contiguous())
+    quantize = mxfp8_e4m3_quantize_relu2 if relu2 else mxfp8_e4m3_quantize
+    xq, xs = quantize(x.contiguous())
     return rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
         xq, w[0], xs.view(torch.float8_e8m0fnu), w[1], torch.bfloat16
     )
@@ -1032,4 +1039,8 @@ class ReplicatedSharedExpert:
         x: torch.Tensor,
         act_fn: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
-        return _replicated_gemm(act_fn(_replicated_gemm(x, self.up)), self.down)
+        h = _replicated_gemm(x, self.up)
+        if isinstance(self.down, tuple) and isinstance(act_fn, ReLUSquaredActivation):
+            # ReLU² in the down projection's MXFP8 quant: the same codes
+            return _replicated_gemm(h, self.down, relu2=True)
+        return _replicated_gemm(act_fn(h), self.down)

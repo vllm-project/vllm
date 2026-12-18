@@ -211,7 +211,8 @@ def test_replicated_shared_expert_mxfp8_matches_bf16(
     shared-expert shape: its MXFP8 copy (weights and activations) stays close
     to an FP32 reference, and the BF16 copy closer; online-MXFP8 linears' copy,
     gathered from their MXFP8 weights, equals the MXFP8 copy quantized from the
-    same BF16 weights."""
+    same BF16 weights; Ergo's ReLU² folded into the down projection's quant
+    gives the output of the unfused path."""
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
     from vllm._aiter_ops import rocm_aiter_ops
@@ -288,6 +289,12 @@ def test_replicated_shared_expert_mxfp8_matches_bf16(
     assert mx is not None and bf is not None and online is not None
     mx_out = mx(x, act)
     torch.testing.assert_close(online(x, act), mx_out, atol=0, rtol=0)
+    # Ergo's ReLU² module goes into the down projection's MXFP8 quant: the
+    # same output as applying it before the quant.
+    from vllm.model_executor.layers.activation import ReLUSquaredActivation
+
+    relu2 = ReLUSquaredActivation()
+    torch.testing.assert_close(mx(x, relu2), mx(x, lambda t: relu2(t)), atol=0, rtol=0)
     mx_err, bf_err = rel_err(mx_out), rel_err(bf(x, act))
     print(f"shared expert relative error: MXFP8 {mx_err:.4f}, BF16 {bf_err:.4f}")
     # Random weights: MXFP8 measures ~5.8% on gfx950, BF16 ~0.5%; a broken

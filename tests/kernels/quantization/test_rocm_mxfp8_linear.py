@@ -28,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     _mxfp8_e4m3_quantize_triton,
     dequant_mxfp8_to_bf16,
     mxfp8_e4m3_quantize,
+    mxfp8_e4m3_quantize_relu2,
 )
 from vllm.platforms import current_platform
 
@@ -665,6 +666,30 @@ def test_rocm_mxfp8_quantizer_matches_torch_on_degenerate_blocks(num_rows):
     torch.testing.assert_close(s_triton, s_torch, rtol=0, atol=0)
     torch.testing.assert_close(
         q_triton.view(torch.uint8), q_torch.view(torch.uint8), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("num_rows", [1, 7, 333, 1024])
+@torch.inference_mode()
+def test_mxfp8_quantize_relu2_matches_relu_squared(default_vllm_config, num_rows):
+    """The quantizer's ReLU² option gives the codes and scales of
+    `mxfp8_e4m3_quantize(relu_squared(x))`, bit for bit: GEMM-output-like rows,
+    an all-negative block (zeros after ReLU), large and tiny magnitudes."""
+    from vllm.model_executor.layers.activation import ReLUSquaredActivation
+
+    g = torch.Generator(device="cuda").manual_seed(num_rows)
+    x = torch.randn(num_rows, 8192, generator=g, device="cuda") * 3
+    x[0, :32] = -x[0, :32].abs() - 1  # every value negative
+    x[-1, 32:64] *= 1e6
+    x[-1, 64:96] *= 1e-20
+    x = x.bfloat16()
+
+    want_q, want_s = mxfp8_e4m3_quantize(ReLUSquaredActivation()(x))
+    got_q, got_s = mxfp8_e4m3_quantize_relu2(x)
+
+    torch.testing.assert_close(got_s, want_s, rtol=0, atol=0)
+    torch.testing.assert_close(
+        got_q.view(torch.uint8), want_q.view(torch.uint8), rtol=0, atol=0
     )
 
 
