@@ -216,7 +216,7 @@ fn render_developer_message(
     opens_thinking: bool,
     add_generation_prompt: bool,
 ) -> Result<()> {
-    if content.is_empty() {
+    if content.is_empty() && tools.is_empty() {
         bail_invalid_messages!("invalid DeepSeek V3.2 developer message: empty content");
     }
 

@@ -413,13 +413,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         intermediate_cache3 = _resize_cache(workspace2, (num_tokens, top_k_num, K))
         hooked = self._uses_post_gemm2_hook(num_tokens)
         defer = (hooked or self.defer_finalize) and num_tokens > 0
-        if defer and (
-            apply_router_weight_on_input
-            or (not hooked and self._lora_context is not None)
-        ):
+        if defer and (apply_router_weight_on_input or self._lora_context is not None):
             raise NotImplementedError(
-                "Deferred finalize needs unweighted GEMM2 rows; LoRA requires "
-                "a post-GEMM2 hook."
+                "Deferred finalize needs unweighted GEMM2 rows; it supports neither "
+                "router weights on the input nor LoRA."
             )
 
         # Under EP, drop the top-k slots routed to remote experts at alignment
@@ -523,6 +520,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         num_tokens_post_padded_lora = None
         token_lora_mapping = None
         lora_context = self._lora_context
+        aux_stream = lora_context and lora_context.aux_stream_for(num_tokens)
         if lora_unquantized_hidden_states is not None:
             lora_x = lora_unquantized_hidden_states
         elif (
@@ -577,7 +575,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 C_is_sorted=use_sorted_a,
             )
 
-        if lora_context is not None and lora_context.aux_stream is not None:
+        if lora_context is not None and aux_stream is not None:
             # add_inputs=False: kernel overwrites lora_delta_w13. zeros (not
             # empty) so untouched rows -- e.g. blocks where every program
             # early-exits because lora_id<0 -- stay at zero and the trailing
@@ -605,7 +603,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 _lora_w13_fn,
                 lora_context.events[0],
                 lora_context.events[1],
-                lora_context.aux_stream,
+                aux_stream,
             )
             (
                 sorted_token_ids_lora,
@@ -765,14 +763,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 A_is_sorted=use_sorted_a,
             )
 
-        # W2 LoRA takes one input per route. Its kernels also multiply by the
-        # supplied weights; a post-GEMM2 hook needs the unweighted delta.
-        w2_lora_weights = (
-            torch.ones_like(topk_weights)
-            if hooked and lora_context is not None
-            else topk_weights
-        )
-        if lora_context is not None and lora_context.aux_stream is not None:
+        if lora_context is not None and aux_stream is not None:
             lora_delta_w2 = torch.zeros_like(intermediate_cache3)
 
             def _lora_w2_fn():
@@ -780,7 +771,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     lora_context,
                     y=lora_delta_w2,
                     x=intermediate_cache2,
-                    topk_weights=w2_lora_weights,
+                    topk_weights=topk_weights,
                     sorted_token_ids_lora=sorted_token_ids_lora,
                     expert_ids_lora=expert_ids_lora,
                     num_tokens_post_padded_lora=num_tokens_post_padded_lora,
@@ -798,7 +789,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 _lora_w2_fn,
                 lora_context.events[2],
                 lora_context.events[3],
-                lora_context.aux_stream,
+                aux_stream,
             )
             intermediate_cache3.add_(lora_delta_w2)
         else:
@@ -808,7 +799,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     lora_context,
                     y=intermediate_cache3,
                     x=intermediate_cache2,
-                    topk_weights=w2_lora_weights,
+                    topk_weights=topk_weights,
                     sorted_token_ids_lora=sorted_token_ids_lora,
                     expert_ids_lora=expert_ids_lora,
                     num_tokens_post_padded_lora=num_tokens_post_padded_lora,

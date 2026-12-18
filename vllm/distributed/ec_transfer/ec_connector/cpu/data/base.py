@@ -6,6 +6,15 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 
+class PartialTransferError(RuntimeError):
+    """Raised by post_read() when transfer submission failed after one or more
+    RDMA descriptors may already be in flight for `handle`."""
+
+    def __init__(self, message: str, handle: Any) -> None:
+        super().__init__(message)
+        self.handle = handle
+
+
 class DataTransport(ABC):
     """Interface wrapping the NIXL data-plane for EC block transfers.
 
@@ -48,10 +57,13 @@ class DataTransport(ABC):
         agent_name: str,
         remote_indices: list[int],
         notif_msg: bytes,
+        deadline: float | None = None,
     ) -> Any:
         """Issue a consumer-initiated READ using the stored dlist for agent_name.
 
-        Returns a transfer handle for use with check_xfer_state / release_xfer_handle.
+        Returns a transfer handle for use with check_xfer_state / release_xfer_handle,
+        or None if *deadline* (monotonic seconds) was reached before submitting
+        the transfer.
         """
 
     @abstractmethod

@@ -5,12 +5,11 @@
 Every expert backend stops after GEMM2 and hands its rows to the finalizer.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -130,9 +129,7 @@ def uses_modular_all2all(moe_config: FusedMoEConfig) -> bool:
     )
 
 
-def validate_deployment(
-    moe_config: FusedMoEConfig, *, kernel_routes: bool, supports_lora: bool = False
-) -> None:
+def validate_deployment(moe_config: FusedMoEConfig, *, kernel_routes: bool) -> None:
     """Reject deployments the post-expert norm cannot be spliced into."""
     parallel_config = moe_config.moe_parallel_config
     routing_method = moe_config.routing_method
@@ -144,9 +141,10 @@ def validate_deployment(
             f"route_scale == 1.0); this checkpoint classifies as "
             f"{routing_method.name}."
         )
-    if moe_config.is_lora_enabled and not supports_lora:
+    if moe_config.is_lora_enabled:
         raise NotImplementedError(
-            "This Muse Spark MoE backend does not support routed expert LoRA."
+            "Muse Spark post-expert norm does not support MoE LoRA: the LoRA "
+            "path applies the top-k weights alongside GEMM2."
         )
     if parallel_config.enable_eplb:
         raise NotImplementedError("Muse Spark post-expert norm does not support EPLB.")
@@ -164,33 +162,13 @@ def validate_deployment(
         )
 
 
-def _validate_route_major_deployment(
-    moe_config: FusedMoEConfig, *, supports_lora: bool = False
-) -> None:
-    validate_deployment(moe_config, kernel_routes=False, supports_lora=supports_lora)
+def _validate_route_major_deployment(moe_config: FusedMoEConfig) -> None:
+    validate_deployment(moe_config, kernel_routes=False)
     parallel_config = moe_config.moe_parallel_config
     if parallel_config.dp_size != 1 or parallel_config.pcp_size != 1:
         raise NotImplementedError(
             "Muse Spark Triton/Marlin currently requires DP1 and PCP1."
         )
-
-
-def _validate_quantized_route_major_deployment(moe: FusedMoEConfig) -> None:
-    if moe.is_lora_enabled and not current_platform.is_device_capability_family(90):
-        raise NotImplementedError("Muse Spark quantized expert LoRA requires Hopper.")
-    if moe.is_lora_enabled:
-        config = get_current_vllm_config_or_none()
-        # The one-shot kernel reads both factors using the output element type.
-        if (
-            config is None
-            or config.lora_config is None
-            or config.lora_config.lora_dtype != moe.in_dtype
-        ):
-            raise NotImplementedError(
-                "Muse Spark quantized expert LoRA requires the adapter dtype "
-                "to match the expert input dtype. Use --lora-dtype auto."
-            )
-    _validate_route_major_deployment(moe, supports_lora=True)
 
 
 # Decode-sized batches; larger ones keep the finalize + separate all-reduce.
@@ -621,20 +599,13 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
         quant_config: ModelOptNvFp4Config,
         moe_config: FusedMoEConfig,
     ) -> None:
-        # Humming cannot apply the LoRA delta before Muse expert normalization.
-        if (
-            moe_config.moe_backend == "auto"
-            and moe_config.is_lora_enabled
-            and current_platform.is_device_capability_family(90)
-        ):
-            moe_config = replace(moe_config, moe_backend="marlin")
         super().__init__(quant_config, moe_config)
         self.use_route_major = (
             self.nvfp4_backend == NvFp4MoeBackend.MARLIN
             and current_platform.is_device_capability_family(90)
         )
         if self.use_route_major:
-            _validate_quantized_route_major_deployment(moe_config)
+            _validate_route_major_deployment(moe_config)
             if not self.moe.is_act_and_mul:
                 raise NotImplementedError("MuseSpark Marlin requires SwiGLU.")
             logger.info_once(
@@ -734,13 +705,13 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def _process_hopper_marlin_weights(self, layer: "MuseSparkRoutedExperts") -> None:
+        # Keep the SiLU gate input exact; the up-side gain is compensated in
+        # GEMM2, not left to RMSNorm's approximate scale invariance.
         scales = layer.w13_weight_scale_2.data
         w13_weight_scale_2 = scales[:, 0].contiguous()
-        up_to_gate = scales[:, 1] / scales[:, 0]
-        w2_weight_scale_2 = layer.w2_weight_scale_2.data
-        if not self.moe.is_lora_enabled:
-            # With no adapter, folding the up-side gain into GEMM2 is equivalent.
-            w2_weight_scale_2 = (w2_weight_scale_2 * up_to_gate).contiguous()
+        w2_weight_scale_2 = (
+            layer.w2_weight_scale_2.data * (scales[:, 1] / scales[:, 0])
+        ).contiguous()
 
         (
             w13,
@@ -787,14 +758,6 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
             backend=NvFp4MoeBackend.MARLIN,
             routing_tables=layer._expert_routing_tables(),
         )
-        if self.moe.is_lora_enabled:
-            # Keep live adapters independent of the checkpoint's up/gate ratio.
-            # Refill in place on reload for already captured CUDA graphs.
-            experts = self.moe_kernel.fused_experts
-            assert isinstance(experts, MarlinExperts)
-            experts.up_projection_scale = refill_derived(
-                layer, "_up_projection_scale", up_to_gate
-            )
         self.moe_kernel.fused_experts.keep_constants(layer)
 
     def get_fused_moe_quant_config(
@@ -820,7 +783,7 @@ class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
     def __init__(self, moe: FusedMoEConfig) -> None:
         self.use_route_major = current_platform.is_device_capability_family(90)
         if self.use_route_major:
-            _validate_route_major_deployment(moe, supports_lora=True)
+            _validate_route_major_deployment(moe)
             FusedMoEMethodBase.__init__(self, moe)
             self.unquantized_backend = UnquantizedMoeBackend.TRITON
             self.experts_cls = TritonExperts
@@ -868,7 +831,7 @@ class MuseSparkFp8FusedMoE(Fp8PtpcOnlineMoEMethod):
                 "Muse Spark online MoE quantization supports fp8_per_channel "
                 f"only; got {quant_key}."
             )
-        _validate_quantized_route_major_deployment(moe)
+        _validate_route_major_deployment(moe)
         supported, reason = TritonExperts.is_supported_config(
             TritonExperts,
             moe,
