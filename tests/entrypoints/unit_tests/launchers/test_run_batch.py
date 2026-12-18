@@ -1140,8 +1140,9 @@ async def test_download_bytes_rejects_internal_ip():
 
 
 @pytest.mark.asyncio
-async def test_download_bytes_allows_permitted_domain():
-    """HTTP URLs whose hostname IS in the allowlist must be fetched."""
+@pytest.mark.parametrize("allowed_domain", ["example.com", "Example.COM"])
+async def test_download_bytes_allows_permitted_domain(allowed_domain: str):
+    """HTTP URLs whose hostname IS in the allowlist, in any case, are fetched."""
     url = "https://example.com/audio.wav"
     expected = b"audio-bytes"
     mock_session = _make_aiohttp_mocks(expected)
@@ -1151,7 +1152,7 @@ async def test_download_bytes_allows_permitted_domain():
         return_value=mock_session,
     ):
         result = await download_bytes_from_url(
-            url, allowed_media_domains=["example.com"]
+            url, allowed_media_domains=[allowed_domain]
         )
     assert result == expected
 

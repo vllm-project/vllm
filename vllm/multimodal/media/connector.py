@@ -247,9 +247,10 @@ class MediaConnector:
             allowed_local_media_path_ = None
 
         self.allowed_local_media_path = allowed_local_media_path_
-        if allowed_media_domains is None:
-            allowed_media_domains = []
-        self.allowed_media_domains = allowed_media_domains
+        # Host names are case-insensitive and `parse_url` lowercases them.
+        self.allowed_media_domains = [
+            domain.strip().lower() for domain in allowed_media_domains or []
+        ]
         self.decoded_budget = decoded_budget
         self.download_budget = download_budget
 

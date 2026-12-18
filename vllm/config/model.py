@@ -273,7 +273,7 @@ class ModelConfig:
     be enabled in trusted environments."""
     allowed_media_domains: list[str] | None = None
     """If set, only media URLs that belong to this domain can be used for
-    multi-modal inputs. """
+    multi-modal inputs. Domains are matched case-insensitively."""
     revision: str | None = None
     """The specific model version to use. It can be a branch name, a tag name,
     or a commit id. If unspecified, will use the default version."""
