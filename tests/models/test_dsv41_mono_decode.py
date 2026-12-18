@@ -1771,23 +1771,31 @@ def test_q_quant_gate_and_given_weights(monkeypatch):
     monkeypatch.setattr(ops.envs, "VLLM_BATCH_INVARIANT", True, raising=False)
     assert not gate(hidden, weight)
 
-    seen: dict = {}
-
-    def quant(q, positions, cos_sin_cache, weights, weights_scale, **kwargs):
-        seen.update(kwargs)
-        return q, torch.zeros(7, 32, 4, dtype=torch.uint8), weights
-
-    monkeypatch.setattr(ops, "q_rope_mxfp4_quant", quant)
+    calls: list[str] = []
     weights = torch.ones(7, 32)
-    (_, q_scale), w = ops.rocm_mxfp4_indexer_q_quant(
-        torch.arange(7),
-        torch.zeros(7, 32, 128),
-        torch.zeros(8, 64),
-        weights,
-        1.0,
-        1.0,
-        hidden_states=hidden,
-        weights_proj=weight,
-    )
-    assert seen == {"hidden_states": None, "weights_proj": None}
-    assert w is weights and q_scale.shape == (7, 32)
+    scale = torch.zeros(7, 32, 4, dtype=torch.uint8)
+
+    def aiter_quant(q, positions, cos_sin_cache, given, weights_scale):
+        calls.append("aiter")
+        return q, scale, given
+
+    def project(q, positions, cos_sin_cache, hidden_states, weights_proj, scale_):
+        calls.append("project")
+        assert hidden_states is hidden and weights_proj is weight
+        return q, scale, weights
+
+    monkeypatch.setattr(ops, "_aiter_indexer_cache_ops", lambda: (None, aiter_quant))
+    monkeypatch.setattr(ops, "q_rope_mxfp4_quant_project", project)
+    for given in (weights, None):
+        (_, q_scale), w = ops.rocm_mxfp4_indexer_q_quant(
+            torch.arange(7),
+            torch.zeros(7, 32, 128),
+            torch.zeros(8, 64),
+            given,
+            1.0,
+            1.0,
+            hidden_states=hidden,
+            weights_proj=weight,
+        )
+        assert w is weights and q_scale.shape == (7, 32)
+    assert calls == ["aiter", "project"]
