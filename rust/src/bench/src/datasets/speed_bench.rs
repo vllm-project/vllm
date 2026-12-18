@@ -78,7 +78,8 @@ pub async fn download_speed_bench(config: SpeedBenchConfig) -> Result<String> {
                         continue;
                     }
                     return Err(BenchError::Config(format!(
-                        "SPEED-Bench download failed after {max_retries} retries: {e}"
+                        "SPEED-Bench download of config '{config_name}' at offset {offset} \
+                         failed after {max_retries} retries: {e}"
                     )));
                 }
             };
@@ -90,22 +91,29 @@ pub async fn download_speed_bench(config: SpeedBenchConfig) -> Result<String> {
 
             if !resp.status().is_success() {
                 return Err(BenchError::Config(format!(
-                    "SPEED-Bench API returned HTTP {}",
+                    "SPEED-Bench API returned HTTP {} for config '{config_name}' at offset \
+                     {offset}",
                     resp.status()
                 )));
             }
 
             data = Some(resp.json().await.map_err(|e| {
-                BenchError::Config(format!("Failed to parse SPEED-Bench API response: {e}"))
+                BenchError::Config(format!(
+                    "Failed to parse SPEED-Bench API response for config '{config_name}' at \
+                     offset {offset}: {e}"
+                ))
             })?);
             break;
         }
 
         let data = data.unwrap();
 
-        let rows = data["rows"]
-            .as_array()
-            .ok_or_else(|| BenchError::Config("No 'rows' in API response".into()))?;
+        let rows = data["rows"].as_array().ok_or_else(|| {
+            BenchError::Config(format!(
+                "No 'rows' in SPEED-Bench API response for config '{config_name}' at offset \
+                 {offset}"
+            ))
+        })?;
 
         if rows.is_empty() {
             break;
@@ -170,8 +178,11 @@ pub fn load_speed_bench_dataset(
     let content = fs::read_to_string(dataset_path)
         .map_err(|e| BenchError::Config(format!("Failed to read SPEED-Bench file: {e}")))?;
 
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&content)
-        .map_err(|e| BenchError::Config(format!("Invalid JSON in SPEED-Bench file: {e}")))?;
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&content).map_err(|e| {
+        BenchError::Config(format!(
+            "Invalid JSON in SPEED-Bench file '{dataset_path}': {e}"
+        ))
+    })?;
 
     // Filter entries
     let mut filtered: Vec<&serde_json::Value> = entries

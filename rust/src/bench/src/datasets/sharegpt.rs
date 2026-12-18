@@ -58,8 +58,11 @@ pub fn load_sharegpt_dataset(
     let content = fs::read_to_string(dataset_path)
         .map_err(|e| BenchError::Config(format!("Failed to read ShareGPT file: {e}")))?;
 
-    let data: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| BenchError::Config(format!("Invalid JSON in ShareGPT file: {e}")))?;
+    let data: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+        BenchError::Config(format!(
+            "Invalid JSON in ShareGPT file '{dataset_path}': {e}"
+        ))
+    })?;
 
     let entries = data
         .as_array()

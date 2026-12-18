@@ -335,20 +335,25 @@ impl LoadedTiktokenConfig {
             .map_err(|error| backend!("failed to read tiktoken file: {}", error.as_report()))?;
         let mut encoder: FxHashMap<Vec<u8>, u32> =
             FxHashMap::with_capacity_and_hasher(content.lines().count(), Default::default());
-        for line in content.lines() {
+        for (index, line) in content.lines().enumerate() {
             if line.is_empty() {
                 continue;
             }
+            let at = || format!("{}:{}", path.display(), index + 1);
             let mut parts = line.split_whitespace();
-            let token_b64 =
-                parts.next().ok_or_else(|| backend!("missing token in tiktoken file"))?;
-            let rank_str = parts.next().ok_or_else(|| backend!("missing rank in tiktoken file"))?;
-            let token_bytes = base64::engine::general_purpose::STANDARD
-                .decode(token_b64)
-                .map_err(|error| backend!("invalid base64 in tiktoken file: {error}"))?;
+            let token_b64 = parts
+                .next()
+                .ok_or_else(|| backend!("missing token in tiktoken file at {}", at()))?;
+            let rank_str = parts
+                .next()
+                .ok_or_else(|| backend!("missing rank in tiktoken file at {}", at()))?;
+            let token_bytes =
+                base64::engine::general_purpose::STANDARD.decode(token_b64).map_err(|error| {
+                    backend!("invalid base64 in tiktoken file at {}: {error}", at())
+                })?;
             let rank: u32 = rank_str
                 .parse()
-                .map_err(|error| backend!("invalid rank in tiktoken file: {error}"))?;
+                .map_err(|error| backend!("invalid rank in tiktoken file at {}: {error}", at()))?;
             encoder.insert(token_bytes, rank);
         }
 
@@ -607,6 +612,25 @@ mod tests {
         let path = dir.join("sparse-rank.tiktoken");
         fs::write(&path, content).expect("write sparse-rank tiktoken file");
         path
+    }
+
+    #[test]
+    fn tiktoken_load_error_names_the_physical_line() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join("bad.tiktoken");
+        fs::write(&path, "IQ== 0\n\nIg== x\n").expect("write tiktoken file");
+
+        let Err(error) = TiktokenTokenizer::new_riptoken(&path, DEFAULT_OPTIONS) else {
+            panic!("a malformed rank should fail to load");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "tokenizer error: invalid rank in tiktoken file at {}:3: invalid digit \
+                 found in string",
+                path.display()
+            )
+        );
     }
 
     /// Build a `TiktokenTokenizer` with each backend from a BPE file.

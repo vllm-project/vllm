@@ -47,11 +47,12 @@ impl TiktokenTokenizer {
 
         let mut encoder: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
 
-        for line in content.lines() {
+        for (index, line) in content.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
+            let at = || format!("{}:{}", model_path.display(), index + 1);
             let mut parts = line.split_whitespace();
             let b64 = match parts.next() {
                 Some(s) => s,
@@ -63,12 +64,13 @@ impl TiktokenTokenizer {
             };
 
             use base64::Engine;
-            let token_bytes = base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .map_err(|e| BenchError::Tokenizer(format!("Invalid base64 in model file: {e}")))?;
+            let token_bytes =
+                base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| {
+                    BenchError::Tokenizer(format!("Invalid base64 in model file at {}: {e}", at()))
+                })?;
             let rank: u32 = rank_str
                 .parse()
-                .map_err(|e| BenchError::Tokenizer(format!("Invalid rank: {e}")))?;
+                .map_err(|e| BenchError::Tokenizer(format!("Invalid rank at {}: {e}", at())))?;
             encoder.insert(token_bytes, rank);
         }
 
@@ -578,6 +580,27 @@ fn find_unescaped(s: &str, ch: char) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_file_error_names_the_physical_line() {
+        let dir = std::env::temp_dir().join(format!("vllm-bench-tiktoken-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.model");
+        fs::write(&path, "IQ== 0\n\nIg== x\n").unwrap();
+
+        let Err(error) = TiktokenTokenizer::from_file(&path, HashMap::new(), Vec::new(), None)
+        else {
+            panic!("a malformed rank should fail to load");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Tokenizer error: Invalid rank at {}:3: invalid digit found in string",
+                path.display()
+            )
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn builtin_allowed_tokens_are_decodable() {
