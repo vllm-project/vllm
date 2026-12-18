@@ -39,6 +39,15 @@ from vllm.models.deepseek_v41.common.vl_cudagraph import (
 from vllm.platforms import current_platform
 
 
+def test_deepseek_v41_vl_lora_support() -> None:
+    from vllm.model_executor.models.interfaces import supports_lora
+    from vllm.models.deepseek_v41.amd import vl_model as amd
+    from vllm.models.deepseek_v41.nvidia import vl_model as nvidia
+
+    assert supports_lora(nvidia.DeepseekV41ForCausalLM)
+    assert not supports_lora(amd.DeepseekV41ForCausalLM)
+
+
 class _FakeLanguageModel(nn.Module):
     def __init__(self) -> None:
         super().__init__()

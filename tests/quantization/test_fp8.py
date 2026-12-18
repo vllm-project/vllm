@@ -315,8 +315,8 @@ def test_deepseek_v41_vl_mapper_routes_linear_scales(
     """The VL wrapper must map `.scale` keys to the parameter the linear
     quant method registers, as the text model does. A hardcoded
     `weight_scale_inv` raised KeyError for native MXFP8 checkpoints."""
+    from vllm.models.deepseek_v41.common import vl_model as vl_module
     from vllm.models.deepseek_v41.nvidia import model as model_module
-    from vllm.models.deepseek_v41.nvidia import vl_model as vl_module
 
     vllm_config = SimpleNamespace(
         quant_config=SimpleNamespace(weight_block_size=weight_block_size)
@@ -327,7 +327,10 @@ def test_deepseek_v41_vl_mapper_routes_linear_scales(
     )
     assert resolved == scale_name
 
-    mapper = vl_module._make_deepseek_v4_vl_weights_mapper(expert_dtype, resolved)
+    text_mapper = model_module._make_deepseek_v4_weights_mapper(expert_dtype, resolved)
+    mapper = vl_module._make_deepseek_v4_vl_weights_mapper(text_mapper)
+    assert mapper.map_name("head.weight") == "language_model.lm_head.weight"
+    assert mapper.map_name("image_start") == "image_start"
     weight = torch.empty(0)
     mapped = [
         name
@@ -360,6 +363,7 @@ def test_deepseek_v41_engram_scale_accepts_quark_name():
     `\\.scale$` rules only match a literal `.scale` suffix, so without an
     explicit rule the tensor is never routed and loading fails."""
     from vllm.models.deepseek_v41.amd import model as model_module
+    from vllm.models.deepseek_v41.common import vl_model as vl_module
 
     mapper = model_module._make_deepseek_v4_weights_mapper("fp4", "weight_scale")
     weight = torch.empty(0)
@@ -376,6 +380,11 @@ def test_deepseek_v41_engram_scale_accepts_quark_name():
         "model.layers.1.engram.embed_tokens.weight_scale_inv",
         "model.layers.1.engram.embed_tokens.weight_scale_inv",
     ]
+
+    vl_mapper = vl_module._make_deepseek_v4_vl_weights_mapper(mapper)
+    assert vl_mapper.map_name("layers.1.engram.embed.weight_scale") == (
+        "language_model.model.layers.1.engram.embed_tokens.weight_scale_inv"
+    )
 
 
 def test_deepseek_v41_declines_quark_configs():
