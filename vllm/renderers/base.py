@@ -30,6 +30,7 @@ from vllm.inputs import (
     TokensPrompt,
     build_enc_dec_input,
     embeds_input,
+    split_enc_dec_input,
     tokens_input,
 )
 from vllm.logger import init_logger
@@ -72,6 +73,7 @@ from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.renderers.chat_utils import (
         ChatCompletionMessageParam,
         ConversationMessage,
@@ -82,6 +84,64 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+
+def shm_cache_hand_outs(engine_inputs: Sequence[EngineInput]) -> list[str]:
+    """Return the hashes of the items that the shared memory cache handed out to
+    the given rendered requests, once per hand-out.
+
+    Items sent with their payload were not written to the ring, so they are
+    skipped.
+    """
+    return [
+        mm_hash
+        for engine_input in engine_inputs
+        for singleton in split_enc_dec_input(engine_input)
+        if singleton is not None and singleton["type"] == "multimodal"
+        for modality, mm_hashes in singleton["mm_hashes"].items()
+        for mm_hash, item in zip(mm_hashes, singleton["mm_kwargs"].get(modality, ()))
+        if item is not None and "address" in item
+    ]
+
+
+def discard_unsent_inputs(
+    renderer: "BaseRenderer", engine_inputs: Sequence[EngineInput]
+) -> None:
+    """Undo what rendering recorded for the multimodal items of rendered
+    requests that are rejected before they are sent to the engine.
+
+    Rendering recorded the items as sent, so the sender cache resends them next
+    time. The shared memory cache also handed them out to the workers, which
+    never read them, so their hand-outs are released.
+    """
+    renderer.queue_mm_cache_invalidations(
+        [
+            mm_hash
+            for engine_input in engine_inputs
+            for singleton in split_enc_dec_input(engine_input)
+            if singleton is not None and singleton["type"] == "multimodal"
+            for mm_hashes in singleton["mm_hashes"].values()
+            for mm_hash in mm_hashes
+        ]
+    )
+    renderer.queue_mm_cache_releases(shm_cache_hand_outs(engine_inputs))
+
+
+def discard_unsent_mm_features(
+    renderer: "BaseRenderer", mm_features: "Sequence[MultiModalFeatureSpec] | None"
+) -> None:
+    """Like `discard_unsent_inputs`, for the items of a processed request."""
+    if not mm_features:
+        return
+    mm_hashes = [f.mm_hash or f.identifier for f in mm_features]
+    renderer.queue_mm_cache_invalidations(mm_hashes)
+    renderer.queue_mm_cache_releases(
+        [
+            mm_hash
+            for mm_hash, f in zip(mm_hashes, mm_features)
+            if f.data is not None and "address" in f.data
+        ]
+    )
 
 
 _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
@@ -199,6 +259,8 @@ class BaseRenderer(ABC, Generic[_T]):
 
         self._mm_processor_cache: BaseMultiModalProcessorCache | None = None
         self._pending_mm_cache_invalidations: set[str] = set()
+        # One entry per hand-out of a request rejected before being sent.
+        self._pending_mm_cache_releases: list[str] = []
         self._mm_cache_invalidation_lock = Lock()
 
         # A second processor with its own processor-only cache.
@@ -482,6 +544,27 @@ class BaseRenderer(ABC, Generic[_T]):
             return
         with self._mm_cache_invalidation_lock:
             self._pending_mm_cache_invalidations.update(pending)
+
+    def queue_mm_cache_releases(self, mm_hashes: Sequence[str]) -> None:
+        """Queue hand-outs of a request rejected before it was sent to the engine.
+
+        Applied at the next render, like invalidations, so they never race with
+        concurrent processing on the sender cache.
+        """
+        if self.mm_processor_cache is None or not mm_hashes:
+            return
+        with self._mm_cache_invalidation_lock:
+            self._pending_mm_cache_releases.extend(mm_hashes)
+
+    def _drain_mm_cache_releases(self) -> None:
+        cache = self.mm_processor_cache
+        if cache is None:
+            return
+        with self._mm_cache_invalidation_lock:
+            pending = self._pending_mm_cache_releases
+            self._pending_mm_cache_releases = []
+        if pending:
+            cache.release_unsent_items(pending)
 
     def _drain_mm_cache_invalidations(self) -> None:
         cache = self.mm_processor_cache
@@ -1183,6 +1266,7 @@ class BaseRenderer(ABC, Generic[_T]):
         skip_mm_cache: bool = False,
     ) -> "MultiModalInput":
         self._drain_mm_cache_invalidations()
+        self._drain_mm_cache_releases()
         mm_processor = self.get_mm_processor()
 
         mm_req_id = f"renderer{self.api_process_rank}-mm-{self._mm_req_counter.inc(1)}"

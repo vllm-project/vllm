@@ -7,7 +7,7 @@ import time
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from copy import copy
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import vllm.envs as envs
 from vllm import TokensPrompt
@@ -44,10 +44,12 @@ from vllm.logger import configure_logging_if_needed, init_logger
 from vllm.lora.dp_manager import create_dp_lora_manager
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.profiler.wrapper import TorchProfilerWrapper, create_frontend_profiler
 from vllm.renderers import renderer_from_config
+from vllm.renderers.base import discard_unsent_inputs, discard_unsent_mm_features
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tasks import SupportedTask
@@ -78,7 +80,7 @@ from vllm.v1.engine.output_processor import (
     RequestOutputCollector,
     StreamingInputOutputCollector,
 )
-from vllm.v1.engine.parallel_sampling import ParentRequest
+from vllm.v1.engine.parallel_sampling import ParentRequest, share_mm_features
 from vllm.v1.executor import Executor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
 from vllm.v1.kv_hints import KvHintsEnvelope
@@ -427,6 +429,21 @@ class AsyncLLM(EngineClient):
                 self._record_admission_rejection("max_num_queued_tokens")
                 raise MaxQueuedTokensError()
 
+    def _check_admission_of(
+        self,
+        mm_features: list[MultiModalFeatureSpec] | None,
+        n: int,
+        request_id: str,
+    ) -> None:
+        """Check admission of a processed request. A rejected request is never
+        sent to the engine, so undo what rendering recorded for its items."""
+        try:
+            self.check_admission(n, request_id)
+        except Exception:
+            if mm_features:
+                discard_unsent_mm_features(self.renderer, mm_features)
+            raise
+
     def _record_admission_rejection(self, reason: str) -> None:
         """Increment the frontend admission rejection counter if logging is on."""
         if self.logger_manager is not None:
@@ -477,6 +494,8 @@ class AsyncLLM(EngineClient):
             and not is_pooling
             and params.prompt_logprobs
         ):
+            if isinstance(prompt, dict) and "type" in prompt:
+                discard_unsent_inputs(self.renderer, [cast(EngineInput, prompt)])
             raise VLLMValidationError(
                 "--kv-sharing-fast-prefill produces incorrect logprobs for "
                 "prompt tokens, please disable it when the requests need "
@@ -566,7 +585,13 @@ class AsyncLLM(EngineClient):
         if reasoning_parser_kwargs is not None:
             request.reasoning_parser_kwargs = reasoning_parser_kwargs
 
-        await self._dp_lora_manager.ensure_loaded(request.lora_request)
+        try:
+            await self._dp_lora_manager.ensure_loaded(request.lora_request)
+        except BaseException:
+            # The request is not sent to the engine, also when the caller is
+            # cancelled while the adapter loads.
+            discard_unsent_mm_features(self.renderer, request.mm_features)
+            raise
         self.input_processor.assign_request_id(request)
 
         # We start the output_handler on the first call to add_request() so
@@ -590,14 +615,18 @@ class AsyncLLM(EngineClient):
         # Fan out child requests (for n>1).
         parent_request = ParentRequest(request)
         child_requests: list[EngineCoreRequest] = []
+        mm_features = share_mm_features(request.mm_features)
         for idx in range(parent_params.n):
             request_id, child_params = parent_request.get_child_info(idx)
             child_request = request if idx == parent_params.n - 1 else copy(request)
             child_request.request_id = request_id
             child_request.sampling_params = child_params
+            child_request.mm_features = mm_features
             child_requests.append(child_request)
 
-        self.check_admission(parent_params.n, parent_request.request_id)
+        self._check_admission_of(
+            mm_features, parent_params.n, parent_request.request_id
+        )
         try:
             for idx, child_request in enumerate(child_requests):
                 self.output_processor.add_request(
@@ -624,7 +653,7 @@ class AsyncLLM(EngineClient):
         if parent_req is None and not self.output_processor.has_request(
             request.request_id
         ):
-            self.check_admission(request_id=request.request_id)
+            self._check_admission_of(request.mm_features, 1, request.request_id)
 
         # Register locally before the first await so concurrent tasks see this request.
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
