@@ -2313,6 +2313,38 @@ def _start_load(scheduler: Scheduler, request: Request, num_tokens: int) -> None
     connector.config = pd_utils.MockKVConfig()
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+def test_remote_window_becomes_local_only_after_load(indexed: bool):
+    """The same transfer rebuilds the local tree from either lookup format."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
+        MooncakeStoreCoordinator,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
+        TailKeyBoundary,
+    )
+
+    groups = LAYOUTS["swa"]()
+    scheduler = _load_scheduler(True, "snapshot", groups=groups)
+    coord = MooncakeStoreCoordinator(groups, BS, BS)
+    tokens = list(range(69))
+    request = _request(tokens)
+    hashes = request.block_hashes
+    keys = {(0, h) for h in hashes} | {(1, h) for h in hashes[1:]}
+    snapshots = {hashes[3]: (TailKeyBoundary(0, 64), TailKeyBoundary(1, 64))}
+    hit, masks = coord.match(hashes, 68, snapshots if indexed else keys)
+    assert masks == ([True] * 4, [False, True, True, True])
+    _start_load(scheduler, request, hit.hit_length)
+    assert not _cache(scheduler).nodes
+    _step(scheduler, finished_recving={request.request_id})
+    while scheduler.requests:
+        _step(scheduler)
+    # The store can now evict everything. This fork reads only local blocks.
+    snapshots.clear()
+    keys.clear()
+    assert _hit(scheduler, tokens[:64] + [777]) == 64
+    check_cache(_cache(scheduler), quiescent=True)
+
+
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 @pytest.mark.parametrize("hybrid", [False, True])
 def test_async_load_extends_the_local_hit(hybrid: bool, mode: str):
