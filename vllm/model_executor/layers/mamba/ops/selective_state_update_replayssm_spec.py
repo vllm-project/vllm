@@ -52,18 +52,28 @@ def _replay_ring(
 
 
 @triton.jit
-def _verify_chunk(S, x, dt, A, B, C, has_next):
+def _verify_chunk(S, x, dt, A, B, C, has_next, USE_MMA: tl.constexpr):
     """Project the incoming state and add causal updates within one chunk."""
     t = tl.arange(0, dt.shape[0])
-    B = B.to(tl.float32)
     dt_x = dt[:, None] * x
     g = tl.cumsum(A * dt, axis=0)
 
     # Token j contributes (C_i . B_j) * exp(g_i - g_j) * dt_j * x_j to i >= j.
     causal = t[:, None] >= t[None, :]
     decay = tl.exp(tl.where(causal, g[:, None] - g[None, :], -float("inf")))
-    cb = tl.sum(C[:, None, :] * B[None, :, :], axis=2)
-    out = tl.exp(g)[:, None] * tl.sum(C[:, None, :] * S[None, :, :], axis=2)
+    if USE_MMA:
+        # As in GDN ReplaySSM, retain the FP32 state's residual in a second
+        # BF16 product. B and C are already BF16.
+        hi = S.to(tl.bfloat16)
+        lo = (S - hi.to(tl.float32)).to(tl.bfloat16)
+        cb = tl.dot(C, tl.trans(B))
+        cs = tl.dot(C, tl.trans(hi), tl.dot(C, tl.trans(lo)))
+    else:
+        B = B.to(tl.float32)
+        C = C.to(tl.float32)
+        cb = tl.sum(C[:, None, :] * B[None, :, :], axis=2)
+        cs = tl.sum(C[:, None, :] * S[None, :, :], axis=2)
+    out = tl.exp(g)[:, None] * cs
     out += tl.sum((cb * decay)[:, :, None] * dt_x[None, :, :], axis=1)
 
     # The final chunk only needs outputs. Acceptance is committed via the ring.
@@ -139,6 +149,7 @@ def _replayssm_spec_kernel(
     stride_out_dim,
     DT_SOFTPLUS: tl.constexpr,
     MAX_WINDOW: tl.constexpr,
+    USE_MMA: tl.constexpr,
     RING_BUFFER_LEN: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
@@ -221,13 +232,15 @@ def _replayssm_spec_kernel(
     MAX_SEQLEN: tl.constexpr = RING_BUFFER_LEN - MAX_WINDOW
     # Handle the remainder first, leaving a full final chunk with no carry.
     # For example, T=6 splits as 2 + 4 and T=7 as 1 + 2 + 4.
-    WIDTHS: tl.constexpr = (1, 2, 4)
+    WIDTHS: tl.constexpr = (8,) if USE_MMA else (1, 2, 4)
     REM: tl.constexpr = MAX_SEQLEN % 4
-    BOUNDS: tl.constexpr = (0, MAX_SEQLEN % 2, REM, MAX_SEQLEN)
+    BOUNDS: tl.constexpr = (
+        (0, MAX_SEQLEN) if USE_MMA else (0, MAX_SEQLEN % 2, REM, MAX_SEQLEN)
+    )
     # Skip the leading chunks if the row fits in one four-wide chunk instead.
     # For T=6, lengths 1-2 keep the two-wide chunk, 3-4 use only the four-wide
     # chunk, and 5-6 still use both.
-    if MAX_SEQLEN > 4 and REM != 0:
+    if not USE_MMA and MAX_SEQLEN > 4 and REM != 0:
         skip = tl.where((seqlen > REM) & (seqlen <= 4), REM, 0)
     else:
         skip = 0
@@ -262,7 +275,7 @@ def _replayssm_spec_kernel(
                     + offs_n[None, :] * stride_C_dstate,
                     mask=mask_bc,
                     other=0.0,
-                ).to(tl.float32)
+                )
                 dt = tl.load(
                     dt_ptr + token * stride_dt_token, mask=valid, other=0.0
                 ).to(tl.float32)
@@ -274,7 +287,7 @@ def _replayssm_spec_kernel(
                 x_f = x.to(tl.float32)
                 end = offset + WIDTHS[i]
                 has_next = end < MAX_SEQLEN and end < row_end
-                out, S = _verify_chunk(S, x_f, dt, A, B, C, has_next)
+                out, S = _verify_chunk(S, x_f, dt, A, B, C, has_next, USE_MMA)
                 if HAS_D:
                     out += x_f * D[None, :]
                 tl.store(
@@ -382,8 +395,15 @@ def selective_state_update_replayssm_spec(
     if batch == 0:
         return out
 
-    # H200 sweeps favor more parallel tiles up to 128 request-head pairs.
-    tile_m = 8 if batch * nheads <= 128 else 16
+    # On CUDA a single 8-row MMA tile replaces multiple narrow chunks.
+    use_mma = (
+        torch.version.cuda is not None
+        and 4 < max_seqlen <= 8
+        and B.dtype == C.dtype == torch.bfloat16
+        and dstate >= 16
+    )
+    small_batch = batch * nheads <= 128
+    tile_m = 8 if small_batch and not use_mma else 16
     block_size_m = min(triton.next_power_of_2(dim), tile_m)
     grid = (triton.cdiv(dim, block_size_m), batch, nheads)
     D_strides = (D.stride(0), D.stride(1)) if D is not None else (0, 0)
@@ -432,7 +452,8 @@ def selective_state_update_replayssm_spec(
             MAX_WINDOW=max_window,
             RING_BUFFER_LEN=ring_len,
             BLOCK_SIZE_M=block_size_m,
-            num_warps=1,
+            USE_MMA=use_mma,
+            num_warps=2 if small_batch and use_mma else 1,
         )
     return out
 
