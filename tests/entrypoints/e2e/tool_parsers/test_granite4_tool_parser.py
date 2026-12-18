@@ -29,7 +29,11 @@ def server():
         # numerics differ slightly from the cold single-pass prefill.
         "--no-enable-prefix-caching",
     ]
-    with RemoteOpenAIServer(model, args_for_model, max_wait_seconds=480) as server:
+    # Same reason: AITER MoE and GEMM kernels are not run-to-run repeatable (#70272).
+    env = {"VLLM_ROCM_USE_AITER": "0"}
+    with RemoteOpenAIServer(
+        model, args_for_model, env_dict=env, max_wait_seconds=480
+    ) as server:
         yield server
 
 
