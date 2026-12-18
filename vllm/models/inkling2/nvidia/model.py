@@ -18,6 +18,7 @@ import torch
 from torch import nn
 
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
@@ -25,6 +26,8 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Static
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -66,7 +69,7 @@ from .lora import (
     PACKED_MODULES_MAPPING,
 )
 from .lora import register as register_lora
-from .moe import Inkling2MoE, QuantFormat
+from .moe import Inkling2Experts, Inkling2MoE, QuantFormat
 from .ops.allreduce import Inkling2AllReduceWorkspace
 from .ops.attention import compute_log_scaling_tau
 from .ops.attn_res import attn_res
@@ -75,6 +78,8 @@ from .ops.norm import rms_norm
 from .ops.seq_parallel import SeqParallel
 from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ShortConv, conv_metadata
 from .vision import Inkling2VisionEncoder, VisionMetadata
+
+ExpertQuantConfig = Inkling2QuantConfig | OnlineQuantizationConfig | None
 
 
 class Inkling2LogitsProcessor(LogitsProcessor):
@@ -165,7 +170,7 @@ class Inkling2DecoderLayer(nn.Module):
         self,
         config: Inkling2ModelConfig,
         layer_id: int,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: ExpertQuantConfig,
         prefix: str,
         num_passes: int = 1,
     ) -> None:
@@ -205,11 +210,16 @@ class Inkling2DecoderLayer(nn.Module):
             config.hidden_size, eps, num_inputs=self.num_attn_inputs
         )
         self.mlp_norm = Inkling2RMSNorm(config.hidden_size, eps)
-        expert_format: QuantFormat = (
-            "mxfp8"
-            if quant_config is not None and quant_config.is_mxfp8_layer(layer_id)
-            else "nvfp4"
-        )
+        expert_format: QuantFormat = "nvfp4"
+        if isinstance(quant_config, OnlineQuantizationConfig):
+            expert_format = "mxfp8"
+            quant_config.quantized_layers[f"{prefix}.mlp.experts"] = (
+                "moe",
+                "mxfp8",
+                None,
+            )
+        elif quant_config is not None and quant_config.is_mxfp8_layer(layer_id):
+            expert_format = "mxfp8"
         self.mlp = Inkling2MoE(config, expert_format, config.layer_visit_ids(layer_id))
         self.attn_sconv, self.mlp_sconv = (
             Inkling2ShortConv(
@@ -249,7 +259,7 @@ class Inkling2Model(nn.Module):
     def __init__(
         self,
         config: Inkling2ModelConfig,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: ExpertQuantConfig,
         prefix: str,
     ) -> None:
         super().__init__()
@@ -295,7 +305,7 @@ class Inkling2Model(nn.Module):
         self,
         config: Inkling2ModelConfig,
         layer_id: int,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: ExpertQuantConfig,
         prefix: str,
     ) -> Inkling2DecoderLayer:
         return Inkling2DecoderLayer(config, layer_id, quant_config, prefix)
@@ -551,7 +561,18 @@ class Inkling2ForConditionalGeneration(
         super().__init__()
         config: Inkling2MMConfig = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
-        assert quant_config is None or isinstance(quant_config, Inkling2QuantConfig)
+        if isinstance(quant_config, OnlineQuantizationConfig):
+            if quant_config.args != QuantizationConfigArgs(
+                moe=QuantSpec(weight=kMxfp8Static)
+            ):
+                raise ValueError(
+                    "Inkling 2 supports online quantization of BF16 experts only "
+                    'with --quantization-config \'{"moe":"mxfp8"}\''
+                )
+            self.online_mxfp8 = True
+        else:
+            assert quant_config is None or isinstance(quant_config, Inkling2QuantConfig)
+            self.online_mxfp8 = False
         assert vllm_config.parallel_config.pipeline_parallel_size == 1
         if vllm_config.model_config.enable_prompt_embeds:
             # The reference applies embed_norm to raw input embeddings, which
@@ -787,6 +808,20 @@ class Inkling2ForConditionalGeneration(
                     continue
                 raise ValueError(f"Unexpected checkpoint tensor: {name}")
             param = params[name]
+            if self.online_mxfp8 and ".mlp.experts." in name:
+                prefix, _, projection = name.rpartition(".")
+                if (
+                    projection not in ("w13_weight", "w2_weight")
+                    or weight.dtype != torch.bfloat16
+                ):
+                    raise ValueError(
+                        f"{name}: online MXFP8 requires BF16 expert weights"
+                    )
+                experts = self.get_submodule(prefix)
+                assert isinstance(experts, Inkling2Experts)
+                experts.load_bf16_weight(projection, weight)
+                loaded.update((name, f"{name}_scale"))
+                continue
             if param.dtype != weight.dtype:
                 if ".mlp.experts." in name and weight.dtype == torch.bfloat16:
                     raise ValueError(
