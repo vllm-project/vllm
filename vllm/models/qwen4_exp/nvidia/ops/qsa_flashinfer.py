@@ -28,27 +28,11 @@ def _flashinfer_qsa_dtype_supported(
     """PrimTS Q/K/V/out dtype combinations accepted by the prefill wrapper."""
     cache_dtype = torch.float8_e4m3fn if kv_dtype == torch.uint8 else kv_dtype
     if q_dtype == torch.float8_e4m3fn:
-        return cache_dtype == q_dtype and out_dtype in (
-            torch.float16,
-            torch.bfloat16,
-        )
-    return (
-        q_dtype in (torch.float16, torch.bfloat16)
-        and cache_dtype == q_dtype
-        and out_dtype == q_dtype
+        return cache_dtype == q_dtype and out_dtype in (torch.float16, torch.bfloat16)
+    return q_dtype == cache_dtype == out_dtype and q_dtype in (
+        torch.float16,
+        torch.bfloat16,
     )
-
-
-def _resolve_q_out_dtypes(
-    kv_dtype: torch.dtype,
-    q_dtype: torch.dtype | None,
-    out_dtype: torch.dtype | None,
-) -> tuple[torch.dtype, torch.dtype]:
-    if q_dtype is None:
-        q_dtype = torch.float8_e4m3fn if kv_dtype == torch.uint8 else kv_dtype
-    if out_dtype is None:
-        out_dtype = torch.bfloat16 if q_dtype == torch.float8_e4m3fn else q_dtype
-    return q_dtype, out_dtype
 
 
 def is_flashinfer_qsa_supported(
@@ -59,14 +43,12 @@ def is_flashinfer_qsa_supported(
     num_heads: int,
     num_kv_heads: int,
     *,
-    q_dtype: torch.dtype | None = None,
-    out_dtype: torch.dtype | None = None,
+    q_dtype: torch.dtype,
+    out_dtype: torch.dtype,
 ) -> bool:
-    """Whether FlashInfer 0.7.4 can plan this geometry and dtype combination."""
-    q_dtype, out_dtype = _resolve_q_out_dtypes(kv_dtype, q_dtype, out_dtype)
+    """Whether FlashInfer can plan this geometry and dtype combination."""
     return (
-        current_platform.is_cuda()
-        and current_platform.is_device_capability_family(100)
+        current_platform.is_device_capability_family(100)
         and has_flashinfer()
         and _flashinfer_qsa_dtype_supported(q_dtype, kv_dtype, out_dtype)
         and block_size in (4, 8, 16, 32, 64, 128)
@@ -90,8 +72,8 @@ def get_workspace_size(
     kv_dtype: torch.dtype,
     device: torch.device,
     *,
-    q_dtype: torch.dtype | None = None,
-    out_dtype: torch.dtype | None = None,
+    q_dtype: torch.dtype,
+    out_dtype: torch.dtype,
 ) -> int:
     """Workspace bytes for the largest prefill. Only shapes matter, so
     placeholder tensors stand in."""
@@ -99,7 +81,6 @@ def get_workspace_size(
         get_q_token_kv_block_sparse_workspace_size,
     )
 
-    q_dtype, out_dtype = _resolve_q_out_dtypes(kv_dtype, q_dtype, out_dtype)
     if kv_dtype == torch.uint8:
         kv_dtype = torch.float8_e4m3fn
     q = torch.empty((1, 1, 1), dtype=q_dtype, device=device).expand(
@@ -323,13 +304,4 @@ def qsa_sparse_paged_prefill(
         v_scale=v_scale,
         out=out,
     )
-    numel = out.numel()
-    BLOCK = 2048
-    _sigmoid_gate_mul_kernel[(triton.cdiv(numel, BLOCK),)](
-        out,
-        output_gate,
-        numel,
-        BLOCK=BLOCK,
-        launch_pdl=current_platform.is_arch_support_pdl(),
-        num_warps=4,
-    )
+    _run_sigmoid_gate_mul(out, output_gate)

@@ -65,7 +65,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
+from ..common.qsa_indexer import QSA_DTYPES, QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .ops.qsa_flashinfer import (
     GROUP_SIZE,
@@ -92,6 +92,15 @@ from .qsa_hisparse import (
     run_hisparse_qsa_attention,
 )
 from .qsa_indexer import QSAIndexer
+
+_QSA_CACHE_DTYPES: tuple[CacheDType, ...] = (
+    "auto",
+    "float16",
+    "bfloat16",
+    "fp8",
+    "fp8_e4m3",
+    "nvfp4",
+)
 
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
@@ -380,21 +389,11 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
 class Qwen4ExpQSABackend(AttentionBackend):
     """Full-attention backend used by the merged QSA owner."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [
-        torch.bfloat16,
-        torch.float16,
-    ]
+    supported_dtypes: ClassVar[list[torch.dtype]] = list(QSA_DTYPES)
     # fp8/fp8_e4m3: e4m3 bytes in a uint8 cache, written by reshape_and_cache
     # with the layer's per-tensor scales and dequantized on load inside the QSA
     # Triton kernel.
-    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
-        "auto",
-        "float16",
-        "bfloat16",
-        "fp8",
-        "fp8_e4m3",
-        "nvfp4",
-    ]
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = list(_QSA_CACHE_DTYPES)
 
     # The owner writes K/V before calling the sparse attention implementation.
     forward_includes_kv_cache_update: bool = False
@@ -450,14 +449,7 @@ class Qwen4ExpQSAImpl(
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if kv_cache_dtype not in (
-            "auto",
-            "float16",
-            "bfloat16",
-            "fp8",
-            "fp8_e4m3",
-            "nvfp4",
-        ):
+        if kv_cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
                 "Qwen4Exp QSA requires an FP16/BF16, FP8-e4m3 or NVFP4 main KV cache"
             )
@@ -779,16 +771,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         model_config = vllm_config.model_config
         if cache_config is None:
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
-        if model_config.dtype not in (torch.bfloat16, torch.float16):
+        if model_config.dtype not in QSA_DTYPES:
             raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16")
-        if cache_config.cache_dtype not in (
-            "auto",
-            "float16",
-            "bfloat16",
-            "fp8",
-            "fp8_e4m3",
-            "nvfp4",
-        ):
+        if cache_config.cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
                 "Qwen4Exp QSA requires an FP16/BF16, FP8-e4m3 or NVFP4 main KV cache"
             )

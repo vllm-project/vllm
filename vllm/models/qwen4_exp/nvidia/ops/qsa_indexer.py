@@ -329,11 +329,11 @@ def _qsa_decode_warmup_profiles(
     return tuple(profiles)
 
 
-def _prefill_triton_config(k_cache: torch.Tensor) -> tuple[int, int, int]:
-    """TILE_R, STAGES, num_warps shared by prefill launch and warmup."""
+def _prefill_triton_config(cache_dtype: torch.dtype) -> tuple[int, int, int]:
+    """TILE_R, STAGES, num_warps for the prefill logits launch."""
     if current_platform.is_device_capability_family(100):
         # tuned on GB300
-        if k_cache.dtype == torch.float8_e4m3fn:
+        if cache_dtype == torch.float8_e4m3fn:
             return 32, 2, 8
         return 64, 2, 4
     if has_small_shared_memory():
@@ -342,6 +342,16 @@ def _prefill_triton_config(k_cache: torch.Tensor) -> tuple[int, int, int]:
         return 16, 1, 4
     # Portable default: fits in 99 KiB shared memory without spills.
     return 32, 2, 8
+
+
+def _native_indexer_routed(q: torch.Tensor, k_cache: torch.Tensor) -> bool:
+    return native_qsa_indexer_routed(
+        k_cache.dtype,
+        num_heads=q.shape[1],
+        num_kv_heads=k_cache.shape[2],
+        head_dim=q.shape[2],
+        cache_head_dim=k_cache.shape[3],
+    )
 
 
 def warmup_qsa_mqa_paged_decode(
@@ -456,13 +466,7 @@ def _prefill_logits(
         num_queries, logits_width
     )
 
-    if native_qsa_indexer_routed(
-        k_cache.dtype,
-        num_heads=q.shape[1],
-        num_kv_heads=k_cache.shape[2],
-        head_dim=q.shape[2],
-        cache_head_dim=k_cache.shape[3],
-    ):
+    if _native_indexer_routed(q, k_cache):
         from flashinfer import qsa_paged_mqa_prefill_logits
 
         qsa_paged_mqa_prefill_logits(
@@ -478,7 +482,7 @@ def _prefill_logits(
         )
         return logits
 
-    TILE_R, STAGES, num_warps = _prefill_triton_config(k_cache)
+    TILE_R, STAGES, num_warps = _prefill_triton_config(k_cache.dtype)
     BLOCK_N = 64
     K_TILES = 16
     grid = (
@@ -703,13 +707,7 @@ def qsa_select_paged_decode(
 
     columns = page_table.shape[1] * k_cache.shape[1]
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
-    if native_qsa_indexer_routed(
-        k_cache.dtype,
-        num_heads=q.shape[1],
-        num_kv_heads=k_cache.shape[2],
-        head_dim=q.shape[2],
-        cache_head_dim=k_cache.shape[3],
-    ):
+    if _native_indexer_routed(q, k_cache):
         from flashinfer import qsa_paged_mqa_logits
 
         qsa_paged_mqa_logits(

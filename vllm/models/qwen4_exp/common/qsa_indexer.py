@@ -55,6 +55,8 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
+QSA_DTYPES: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16)
+
 
 def canonical_qsa_rope_positions(positions: torch.Tensor) -> torch.Tensor:
     """Return exact per-token positions as `[tokens, 1, 3]` int64 rows."""
@@ -810,7 +812,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
 class QSAIndexerBackend(AttentionBackend):
     """Key-only dummy backend for out-of-band QSA indexer cache operations."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = list(QSA_DTYPES)
     # fp8 entries allow the optional e4m3 compressed indexer cache.
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",

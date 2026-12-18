@@ -383,11 +383,20 @@ _primts_plans: OrderedDict[tuple, _QSAPrimTSPlan] = OrderedDict()
 _primts_prefill_plans: OrderedDict[tuple, _QSAPrimTSPlan] = OrderedDict()
 
 
-def _check_nvfp4_dtypes(q: torch.Tensor, out: torch.Tensor, gate: torch.Tensor) -> None:
-    if q.dtype not in (torch.float16, torch.bfloat16) or (
-        out.dtype != q.dtype or gate.dtype != out.dtype
+def _nvfp4_q_out(
+    q: torch.Tensor, out: torch.Tensor, gate: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Promote FP16 Q/out to BF16 for FlashInfer's NVFP4 backends."""
+    if q.dtype not in (torch.float16, torch.bfloat16) or not (
+        out.dtype == q.dtype == gate.dtype
     ):
         raise NotImplementedError("NVFP4 QSA requires matching FP16 or BF16 Q/out/gate")
+    if q.dtype == torch.bfloat16:
+        return q, out
+    return (
+        q.to(torch.bfloat16).contiguous(),
+        torch.empty(out.shape, dtype=torch.bfloat16, device=out.device),
+    )
 
 
 def qsa_nvfp4_paged_attention(
@@ -403,44 +412,19 @@ def qsa_nvfp4_paged_attention(
     out: torch.Tensor,
     gate: torch.Tensor,
 ) -> None:
-    """NVFP4 QSA paged attention via FlashInfer's default backend.
-
-    The backend accepts BF16 Q/out/gate, so FP16 inputs are promoted at the
-    boundary, the attention result is rounded through BF16, and the FP32 gate
-    is applied afterward.
-    """
+    """NVFP4 QSA paged attention via FlashInfer's default backend."""
     from flashinfer.sparse import qsa_sparse_paged_attention
 
-    from ..qsa_hisparse import expand_qsa_block_indices
-    from .qsa_indexer import qsa_selection_width
+    from ..qsa_hisparse import expand_qsa_logical_indices
 
-    output_width = qsa_selection_width(block_ids.shape[1], compress_ratio)
-    logical_indices = torch.empty(
-        (q.shape[0], output_width + 1), dtype=torch.int32, device=q.device
-    )
-    expand_qsa_block_indices(
-        block_ids,
-        positions,
-        compress_ratio,
-        logical_indices[:, :-1],
-        valid_counts_out=logical_indices[:, -1],
-    )
-    _check_nvfp4_dtypes(q, out, gate)
+    logical_indices = expand_qsa_logical_indices(block_ids, positions, compress_ratio)
+    gate_view = gate.reshape_as(q).contiguous()
+    q_arg, out_arg = _nvfp4_q_out(q, out, gate)
+    # FlashInfer's default NVFP4 backend requires BF16 Q/out/gate and its gate
+    # is applied in BF16. Use sigmoid(32) == 1 (exact in FP32/BF16) for FP16
+    # models, then apply the FP32 gate after copying back the BF16 result.
+    gate_arg = gate_view if out_arg is out else torch.full_like(q_arg, 32.0)
     data_dim = q.shape[2] // 2
-    if q.dtype == torch.bfloat16:
-        q_arg, out_arg = q, out
-        gate_arg = gate.reshape_as(q).contiguous()
-    else:
-        # FlashInfer's NVFP4 default backend requires BF16 Q/out/gate (FP16 Q
-        # would be rerouted to the native path, which rejects NVFP4 scales).
-        # Promote FP16 models at this boundary and apply the gate in FP32
-        # below; the backend's BF16 compute/output rounds both Q and the
-        # attention result through BF16 before it is copied back to FP16.
-        q_arg = q.to(torch.bfloat16).contiguous()
-        out_arg = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-        # sigmoid(32) is exactly 1 in FP32 and BF16: the default backend then
-        # returns the BF16-rounded attention before the FP32 gate is applied.
-        gate_arg = torch.full_like(q_arg, 32.0)
     qsa_sparse_paged_attention(
         q_arg,
         k[..., :data_dim],
@@ -459,7 +443,7 @@ def qsa_nvfp4_paged_attention(
     )
     if out_arg is not out:
         out.copy_(out_arg)
-        _run_sigmoid_gate_mul(out, gate.reshape_as(q).contiguous())
+        _run_sigmoid_gate_mul(out, gate_view)
 
 
 def qsa_nvfp4_primts_attention(
@@ -478,12 +462,7 @@ def qsa_nvfp4_primts_attention(
     *,
     force_single_query: bool = False,
 ) -> None:
-    """NVFP4 QSA PrimTS attention.
-
-    PrimTS NVFP4 plans with BF16 Q and BF16 output, so FP16 inputs are promoted
-    at the boundary, the attention result is rounded through BF16 before being
-    copied back to FP16, and the FP32 gate is applied afterward.
-    """
+    """NVFP4 QSA PrimTS attention."""
     rows, q_heads, dim = q.shape
     _, page, kv_heads, _ = k.shape
     max_seq_len = metadata.max_seq_len
@@ -492,15 +471,8 @@ def qsa_nvfp4_primts_attention(
     splits = not is_prefill
     group = 1 if force_single_query else metadata.group
     routes = rows if force_single_query else metadata.routes
-    _check_nvfp4_dtypes(q, out, gate)
-    if q.dtype == torch.bfloat16:
-        q_primts, primts_out_full = q, out
-    else:
-        # PrimTS NVFP4 supports BF16/FP8 Q and BF16 out. Promote FP16 models
-        # at the boundary, copy the attention result from its BF16 rounding
-        # back to FP16, then apply the gate in FP32 below.
-        q_primts = q.to(torch.bfloat16).contiguous()
-        primts_out_full = torch.empty_like(out, dtype=torch.bfloat16)
+    # PrimTS NVFP4 plans BF16 Q/out; FP16 models promote at the boundary.
+    q_primts, primts_out_full = _nvfp4_q_out(q, out, gate)
     q_arg = q_primts.view(rows, 1, 1, q_heads, dim) if group == 1 else q_primts
     primts_out = primts_out_full.view_as(q_arg)
 

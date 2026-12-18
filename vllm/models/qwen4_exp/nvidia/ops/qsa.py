@@ -765,34 +765,21 @@ def _qsa_sparse_paged_attention_native(
     """FlashInfer native path: expand blocks and run native MMA QSA."""
     from flashinfer import qsa_sparse_paged_attention as fi_qsa_native
 
-    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import expand_qsa_block_indices
+    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import (
+        expand_qsa_logical_indices,
+    )
 
-    block_topk = indices.shape[1]
-    selection_width = qsa_selection_width(block_topk, compress_ratio)
-    logical_indices = torch.empty(
-        (q.shape[0], selection_width + 1),
-        dtype=torch.int32,
-        device=q.device,
-    )
-    expand_qsa_block_indices(
-        indices,
-        positions,
-        compress_ratio,
-        logical_indices[:, :-1],
-        valid_counts_out=logical_indices[:, -1],
-    )
+    logical_indices = expand_qsa_logical_indices(indices, positions, compress_ratio)
     if k_cache.dtype == torch.uint8:
-        key_cache = k_cache.view(torch.float8_e4m3fn)
-        value_cache = v_cache.view(torch.float8_e4m3fn)
-    else:
-        key_cache, value_cache = k_cache, v_cache
+        k_cache = k_cache.view(torch.float8_e4m3fn)
+        v_cache = v_cache.view(torch.float8_e4m3fn)
     # FlashInfer folds 1/sqrt(head_dim) into the score scale; softmax_scale
     # already includes head_dim**-0.5 (and the FP8 k_scale).
     k_scale = float(softmax_scale) * math.sqrt(q.shape[2])
     fi_qsa_native(
         q,
-        key_cache,
-        value_cache,
+        k_cache,
+        v_cache,
         logical_indices,
         block_table,
         token_to_req,
@@ -911,7 +898,6 @@ def qsa_sparse_paged_attention(
         q.dtype,
         k_cache.dtype,
         out.dtype,
-        output_gate.dtype,
         group_size=q.shape[1] // k_cache.shape[2],
         head_dim=head_dim,
     ):
@@ -1142,7 +1128,6 @@ def warmup_qsa_sparse_paged_attention(
         q_dtype,
         cache_dtype,
         out_dtype,
-        out_dtype,
         group_size=group_size,
         head_dim=head_dim,
     ):
@@ -1184,7 +1169,6 @@ def warmup_qsa_sparse_paged_attention(
                 1.0,
                 compress_ratio,
             )
-            del q, out, gate, dummy_blocks, dummy_positions, token_to_req
         if device.type == "cuda":
             torch.accelerator.synchronize()
         return ()

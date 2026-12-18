@@ -111,6 +111,31 @@ def expand_qsa_block_indices(
     )
 
 
+def expand_qsa_logical_indices(
+    block_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    compress_ratio: int,
+) -> torch.Tensor:
+    """Expand blocks into FlashInfer's `[rows, selection_width + 1]` layout.
+
+    The last column holds per-row valid selection counts.
+    """
+    output_width = qsa_selection_width(block_indices.shape[1], compress_ratio)
+    logical_indices = torch.empty(
+        (block_indices.shape[0], output_width + 1),
+        dtype=torch.int32,
+        device=block_indices.device,
+    )
+    expand_qsa_block_indices(
+        block_indices,
+        query_positions,
+        compress_ratio,
+        logical_indices[:, :-1],
+        valid_counts_out=logical_indices[:, -1],
+    )
+    return logical_indices
+
+
 def build_qsa_hisparse_index_group(
     vllm_config: VllmConfig,
     block_topk: int,

@@ -17,6 +17,7 @@ from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 from vllm.platforms import current_platform
 
 from ..common.qsa_indexer import (
+    QSA_DTYPES,
     QSACompressedKeyCache,
     QSAIndexerMetadata,
     QSARawKeyCache,
@@ -109,10 +110,7 @@ class QSAIndexer(nn.Module):
         super().__init__()
         if vllm_config.cache_config is None:
             raise ValueError("QSA requires a paged KV cache")
-        if vllm_config.model_config.dtype not in (
-            torch.bfloat16,
-            torch.float16,
-        ):
+        if vllm_config.model_config.dtype not in QSA_DTYPES:
             raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16")
 
         self.layer_id = int(layer_id)
@@ -306,10 +304,6 @@ class QSAIndexer(nn.Module):
             )
             main_kv_cache = main_kv_cache.transpose(1, 2)
             if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
-                if not current_platform.supports_fp8():
-                    raise RuntimeError(
-                        "Fused QSA prepare with an FP8 cache requires FP8 support"
-                    )
                 main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
             main_outputs = qsa_prepare(
                 projected_q,

@@ -97,7 +97,20 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             prefill_width,
         )
 
+    def warmup_gate(owner: torch.nn.Module, label: str) -> None:
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import (
+            warmup_sigmoid_gate_mul,
+        )
+
+        warmup_sigmoid_gate_mul(
+            num_heads=owner.num_heads,
+            head_dim=owner.head_dim,
+            out_dtype=out_dtype,
+        )
+        logger.info("Warmed up Qwen4Exp QSA %s gate kernel.", label)
+
     for owner in owners.values():
+        owner_table = block_table_for(owner.layer_name)
         if owner.impl.is_nvfp4:
             if (
                 current_platform.has_device_capability(110)
@@ -110,9 +123,9 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
                 assert owner.kv_cache.numel()
                 nvfp4_profiles = warmup_qsa_nvfp4_triton(
                     owner.kv_cache,
-                    block_table_for(owner.layer_name),
+                    owner_table,
                     num_query_heads=owner.num_heads,
-                    block_topk=indexer.block_topk,
+                    block_topk=block_topk,
                     compress_ratio=indexer.compress_ratio,
                     out_dtype=out_dtype,
                 )
@@ -120,9 +133,9 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
                 if owner.index_group is not None:
                     hot_profiles = warmup_qsa_nvfp4_triton(
                         owner.impl.kv_view(owner.index_group.physical_kv_cache(0)),
-                        block_table_for(owner.layer_name),
+                        owner_table,
                         num_query_heads=owner.num_heads,
-                        block_topk=indexer.block_topk,
+                        block_topk=block_topk,
                         compress_ratio=indexer.compress_ratio,
                         physical_indices=True,
                         out_dtype=out_dtype,
@@ -137,29 +150,19 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             if current_platform.is_device_capability_family(100) or (
                 owner.q_dtype != torch.bfloat16
             ):
-                from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import (
-                    warmup_sigmoid_gate_mul,
-                )
-
-                warmup_sigmoid_gate_mul(
-                    num_heads=owner.num_heads,
-                    head_dim=owner.head_dim,
-                    out_dtype=out_dtype,
-                )
-                logger.info("Warmed up Qwen4Exp QSA NVFP4 gate kernel.")
+                warmup_gate(owner, "NVFP4")
             continue
 
         from vllm.models.qwen4_exp.nvidia.ops.qsa import (
             warmup_qsa_sparse_paged_attention,
         )
 
-        kv_cache = owner.kv_cache
-        assert kv_cache.numel()
+        assert owner.kv_cache.numel()
         attention_profiles = warmup_qsa_sparse_paged_attention(
-            kv_cache,
-            block_table_for(owner.layer_name),
+            owner.kv_cache,
+            owner_table,
             num_query_heads=owner.num_heads,
-            block_topk=indexer.block_topk,
+            block_topk=block_topk,
             compress_ratio=indexer.compress_ratio,
             out_dtype=out_dtype,
             max_num_reqs=runner.max_num_reqs,
@@ -171,22 +174,13 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             attention_profiles,
         )
         if owner.flashinfer_qsa_supported:
-            from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import (
-                warmup_sigmoid_gate_mul,
-            )
-
-            warmup_sigmoid_gate_mul(
-                num_heads=owner.num_heads,
-                head_dim=owner.head_dim,
-                out_dtype=out_dtype,
-            )
-            logger.info("Warmed up Qwen4Exp QSA FlashInfer gate kernel.")
+            warmup_gate(owner, "FlashInfer")
         if owner.index_group is not None:
             hot_profiles = warmup_qsa_sparse_paged_attention(
                 owner.impl.kv_view(owner.index_group.physical_kv_cache(0)),
-                block_table_for(owner.layer_name),
+                owner_table,
                 num_query_heads=owner.num_heads,
-                block_topk=indexer.block_topk,
+                block_topk=block_topk,
                 compress_ratio=indexer.compress_ratio,
                 physical_indices=True,
                 out_dtype=out_dtype,
