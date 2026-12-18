@@ -745,6 +745,10 @@ async def test_render_then_generate_forwards_reasoning_ended(
     # Enough budget to finish reasoning and reach the constrained answer, so
     # the comparison covers the grammar, not just reasoning tokens.
     max_tokens = 512
+    # Without direction, the greedy path can emit whitespace until the budget
+    # runs out.
+    question = f"{messages[-1]['content']} Answer with a JSON object."
+    messages = [*messages[:-1], {"role": "user", "content": question}]
     shown = _structured_chat_body(
         messages, max_tokens=max_tokens, return_token_ids=True
     )
