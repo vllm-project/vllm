@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Deployment policy for the Muse Spark post-expert-norm MoE (CPU only)."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
+from vllm.config import LoRAConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -12,6 +15,8 @@ from vllm.model_executor.layers.fused_moe.config import (
     RoutingMethodType,
 )
 from vllm.models.muse_spark.nvidia.muse_moe_runner import (
+    MuseSparkMoEConfig,
+    _validate_quantized_route_major_deployment,
     _validate_route_major_deployment,
     needs_pre_norm_all_reduce,
     validate_deployment,
@@ -20,6 +25,7 @@ from vllm.models.muse_spark.nvidia.muse_moe_runner import (
 
 def _moe_config(
     *,
+    is_lora_enabled: bool = False,
     tp_size: int = 1,
     ep_size: int = 1,
     dp_size: int = 1,
@@ -42,7 +48,8 @@ def _moe_config(
         all2all_backend="allgather_reducescatter",
         enable_eplb=enable_eplb,
     )
-    return FusedMoEConfig(
+    return MuseSparkMoEConfig(
+        is_lora_enabled=is_lora_enabled,
         num_experts=32,
         experts_per_token=8,
         hidden_dim=2048,
@@ -126,3 +133,22 @@ def test_hopper_route_major_deployments(kwargs, match):
         return
     with pytest.raises(NotImplementedError, match=match):
         _validate_route_major_deployment(_moe_config(**kwargs))
+
+
+@pytest.mark.parametrize("input_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("factor_dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_quantized_expert_lora_dtype(input_dtype, factor_dtype, monkeypatch):
+    from vllm.platforms import current_platform
+
+    moe = replace(_moe_config(is_lora_enabled=True), in_dtype=input_dtype)
+    config = VllmConfig()
+    config.lora_config = LoRAConfig(lora_dtype=factor_dtype)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda cap: cap == 90
+    )
+    with set_current_vllm_config(config):
+        if factor_dtype == input_dtype:
+            _validate_quantized_route_major_deployment(moe)
+        else:
+            with pytest.raises(NotImplementedError, match="match the expert input"):
+                _validate_quantized_route_major_deployment(moe)

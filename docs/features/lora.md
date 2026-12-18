@@ -564,6 +564,9 @@ vllm serve model --enable-lora --lora-target-modules o_proj qkv_proj down_proj
 
 `--lora-target-modules` is an explicit allowlist for module names or suffixes such as `o_proj`, `qkv_proj`, and `gate_proj`. When set, this list takes precedence over `--enable-lora-embedding-modules`.
 
+For Muse Spark routed experts on Hopper, use `--lora-target-modules experts`.
+For quantized experts, keep `--lora-dtype auto` to match the expert input dtype.
+
 ### Embedding Modules
 
 By default, LoRA skips embedding modules (input embeddings and `lm_head`), so vLLM allocates no LoRA buffers for them.
