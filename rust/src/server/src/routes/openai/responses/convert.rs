@@ -981,12 +981,18 @@ fn should_continue_final_message(items: &[ResponseInputItem]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use expect_test::expect;
     use serde_json::{Value, json};
     use vllm_chat::{
-        AllowedToolsMode, AssistantMessageExt as _, ChatTokenUsage, ChatTool, InputAudioFormat,
+        AllowedToolsMode, AssistantMessageExt as _, ChatRenderer as _, ChatTokenUsage, ChatTool,
+        InputAudioFormat, KimiK3ChatRenderer, KimiK3Variant,
     };
     use vllm_llm::TokenUsage;
+    use vllm_text::Prompt;
+    use vllm_tokenizer::Tokenizer as _;
+    use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::*;
     use crate::model_names::ServedModelNames;
@@ -1250,6 +1256,52 @@ mod tests {
             request tools: github__open_pr, jira_search (deferred), tool_search (Search for tools that are not loaded yet and load the matching ones.)
             tool choice: Function { name: "github__close_pr" }
             echoed: [{"type":"function","name":"get_weather","description":"v2","parameters":null},{"type":"namespace","name":"github","description":"GitHub","tools":[{"type":"function","name":"open_pr","parameters":{"type":"object"}},{"type":"function","name":"close_pr","parameters":{"type":"object"}}]},{"type":"function","name":"jira_search","description":"Search Jira","parameters":{"type":"object","properties":{}},"defer_loading":true},{"type":"tool_search","execution":"client"}]"#]].assert_eq(&lines);
+    }
+
+    /// On a renderer whose format declares tools mid-conversation, an item
+    /// that adds functions leaves the prompt before it unchanged: the next
+    /// request's Kimi K3 prompt extends the previous one's.
+    #[test]
+    fn additional_tools_item_keeps_the_prompt_before_it() {
+        let item =
+            |tools: Value| json!({"type": "additional_tools", "role": "developer", "tools": tools});
+        let function = |name: &str| json!({"type": "function", "name": name, "parameters": {"type": "object"}});
+        let render = |input: Value| {
+            let prepared = prepare_json(json!({"input": input})).unwrap();
+            let tokenizer = Arc::new(TestTokenizer::new());
+            let prompt =
+                KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), KimiK3Variant::K3)
+                    .render(&prepared.chat_request)
+                    .expect("Kimi K3 rendering succeeds")
+                    .prompt;
+            let Prompt::TokenIds(prompt_token_ids) = prompt else {
+                panic!("Kimi K3 renders token IDs");
+            };
+            tokenizer.decode(&prompt_token_ids, false).unwrap()
+        };
+
+        let first = render(json!([
+            item(json!([function("get_weather")])),
+            {"role": "user", "content": "Weather in Paris?"},
+        ]));
+        let second = render(json!([
+            item(json!([function("get_weather")])),
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": "It is sunny."},
+            item(json!([function("get_time")])),
+            {"role": "user", "content": "And the time?"},
+        ]));
+
+        let added = second.strip_prefix(&first).expect("the second prompt extends the first");
+        expect![[r#"
+            <|close|>think<|sep|><|open|>response<|sep|>It is sunny.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role="system" type="tool-declare"<|sep|>## New Tools Available
+            The system dynamically extends the toolset via lazy-loading.
+            You have access to all existing and extended tools.
+            Here are the specs for the extended tools.
+
+            ```json
+            [{"function":{"name":"get_time","parameters":{"type":"object"}},"type":"function"}]
+            ```<|close|>message<|sep|><|end_of_msg|><|open|>message role="user"<|sep|>And the time?<|close|>message<|sep|><|end_of_msg|><|open|>message role="assistant"<|sep|><|open|>think<|sep|>"#]].assert_eq(added);
     }
 
     #[test]
