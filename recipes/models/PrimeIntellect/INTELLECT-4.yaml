@@ -3,8 +3,8 @@ meta:
   title: "INTELLECT-4"
   slug: "intellect-4"
   provider: "Prime Intellect"
-  description: "Prime Intellect's RL-trained DeepSeek-V4-architecture MoE (284B total, 13B active) for agentic coding and tool use, served as MXFP8 with a token-id chat renderer and its own reasoning/tool parser."
-  date_added: 2026-12-18          # DRAFT: set to the public release date
+  description: "Mixture-of-Experts model (284B total, 13B active) post-trained from DeepSeek-V4-Flash-Base for long-running agentic work, natively trained as a recursive language model (RLM) that acts by writing Python."
+  date_added: 2026-12-18
   date_updated: 2026-12-18
   tasks:
     - text
@@ -97,10 +97,21 @@ strategy_overrides:
 guide: |
   ## Overview
 
-  INTELLECT-4 is Prime Intellect's reinforcement-learned model on the
-  DeepSeek-V4 architecture (`DeepseekV4ForCausalLM`): 43 layers with hybrid
-  compressed sparse attention, 256 routed experts, 13B active parameters per
-  token and a 1M-token context.
+  INTELLECT-4 is a Mixture-of-Experts model with 284B total and 13B active
+  parameters. Prime Intellect post-trained it from
+  [DeepSeek-V4-Flash-Base](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Base)
+  for long-running agentic work.
+
+  INTELLECT-4 is natively trained to be a recursive language model (RLM). It
+  acts by writing Python in a persistent kernel. It calls tools from code,
+  compacts its own context to work past the context window, and delegates
+  subtasks to sub-agents. Prime Intellect recommends trying it out in
+  [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent), its RLM
+  harness.
+
+  The model uses the DeepSeek-V4 architecture (`DeepseekV4ForCausalLM`): 43
+  layers with hybrid compressed sparse attention, 256 routed experts and a
+  1M-token context.
 
   This checkpoint is MXFP8. The routed experts, shared experts and the attention
   projections `wq_a`, `wq_b`, `wkv` and `wo_b` are stored as FP8 E4M3 with an E8M0
