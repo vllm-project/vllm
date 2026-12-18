@@ -270,6 +270,9 @@ class XPUW8A16Fp8LinearKernel(Fp8LinearKernel):
 
 
 class XPUFp8BlockLinearKernel(Fp8BlockLinearKernel):
+    # Set at load when VLLM_XPU_BLOCK_FP8_AS_MXFP8 converts the layer.
+    mxfp8: "XPUMxFp8LinearKernel | None" = None
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -277,11 +280,6 @@ class XPUFp8BlockLinearKernel(Fp8BlockLinearKernel):
         if not current_platform.is_xpu():
             return False, "XPUFp8BlockLinearKernel only support on XPU"
         return True, None
-
-    def __init__(self, config: Fp8LinearLayerConfig) -> None:
-        super().__init__(config)
-        # Set at load when VLLM_XPU_BLOCK_FP8_AS_MXFP8 converts the layer.
-        self.mxfp8: XPUMxFp8LinearKernel | None = None
 
     def input_quant_key(self) -> QuantKey | None:
         if self.mxfp8 is not None:
