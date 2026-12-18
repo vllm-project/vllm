@@ -60,6 +60,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
 from vllm.v1.attention.ops.mxfp4_mla.store import store_mxfp4_mla
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    _GFX942_FLYDSL_SPARSE_MLA_PP_KERNEL,
     build_ragged_indices_from_dense,
     rocm_sparse_attn_decode_bf16,
     rocm_sparse_attn_prefill,
@@ -1585,6 +1586,13 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 AITER_SPARSE_MLA_HEAD_TILE,
             )
             self.use_shardq = False
+
+        if vllm_config.kernel_config.enable_jit_warmup:
+            _GFX942_FLYDSL_SPARSE_MLA_PP_KERNEL.register_warmup(
+                kv_cache_dtype=kv_cache_dtype,
+                rope_head_dim=self.qk_rope_head_dim,
+                has_sink=sinks is not None,
+            )
 
         self.use_hisparse = isinstance(self.index_group, HiSparseMLAIndexGroup)
         if self.use_hisparse:

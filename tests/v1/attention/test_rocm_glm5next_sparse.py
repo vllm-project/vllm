@@ -289,6 +289,40 @@ def test_rocm_sparse_triton_route_preserves_padded_sinks(
     assert lse is None
 
 
+@pytest.mark.parametrize("uniform_topk", [False, True])
+def test_rocm_sparse_triton_route_forwards_uniform_topk(monkeypatch, uniform_topk):
+    """_forward_mla passes topk_tokens to the prefill op only for uniform batches."""
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx942", lambda: False)
+    captured = {}
+    monkeypatch.setattr(
+        sparse_mod, "rocm_sparse_attn_prefill", lambda **kwargs: captured.update(kwargs)
+    )
+
+    impl = object.__new__(sparse_mod.ROCMAiterMLASparseImpl)
+    impl.num_heads = 16
+    impl.kv_lora_rank = 512
+    impl.kv_cache_dtype = "auto"
+    impl.scale = 512**-0.5
+    impl.sinks = None
+    metadata = SimpleNamespace(
+        attn_out_dtype=torch.bfloat16,
+        num_prefills=1,
+        num_decodes=0,
+        num_decode_tokens=0,
+        max_query_len=2,
+        topk_tokens=2048,
+        uniform_topk=uniform_topk,
+        paged_kv_indices=torch.empty(0, dtype=torch.int32),
+        paged_kv_indptr=torch.zeros(3, dtype=torch.int32),
+    )
+    q = torch.zeros(2, 16, 512, dtype=torch.bfloat16)
+    kv = torch.zeros(4, 1, 512, dtype=torch.bfloat16)
+
+    impl._forward_mla(SimpleNamespace(), q, kv, metadata)
+
+    assert captured["uniform_topk"] == (2048 if uniform_topk else None)
+
+
 def test_rocm_sparse_attention_accepts_glm_nope_dimensions():
     _validate_sparse_dims(512, 512, 0, "test")
 

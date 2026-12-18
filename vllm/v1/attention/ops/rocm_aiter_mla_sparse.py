@@ -4342,6 +4342,46 @@ def _rocm_sparse_attn_prefill_aiter_pp(
     return True
 
 
+_SPARSE_MLA_PP_KV_CACHE_DTYPES = ("auto", "bfloat16")
+
+
+class Gfx942FlyDslSparseMlaPpKernel(
+    VllmJitKernel["Gfx942FlyDslSparseMlaPpKernel.CompileKey"]
+):
+    """Warm sparse_mla_pp; AITER builds one launcher per GPU for every shape."""
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        pass
+
+    def get_warmup_keys(  # type: ignore[override]
+        self, *, kv_cache_dtype: str, rope_head_dim: int, has_sink: bool
+    ) -> list[CompileKey]:
+        if (
+            has_sink
+            or rope_head_dim
+            or kv_cache_dtype not in _SPARSE_MLA_PP_KV_CACHE_DTYPES
+            or _get_aiter_sparse_mla_pp() is None
+        ):
+            return []
+        return [self.CompileKey()]
+
+    def compile(self, compile_key: CompileKey) -> None:
+        pp = _get_aiter_sparse_mla_pp()
+        assert pp is not None
+        device = torch.device(current_platform.device_type)
+        q = torch.zeros((1, 16, 512), dtype=torch.bfloat16, device=device)
+        kv = torch.zeros((1, 512), dtype=torch.bfloat16, device=device)
+        indices = torch.zeros(2048, dtype=torch.int32, device=device)
+        # FlyDSL compiles on first launch; AITER has no compile-only entry for it.
+        pp.sparse_mla_pp_fwd_flydsl(q, kv, indices, torch.empty_like(q))
+        torch.accelerator.synchronize()
+        self._compiled_cache[compile_key] = True
+
+
+_GFX942_FLYDSL_SPARSE_MLA_PP_KERNEL = Gfx942FlyDslSparseMlaPpKernel()
+
+
 def _rocm_sparse_attn_prefill_aiter(
     pa_prefill_sparse: Callable[..., torch.Tensor],
     q: torch.Tensor,
@@ -5160,7 +5200,7 @@ def rocm_sparse_attn_prefill(
         and ragged_indices.numel() == q.shape[0] * uniform_topk
         and attn_sink is None
         and rope_head_dim == 0
-        and kv_cache_dtype == "auto"
+        and kv_cache_dtype in _SPARSE_MLA_PP_KV_CACHE_DTYPES
         and _rocm_sparse_attn_prefill_aiter_pp(
             q, kv.squeeze(1), ragged_indices, uniform_topk, scale, output
         )
