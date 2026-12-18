@@ -29,7 +29,7 @@ CG_MODELS = [
         image_token_id=32002,
         ignore_token_ids=[32000, 32001],
         image_placeholder="<image>",
-        hf_ppl=8.597787518049389,
+        hf_ppl=8.827931605789008,
     ),
     GenerateModelInfo(
         "nvidia/Eagle2-1B",
