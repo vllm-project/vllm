@@ -9,7 +9,12 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm import ir
+from vllm.kernels.triton.fused_vit_rope import fused_vit_complex_rope
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
+from vllm.model_executor.models.pixtral import (
+    _apply_rotary_emb_vit_complex,
+    precompute_freqs_cis_2d,
+)
 from vllm.utils.torch_utils import set_random_seed
 
 IS_NEOX_STYLE = [True, False]
@@ -245,3 +250,45 @@ def test_rotary_embedding_fp32_cache_with_bf16_query(cache_dtype, default_vllm_c
     if cache_dtype == torch.float32:
         _assert_gptj_fp64_rotation(out_query, query, saved_table, positions)
         _assert_gptj_fp64_rotation(out_key, key, saved_table, positions)
+
+
+@pytest.mark.parametrize(
+    ("batch", "h", "w", "h_q", "h_k", "head_dim", "strided_qkv"),
+    [
+        (1, 32, 32, 16, 16, 64, True),
+        (2, 8, 6, 12, 12, 80, False),
+        (1, 4, 4, 16, 4, 64, False),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float])
+@torch.inference_mode()
+def test_fused_vit_complex_rope(
+    batch: int,
+    h: int,
+    w: int,
+    h_q: int,
+    h_k: int,
+    head_dim: int,
+    strided_qkv: bool,
+    dtype: torch.dtype,
+) -> None:
+    set_random_seed(0)
+    torch.set_default_device(CUDA_DEVICES[0])
+    seq_len = h * w
+    freqs = torch.view_as_real(
+        precompute_freqs_cis_2d(head_dim, h, w, 1e4).reshape(seq_len, head_dim // 2)
+    ).to(device=CUDA_DEVICES[0], dtype=torch.float32)
+    if strided_qkv:
+        qkv = torch.randn(batch, seq_len, 3 * h_q * head_dim, dtype=dtype)
+        q, k, _ = qkv.chunk(3, dim=-1)
+        q = q.view(batch, seq_len, h_q, head_dim)
+        k = k.view(batch, seq_len, h_k, head_dim)
+    else:
+        q = torch.randn(batch, seq_len, h_q, head_dim, dtype=dtype)
+        k = torch.randn(batch, seq_len, h_k, head_dim, dtype=dtype)
+
+    ref_q, ref_k = _apply_rotary_emb_vit_complex(q, k, freqs)
+    out_q, out_k = fused_vit_complex_rope(q, k, freqs)
+    tol = ir.ops.rotary_embedding.get_tolerance(dtype)
+    torch.testing.assert_close(out_q, ref_q, **tol)
+    torch.testing.assert_close(out_k, ref_k, **tol)
