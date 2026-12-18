@@ -447,6 +447,16 @@ def has_deep_ep() -> bool:
     return _has_module("deep_ep")
 
 
+def has_deep_symm() -> bool:
+    """Whether the optional `deep_symm` package is available."""
+    return _has_module("deep_symm")
+
+
+def has_deep_symm_moe_tp() -> bool:
+    """Whether `deep_symm.moe_tp` is available for XPU sequence-parallel MoE."""
+    return _has_module("deep_symm.moe_tp")
+
+
 @cache
 def mayiuse_deepklox() -> bool:
     """Whether `deepklox` is installed and supported on the current Xe3P XPU."""
