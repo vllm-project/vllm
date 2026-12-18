@@ -1116,7 +1116,12 @@ async def benchmark(
                         request_func_input=probe_input, session=probe_session
                     )
                 )
-                await asyncio.sleep(next_start - time.perf_counter())
+                remaining = next_start - time.perf_counter()
+                if remaining <= 0:
+                    await asyncio.sleep(0)
+                else:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(probe_stop.wait(), timeout=remaining)
 
     probe_task: asyncio.Task | None = None
     if probe_request_rate > 0:
