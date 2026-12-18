@@ -29,15 +29,6 @@ _REGISTRY: dict[str, _Entry] = {
 }
 
 
-def register_connector(
-    name: str, module: str, scheduler_class: str, worker_class: str
-) -> None:
-    """Register a V2 connector, e.g. one defined outside vLLM."""
-    if name in _REGISTRY:
-        raise ValueError(f"V2 KV connector {name!r} is already registered")
-    _REGISTRY[name] = _Entry(module, scheduler_class, worker_class)
-
-
 def _entry(vllm_config: "VllmConfig") -> tuple[str, _Entry]:
     kv_transfer_config = vllm_config.kv_transfer_config
     assert kv_transfer_config is not None and kv_transfer_config.uses_api_v2

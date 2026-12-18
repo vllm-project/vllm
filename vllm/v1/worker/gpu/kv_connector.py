@@ -528,7 +528,9 @@ def get_kv_connector(
         )
 
         return V2KVConnector(
-            KVConnectorWorkerRuntime(vllm_config, kv_cache_config, kv_caches_dict)
+            KVConnectorWorkerRuntime.from_config(
+                vllm_config, kv_cache_config, kv_caches_dict
+            )
         )
     if not has_kv_transfer_group():
         # No-op connector.

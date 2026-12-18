@@ -26,6 +26,7 @@ import torch
 import zmq
 
 from vllm.distributed.kv_transfer.kv_connector.v2 import factory
+from vllm.distributed.kv_transfer.kv_connector.v2.base import KVConnectorWorker
 from vllm.distributed.kv_transfer.kv_connector.v2.channel import WorkerChannel
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     CancelJobs,
@@ -51,20 +52,37 @@ _POLL_INTERVAL_MS = 1
 
 
 class KVConnectorWorkerRuntime:
+    @classmethod
+    def from_config(
+        cls,
+        vllm_config: "VllmConfig",
+        kv_cache_config: "KVCacheConfig",
+        kv_caches: "KVCacheViews",
+    ) -> "KVConnectorWorkerRuntime":
+        return cls(
+            factory.connector_name(vllm_config),
+            factory.worker_class(vllm_config),
+            vllm_config,
+            kv_cache_config,
+            kv_caches,
+        )
+
     def __init__(
         self,
+        name: str,
+        connector_cls: type[KVConnectorWorker],
         vllm_config: "VllmConfig",
         kv_cache_config: "KVCacheConfig",
         kv_caches: "KVCacheViews",
     ):
-        self._name = factory.connector_name(vllm_config)
+        self._name = name
         self._device = torch.accelerator.current_device_index()
         self._rank = vllm_config.parallel_config.rank
         self._outbox: deque[Report] = deque()
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_r, False)
         os.set_blocking(self._wake_w, False)
-        self.connector = factory.worker_class(vllm_config)(
+        self.connector = connector_cls(
             self._name,
             self._rank,
             vllm_config,

@@ -10,8 +10,7 @@ from collections.abc import Callable, Collection, Sequence
 import pytest
 import torch
 
-from vllm.config import KVTransferConfig, VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.v2 import factory
+from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v2.base import (
     JobSpec,
     KVConnectorScheduler,
@@ -193,15 +192,14 @@ class _Worker(KVConnectorWorker):
 def test_worker_starts_a_job_only_after_its_step_completed_on_device():
     """The connector thread holds a job until the model thread's step it
     depends on has completed on the GPU, without the model thread's help."""
-    factory.register_connector("V2TestConnector", __name__, "_Scheduler", "_Worker")
-    vllm_config = VllmConfig(
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="V2TestConnector",
-            kv_role="kv_both",
-            kv_connector_api_version=2,
-        )
+    # The test connector ignores the KV cache.
+    runtime = KVConnectorWorkerRuntime(
+        "V2TestConnector",
+        _Worker,
+        VllmConfig(),
+        None,
+        None,  # type: ignore[arg-type]
     )
-    runtime = KVConnectorWorkerRuntime(vllm_config, None, None)  # type: ignore[arg-type]
     channel = EngineChannel.open(True, lambda *args: [runtime.init_channel(*args)])
     try:
         # Step 1 is a long GPU kernel; the model thread records it at once.
