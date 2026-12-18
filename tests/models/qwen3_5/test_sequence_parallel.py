@@ -150,3 +150,103 @@ def test_fp8_ag_gemm_matches_linear(strict_quant_scheme: bool, online: bool):
         args=(2, str(get_open_port()), strict_quant_scheme, online),
         nprocs=2,
     )
+
+
+MXFP4_CONFIG = {
+    "quant_method": "compressed-tensors",
+    "format": "mxfp4-pack-quantized",
+    "ignore": [],
+    "config_groups": {
+        "group_0": {
+            "targets": ["Linear"],
+            "weights": {
+                "num_bits": 4,
+                "type": "float",
+                "symmetric": True,
+                "group_size": 32,
+                "strategy": "group",
+                "dynamic": False,
+                "scale_dtype": "torch.uint8",
+            },
+            "input_activations": {
+                "num_bits": 4,
+                "type": "float",
+                "symmetric": True,
+                "group_size": 32,
+                "strategy": "group",
+                "dynamic": True,
+                "scale_dtype": "torch.uint8",
+            },
+        }
+    },
+}
+
+
+def _check_mxfp4_ag_gemm(
+    rank: int, tp_size: int, distributed_init_port: str, mode: str
+) -> None:
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed import get_tp_group
+    from vllm.model_executor.kernels import linear as linear_kernels
+    from vllm.model_executor.kernels.linear.mxfp4.pytorch import TorchMxFp4LinearKernel
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        CompressedTensorsConfig,
+    )
+    from vllm.models.common.ops.sequence_parallel import sp_all_gather
+    from vllm.models.qwen3_5.xpu.ops.ag_gemm import Mxfp4AgGemm, get_ag_gemm
+
+    device = torch.device(current_platform.device_type, rank)
+    torch.accelerator.set_device_index(device)
+    init_test_distributed_environment(tp_size, 1, rank, distributed_init_port)
+
+    torch.set_default_dtype(torch.bfloat16)
+    if mode == "torch":
+        linear_kernels._POSSIBLE_MXFP4_KERNELS[current_platform._enum] = [
+            TorchMxFp4LinearKernel
+        ]
+    vllm_config = VllmConfig(model_config=ModelConfig(dtype="bfloat16"))
+    with set_current_vllm_config(vllm_config), device:
+        linear = MergedColumnParallelLinear(
+            HIDDEN_SIZE,
+            OUTPUT_SIZES,
+            bias=True,
+            quant_config=CompressedTensorsConfig.from_config(MXFP4_CONFIG),
+            params_dtype=torch.bfloat16,
+        )
+    # Each rank's shard is a different random MXFP4 weight.
+    torch.manual_seed(rank)
+    linear.bias.data.normal_()
+    linear.weight_packed.data.copy_(
+        torch.randint(
+            0, 256, linear.weight_packed.shape, device=device, dtype=torch.uint8
+        ).view(linear.weight_packed.dtype)
+    )
+    linear.weight_scale.data.copy_(
+        torch.randint(
+            120, 126, linear.weight_scale.shape, device=device, dtype=torch.uint8
+        )
+    )
+    linear.quant_method.process_weights_after_loading(linear)
+
+    ag_gemm = get_ag_gemm(linear)
+    assert isinstance(ag_gemm, Mxfp4AgGemm)
+    # Below the fused threshold and above it, with a ragged token count.
+    for tokens_per_rank in (256, 640):
+        x = torch.randn(tokens_per_rank, HIDDEN_SIZE, device=device).bfloat16()
+        num_tokens = tokens_per_rank * tp_size - 3
+        expected, _ = linear(sp_all_gather(x)[:num_tokens])
+        actual = ag_gemm(x, num_tokens)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.distributed.barrier(get_tp_group().device_group)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_xpu(), reason="Qwen3.5 AG+GEMM is XPU-only."
+)
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("mode", ["xpu", "torch"])
+def test_mxfp4_ag_gemm_matches_linear(mode: str):
+    """The MXFP4 AG+GEMM, fused and unfused, matches the plain linear on the
+    gathered input for both XPU MXFP4 kernels."""
+    mp.spawn(_check_mxfp4_ag_gemm, args=(2, str(get_open_port()), mode), nprocs=2)

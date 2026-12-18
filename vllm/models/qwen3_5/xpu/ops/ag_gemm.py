@@ -255,9 +255,110 @@ class Fp8BlockAgGemm(AgGemm):
         return self._add_bias(output[:num_tokens])
 
 
+def _resolve_mxfp4_kernel(linear: LinearBase) -> object | None:
+    """The XPU MXFP4 W4A4 kernel of a compressed-tensors scheme, else `None`."""
+    from vllm.model_executor.kernels.linear.mxfp4.pytorch import TorchMxFp4LinearKernel
+    from vllm.model_executor.kernels.linear.mxfp4.xpu import XPUMxFp4LinearKernel
+
+    kernel = getattr(getattr(linear, "scheme", None), "kernel", None)
+    kinds = (XPUMxFp4LinearKernel, TorchMxFp4LinearKernel)
+    return kernel if isinstance(kernel, kinds) else None
+
+
+class Mxfp4AgGemm(AgGemm):
+    """MXFP4 W4A4 linears on XPU. Each rank quantizes its own token shard, and
+    the packed FP4 activation and its E8M0 scale cross the wire. Shards run
+    through the linear's own GEMM (`fp4_gemm` or `torch._scaled_mm`); the
+    all-gather is pipelined with it through symmetric memory when the shard is
+    large enough."""
+
+    def __init__(self, linear: LinearBase):
+        super().__init__(linear)
+        from vllm.model_executor.kernels.linear.mxfp4.xpu import XPUMxFp4LinearKernel
+
+        kernel = _resolve_mxfp4_kernel(linear)
+        assert kernel is not None
+        self._use_xpu_gemm = isinstance(kernel, XPUMxFp4LinearKernel)
+
+    @classmethod
+    def can_implement(cls, linear: LinearBase) -> tuple[bool, str]:
+        ok, reason = super().can_implement(linear)
+        if not ok:
+            return False, reason
+        if _resolve_mxfp4_kernel(linear) is None:
+            return False, "requires an XPU MXFP4 W4A4 linear"
+        return True, ""
+
+    def _can_fuse(self, x: torch.Tensor, num_tokens: int) -> bool:
+        return (
+            x.shape[0] >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
+            and _has_pipelined_all_gather()
+        )
+
+    def _shard_inputs(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """The per-rank tensors to all-gather: the packed FP4 activation and its
+        scale, sent as bytes."""
+        from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+            xpu_mxfp4_quantize,
+        )
+
+        x_q, x_scale = xpu_mxfp4_quantize(x)
+        return [x_q.view(torch.uint8), x_scale.view(torch.uint8)]
+
+    def _mm(self, inputs: list[torch.Tensor], out_dtype: torch.dtype) -> torch.Tensor:
+        layer = self.linear
+        x_q = inputs[0].view(torch.float4_e2m1fn_x2)
+        x_scale = inputs[1].view(torch.float8_e8m0fnu)
+        bias = None if layer.skip_bias_add else layer.bias
+        if self._use_xpu_gemm:
+            return torch.ops._xpu_C.fp4_gemm(
+                x_q, layer.weight, x_scale, layer.weight_scale, out_dtype, bias
+            )
+        return torch._scaled_mm(
+            x_q,
+            layer.weight,
+            scale_a=x_scale,
+            scale_b=layer.weight_scale,
+            bias=bias,
+            out_dtype=out_dtype,
+        )
+
+    def _unfused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        inputs = [sp_all_gather(t) for t in self._shard_inputs(x)]
+        return self._mm(inputs, x.dtype)[:num_tokens]
+
+    def _fused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        """Run the GEMM on each shard as its symmetric-memory all-gather
+        arrives, writing into that shard's rows of the output."""
+        from torch.distributed._symmetric_memory import (
+            _pipelined_multi_all_gather_and_consume,
+        )
+
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        inputs = self._shard_inputs(x)
+        world_size = get_tensor_model_parallel_world_size()
+        gathered_tokens = x.shape[0] * world_size
+        output = x.new_empty(gathered_tokens, self.linear.output_size_per_partition)
+        output_shards = output.chunk(world_size)
+
+        def consume(shards: list[torch.Tensor], rank: int) -> None:
+            output_shards[rank].copy_(self._mm(shards, x.dtype))
+
+        _pipelined_multi_all_gather_and_consume(
+            inputs,
+            consume,
+            [t.new_empty(gathered_tokens, t.shape[1]) for t in inputs],
+            get_tp_group().device_group.group_name,
+            False,
+        )
+        return output[:num_tokens]
+
+
 # in priority order; the unfused AgGemm is the last resort
 _POSSIBLE_AG_GEMMS: list[type[AgGemm]] = [
     Fp8BlockAgGemm,
+    Mxfp4AgGemm,
     BF16AgGemm,
     AgGemm,
 ]
