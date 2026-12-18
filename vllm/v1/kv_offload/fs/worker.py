@@ -262,9 +262,10 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
 
         self._pool = ThreadPoolExecutor(max_workers=max_io_threads, initializer=_init)
         self._device = device
-        self._stream_pool: list[torch.cuda.Stream] = []
-        # Keep each job's stream and host callbacks alive until its events finish.
-        self._live_jobs = []
+        self._completion_stream: torch.cuda.Stream | None = None
+        # Host callbacks must outlive the transfer: get_finished can drop it
+        # after the Future is done and before the host function runs.
+        self._live_completions = []
 
     @abstractmethod
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
@@ -315,58 +316,43 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
             event.synchronize()
             return fn(path, ops)
 
-        futures: list[IOCompletion] = [
+        return [
             self._pool.submit(_do_io, ready_event, io_fn, path, ops)
             for path, ops in file_ops
         ]
-        device = self._device
-        if device is None or device.type != "cuda":
-            return futures
-
-        self._reclaim_streams()
-        stream = (
-            self._stream_pool.pop()
-            if self._stream_pool
-            else torch.cuda.Stream(device=device)
-        )
-        completions: list[IOCompletion] = []
-        job_completions = []
-        for future in futures:
-            assert isinstance(future, Future)
-            completion = _HostFutureCompletion(future, stream, device)
-            job_completions.append(completion)
-            completions.append(completion)
-        self._live_jobs.append((stream, job_completions))
-        return completions
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
         device = self._device
         if device is None or device.type != "cuda":
             self.wait(job_ids)
             return
+        self._live_completions = [
+            completion
+            for completion in self._live_completions
+            if not completion.event.query()
+        ]
+        compute_stream = torch.accelerator.current_stream()
         for job_id in job_ids:
             transfer = self._transfers.get(job_id)
             if transfer is None:
                 continue
-            for completion in transfer.completions:
+            for i, completion in enumerate(transfer.completions):
+                if isinstance(completion, Future):
+                    stream = self._completion_stream
+                    if stream is None:
+                        stream = torch.cuda.Stream(device=device)
+                        self._completion_stream = stream
+                    completion = _HostFutureCompletion(completion, stream, device)
+                    transfer.completions[i] = completion
+                    self._live_completions.append(completion)
                 assert isinstance(completion, _HostFutureCompletion)
-                torch.accelerator.current_stream().wait_event(completion.event)
-
-    def _reclaim_streams(self) -> None:
-        live = []
-        for stream, completions in self._live_jobs:
-            if all(completion.event.query() for completion in completions):
-                self._stream_pool.append(stream)
-            else:
-                live.append((stream, completions))
-        self._live_jobs = live
+                compute_stream.wait_event(completion.event)
 
     def shutdown_dispatch(self) -> None:
         self._pool.shutdown(wait=True)
-        for stream, _ in self._live_jobs:
-            stream.synchronize()
-        for stream in self._stream_pool:
-            stream.synchronize()
+        if self._completion_stream is not None:
+            self._completion_stream.synchronize()
+        self._live_completions.clear()
 
 
 def open_direct(path: str, flags: int) -> int:
