@@ -232,6 +232,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     speculators="SpeculatorsConfig",
     openvla="OpenVLAConfig",
     ovis="OvisConfig",
+    param2_embedding="Param2EmbeddingConfig",
     ultravox="UltravoxConfig",
     step3_vl="Step3VLConfig",
     step3_text="Step3TextConfig",

@@ -232,6 +232,7 @@ _EMBEDDING_MODELS = {
     "LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel"),
     "ModernBertModel": ("modernbert", "ModernBertModel"),
     "NomicBertModel": ("bert_with_rope", "NomicBertModel"),
+    "Param2EmbeddingModel": ("param2_embedding", "Param2EmbeddingModel"),
     "RobertaForMaskedLM": ("roberta", "RobertaEmbeddingModel"),
     "RobertaModel": ("roberta", "RobertaEmbeddingModel"),
     "VoyageQwen3BidirectionalEmbedModel": (

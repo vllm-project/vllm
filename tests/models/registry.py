@@ -654,6 +654,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
     "NomicBertModel": _HfExamplesInfo(
         "nomic-ai/nomic-embed-text-v2-moe", trust_remote_code=True
     ),
+    "Param2EmbeddingModel": _HfExamplesInfo("bharatgenai/Param2-Embedding-1.4B"),
     "Qwen2Model": _HfExamplesInfo("vllm/Qwen2-7B-Instruct-embed-base"),
     "RobertaModel": _HfExamplesInfo("sentence-transformers/stsb-roberta-base-v2"),
     "RobertaForMaskedLM": _HfExamplesInfo("sentence-transformers/all-roberta-large-v1"),
