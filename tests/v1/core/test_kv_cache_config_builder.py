@@ -5,9 +5,18 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
-from tests.v1.core.utils import full_layer, new_kv_cache_group, new_kv_cache_spec
+from tests.v1.core.utils import (
+    full_layer,
+    new_kv_cache_group,
+    new_kv_cache_spec,
+    new_mla_spec,
+    sliding_window_layer,
+)
+from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.platforms import Platform
+from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_config_builder import (
     KVCacheConfigBuilder,
     get_kv_cache_config_builder,
@@ -17,6 +26,7 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups_from_builder,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 
 def _make_vllm_config(supports_grouping: bool = False) -> MagicMock:
@@ -44,6 +54,16 @@ class CustomBuilder(DefaultKVCacheConfigBuilder):
     """A test builder subclass."""
 
     pass
+
+
+class LayerMajorBuilder(DefaultKVCacheConfigBuilder):
+    def filter_kv_cache_layouts(self, vllm_config, candidates, layer_configs):
+        return [layout for layout in candidates if layout.is_block_compact]
+
+
+class EmptyLayoutBuilder(DefaultKVCacheConfigBuilder):
+    def filter_kv_cache_layouts(self, vllm_config, candidates, layer_configs):
+        return []
 
 
 class _GroupedModel:
@@ -95,7 +115,7 @@ class TestBuilderResolution:
         assert get_kv_cache_config_builder(cfg) is not get_kv_cache_config_builder(cfg)
 
     def test_public_interface_declares_two_placement_hooks(self):
-        # get_kv_cache_configs lives in kv_cache_planning and is Core-owned;
+        # plan_kv_cache lives in kv_cache_planning and is Core-owned;
         # the builder only declares the placement hooks.
         assert KVCacheConfigBuilder.__abstractmethods__ == {
             "get_kv_cache_groups",
@@ -189,7 +209,6 @@ class TestProjectionPreservesGroupMetadata:
     """PP projection must carry host_resident/role/enable_kv_transfer."""
 
     def test_partial_projection_preserves_metadata(self):
-        from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
         from vllm.v1.kv_cache_interface import KVCacheGroupRole
 
         layer = full_layer(
@@ -203,11 +222,7 @@ class TestProjectionPreservesGroupMetadata:
             role=KVCacheGroupRole.HISPARSE_INDEXER,
         )
 
-        projected = _project_kv_cache_groups_to_worker(
-            [group], {"layer1": layer, "layer2": layer}
-        )
-        assert len(projected) == 1
-        p = projected[0]
+        p = group.for_layers({"layer1", "layer2"})
         assert p.host_resident is True
         assert p.enable_kv_transfer is False
         assert p.role is KVCacheGroupRole.HISPARSE_INDEXER
@@ -218,12 +233,7 @@ class TestBytesPerBlockProbe:
     """The single-block probe must not be polluted by num_gpu_blocks_override."""
 
     def test_probe_suppresses_override(self):
-        import torch
-
-        from vllm.config import CacheConfig, ModelConfig, VllmConfig
-        from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
         from vllm.v1.core.kv_cache_planning import (
-            DefaultKVCacheConfigBuilder,
             _pool_bytes_per_block,
             _pool_bytes_per_block_from_builder,
         )
@@ -283,3 +293,67 @@ class TestBytesPerBlockProbe:
         else:
             with pytest.raises(ValueError, match="_get_pool_bytes_per_block"):
                 _pool_bytes_per_block_from_builder(builder, vc, groups)
+
+
+class TestBuilderLayoutFiltering:
+    """Layout constraints belong to the active KVCacheConfigBuilder."""
+
+    @staticmethod
+    def _mixed_dcp_setup():
+        vc = VllmConfig(
+            model_config=ModelConfig(max_model_len=1024),
+            cache_config=CacheConfig(block_size=16),
+        )
+        vc.parallel_config.decode_context_parallel_size = 4
+        vc.cache_config.kv_cache_layout = None
+        replicated = AttentionSpec(
+            block_size=16,
+            num_kv_heads=8,
+            head_size=64,
+            dtype=torch.bfloat16,
+            dcp_sharded=False,
+        )
+        layers = [
+            full_layer(new_mla_spec(block_size=16)),
+            sliding_window_layer(replicated, sliding_window=128),
+        ]
+        return vc, layers
+
+    def test_custom_builder_allows_layer_major_for_mixed_dcp(self, monkeypatch):
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        vc, layers = self._mixed_dcp_setup()
+        with pytest.raises(ValueError, match="block-outer KV cache layout"):
+            resolve_kv_cache_layout(vc, [["LBNHC", "LBHNC"]], layers)
+
+        path = "tests.v1.core.test_kv_cache_config_builder.LayerMajorBuilder"
+        monkeypatch.setattr(
+            Platform,
+            "get_kv_cache_config_builder_cls",
+            classmethod(lambda cls, _: path),
+        )
+        layout = resolve_kv_cache_layout(vc, [["LBNHC", "LBHNC"]], layers)
+        assert layout is KVCacheLayout.LBNHC
+        assert vc.cache_config.kv_cache_layout == "LBNHC"
+
+        # Core still enforces VLLM_KV_CACHE_LAYOUT against the filtered set.
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "LBHNC")
+        vc.cache_config.kv_cache_layout = None
+        layout = resolve_kv_cache_layout(vc, [["LBNHC", "LBHNC"]], layers)
+        assert layout is KVCacheLayout.LBHNC
+
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "BLNHC")
+        vc.cache_config.kv_cache_layout = None
+        with pytest.raises(ValueError, match="does not satisfy"):
+            resolve_kv_cache_layout(vc, [["LBNHC", "LBHNC"]], layers)
+
+    def test_empty_filtered_layouts_raises(self, monkeypatch):
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        path = "tests.v1.core.test_kv_cache_config_builder.EmptyLayoutBuilder"
+        monkeypatch.setattr(
+            Platform,
+            "get_kv_cache_config_builder_cls",
+            classmethod(lambda cls, _: path),
+        )
+        vc, layers = self._mixed_dcp_setup()
+        with pytest.raises(ValueError, match="placement constraints"):
+            resolve_kv_cache_layout(vc, [["LBNHC", "LBHNC"]], layers)
