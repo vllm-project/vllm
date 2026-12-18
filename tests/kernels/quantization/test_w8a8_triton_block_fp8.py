@@ -80,9 +80,7 @@ def _make_inputs(
 def test_w8a8_triton_block_scaled_mm_splitk_swapab_accuracy(M, N, K, out_dtype):
     A, B, As, Bs = _make_inputs(M, N, K, seed=M + N)
     ref = native_w8a8_block_matmul(A, B, As, Bs, BLOCK_SIZE, out_dtype)
-    with mock.patch.object(
-        fp8_utils, "get_w8a8_block_fp8_configs", return_value=None
-    ):
+    with mock.patch.object(fp8_utils, "get_w8a8_block_fp8_configs", return_value=None):
         out = w8a8_triton_block_scaled_mm(A, B, As, Bs, BLOCK_SIZE, out_dtype)
     rel_diff = torch.mean(torch.abs(out.float() - ref.float())) / torch.mean(
         torch.abs(ref.float())
@@ -97,9 +95,7 @@ def test_w8a8_triton_block_scaled_mm_3d_and_cudagraph():
     ref = native_w8a8_block_matmul(
         A.reshape(-1, 12288), B, As.reshape(-1, 96), Bs, BLOCK_SIZE, torch.bfloat16
     ).view(2, 4, 4096)
-    with mock.patch.object(
-        fp8_utils, "get_w8a8_block_fp8_configs", return_value=None
-    ):
+    with mock.patch.object(fp8_utils, "get_w8a8_block_fp8_configs", return_value=None):
         out = w8a8_triton_block_scaled_mm(A, B, As, Bs, BLOCK_SIZE, torch.bfloat16)
     assert out.shape == (2, 4, 4096)
     rel_diff = torch.mean(torch.abs(out.float() - ref.float())) / torch.mean(
@@ -109,20 +105,18 @@ def test_w8a8_triton_block_scaled_mm_3d_and_cudagraph():
 
     # CUDA Graph capture & replay on Split-K + SWAP_AB shape
     A2, B2, As2, Bs2 = _make_inputs(4, 4096, 12288, seed=9)
-    with mock.patch.object(
-        fp8_utils, "get_w8a8_block_fp8_configs", return_value=None
-    ):
+    with mock.patch.object(fp8_utils, "get_w8a8_block_fp8_configs", return_value=None):
         eager = w8a8_triton_block_scaled_mm(
             A2, B2, As2, Bs2, BLOCK_SIZE, torch.bfloat16
         )
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             captured = w8a8_triton_block_scaled_mm(
                 A2, B2, As2, Bs2, BLOCK_SIZE, torch.bfloat16
             )
         g.replay()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
     torch.testing.assert_close(captured, eager, rtol=1e-2, atol=1e-2)
 
 

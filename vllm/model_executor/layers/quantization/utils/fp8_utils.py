@@ -1038,7 +1038,7 @@ def _reduce_block_fp8_split_k(
     tl.store(Out + offsets, out, mask=offsets < elements)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _get_cuda_sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
@@ -1185,7 +1185,7 @@ def w8a8_triton_block_scaled_mm(
         dev_idx = (
             A.device.index
             if A.device.index is not None
-            else torch.cuda.current_device()
+            else torch.accelerator.current_device_index()
         )
         sm_count = _get_cuda_sm_count(dev_idx)
         base_blocks = triton.cdiv(M, bm) * triton.cdiv(N, bn)
