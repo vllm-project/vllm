@@ -1678,3 +1678,66 @@ def test_restricted_shell_launcher_blocks_hostile_pythonpath(tmp_path, mode):
         assert (tmp_path / "queried").exists()
     assert not sentinel.exists()
     assert not cwd_sentinel.exists()
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_flag"),
+    [
+        (
+            b'{"message":"Token is missing permission request_oidc_tokens SECRET123"}',
+            "yes",
+        ),
+        (b'{"message":"Forbidden SECRET456"}', "no"),
+    ],
+)
+def test_export_logs_oidc_403_scope_flag_without_leaking_body(
+    monkeypatch, capsys, body, expected_flag
+):
+    import io
+    import urllib.error
+
+    monkeypatch.setenv("BUILDKITE", "true")
+    monkeypatch.setenv("BUILDKITE_AGENT_ACCESS_TOKEN", "bk-secret-token")
+    monkeypatch.setenv("BUILDKITE_JOB_ID", "job-1")
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 403, "Forbidden", {}, io.BytesIO(body)
+        )
+
+    monkeypatch.setattr(ci_otel.urllib.request, "urlopen", fake_urlopen)
+
+    assert ci_otel.export_spans([_span()]) is False
+    stderr = capsys.readouterr().err
+    assert (
+        f"CI timing upload skipped: oidc HTTP 403 "
+        f"(missing_request_oidc_tokens={expected_flag})"
+    ) in stderr
+    assert "SECRET123" not in stderr
+    assert "SECRET456" not in stderr
+    assert "bk-secret-token" not in stderr
+
+
+def test_export_logs_otlp_http_stage_and_status_without_body(monkeypatch, capsys):
+    import io
+    import urllib.error
+
+    monkeypatch.setenv("BUILDKITE", "true")
+    monkeypatch.setattr(ci_otel, "_oidc_token", lambda deadline: "oidc-secret-jwt")
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(b"INTERNAL_OTLP_BODY"),
+        )
+
+    monkeypatch.setattr(ci_otel.urllib.request, "urlopen", fake_urlopen)
+
+    assert ci_otel.export_spans([_span()]) is False
+    stderr = capsys.readouterr().err
+    assert "CI timing upload skipped: otlp HTTP 401" in stderr
+    assert "INTERNAL_OTLP_BODY" not in stderr
+    assert "oidc-secret-jwt" not in stderr
