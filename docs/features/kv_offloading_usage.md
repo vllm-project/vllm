@@ -144,7 +144,12 @@ An engine can pass `/health` while a P2P tier is still preparing for handoff.
 
 ## Direct Storage Setup
 
-Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`; the only backend is `gds`, which uses NVIDIA GPUDirect Storage (cuFile) and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
+Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`:
+
+- `gds` (default): NVIDIA GPUDirect Storage (cuFile). Requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
+- `hipfile`: AMD hipFile. Requires an AMD GPU, ROCm's `libhipfile`, and a filesystem `ais-check` reports as hipFile-capable (xfs or ext4 on local NVMe). hipFile does not yet accept the memory of the extensible KV cache, so this backend turns it off. The size in bytes of an offloaded KV block must be a multiple of 4096.
+
+Both backends disable their library's compatibility mode and, at startup, round-trip one KV block through `root_dir`, so the engine fails to start rather than silently falling back to POSIX I/O through a host bounce buffer.
 
 ```bash
 vllm serve <model> \
@@ -170,9 +175,10 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
 | `root_dir` | yes | — | direct storage | Directory holding the block files for `FSOffloadingSpec`. |
-| `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`. The only built-in backend is `gds`. |
+| `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`: `gds` (NVIDIA cuFile) or `hipfile` (AMD hipFile). |
 | `fs_backend_module_path` | no | — | direct storage | Python import path for a custom `FSOffloadingWorker` class named by `fs_backend`. Required only when `fs_backend` is not built-in (advanced). |
 | `gds_max_io_threads` | no | `32` | direct storage | Thread pool size for the `gds` backend's cuFile calls. |
+| `hipfile_max_io_threads` | no | `32` | direct storage | Thread pool size for the `hipfile` backend's hipFile calls. |
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
@@ -261,9 +267,16 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 | Outcome | Meaning |
 | --- | --- |
 | `applied` | The action covered the key: a retain's lease holds it, or an invalidate drops it now or once its transfers finish. |
-| `not_cached` | The key is not in the CPU cache or is already invalidated. |
+| `not_cached` | The chunk is absent or already invalidated. A request-scoped invalidate also counts a replaced chunk here and leaves its replacement intact. |
 | `lease_limit` | A new `cpu.retain` lease hit the active lease limit. |
 | `retained` | A `cpu.invalidate` left the key cached because another live lease still retains it. |
+
+## Secondary tier metrics
+
+The tiering manager adds a `tier` label to each metric a secondary tier reports.
+For example, two KVCR tiers report separate `vllm:kvcr_state` series with
+`tier="1:kvcr"` and `tier="2:kvcr"` for the same resource.
+Custom tiers must leave `tier` out of their metric definitions and values.
 
 ## Info Metric Labels
 

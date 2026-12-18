@@ -942,6 +942,20 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     def writes_kv_cache(self) -> bool:
         return self.kv_sharing_target_layer_name is None or self.writes_shared_kv_cache
 
+    def reserve_profile_memory(self, like: torch.Tensor) -> None:
+        """Claim in the memory profile run, which skips attention, what a real
+        step allocates. A full chunk's `kv_b_proj` output and concatenated `k`
+        are alive together in `_compute_prefill_context`."""
+        shape = (self.chunked_prefill_workspace_size, self.num_heads)
+        kv_nope = like.new_empty((*shape, self.qk_nope_head_dim + self.v_head_dim))
+        k = like.new_empty((*shape, self.qk_nope_head_dim + self.qk_rope_head_dim))
+        del kv_nope, k
+        self.impl.reserve_workspace()
+        if self.use_shardq and self.impl.dcp_world_size > 1:
+            from vllm.v1.attention.ops.dcp_shardq.context import reserve_dcp_shardq
+
+            reserve_dcp_shardq(self, like.device)
+
     @property
     def chunked_prefill_workspace_size(self) -> int:
         if self._chunked_prefill_workspace_size is None:
@@ -963,7 +977,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_scale: torch.Tensor,
     ) -> None:
         cache = self.hisparse_cache
-        if slot_mapping is None or (cache is not None and cache.dummy_batch):
+        if slot_mapping is None or (cache is not None and cache.forward.dummy_batch):
             return
         if self.use_pcp and in_piecewise_cudagraph():
             kv_c_normed, k_pe, slot_mapping = self._gather_pcp_cache_inputs(
@@ -975,7 +989,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 k_pe,
                 slot_mapping,
                 attn_metadata.num_decode_tokens if attn_metadata is not None else None,
-                self.use_pcp,
+                attn_metadata is not None and attn_metadata.pcp_partitioned,
                 pcp_shard_decode_requests=self.pcp_shard_decode_requests,
             )
         assert slot_mapping is not None
@@ -1030,7 +1044,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             k_pe,
             slot_mapping,
             attn_metadata.num_decode_tokens,
-            self.use_pcp,
+            attn_metadata.pcp_partitioned,
             pcp_shard_decode_requests=self.pcp_shard_decode_requests,
         )
         num_rows = slot_mapping.shape[0]
@@ -1161,26 +1175,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
 
         if attn_metadata is None:
-            # During the profile run try to simulate to worse case output size
-            # for `self.kv_b_proj(kv_c_normed)` in `_compute_prefill_context`
-            # since this can be large
-            _ = torch.empty(
-                (
-                    self.chunked_prefill_workspace_size,
-                    self.num_heads,
-                    self.qk_nope_head_dim + self.v_head_dim,
-                ),
-                device=k_c_normed.device,
-                dtype=k_c_normed.dtype,
-            )
-            self.impl.reserve_workspace()
-            if self.use_shardq and self.impl.dcp_world_size > 1:
-                from vllm.v1.attention.ops.dcp_shardq.context import (
-                    reserve_dcp_shardq,
-                )
-
-                reserve_dcp_shardq(self, k_c_normed.device)
-
+            self.reserve_profile_memory(k_c_normed)
             # The zero fill is required when used with DP + EP
             # to ensure all ranks within a DP group compute the
             # same expert outputs.
@@ -1210,6 +1205,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # Opaque per-token byte formats stay as raw uint8
             "fp8_ds_mla",
             "nvfp4_ds_mla",
+            "nvfp4",
         ):
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
@@ -1345,7 +1341,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 assert lse is not None
                 assert self.dcp_manager is not None
                 decode_metadata = attn_metadata.decode
-                if not use_mha and not self.use_pcp:
+                if not use_mha and not attn_metadata.pcp_partitioned:
                     seq_lens = cast(torch.Tensor, attn_metadata.seq_lens)  # type: ignore[attr-defined]
                     query_start_loc = attn_metadata.query_start_loc
                 else:
@@ -1437,7 +1433,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 raise ValueError(f"Unsupported quant_key: {quant_key}")
             return quant_output
 
-        if self.use_pcp and output_padded.shape[0] > num_actual_toks:
+        if attn_metadata.pcp_partitioned and output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()
         return output_padded
 
@@ -1475,7 +1471,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         Only the symmetric-memory gather is moved: an NCCL gather could race
         concurrent collectives on the same communicator."""
         attn_metadata = get_attention_context(self.layer_name)[0]
-        if self.use_pcp or self.hisparse_cache is not None or attn_metadata is None:
+        if (
+            attn_metadata is None
+            or attn_metadata.pcp_partitioned
+            or self.hisparse_cache is not None
+        ):
             return None
         if self.impl.dcp_world_size > 1:
             assert self.dcp_manager is not None
@@ -2263,6 +2263,8 @@ class MLACommonMetadata(AttentionMetadata, Generic[D]):
     num_prefills: int
 
     causal: bool = True
+    # See CommonAttentionMetadata.pcp_partitioned.
+    pcp_partitioned: bool = False
 
     # The dimension of the attention heads
     head_dim: int | None = None
@@ -2324,32 +2326,39 @@ def get_mla_dims(model_config: ModelConfig) -> MLADims:
 
 
 @functools.cache
-def backend_supports_prefill_query_quantization() -> bool:
-    """Check if the selected MLA prefill backend supports query quantization.
-
-    Currently supported backends:
-    - FlashInfer
-    - TRT-LLM Ragged
-
-    Not supported:
-    - FlashAttention (FA3/FA4)
-    - Non-GB200 devices (FP8 prefill requires device capability 100)
-    """
-    # FP8 prefill query quantization requires GB200 (device capability 100)
-    # for the necessary FP8 kernels at the moment.
+def backend_supports_prefill_query_quantization(
+    prefill_backend_name: str,
+) -> bool:
+    """Check FP8 query support for the layer's resolved prefill backend."""
     if not current_platform.is_device_capability_family(100):
         return False
-
-    from vllm.config import get_current_vllm_config
-    from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
-
-    vllm_config = get_current_vllm_config()
-    backend_cls = get_mla_prefill_backend(vllm_config)
-    return backend_cls.get_name() in (
+    return prefill_backend_name in (
         "FLASHINFER",
         "TRTLLM_RAGGED",
         "TOKENSPEED_MLA",
     )
+
+
+def should_align_mla_indptr(vllm_config: VllmConfig, prefill_backend_name: str) -> bool:
+    """CuTe DSL requires 16-byte alignment for each context chunk's indptrs."""
+    return (
+        prefill_backend_name == "TRTLLM_RAGGED"
+        and vllm_config.attention_config.trtllm_ragged_backend == "cute-dsl"
+    )
+
+
+def get_mla_workspace_dtype(
+    kv_cache_dtype: str,
+    q_data_type: torch.dtype,
+    model_dtype: torch.dtype,
+    dcp_world_size: int,
+) -> torch.dtype:
+    # Packed caches are upconverted, and DCP gathers dequantized shards.
+    if kv_cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla", "nvfp4"):
+        return torch.bfloat16
+    if dcp_world_size > 1:
+        return model_dtype
+    return q_data_type
 
 
 @dataclass(slots=True)
@@ -2782,15 +2791,17 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
     def determine_prefill_query_data_type(
         vllm_config: VllmConfig,
         model_dtype: torch.dtype,
+        *,
+        kv_cache_dtype: str,
+        prefill_backend_name: str,
     ) -> torch.dtype:
-        """Determine the query data type for prefill queries.
-        Return FP8 dtype if cache is FP8 and prefill query quantization
-        is enabled, else model dtype.
-        """
+        """Use the KV group and its prefill backend to select the query dtype."""
+        backend_supported = is_quantized_kv_cache(
+            kv_cache_dtype
+        ) and backend_supports_prefill_query_quantization(prefill_backend_name)
         use_fp8 = (
-            is_quantized_kv_cache(vllm_config.cache_config.cache_dtype)
+            backend_supported
             and vllm_config.attention_config.use_prefill_query_quantization
-            and backend_supports_prefill_query_quantization()
         )
 
         if use_fp8:
@@ -2805,10 +2816,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 " backend is compatible with FP8 attention.",
             )
             return model_dtype
-        elif (
-            is_quantized_kv_cache(vllm_config.cache_config.cache_dtype)
-            and backend_supports_prefill_query_quantization()
-        ):
+        elif backend_supported:
             logger.warning_once(
                 "FP8 KV cache is enabled but prefill queries are not "
                 "quantized to FP8. For long-context workloads (ISL >= 4K), "
@@ -2852,7 +2860,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             vllm_config, layer_names
         ) or self.model_config.get_num_attention_heads(parallel_config)
         # Hybrid MLA models may use different latent dimensions per KV group.
-        layer = self.compilation_config.static_forward_context[layer_names[0]]
+        layer = ctx[layer_names[0]]
         self.mla_dims = MLADims(
             q_lora_rank=layer.q_lora_rank,
             kv_lora_rank=layer.kv_lora_rank,
@@ -2862,11 +2870,16 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         )
         self.aot_schedule = current_platform.is_cuda()
 
-        self.kv_cache_spec = kv_cache_spec
+        prefill_backend_name = layer.prefill_backend.get_name()
         self.q_data_type = self.determine_prefill_query_data_type(
-            vllm_config, self.model_config.dtype
+            vllm_config,
+            self.model_config.dtype,
+            kv_cache_dtype=layer.kv_cache_dtype,
+            prefill_backend_name=prefill_backend_name,
         )
-        attention_layer = self.compilation_config.static_forward_context[layer_names[0]]
+        self._align_chunked_context_indptr = should_align_mla_indptr(
+            vllm_config, prefill_backend_name
+        )
 
         try:
             # A replicated cache (e.g. a DCP=1 draft under a DCP target) sees no DCP.
@@ -2886,7 +2899,12 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             self.determine_chunked_prefill_workspace_size(vllm_config)
         )
 
-        use_packed_fp8_cache = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
+        workspace_dtype = get_mla_workspace_dtype(
+            layer.kv_cache_dtype,
+            self.q_data_type,
+            self.model_config.dtype,
+            self.dcp_world_size,
+        )
         self.dcp_manager: MLADCPManager | None = None
         if self.dcp_world_size > 1:
             # Note(hc): The local kvcache is incomplete when DCP is triggered,
@@ -2900,12 +2918,10 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                     + self.chunked_prefill_workspace_size // self.dcp_world_size,
                     self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim,
                 ),
-                dtype=torch.bfloat16
-                if use_packed_fp8_cache
-                else self.model_config.dtype,
+                dtype=workspace_dtype,
                 device=device,
             )
-            self.dcp_manager = getattr(attention_layer, "dcp_manager", None)
+            self.dcp_manager = getattr(layer, "dcp_manager", None)
             assert isinstance(self.dcp_manager, MLADCPManager)
             self.dcp_manager.init_kv_gather(
                 self.chunked_prefill_workspace,
@@ -2917,14 +2933,14 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                     self.chunked_prefill_workspace_size,
                     self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim,
                 ),
-                dtype=torch.bfloat16 if use_packed_fp8_cache else self.q_data_type,
+                dtype=workspace_dtype,
                 device=device,
             )
 
         # Metadata builders are created per ubatch when DBO is enabled. MLA
         # prefill backends keep the prepared metadata on the backend object, so
         # each builder needs its own backend instance to avoid cross-ubatch races.
-        self._prefill_backend = attention_layer.prefill_backend.clone()
+        self._prefill_backend = layer.prefill_backend.clone()
 
         supports_spec_decode = self.query_len_support != QueryLenSupport.SINGLE_ONLY
         self._init_reorder_batch_threshold(
@@ -3042,7 +3058,9 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                     common_attn_metadata,
                     decode_threshold=self.reorder_batch_threshold,
                     require_uniform=(self.query_len_support != QueryLenSupport.VARLEN),
-                    treat_short_extends_as_decodes=not self.use_pcp,
+                    treat_short_extends_as_decodes=(
+                        not common_attn_metadata.pcp_partitioned
+                    ),
                 )
             )
 
@@ -3061,7 +3079,10 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 - query_start_loc_cpu[reqs_start:num_reqs]
             )
             context_lens_cpu = torch.empty(
-                num_prefills, dtype=seq_lens_cpu.dtype, pin_memory=PIN_MEMORY
+                num_prefills,
+                dtype=seq_lens_cpu.dtype,
+                device="cpu",
+                pin_memory=PIN_MEMORY,
             )
             torch.subtract(
                 seq_lens_cpu[reqs_start:num_reqs],
@@ -3075,14 +3096,6 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 query_start_loc_cpu[reqs_start:] - query_start_loc_cpu[reqs_start]
             )
 
-            align_indptr = False
-            if (
-                self._prefill_backend.get_name() == "TRTLLM_RAGGED"
-                and self.vllm_config.attention_config.trtllm_ragged_backend
-                == "cute-dsl"
-            ):
-                align_indptr = True
-
             chunked_context_metadata = build_mla_chunked_context_metadata(
                 context_lens_cpu=context_lens_cpu,
                 prefill_query_start_loc_cpu=prefill_query_start_loc_cpu,
@@ -3095,7 +3108,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 dcp_local_block_size=self.dcp_local_block_size,
                 dcp_virtual_block_size=self.dcp_virtual_block_size,
                 dcp_manager=self.dcp_manager,
-                align_indptr=align_indptr,
+                align_indptr=self._align_chunked_context_indptr,
             )
 
             prefill_metadata = MLACommonPrefillMetadata(
@@ -3154,6 +3167,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             num_decode_tokens=num_decode_tokens,
             num_prefills=num_prefills,
             causal=not non_causal_decode,
+            pcp_partitioned=common_attn_metadata.pcp_partitioned,
             prefill=prefill_metadata,
             decode=decode_metadata,
         )
@@ -3434,7 +3448,7 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                     batch_size=chunk.num_requests,
                     seq_starts=chunk.starts,
                 )
-            elif self.kv_cache_dtype == "nvfp4_ds_mla":
+            elif self.kv_cache_dtype in ("nvfp4_ds_mla", "nvfp4"):
                 ops.cp_gather_and_upconvert_nvfp4_kv_cache(
                     src_cache=kv_c_and_k_pe_cache,
                     dst=workspace[:toks],
@@ -3442,6 +3456,8 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                     workspace_starts=chunk.cu_seq_lens,
                     batch_size=chunk.num_requests,
                     seq_starts=chunk.starts,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                    scale=k_scale,
                 )
             elif current_platform.is_cpu():
                 assert not is_quantized_kv_cache(self.kv_cache_dtype), (
@@ -3570,7 +3586,7 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                     batch_size=chunk.num_requests,
                     seq_starts=chunk.starts,
                 )
-            elif self.kv_cache_dtype == "nvfp4_ds_mla":
+            elif self.kv_cache_dtype in ("nvfp4_ds_mla", "nvfp4"):
                 ops.cp_gather_and_upconvert_nvfp4_kv_cache(
                     src_cache=kv_c_and_k_pe_cache,
                     dst=workspace[:toks],
@@ -3578,6 +3594,8 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                     workspace_starts=padded_local_cu_seq_lens,
                     batch_size=chunk.num_requests,
                     seq_starts=chunk.starts,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                    scale=k_scale,
                 )
             elif is_quantized_kv_cache(self.kv_cache_dtype):
                 assert k_scale is not None
