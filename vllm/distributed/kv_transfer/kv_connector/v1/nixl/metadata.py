@@ -78,8 +78,9 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
+#  21: Add gpu_uuids and visible_gpu_uuids to NixlAgentMetadata
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)
@@ -109,6 +110,26 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    gpu_uuids: list[str] = field(default_factory=list)
+    visible_gpu_uuids: list[str] = field(default_factory=list)
+
+
+def choose_transfer_direction(
+    consumer_gpu_uuids: list[str],
+    consumer_visible_gpu_uuids: list[str],
+    producer_gpu_uuids: list[str],
+    producer_visible_gpu_uuids: list[str],
+) -> tuple[str, bool, bool]:
+    consumer_sees_producer = bool(producer_gpu_uuids) and set(
+        producer_gpu_uuids
+    ) <= set(consumer_visible_gpu_uuids)
+    producer_sees_consumer = bool(consumer_gpu_uuids) and set(
+        consumer_gpu_uuids
+    ) <= set(producer_visible_gpu_uuids)
+    direction = (
+        "push" if producer_sees_consumer and not consumer_sees_producer else "pull"
+    )
+    return direction, consumer_sees_producer, producer_sees_consumer
 
 
 @dataclass(slots=True)
@@ -244,7 +265,7 @@ def get_nixl_compatibility_factors(
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.
     kv_transfer_config = vllm_config.kv_transfer_config
     if (
-        transfer_mode == "push"
+        transfer_mode != "pull"
         and kv_transfer_config is not None
         and kv_transfer_config.get_from_extra_config("mamba_checkpoint_backoff", False)
     ):

@@ -9,6 +9,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
+    NixlAutoConnector,
     NixlBaseConnector,
     NixlConnector,
     NixlPullConnector,
@@ -43,6 +44,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
 
 __all__ = [
     "NixlAgentMetadata",
+    "NixlAutoConnector",
     "NixlBaseConnector",
     "NixlBaseConnectorScheduler",
     "NixlBaseConnectorWorker",
