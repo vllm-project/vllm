@@ -168,9 +168,8 @@ def _run_step(
 
 
 class _WarmupBlockIds:
-    """Hands out block IDs within each KV block pool, from 1: block 0 is the
-    null block. IDs wrap within the blocks warmup may address, so a request
-    too large for a pool shares blocks rather than leaving it."""
+    """Hands out distinct block IDs within each KV block pool, from 1: block 0
+    is the null block. Every ID is 0 while writes go to the null block."""
 
     def __init__(self, model_runner: GPUModelRunner) -> None:
         kv_cache_config = model_runner.kv_cache_config
@@ -213,20 +212,14 @@ class _WarmupBlockIds:
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
 
     def alloc(self, block_counts: Sequence[int]) -> "tuple[array[int], ...]":
+        if self.writes_to_null_block:
+            return tuple(array("i", [0] * num_blocks) for num_blocks in block_counts)
         block_ids = []
         for pool_id, num_blocks in zip(self._pool_ids, block_counts):
-            num_usable = self._capacities[pool_id] - 1
             start = self._num_allocated[pool_id]
             self._num_allocated[pool_id] += num_blocks
-            block_ids.append(
-                array(
-                    "i",
-                    [
-                        1 + i % num_usable if num_usable else 0
-                        for i in range(start, start + num_blocks)
-                    ],
-                )
-            )
+            assert self._num_allocated[pool_id] < self._capacities[pool_id]
+            block_ids.append(array("i", range(1 + start, 1 + start + num_blocks)))
         return tuple(block_ids)
 
 
