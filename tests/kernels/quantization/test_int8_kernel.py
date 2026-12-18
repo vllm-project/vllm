@@ -186,3 +186,31 @@ def test_per_token_quant_int8(num_tokens, hidden_dim, dtype):
     assert torch.allclose(s.float(), ref_s.float(), atol=1e-3, rtol=1e-3)
     # Quantized values may differ by at most 1 ULP due to rounding.
     assert torch.all((q.float() - ref_q.float()).abs() <= 1)
+
+
+@torch.inference_mode()
+def test_per_token_quant_int8_int64_row_offset():
+    """Regression for #74130: the last row starts at 2**31 elements, so an
+    int32 `row * stride` wraps negative and faults or quantizes the wrong row."""
+    hidden_dim = 8192
+    num_tokens = 2**31 // hidden_dim + 1
+    device = current_platform.device_type
+    needed = num_tokens * hidden_dim * 3 + (1 << 30)  # fp16 in, int8 out
+    if torch.accelerator.get_memory_info()[0] < needed:
+        pytest.skip(f"needs ~{needed / 2**30:.0f} GiB of free device memory")
+
+    torch.manual_seed(0)
+    x = torch.zeros(num_tokens, hidden_dim, dtype=torch.float16, device=device)
+    x[0].normal_()
+    x[-1].normal_()
+    q, s = per_token_quant_int8(x)
+    torch.accelerator.synchronize()  # surface an async illegal memory access
+
+    for row in (0, num_tokens - 1):
+        ref_q, ref_s = native_per_token_group_quant_int8(
+            x[row : row + 1], hidden_dim, round_to_nearest=True
+        )
+        torch.testing.assert_close(
+            s[row].flatten().float(), ref_s.flatten().float(), atol=1e-3, rtol=1e-3
+        )
+        assert (q[row].float() - ref_q.flatten().float()).abs().max() <= 1
