@@ -15,7 +15,7 @@ Adapters use the checkpoint's names (`model.llm.layers.N...`):
 The experts are not a vLLM `FusedMoE`, so `Inkling2MoEWithLoRA` wraps
 the whole `mlp` (vLLM's manager special-cases modules named `*.experts`)
 and adds the deltas between the expert GEMMs through `moe.ExpertsLoRA`,
-which needs BF16 experts (the NVFP4 / MXFP8 ones raise).
+which supports Humming's NVFP4 / MXFP8 experts and BF16 experts.
 
 The attention layers run their GEMMs on `qkvr.weight` / `wo_ud.weight`
 directly (`ops.linear`), past the LoRA wrappers' forward, and add the deltas
@@ -123,9 +123,9 @@ class Inkling2MoEWithLoRA(BaseLayerWithLoRA):
                 device=device,
             )
 
-        # (w13, w2); dims [max_loras, local experts, r, in] / [..., out, r].
-        self.lora_a_stacked = (zeros(rank, hidden), zeros(rank, inter))
-        self.lora_b_stacked = (zeros(2 * inter, rank), zeros(hidden, rank))
+        # w13 packs separate gate and up adapters, each of rank r.
+        self.lora_a_stacked = (zeros(2 * rank, hidden), zeros(rank, inter))
+        self.lora_b_stacked = (zeros(2 * inter, 2 * rank), zeros(hidden, rank))
 
     def reset_lora(self, index: int) -> None:
         for stacked in (*self.lora_a_stacked, *self.lora_b_stacked):
@@ -168,7 +168,7 @@ class Inkling2MoEWithLoRA(BaseLayerWithLoRA):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
         return self.base_layer(x, reduce, push, lora=self, pass_idx=pass_idx)
 
-    def add_w13(  # unref: ignore[unused-method]
+    def add_w13(
         self,
         gate_up: torch.Tensor,
         x: torch.Tensor,
@@ -184,7 +184,7 @@ class Inkling2MoEWithLoRA(BaseLayerWithLoRA):
         self._row_masks = (row_lora[None, :] == slots[:, None]).to(x.dtype)
         self._add(gate_up, x, 0, perm, offsets, topk, gather=True)
 
-    def add_w2(  # unref: ignore[unused-method]
+    def add_w2(
         self,
         down: torch.Tensor,
         activated: torch.Tensor,
@@ -249,8 +249,7 @@ def add_linear_lora(
 
 def _expert_lora_capable(module: nn.Module) -> bool:
     """Whether `module` is an `Inkling2MoE` whose experts take LoRA. The
-    NVFP4 / MXFP8 experts do not, so their MoE is no LoRA target and only the
-    attention takes adapters."""
+    packed-activation experts do not, so only their attention takes adapters."""
     return isinstance(module, Inkling2MoE) and getattr(
         module.experts, "supports_lora", True
     )

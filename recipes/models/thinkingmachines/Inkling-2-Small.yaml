@@ -164,9 +164,10 @@ guide: |
   An MXFP8 checkpoint is also available; see the
   [Inkling 2 Small MXFP8 recipe](https://recipes.vllm.ai/thinkingmachines/Inkling-2-Small-MXFP8).
 
-  LoRA adapters are supported on the attention projections and the routed experts. Expert
-  adapters need BF16 expert weights; with the NVFP4/MXFP8 experts of this checkpoint, use
-  attention-only adapters.
+  LoRA adapters are supported on attention projections. Routed-expert adapters work with
+  BF16 expert weights and, on Hopper, the NVFP4/MXFP8 experts of this checkpoint.
+  Separate rank-r gate and up adapters can be packed into a rank-2r `w13_weight` adapter;
+  `--max-lora-rank` is set to r.
 
   Tool calling uses the `inkling` tool-call parser (opt-in above). Its parser is unit-tested;
   no end-to-end tool-calling benchmark has been run yet.
