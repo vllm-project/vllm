@@ -93,7 +93,11 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+from vllm.v1.spec_decode.dynamic.utils import (
+    build_dynamic_kv_schedule_lookup,
+    build_dynamic_sd_schedule_lookup,
+    lookup_dynamic_kv_k,
+)
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.token_buffer import extend_from_slice
@@ -380,6 +384,15 @@ class Scheduler(SchedulerInterface):
             self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
                 speculative_config.num_speculative_tokens_per_batch_size,
                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+                vllm_num_speculative_tokens=self.num_spec_tokens,
+            )
+        self.dynamic_sd_kv_lookup: list[int] | None = None
+        if (
+            speculative_config is not None
+            and speculative_config.num_speculative_tokens_per_kv_usage is not None
+        ):
+            self.dynamic_sd_kv_lookup = build_dynamic_kv_schedule_lookup(
+                speculative_config.num_speculative_tokens_per_kv_usage,
                 vllm_num_speculative_tokens=self.num_spec_tokens,
             )
 
@@ -1517,7 +1530,9 @@ class Scheduler(SchedulerInterface):
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        self.num_spec_tokens > 0
+                        and self.dynamic_sd_lookup is None
+                        and self.dynamic_sd_kv_lookup is None
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -1972,10 +1987,17 @@ class Scheduler(SchedulerInterface):
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
-        if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
+        if self.dynamic_sd_lookup is not None and num_scheduled_tokens:
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+        if self.dynamic_sd_kv_lookup is not None and num_scheduled_tokens:
+            num_spec_tokens_to_schedule = min(
+                num_spec_tokens_to_schedule,
+                lookup_dynamic_kv_k(
+                    self.dynamic_sd_kv_lookup, self.kv_cache_manager.usage
+                ),
+            )
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,

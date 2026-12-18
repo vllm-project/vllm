@@ -579,6 +579,14 @@ class SpeculativeConfig:
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
     inclusive batch-size range.
     """
+    num_speculative_tokens_per_kv_usage: list[tuple[float, float, int]] | None = None
+    """KV-cache usage schedule used to dynamically cap speculative-token count.
+
+    Each entry is `(usage_start, usage_end, num_speculative_tokens)` where
+    `usage_start` and `usage_end` are KV-cache usage fractions in `[0.0, 1.0]`.
+    When combined with `num_speculative_tokens_per_batch_size`, the scheduler
+    selects `min(k_batch, k_kv)` at each step.
+    """
 
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None
@@ -785,6 +793,7 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "num_speculative_tokens_per_kv_usage",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -1617,6 +1626,7 @@ class SpeculativeConfig:
             )
             self.enable_adaptive_verification = False
             self.num_speculative_tokens_per_batch_size = None
+            self.num_speculative_tokens_per_kv_usage = None
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
@@ -1639,8 +1649,9 @@ class SpeculativeConfig:
                 raise ValueError("draft_early_exit needs num_speculative_tokens >= 2.")
             if self.uses_dynamic_speculative_decoding():
                 raise ValueError(
-                    "draft_early_exit is not supported with "
-                    "num_speculative_tokens_per_batch_size."
+                    "draft_early_exit is not supported with dynamic speculative "
+                    "decoding (num_speculative_tokens_per_batch_size or "
+                    "num_speculative_tokens_per_kv_usage)."
                 )
             parallel_config = self.target_parallel_config
             if parallel_config is not None and parallel_config.data_parallel_size > 1:
@@ -2205,7 +2216,10 @@ class SpeculativeConfig:
         return self.method == "dspark"
 
     def uses_dynamic_speculative_decoding(self) -> bool:
-        return self.num_speculative_tokens_per_batch_size is not None
+        return (
+            self.num_speculative_tokens_per_batch_size is not None
+            or self.num_speculative_tokens_per_kv_usage is not None
+        )
 
     def num_mtp_modules(self) -> int:
         """Number of MTP modules the drafter selects among by draft step."""
