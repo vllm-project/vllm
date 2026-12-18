@@ -13,8 +13,8 @@ MODELS = [
         trust_remote_code=True,
         image_token_id=163605,
         image_placeholder="<|media_start|>image<|media_content|><|media_pad|><|media_end|>",
-        # BF16 reference from the HF remote-code model with Transformers 4.53.3.
-        hf_ppl=31.04245948791504,
+        # HF remote code, BF16, Transformers 4.53.3, attn_implementation="eager".
+        hf_ppl=20.805200576782227,
     ),
 ]
 
