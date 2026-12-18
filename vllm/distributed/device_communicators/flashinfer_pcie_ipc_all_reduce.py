@@ -17,6 +17,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed.device_communicators.all_reduce_utils import (
     FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES,
     gpu_p2p_access_check,
@@ -74,15 +75,23 @@ class FlashInferPcieIpcAllReduce:
             get_world_group,
         )
 
+        # Under elastic EP, scale-up builds TP communicators only on joining
+        # workers, so the world-group collectives below would be asymmetric.
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None and vllm_config.parallel_config.enable_elastic_ep:
+            logger.debug_once(
+                "FlashInfer PCIe IPC all-reduce is disabled with elastic EP."
+            )
+            return
         if self.world_size not in _SUPPORTED_WORLD_SIZES:
-            self._decline(
+            logger.debug_once(
                 "FlashInfer PCIe IPC all-reduce does not support world_size=%d; "
                 "supported sizes are %s.",
                 self.world_size,
                 _SUPPORTED_WORLD_SIZES,
             )
             return
-        capability = current_platform.get_device_capability()
+        capability = current_platform.get_device_capability(self.device.index)
         capability_str = capability.as_version_str() if capability else "unknown"
         limits = FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES.get(capability_str, {})
         self.max_size = limits.get(self.world_size)
@@ -103,7 +112,7 @@ class FlashInferPcieIpcAllReduce:
             and same_node
         )
         if not _all_ranks_true(get_world_group().cpu_group, eligible):
-            self._decline(
+            logger.debug_once(
                 "FlashInfer PCIe IPC all-reduce is disabled: not all ranks meet "
                 "its preconditions (single-node PCIe, custom all-reduce, compute "
                 "capability %s at world_size=%d).",
@@ -125,13 +134,14 @@ class FlashInferPcieIpcAllReduce:
             self.world_size,
             devices,
         )
+        tune_rank = dist.get_rank(tune_group)
         can_p2p = all(
-            gpu_p2p_access_check(devices[self.rank], devices[peer])
-            for peer in range(self.world_size)
-            if peer != self.rank
+            gpu_p2p_access_check(self.device.index, device)
+            for peer, device in enumerate(devices)
+            if peer != tune_rank
         )
         if not _all_ranks_true(tune_group, can_p2p):
-            self._decline(
+            logger.debug_once(
                 "FlashInfer PCIe IPC all-reduce is disabled: the TP ranks lack "
                 "full CUDA peer access."
             )
@@ -140,12 +150,6 @@ class FlashInferPcieIpcAllReduce:
         # Setup is deferred until kernel_warmup, where the model hidden size and
         # exact CUDA Graph buckets are known. Until then dispatch falls through.
         self.disabled = False
-
-    def _decline(self, msg: str, *args: Any, late: bool = False) -> None:
-        """Stay disabled. Log at info if the backend was already reported as
-        selected (`late`), else at debug."""
-        self.disabled = True
-        (logger.info_once if late else logger.debug_once)(msg, *args)
 
     @property
     def initialized(self) -> bool:
@@ -163,11 +167,11 @@ class FlashInferPcieIpcAllReduce:
         if self.disabled or self.workspace is not None:
             return
         if dtype not in _SUPPORTED_DTYPES:
-            self._decline(
+            self.disabled = True
+            logger.info_once(
                 "FlashInfer PCIe IPC all-reduce does not support dtype=%s; "
                 "falling back to another all-reduce backend.",
                 dtype,
-                late=True,
             )
             return
 
@@ -179,23 +183,23 @@ class FlashInferPcieIpcAllReduce:
             sizes = {size for size in sizes if size <= max_tokens}
         batches = tuple(sorted(sizes))
         if not batches:
-            self._decline(
+            self.disabled = True
+            logger.info_once(
                 "FlashInfer PCIe IPC all-reduce has no CUDA Graph capture sizes "
                 "to prepare within its size limit; falling back to another "
-                "all-reduce backend.",
-                late=True,
+                "all-reduce backend."
             )
             return
         max_numel = batches[-1] * int(hidden_dim)
         # FlashInfer rejects a capacity that is not whole 16-byte packs.
         if max_numel * dtype.itemsize % 16:
-            self._decline(
+            self.disabled = True
+            logger.info_once(
                 "FlashInfer PCIe IPC all-reduce does not support hidden_dim=%d "
                 "with %d tokens in %s; falling back to another all-reduce backend.",
                 hidden_dim,
                 batches[-1],
                 dtype,
-                late=True,
             )
             return
 
@@ -301,19 +305,19 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
     if pcie_comm is None or pcie_comm.disabled:
         return
     if worker.vllm_config.parallel_config.use_ubatching:
-        pcie_comm._decline(
+        pcie_comm.disabled = True
+        logger.info_once(
             "FlashInfer PCIe IPC all-reduce does not yet support DBO or "
-            "multi-ubatch execution; falling back to another backend.",
-            late=True,
+            "multi-ubatch execution; falling back to another backend."
         )
         return
 
     capture_sizes = worker.vllm_config.compilation_config.cudagraph_capture_sizes
     if not capture_sizes:
-        pcie_comm._decline(
+        pcie_comm.disabled = True
+        logger.info_once(
             "FlashInfer PCIe IPC all-reduce needs CUDA Graph capture sizes; "
-            "falling back to another all-reduce backend.",
-            late=True,
+            "falling back to another all-reduce backend."
         )
         return
 
