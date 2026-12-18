@@ -48,12 +48,12 @@ def test_get_ec_connector_stats_forwards_to_worker(monkeypatch):
     assert c.get_ec_connector_stats() == "stats"
 
 
-def test_get_ec_connector_stats_none_for_scheduler_role(monkeypatch):
+def test_get_ec_connector_stats_forwards_to_scheduler(monkeypatch):
     fake_sched = MagicMock()
     monkeypatch.setattr(ECCPUConnector, "_make_scheduler", lambda self, cfg: fake_sched)
     c = ECCPUConnector(_cfg(), ECConnectorRole.SCHEDULER)
 
-    assert c.get_ec_connector_stats() is None
+    assert c.get_ec_connector_stats() is fake_sched.get_ec_connector_stats.return_value
 
 
 def test_build_ec_connector_stats_returns_container():

@@ -1042,3 +1042,23 @@ def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     assert torch.equal(out.cpu(), src.cpu())
 
     scheduler.shutdown()
+
+
+def test_encoder_time_waits_for_completion(make_worker):
+    worker = make_worker()
+    start, end = Mock(), Mock()
+    start.elapsed_time.return_value = 12.5
+    end.query.side_effect = [False, True]
+    with (
+        patch.object(worker, "_acquire_event", side_effect=[start, end]),
+        worker.time_encoder_forward(),
+    ):
+        start.record.assert_called_once()
+        end.record.assert_not_called()
+    end.record.assert_called_once()
+    assert worker.get_ec_connector_stats() is None
+    assert worker.get_ec_connector_stats().reduce() == {
+        "vllm:ec_cpu_encoder_forward_seconds_count": 1,
+        "vllm:ec_cpu_encoder_forward_seconds_sum": pytest.approx(0.0125),
+    }
+    assert worker.get_ec_connector_stats() is None

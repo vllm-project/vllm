@@ -468,6 +468,7 @@ def test_new_remote_read_defers_then_completes(monkeypatch):
 
     # Step 3: still cached -> admitted directly, no new transfer.
     assert s.ensure_cache_available(req, 0) is True
+    assert s.get_ec_connector_stats().reduce() == {"vllm:ec_cpu_remote_hits": 1}
     s.shutdown()
 
 
@@ -609,6 +610,16 @@ def test_failed_read_falls_back_only_with_local_input(monkeypatch, payload):
         s.build_connector_meta(scheduler_output=None)
         assert s.ensure_cache_available(req, 0)
         assert fake.started == ["h1"]
+        s.prepare_local_save(req, 0)
+    expected = {"vllm:ec_cpu_remote_failures": 1}
+    if can_fallback:
+        expected["vllm:ec_cpu_local_fallbacks"] = 1
+        if payload != "embeds":
+            expected["vllm:ec_cpu_local_recomputes"] = 1
+    else:
+        expected["vllm:ec_cpu_unavailable_requests"] = 1
+    assert s.get_ec_connector_stats().reduce() == expected
+    assert s.get_ec_connector_stats() is None
     s.shutdown()
 
 
@@ -745,6 +756,7 @@ def test_retryable_read_re_requests_without_admitting(monkeypatch):
     assert "h1" in s._in_flight
     assert "h1" not in s._tombstones
     assert fake.started.count("h1") == 2
+    assert s.get_ec_connector_stats().reduce() == {"vllm:ec_cpu_remote_retries": 1}
     s.shutdown()
 
 

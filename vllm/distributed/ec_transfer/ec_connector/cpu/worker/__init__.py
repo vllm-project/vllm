@@ -8,7 +8,8 @@ blocks to copy in each direction.
 """
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
 from itertools import chain
@@ -157,6 +158,7 @@ class ECCPUWorker:
         self._event_pool: list[torch.Event] = []
 
         self._stats = ECCPUConnectorStats()
+        self._encoder_events: deque[tuple[torch.Event, torch.Event]] = deque()
 
     def _acquire_stream(self) -> torch.Stream:
         if self._stream_pool:
@@ -471,8 +473,27 @@ class ECCPUWorker:
             completed_loads=completed_loads,
         )
 
+    @contextmanager
+    def time_encoder_forward(self) -> Iterator[None]:
+        if not self._is_save_rank:
+            yield
+            return
+        start = self._acquire_event()
+        end = self._acquire_event()
+        start.record()
+        yield
+        end.record()
+        self._encoder_events.append((start, end))
+
     def get_ec_connector_stats(self) -> ECCPUConnectorStats | None:
         """Return and clear the stats accumulated since the last call."""
+        # Drain only completed batches; never synchronize the forward stream.
+        while self._encoder_events and self._encoder_events[0][1].query():
+            start, end = self._encoder_events.popleft()
+            self._stats.observe_histogram(
+                ECCPUMetricName.ENCODER_TIME, start.elapsed_time(end) / 1000
+            )
+            self._event_pool.extend((start, end))
         if self._stats.is_empty():
             return None
         stats, self._stats = self._stats, ECCPUConnectorStats()

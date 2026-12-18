@@ -9,6 +9,7 @@ offloaded to CPU instead of recomputing them.
 """
 
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -216,10 +217,15 @@ class ECCPUConnector(ECConnectorBase):
             return self.connector_scheduler.has_pending_push_work()
         return False
 
+    def time_encoder_forward(self) -> AbstractContextManager[None]:
+        assert self.connector_worker is not None
+        return self.connector_worker.time_encoder_forward()
+
     def get_ec_connector_stats(self) -> "ECConnectorStats | None":
         if self.connector_worker is not None:
             return self.connector_worker.get_ec_connector_stats()
-        return None
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_ec_connector_stats()
 
     @classmethod
     def build_ec_connector_stats(

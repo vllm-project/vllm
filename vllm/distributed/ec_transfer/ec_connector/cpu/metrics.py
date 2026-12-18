@@ -110,8 +110,15 @@ class ECCPUConnectorStats(ECConnectorStats):
 
 
 class ECCPUMetricName:
-    """Flat metric names for the GPU<->CPU mmap save/load path (Tier 1)."""
+    """Encoder, CPU cache and remote read metrics."""
 
+    REMOTE_HITS = "vllm:ec_cpu_remote_hits"
+    REMOTE_FAILURES = "vllm:ec_cpu_remote_failures"
+    REMOTE_RETRIES = "vllm:ec_cpu_remote_retries"
+    LOCAL_FALLBACKS = "vllm:ec_cpu_local_fallbacks"
+    LOCAL_RECOMPUTES = "vllm:ec_cpu_local_recomputes"
+    UNAVAILABLE_REQUESTS = "vllm:ec_cpu_unavailable_requests"
+    ENCODER_TIME = "vllm:ec_cpu_encoder_forward_seconds"
     SAVE_BYTES = "vllm:ec_cpu_save_bytes"
     SAVE_TIME = "vllm:ec_cpu_save_time_seconds"
     SAVE_SIZE = "vllm:ec_cpu_save_size_bytes"
@@ -121,6 +128,22 @@ class ECCPUMetricName:
 
 
 _COUNTER_METRICS: dict[str, str] = {
+    ECCPUMetricName.REMOTE_HITS: (
+        "Remote embedding reads completed successfully, once per shared read."
+    ),
+    ECCPUMetricName.REMOTE_FAILURES: (
+        "Terminal remote read failures including quarantined reads."
+    ),
+    ECCPUMetricName.REMOTE_RETRIES: "Remote reads returned for retry.",
+    ECCPUMetricName.LOCAL_FALLBACKS: (
+        "Unavailable remote items resolved to local input, including embeddings."
+    ),
+    ECCPUMetricName.LOCAL_RECOMPUTES: (
+        "Local encoder inputs scheduled after remote fallback."
+    ),
+    ECCPUMetricName.UNAVAILABLE_REQUESTS: (
+        "Requests without usable local input after remote failure."
+    ),
     ECCPUMetricName.SAVE_BYTES: (
         "Total bytes copied from GPU to the CPU mmap region (encoder cache save)."
     ),
@@ -135,6 +158,7 @@ _COUNTER_METRICS: dict[str, str] = {
     ),
 }
 _HISTOGRAM_METRICS: dict[str, str] = {
+    ECCPUMetricName.ENCODER_TIME: "GPU time per scheduled encoder batch in seconds.",
     ECCPUMetricName.SAVE_SIZE: (
         "Histogram of per-batch GPU->CPU encoder cache save size, in bytes."
     ),
@@ -156,6 +180,23 @@ _TRANSFER_SIZE_BUCKETS = (
     50e6,
     100e6,
     250e6,
+)
+
+
+_ENCODER_TIME_BUCKETS = (
+    0.0005,
+    0.001,
+    0.002,
+    0.005,
+    0.01,
+    0.02,
+    0.05,
+    0.1,
+    0.2,
+    0.5,
+    1,
+    2,
+    5,
 )
 
 
@@ -181,7 +222,9 @@ class ECCPUConnectorProm(ECConnectorPromMetrics):
                 name: self._histogram_cls(
                     name=name,
                     documentation=doc,
-                    buckets=_TRANSFER_SIZE_BUCKETS,
+                    buckets=_ENCODER_TIME_BUCKETS
+                    if name == ECCPUMetricName.ENCODER_TIME
+                    else _TRANSFER_SIZE_BUCKETS,
                     labelnames=labelnames,
                 )
                 for name, doc in _HISTOGRAM_METRICS.items()
