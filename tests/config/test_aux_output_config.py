@@ -144,3 +144,15 @@ def test_aux_output_guards_are_inactive_when_capture_is_disabled():
 def test_object_key_prefix_config_is_validated(kwargs, error):
     with pytest.raises(ValueError, match=error):
         AuxOutputConfig(**{"enable_return_routed_experts": True, **kwargs})
+
+
+def test_aux_output_config_is_disabled_for_draft_runner():
+    # Draft models (including dense MTP/EAGLE heads) derive VllmConfig from the
+    # target via replace(vllm_config, model_config=draft_model_config).
+    cfg = _config(runner_type="draft", is_moe=False)
+    assert cfg.aux_output_config.enabled
+
+    VllmConfig._verify_aux_output_compatibility(cfg)
+
+    assert not cfg.aux_output_config.enabled
+    assert cfg.aux_output_config == AuxOutputConfig()
