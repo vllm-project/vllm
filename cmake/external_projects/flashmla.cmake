@@ -19,7 +19,7 @@ else()
   FetchContent_Declare(
         flashmla
         GIT_REPOSITORY https://github.com/vllm-project/FlashMLA
-        GIT_TAG 2afdac42fdd8418d86e410768efed2930250a7e7
+        GIT_TAG 21ce91d449baeeb59eb7c5281427907ac0260ea7
         GIT_PROGRESS TRUE
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
@@ -75,6 +75,13 @@ if(FLASH_MLA_ARCHS)
         # sm100 sparse prefill
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head64/instantiations/phase1_h64_k512.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/instantiations/phase1_k512.cu
+
+        # sm100 sparse MQA prefill (Mistral 5 NemoChonk)
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/combine.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_bf16/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head128_bf16/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/gather.cu
 
         # sm100 sparse decode
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64.cu
