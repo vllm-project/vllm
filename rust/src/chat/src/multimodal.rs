@@ -12,7 +12,6 @@
 //! opaque tensor payloads before the request is handed to text generation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,7 +34,7 @@ use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmFeatures, M
 use vllm_mm_cache::{MmCacheEntry, MmProcessorShmCache};
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
-use vllm_tokenizer::parse_checkpoint_json;
+use vllm_tokenizer::read_checkpoint_json;
 
 use crate::error::{Error, Result, bail_multimodal, multimodal};
 use crate::renderer::{MediaPartSource, RenderedPrompt};
@@ -446,10 +445,8 @@ fn load_preprocessor_config(
     processor_section: &str,
 ) -> Result<Option<CheckpointProcessorConfig>> {
     if let Some(path) = processor_config_path {
-        let text = fs::read_to_string(path)
-            .map_err(|error| multimodal!("failed to read processor_config.json: {error}"))?;
-        let value: serde_json::Value = parse_checkpoint_json(&text)
-            .map_err(|error| multimodal!("failed to parse processor_config.json: {error}"))?;
+        let value: serde_json::Value =
+            read_checkpoint_json(path).map_err(|error| multimodal!("{}", error.as_report()))?;
         if let Some(processor) = value.get(processor_section).filter(|value| !value.is_null()) {
             let source = format!("{processor_section} from processor_config.json");
             let config = serde_json::from_value(processor.clone())
@@ -460,10 +457,8 @@ fn load_preprocessor_config(
     let Some(path) = dedicated_path else {
         return Ok(None);
     };
-    let text = fs::read_to_string(path)
-        .map_err(|error| multimodal!("failed to read {dedicated_name}: {error}"))?;
-    let config = parse_checkpoint_json(&text)
-        .map_err(|error| multimodal!("failed to parse {dedicated_name}: {error}"))?;
+    let config =
+        read_checkpoint_json(path).map_err(|error| multimodal!("{}", error.as_report()))?;
     Ok(Some(CheckpointProcessorConfig {
         source: dedicated_name.to_owned(),
         config,
@@ -577,10 +572,7 @@ impl MultimodalModelInfo {
     ) -> Result<Option<Self>> {
         let config = match files.config {
             Some(path) => {
-                let text = fs::read_to_string(path)
-                    .map_err(|error| multimodal!("failed to read config.json: {error}"))?;
-                parse_checkpoint_json(&text)
-                    .map_err(|error| multimodal!("failed to parse config.json: {error}"))?
+                read_checkpoint_json(path).map_err(|error| multimodal!("{}", error.as_report()))?
             }
             None => serde_json::Value::Object(Default::default()),
         };
@@ -1512,6 +1504,7 @@ impl TokenResolver for TokenizerResolver {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Arc;
 
     use expect_test::expect;

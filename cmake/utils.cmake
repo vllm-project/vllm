@@ -138,16 +138,12 @@ function (get_torch_gpu_compiler_flags OUT_GPU_FLAGS GPU_LANG)
       "from torch.utils.cpp_extension import COMMON_NVCC_FLAGS; print(';'.join(COMMON_NVCC_FLAGS))"
       "Failed to determine torch nvcc compiler flags")
 
-    if (CUDA_VERSION VERSION_GREATER_EQUAL 11.8)
-      list(APPEND GPU_FLAGS "-DENABLE_FP8")
-    endif()
-    if (CUDA_VERSION VERSION_GREATER_EQUAL 12.0)
-      list(REMOVE_ITEM GPU_FLAGS
-        "-D__CUDA_NO_HALF_OPERATORS__"
-        "-D__CUDA_NO_HALF_CONVERSIONS__"
-        "-D__CUDA_NO_BFLOAT16_CONVERSIONS__"
-        "-D__CUDA_NO_HALF2_OPERATORS__")
-    endif()
+    list(APPEND GPU_FLAGS "-DENABLE_FP8")
+    list(REMOVE_ITEM GPU_FLAGS
+      "-D__CUDA_NO_HALF_OPERATORS__"
+      "-D__CUDA_NO_HALF_CONVERSIONS__"
+      "-D__CUDA_NO_BFLOAT16_CONVERSIONS__"
+      "-D__CUDA_NO_HALF2_OPERATORS__")
 
   elseif(${GPU_LANG} STREQUAL "HIP")
     #
@@ -371,63 +367,13 @@ macro(set_gencode_flags_for_srcs)
 endmacro()
 
 #
-# Select the architectures a kernel supports with the current CUDA compiler and
-# take their loose intersection with `TGT_CUDA_ARCHS`.
-#
-# The supported architectures (ARGN) are listed after the minimum CUDA version
-# that can build them, written as a `<version>:` marker; architectures before
-# the first marker need no minimum version. A family target overrides covered
-# arch-specific targets declared for older compilers. Lists can be concatenated.
-#
-# Example:
-#   cuda_archs_for_compiler(OUT "9.0;10.0"
-#     12.0: 9.0a
-#     12.8: 10.0a 10.1a 10.3a
-#     13.0: 10.0f 10.7f)
-#   OUT is "9.0a;10.0a" with CUDA 12.9 and "9.0a;10.0f" with CUDA 13.0.
-#
-function(cuda_archs_for_compiler OUT_CUDA_ARCHS TGT_CUDA_ARCHS)
-  set(_min 0)
-  set(_supported)
-  foreach(_tok ${ARGN})
-    if(_tok MATCHES "^(.+):$")
-      set(_min ${CMAKE_MATCH_1})
-    elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL _min)
-      list(APPEND _supported ${_tok})
-      if(NOT DEFINED _min_${_tok} OR _min VERSION_GREATER _min_${_tok})
-        set(_min_${_tok} "${_min}")
-      endif()
-    endif()
-  endforeach()
-  foreach(_family ${_supported})
-    if(_family MATCHES "^([0-9]+[.][0-9]+)f$")
-      set(_family_ver "${CMAKE_MATCH_1}")
-      foreach(_arch ${_supported})
-        if(_arch MATCHES "^([0-9]+[.][0-9]+)a$")
-          set(_arch_ver "${CMAKE_MATCH_1}")
-          if(NOT _min_${_family} VERSION_GREATER _min_${_arch})
-            continue()
-          endif()
-          _vllm_cuda_family_covers(_covered "${_family_ver}" "${_arch_ver}")
-          if(_covered)
-            list(REMOVE_ITEM _supported "${_arch}")
-          endif()
-        endif()
-      endforeach()
-    endif()
-  endforeach()
-  cuda_archs_loose_intersection(_archs "${_supported}" "${TGT_CUDA_ARCHS}")
-  set(${OUT_CUDA_ARCHS} ${_archs} PARENT_SCOPE)
-endfunction()
-
-#
 # Add CUDA sources to an extension when the compiler and target architectures
-# support them.
+# support them. See cuda_archs.cmake for selection rules and examples.
 #
 # optional_cuda_sources(<name>
-#   ARCHS <archs>                  - supported archs, see cuda_archs_for_compiler;
-#                                    x.yaf (or x.y*) is x.yf from CUDA 13.0 and
-#                                    x.ya before
+#   ARCHS <archs>|ALL              - versioned targets or all build targets
+#   [PREFER_ARCHS <archs>]         - replace matching targets with these variants
+#   [EXTRA_ARCHS <archs>]          - add specializations within selected families
 #   SRCS <src>...                  - built for the selected archs
 #   [EXT <prefix>]                 - extension to add to (default
 #                                    VLLM_STABLE_EXT): SRCS go to <prefix>_SRC,
@@ -439,16 +385,19 @@ endfunction()
 #
 function(optional_cuda_sources NAME)
   cmake_parse_arguments(ocs "" "EXT"
-    "ARCHS;SRCS;DEFINES;COMPILE_OPTIONS;INCLUDE_DIRECTORIES" ${ARGN})
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-    list(TRANSFORM ocs_ARCHS REPLACE "^([0-9.]+)(af|[*])$" "\\1f")
-  else()
-    list(TRANSFORM ocs_ARCHS REPLACE "^([0-9.]+)(af|[*])$" "\\1a")
+    "ARCHS;PREFER_ARCHS;EXTRA_ARCHS;SRCS;DEFINES;COMPILE_OPTIONS;INCLUDE_DIRECTORIES"
+    ${ARGN})
+  if(NOT ocs_ARCHS)
+    message(FATAL_ERROR "${NAME} requires ARCHS <targets> or ARCHS ALL")
+  endif()
+  if("ALL" IN_LIST ocs_ARCHS AND NOT ocs_ARCHS STREQUAL "ALL")
+    message(FATAL_ERROR "${NAME} cannot combine ARCHS ALL with explicit targets")
   endif()
   if(NOT ocs_EXT)
     set(ocs_EXT VLLM_STABLE_EXT)
   endif()
-  cuda_archs_for_compiler(_archs "${CUDA_ARCHS}" ${ocs_ARCHS})
+  cuda_archs_for_sources(_archs "${CUDA_ARCHS}" "${ocs_ARCHS}"
+    "${ocs_PREFER_ARCHS}" "${ocs_EXTRA_ARCHS}")
   if(NOT _archs)
     message(STATUS "Not building ${NAME}: no supported archs for CUDA "
                    "${CMAKE_CUDA_COMPILER_VERSION} in ${CUDA_ARCHS}")
