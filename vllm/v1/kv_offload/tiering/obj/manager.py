@@ -145,6 +145,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     """
 
     medium: ClassVar[Medium] = Medium.STORAGE
+    supports_request_cache_bypass: ClassVar[bool] = True
 
     def __init__(
         self,

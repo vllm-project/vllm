@@ -61,6 +61,7 @@ class NewRequestData:
     prompt_embeds_offset: int = 0
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    transferred_mrope_position_delta: int | None = None
 
     @classmethod
     def from_request(
@@ -96,6 +97,7 @@ class NewRequestData:
             prompt_embeds_offset=offset,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            transferred_mrope_position_delta=request.transferred_mrope_position_delta,
         )
 
     @property
