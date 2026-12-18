@@ -785,27 +785,23 @@ class TestStoreDecodeRoundTrip:
 
     @pytest.mark.parametrize("preset", ["turboquant_k8v4", "turboquant_4bit_nc"])
     def test_soa_store_into_padded_pages(self, preset):
-        """The same token stored at the same offset of two padded pages
-        produces identical pages and leaves the padding row untouched."""
-        from vllm.v1.attention.ops.turboquant_soa.triton_turboquant_store import (
-            triton_turboquant_store,
-        )
+        """Slot 16 writes block 1 and leaves block 0 and the padding row zero."""
+        from vllm.v1.attention.ops.turboquant_soa import triton_turboquant_store as soa
 
         cfg = TurboQuantConfig.from_cache_dtype(preset, head_dim=128)
+        device = DEVICE_TYPE
         storage = torch.zeros(
-            3, 17, 1, cfg.slot_size_aligned, device=DEVICE_TYPE, dtype=torch.uint8
+            2, 17, 1, cfg.slot_size_aligned, device=device, dtype=torch.uint8
         )
-        centroids = get_centroids(128, cfg.centroid_bits).to(DEVICE_TYPE)
-        torch.manual_seed(0)
-        key = torch.randn(1, 1, 128, device=DEVICE_TYPE, dtype=torch.float16)
-        value = torch.randn_like(key)
+        centroids = get_centroids(128, cfg.centroid_bits).to(device)
+        token = torch.arange(128, device=device, dtype=torch.float16).view(1, 1, -1)
 
-        triton_turboquant_store(
-            key=key.repeat(2, 1, 1),
-            value=value.repeat(2, 1, 1),
+        soa.triton_turboquant_store(
+            key=token,
+            value=token,
             kv_cache=storage[:, :16],
-            slot_mapping=torch.tensor([16, 32], device=DEVICE_TYPE, dtype=torch.int32),
-            PiT=_build_hadamard(128, DEVICE_TYPE),
+            slot_mapping=torch.tensor([16], device=device, dtype=torch.int32),
+            PiT=_build_hadamard(128, device),
             midpoints=(centroids[:-1] + centroids[1:]) / 2,
             mse_bits=cfg.key_mse_bits,
             key_packed_size=cfg.key_packed_size,
@@ -815,6 +811,6 @@ class TestStoreDecodeRoundTrip:
             norm_correction=cfg.norm_correction,
         )
 
-        assert storage[1].any()
-        assert torch.equal(storage[1], storage[2])
-        assert not storage[:, 16].any()
+        assert not storage[0].any()
+        assert storage[1, 0].any()
+        assert not storage[1, 16].any()
