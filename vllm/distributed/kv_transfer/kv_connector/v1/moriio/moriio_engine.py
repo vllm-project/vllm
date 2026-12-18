@@ -647,6 +647,9 @@ class MoRIIOWriter:
             local_skip = skip * dcp_size if dcp_write else skip
             local_blocks = task.local_block_ids[group][local_skip:]
             remote_blocks = request_info.block_ids[group][skip:]
+            if not dcp_write:
+                # A range load can end before P's last block.
+                local_blocks = local_blocks[: len(remote_blocks)]
             if self.worker._has_mamba:
                 # D can reserve a tail block for the token recomputed locally.
                 remote_blocks = remote_blocks[: len(local_blocks)]

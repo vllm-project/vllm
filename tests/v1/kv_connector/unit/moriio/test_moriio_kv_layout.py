@@ -622,7 +622,8 @@ def test_write_skips_blocks_the_consumer_prefix_cache_already_holds():
     )
     writer = make_moriio_writer(worker)
     task = _write_task("dense")
-    task.local_block_ids = [[10, 11, 12]]
+    # D cached block 0 and its range load ends at block 2.
+    task.local_block_ids = [[10, 11, 12, 13]]
     set_role(ROLE.PRODUCER)
     wrapper = _wrapper_for_messages()
     wrapper._handle_message(
@@ -630,8 +631,8 @@ def test_write_skips_blocks_the_consumer_prefix_cache_already_holds():
             {
                 "type": "remote_blocks",
                 "transfer_id": "xfer",
-                "block_notify_list": [40, 41, 42, 43],
-                "num_skip_blocks": 2,
+                "block_notify_list": [40, 41, 42],
+                "num_skip_blocks": 1,
             }
         )
     )
@@ -640,7 +641,7 @@ def test_write_skips_blocks_the_consumer_prefix_cache_already_holds():
         task, wrapper.done_remote_allocate_req_dict["xfer"], meta
     )
     worker._compute_block_transfer_offsets.assert_called_once_with(
-        "dense", [12], [42, 43], meta, remote_engine_id=task.dst_engine_id
+        "dense", [11, 12], [41, 42], meta, remote_engine_id=task.dst_engine_id
     )
 
 
