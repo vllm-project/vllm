@@ -3,6 +3,7 @@
 """Low-level CUDA/HIP batch DMA transfers."""
 
 import ctypes
+import os
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -172,6 +173,8 @@ def _copy_flags_for_hip_version(version: int) -> int:
     running next to it; with the flag the batch stays on SDMA at the same
     bandwidth. Older runtimes keep flags 0.
     """
+    if os.environ.get("VLLM_ROCM_KV_OFFLOAD_PREFER_CE", "1") != "1":
+        return 0
     major, minor = version // 10_000_000, (version // 100_000) % 100
     return _HIP_MEMCPY_FLAG_EXT_PREFER_CE if (major, minor) >= (7, 16) else 0
 
@@ -233,16 +236,42 @@ def build_params(
     )
 
 
-def copy_blocks(
+def _split_conflict_free(
+    src_block_ids: list[int],
+    dst_block_ids: list[int],
+) -> list[tuple[list[int], list[int]]]:
+    """Partition block pairs into passes with unique src and dst block IDs.
+
+    ROCm 7.16 hipMemcpyBatchAsync falls back to serialized BARRIER_AND chains
+    and deadlocks on NUMA-1 GPUs when duplicate source addresses appear within
+    a single batch call (e.g. concurrent subagent forks loading the same
+    evicted prefix blocks). Splitting into conflict-free passes keeps every
+    call on the fast batched SDMA path across all 8 GPUs.
+    """
+    n = len(src_block_ids)
+    if len(set(src_block_ids)) == n and len(set(dst_block_ids)) == n:
+        return [(src_block_ids, dst_block_ids)]
+    seen_s: dict[int, int] = {}
+    seen_d: dict[int, int] = {}
+    passes: list[tuple[list[int], list[int]]] = []
+    for s, d in zip(src_block_ids, dst_block_ids):
+        k = max(seen_s.get(s, 0), seen_d.get(d, 0))
+        seen_s[s] = k + 1
+        seen_d[d] = k + 1
+        while k >= len(passes):
+            passes.append(([], []))
+        passes[k][0].append(s)
+        passes[k][1].append(d)
+    return passes
+
+
+def _copy_blocks_unique(
     src_block_ids: list[int],
     dst_block_ids: list[int],
     params: BatchMemcpyParams,
 ) -> None:
-    """Copy blocks via cuMemcpyBatchAsync / hipMemcpyBatchAsync."""
+    """Submit one batch copy with unique src and dst block IDs."""
     n = len(src_block_ids)
-    if n == 0:
-        return
-
     assert _batch_memcpy is not None, "build_params() must run before copy_blocks()"
     fn, _ = _batch_memcpy
 
@@ -279,3 +308,18 @@ def copy_blocks(
             raise RuntimeError(
                 f"batch memcpy failed: err={err} failIdx={params.fail_idx.value}"
             )
+
+
+def copy_blocks(
+    src_block_ids: list[int],
+    dst_block_ids: list[int],
+    params: BatchMemcpyParams,
+) -> None:
+    """Copy blocks via cuMemcpyBatchAsync / hipMemcpyBatchAsync."""
+    if not src_block_ids:
+        return
+    if current_platform.is_rocm():
+        for ps, pd in _split_conflict_free(src_block_ids, dst_block_ids):
+            _copy_blocks_unique(ps, pd, params)
+    else:
+        _copy_blocks_unique(src_block_ids, dst_block_ids, params)
