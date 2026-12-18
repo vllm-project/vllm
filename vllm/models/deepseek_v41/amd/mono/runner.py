@@ -352,7 +352,9 @@ class DSV41MonoLayer:
         from .stages.ixp import mailbox_pairs
 
         self.ixp_mbox = torch.zeros(2 * mailbox_pairs(), dtype=torch.int32, device=dev)
-        self.ixp_err = torch.zeros(1, dtype=torch.int32, device=dev)
+        # the layer this runner launches first (`_check_waits`): the target's
+        # layer 0, the DSpark draft's first layer
+        self._first_layer: MonoLayerWeights | None = None
         self.merge_widths = frozenset(merge_widths)
         self._pending: dict | None = None
         self._arg_blocks: dict[tuple, torch.Tensor] = {}
@@ -500,13 +502,32 @@ class DSV41MonoLayer:
                     self.ixp_kv_out.data_ptr(),
                     self.ixp_w_out.data_ptr(),
                     self.ixp_mbox.data_ptr(),
-                    self.ixp_err.data_ptr(),
+                    self.err_word().data_ptr(),
                 ],
                 dtype=torch.int64,
             )
             blk = words.to(self.device)
             self._ixp_blocks[key] = blk
         return blk
+
+    def err_word(self) -> torch.Tensor:
+        """This rank's sticky error word ([1] int32 in its peer buffer, TP4 /
+        TP8): set by a tag-free wait (`common.sync.dense_poll`) or K1's index
+        projections' part wait (`stages.ixp`) that gave up."""
+        assert self.tp in TAG_FREE_TPS and self.peer.bytes is not None, self.tp
+        off = dense_err_offset(self.tp)
+        return self.peer.bytes[off : off + 4].view(torch.int32)
+
+    def _check_waits(self, w: MonoLayerWeights) -> None:
+        """Once a step, at this runner's first layer (the DSpark draft's runner
+        has its own peer buffer and layer ids): a bounded wait that gave up
+        fails the step instead of passing stale words on."""
+        if self.tp not in TAG_FREE_TPS:
+            return
+        if self._first_layer is None:
+            self._first_layer = w
+        if w is self._first_layer:
+            torch._assert_async(self.err_word()[0] == 0)
 
     def ixp_outs(self, M: int, kv_rows: int, w_rows: int):
         """K1's indexer projections of an index source: kv_score [M, kv_rows]
@@ -642,12 +663,7 @@ class DSV41MonoLayer:
         assert self.supports(M), M
         a = w.attn
         assert a is not None
-        if self.tp in TAG_FREE_TPS and a.layer_id == 0:
-            # once a step: a tag-free wait that gave up (its sticky word,
-            # `common.sync.dense_poll`) fails the step instead of hanging
-            off, pb = dense_err_offset(self.tp), self.peer.bytes
-            assert pb is not None
-            torch._assert_async(pb[off : off + 4].view(torch.int32)[0] == 0)
+        self._check_waits(w)
         merges = self.merges(M)
         assert not defer or merges
         par = a.layer_id & 1 if merges else 0
@@ -890,6 +906,7 @@ class DSV41MonoLayer:
         M = part.shape[0]
         assert self.supports(M), M
         self.flush()
+        self._check_waits(w)
         for t_ in (part, residual, post_mix, res_mix, pre_mix):
             assert t_.is_contiguous()
         assert part.dtype == residual.dtype == torch.bfloat16

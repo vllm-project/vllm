@@ -10,6 +10,9 @@ they must match bit for bit:
 - Tag-free peer words at TP8 (`MonoBuild.dense_seam` / `tp4_tuned`): the
   tuned layers at TP8 match the generic builds (tagged words) bit for bit, and
   no tag-free wait gives up (the sticky error word stays 0).
+- The sticky error word: each runner (the target's, the DSpark draft's)
+  asserts its own once a step, at the first layer it launches, and K1's index
+  projections flag the same word.
 
 Every case runs the eager step, then the same step captured in a CUDA graph
 and replayed, merged K2 + K1 chains where the runner merges the width."""
@@ -316,7 +319,8 @@ def _ixp_case(runner, mws, ixw, s, inputs, rank: int) -> None:
             assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), (
                 f"rank {rank} M {M} {name}: output {i} differs"
             )
-    assert int(runner.ixp_err.item()) == 0
+    # no part wait gave up (`stages.ixp` flags the runner's sticky word)
+    assert int(runner.err_word().item()) == 0
 
 
 def _check_ixp(rank: int, tp: int, device) -> None:
@@ -445,3 +449,94 @@ def test_tag_free_peer_words_tp8_match_generic(monkeypatch: pytest.MonkeyPatch):
         pytest.skip("needs 8 GPUs")
     pytest.importorskip("flydsl")
     multi_process_parallel(monkeypatch, 8, 1, _tag_free_worker)
+
+
+# ---------------------------------------------------------------- the sticky error word
+
+
+class _Stop(Exception):
+    """Raised past the check: the launches themselves are not under test."""
+
+
+def _stop(*args, **kwargs):
+    raise _Stop
+
+
+def _checks_a_step(runner, layers, checks: list[bool], x) -> list[bool]:
+    """The sticky-word checks of one step through `layers` (each stopped right
+    after the check)."""
+    checks.clear()
+    for w in layers:
+        with pytest.raises(_Stop):
+            runner.forward(w, x, *([None] * 10))
+    return list(checks)
+
+
+def _check_err_words(rank: int, tp: int, device, monkeypatch) -> None:
+    """Each runner asserts its own sticky word once a step, at the first layer
+    it launches: the target's (layer 0) and the DSpark draft's, which has a
+    peer buffer of its own and layer ids past the target's. K1's index
+    projections flag the same word (`stages.ixp`)."""
+    from types import SimpleNamespace
+
+    from vllm.distributed import get_tp_group
+    from vllm.models.deepseek_v41.amd import mono_decode as md
+    from vllm.models.deepseek_v41.amd.mono.runner import DSV41MonoLayer
+
+    group = get_tp_group().cpu_group
+    target = DSV41MonoLayer(
+        tp, rank, group, device, plain_fp8_kv=True, merge_widths=_merge_widths(tp)
+    )
+    # the draft runner as `mono_decode._mono_runner` builds it
+    draft = DSV41MonoLayer(
+        tp, rank, group, device, experts=128, topk=3,
+        ug_groups=md.DRAFT_UG_GROUPS, swa_width=192, plain_fp8_kv=True,
+        merge_widths=md.MERGE_WIDTHS.get((tp, True), ()),
+    )  # fmt: skip
+    # the draft's layers take tag-free words (the FFN seam) at these widths
+    assert all(draft.build(5 * r, 0).dense_seam for r in (1, 2, 4))
+    # K1's index projections flag the target's word
+    w_kv = torch.zeros(1024, HIDDEN, dtype=torch.bfloat16, device=device)
+    w_w = torch.zeros(32, HIDDEN, dtype=torch.bfloat16, device=device)
+    assert int(target._ixp_block(w_kv, w_w)[5]) == target.err_word().data_ptr()
+    # the two runners' words are their own
+    assert target.err_word().data_ptr() != draft.err_word().data_ptr()
+
+    checks: list[bool] = []
+    monkeypatch.setattr(
+        torch, "_assert_async", lambda cond, *a: checks.append(bool(cond.item()))
+    )
+    x = torch.zeros(12, HIDDEN, dtype=torch.bfloat16, device=device)
+    # the draft's layer ids follow the target's
+    for runner, first in ((target, 0), (draft, 64)):
+        monkeypatch.setattr(runner, "merges", _stop)
+        layers = [
+            SimpleNamespace(attn=SimpleNamespace(layer_id=first + i)) for i in range(3)
+        ]
+        err = runner.err_word()
+        assert _checks_a_step(runner, layers, checks, x) == [True], "one a step"
+        err.fill_(1)  # a wait that gave up
+        assert _checks_a_step(runner, layers, checks, x) == [False], "step fails"
+        err.zero_()
+        assert _checks_a_step(runner, layers, checks, x) == [True]
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _err_word_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        _check_err_words(rank, tp_size, device, m)
+
+
+@pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
+@pytest.mark.parametrize("tp", [4, 8])
+@pytest.mark.timeout(600, method="thread")
+def test_each_runner_asserts_its_sticky_word(monkeypatch: pytest.MonkeyPatch, tp: int):
+    if torch.accelerator.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
+    pytest.importorskip("flydsl")
+    multi_process_parallel(monkeypatch, tp, 1, _err_word_worker)

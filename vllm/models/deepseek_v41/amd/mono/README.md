@@ -115,8 +115,11 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   The TP4 / TP8 tuned builds' two all-gathers (FFN seam, MoE) push tag-free
   words instead (`common/sync.py`, `dense_put`), in regions past the tagged
   ones. A tag-free wait gives up after `DENSE_SPIN_LIMIT` (2^31 - 1)
-  back-to-back re-polls, minutes, and sets a sticky error word that the runner
-  asserts is 0 once a step.
+  back-to-back re-polls, minutes, and sets a sticky error word in the rank's
+  peer buffer; K1's index projections (`stages/ixp.py`) flag the same word
+  when a part wait gives up. Each runner (the target's, and the DSpark draft's
+  with its own peer buffer) asserts its word is 0 once a step, at the first
+  layer it launches.
   gfx942's fast build keeps its reduce-scatter and all-gather regions there
   (`layer.rsag_shift`) and no tag-free words.
 

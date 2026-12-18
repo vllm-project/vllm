@@ -17,7 +17,9 @@ bitwise vLLM's: the path is kept to the plain fp8 KV cache, whose numerics
 are checked against tolerances (fp8_ds_mla builds never take it).
 
 Part 0's wait is bounded: past `SPIN_LIMIT` re-polls it sets the sticky error
-word (the block's fifth word) and goes on.
+word (the block's sixth word, index 5) and goes on. The runner points that word
+at its tag-free waits' sticky word (`DSV41MonoLayer.err_word`), which it
+asserts is 0 once a step, so a part that never lands fails the step.
 
 The block (`ixp`, a fixed pointer a layer: graph-safe) holds six i64 words:
 kv weight, w weight, kv out, w out, the partials' mailbox, the error word.

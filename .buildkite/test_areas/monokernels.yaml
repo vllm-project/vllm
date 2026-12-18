@@ -55,8 +55,12 @@ steps:
     pytest -v -s
     tests/models/test_dsv41_mono_head_merged.py
     tests/models/test_dsv41_mono_step_glue.py
-  # K1's index projections against the layer without them (TP4 here, TP8 below)
-  - pytest -v -s "tests/models/test_dsv41_mono_k1_extras.py::test_k1_index_projections_match[4]"
+  # K1's index projections against the layer without them (TP4 here, TP8 below),
+  # and each runner's once-a-step check of its sticky error word
+  - >-
+    pytest -v -s
+    "tests/models/test_dsv41_mono_k1_extras.py::test_k1_index_projections_match[4]"
+    "tests/models/test_dsv41_mono_k1_extras.py::test_each_runner_asserts_its_sticky_word[4]"
   # The gfx950 arm of the device helpers. The gfx942 arm is on the MI300 step.
   - pytest -v -s tests/models/deepseek_v41/amd/mono/test_primitives.py
 
@@ -115,6 +119,7 @@ steps:
     pytest -v -s
     "tests/models/test_dsv41_mono_k1_extras.py::test_k1_index_projections_match[8]"
     tests/models/test_dsv41_mono_k1_extras.py::test_tag_free_peer_words_tp8_match_generic
+    "tests/models/test_dsv41_mono_k1_extras.py::test_each_runner_asserts_its_sticky_word[8]"
 
 - label: ':amd: (MI300) DeepSeek-V4.1 gfx942 Mono Decode Layers'
   key: dsv41-mono-decode-layers-gfx942-amd
