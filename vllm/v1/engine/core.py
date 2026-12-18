@@ -1337,6 +1337,10 @@ class EngineCore:
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
         )
+        if self.vllm_config.kv_transfer_config is not None and (
+            connector := self.scheduler.get_kv_connector()
+        ):
+            connector.validate_request(req)
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
