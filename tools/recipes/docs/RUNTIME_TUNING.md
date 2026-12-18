@@ -70,7 +70,7 @@ and follow [Generate and run the full sweep](SWEEP_TUNING.md#2-generate-and-run-
 Stop any manually started server first. The sweep creates
 `/output/sweep/sweep-report.html` (host path:
 `recipe-output/sweep/sweep-report.html`) when reporting succeeds. Open that file
-in a browser; see the [report template](SWEEP_TUNING.md#report-template).
+in a browser; see the [report template](SWEEP_TUNING.md#post-benchmark-reporting).
 
 ## Details
 
