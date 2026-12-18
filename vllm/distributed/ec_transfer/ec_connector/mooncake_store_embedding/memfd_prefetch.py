@@ -79,6 +79,22 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
         self._request_sizes[request_id] = size
         self._metadata_bytes += size
 
+    def resolve_ready_misses(self, starts, loading):
+        """Consume completed pending misses without waiting or starting I/O."""
+        misses = {}
+        for load_id, spec in starts.items():
+            lease = self._leases.get(load_id) or self._normal_loads.get(load_id)
+            if (
+                lease is not None
+                and not lease.dispatched
+                and lease.future.done()
+                and not lease.future.cancelled()
+                and not lease.future.result()
+            ):
+                misses[load_id] = spec
+        if misses:
+            self.resolve_completed_misses(misses, loading)
+
     def resolve_completed_misses(self, starts, loading):
         """Finish known GET misses locally before any Worker receives the range.
 

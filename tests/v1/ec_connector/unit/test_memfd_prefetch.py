@@ -413,3 +413,127 @@ def test_actual_scheduler_shared_metadata_and_completion(monkeypatch):
         loader.shutdown()
         scheduler.close()
         loader_client.close()
+
+
+@pytest.mark.parametrize("outcome", ["miss", "hit", "mixed", "shared-miss", "unsafe"])
+def test_completed_pending_miss_is_consumed_before_next_admission(monkeypatch, outcome):
+    """A completed miss must not need another metadata/Worker round to encode."""
+    from tests.v1.ec_connector.unit.test_cross_encoder_cache import (
+        _empty_store_step,
+        _store_request,
+    )
+    from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import metadata as meta
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler as sched
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
+        memfd_prefetch as shared,
+    )
+    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+    from vllm.v1.outputs import ECConnectorOutput
+
+    entered, finish = threading.Event(), threading.Event()
+
+    class DelayedStore(MemoryStore):
+        def __init__(self):
+            super().__init__()
+            self.read_count = 0
+
+        def batch_get_into(self, keys, pointers, sizes):
+            self.read_count += len(keys)
+            entered.set()
+            assert finish.wait(5), "test did not release the native GET"
+            if outcome == "unsafe":
+                return [-901] * len(keys)
+            return super().batch_get_into(keys, pointers, sizes)
+
+    native = DelayedStore()
+    monkeypatch.setattr(sched, "ensure_mooncake_available", lambda: None)
+    monkeypatch.setattr(
+        shared,
+        "create_mooncake_embedding_prefetch_client",
+        lambda size: MooncakeEmbeddingStoreClient(native, read_buffer_bytes=size),
+    )
+    config = create_ec_vllm_config(
+        ec_role="ec_producer", dtype=torch.float32, encoder_output_widths={"image": 2}
+    )
+    config.model_config.multimodal_config = None
+    config.lora_config = None
+    config.ec_transfer_config.ec_connector_extra_config.update(
+        cross_encoder_cache=True,
+        store_prefetch=True,
+        store_prefetch_backend="memfd",
+        store_cpu_buffer_bytes=320,
+        store_prefetch_buffer_bytes=160,
+    )
+    scheduler = sched.ECMooncakeScheduler(config)
+    manager = EncoderCacheManager(16)
+    scheduler.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    scheduler.bind_encoder_cache_allocator(manager, 8)
+    pool = scheduler._scheduler_prefetch
+    identifiers = (
+        ["a", "missing"]
+        if outcome == "mixed"
+        else ["a" if outcome == "hit" else "missing"]
+    )
+    expected = {key: SPEC for key in identifiers}
+    request = _store_request("R", expected)
+    other = _store_request("S", expected) if outcome == "shared-miss" else None
+    loader_client = MooncakeEmbeddingStoreClient(MemoryStore(), read_buffer_bytes=320)
+    loader = MemfdWorkerLoader(loader_client, "unused")
+    try:
+        value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+        pool.client.put_tensor(make_embedding_key(pool.namespace, "a"), value)
+        scheduler.on_new_request(request)
+        assert entered.wait(2)
+        assert not scheduler.ensure_cache_available(request, 0)
+        if other is not None:
+            scheduler.on_new_request(other)
+            assert not scheduler.ensure_cache_available(other, 0)
+        assert not scheduler.build_connector_meta(
+            _empty_store_step()
+        ).store_shared_loads
+        assert manager.num_free_slots == 16 - 2 * len(expected)
+        assert not scheduler.ensure_cache_available(request, 0)
+        finish.set()
+        wait(lambda: pool.stats()["active_reads"] == 0)
+        if outcome == "unsafe":
+            with pytest.raises(EmbeddingStoreError, match="unconfirmed"):
+                scheduler.ensure_cache_available(request, 0)
+            assert native.registered
+            return
+        # This check happens BEFORE another metadata build. All misses can encode.
+        assert scheduler.ensure_cache_available(request, 0) == ("a" not in expected)
+        if other is not None:
+            assert scheduler.ensure_cache_available(other, 0)
+        step = scheduler.build_connector_meta(_empty_store_step())
+        assert len(step.store_shared_loads) == int("a" in expected)
+        if step.store_shared_loads:
+            loader.submit_memfd(
+                step.store_shared_loads, step.store_shared_region, "cpu", pool.stats()
+            )
+            cache = {}
+            results, copied = loader.progress(cache, "cpu", lambda *args: None)
+            assert torch.equal(cache["a"], value)
+            scheduler.update_connector_output(
+                ECConnectorOutput(
+                    ec_connector_worker_meta=meta.ECMooncakeWorkerMetadata(
+                        store_read_results=results, store_copy_done=copied
+                    )
+                )
+            )
+        assert scheduler.ensure_cache_available(request, 0)
+        assert native.read_count == len(expected)
+        assert not scheduler.build_connector_meta(
+            _empty_store_step()
+        ).store_shared_loads
+        assert pool.stats()["leased_items"] == 0
+        assert manager.num_free_slots == (14 if "a" in expected else 16)
+    finally:
+        finish.set()
+        loader.shutdown()
+        if outcome == "unsafe":
+            with pytest.raises(RuntimeError, match="unconfirmed"):
+                scheduler.close()
+        else:
+            scheduler.close()
+        loader_client.close()

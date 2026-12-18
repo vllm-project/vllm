@@ -285,6 +285,18 @@ class StoreLoadScheduler:
     def pending(self, identifier: str) -> bool:
         return identifier in self._entries
 
+    def pending_starts(
+        self, request_id: str, identifiers: Mapping[str, TensorSpec]
+    ) -> dict[str, StoreLoadSpec]:
+        """Inspect this request's queued loads without dispatching new reads."""
+        return {
+            entry.load_id: entry.spec
+            for identifier in identifiers
+            if (entry := self._entries.get(identifier)) is not None
+            and request_id in entry.waiters
+            and entry.load_id in self._starts
+        }
+
     def complete(self, results: Mapping[str, bool], copied: set[str]) -> set[str]:
         loaded = set()
         for identifier, entry in tuple(self._entries.items()):
@@ -297,6 +309,7 @@ class StoreLoadScheduler:
 
     def _drop(self, identifier: str, *, success: bool = False) -> None:
         entry = self._entries.pop(identifier)
+        self._starts.pop(entry.load_id, None)
         assert entry.releases
         # Publish or roll back the owning reservation before notifying sharers.
         for release in entry.releases.values():
