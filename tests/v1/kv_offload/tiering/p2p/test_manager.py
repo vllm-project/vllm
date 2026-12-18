@@ -175,6 +175,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._reconnect_backoff = {}
     mgr._data_plane_faults = {}
     mgr._kv_to_session = {}
+    mgr._kv_to_req_ids = {}
     mgr._unbound_stores = {}
     mgr._skipped_prefill_ids = set()
     mgr._reaped_stores = {}
@@ -496,6 +497,9 @@ class _RecordingSession:
 
     def serve_external_requests(self, parent) -> None:
         self.served_with.append(parent)
+
+    def take_resolved_lookups(self) -> list[str]:
+        return []
 
 
 class TestServeExternalRequests:
@@ -847,19 +851,23 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
             if msg[TYPE_KEY] == FetchMsg.TYPE
         ]
 
-    expected = [LookupResult.HIT_PENDING, LookupResult.HIT_PENDING, LookupResult.MISS]
-    assert prefix_lookup() == expected
-    # Committing the chunks the primary can take issues the single PD fetch.
+    pending = [LookupResult.HIT_PENDING] * len(prompt)
+    assert prefix_lookup() == pending
+    # The primary takes two chunks: the whole prompt is refused, and its
+    # prefix commits and issues the single PD fetch.
+    assert tiering.commit_hits(prompt, ctx) is None
     assert tiering.commit_hits(prompt[:2], ctx) is not None
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
     assert sent_fetch_rounds() == [0]
 
-    # Free space before the deferred rescan: the tail must still MISS.
+    # Free space before the deferred rescan: the tail the fetch left out must
+    # still MISS, and the repeat commit fetches nothing more.
     primary.complete_write([filler], other, success=False)
     assert primary._get_num_free_chunks() == 1
-    assert prefix_lookup() == expected
+    assert prefix_lookup() == [*pending[:2], LookupResult.MISS]
+    assert tiering.commit_hits(prompt[:2], ctx) is not None
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
@@ -1196,6 +1204,7 @@ class _FakeSession:
         self.finishes: list[str] = []
         self.notify_finishes: list[str] = []
         self.demand_reports: list[object] = []
+        self._resolved_lookups: list[str] = []
         self.last_activity_at: float = (
             last_activity_at if last_activity_at is not None else time.monotonic()
         )
@@ -1212,6 +1221,9 @@ class _FakeSession:
     def report_demand(self, parent) -> None:
         self.demand_reports.append(parent)
 
+    def serve_external_requests(self, parent) -> None:
+        pass
+
     def poll(self):
         result = SessionPollResult(
             loads=self._loads,
@@ -1222,6 +1234,11 @@ class _FakeSession:
         self._stores = []
         self._new_fetch_ids = []
         return result
+
+    def take_resolved_lookups(self) -> list[str]:
+        resolved = self._resolved_lookups
+        self._resolved_lookups = []
+        return resolved
 
     def drain_stores(self, kv_request_ids=None):
         return StoreDrainResult([], set())
@@ -1279,6 +1296,25 @@ class TestGetFinished:
         assert JobResult(job_id=2, success=False) in results
         # Second call returns empty.
         assert list(mgr.get_finished_jobs()) == []
+
+    def test_signals_resolved_lookups(self):
+        """A resolved probe is forwarded to the parent by request id."""
+        mgr = _make_manager()
+        mgr._control = SimpleNamespace(poll=lambda: [])
+        mgr._data = None
+        calls: list[str] = []
+
+        class FakeParent:
+            def refresh_request(self, req_id):
+                calls.append(req_id)
+
+        session = _FakeSession(peer_id="peer:1")
+        session._resolved_lookups = ["kv-1"]
+        mgr._sessions[session.peer_id] = session
+        mgr._kv_to_req_ids["kv-1"] = {"req-1"}
+
+        mgr.serve_external_requests(FakeParent())
+        assert calls == ["req-1"]
 
     def test_reaps_dead_sessions(self):
         """Dead connected sessions are removed and their pending jobs failed."""
@@ -1827,6 +1863,7 @@ class _FakeData:
         self.base_addr = 0x1000
         self.num_blocks = 16
         self.config_fingerprint = ""
+        self.connect_compat_fields = {}
         self._remote_peers: dict[str, dict] = {}
         self._inflight_done: list[int] = []
         self._next_id = 0
@@ -2352,6 +2389,7 @@ class TestAcceptNewPeers:
             base_addr = 0x1000
             num_blocks = 16
             config_fingerprint = ""
+            connect_compat_fields = {}
 
             def get_agent_metadata(self):
                 return b"meta"
@@ -2831,7 +2869,8 @@ class TestBindHostPortDefaults:
             manager_module,
             "NixlTransport",
             lambda agent_name, *a, **k: (
-                recorded.update(nixl_name=agent_name) or SimpleNamespace()
+                recorded.update(nixl_name=agent_name, nixl_kwargs=k)
+                or SimpleNamespace()
             ),
         )
         monkeypatch.setattr(
@@ -2903,6 +2942,19 @@ class TestBindHostPortDefaults:
         assert nixl_name != mgr._local_id
         assert uuid.UUID(nixl_name).version == 4
 
+    def test_ucx_backend_params_forwarded_to_transport(self, monkeypatch):
+        # A tier config's ucx_backend_params must reach the data transport;
+        # the transport tests cannot see this link.
+        calls: dict = {}
+        self._construct(
+            monkeypatch,
+            calls=calls,
+            ucx_backend_params={"ucx_error_handling_mode": "none"},
+        )
+        assert calls["nixl_kwargs"]["ucx_backend_params"] == {
+            "ucx_error_handling_mode": "none"
+        }
+
     def test_same_host_port_gets_distinct_nixl_names(self, monkeypatch):
         # The original collision: two peers sharing a host:port must still get
         # distinct NIXL agent names so add_remote_agent doesn't reject a remote
@@ -2940,6 +2992,7 @@ class TestSessionCapLimit:
             base_addr = 0x1000
             num_blocks = 16
             config_fingerprint = ""
+            connect_compat_fields = {}
 
             def get_agent_metadata(self):
                 return b"meta"
@@ -3061,6 +3114,7 @@ class TestGetOrCreateSessionErrorBoundary:
             base_addr = 0x1000
             num_blocks = 16
             config_fingerprint = ""
+            connect_compat_fields = {}
 
             def get_agent_metadata(self):
                 return b"meta"
@@ -4018,6 +4072,7 @@ def test_reset_cache_releases_parked_p2p_slots(drain_peers, manager_lock):
         rank=0,
         kv_bytes_per_chunk=mmap.PAGESIZE,
         cpu_page_size=mmap.PAGESIZE,
+        unlink_owner=True,
     )
     tiering = TieringOffloadingManager(
         lock=manager_lock,
@@ -4103,6 +4158,7 @@ def test_reset_symmetric_lookup_rounds(drain_peers, manager_lock, fetch_before_r
         rank=0,
         kv_bytes_per_chunk=mmap.PAGESIZE,
         cpu_page_size=mmap.PAGESIZE,
+        unlink_owner=True,
     )
     tiering = TieringOffloadingManager(
         lock=manager_lock,

@@ -348,6 +348,25 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         vllm_runner_kwargs={"trust_remote_code": True},
         marks=[pytest.mark.core_model],
     ),
+    "llava_onevision": VitCudagraphTestConfig(
+        model="llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
+        image_prompt=(
+            "<|im_start|>user\n<image>\nWhat is in this image?"
+            "<|im_end|>\n<|im_start|>assistant\n"
+        ),
+        video_prompt=(
+            "<|im_start|>user\n<video>\nDescribe this video in one sentence."
+            "<|im_end|>\n<|im_start|>assistant\n"
+        ),
+        num_video_frames=4,
+        needs_video_metadata=False,
+        max_model_len=16384,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [8192],
+            "encoder_cudagraph_max_frames_per_batch": 4,
+        },
+        marks=[pytest.mark.core_model],
+    ),
     "nemotron_vl": VitCudagraphTestConfig(
         model="nvidia/Llama-3.1-Nemotron-Nano-VL-8B-V1",
         modalities=["image"],
@@ -873,7 +892,6 @@ def test_deepseek_ocr2_encoder_cudagraph_paths(vllm_runner, monkeypatch):
 
     from vllm.transformers_utils.processors.deepseek_ocr import DeepseekOCRProcessor
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     model_name = os.environ.get(
         "DEEPSEEK_OCR2_TEST_MODEL", "deepseek-ai/DeepSeek-OCR-2"
@@ -1107,11 +1125,7 @@ def _check_k3_replay_and_threshold(worker, grids, hits, misses):
     from vllm.utils.torch_utils import set_random_seed
 
     runner = worker.model_runner
-    manager = (
-        runner.model_state.encoder_runner.cudagraph_manager
-        if hasattr(runner, "model_state")
-        else runner.encoder_cudagraph_manager
-    )
+    manager = runner.model_state.encoder_runner.cudagraph_manager
     assert manager is not None and manager.is_captured()
     model = runner.model
     patch = runner.model_config.hf_config.vision_config.patch_size
@@ -1206,11 +1220,7 @@ def _check_dots_ocr_replay_and_threshold(worker, grids, hits, misses):
     from vllm.utils.torch_utils import set_random_seed
 
     runner = worker.model_runner
-    manager = (
-        runner.model_state.encoder_runner.cudagraph_manager
-        if hasattr(runner, "model_state")
-        else runner.encoder_cudagraph_manager
-    )
+    manager = runner.model_state.encoder_runner.cudagraph_manager
     assert manager is not None and manager.is_captured()
     model = runner.model
     vision_config = runner.model_config.hf_config.vision_config
