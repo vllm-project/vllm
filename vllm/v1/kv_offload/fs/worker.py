@@ -262,12 +262,9 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
 
         self._pool = ThreadPoolExecutor(max_workers=max_io_threads, initializer=_init)
         self._device = device
-        self._io_done_stream = (
-            torch.cuda.Stream(device=device)
-            if device is not None and device.type == "cuda"
-            else None
-        )
-        self._live_completions = []
+        self._stream_pool: list[torch.cuda.Stream] = []
+        # Keep each job's stream and host callbacks alive until its events finish.
+        self._live_jobs = []
 
     @abstractmethod
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
@@ -322,26 +319,29 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
             self._pool.submit(_do_io, ready_event, io_fn, path, ops)
             for path, ops in file_ops
         ]
-        stream = self._io_done_stream
         device = self._device
-        if stream is None or device is None:
+        if device is None or device.type != "cuda":
             return futures
 
-        self._live_completions = [
-            completion
-            for completion in self._live_completions
-            if not completion.event.query()
-        ]
+        self._reclaim_streams()
+        stream = (
+            self._stream_pool.pop()
+            if self._stream_pool
+            else torch.cuda.Stream(device=device)
+        )
         completions: list[IOCompletion] = []
+        job_completions = []
         for future in futures:
             assert isinstance(future, Future)
             completion = _HostFutureCompletion(future, stream, device)
-            self._live_completions.append(completion)
+            job_completions.append(completion)
             completions.append(completion)
+        self._live_jobs.append((stream, job_completions))
         return completions
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
-        if self._io_done_stream is None:
+        device = self._device
+        if device is None or device.type != "cuda":
             self.wait(job_ids)
             return
         for job_id in job_ids:
@@ -352,10 +352,20 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
                 assert isinstance(completion, _HostFutureCompletion)
                 torch.accelerator.current_stream().wait_event(completion.event)
 
+    def _reclaim_streams(self) -> None:
+        live = []
+        for stream, completions in self._live_jobs:
+            if all(completion.event.query() for completion in completions):
+                self._stream_pool.append(stream)
+            else:
+                live.append((stream, completions))
+        self._live_jobs = live
+
     def shutdown_dispatch(self) -> None:
         self._pool.shutdown(wait=True)
-        stream = self._io_done_stream
-        if stream is not None:
+        for stream, _ in self._live_jobs:
+            stream.synchronize()
+        for stream in self._stream_pool:
             stream.synchronize()
 
 
