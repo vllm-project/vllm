@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
 # s_tensor_list, d_tensor_list, s_indices, d_indices, direction
@@ -121,6 +121,13 @@ class KVConnectorTransferResults:
     """Producer KV checksums of loads, reported once on receipt (before or
     with the load's `finished_recving`), by connectors that carry them in
     their own messages (see `SchedulerOutput.kv_checksums_to_send`)."""
+    # Requests whose synchronous load (load_kv_async=False) failed: the
+    # forward pass ran on incomplete KV. Report a request in the same step
+    # that loaded it; any worker may report it. The scheduler evicts every
+    # block the load wrote, in every KV cache group, and recomputes the
+    # request from scratch, without loading it again, or fails it, per
+    # kv_load_failure_policy.
+    failed_sync_recving: set[str] = field(default_factory=set)
 
 
 class SupportsHMA(ABC):
@@ -390,12 +397,14 @@ class KVConnectorBase_V1(ABC):
         """
         return self._connector_metadata is not None
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: "KVCacheViews"):
         """Initialize with the KV caches. Useful for pre-registering the
         KV Caches in the KVConnector (e.g. for NIXL).
 
         Args:
-            kv_caches: dictionary of layer names, kv cache
+            kv_caches: the per-layer cache views by layer name, with the
+                memory they view (`memory`): what to register and where each
+                layer's pages are in it.
 
         """
         return
