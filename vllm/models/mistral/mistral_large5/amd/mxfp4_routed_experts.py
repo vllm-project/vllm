@@ -268,12 +268,14 @@ class MistralMxfp4TritonExperts(TritonExperts):
         return activation == MoEActivation.CLAMPED_RELU2_NO_MUL
 
     @staticmethod
-    def _supports_parallel_config(config: FusedMoEParallelConfig) -> bool:
+    def _supports_parallel_config(
+        moe_parallel_config: FusedMoEParallelConfig,
+    ) -> bool:
         return (
-            config.dp_size == config.pcp_size == 1
-            and not config.is_sequence_parallel
-            and not config.use_ep
-            and not config.enable_eplb
+            moe_parallel_config.dp_size == moe_parallel_config.pcp_size == 1
+            and not moe_parallel_config.is_sequence_parallel
+            and not moe_parallel_config.use_ep
+            and not moe_parallel_config.enable_eplb
         )
 
     @staticmethod

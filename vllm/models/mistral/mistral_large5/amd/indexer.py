@@ -4,7 +4,7 @@
 
 import math
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import torch
 from torch import nn
@@ -41,7 +41,10 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
+    DeepseekV32IndexerMetadata,
+)
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
@@ -264,9 +267,10 @@ def _indexer_k_cache_write(
 ) -> None:
     metadata = get_forward_context().attn_metadata
     if isinstance(metadata, dict):
-        _write_indexer_k(
-            k, cache, metadata[_resolve_layer_name(prefix)].slot_mapping, amax_floor
+        indexer_metadata = cast(
+            DeepseekV32IndexerMetadata, metadata[_resolve_layer_name(prefix)]
         )
+        _write_indexer_k(k, cache, indexer_metadata.slot_mapping, amax_floor)
 
 
 def _indexer_k_cache_write_fake(
@@ -343,7 +347,10 @@ class _BF16IndexerMetadataBuilder(AttentionMetadataBuilder[_BF16IndexerMetadata]
 
 class _BF16IndexerBackend(KimiK3IndexerBackend):
     @staticmethod
-    def get_builder_cls() -> type[_BF16IndexerMetadataBuilder]:
+    def get_builder_cls() -> type[  # ty: ignore[incompatible-method-override]
+        _BF16IndexerMetadataBuilder
+    ]:
+        # Reuse the cache layout, but build BF16 metadata instead of FP8 metadata.
         return _BF16IndexerMetadataBuilder
 
 

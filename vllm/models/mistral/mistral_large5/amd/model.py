@@ -835,7 +835,7 @@ class MistralLarge5ForCausalLM(
     info=PixtralProcessingInfo,
     dummy_inputs=PixtralDummyInputsBuilder,
 )
-class MistralLarge5ForConditionalGeneration(
+class MistralLarge5ForConditionalGeneration(  # unref: ignore[unused-class]
     PixtralForConditionalGeneration,
     MistralLarge5HybridState,
     MixtureOfExperts,

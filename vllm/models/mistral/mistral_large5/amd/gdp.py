@@ -156,7 +156,7 @@ def gated_delta_net_decode(
 ) -> torch.Tensor:
     """Process ragged decode windows and store each token's state in its slot.
 
-    Each window starts at slot ``num_accepted_tokens - 1`` (or slot zero in its
+    Each window starts at slot `num_accepted_tokens - 1` (or slot zero in its
     block table when not speculating). Rows beyond the packed offsets are zero.
     """
     tokens, heads, updates, value_dim = v.shape

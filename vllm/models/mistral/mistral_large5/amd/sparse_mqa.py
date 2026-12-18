@@ -3,7 +3,7 @@
 """Mistral Large 5 sparse MQA layer and paged attention backend for gfx950."""
 
 from dataclasses import dataclass, replace
-from typing import ClassVar
+from typing import ClassVar, Protocol, cast
 
 import torch
 from torch import nn
@@ -51,7 +51,6 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 
-@register_backend("MISTRAL_SPARSE_MQA_AMD")
 class MistralSparseMQABackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -120,12 +119,17 @@ class MistralSparseMQABackend(AttentionBackend):
         return True
 
 
+register_backend("MISTRAL_SPARSE_MQA_AMD")(MistralSparseMQABackend)
+
+
 @dataclass
 class SparseMQAMetadata(AttentionMetadata):
     num_actual_tokens: int
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     token_to_req: torch.Tensor
+    seq_lens: torch.Tensor
+    query_start_loc: torch.Tensor
 
 
 class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
@@ -160,6 +164,8 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             cm.block_table_tensor,
             cm.slot_mapping,
             cm.token_to_req_indices(self.token_to_req_buffer),
+            cm.seq_lens,
+            cm.query_start_loc,
         )
 
     def update_block_table(
@@ -169,6 +175,10 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         slot_mapping: torch.Tensor,
     ) -> SparseMQAMetadata:
         return replace(metadata, block_table=blk_table, slot_mapping=slot_mapping)
+
+
+class _SparseMQAAttentionLayer(AttentionLayer, Protocol):
+    topk_indices_buffer: torch.Tensor
 
 
 class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
@@ -279,7 +289,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             return output.zero_()
         tokens = attn_metadata.num_actual_tokens
         query, output = query[:tokens], output[:tokens]
-        topk = layer.topk_indices_buffer[:tokens]  # type: ignore[attr-defined]
+        topk = cast(_SparseMQAAttentionLayer, layer).topk_indices_buffer[:tokens]
         page_size = kv_cache.shape[2]
         rows, block_stride = flat_kv_row_view(kv_cache[:, 0], page_size)
         args = (
@@ -287,19 +297,16 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             attn_metadata.block_table,
             topk,
         )
-        kwargs = dict(
-            BLOCK_SIZE=page_size,
-            BLOCK_STRIDE_ROWS=block_stride,
-            NUM_TOPK_TOKENS=topk.shape[1],
-            return_valid_counts=True,
-        )
         if self.dcp_world_size > 1:
             indices, counts = triton_filter_and_convert_dcp_index(
                 *args,
-                **kwargs,
                 dcp_size=self.dcp_world_size,
                 dcp_rank=self.dcp_rank,
                 cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+                BLOCK_SIZE=page_size,
+                BLOCK_STRIDE_ROWS=block_stride,
+                NUM_TOPK_TOKENS=topk.shape[1],
+                return_valid_counts=True,
             )
             assert self.dcp_manager.query_gather is not None
             query = self.dcp_manager.query_gather(query.contiguous())
@@ -310,9 +317,22 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 self.scale,
                 topk_length=counts,
             )
-            output.copy_(self.dcp_manager.combine(partial, lse))
+            output.copy_(
+                self.dcp_manager.combine(
+                    partial,
+                    lse,
+                    seq_lens=attn_metadata.seq_lens,
+                    query_start_loc=attn_metadata.query_start_loc,
+                )
+            )
         else:
-            indices, counts = triton_convert_req_index_to_global_index(*args, **kwargs)
+            indices, counts = triton_convert_req_index_to_global_index(
+                *args,
+                BLOCK_SIZE=page_size,
+                BLOCK_STRIDE_ROWS=block_stride,
+                NUM_TOPK_TOKENS=topk.shape[1],
+                return_valid_counts=True,
+            )
             self.kernel(
                 query,
                 rows.unsqueeze(1),
