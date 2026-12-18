@@ -114,3 +114,9 @@ void lut_b_moe_gemm(torch::stable::Tensor const& a,
                     torch::stable::Tensor const& num_tokens_post_padded,
                     int64_t top_k);
 #endif
+
+#ifdef VLLM_ENABLE_MOE_TOPK_WEIGHTED_SUM
+void moe_topk_weighted_sum(torch::stable::Tensor const& x,
+                           torch::stable::Tensor const& topk_weights,
+                           torch::stable::Tensor& out);
+#endif

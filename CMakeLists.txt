@@ -1265,6 +1265,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
     DEFINES VLLM_ENABLE_LUT_B_MOE=1
   )
 
+  # Fused top-k weighted reduction for the NVFP4 Marlin GEMM2 output.
+  optional_cuda_sources(moe_topk_weighted_sum
+    ARCHS 7.5 8.0+PTX
+    SRCS "csrc/moe/moe_topk_weighted_sum.cu"
+    EXT VLLM_MOE_EXT
+    DEFINES VLLM_ENABLE_MOE_TOPK_WEIGHTED_SUM=1
+  )
+
   cuda_archs_for_compiler(MARLIN_MOE_OTHER_ARCHS "${CUDA_ARCHS}" 7.5 8.0+PTX)
   if(MARLIN_MOE_OTHER_ARCHS)
     # Sources are generated for preselected input type pairs and schedules.

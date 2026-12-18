@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 from typing import TYPE_CHECKING
 
 import torch
@@ -2357,6 +2358,79 @@ def lut_b_moe_gemm(
         num_tokens_post_padded,
         top_k,
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _moe_topk_weighted_sum_op_loaded() -> bool:
+    return hasattr(torch.ops._moe_C, "moe_topk_weighted_sum")
+
+
+_moe_topk_weighted_sum_support_cache: dict[tuple[object, int], bool] = {}
+
+
+def moe_topk_weighted_sum_supported(device_index: int | None = None) -> bool:
+    """Whether the fused MoE top-k weighted reduction can run on this device."""
+    if not current_platform.is_cuda() or not _moe_topk_weighted_sum_op_loaded():
+        return False
+    if device_index is None:
+        device_index = torch.accelerator.current_device_index()
+    cache_key = (current_platform, device_index)
+    supported = _moe_topk_weighted_sum_support_cache.get(cache_key)
+    if supported is None:
+        supported = current_platform.has_device_capability((7, 5), device_index)
+        _moe_topk_weighted_sum_support_cache[cache_key] = supported
+    return supported
+
+
+def moe_topk_weighted_sum(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Fuse top-k weighting and sum of unweighted MoE GEMM2 rows.
+
+    `out[m, k] = dtype(sum_t float(dtype(float(x[m, t, k]) * w[m, t])))`
+    where `x` is contiguous float16 or bfloat16 `[M, topk, K]` with `K`
+    divisible by 8, `topk_weights` is contiguous float32 `[M, topk]` and
+    `out` is contiguous `[M, K]` with the same dtype as `x`. Each product
+    is rounded to the element dtype before accumulation in ascending top-k
+    order in FP32, matching FP32 weighting of unweighted GEMM2 rows followed
+    by `ops.moe_sum` bit for bit.
+
+    This rounding contract differs from the Triton `moe_fused_mul_sum`
+    kernel, which accumulates unrounded `float(x) * w` products, so that
+    kernel cannot be reused here without changing the reduction semantics.
+    """
+    torch.ops._moe_C.moe_topk_weighted_sum(x, topk_weights, out)
+
+
+if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "moe_topk_weighted_sum"):
+
+    @register_fake("_moe_C::moe_topk_weighted_sum")
+    def moe_topk_weighted_sum_fake(
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        return None
+
+
+def warmup_moe_topk_weighted_sum(device_index: int | None = None) -> None:
+    """Touch the fused top-k reduction kernel before CUDA graph capture."""
+    if not current_platform.is_cuda() or not _moe_topk_weighted_sum_op_loaded():
+        return
+    if device_index is None:
+        device_index = torch.accelerator.current_device_index()
+    if not moe_topk_weighted_sum_supported(device_index):
+        return
+    device = torch.device("cuda", device_index)
+    for dtype in (torch.float16, torch.bfloat16):
+        for m in (1, 32):
+            x = torch.zeros((m, 8, 2048), dtype=dtype, device=device)
+            topk_weights = torch.zeros((m, 8), dtype=torch.float32, device=device)
+            out = torch.empty((m, 2048), dtype=dtype, device=device)
+            moe_topk_weighted_sum(x, topk_weights, out)
+    torch.accelerator.synchronize(device)
 
 
 def fp32_router_gemm(
