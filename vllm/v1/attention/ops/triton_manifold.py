@@ -90,6 +90,10 @@ _R_CAST_CACHE: dict[
     tuple[int, str, torch.dtype],
     tuple[weakref.ReferenceType[torch.Tensor], torch.Tensor],
 ] = {}
+_R_T_CAST_CACHE: dict[
+    tuple[int, str, torch.dtype],
+    tuple[weakref.ReferenceType[torch.Tensor], torch.Tensor],
+] = {}
 
 
 def _cast_r(R: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -103,6 +107,20 @@ def _cast_r(R: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.
     if len(_R_CAST_CACHE) >= 128:
         _R_CAST_CACHE.clear()
     _R_CAST_CACHE[key] = (weakref.ref(R), out)
+    return out
+
+
+def _cast_r_t(
+    R: torch.Tensor, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    key = (id(R), str(device), dtype)
+    entry = _R_T_CAST_CACHE.get(key)
+    if entry is not None and entry[0]() is R:
+        return entry[1]
+    out = R.to(device=device, dtype=dtype).T.contiguous()
+    if len(_R_T_CAST_CACHE) >= 128:
+        _R_T_CAST_CACHE.clear()
+    _R_T_CAST_CACHE[key] = (weakref.ref(R), out)
     return out
 
 
@@ -937,8 +955,8 @@ if HAVE_TRITON:
         USE_PROJ_EXACT: tl.constexpr,
         IS_S4D: tl.constexpr = False,
     ):
+        PACK2: tl.constexpr = HEAD_DIM // 4
         if BITS == 2 and IS_S4D:
-            PACK2: tl.constexpr = HEAD_DIM // 4
             op = tl.arange(0, PACK2)
             x0 = tl.load(x_ptr + row_off + op * 4 + 0).to(tl.float32)
             x1 = tl.load(x_ptr + row_off + op * 4 + 1).to(tl.float32)
@@ -964,57 +982,56 @@ if HAVE_TRITON:
                 (sub_base + SC_OFF + off_t * 2).to(tl.pointer_type(tl.int16)),
                 _pack_sc_gate_i16(sc, g_u8),
             )
-            return
-        x = tl.load(x_ptr + row_off + tl.arange(0, HEAD_DIM)).to(tl.float32)
-        x_sq = tl.sum(x * x, axis=0)
-        inv_rms = 1.0 / tl.sqrt(x_sq / HEAD_DIM + 1e-12)
-        if BITS == 2:
-            t0, t1, t2 = (
-                tl.load(thr_ptr + 0),
-                tl.load(thr_ptr + 1),
-                tl.load(thr_ptr + 2),
-            )
-            c0, c1, c2, c3 = (
-                tl.load(cb_ptr + 0),
-                tl.load(cb_ptr + 1),
-                tl.load(cb_ptr + 2),
-                tl.load(cb_ptr + 3),
-            )
-            q, qv = _q2b_elem(x, inv_rms, t0, t1, t2, c0, c1, c2, c3)
-            PACK2: tl.constexpr = HEAD_DIM // 4
-            tl.store(
-                sub_base + CODES_OFF + off_t * PACK2 + tl.arange(0, PACK2),
-                _pack_u8_1d(q, PACK2, 2),
-            )
-        elif BITS == 4:
-            q = _bsearch_4b(x * inv_rms, thr_ptr).to(tl.uint32)
-            qv = tl.load(cb_ptr + q)
-            PACK4: tl.constexpr = HEAD_DIM // 2
-            tl.store(
-                sub_base + CODES_OFF + off_t * PACK4 + tl.arange(0, PACK4),
-                _pack_u8_1d(q, PACK4, 4),
-            )
         else:
-            s = (x < 0.0).to(tl.uint32)
-            m = _bsearch_4b(tl.abs(x) * inv_rms, thr_ptr).to(tl.uint32)
-            qv_abs = tl.load(cb_ptr + m)
-            qv = tl.where(s != 0, -qv_abs, qv_abs)
-            HALF_D: tl.constexpr = HEAD_DIM // 2
-            N_GRP: tl.constexpr = HEAD_DIM // 8
-            PACK5: tl.constexpr = (HEAD_DIM * 5) // 8
-            dst = sub_base + CODES_OFF + off_t * PACK5
-            tl.store(dst + tl.arange(0, HALF_D), _pack_u8_1d(m, HALF_D, 4))
-            tl.store(dst + HALF_D + tl.arange(0, N_GRP), _pack_u8_1d(s, N_GRP, 1))
-        num = tl.sum(x * qv, axis=0)
-        sc = (
-            tl.where(num > 1e-12, x_sq / (num + 1e-12), 0.0)
-            if USE_PROJ_EXACT
-            else num / (tl.sum(qv * qv, axis=0) + 1e-12)
-        )
-        tl.store(
-            (sub_base + SC_OFF + off_t * 2).to(tl.pointer_type(tl.int16)),
-            _pack_sc_gate_i16(sc, g_u8),
-        )
+            x = tl.load(x_ptr + row_off + tl.arange(0, HEAD_DIM)).to(tl.float32)
+            x_sq = tl.sum(x * x, axis=0)
+            inv_rms = 1.0 / tl.sqrt(x_sq / HEAD_DIM + 1e-12)
+            if BITS == 2:
+                t0, t1, t2 = (
+                    tl.load(thr_ptr + 0),
+                    tl.load(thr_ptr + 1),
+                    tl.load(thr_ptr + 2),
+                )
+                c0, c1, c2, c3 = (
+                    tl.load(cb_ptr + 0),
+                    tl.load(cb_ptr + 1),
+                    tl.load(cb_ptr + 2),
+                    tl.load(cb_ptr + 3),
+                )
+                q, qv = _q2b_elem(x, inv_rms, t0, t1, t2, c0, c1, c2, c3)
+                tl.store(
+                    sub_base + CODES_OFF + off_t * PACK2 + tl.arange(0, PACK2),
+                    _pack_u8_1d(q, PACK2, 2),
+                )
+            elif BITS == 4:
+                q = _bsearch_4b(x * inv_rms, thr_ptr).to(tl.uint32)
+                qv = tl.load(cb_ptr + q)
+                PACK4: tl.constexpr = HEAD_DIM // 2
+                tl.store(
+                    sub_base + CODES_OFF + off_t * PACK4 + tl.arange(0, PACK4),
+                    _pack_u8_1d(q, PACK4, 4),
+                )
+            else:
+                s = (x < 0.0).to(tl.uint32)
+                m = _bsearch_4b(tl.abs(x) * inv_rms, thr_ptr).to(tl.uint32)
+                qv_abs = tl.load(cb_ptr + m)
+                qv = tl.where(s != 0, -qv_abs, qv_abs)
+                HALF_D: tl.constexpr = HEAD_DIM // 2
+                N_GRP: tl.constexpr = HEAD_DIM // 8
+                PACK5: tl.constexpr = (HEAD_DIM * 5) // 8
+                dst = sub_base + CODES_OFF + off_t * PACK5
+                tl.store(dst + tl.arange(0, HALF_D), _pack_u8_1d(m, HALF_D, 4))
+                tl.store(dst + HALF_D + tl.arange(0, N_GRP), _pack_u8_1d(s, N_GRP, 1))
+            num = tl.sum(x * qv, axis=0)
+            sc = (
+                tl.where(num > 1e-12, x_sq / (num + 1e-12), 0.0)
+                if USE_PROJ_EXACT
+                else num / (tl.sum(qv * qv, axis=0) + 1e-12)
+            )
+            tl.store(
+                (sub_base + SC_OFF + off_t * 2).to(tl.pointer_type(tl.int16)),
+                _pack_sc_gate_i16(sc, g_u8),
+            )
 
     @triton.jit
     def _unpack_codes_2d(
@@ -1028,8 +1045,8 @@ if HAVE_TRITON:
         BITS: tl.constexpr,
         IS_S4D: tl.constexpr = False,
     ):
+        PACK2: tl.constexpr = HEAD_DIM // 4
         if BITS == 2 and IS_S4D:
-            PACK2: tl.constexpr = HEAD_DIM // 4
             b = tl.load(
                 sub_base
                 + CODES_OFF
@@ -1044,7 +1061,6 @@ if HAVE_TRITON:
             v3 = tl.load(cb_ptr + b * 4 + 3)
             return tl.interleave(tl.interleave(v0, v2), tl.interleave(v1, v3))
         if BITS == 2:
-            PACK2: tl.constexpr = HEAD_DIM // 4
             c0, c1, c2, c3 = (
                 tl.load(cb_ptr + 0),
                 tl.load(cb_ptr + 1),
@@ -1099,7 +1115,7 @@ if HAVE_TRITON:
         v_ptr,
         sink_mask_ptr,
         sub_base,
-        pid_m,
+        tok_start,
         stride_kn,
         stride_kh,
         stride_vn,
@@ -1116,7 +1132,7 @@ if HAVE_TRITON:
             TILE_M: tl.constexpr = 8
             kn_sum = 0.0
             for tb in tl.static_range(0, SUB_BLK, TILE_M):
-                tok = (pid_m * SUB_BLK + tb + tl.arange(0, TILE_M)).to(tl.int64)
+                tok = (tok_start + tb + tl.arange(0, TILE_M)).to(tl.int64)
                 kt = tl.load(
                     k_ptr
                     + tok[:, None] * stride_kn
@@ -1129,7 +1145,7 @@ if HAVE_TRITON:
             kn0_sum = 0.0
             if not HAS_SINK_MASK:
                 for tb in tl.static_range(0, SUB_BLK, TILE_M):
-                    tok = (pid_m * SUB_BLK + tb + tl.arange(0, TILE_M)).to(tl.int64)
+                    tok = (tok_start + tb + tl.arange(0, TILE_M)).to(tl.int64)
                     kt = tl.load(
                         k_ptr
                         + tok[:, None] * stride_kn
@@ -1145,7 +1161,7 @@ if HAVE_TRITON:
             v_sum = tl.zeros((HEAD_DIM,), dtype=tl.float32)
             cnt_sum = 0.0
             for tb in tl.static_range(0, SUB_BLK, TILE_M):
-                tok = (pid_m * SUB_BLK + tb + tl.arange(0, TILE_M)).to(tl.int64)
+                tok = (tok_start + tb + tl.arange(0, TILE_M)).to(tl.int64)
                 kt = tl.load(
                     k_ptr
                     + tok[:, None] * stride_kn
@@ -1178,7 +1194,7 @@ if HAVE_TRITON:
             return
         USE_SPLIT: tl.constexpr = (HEAD_DIM >= 256) and (SUB_BLK >= 32)
         if not USE_SPLIT:
-            tok = (pid_m * SUB_BLK + tl.arange(0, SUB_BLK)).to(tl.int64)
+            tok = (tok_start + tl.arange(0, SUB_BLK)).to(tl.int64)
             k = tl.load(
                 k_ptr + tok[:, None] * stride_kn + pid_h * stride_kh + offs_d[None, :]
             ).to(tl.float32)
@@ -1211,8 +1227,8 @@ if HAVE_TRITON:
         HALF_T: tl.constexpr = SUB_BLK // 2
         oh = tl.arange(0, HALF_T)
         t0, t1 = (
-            (pid_m * SUB_BLK + oh).to(tl.int64),
-            (pid_m * SUB_BLK + HALF_T + oh).to(tl.int64),
+            (tok_start + oh).to(tl.int64),
+            (tok_start + HALF_T + oh).to(tl.int64),
         )
         k0 = tl.load(
             k_ptr + t0[:, None] * stride_kn + pid_h * stride_kh + offs_d[None, :]
@@ -1261,7 +1277,7 @@ if HAVE_TRITON:
         src_ptr,
         stride_n,
         stride_h,
-        pid_m,
+        tok_start,
         pid_h,
         sub_base,
         cb_ptr,
@@ -1287,7 +1303,7 @@ if HAVE_TRITON:
         )
         for tb in tl.static_range(0, SUB_BLK, TILE_T):
             offs_t = tb + tl.arange(0, TILE_T)
-            tok_idx = (pid_m * SUB_BLK + offs_t).to(tl.int64)
+            tok_idx = (tok_start + offs_t).to(tl.int64)
             _quant_pack_2d(
                 src_ptr,
                 tok_idx,
@@ -1314,6 +1330,7 @@ if HAVE_TRITON:
         v_rot_ptr,
         kv_sub_ptr,
         sub_ids_ptr,
+        tok_starts_ptr,
         sink_mask_ptr,
         cb_ptr,
         thr_ptr,
@@ -1340,6 +1357,7 @@ if HAVE_TRITON:
         VMU_OFF: tl.constexpr = KMU_OFF + HEAD_DIM * 2
         pid_m, pid_h = tl.program_id(0), tl.program_id(1)
         sub_id = tl.load(sub_ids_ptr + pid_m).to(tl.int64)
+        tok_start = tl.load(tok_starts_ptr + pid_m).to(tl.int64)
         blk = sub_id // N_SUB
         sub_base = (
             kv_sub_ptr
@@ -1352,7 +1370,7 @@ if HAVE_TRITON:
             v_rot_ptr,
             sink_mask_ptr,
             sub_base,
-            pid_m,
+            tok_start,
             stride_kn,
             stride_kh,
             stride_vn,
@@ -1368,7 +1386,7 @@ if HAVE_TRITON:
             k_rot_ptr,
             stride_kn,
             stride_kh,
-            pid_m,
+            tok_start,
             pid_h,
             sub_base,
             cb_ptr,
@@ -1386,7 +1404,7 @@ if HAVE_TRITON:
             v_rot_ptr,
             stride_vn,
             stride_vh,
-            pid_m,
+            tok_start,
             pid_h,
             sub_base,
             cb_ptr,
@@ -1848,7 +1866,10 @@ if HAVE_TRITON:
         mo_base = mid_o_ptr + pid_bq * stride_moq + pid_h * stride_moh
         mo = tl.load(mo_base + offs_s[:, None] * stride_mos + offs_d[None, :])
         acc = tl.sum(w[:, None] * mo, axis=0)
-        tl.store(out_rot_ptr + pid_bq * stride_oq + pid_h * stride_oh + offs_d, acc)
+        tl.store(
+            out_rot_ptr + pid_bq * stride_oq + pid_h * stride_oh + offs_d,
+            acc.to(out_rot_ptr.dtype.element_ty),
+        )
 
     @triton.jit
     def _online_softmax_step(
@@ -3250,6 +3271,60 @@ def _launch_planar_store(
     )
 
 
+def find_contiguous_full_subblocks(
+    sm: torch.Tensor, sub_blk: int
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, bool]:
+    """Identify all contiguous aligned `sub_blk`-token runs in `slot_mapping`.
+
+    Returns `(tok_starts, sub_ids, rem_idx, rem_has_full)` where:
+      - `tok_starts` (int64, shape `(M,)`) are start offsets in `sm` for each full
+        contiguous subblock (non-overlapping because `sm[i] % sub_blk == 0`).
+      - `sub_ids` (int64, shape `(M,)`) are `sm[tok_starts] // sub_blk`.
+      - `rem_idx` (int64 or None) are remaining valid token indices (`sm >= 0`) not
+        covered by `tok_starts`, or `None` when every token is covered.
+      - `rem_has_full` is True iff any non-contiguous subblock in `rem_idx` still
+        accumulates `sub_blk` tokens (scattered/permuted slots).
+    Returns `(None, None, None, True)` when no contiguous full subblocks exist.
+    """
+    N = sm.shape[0]
+    if sub_blk < 2 or N < sub_blk or (sub_blk & (sub_blk - 1)) != 0:
+        return None, None, None, True
+    sm64 = (
+        sm
+        if sm.dtype == torch.int64 and sm.is_contiguous()
+        else sm.to(torch.int64).contiguous()
+    )
+    is_step = (sm64[1:] == (sm64[:-1] + 1)) & (sm64[:-1] >= 0)
+    cs = torch.empty(N, device=sm64.device, dtype=torch.int32)
+    cs[0] = 0
+    torch.cumsum(is_step, dim=0, dtype=torch.int32, out=cs[1:])
+    m_cand = N - sub_blk + 1
+    starts_cand = sm64[:m_cand]
+    full_mask = (
+        (starts_cand >= 0)
+        & ((starts_cand & (sub_blk - 1)) == 0)
+        & ((cs[sub_blk - 1 :] - cs[:m_cand]) == (sub_blk - 1))
+    )
+    tok_starts = full_mask.nonzero(as_tuple=False).squeeze(-1)
+    m_full = int(tok_starts.numel())
+    if m_full == 0:
+        return None, None, None, True
+    sub_ids = (sm64[tok_starts] // sub_blk).contiguous()
+    if m_full * sub_blk == N:
+        return tok_starts.contiguous(), sub_ids, None, False
+    covered = torch.zeros(N, device=sm64.device, dtype=torch.bool)
+    ar = torch.arange(sub_blk, device=sm64.device, dtype=torch.int64)
+    covered[(tok_starts[:, None] + ar[None, :]).reshape(-1)] = True
+    rem_idx = (~covered & (sm64 >= 0)).nonzero(as_tuple=False).squeeze(-1)
+    if rem_idx.numel() == 0:
+        return tok_starts.contiguous(), sub_ids, None, False
+    rem_has_full = False
+    if rem_idx.numel() >= sub_blk:
+        _, cnts = torch.unique(sm64[rem_idx] // sub_blk, return_counts=True)
+        rem_has_full = bool((cnts == sub_blk).any())
+    return tok_starts.contiguous(), sub_ids, rem_idx.contiguous(), rem_has_full
+
+
 def manifold_store(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -3261,6 +3336,10 @@ def manifold_store(
     sink_token_mask: torch.Tensor | None = None,
     contig_hint: bool | None = None,
     return_rotated: bool = False,
+    subblock_plan: tuple[
+        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, bool
+    ]
+    | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     N, Hk, D = key.shape
     if N == 0:
@@ -3304,38 +3383,43 @@ def manifold_store(
         if (
             sub_blk <= N
             and (sub_blk & (sub_blk - 1)) == 0
-            and contig_hint is not False
             and not _is_graph_capturing(key.device)
         ):
-            M_fast = N // sub_blk
-            aligned_n = M_fast * sub_blk
-            sm_prefix = sm[:aligned_n].view(M_fast, sub_blk)
-            first = sm_prefix[:, 0]
-            if contig_hint is True:
-                is_prefix_contig = True
-            else:
-                ar = torch.arange(sub_blk, device=key.device, dtype=sm.dtype)
-                is_prefix_contig = bool(
-                    (
-                        (first >= 0)
-                        & ((first % sub_blk) == 0)
-                        & ((sm_prefix - first.unsqueeze(1)) == ar.unsqueeze(0)).all(
-                            dim=1
-                        )
-                    ).all()
+            tok_starts: torch.Tensor | None = None
+            sub_ids: torch.Tensor | None = None
+            rem_idx: torch.Tensor | None = None
+            rem_has_full = False
+            if subblock_plan is not None:
+                tok_starts, sub_ids, rem_idx, rem_has_full = subblock_plan
+            elif contig_hint is True:
+                m_fast = N // sub_blk
+                aligned_n = m_fast * sub_blk
+                tok_starts = torch.arange(
+                    0, aligned_n, sub_blk, device=key.device, dtype=torch.int64
                 )
-            if is_prefix_contig:
+                sub_ids = (sm[tok_starts] // sub_blk).contiguous()
+                if aligned_n < N:
+                    rem_idx = torch.arange(
+                        aligned_n, N, device=key.device, dtype=torch.int64
+                    )
+            elif contig_hint is not False:
+                tok_starts, sub_ids, rem_idx, rem_has_full = (
+                    find_contiguous_full_subblocks(sm, sub_blk)
+                )
+
+            if tok_starts is not None and sub_ids is not None and tok_starts.numel() > 0:
                 has_sm = sink_token_mask is not None
                 sm_u8 = (
-                    sink_token_mask[:aligned_n].to(torch.uint8).contiguous()
+                    sink_token_mask.to(torch.uint8).contiguous()
                     if sink_token_mask is not None
                     else kv_sub4d
                 )
-                _manifold_store_fused_subblock_kernel[(M_fast, Hk)](
+                _manifold_store_fused_subblock_kernel[(tok_starts.shape[0], Hk)](
                     k_rot,
                     v_rot,
                     kv_sub4d,
-                    (first // sub_blk).contiguous(),
+                    sub_ids,
+                    tok_starts,
                     sm_u8,
                     cb,
                     thr,
@@ -3354,17 +3438,41 @@ def manifold_store(
                     HAS_SINK_MASK=has_sm,
                     IS_S4D=preset.use_s4d,
                 )
-                if aligned_n < N:
+                if rem_idx is not None and rem_idx.numel() > 0:
+                    k_rem = k_rot[rem_idx].contiguous()
+                    v_rem = v_rot[rem_idx].contiguous()
+                    sm_rem = sm[rem_idx].contiguous()
+                    kg_rem: torch.Tensor | None = None
+                    vg_rem: torch.Tensor | None = None
+                    if rem_has_full:
+                        gates_rem = _compute_full_subblock_dc(
+                            k_rem,
+                            v_rem,
+                            kv_sub4d,
+                            sm_rem,
+                            block_size,
+                            sub_blk,
+                            layout,
+                            sink_token_mask=(
+                                sink_token_mask[rem_idx]
+                                if sink_token_mask is not None
+                                else None
+                            ),
+                        )
+                        if gates_rem is not None:
+                            kg_rem, vg_rem = gates_rem
                     _launch_planar_store(
-                        k_rot[aligned_n:],
-                        v_rot[aligned_n:],
+                        k_rem,
+                        v_rem,
                         kv_sub4d,
-                        sm[aligned_n:],
+                        sm_rem,
                         cb,
                         thr,
                         block_size,
                         sub_blk,
                         preset,
+                        kg_rem,
+                        vg_rem,
                     )
                 return (k_rot, v_rot) if return_rotated else None
 
@@ -3837,8 +3945,16 @@ def _launch_splitk(
     is_xpu = getattr(q_rot, "is_xpu", False)
     sub_blk = dc_subblock_size(block_size)
     kv_sub4d = as_planar_subblocks(kv_cache, sub_blk)
-    bt = block_table.to(torch.int32).contiguous()
-    sl = seq_lens.to(torch.int32).contiguous()
+    bt = (
+        block_table
+        if block_table.dtype == torch.int32 and block_table.is_contiguous()
+        else block_table.to(torch.int32).contiguous()
+    )
+    sl = (
+        seq_lens
+        if seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()
+        else seq_lens.to(torch.int32).contiguous()
+    )
     # Empirically, 4-way planar FP16-LUT Tensor Core decode (zero tl.join/reshape)
     # beats FP8-MMA on HBM-bound GQA decode (M < 32), while FP8-MMA excels on
     # compute-bound MLA / multi-token verify (M >= 32) or when explicitly requested.
@@ -3910,7 +4026,11 @@ def _launch_splitk(
     has_tail = k_tail > 0 and toks_per_blk > 0 and tail_blk_table is not None
     if has_tail and tail_blk_table is not None:
         kv_bf16 = _kv_as_bf16_blocks(kv_cache)
-        tbt = tail_blk_table.to(torch.int32).contiguous()
+        tbt = (
+            tail_blk_table
+            if tail_blk_table.dtype == torch.int32 and tail_blk_table.is_contiguous()
+            else tail_blk_table.to(torch.int32).contiguous()
+        )
         t_ss, t_st, t_sh = kv_bf16.stride(0), 2 * Hk * D, D
         stride_tbt, max_tbt_idx = tbt.stride(0), max(0, k_tail - 1)
     else:
@@ -3979,6 +4099,7 @@ def _launch_splitk(
         num_warps=4,
     )
 
+    R_vT = _cast_r_t(R_v, q_rot.device, torch.float32)
     if ns == 1 and sinks is None:
         out_rot = mid_o.squeeze(3)
     else:
@@ -4010,7 +4131,7 @@ def _launch_splitk(
             HAS_SINKS=sinks is not None,
             num_warps=4,
         )
-    return torch.matmul(out_rot, R_v.T).to(out_dtype)
+    return torch.matmul(out_rot, R_vT).to(out_dtype)
 
 
 def manifold_paged_verify_attention(
@@ -4035,19 +4156,20 @@ def manifold_paged_verify_attention(
         if (sliding_window is not None and sliding_window > 0)
         else 0
     )
-    R_v = _cast_r(R_mat, query.device, torch.float32)
-    R_q = _cast_r(R_q_mat, query.device, torch.float32) if R_q_mat is not None else R_v
+    R_q = _cast_r(
+        R_q_mat if R_q_mat is not None else R_mat, query.device, torch.float32
+    )
     sl = (
         seq_len_tensor
         if seq_len_tensor is not None
         else torch.tensor([kv_len], device=query.device, dtype=torch.int32)
     )
     return _launch_splitk(
-        torch.matmul(query.float(), R_q).unsqueeze(0).contiguous(),
+        torch.matmul(query.float(), R_q).unsqueeze(0),
         kv_cache,
         block_table_row.unsqueeze(0),
         sl,
-        R_v,
+        R_mat,
         preset,
         scale,
         sw,
@@ -4090,8 +4212,6 @@ def manifold_paged_decode_attention(
         else 0
     )
     on_gpu = query.is_cuda or getattr(query, "is_xpu", False)
-    R_v = _cast_r(R_mat, query.device, torch.float32)
-    R_q = _cast_r(R_q_mat, query.device, torch.float32) if R_q_mat is not None else R_v
     if (
         HAVE_TRITON
         and on_gpu
@@ -4100,12 +4220,15 @@ def manifold_paged_decode_attention(
         and (block_size % 16 == 0)
         and D >= 64
     ):
+        R_q = _cast_r(
+            R_q_mat if R_q_mat is not None else R_mat, query.device, torch.float32
+        )
         res = _launch_splitk(
-            torch.matmul(query.float(), R_q).unsqueeze(1).contiguous(),
+            torch.matmul(query.float(), R_q).unsqueeze(1),
             kv_cache,
             block_table,
             seq_lens,
-            R_v,
+            R_mat,
             preset,
             scale,
             sw,
@@ -4119,6 +4242,12 @@ def manifold_paged_decode_attention(
             tail_blk_table=tail_blk_table,
         ).squeeze(1)
     else:
+        R_v = _cast_r(R_mat, query.device, torch.float32)
+        R_q = (
+            _cast_r(R_q_mat, query.device, torch.float32)
+            if R_q_mat is not None
+            else R_v
+        )
         ks, vs = manifold_dequant_kv(
             kv_cache,
             block_table,

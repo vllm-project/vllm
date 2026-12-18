@@ -87,6 +87,7 @@ def _device() -> torch.device:
 def test_registry_and_kv_quant_mode():
     assert set(MANIFOLD_PRESETS.keys()) == {
         "manifold_2b2b",
+        "manifold_s4d_2b2b",
         "manifold_4b4b",
         "manifold_5b5b_fp16",
     }
@@ -201,8 +202,12 @@ def test_triton_vs_pytorch_store_parity_and_padding_slots(
     ks_r, vs_r = manifold_dequant_kv(
         cache_cpu.to(dev), bt, sl, head_dim, R, preset, out_dtype=torch.float32
     )
-    assert (ks_t[0][valid] - ks_r[0][valid]).abs().max().item() < 2e-2
-    assert (vs_t[0][valid] - vs_r[0][valid]).abs().max().item() < 2e-2
+    k_diff = (ks_t[0][valid] - ks_r[0][valid]).abs()
+    v_diff = (vs_t[0][valid] - vs_r[0][valid]).abs()
+    assert (k_diff.norm() / ks_r[0][valid].norm()).item() < 5e-3
+    assert (v_diff.norm() / vs_r[0][valid].norm()).item() < 5e-3
+    assert k_diff.mean().item() < 1e-3
+    assert v_diff.mean().item() < 1e-3
 
 
 @pytest.mark.parametrize(

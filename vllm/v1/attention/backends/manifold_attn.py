@@ -54,6 +54,7 @@ from vllm.v1.attention.ops.triton_manifold import (
     compute_bp_tail_layout,
     compute_postrope_cs_precond,
     dc_subblock_size,
+    find_contiguous_full_subblocks,
     get_lloyd_max_codebook,
     get_manifold_preset,
     manifold_dequant_kv,
@@ -520,29 +521,23 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         sm_slice = slot_mapping[d:N] if d > 0 else slot_mapping
         kv_cache = kv_cache.transpose(1, 2)
 
-        contig_hint: bool | None = None
+        subblock_plan = None
         if meta is not None:
-            contig_hint = getattr(meta, "_mkv_contig_hint", None)
-            if contig_hint is None:
+            subblock_plan = getattr(meta, "_mkv_subblock_plan", None)
+            if subblock_plan is None:
                 sub_blk = dc_subblock_size(block_size)
                 n_eff = N - d
-                if sub_blk <= n_eff and (sub_blk & (sub_blk - 1)) == 0:
-                    m_fast = n_eff // sub_blk
-                    sm_p = sm_slice[: m_fast * sub_blk].view(m_fast, sub_blk)
-                    first = sm_p[:, 0]
-                    ar = torch.arange(sub_blk, device=device, dtype=sm_p.dtype)
-                    contig_hint = bool(
-                        (
-                            (first >= 0)
-                            & ((first % sub_blk) == 0)
-                            & ((sm_p - first.unsqueeze(1)) == ar.unsqueeze(0)).all(
-                                dim=1
-                            )
-                        ).all()
+                if (
+                    sub_blk <= n_eff
+                    and (sub_blk & (sub_blk - 1)) == 0
+                    and not (
+                        sm_slice.is_cuda and torch.cuda.is_current_stream_capturing()
                     )
+                ):
+                    subblock_plan = find_contiguous_full_subblocks(sm_slice, sub_blk)
                 else:
-                    contig_hint = False
-                meta._mkv_contig_hint = contig_hint  # type: ignore[attr-defined]
+                    subblock_plan = (None, None, None, True)
+                meta._mkv_subblock_plan = subblock_plan  # type: ignore[attr-defined]
 
         need_rot = (
             meta is not None
@@ -555,7 +550,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             kv_cache,
             sm_slice,
             layer,
-            contig_hint=contig_hint,
+            subblock_plan=subblock_plan,
             return_rotated=need_rot,
         )
         layer._mkv_prefill_rot = (
@@ -573,6 +568,10 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         layer: Any,
         contig_hint: bool | None = None,
         return_rotated: bool = False,
+        subblock_plan: tuple[
+            torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, bool
+        ]
+        | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         return manifold_store(
             key=key,
@@ -584,6 +583,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             R_k_mat=getattr(layer, "_mkv_R_k", layer._tq_PiT),
             contig_hint=contig_hint,
             return_rotated=return_rotated,
+            subblock_plan=subblock_plan,
         )
 
     def _get_tail_blk0_list(
