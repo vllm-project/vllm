@@ -1679,4 +1679,12 @@ def get_batch_invariant_moe_config(
                 "num_warps": config.num_warps,
                 "num_stages": config.num_stages,
             }
-    return dict(_BATCH_INVARIANT_MOE_DEFAULT_CONFIG)
+    default_config = dict(_BATCH_INVARIANT_MOE_DEFAULT_CONFIG)
+    if dtype is None and family == "hopper":
+        default_config.update(
+            BLOCK_SIZE_N=128,
+            BLOCK_SIZE_K=64,
+            num_warps=4,
+            num_stages=3,
+        )
+    return default_config
