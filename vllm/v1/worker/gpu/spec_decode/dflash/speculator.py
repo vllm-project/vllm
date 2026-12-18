@@ -11,7 +11,6 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -285,12 +284,8 @@ class DFlashSpeculator(DraftModelSpeculator):
     ) -> nn.Module:
         model = load_dflash_model(target_model, self.vllm_config)
         if self._replicated_pcp_draft and self.pcp_manager is not None:
-            fc = getattr(model.model, "fc", None)
-            self.pcp_manager.defer_aux_gather = (
-                isinstance(fc, ReplicatedLinear)
-                and isinstance(fc.quant_method, UnquantizedLinearMethod)
-                and fc.params_dtype == torch.bfloat16
-                and fc.input_size > fc.output_size
+            self.pcp_manager.defer_aux_gather = getattr(
+                model, "supports_local_aux_projection", False
             )
         speculative_config = self.vllm_config.speculative_config
         assert speculative_config is not None

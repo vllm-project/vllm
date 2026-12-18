@@ -715,6 +715,32 @@ def test_beam_dflash2_loads_every_checkpoint_tensor(monkeypatch):
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "layers,dtype,expected",
+    [
+        ([], torch.bfloat16, False),
+        ([0], torch.bfloat16, False),
+        ([0, 1], torch.float16, True),
+        ([0, 1], torch.bfloat16, True),
+        ([0, 1], torch.float32, True),
+    ],
+)
+def test_dflash2_local_aux_projection(monkeypatch, layers, dtype, expected):
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+
+    config = _dflash2_hf_config(False, None, 5)
+    config.dflash_config.update(
+        use_aux_hidden_state=bool(layers), target_layer_ids=layers
+    )
+    current, draft = _mock_draft_configs(monkeypatch, config, dtype)
+    with set_current_vllm_config(current), torch.device("meta"):
+        model = DFlash2Qwen3ForCausalLM(vllm_config=draft)
+
+    assert model.supports_local_aux_projection is expected
+
+
+@pytest.mark.skip_global_cleanup
 def test_dflash_fc_runs_fp32_target_hidden_states_in_draft_dtype(monkeypatch):
     """A target with an FP32 residual stream (e.g. Muse Spark) hands FP32 aux
     hidden states to a bf16 drafter."""
