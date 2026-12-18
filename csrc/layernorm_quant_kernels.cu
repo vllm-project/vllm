@@ -212,10 +212,42 @@ void rms_norm_static_fp8_quant(
     torch::stable::Tensor& weight,  // [hidden_size]
     torch::stable::Tensor& scale,   // [1]
     double epsilon) {
+  STD_TORCH_CHECK(input.dim() >= 1);
   STD_TORCH_CHECK(out.is_contiguous());
+  STD_TORCH_CHECK(weight.dim() == 1 && weight.size(0) == input.size(-1) &&
+                  weight.is_contiguous());
+
   int hidden_size = input.size(-1);
-  int64_t input_stride = input.stride(-2);
-  int num_tokens = input.numel() / hidden_size;
+  if (input.numel() == 0 || hidden_size == 0) {
+    return;
+  }
+
+  // The kernel indexes each flattened token as input + token_idx * input_stride
+  // with unit inner stride. Materialize non-unit inner strides (when
+  // hidden_size > 1) or higher-rank views whose leading dims do not pack onto
+  // a single uniform row stride.
+  bool needs_contiguous = false;
+  if (!input.is_contiguous()) {
+    needs_contiguous = (hidden_size > 1 && input.stride(-1) != 1);
+    if (!needs_contiguous && input.dim() > 2) {
+      int64_t expected_stride = input.stride(-2);
+      for (int d = input.dim() - 2; d > 0; --d) {
+        expected_stride *= input.size(d);
+        if (input.size(d - 1) > 1 && input.stride(d - 1) != expected_stride) {
+          needs_contiguous = true;
+          break;
+        }
+      }
+    }
+  }
+  torch::stable::Tensor input_buf =
+      needs_contiguous ? torch::stable::contiguous(input) : input;
+
+  int64_t input_stride =
+      (input_buf.dim() < 2 || input_buf.is_contiguous())
+          ? hidden_size
+          : input_buf.stride(-2);
+  int num_tokens = input_buf.numel() / hidden_size;
 
   // For large num_tokens, use smaller blocks to increase SM concurrency.
   const bool batch_invariant_launch = vllm::vllm_is_batch_invariant();
@@ -223,14 +255,35 @@ void rms_norm_static_fp8_quant(
       batch_invariant_launch ? 1024 : ((num_tokens < 256) ? 1024 : 256);
   dim3 grid(num_tokens);
   const torch::stable::accelerator::DeviceGuard device_guard(
-      input.get_device_index());
+      input_buf.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
+  const auto input_ptr_addr =
+      reinterpret_cast<std::uintptr_t>(input_buf.data_ptr());
+  const auto weight_ptr_addr =
+      reinterpret_cast<std::uintptr_t>(weight.data_ptr());
   VLLM_STABLE_DISPATCH_FLOATING_TYPES(
-      input.scalar_type(), "rms_norm_kernel_scalar_type", [&] {
+      input_buf.scalar_type(), "rms_norm_kernel_scalar_type", [&] {
         VLLM_STABLE_DISPATCH_FP8_TYPES(
             out.scalar_type(), "rms_norm_kernel_fp8_type", [&] {
-              const int calculated_vec_size =
-                  std::gcd(16 / sizeof(scalar_t), hidden_size);
+              // Ensure input base pointer, row stride, weight base pointer, and
+              // hidden_size align to vec_size * sizeof(scalar_t) bytes before
+              // casting to vec_n_t<scalar_t, VEC_SIZE>*.
+              int calculated_vec_size = std::gcd(
+                  static_cast<int>(16 / sizeof(scalar_t)), hidden_size);
+              calculated_vec_size = std::gcd(
+                  calculated_vec_size,
+                  static_cast<int>(input_stride % calculated_vec_size));
+              const int vec_bytes =
+                  calculated_vec_size * static_cast<int>(sizeof(scalar_t));
+              if (input_ptr_addr % vec_bytes != 0 ||
+                  weight_ptr_addr % vec_bytes != 0) {
+                const int ptr_align_bytes = std::gcd(
+                    vec_bytes,
+                    std::gcd(static_cast<int>(input_ptr_addr % vec_bytes),
+                             static_cast<int>(weight_ptr_addr % vec_bytes)));
+                calculated_vec_size = std::max(
+                    1, ptr_align_bytes / static_cast<int>(sizeof(scalar_t)));
+              }
               const int block_size =
                   std::min(hidden_size / calculated_vec_size, max_block_size);
               dim3 block(block_size);
@@ -239,7 +292,7 @@ void rms_norm_static_fp8_quant(
                                                        vec_size>
                     <<<grid, block, 0, stream>>>(
                         out.mutable_data_ptr<fp8_t>(),
-                        input.const_data_ptr<scalar_t>(), input_stride,
+                        input_buf.const_data_ptr<scalar_t>(), input_stride,
                         weight.const_data_ptr<scalar_t>(),
                         scale.const_data_ptr<float>(), epsilon, num_tokens,
                         hidden_size);
