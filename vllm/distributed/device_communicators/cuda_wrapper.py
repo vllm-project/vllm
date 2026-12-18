@@ -190,6 +190,22 @@ class CudaRTLibrary:
         assert stream.value is not None
         return stream.value
 
+    def cudaLaunchHostFunc(
+        self, stream: int, fn: Any, user_data: int | None = None
+    ) -> None:
+        """Queue `fn` on `stream`. Resolved on use so ROCm construction
+        does not require this symbol."""
+        launch = self.lib.cudaLaunchHostFunc
+        launch.restype = cudaError_t
+        launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        self.CUDART_CHECK(
+            launch(
+                ctypes.c_void_p(stream),
+                ctypes.cast(fn, ctypes.c_void_p),
+                ctypes.c_void_p(0 if user_data is None else user_data),
+            )
+        )
+
     def cudaDeviceSynchronize(self) -> None:
         self.CUDART_CHECK(self.funcs["cudaDeviceSynchronize"]())
 

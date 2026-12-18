@@ -4,15 +4,14 @@
 
 import contextlib
 import ctypes
-import ctypes.util
 from concurrent.futures import Future
 from typing import Any
 
 import torch
 
+from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import CanonicalKVCaches, IOCompletion
-from vllm.v1.kv_offload.compute_wait import wait_for_event_on_compute_stream
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
     CUfileBoolConfigParameter,
@@ -28,44 +27,6 @@ from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
 from vllm.v1.kv_offload.fs.worker import DirectIOFSWorker, FileOp
 
 _CudaHostFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
-_cudart: ctypes.CDLL | None = None
-
-
-def _get_cudart() -> ctypes.CDLL:
-    global _cudart
-    if _cudart is not None:
-        return _cudart
-
-    lib_path = ctypes.util.find_library("cudart")
-    candidates = [lib_path] if lib_path else []
-    candidates.extend(("libcudart.so", "libcudart.so.13", "libcudart.so.12"))
-    last_error: OSError | None = None
-    for candidate in candidates:
-        if not candidate:
-            continue
-        try:
-            _cudart = ctypes.CDLL(candidate)
-            break
-        except OSError as exc:
-            last_error = exc
-    else:
-        raise OSError("Cannot find libcudart.so") from last_error
-
-    _cudart.cudaLaunchHostFunc.argtypes = [
-        ctypes.c_void_p,
-        _CudaHostFn,
-        ctypes.c_void_p,
-    ]
-    _cudart.cudaLaunchHostFunc.restype = ctypes.c_int
-    return _cudart
-
-
-def _launch_host_func(stream: torch.cuda.Stream, host_fn: Any) -> None:
-    err = _get_cudart().cudaLaunchHostFunc(
-        ctypes.c_void_p(stream.cuda_stream), host_fn, None
-    )
-    if err != 0:
-        raise RuntimeError(f"cudaLaunchHostFunc failed: {err}")
 
 
 class _GDSIoCompletion:
@@ -89,7 +50,7 @@ class _GDSIoCompletion:
 
         self._host_fn = _CudaHostFn(_wait)
         with torch.accelerator.device_index(device.index):
-            _launch_host_func(stream, self._host_fn)
+            CudaRTLibrary().cudaLaunchHostFunc(stream.cuda_stream, self._host_fn)
             self.event.record(stream)
 
     def done(self) -> bool:
@@ -164,7 +125,7 @@ class GDSOffloadingWorker(DirectIOFSWorker):
                 continue
             for completion in transfer.completions:
                 assert isinstance(completion, _GDSIoCompletion)
-                wait_for_event_on_compute_stream(completion.event)
+                torch.accelerator.current_stream().wait_event(completion.event)
 
     def open_driver(self) -> None:
         # Staged parameters only apply at driver load, so this must come

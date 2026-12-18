@@ -15,7 +15,6 @@ import numpy as np
 import torch
 
 from vllm.utils.torch_utils import PIN_MEMORY
-from vllm.v1.kv_offload.compute_wait import wait_for_event_on_compute_stream
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
@@ -49,7 +48,7 @@ class TorchCopyStream(CopyStream):
         self._stream.wait_stream(torch.accelerator.current_stream())
 
     def make_compute_wait(self) -> None:
-        wait_for_event_on_compute_stream(self._end)
+        torch.accelerator.current_stream().wait_event(self._end)
 
     def wait_for(self, previous: CopyStream) -> None:
         assert isinstance(previous, TorchCopyStream)
