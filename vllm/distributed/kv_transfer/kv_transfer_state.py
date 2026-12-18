@@ -80,7 +80,12 @@ def ensure_kv_transfer_initialized(
         return
 
     kv_transfer_config = vllm_config.kv_transfer_config
-    if kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance:
+    if (
+        kv_transfer_config is not None
+        and kv_transfer_config.is_kv_transfer_instance
+        # API V2 workers are created with the model runner's KV caches.
+        and not kv_transfer_config.uses_api_v2
+    ):
         _sync_engine_id_across_tp(vllm_config)
 
         _KV_CONNECTOR_AGENT = KVConnectorFactory.create_connector(

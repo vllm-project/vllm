@@ -1662,6 +1662,15 @@ class Worker(WorkerBase):
             return self.model_runner.pool()
         return None
 
+    def init_kv_connector_v2(
+        self, engine_id: bytes, local_only: bool, command_address: str
+    ) -> tuple[str, bytes]:
+        from vllm.v1.worker.gpu.kv_connector import V2KVConnector
+
+        connector = self.model_runner.kv_connector
+        assert isinstance(connector, V2KVConnector)
+        return connector.runtime.init_channel(engine_id, local_only, command_address)
+
     def next_kv_transfer_poll_time(self) -> float | None:
         return self.model_runner.kv_connector.next_poll_time()
 
@@ -2061,6 +2070,12 @@ class Worker(WorkerBase):
 
         gc.unfreeze()
 
+        if (
+            model_runner is not None
+            and (kv_connector := getattr(model_runner, "kv_connector", None))
+            is not None
+        ):
+            kv_connector.shutdown()
         # has_kv_transfer_group can be None during interpreter shutdown.
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()

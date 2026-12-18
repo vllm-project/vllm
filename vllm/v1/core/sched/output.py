@@ -339,6 +339,11 @@ class SchedulerOutput:
     # KV Cache Connector metadata.
     kv_connector_metadata: KVConnectorMetadata | None = None
 
+    # KV connector API V2: this step's number, counting every step the
+    # scheduler dispatches (0 without a V2 connector). Workers order transfer
+    # jobs after the steps that use their blocks by it.
+    kv_step: int = 0
+
     # Whether any scheduled request consumes KV that the connector loads
     # synchronously during this step (load_async=False).
     has_sync_kv_loads: bool = False
