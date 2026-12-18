@@ -95,7 +95,6 @@ def get_device_name_as_file_name(device_id: int = 0) -> str:
 # aliased SKUs share the same GPU architecture, so their configs are reusable.
 _ROCM_CONFIG_DEVICE_ALIASES: dict[str, tuple[str, ...]] = {
     "AMD_Instinct_MI350X": ("AMD_Instinct_MI350_OAM",),
-    "AMD_Instinct_MI355X": ("AMD_Instinct_MI355_OAM",),
 }
 
 
