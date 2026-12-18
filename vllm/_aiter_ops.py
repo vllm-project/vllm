@@ -5155,7 +5155,14 @@ class rocm_aiter_ops:
         query_out: torch.Tensor | None = None,
         key_out: torch.Tensor | None = None,
     ):
-        from aiter.ops.triton.fused_kv_cache import fused_qk_rope_reshape_and_cache
+        try:
+            from aiter.ops.triton.fusions.fused_kv_cache import (
+                fused_qk_rope_reshape_and_cache,
+            )
+        except ImportError:
+            from aiter.ops.triton.fused_kv_cache import (
+                fused_qk_rope_reshape_and_cache,
+            )
 
         cos, sin = cos_sin_cache.chunk(2, dim=-1)
         fused_qk_rope_reshape_and_cache(
