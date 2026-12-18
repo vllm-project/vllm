@@ -57,10 +57,6 @@ During sparse decode, vLLM refreshes the shared prefix when available, otherwise
 
 Under pressure, hybrid caches skip checkpoints whose blocks all have readers. A branch point in LRU gets one more pass through the queue per allocation. Evicting a checkpoint may release no blocks if its children still need them. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
 
-### Admission headroom
-
-For hybrid checkpoint caches with retention interval zero, the scheduler budgets one extra block per limited-context target group for each running request before admitting new or preempted work. Groups with identical lookup requirements count once. Running requests can still use this space. This allowance adds to `--watermark` and scales with concurrency. Use `--no-per-request-admission-headroom` to disable it.
-
 ### FlashInfer ReplaySSM
 
 FlashInfer ReplaySSM caches recent inputs to reduce full-state writes during Mamba2 decoding. It is disabled by default. Both Model Runners V1 and V2 support prefix caching with ReplaySSM, including MTP speculative decoding.

@@ -726,9 +726,6 @@ class EngineArgs:
     )
 
     watermark: float = SchedulerConfig.watermark
-    per_request_admission_headroom: bool = (
-        SchedulerConfig.per_request_admission_headroom
-    )
 
     disable_hybrid_kv_cache_manager: bool | None = (
         SchedulerConfig.disable_hybrid_kv_cache_manager
@@ -1876,10 +1873,6 @@ class EngineArgs:
         )
         scheduler_group.add_argument("--watermark", **scheduler_kwargs["watermark"])
         scheduler_group.add_argument(
-            "--per-request-admission-headroom",
-            **scheduler_kwargs["per_request_admission_headroom"],
-        )
-        scheduler_group.add_argument(
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
         )
@@ -2833,7 +2826,6 @@ class EngineArgs:
             pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
-            per_request_admission_headroom=self.per_request_admission_headroom,
             prefill_schedule_interval=self.prefill_schedule_interval,
             enable_prefill_hold=self.enable_prefill_hold,
             prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
