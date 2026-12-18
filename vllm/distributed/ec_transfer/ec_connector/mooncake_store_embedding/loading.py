@@ -1,16 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Capacity admission and background Store embedding loading."""
+"""Store loading: admission, payload prefetch, shared CPU memory and H2D."""
 
 from __future__ import annotations
 
+import array
+import fcntl
+import json
+import mmap
+import os
+import socket
+import struct
+import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy as copy_request
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -21,6 +30,7 @@ from .store_client import (
     EmbeddingStoreCopy,
     EmbeddingStoreOperationError,
     MooncakeEmbeddingStoreClient,
+    create_mooncake_embedding_prefetch_client,
 )
 
 if TYPE_CHECKING:
@@ -520,3 +530,905 @@ class StoreLoadWorker:
         self._closed = True
         self._executor.shutdown(wait=True)
         self.reset()
+
+
+_RETAINED_REGIONS = []
+
+
+@dataclass(frozen=True)
+class MemfdDescriptor:
+    engine_id: str
+    size: int
+    address: str
+
+
+class MemfdRegion:
+    """One shared CPU allocation. No CUDA calls on the creator/Scheduler."""
+
+    def __init__(self, size):
+        if type(size) is not int or size <= 0:
+            raise ValueError("memfd size must be positive")
+        identity = uuid.uuid4().hex
+        self.descriptor = MemfdDescriptor(identity, size, "\0ec-store-" + identity)
+        self._fd = os.memfd_create(
+            "ec-store-" + identity, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+        )
+        self._mapping = self.blocks = None
+        self._is_pinned = False
+        self._stop = threading.Event()
+        self._server = self._thread = None
+        try:
+            os.ftruncate(self._fd, size)
+            fcntl.fcntl(
+                self._fd,
+                fcntl.F_ADD_SEALS,
+                fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL,
+            )
+            self._map(size)
+            self._server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            self._server.bind(self.descriptor.address)
+            self._server.listen(8)
+            self._server.settimeout(0.2)
+            self._thread = threading.Thread(
+                target=self._serve, name="ec-memfd-handles", daemon=True
+            )
+            self._thread.start()
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def _map(self, size):
+        self._mapping = mmap.mmap(self._fd, size, access=mmap.ACCESS_WRITE)
+        self.blocks = torch.frombuffer(self._mapping, dtype=torch.uint8, count=size)
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                connection, _ = self._server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                if self._stop.is_set():
+                    return
+                raise
+            with connection:
+                connection.settimeout(2)
+                try:
+                    _, uid, _ = struct.unpack(
+                        "3i",
+                        connection.getsockopt(
+                            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+                        ),
+                    )
+                    if uid != os.getuid():
+                        continue
+                    request = json.loads(connection.recv(1024))
+                    if request != {"engine_id": self.descriptor.engine_id}:
+                        continue
+                    payload = json.dumps(
+                        {
+                            "engine_id": self.descriptor.engine_id,
+                            "size": self.descriptor.size,
+                        }
+                    ).encode()
+                    connection.sendmsg(
+                        [payload],
+                        [
+                            (
+                                socket.SOL_SOCKET,
+                                socket.SCM_RIGHTS,
+                                array.array("i", [self._fd]),
+                            )
+                        ],
+                    )
+                except (OSError, ValueError):
+                    continue
+
+    @classmethod
+    def attach(cls, descriptor):
+        result = cls.__new__(cls)
+        result.descriptor = descriptor
+        result._fd = None
+        result._mapping = result.blocks = None
+        result._server = result._thread = None
+        result._stop = threading.Event()
+        result._is_pinned = False
+        received = []
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
+                connection.settimeout(10)
+                connection.connect(descriptor.address)
+                connection.send(
+                    json.dumps({"engine_id": descriptor.engine_id}).encode()
+                )
+                payload, ancillary, flags, _ = connection.recvmsg(
+                    1024,
+                    socket.CMSG_SPACE(4 * array.array("i").itemsize),
+                    socket.MSG_CMSG_CLOEXEC,
+                )
+                for level, kind, data in ancillary:
+                    if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                        values = array.array("i")
+                        values.frombytes(
+                            data[: len(data) - len(data) % values.itemsize]
+                        )
+                        received.extend(values)
+                if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(received) != 1:
+                    raise RuntimeError("Invalid memfd descriptor reply")
+                if json.loads(payload) != {
+                    "engine_id": descriptor.engine_id,
+                    "size": descriptor.size,
+                }:
+                    raise RuntimeError("Memfd identity mismatch")
+                result._fd = received.pop()
+                if os.fstat(result._fd).st_size != descriptor.size:
+                    raise RuntimeError("Memfd size mismatch")
+                seals = fcntl.fcntl(result._fd, fcntl.F_GET_SEALS)
+                if (
+                    seals & (fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK)
+                    != fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
+                ):
+                    raise RuntimeError("Unsealed shared region")
+                result._map(descriptor.size)
+            return result
+        except BaseException:
+            for fd in received:
+                os.close(fd)
+            result.cleanup()
+            raise
+
+    def pin_memory(self):
+        if self._is_pinned:
+            return
+        code = torch.cuda.cudart().cudaHostRegister(
+            self.blocks.data_ptr(), self.descriptor.size, 0
+        )
+        if code != 0:
+            raise RuntimeError(f"memfd CUDA host registration failed: {code}")
+        self._is_pinned = True
+
+    def cleanup(self):
+        self._stop.set()
+        if self._server is not None:
+            self._server.close()
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+            if self._thread.is_alive():
+                raise RuntimeError("Memfd handle server did not stop")
+        if self._is_pinned:
+            code = torch.cuda.cudart().cudaHostUnregister(self.blocks.data_ptr())
+            if code != 0:
+                if self not in _RETAINED_REGIONS:
+                    _RETAINED_REGIONS.append(self)
+                raise RuntimeError(
+                    f"memfd CUDA unregister failed; retaining mapping: {code}"
+                )
+            self._is_pinned = False
+        self.blocks = None
+        if self._mapping is not None:
+            self._mapping.close()
+            self._mapping = None
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+
+@dataclass
+class _Entry:
+    spec: Any
+    future: Future[bool]
+    request_ids: set[str]
+    users: int = 0
+
+
+class EmbeddingPrefetchBuffer:
+    """Manage prefetch and demand ranges in one bounded registered CPU pool."""
+
+    def __init__(
+        self,
+        read: Callable[..., bool],
+        *,
+        start: int,
+        size: int,
+        workers: int = 2,
+        byte_limit: int | None = None,
+    ) -> None:
+        self._read = read
+        self.start, self.size = start, size
+        self.byte_limit = size if byte_limit is None else byte_limit
+        if not 0 < self.byte_limit <= size:
+            raise ValueError("Prefetch quota must fit within shared CPU pool")
+        self._request_keys: dict[str, tuple[str, ...]] = {}
+        self._demand_ranges: dict[str, tuple[int, int]] = {}
+        self._entries: OrderedDict[str, _Entry] = OrderedDict()
+        self._pending: OrderedDict[str, tuple[Any, set[str]]] = OrderedDict()
+        self._consumed: set[tuple[str, str]] = set()
+        self._consumed_requests: dict[str, set[str]] = {}
+        self._lock = threading.Lock()
+        self._executor = ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="ec-store-prefetch"
+        )
+        self._closed = False
+        self._counts = dict.fromkeys(
+            (
+                "submitted",
+                "reclaimed_for_demand",
+                "deferred_checks",
+                "refills",
+                "pending_cancelled",
+                "ready_hits",
+                "joined_inflight",
+                "demand_misses",
+                "negative_hits",
+                "discarded_ready",
+                "released_after_copy",
+                "released_on_finish",
+                "released_unused",
+                "capacity_skips",
+                "completed",
+                "misses",
+                "cancelled",
+                "peak_bytes",
+            ),
+            0,
+        )
+
+    @staticmethod
+    def _size(spec: Any) -> int:
+        return 24 + spec.output.nbytes
+
+    def _occupied(self, entry: _Entry) -> int:
+        # A confirmed miss has no payload to protect. Keep only its bounded,
+        # request-scoped result until demand consumes it or the request finishes.
+        if entry.future.done():
+            if entry.future.cancelled():
+                return 0
+            # An exceptional GET retains its range until the fatal error is
+            # surfaced by _prune/reset; accounting must never mark it reusable.
+            if entry.future.exception() is None and not entry.future.result():
+                return 0
+        return self._size(entry.spec)
+
+    def _prune(self) -> None:
+        for key, entry in tuple(self._entries.items()):
+            if not entry.future.done() or entry.users:
+                continue
+            if entry.future.cancelled():
+                del self._entries[key]
+            elif not entry.future.result() and entry.request_ids:
+                continue
+            elif not entry.request_ids:
+                del self._entries[key]
+                self._counts["released_on_finish"] += 1
+
+    def _offset(self, size: int) -> int | None:
+        ranges = [
+            (entry.spec.offset, self._occupied(entry))
+            for entry in self._entries.values()
+            if self._occupied(entry)
+        ]
+        ranges.extend(self._demand_ranges.values())
+        offset = self.start
+        for begin, length in sorted(ranges):
+            if offset + size <= begin:
+                return offset
+            offset = max(offset, begin + length)
+        return offset if offset + size <= self.start + self.size else None
+
+    def reserve_demand(self, load_id, spec):
+        """Formal reads use any free range and may reclaim unused speculation."""
+        with self._lock:
+            if self._closed:
+                return None
+            self._prune()
+            if load_id in self._demand_ranges:
+                return replace(spec, offset=self._demand_ranges[load_id][0])
+            size = self._size(spec)
+            if size > self.size:
+                return None
+            offset = self._offset(size)
+            if offset is None:
+                for identifier, entry in tuple(self._entries.items()):
+                    if entry.users:
+                        continue
+                    if not entry.future.done() and not entry.future.cancel():
+                        continue  # native GET still owns this range
+                    if not entry.future.cancelled():
+                        entry.future.result()  # unsafe completion is fatal
+                    del self._entries[identifier]
+                    self._counts["reclaimed_for_demand"] += 1
+                    offset = self._offset(size)
+                    if offset is not None:
+                        break
+            if offset is None:
+                return None
+            self._demand_ranges[load_id] = offset, size
+            self._update_peak()
+            return replace(spec, offset=offset)
+
+    def release_demand(self, load_id):
+        with self._lock:
+            self._demand_ranges.pop(load_id)
+            self._pump_locked()
+
+    def _update_peak(self):
+        used = sum(self._occupied(entry) for entry in self._entries.values())
+        used += sum(size for _, size in self._demand_ranges.values())
+        self._counts["peak_bytes"] = max(self._counts["peak_bytes"], used)
+
+    def _submit_locked(self, spec: Any) -> bool:
+        if self._closed:
+            return False
+        self._prune()
+        existing = self._entries.get(spec.identifier)
+        if (
+            existing is not None
+            and existing.future.done()
+            and not existing.future.result()
+            and spec.request_id not in existing.request_ids
+        ):
+            # A different request must retry: another Encoder may have
+            # published this object since the earlier speculative miss.
+            if existing.users:
+                self._counts["capacity_skips"] += 1
+                return False
+            del self._entries[spec.identifier]
+            existing = None
+        if existing is not None:
+            if existing.spec.output != spec.output:
+                raise ValueError("Conflicting Store prefetch tensor specification")
+            existing.request_ids.add(spec.request_id)
+            self._entries.move_to_end(spec.identifier)
+            return True
+        size = self._size(spec)
+        if (
+            size > self.byte_limit
+            or sum(self._occupied(entry) for entry in self._entries.values()) + size
+            > self.byte_limit
+        ):
+            self._counts["capacity_skips"] += 1
+            return False
+        offset = self._offset(size)
+        if offset is None:
+            self._counts["capacity_skips"] += 1
+            return False
+        spec = replace(spec, offset=offset)
+        future = self._executor.submit(self._run, spec)
+        self._entries[spec.identifier] = _Entry(spec, future, {spec.request_id})
+        self._counts["submitted"] += 1
+        self._update_peak()
+        return True
+
+    def enqueue_request(self, request_id, outputs, skip_identifiers=()):
+        """Append new requirements once; the pending FIFO survives byte backpressure."""
+        with self._lock:
+            if request_id in self._request_keys:
+                return
+            self._prune()
+            self._request_keys[request_id] = tuple(outputs)
+            for identifier, output in outputs.items():
+                if (request_id, identifier) in self._consumed:
+                    # Formal demand already took over, even if its GET finished.
+                    continue
+                if identifier in skip_identifiers:
+                    self._mark_consumed(request_id, identifier)
+                    continue
+                spec = StoreLoadSpec(identifier, output, -1, request_id)
+                if self._size(spec) > self.byte_limit:
+                    continue
+                existing = self._entries.get(identifier)
+                if existing is not None:
+                    if existing.spec.output != output:
+                        raise ValueError("Conflicting Store prefetch specification")
+                    if (
+                        existing.future.done()
+                        and not existing.future.result()
+                        and request_id not in existing.request_ids
+                    ):
+                        if not existing.users:
+                            del self._entries[identifier]
+                        else:
+                            existing = None  # append a retry after the old lease
+                    else:
+                        existing.request_ids.add(request_id)
+                        continue
+                if identifier in self._pending:
+                    previous, requests = self._pending[identifier]
+                    if previous.output != output:
+                        raise ValueError("Conflicting Store prefetch specification")
+                    requests.add(request_id)
+                else:
+                    self._pending[identifier] = spec, {request_id}
+            self._pump_locked()
+
+    def cancel_request(self, request_id):
+        with self._lock:
+            for identifier in self._consumed_requests.pop(request_id, ()):
+                self._consumed.discard((request_id, identifier))
+            for identifier in self._request_keys.pop(request_id, ()):
+                pending = self._pending.get(identifier)
+                if pending is not None:
+                    pending[1].discard(request_id)
+                    if not pending[1]:
+                        del self._pending[identifier]
+                        self._counts["pending_cancelled"] += 1
+                entry = self._entries.get(identifier)
+                if entry is not None:
+                    entry.request_ids.discard(request_id)
+                    if (
+                        not entry.request_ids
+                        and not entry.users
+                        and entry.future.cancel()
+                    ):
+                        self._counts["cancelled"] += 1
+            self._prune()
+            self._pump_locked()
+
+    def _pump_locked(self) -> None:
+        if self._closed:
+            return
+        # Inspect only the queue head and accepted items, never copy/scan the
+        # whole pending queue whenever a single CPU range becomes available.
+        while self._pending:
+            identifier, (spec, requests) = next(iter(self._pending.items()))
+            if identifier in self._entries:
+                break
+            self._counts["deferred_checks"] += 1
+            if not self._submit_locked(spec):
+                break
+            self._entries[identifier].request_ids.update(requests)
+            del self._pending[identifier]
+            self._counts["refills"] += 1
+
+    def discard_pending(self) -> None:
+        with self._lock:
+            self._pending.clear()
+
+    def _run(self, spec: Any) -> bool:
+        result = self._read(spec)
+        with self._lock:
+            self._counts["completed" if result else "misses"] += 1
+        return result
+
+    def _mark_consumed(self, request_id, identifier):
+        self._consumed.add((request_id, identifier))
+        self._consumed_requests.setdefault(request_id, set()).add(identifier)
+
+    def consume_completed_misses(self, request_id, expected):
+        """Consume an entirely negative request group without borrowing buffers.
+
+        Partial groups retain normal group reservation and mixed-hit semantics.
+        Never reuse a negative result for a request that did not issue that GET.
+        """
+        if not expected:
+            return False
+        with self._lock:
+            for identifier, output in expected.items():
+                entry = self._entries.get(identifier)
+                if (
+                    entry is None
+                    or request_id not in entry.request_ids
+                    or entry.users
+                    or not entry.future.done()
+                    or entry.future.cancelled()
+                ):
+                    return False
+                if entry.spec.output != output:
+                    raise ValueError("Conflicting Store prefetch tensor specification")
+                if entry.future.result():
+                    return False
+            for identifier in expected:
+                self._mark_consumed(request_id, identifier)
+                self._entries[identifier].request_ids.discard(request_id)
+            self._prune()
+            self._pump_locked()
+            return True
+
+    def acquire(self, spec: Any) -> tuple[Any, Future[bool]] | None:
+        with self._lock:
+            self._prune()
+            self._mark_consumed(spec.request_id, spec.identifier)
+            pending = self._pending.get(spec.identifier)
+            if pending is not None:
+                for request_id in pending[1]:
+                    self._mark_consumed(request_id, spec.identifier)
+                del self._pending[spec.identifier]
+            entry = self._entries.get(spec.identifier)
+            if entry is None or (
+                entry.future.done()
+                and not entry.future.result()
+                and spec.request_id not in entry.request_ids
+            ):
+                self._counts["demand_misses"] += 1
+                return None
+            if entry.spec.output != spec.output:
+                raise ValueError("Conflicting Store prefetch tensor specification")
+            for request_id in entry.request_ids:
+                self._mark_consumed(request_id, spec.identifier)
+            entry.users += 1
+            self._entries.move_to_end(spec.identifier)
+            self._counts[
+                ("ready_hits" if entry.future.result() else "negative_hits")
+                if entry.future.done()
+                else "joined_inflight"
+            ] += 1
+            return replace(spec, offset=entry.spec.offset), entry.future
+
+    def release(self, identifier: str, *, copied: bool = False) -> None:
+        with self._lock:
+            entry = self._entries[identifier]
+            if entry.users <= 0:
+                raise RuntimeError("Store prefetch lease released twice")
+            if not entry.future.done():
+                raise RuntimeError("Release while Store prefetch GET is still running")
+            entry.users -= 1
+            if not entry.users:
+                # All copies using these bytes are confirmed complete. This is
+                # a one-use staging buffer, not a reusable embedding cache.
+                # Propagate an uncertain-I/O exception before relinquishing bytes.
+                if not entry.future.cancelled():
+                    entry.future.result()
+                del self._entries[identifier]
+                self._counts[
+                    "released_after_copy" if copied else "released_unused"
+                ] += 1
+            self._prune()
+            self._pump_locked()
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            self._prune()
+            return {
+                **self._counts,
+                "active_reads": sum(
+                    not e.future.done() for e in self._entries.values()
+                ),
+                "active_unleased_reads": sum(
+                    not e.future.done() and not e.users for e in self._entries.values()
+                ),
+                "buffered_items": sum(
+                    self._occupied(e) > 0 for e in self._entries.values()
+                ),
+                "tracked_items": len(self._entries),
+                "pending_items": len(self._pending),
+                "pending_bytes": sum(
+                    self._size(spec) for spec, _ in self._pending.values()
+                ),
+                "retained_bytes": sum(self._occupied(e) for e in self._entries.values())
+                + sum(size for _, size in self._demand_ranges.values()),
+                "prefetch_bytes": sum(
+                    self._occupied(e) for e in self._entries.values()
+                ),
+                "demand_bytes": sum(size for _, size in self._demand_ranges.values()),
+                "demand_items": len(self._demand_ranges),
+                "prefetch_capacity_bytes": self.byte_limit,
+                "leased_items": sum(e.users > 0 for e in self._entries.values()),
+                "capacity_bytes": self.size,
+            }
+
+    def reset(self) -> None:
+        # Called only after demand GET/H2D has drained; never free an active writer.
+        with self._lock:
+            self._pending.clear()
+            self._request_keys.clear()
+            self._consumed.clear()
+            self._consumed_requests.clear()
+            futures = [e.future for e in self._entries.values()]
+            if self._demand_ranges or any(e.users for e in self._entries.values()):
+                raise RuntimeError("Reset while Store prefetch ranges are borrowed")
+        for future in futures:
+            if not future.cancelled():
+                future.result()
+        with self._lock:
+            self._entries.clear()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._pending.clear()
+        self._executor.shutdown(wait=True)
+        self.reset()
+
+
+@dataclass(frozen=True)
+class MemfdLoad:
+    spec: StoreLoadSpec
+    success: bool
+
+
+@dataclass
+class _Lease:
+    spec: StoreLoadSpec
+    future: Future[bool]
+    dispatched: bool = False
+
+
+class MemfdSchedulerPrefetch:
+    def __init__(self, namespace, size, quota, *, workers=4, client=None):
+        self.region = MemfdRegion(size)
+        self.descriptor = self.region.descriptor
+        self.client = client
+        try:
+            if self.client is None:
+                self.client = create_mooncake_embedding_prefetch_client(size)
+            self.client.register_external_read_buffer(self.region.blocks)
+        except BaseException:
+            if self.client is not None:
+                self.client.close()
+            self.region.cleanup()
+            raise
+        self.namespace = namespace
+        self.arena = EmbeddingPrefetchBuffer(
+            self._read,
+            start=0,
+            size=size,
+            byte_limit=quota,
+            workers=workers,
+        )
+        self._leases: dict[str, _Lease] = {}
+        self._normal_loads: dict[str, _Lease] = {}
+        self._demand_executor = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="ec-memfd-demand"
+        )
+        self._request_sizes = {}
+        self._metadata_bytes = 0
+        self._metadata_limit = 64 * 1024**2
+        self._metadata_backpressure = 0
+        self._last_export_active = 0
+        self._scheduler_miss_fastpath_count = 0
+
+    def _read(self, spec):
+        try:
+            return self.client.read_tensor_into_buffer(
+                make_embedding_key(self.namespace, spec.identifier),
+                spec.output,
+                spec.offset,
+            )
+        except (EmbeddingStoreOperationError, OSError):
+            return False
+
+    def ready(self, load_id: str, spec: StoreLoadSpec) -> bool:
+        normal = self._normal_loads.get(load_id)
+        if normal is not None:
+            return normal.future.done()
+        lease = self._leases.get(load_id)
+        if lease is None:
+            borrowed = self.arena.acquire(spec)
+            if borrowed is None:
+                actual = self.arena.reserve_demand(load_id, spec)
+                if actual is None:
+                    return False
+                future = self._demand_executor.submit(self._read, actual)
+                self._normal_loads[load_id] = _Lease(actual, future)
+                return future.done()
+            actual, future = borrowed
+            lease = self._leases[load_id] = _Lease(actual, future)
+        return lease.future.done()
+
+    def complete(self, results, copied):
+        for load_id in tuple(self._normal_loads):
+            if load_id in copied or (load_id in results and not results[load_id]):
+                self._normal_loads[load_id].future.result()
+                self.arena.release_demand(load_id)
+                del self._normal_loads[load_id]
+        for load_id, lease in tuple(self._leases.items()):
+            if load_id in copied or (load_id in results and not results[load_id]):
+                self.arena.release(lease.spec.identifier, copied=load_id in copied)
+                del self._leases[load_id]
+
+    def reconcile(self, live_ids):
+        for load_id, lease in tuple(self._normal_loads.items()):
+            if (
+                not lease.dispatched
+                and load_id not in live_ids
+                and (lease.future.cancel() or lease.future.done())
+            ):
+                if not lease.future.cancelled():
+                    lease.future.result()
+                self.arena.release_demand(load_id)
+                del self._normal_loads[load_id]
+        for load_id, lease in tuple(self._leases.items()):
+            if not lease.dispatched and load_id not in live_ids and lease.future.done():
+                self.arena.release(lease.spec.identifier)
+                del self._leases[load_id]
+
+    def close(self):
+        self.arena.discard_pending()
+        self._demand_executor.shutdown(wait=True)
+        # Worker mappings own the physical pages independently; after shutdown
+        # no ranges will be reused. Drain GET before releasing the RDMA mapping.
+        try:
+            for load_id, lease in tuple(self._normal_loads.items()):
+                lease.future.result()
+                self.arena.release_demand(load_id)
+                del self._normal_loads[load_id]
+            for lease in self._leases.values():
+                lease.future.result()
+                self.arena.release(lease.spec.identifier)
+        except BaseException:
+            # Stop Python workers, but retain the poisoned native client and
+            # all mapped pages. Do not mask the original unsafe-I/O exception.
+            with self.arena._lock:
+                self.arena._closed = True
+            self.arena._executor.shutdown(wait=True)
+            raise
+        self._leases.clear()
+        self.arena.shutdown()
+        self.client.close()  # uncertain I/O raises and retains its mapping
+        self.region.cleanup()
+
+    def add(self, request_id, outputs):
+        if request_id in self._request_sizes:
+            return
+        size = len(
+            json.dumps({k: [v.shape, v.dtype, v.nbytes] for k, v in outputs.items()})
+        ) + len(request_id)
+        if self._metadata_bytes + size > self._metadata_limit:
+            self._metadata_backpressure += 1
+            return  # Optional prefetch declined; formal reads remain available.
+        self.arena.enqueue_request(
+            request_id,
+            outputs,
+            skip_identifiers={
+                lease.spec.identifier for lease in self._normal_loads.values()
+            },
+        )
+        self._request_sizes[request_id] = size
+        self._metadata_bytes += size
+
+    def resolve_request_misses(self, request_id, expected, loading):
+        """Consume known misses before admission, including previously queued loads."""
+        misses = {}
+        for load_id, spec in loading.pending_starts(request_id, expected).items():
+            lease = self._leases.get(load_id) or self._normal_loads.get(load_id)
+            if (
+                lease is not None
+                and not lease.dispatched
+                and lease.future.done()
+                and not lease.future.cancelled()
+                and not lease.future.result()
+            ):
+                misses[load_id] = spec
+        if misses:
+            self.resolve_completed_misses(misses, loading)
+        # Unreserved all-miss groups need no GPU targets or borrowed CPU leases.
+        if (
+            expected
+            and not any(loading.pending(key) for key in expected)
+            and self.arena.consume_completed_misses(request_id, expected)
+        ):
+            loading.consume_misses(request_id, expected)
+            self._scheduler_miss_fastpath_count += len(expected)
+
+    def resolve_completed_misses(self, starts, loading):
+        """Finish known GET misses locally before any Worker receives the range.
+
+        Only a completed, undispatched GET can release its CPU range here.
+        Hits retain the normal Worker copy/event/ACK protocol. Reuse the
+        original scheduler callbacks to roll back misses and preserve group
+        pinning for mixed hits/misses.
+        """
+        hits, misses = {}, {}
+        for load_id, spec in starts.items():
+            lease = self._leases.get(load_id) or self._normal_loads.get(load_id)
+            if lease is None or lease.dispatched or not lease.future.done():
+                raise RuntimeError("Miss fast path requires completed undispatched GET")
+            # Preserve exception propagation; an unknown error is not a miss.
+            if lease.future.result():
+                hits[load_id] = spec
+            else:
+                misses[load_id] = False
+        if misses:
+            self.complete(misses, set())
+            loading.complete(misses, set())
+            self._scheduler_miss_fastpath_count += len(misses)
+        return hits
+
+    def dispatch(self, starts):
+        result = {}
+        for load_id in starts:
+            lease = self._leases.get(load_id) or self._normal_loads.get(load_id)
+            if lease is None or not lease.future.done():
+                raise RuntimeError("Dispatch requires completed Scheduler GET")
+            lease.dispatched = True
+            result[load_id] = MemfdLoad(lease.spec, lease.future.result())
+        return result
+
+    def cancel(self, request_id):
+        self.request_finished(request_id)
+
+    def request_finished(self, request_id):
+        self.arena.cancel_request(request_id)
+        self._metadata_bytes -= self._request_sizes.pop(request_id, 0)
+
+    def stats(self):
+        result = {
+            **self.arena.stats(),
+            "normal_active_reads": sum(
+                not lease.future.done() for lease in self._normal_loads.values()
+            ),
+            "scheduler_side": 1,
+            "borrowed_loads": len(self._leases) + len(self._normal_loads),
+            "active_reads": self.arena.stats()["active_reads"]
+            + sum(not lease.future.done() for lease in self._normal_loads.values()),
+            "memfd_shared": 1,
+            "scheduler_miss_fastpath": self._scheduler_miss_fastpath_count,
+            "worker_side": 0,
+            "metadata_backpressure": self._metadata_backpressure,
+            "queued_request_metadata_bytes": self._metadata_bytes,
+        }
+        self._last_export_active = result["active_reads"]
+        return result
+
+    def has_pending(self):
+        # Publish one final zero-active snapshot after background GETs drain,
+        # even if no model request remains to drive another step.
+        return (
+            bool(self._last_export_active)
+            or self.arena.stats()["active_reads"] > 0
+            or any(
+                not lease.dispatched
+                for lease in (*self._leases.values(), *self._normal_loads.values())
+            )
+        )
+
+    def reset(self):
+        if self._leases or self._normal_loads:
+            raise RuntimeError(
+                "Reset requires all shared H2D leases to be acknowledged"
+            )
+        self.arena.reset()
+        self._normal_loads.clear()
+        self._request_sizes.clear()
+        self._metadata_bytes = 0
+        self._last_export_active = 0
+
+
+class MemfdReader:
+    def __init__(self, descriptor, device):
+        self.region = MemfdRegion.attach(descriptor)
+        try:
+            if torch.device(device).type == "cuda":
+                self.region.pin_memory()
+            self.client = MooncakeEmbeddingStoreClient(
+                None, read_buffer_bytes=descriptor.size
+            )
+            self.client._read_buffer = self.region.blocks
+        except BaseException:
+            self.region.cleanup()
+            raise
+
+    def close(self):
+        self.client._check_healthy()
+        self.client._read_buffer = None
+        self.region.cleanup()
+
+
+class MemfdWorkerLoader(StoreLoadWorker):
+    """Only consumes completed Scheduler GETs; never allocates a private slab."""
+
+    def __init__(self, client, namespace):
+        super().__init__(client, namespace)
+        self._scheduler_stats = {}
+
+    def submit(self, *args, **kwargs):
+        raise RuntimeError("memfd mode must receive Scheduler shared loads")
+
+    def submit_memfd(self, loads, descriptor, device, stats):
+        self._scheduler_stats = stats
+        for load_id, load in loads.items():
+            if load_id in self._reads:
+                continue
+            if descriptor is None:
+                raise RuntimeError("Missing memfd descriptor")
+            source = self._shared_readers.get(descriptor.engine_id)
+            if load.success and source is None:
+                source = MemfdReader(descriptor, device)
+                self._shared_readers[descriptor.engine_id] = source
+            future = Future()
+            future.set_result(load.success)
+            self._shared_sources[load_id] = source
+            self._reads[load_id] = load.spec, future
+
+    def stats(self):
+        return {**self._scheduler_stats, "active_copies": len(self._copying)}

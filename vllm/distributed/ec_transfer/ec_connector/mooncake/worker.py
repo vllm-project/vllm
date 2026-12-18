@@ -231,7 +231,7 @@ class ECMooncakeWorker:
                 from ..mooncake_store_embedding.loading import StoreLoadWorker
 
                 if getattr(self, "_memfd_prefetch", False):
-                    from ..mooncake_store_embedding.memfd_prefetch import (
+                    from ..mooncake_store_embedding.loading import (
                         MemfdWorkerLoader,
                     )
 
