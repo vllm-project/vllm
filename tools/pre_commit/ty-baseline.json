@@ -259,7 +259,45 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/anthropic/test_anthropic_messages_conversion.py": [
+    "tests/entrypoints/e2e/pooling/embed/test_online.py": [
+      {
+        "rule": "incompatible-method-override",
+        "startColumn": 12,
+        "endColumn": 52,
+        "lineCount": 1
+      }
+    ],
+    "tests/entrypoints/e2e/scale_out/token_in_token_out/test_serving_multimodal_tokens.py": [
+      {
+        "rule": "incompatible-method-override",
+        "startColumn": 12,
+        "endColumn": 36,
+        "lineCount": 1
+      }
+    ],
+    "tests/entrypoints/e2e/serve/tokenize/test_tokenization.py": [
+      {
+        "rule": "missing-argument",
+        "startColumn": 25,
+        "endColumn": 17,
+        "lineCount": 6
+      },
+      {
+        "rule": "missing-argument",
+        "startColumn": 25,
+        "endColumn": 17,
+        "lineCount": 7
+      }
+    ],
+    "tests/entrypoints/e2e/speech_to_text/correctness/test_transcription_api_correctness.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 52,
+        "lineCount": 1
+      }
+    ],
+    "tests/entrypoints/unit_tests/anthropic/test_anthropic_messages_conversion.py": [
       {
         "rule": "invalid-typed-dict-key",
         "startColumn": 21,
@@ -357,7 +395,7 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/cohere/test_serving_conversion.py": [
+    "tests/entrypoints/unit_tests/cohere/test_serving_conversion.py": [
       {
         "rule": "invalid-typed-dict-key",
         "startColumn": 50,
@@ -569,7 +607,7 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/generate/generative_scoring/test_generative_scoring.py": [
+    "tests/entrypoints/unit_tests/generate/generative_scoring/test_generative_scoring.py": [
       {
         "rule": "invalid-typed-dict-key",
         "startColumn": 36,
@@ -577,7 +615,7 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/launchers/test_run_batch.py": [
+    "tests/entrypoints/unit_tests/launchers/test_run_batch.py": [
       {
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
@@ -585,7 +623,7 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/llm/offline_mode/test_offline_mode.py": [
+    "tests/entrypoints/unit_tests/llm/offline_mode/test_offline_mode.py": [
       {
         "rule": "possibly-missing-submodule",
         "startColumn": 16,
@@ -611,7 +649,7 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/openai/responses/test_serving_responses.py": [
+    "tests/entrypoints/unit_tests/openai/responses/test_serving_responses.py": [
       {
         "rule": "missing-attribute",
         "startColumn": 4,
@@ -643,15 +681,7 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/pooling/embed/test_online.py": [
-      {
-        "rule": "incompatible-method-override",
-        "startColumn": 12,
-        "endColumn": 52,
-        "lineCount": 1
-      }
-    ],
-    "tests/entrypoints/pooling/scoring/test_io_processor_unit.py": [
+    "tests/entrypoints/unit_tests/pooling/scoring/test_io_processor_unit.py": [
       {
         "rule": "invalid-typed-dict-key",
         "startColumn": 29,
@@ -680,36 +710,6 @@
         "rule": "invalid-typed-dict-key",
         "startColumn": 29,
         "endColumn": 41,
-        "lineCount": 1
-      }
-    ],
-    "tests/entrypoints/scale_out/token_in_token_out/test_serving_multimodal_tokens.py": [
-      {
-        "rule": "incompatible-method-override",
-        "startColumn": 12,
-        "endColumn": 36,
-        "lineCount": 1
-      }
-    ],
-    "tests/entrypoints/serve/tokenize/test_tokenization.py": [
-      {
-        "rule": "missing-argument",
-        "startColumn": 25,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "missing-argument",
-        "startColumn": 25,
-        "endColumn": 17,
-        "lineCount": 7
-      }
-    ],
-    "tests/entrypoints/speech_to_text/correctness/test_transcription_api_correctness.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 52,
         "lineCount": 1
       }
     ],
@@ -915,13 +915,13 @@
       {
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
-        "endColumn": 87,
+        "endColumn": 79,
         "lineCount": 1
       },
       {
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
-        "endColumn": 86,
+        "endColumn": 78,
         "lineCount": 1
       }
     ],
@@ -5361,6 +5361,250 @@
         "lineCount": 1
       }
     ],
+    "vllm/model_executor/kernels/linear/fp8/aiter.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/cpu.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 11,
+        "endColumn": 17,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 17,
+        "endColumn": 24,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 13,
+        "endColumn": 19,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 15,
+        "endColumn": 23,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 21,
+        "endColumn": 28,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 17,
+        "endColumn": 25,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 21,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 29,
+        "endColumn": 37,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 11,
+        "endColumn": 18,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 15,
+        "endColumn": 22,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 21,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 34,
+        "endColumn": 41,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 31,
+        "endColumn": 38,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/cutlass.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/flashinfer.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "incompatible-mutable-override",
+        "startColumn": 4,
+        "endColumn": 13,
+        "lineCount": 1
+      },
+      {
+        "rule": "incompatible-mutable-override",
+        "startColumn": 4,
+        "endColumn": 17,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/marlin.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/pytorch.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/rocm.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/triton.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/xpu.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/int8/aiter.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 79,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/int8/cpu.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 79,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 31,
+        "endColumn": 48,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 31,
+        "endColumn": 48,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/int8/cutlass.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 79,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/int8/triton.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 79,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/int8/zentorch.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 79,
+        "lineCount": 1
+      }
+    ],
     "vllm/model_executor/kernels/linear/mixed_precision/conch.py": [
       {
         "rule": "lost-keyword-for-regular-parameter",
@@ -5386,14 +5630,6 @@
       }
     ],
     "vllm/model_executor/kernels/linear/mixed_precision/dynamic_4bit.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 77,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/mixed_precision/exllama.py": [
       {
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
@@ -5544,242 +5780,6 @@
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
         "endColumn": 80,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/aiter.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/cpu.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 31,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 31,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 11,
-        "endColumn": 17,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 17,
-        "endColumn": 24,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 13,
-        "endColumn": 19,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 15,
-        "endColumn": 23,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 21,
-        "endColumn": 28,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 17,
-        "endColumn": 25,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 21,
-        "endColumn": 33,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 29,
-        "endColumn": 37,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 11,
-        "endColumn": 18,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 15,
-        "endColumn": 22,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 21,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 34,
-        "endColumn": 41,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 31,
-        "endColumn": 38,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/cutlass.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 31,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/flashinfer.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 13,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 17,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/marlin.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/pytorch.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/rocm.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/triton.py": [
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 31,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/xpu.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/zentorch.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 87,
         "lineCount": 1
       }
     ],
@@ -6218,8 +6218,8 @@
       },
       {
         "rule": "missing-attribute",
-        "startColumn": 19,
-        "endColumn": 52,
+        "startColumn": 21,
+        "endColumn": 54,
         "lineCount": 1
       },
       {
@@ -6817,6 +6817,14 @@
       {
         "rule": "missing-attribute",
         "startColumn": 16,
+        "endColumn": 61,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/layers/quantization/utils/w8a8_utils.py": [
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 44,
         "endColumn": 61,
         "lineCount": 1
       }
@@ -7774,104 +7782,6 @@
         "rule": "invalid-argument-type",
         "startColumn": 47,
         "endColumn": 59,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/models/nemotron_h_mtp.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 72,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 72,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 72,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 72,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 72,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 72,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 72,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 72,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 66,
-        "endColumn": 81,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 66,
-        "endColumn": 81,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 66,
-        "endColumn": 81,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 66,
-        "endColumn": 81,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 66,
-        "endColumn": 81,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 66,
-        "endColumn": 81,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 66,
-        "endColumn": 81,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 66,
-        "endColumn": 81,
         "lineCount": 1
       }
     ],
@@ -11606,6 +11516,104 @@
         "rule": "missing-attribute",
         "startColumn": 15,
         "endColumn": 42,
+        "lineCount": 1
+      }
+    ],
+    "vllm/models/nemotron_h/common/mtp.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 72,
+        "endColumn": 87,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 72,
+        "endColumn": 87,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 72,
+        "endColumn": 87,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 72,
+        "endColumn": 87,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 72,
+        "endColumn": 87,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 72,
+        "endColumn": 87,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 72,
+        "endColumn": 87,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 72,
+        "endColumn": 87,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 66,
+        "endColumn": 81,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 66,
+        "endColumn": 81,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 66,
+        "endColumn": 81,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 66,
+        "endColumn": 81,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 66,
+        "endColumn": 81,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 66,
+        "endColumn": 81,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 66,
+        "endColumn": 81,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 66,
+        "endColumn": 81,
         "lineCount": 1
       }
     ],

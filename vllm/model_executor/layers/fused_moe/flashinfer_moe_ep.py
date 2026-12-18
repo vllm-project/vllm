@@ -146,10 +146,6 @@ _BACKEND_SPECS = {
 assert frozenset(_BACKEND_SPECS) == FLASHINFER_MOE_EP_BACKENDS
 
 
-def is_flashinfer_moe_ep_backend(moe_backend: str) -> bool:
-    return moe_backend in _BACKEND_SPECS
-
-
 def flashinfer_moe_ep_backend_spec(
     moe_backend: str,
 ) -> FlashInferMoeEpBackendSpec:
@@ -194,8 +190,6 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("skip_final_all_reduce")
     if moe.in_dtype != torch.bfloat16:
         unsupported.append(f"activation dtype {moe.in_dtype}")
-    if moe.has_bias:
-        unsupported.append("expert bias")
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         unsupported.append("custom SwiGLU alpha or beta")
     if (
