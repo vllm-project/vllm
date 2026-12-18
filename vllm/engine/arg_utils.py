@@ -447,12 +447,12 @@ def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
     return kwargs
 
 
-def _parse_linear_backend(value: str) -> str | dict[str, str]:
+def _parse_linear_backend(value: str) -> LinearBackend | dict[str, LinearBackend]:
     """`--linear-backend`: a backend name, or a JSON dict of layer-name patterns
     to backends with an optional `"*"` default. Only the backend names are
     normalized (lowercase, `-` to `_`), never the patterns."""
 
-    def backend(name: object) -> str:
+    def backend(name: object) -> LinearBackend:
         if not isinstance(name, str):
             raise argparse.ArgumentTypeError(
                 f"linear backend must be a string, got {name!r}"
@@ -463,7 +463,7 @@ def _parse_linear_backend(value: str) -> str | dict[str, str]:
                 f"invalid linear backend {name!r}, choose from "
                 f"{', '.join(get_args(LinearBackend))}"
             )
-        return name
+        return cast(LinearBackend, name)
 
     if not value.lstrip().startswith("{"):
         return backend(value)
@@ -479,7 +479,7 @@ def _parse_linear_backend(value: str) -> str | dict[str, str]:
 
 
 def _split_linear_backend(
-    value: str | dict[str, str],
+    value: LinearBackend | dict[str, LinearBackend],
 ) -> tuple[LinearBackend | None, dict[str, LinearBackend] | None]:
     """Split a `--linear-backend` value into `kernel_config.linear_backend` and
     `kernel_config.linear_backend_targets`, both validated. A dict without a
@@ -489,7 +489,7 @@ def _split_linear_backend(
     targets = dict(value)
     has_default = "*" in targets
     # A `"*": None` entry is validated (and rejected) like any other value.
-    default = targets.pop("*") if has_default else "auto"
+    default: LinearBackend = targets.pop("*") if has_default else "auto"
     config = KernelConfig(
         linear_backend=default, linear_backend_targets=targets or None
     )
@@ -500,7 +500,7 @@ def _split_linear_backend(
 
 
 def _apply_linear_backend(
-    kernel_config: KernelConfig, value: str | dict[str, str]
+    kernel_config: KernelConfig, value: LinearBackend | dict[str, LinearBackend]
 ) -> None:
     """Apply `EngineArgs.linear_backend` to `kernel_config`. A single value
     overrides it unless it is the default `auto`. A dict's `"*"` entry always
