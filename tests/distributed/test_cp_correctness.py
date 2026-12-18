@@ -82,19 +82,123 @@ def _lite_runner(vllm_runner, mode: CUDAGraphMode, **parallel):
     )
 
 
+def _natural_pcp_prompts() -> tuple[
+    TokensPrompt, list[TokensPrompt], TokensPrompt, TokensPrompt
+]:
+    """Build exact-length natural-text prompts so BF16 logits stay peaked."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained("deepseek-ai/DeepSeek-V2-Lite-Chat")
+
+    def encode(text: str) -> list[int]:
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    places = [
+        "Willow Park",
+        "River Street",
+        "Holly Hill",
+        "Cedar Lane",
+        "Oak Meadow",
+        "Spring Garden",
+        "North Point",
+        "Mill Road",
+    ]
+    times = [
+        "Monday morning",
+        "Tuesday evening",
+        "Wednesday afternoon",
+        "Thursday morning",
+        "Friday afternoon",
+        "Saturday evening",
+    ]
+
+    def readings(subject: str, start: int) -> str:
+        parts = []
+        for i in range(48):
+            location = places[(start + i) % len(places)]
+            when = times[(i // len(places) + i) % len(times)]
+            parts.append(
+                f"On {when}, our team visited {location} to study {subject}. "
+                f"We took notes at {i + 2} locations and compared the results "
+                "with the observations made during our previous visit. "
+            )
+        return "".join(parts)
+
+    def passage(
+        intro: str, subject: str, start: int, num_tokens: int, ending: str
+    ) -> list[int]:
+        text = intro + " " + readings(subject, start)
+        tail = encode(ending)
+        ids = encode(text)[: num_tokens - len(tail)] + tail
+        assert len(ids) == num_tokens
+        return ids
+
+    single = TokensPrompt(
+        prompt_token_ids=passage(
+            "The city library is studying how children choose books.",
+            "the use of the reading room",
+            1,
+            257,
+            "…\n\nThe purpose of this report is to explain how children choose",
+        )
+    )
+    batch = [
+        TokensPrompt(
+            prompt_token_ids=passage(
+                "A lighthouse stands at the entrance to the harbor. Every night "
+                "the keeper lights the lamp to guide ships safely home.",
+                "the visibility of the lighthouse",
+                2,
+                63,
+                "…\n\nThe lamp helps ships find their way back to the",
+            )
+        ),
+        TokensPrompt(
+            prompt_token_ids=passage(
+                "A community garden is a place where neighbors grow vegetables "
+                "together.",
+                "the growth of tomatoes",
+                3,
+                257,
+                "…\n\nIn the community garden, neighbors work together to grow",
+            )
+        ),
+        TokensPrompt(
+            prompt_token_ids=passage(
+                "Each spring the bird club records the return of migrating birds.",
+                "the arrival of swallows",
+                4,
+                769,
+                "…\n\nEach spring the bird club records the return of migrating",
+            )
+        ),
+    ]
+    prefix = passage(
+        "The water department publishes a monthly report on drinking water quality.",
+        "the quality of drinking water",
+        5,
+        512,
+        "…\n\nThe following section describes the results of the survey.",
+    )
+    cold_suffix = encode(
+        " We began by collecting samples of drinking water from the public "
+        "wells and fountains in the town center before sunrise."
+    )[:17]
+    hot_suffix = encode(
+        " Our next step was to send the samples to the laboratory for analysis. "
+        "The scientists measured the temperature and acidity of each sample and "
+        "then compared the results with those from the previous month."
+    )[:33]
+    assert len(cold_suffix) == 17 and len(hot_suffix) == 33
+    cold = TokensPrompt(prompt_token_ids=prefix + cold_suffix)
+    hot = TokensPrompt(prompt_token_ids=prefix + hot_suffix)
+    return single, batch, cold, hot
+
+
 @_SM90
 @multi_gpu_test(num_gpus=2)
 def test_lite_pcp_owner_and_cache(vllm_runner):
-    rng = np.random.default_rng(0)
-    single = _random_prompt(rng, 257)
-    batch = [_random_prompt(rng, n) for n in (63, 257, 769)]
-    prefix = _random_prompt(rng, 512)["prompt_token_ids"]
-    cold, hot = [
-        TokensPrompt(
-            prompt_token_ids=prefix + _random_prompt(rng, n)["prompt_token_ids"]
-        )
-        for n in (17, 33)
-    ]
+    single, batch, cold, hot = _natural_pcp_prompts()
     outputs = []
     for pcp in (1, 2):
         with _lite_runner(
