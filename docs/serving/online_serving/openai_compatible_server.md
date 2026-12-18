@@ -270,6 +270,31 @@ To get prompt token IDs before generation, use
 a self-contained Responses request without inference and returns the prompt
 token IDs, so a separate `/tokenize` call is not needed.
 
+#### Stateless and stored responses
+
+vLLM does not store responses by default. For stateless multi-turn requests,
+include the relevant prior input and output items in `input` on each turn
+instead of using `previous_response_id`.
+
+The [Rust frontend](#frontend-selection) has no response store. A foreground
+request with `store: true` still runs, but its response is not retained.
+`background: true` returns HTTP 400. Requests that use `previous_response_id`,
+retrieve a response, or cancel a response return HTTP 404.
+
+To continue from `previous_response_id`, retrieve a response, or run a response
+in the background, enable the store on the Python frontend at startup:
+
+```bash
+VLLM_USE_RUST_FRONTEND=0 VLLM_ENABLE_RESPONSES_API_STORE=1 \
+    vllm serve Qwen/Qwen2.5-1.5B-Instruct --host 127.0.0.1 --api-server-count 1
+```
+
+Keep `store: true` (the request default) for any response you want to retrieve
+or continue from. Background requests require `store: true` and can be canceled
+while they are queued or running. Use a single API server process: its in-memory
+store is not shared across processes and does not survive a restart. Stored
+responses are not automatically evicted, so memory use can grow.
+
 #### Sampling parameters
 
 In addition to the OpenAI request fields, the Responses API forwards vLLM
