@@ -7,22 +7,23 @@ ColBERT-style late interaction scoring (MaxSim). It produces per-token
 embeddings for both text and image inputs.
 """
 
+from dataclasses import dataclass
 from io import BytesIO
 
 import pybase64 as base64
 import pytest
 import torch
 from PIL import Image
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoModel
 
-from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.entrypoints.pooling.scoring.types import ScoreMultiModalParam
+from vllm.outputs import ScoringRequestOutput
 from vllm.renderers.chat_utils import (
     ChatCompletionContentPartImageParam,
     ChatCompletionContentPartTextParam,
 )
 
-from ....conftest import VllmRunner
+from ....conftest import HfRunner, VllmRunner
 
 MODELS = [
     "TomoroAI/tomoro-colqwen3-embed-4b",
@@ -55,21 +56,10 @@ ATOL = 1e-5
 GPU_MEMORY_UTILIZATION = 0.8
 
 
-def _hf_reference_embeddings(model: str) -> torch.Tensor:
-    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
-    inputs = tokenizer(TEXT_QUERIES[0], return_tensors="pt")
-    hf_model = (
-        AutoModel.from_pretrained(
-            model,
-            dtype=torch.float32,
-            trust_remote_code=True,
-        )
-        .to(torch.device("cuda"))
-        .eval()
-    )
-    inputs = {k: v.to(hf_model.device) for k, v in inputs.items()}
+def _hf_reference_embeddings(runner: HfRunner) -> torch.Tensor:
+    inputs = runner.tokenizer(TEXT_QUERIES[0], return_tensors="pt").to(runner.device)
     with torch.inference_mode():
-        output = hf_model(**inputs)
+        output = runner.model(**inputs)
     if hasattr(output, "embeddings"):
         embedding = output.embeddings[0]
     elif torch.is_tensor(output):
@@ -79,11 +69,19 @@ def _hf_reference_embeddings(model: str) -> torch.Tensor:
     return embedding.float().cpu()
 
 
-@pytest.fixture(scope="module", params=MODELS)
-def colqwen3_model(request, vllm_runner):
-    model = request.param
-    expected = _hf_reference_embeddings(model)
-    cleanup_dist_env_and_memory()
+@dataclass
+class ColQwen3Results:
+    query: torch.Tensor
+    document: torch.Tensor
+    scores: list[float]
+    relevance: list[float]
+    image_docs: list[ScoringRequestOutput]
+    mixed_docs: list[ScoringRequestOutput]
+    image_query: list[ScoringRequestOutput]
+
+
+@pytest.fixture(scope="class")
+def results(model, vllm_runner) -> ColQwen3Results:
     with vllm_runner(
         model,
         runner="pooling",
@@ -94,7 +92,17 @@ def colqwen3_model(request, vllm_runner):
         mm_encoder_attn_backend="TORCH_SDPA",
         attention_config={"backend": "FLEX_ATTENTION"},
     ) as vllm_model:
-        yield model, vllm_model, expected
+        (query,) = vllm_model.token_embed([TEXT_QUERIES[0]])
+        (document,) = vllm_model.token_embed([TEXT_DOCUMENTS[0]])
+        return ColQwen3Results(
+            query=torch.as_tensor(query).cpu(),
+            document=torch.as_tensor(document).cpu(),
+            scores=vllm_model.score(TEXT_QUERIES[0], TEXT_DOCUMENTS[0]),
+            relevance=_score_relevance(vllm_model),
+            image_docs=_score_text_query_image_docs(vllm_model),
+            mixed_docs=_score_mixed_docs(vllm_model),
+            image_query=_score_image_query_text_docs(vllm_model),
+        )
 
 
 def _make_base64_image(
@@ -134,14 +142,10 @@ def _make_text_mm_param(text: str) -> ScoreMultiModalParam:
 
 
 def _run_token_embed_test(
-    vllm_model: VllmRunner,
+    emb: torch.Tensor,
     model: str,
 ) -> None:
     """Verify per-token embedding shape and L2 normalization."""
-    outputs = vllm_model.token_embed([TEXT_QUERIES[0]])
-
-    assert len(outputs) == 1
-    emb = torch.tensor(outputs[0])
     # Token embeddings should be 2D: [num_tokens, embed_dim]
     assert emb.dim() == 2
     assert emb.shape[1] == EMBED_DIMS[model]
@@ -158,29 +162,26 @@ def _run_token_embed_test(
 
 
 def _run_late_interaction_test(
-    vllm_model: VllmRunner,
+    results: ColQwen3Results,
 ) -> None:
     """Verify MaxSim scoring matches manual computation."""
     from vllm.entrypoints.pooling.scoring.utils import compute_maxsim_score
 
-    q_outputs = vllm_model.token_embed([TEXT_QUERIES[0]])
-    d_outputs = vllm_model.token_embed([TEXT_DOCUMENTS[0]])
-
-    q_emb = torch.tensor(q_outputs[0])
-    d_emb = torch.tensor(d_outputs[0])
+    q_emb = results.query
+    d_emb = results.document
 
     manual_score = compute_maxsim_score(q_emb, d_emb).item()
 
-    vllm_scores = vllm_model.score(TEXT_QUERIES[0], TEXT_DOCUMENTS[0])
+    vllm_scores = results.scores
 
     assert len(vllm_scores) == 1
     assert vllm_scores[0] == pytest.approx(manual_score, rel=0.01)
 
 
-def _run_relevance_test(
+def _score_relevance(
     vllm_model: VllmRunner,
-) -> None:
-    """Verify that relevant documents score higher than irrelevant ones."""
+) -> list[float]:
+    """Score relevant and irrelevant documents for the same query."""
     query = "What is machine learning?"
     documents = [
         "Machine learning is a subset of artificial intelligence.",
@@ -188,50 +189,15 @@ def _run_relevance_test(
         "Deep learning uses neural networks for complex tasks.",
     ]
 
-    scores = vllm_model.score(query, documents)
-
-    assert len(scores) == 3
-    assert scores[0] > scores[1], "ML doc should score higher than weather doc"
-    assert scores[2] > scores[1], "DL doc should score higher than weather doc"
-
-
-def test_colqwen3_token_embed(colqwen3_model) -> None:
-    model, vllm_model, _ = colqwen3_model
-    _run_token_embed_test(vllm_model, model)
-
-
-def test_colqwen3_matches_hf_runtime(colqwen3_model) -> None:
-    model, vllm_model, expected = colqwen3_model
-    outputs = vllm_model.token_embed([TEXT_QUERIES[0]])
-    embedding = torch.tensor(outputs[0])
-    assert embedding.shape == expected.shape
-    try:
-        torch.testing.assert_close(embedding, expected, atol=ATOL, rtol=0)
-    except AssertionError:
-        if model == NEMOTRON_MODEL:
-            pytest.xfail(
-                "Nemotron Colembed needs bidirectional attention and a skipped "
-                "final norm; tracked in #73801."
-            )
-        raise
-
-
-def test_colqwen3_late_interaction_scoring(colqwen3_model) -> None:
-    _, vllm_model, _ = colqwen3_model
-    _run_late_interaction_test(vllm_model)
-
-
-def test_colqwen3_relevance_ordering(colqwen3_model) -> None:
-    _, vllm_model, _ = colqwen3_model
-    _run_relevance_test(vllm_model)
+    return vllm_model.score(query, documents)
 
 
 # ── Multimodal scoring tests ────────────────────────────────
 
 
-def _run_multimodal_text_query_image_docs_test(
+def _score_text_query_image_docs(
     vllm_model: VllmRunner,
-) -> None:
+) -> list[ScoringRequestOutput]:
     """Score a text query against image documents via the multimodal path.
 
     Verifies that score_data_to_prompts correctly handles image content
@@ -246,16 +212,12 @@ def _run_multimodal_text_query_image_docs_test(
         _make_image_mm_param(blue_image),
     ]
 
-    scores = vllm_model.llm.score(query, image_docs)
-
-    assert len(scores) == 2
-    for s in scores:
-        assert isinstance(s.outputs.score, float)
+    return vllm_model.llm.score(query, image_docs)
 
 
-def _run_multimodal_mixed_docs_test(
+def _score_mixed_docs(
     vllm_model: VllmRunner,
-) -> None:
+) -> list[ScoringRequestOutput]:
     """Score a text query against a mix of text and image documents.
 
     Ensures the late-interaction path handles heterogeneous document
@@ -270,18 +232,12 @@ def _run_multimodal_mixed_docs_test(
         _make_image_mm_param(red_image),
     ]
 
-    scores = vllm_model.llm.score(query, documents)
-
-    assert len(scores) == 2
-    for s in scores:
-        assert isinstance(s.outputs.score, float)
-    # Text document about France should score higher than a random image
-    assert scores[0].outputs.score > scores[1].outputs.score
+    return vllm_model.llm.score(query, documents)
 
 
-def _run_multimodal_image_query_text_docs_test(
+def _score_image_query_text_docs(
     vllm_model: VllmRunner,
-) -> None:
+) -> list[ScoringRequestOutput]:
     """Score an image query against text documents.
 
     Verifies the reverse direction: multimodal query with text-only
@@ -295,23 +251,57 @@ def _run_multimodal_image_query_text_docs_test(
         "The weather forecast shows rain tomorrow.",
     ]
 
-    scores = vllm_model.llm.score(image_query, documents)
-
-    assert len(scores) == 2
-    for s in scores:
-        assert isinstance(s.outputs.score, float)
+    return vllm_model.llm.score(image_query, documents)
 
 
-def test_colqwen3_multimodal_text_query_image_docs(colqwen3_model) -> None:
-    _, vllm_model, _ = colqwen3_model
-    _run_multimodal_text_query_image_docs_test(vllm_model)
+@pytest.mark.parametrize("model", MODELS, scope="class")
+class TestColQwen3:
+    def test_colqwen3_token_embed(self, model, results) -> None:
+        _run_token_embed_test(results.query, model)
 
+    def test_colqwen3_matches_hf_runtime(self, model, results, hf_runner) -> None:
+        with hf_runner(
+            model, dtype=DTYPE, auto_cls=AutoModel, trust_remote_code=True
+        ) as runner:
+            expected = _hf_reference_embeddings(runner)
 
-def test_colqwen3_multimodal_mixed_docs(colqwen3_model) -> None:
-    _, vllm_model, _ = colqwen3_model
-    _run_multimodal_mixed_docs_test(vllm_model)
+        embedding = results.query
+        assert embedding.shape == expected.shape
+        try:
+            torch.testing.assert_close(embedding, expected, atol=ATOL, rtol=0)
+        except AssertionError:
+            if model == NEMOTRON_MODEL:
+                pytest.xfail(
+                    "Nemotron Colembed needs bidirectional attention and a skipped "
+                    "final norm; tracked in #73801."
+                )
+            raise
 
+    def test_colqwen3_late_interaction_scoring(self, results) -> None:
+        _run_late_interaction_test(results)
 
-def test_colqwen3_multimodal_image_query_text_docs(colqwen3_model) -> None:
-    _, vllm_model, _ = colqwen3_model
-    _run_multimodal_image_query_text_docs_test(vllm_model)
+    def test_colqwen3_relevance_ordering(self, results) -> None:
+        scores = results.relevance
+        assert len(scores) == 3
+        assert scores[0] > scores[1], "ML doc should score higher than weather doc"
+        assert scores[2] > scores[1], "DL doc should score higher than weather doc"
+
+    def test_colqwen3_multimodal_text_query_image_docs(self, results) -> None:
+        scores = results.image_docs
+        assert len(scores) == 2
+        for s in scores:
+            assert isinstance(s.outputs.score, float)
+
+    def test_colqwen3_multimodal_mixed_docs(self, results) -> None:
+        scores = results.mixed_docs
+        assert len(scores) == 2
+        for s in scores:
+            assert isinstance(s.outputs.score, float)
+        # Text document about France should score higher than a random image
+        assert scores[0].outputs.score > scores[1].outputs.score
+
+    def test_colqwen3_multimodal_image_query_text_docs(self, results) -> None:
+        scores = results.image_query
+        assert len(scores) == 2
+        for s in scores:
+            assert isinstance(s.outputs.score, float)
