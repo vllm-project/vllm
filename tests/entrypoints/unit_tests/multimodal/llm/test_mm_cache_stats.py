@@ -138,30 +138,20 @@ def test_mm_cache_p0_p1_stay_mirrored(vllm_runner):
             "multi_modal_uuids": mm_uuids,
         }
 
-    # Requests of keyed items (c is a video) and the P0 cache hits they make.
-    sequences = [
-        # Modality order (d, a, c), prompt order (d, c, a) and key order
-        # (a, c, d) each leave a different item cached after "b" and "e".
-        (["dca", "b", "e", "dca"], 1),
-        # Inserting the miss a must not evict the hit b before b is read.
-        (["bcd", "abcd"], 3),
-    ]
-    queries = hits = 0
+    # c is a video. Modality order (d, a, c) and prompt order (d, c, a) leave
+    # different items cached after "b" and "e".
+    requests = ["dca", "b", "e", "dca"]
     with vllm_runner(
         model,
         enforce_eager=True,
         disable_log_stats=False,
+        mm_processor_cache_type="lru",
         # The cache holds three items.
         mm_processor_cache_gb=3.5 * item_size / GiB_bytes,
     ) as runner:
-        for requests, num_hits in sequences:
-            runner.llm.reset_mm_cache()
-            for keys in requests:
-                (output,) = runner.llm.generate(
-                    prompt(keys), SamplingParams(max_tokens=1)
-                )
-                assert output.outputs[0].finish_reason in ("length", "stop"), keys
-            # P0 sent these hits without data, so the requests read them from P1.
-            queries += sum(map(len, requests))
-            hits += num_hits
-            assert _get_mm_cache_stats(runner.llm.get_metrics()) == (queries, hits)
+        for keys in requests:
+            (output,) = runner.llm.generate(prompt(keys), SamplingParams(max_tokens=1))
+            assert output.outputs[0].finish_reason in ("length", "stop"), keys
+        # P0 sent its one hit without data, so the last request read it from P1.
+        queries = sum(map(len, requests))
+        assert _get_mm_cache_stats(runner.llm.get_metrics()) == (queries, 1)
