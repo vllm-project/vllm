@@ -57,7 +57,6 @@ from vllm.v1.core.snapshot_prefix_cache import (
     SnapshotCache,
     SnapshotKVCacheCoordinator,
     SnapshotNode,
-    _holders,
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -958,6 +957,32 @@ def test_snapshot_hit_skips_earlier_hashes(unit: int):
     assert set(reads) == {len(hashes) - 1}
 
 
+@pytest.mark.parametrize(("layout", "unit"), [("mamba", 16), ("swa", 16), ("mamba", 8)])
+def test_exact_snapshot_hit_uses_held_blocks(layout: str, unit: int, monkeypatch):
+    """An indexed prefix already has its KV and state, including a partial tail."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=128, prefix_match_unit=unit)
+    end = 64 + unit
+    prompt = list(range(end + 1))
+    _run(scheduler, _request(prompt, hash_block_size=unit))
+    request = _request(prompt, hash_block_size=unit)
+    cache = _cache(scheduler)
+    node = cache.nodes[request.block_hashes[-1]]
+    assert node.state is not None
+
+    def unexpected_lookup(*args):
+        pytest.fail("A snapshot hit looked up a physical copy by hash")
+
+    monkeypatch.setattr(
+        cache.pool.cached_block_hash_to_block, "get_one_block", unexpected_lookup
+    )
+    blocks, hit, extra = cache.match(request.block_hashes, end)
+    assert (hit, extra) == (end, 0)
+    assert blocks[0][-1] is node.blocks[0][-1]
+    assert [b.block_id for b in blocks[1] if not b.is_null] == [
+        b.block_id for b in node.state
+    ]
+
+
 def _sessions(
     rng: random.Random,
     num: int,
@@ -1080,7 +1105,7 @@ def test_tail_block_shared_with_a_deeper_snapshot():
     assert (n32.position, n64.position, n64.parent) == (32, 64, n32)
     (block,) = n32.blocks[3]
     assert n64.blocks[3] == [block]
-    assert cache.owner[block.block_id] == [(n32, 3), (n64, 3)]
+    assert block.cache_ref_cnt == 2
     assert block.block_hash_num_tokens == 64
     assert make_block_hash_with_group_id(n32.key, 3) in cache._keys(block)
     assert _eviction_order(scheduler, {n32: "32", n64: "64"}) == ["32", "64"]
@@ -1238,10 +1263,7 @@ def test_pinned_tip_states_go_last():
     (tip,) = [n for n in cache.nodes.values() if n.pins]
     assert tip.position == 32 and tip.state is not None
     # The hit's states are retired: idle, still cached, held by the tip.
-    assert all(
-        b.ref_cnt == 0 and len(_holders(cache.owner[b.block_id])) == 1
-        for b in tip.state
-    )
+    assert all(b.ref_cnt == 0 and b.cache_ref_cnt == 1 for b in tip.state)
     (other,) = cache.lru
 
     held = _pop_uncached(scheduler)
@@ -1296,15 +1318,10 @@ def test_shared_window_blocks_are_reclaimed():
     n96, n112, n128 = sorted(cache.nodes.values(), key=lambda n: n.position)
     assert list(cache.lru) == [n96, n112, n128]
     readers = [b for n in cache.lru for b in n.blocks[0]]
-    readers += [
-        b
-        for n in cache.lru
-        for b in n.state or ()
-        if len(_holders(cache.owner[b.block_id])) == 1
-    ]
+    readers += [b for n in cache.lru for b in n.state or () if b.cache_ref_cnt == 1]
     pool.touch(readers)
     shared = {b.block_id for n in cache.lru for b in n.state or () if not b.ref_cnt}
-    assert shared and all(len(_holders(cache.owner[i])) > 1 for i in shared)
+    assert shared and all(pool.blocks[i].cache_ref_cnt > 1 for i in shared)
 
     held = _pop_uncached(scheduler)
     held += pool.get_new_blocks(1)
@@ -1526,11 +1543,8 @@ def test_duplicate_copy_uncached_while_another_is_cached_is_not_removed(mode: st
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_hit_on_a_running_request_s_copy(mode: str):
-    """R1 and R2 prefill the same 32 tokens in one batch; R2 finishes first
-    and its snapshot at 32 owns R2's copy, but the hit of a later R3 takes
-    R1's copy, as block mode does. R3's release must not uncache it, or
-    R1 (still running) could not commit its prompt: a follow-up of R1 hits
-    its whole prompt in both modes."""
+    """R1 and R2 compute duplicate KV. R3 can use either valid copy without
+    invalidating R1's future snapshots when it releases its hit."""
     scheduler = _scheduler(
         [_fa_group(), _mamba_group()],
         num_blocks=64,
@@ -1552,10 +1566,8 @@ def test_hit_on_a_running_request_s_copy(mode: str):
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_abort_keeps_blocks_another_request_s_hit_holds(mode: str):
-    """R is mid-prefill with P's blocks hashed and no state; Q computes its own
-    copies of P and saves a snapshot at 64; R2 hits it and takes R's copies,
-    as block mode does. Aborting R leaves them cached while R2 holds them,
-    as in block mode."""
+    """R and Q cache the same KV. Aborting R preserves the physical blocks
+    R2 borrowed, including when its snapshot points at Q's copy."""
     scheduler = _scheduler(
         [_fa_group(), _mamba_group()],
         num_blocks=128,
@@ -1576,7 +1588,16 @@ def test_abort_keeps_blocks_another_request_s_hit_holds(mode: str):
     _step(scheduler)
     coordinator = scheduler.kv_cache_manager.coordinator
     hit = coordinator.get_blocks(r2.request_id)[0][:4]
-    assert hit == coordinator.get_blocks(r.request_id)[0][:4]
+    if mode == "snapshot":
+        node = _cache(scheduler).nodes[r2.block_hashes[3]]
+        expected = [b for n in node.chain() for b in n.blocks[0]]
+        assert all(b is saved for b, saved in zip(hit, expected, strict=True))
+        assert any(
+            b is not other
+            for b, other in zip(hit, coordinator.get_blocks(r.request_id)[0])
+        )
+    else:
+        assert hit == coordinator.get_blocks(r.request_id)[0][:4]
     scheduler.finish_requests(r.request_id, RequestStatus.FINISHED_ABORTED)
     assert all(b.block_hash is not None for b in hit)
     _drain(scheduler)
@@ -1633,9 +1654,9 @@ def test_repair_skips_a_snapshot_its_eviction_already_removed():
     scheduler.add_request(b)
     _step(scheduler)
     copy = scheduler.kv_cache_manager.coordinator.get_blocks(b.request_id)[0][7]
-    assert copy.block_hash == block.block_hash and copy.block_id not in cache.owner
+    assert copy.block_hash == block.block_hash and not copy.cache_ref_cnt
     scheduler.kv_cache_manager.evict_blocks({block.block_id})
-    assert not nodes[128].alive and copy.block_id not in cache.owner
+    assert not nodes[128].alive and not copy.cache_ref_cnt
     _drain(scheduler)
 
 
@@ -1759,7 +1780,7 @@ def test_copy_on_write_keeps_the_request_s_state():
     _step(scheduler)
     (copy,) = node.state or ()
     assert copy is not state and copy not in table[1]
-    assert state.block_hash is None and not state.cache_held
+    assert state.block_hash is None and not state.cache_ref_cnt
     assert [n.position for n in cache.nodes.values()].count(40) == 1
     _drain(scheduler)
     assert node.state == [copy]
@@ -1796,13 +1817,9 @@ def test_in_step_preemption_drops_the_request_s_new_states():
 
 
 @pytest.mark.parametrize(("layout", "dcp", "pmu"), CASES)
-def test_free_count_is_block_mode_s(layout: str, dcp: int, pmu: int | None):
-    """The cache never changes the free count: not when evicting, not on
-    an external eviction, and not at release (same counts as block mode on a
-    trace without pressure, aborts or duplicate copies). When two copies of
-    a block are cached (after an abort, or when requests recompute a block a
-    coarse hit misses), a hit can take another copy than block mode's, so the
-    counts can differ by those blocks."""
+def test_free_count_tracks_physical_usage(layout: str, dcp: int, pmu: int | None):
+    """Every idle block is allocatable. Identical prefixes can occupy different
+    numbers of active copies, but their distinct KV footprint must agree."""
     groups = LAYOUTS[layout]()
     schedulers = {
         mode: _scheduler(
@@ -1824,7 +1841,15 @@ def test_free_count_is_block_mode_s(layout: str, dcp: int, pmu: int | None):
         counts = {}
         for mode, scheduler in schedulers.items():
             _step(scheduler)
-            counts[mode] = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+            pool = scheduler.kv_cache_manager.block_pool
+            free = pool.get_num_free_blocks()
+            assert free == sum(not b.is_null and not b.ref_cnt for b in pool.blocks)
+            keys = [
+                b.block_hash
+                for b in pool.blocks
+                if b.ref_cnt and b.block_hash is not None
+            ]
+            counts[mode] = free + len(keys) - len(set(keys))
         assert counts["block"] == counts["snapshot"]
 
     scheduler = schedulers["snapshot"]
@@ -1834,8 +1859,10 @@ def test_free_count_is_block_mode_s(layout: str, dcp: int, pmu: int | None):
     pool.release_cache_held(cache.evict(1))
     check_cache(cache)
     assert pool.get_num_free_blocks() == num_free
-    for block_id in list(cache.owner)[:1]:
-        scheduler.kv_cache_manager.evict_blocks({block_id})
+    for block in pool.blocks:
+        if block.cache_ref_cnt:
+            scheduler.kv_cache_manager.evict_blocks({block.block_id})
+            break
     check_cache(cache, quiescent=True)
     assert pool.get_num_free_blocks() == num_free
 
@@ -1941,7 +1968,8 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
     check_cache(cache)
     _drain(scheduler)
     assert scheduler.reset_prefix_cache()
-    assert not cache.nodes and not cache.owner and not cache.lru
+    assert not cache.nodes and not cache.lru
+    assert not any(b.cache_ref_cnt for b in cache.pool.blocks)
     assert not _hashed(scheduler)
     _run(scheduler, _request(prompt))
     assert _hit(scheduler, prompt) == 48
@@ -2420,8 +2448,9 @@ def _pressure_trace(layout: str, dcp: int, pmu: int | None) -> Iterator[Schedule
         if scheduler.running and rng.random() < 0.08:
             abort = rng.choice(scheduler.running)
         _step(scheduler, abort=abort)
-        if cache.owner and rng.random() < 0.1:
-            block_id = rng.choice(sorted(cache.owner))
+        held = [b.block_id for b in cache.pool.blocks if b.cache_ref_cnt]
+        if held and rng.random() < 0.1:
+            block_id = rng.choice(held)
             scheduler.kv_cache_manager.evict_blocks({block_id})
         yield scheduler
 
@@ -2518,7 +2547,7 @@ def test_rejected_commit_adds_no_key():
     cache = _cache(scheduler)
     _run(scheduler, _request(list(range(40)), hash_block_size=8))
     (held,) = [b for b in cache.nodes[next(iter(cache.nodes))].blocks[0]][:1]
-    assert held.cache_held and held.block_hash_num_tokens == BS
+    assert held.cache_ref_cnt and held.block_hash_num_tokens == BS
     request = _request(list(range(1000, 1030)), hash_block_size=8)
     (tail, state) = pool.get_new_blocks(2)
     num_keys = len(pool.cached_block_hash_to_block)
@@ -2555,9 +2584,6 @@ class _TwoClassPool:
         self.idle: dict[int, KVCacheBlock] = {}
         self.cache: SnapshotCache | None = None
 
-    def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
-        return False
-
     def _class(self, block: KVCacheBlock) -> int:
         return int(block.block_id >= self.num_kv)
 
@@ -2572,9 +2598,6 @@ class _TwoClassPool:
 
     def cache_partial_block(self, *args, **kwargs):
         raise NotImplementedError  # No hits inside a block here.
-
-    def retain_cache_held(self, block: KVCacheBlock) -> None:
-        block.cache_held = True
 
     def iter_cached_idle_blocks(self):
         return iter(self.idle.values())
@@ -2598,13 +2621,13 @@ class _TwoClassPool:
     def free(self, blocks: list[KVCacheBlock]) -> None:
         for block in blocks:
             block.ref_cnt -= 1
-            assert block.cache_held
+            assert block.cache_ref_cnt
             self.idle[block.block_id] = block
 
     def release(self, released: Released) -> None:
         for group in released:
             for block in group:
-                block.cache_held = False
+                assert block.cache_ref_cnt == 0
                 if block.ref_cnt:
                     continue
                 assert block.block_hash is not None
