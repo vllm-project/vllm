@@ -176,6 +176,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        enable_checkpoint_cache: bool = True,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -204,7 +205,8 @@ class KVCacheManager:
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
-            enable_checkpoint_cache=self.enable_caching,
+            index_checkpoints=True,
+            enable_checkpoint_cache=enable_checkpoint_cache,
         )
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
@@ -510,6 +512,16 @@ class KVCacheManager:
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
         num_local = per_group_hits[full_context_groups[0].group_ids[0]]
+        if self.block_pool.use_legacy_cache:
+            if any(hit > num_local for hit in per_group_hits):
+                return *self.get_computed_blocks(request, max_cache_hit_length), False
+            return (
+                self.create_kv_cache_blocks(computed),
+                num_local,
+                0,
+                min(per_group_hits) < num_local,
+            )
+
         diverged = False
         for group in coordinator.attention_groups:
             hit = per_group_hits[group.group_ids[0]]
@@ -942,22 +954,36 @@ class KVCacheManager:
         """Return block IDs for transfer. The request holds any reacquired
         blocks until normal request cleanup releases them.
         """
-        block_ids: list[list[int]] = []
-        for group, manager in zip(
+        for manager in self.coordinator.single_type_managers:
+            manager.acquire_blocks_for_connector(request)
+        return self.get_block_ids_for_computed_tokens(
+            request.request_id, request.num_computed_tokens
+        )
+
+    def get_block_ids_for_computed_tokens(
+        self,
+        request_id: str,
+        num_computed_tokens: int,
+    ) -> tuple[list[int], ...]:
+        """Get block ids covering the request's computed tokens."""
+        block_ids = self.get_block_ids(request_id)
+        clipped_block_ids: list[list[int]] = []
+        for group, manager, ids in zip(
             self.kv_cache_config.kv_cache_groups,
             self.coordinator.single_type_managers,
+            block_ids,
         ):
-            blocks = manager.acquire_blocks_for_connector(request)
             is_attention = all(
                 isinstance(spec, AttentionSpec)
                 for spec in group.kv_cache_specs.values()
             )
-            if is_attention and not issubclass(
-                group.manager_cls, CrossAttentionManager
-            ):
-                blocks = blocks[: cdiv(request.num_computed_tokens, manager.block_size)]
-            block_ids.append([block.block_id for block in blocks])
-        return tuple(block_ids)
+            if not is_attention or issubclass(group.manager_cls, CrossAttentionManager):
+                clipped_block_ids.append(ids)
+                continue
+
+            num_valid_blocks = cdiv(num_computed_tokens, manager.block_size)
+            clipped_block_ids.append(ids[:num_valid_blocks])
+        return tuple(clipped_block_ids)
 
     def estimate_cached_tokens(self, request: Request) -> int:
         """Estimate the number of tokens cached by the request."""

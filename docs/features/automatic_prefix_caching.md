@@ -12,6 +12,8 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+When APC is enabled, vLLM uses checkpoints by default to track which cache blocks a hybrid model needs to resume a prefix. To keep APC enabled and use the previous block-based lookup and eviction policy, pass `--no-enable-checkpoint-cache` to `vllm serve` or set `enable_checkpoint_cache=False` in Python. To disable APC entirely, use `--no-enable-prefix-caching`.
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.

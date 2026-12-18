@@ -387,6 +387,7 @@ class Scheduler(SchedulerInterface):
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
         self.kv_cache_manager = KVCacheManager(
+            enable_checkpoint_cache=self.cache_config.enable_checkpoint_cache,
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,

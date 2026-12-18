@@ -70,6 +70,13 @@ class BlockHashToBlockMap:
         block_id = self._cache.get(key)
         return None if block_id is None else self._blocks[block_id]
 
+    def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
+        """Checks whether the key maps to the given block ID."""
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is not None:
+            return block_id in dup_ids
+        return self._cache.get(key) == block_id
+
     def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
         """Inserts the KVCacheBlock to the cache"""
         block_id = self._cache.setdefault(key, block.block_id)
@@ -119,6 +126,8 @@ class BlockPool:
         checkpoint_cache: Shared prefix index and eviction order.
 
     """
+
+    use_legacy_cache: bool = False
 
     def __init__(
         self,
@@ -294,7 +303,11 @@ class BlockPool:
                 event_ranges.append(range(start, end))
             for block_range in event_ranges:
                 self.emit_cached_block_events(
-                    request, block_range, block_size, kv_cache_group_id
+                    request,
+                    len(block_range),
+                    block_size,
+                    kv_cache_group_id,
+                    start_block=block_range.start,
                 )
 
     def generate_event_extra_keys(
@@ -315,9 +328,11 @@ class BlockPool:
     def emit_cached_block_events(
         self,
         request: Request,
-        block_range: range,
+        num_cached_blocks: int,
         block_size: int,
         kv_cache_group_id: int,
+        *,
+        start_block: int = 0,
     ) -> None:
         """Emit one BlockStored event for a contiguous range of cached blocks.
 
@@ -325,15 +340,15 @@ class BlockPool:
         need to learn about blocks reused from the prefix cache. Each range
         has its own parent hash, even when sparse retention skipped that parent.
         """
-        if not self.enable_kv_cache_events or not block_range:
+        if not self.enable_kv_cache_events or num_cached_blocks <= 0:
             return
 
         hashes = resolve_block_hashes(
             request.block_hashes, self.hash_block_size, block_size
         )
         curr_mm_idx = 0
-        if request.mm_features and block_range.start:
-            start = block_range.start * block_size
+        if request.mm_features and start_block:
+            start = start_block * block_size
             curr_mm_idx, _ = get_mm_features_in_window(
                 request.mm_features, start, start + block_size
             )
@@ -344,7 +359,8 @@ class BlockPool:
         lookahead: list[list[int]] | None = (
             [] if self.num_hash_lookahead_tokens else None
         )
-        for idx in block_range:
+        end_block = start_block + num_cached_blocks
+        for idx in range(start_block, end_block):
             end = (idx + 1) * block_size
             block_hashes.append(maybe_convert_block_hash(hashes[idx]))
             keys, curr_mm_idx = self.generate_event_extra_keys(
@@ -355,16 +371,14 @@ class BlockPool:
                 lookahead.append(self.get_lookahead_token_ids(request, end))
 
         parent = (
-            maybe_convert_block_hash(hashes[block_range.start - 1])
-            if block_range.start
-            else None
+            maybe_convert_block_hash(hashes[start_block - 1]) if start_block else None
         )
         self.kv_event_queue.append(
             BlockStored(
                 block_hashes=block_hashes,
                 parent_block_hash=parent,
                 token_ids=request.all_token_ids[
-                    block_range.start * block_size : block_range.stop * block_size
+                    start_block * block_size : end_block * block_size
                 ],
                 block_size=block_size,
                 lora_id=lora.adapter_id if lora else None,
@@ -430,7 +444,7 @@ class BlockPool:
             self._unmaterialized_block_ids.add(block.block_id)
         if self.enable_kv_cache_events:
             self.emit_cached_block_events(
-                request, range(idx, idx + 1), self.hash_block_size, kv_cache_group_id
+                request, 1, self.hash_block_size, kv_cache_group_id, start_block=idx
             )
         return key
 
@@ -515,7 +529,7 @@ class BlockPool:
         if missing := num_blocks - len(ret):
             reclaimed = self.checkpoint_cache.evict(missing)
             for block in reclaimed:
-                self._evict_cached_block(block)
+                self._maybe_evict_cached_block(block)
             ret.extend(reclaimed[:missing])
             queue.prepend_n(reclaimed[missing:])
 
@@ -525,7 +539,7 @@ class BlockPool:
         for block in ret:
             assert block.ref_cnt == block.cache_ref_cnt == 0
             if block.block_hash is not None:
-                self._evict_cached_block(block)
+                self._maybe_evict_cached_block(block)
             block.ref_cnt = 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_allocated(block)
@@ -535,10 +549,10 @@ class BlockPool:
             ret.sort(key=_GET_BLOCK_ID)
         return ret
 
-    def _evict_cached_block(self, block: KVCacheBlock) -> None:
+    def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         if self.metrics_collector:
             self.metrics_collector.on_block_evicted(block)
-        self._remove_cached_block_hashes(block)
+        return bool(self._remove_cached_block_hashes(block))
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
@@ -654,7 +668,7 @@ class BlockPool:
                 continue
             if block.cache_ref_cnt:
                 discarded[block_id] = block.block_hash
-            self._evict_cached_block(block)
+            self._maybe_evict_cached_block(block)
             if not block.ref_cnt:
                 if block.prev_free_block is not None:
                     self.free_block_queue.remove(block)

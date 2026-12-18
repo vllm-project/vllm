@@ -37,6 +37,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
     gdn_spec,
 )
+from vllm.config import CacheConfig
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -464,13 +465,9 @@ def _make_vllm_config(
     disable_hybrid_kv_cache_manager: bool = True,
     prefix_match_unit: int | None = None,
 ) -> SimpleNamespace:
-    cache_config = SimpleNamespace(
-        block_size=16,
-        num_gpu_blocks=10,
-        enable_prefix_caching=True,
-        prefix_match_unit=prefix_match_unit,
-    )
-    cache_config.get_resolved_kv_cache_layout = lambda: kv_cache_layout
+    cache_config = CacheConfig(block_size=16, prefix_match_unit=prefix_match_unit)
+    cache_config.num_gpu_blocks = 10
+    cache_config.kv_cache_layout = kv_cache_layout.name
     return SimpleNamespace(
         model_config=_FakeModelConfig(),
         parallel_config=SimpleNamespace(
@@ -5008,7 +5005,7 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
             kv_role="kv_both", kv_connector_extra_config={}
         ),
         kv_events_config=None,
-        cache_config=SimpleNamespace(
+        cache_config=CacheConfig(
             block_size=16,
             enable_prefix_caching=True,
             prefix_match_unit=prefix_match_unit,
@@ -5082,7 +5079,7 @@ def test_scheduler_follows_core_hit_alignment(alignment, expected):
             kv_role="kv_both", kv_connector_extra_config={}
         ),
         kv_events_config=None,
-        cache_config=SimpleNamespace(
+        cache_config=CacheConfig(
             block_size=32, enable_prefix_caching=True, prefix_match_unit=8
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
@@ -6851,7 +6848,6 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
     """Use real cache/config objects with the store and communication I/O stubbed."""
     import vllm.distributed as distributed
     from vllm.config import (
-        CacheConfig,
         DeviceConfig,
         KVTransferConfig,
         ModelConfig,

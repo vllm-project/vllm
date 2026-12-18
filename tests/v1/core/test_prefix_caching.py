@@ -17,7 +17,7 @@ import torch
 
 import vllm.v1.core.kv_cache_manager as kv_cache_manager
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
-from vllm.config import KVTransferConfig, VllmConfig
+from vllm.config import CacheConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_GPU,
@@ -4885,7 +4885,7 @@ def test_emit_cached_block_events():
 
     pool.emit_cached_block_events(
         request=req,
-        block_range=range(num_cached_blocks),
+        num_cached_blocks=num_cached_blocks,
         block_size=block_size,
         kv_cache_group_id=kv_cache_group_id,
     )
@@ -4934,7 +4934,7 @@ def test_emit_cached_block_events_disabled():
 
     pool.emit_cached_block_events(
         request=req,
-        block_range=range(3),
+        num_cached_blocks=3,
         block_size=block_size,
         kv_cache_group_id=0,
     )
@@ -4960,7 +4960,7 @@ def test_emit_cached_block_events_zero_cached():
 
     pool.emit_cached_block_events(
         request=req,
-        block_range=range(0),
+        num_cached_blocks=0,
         block_size=block_size,
         kv_cache_group_id=0,
     )
@@ -6916,23 +6916,23 @@ def test_finished_decode_state_for_connector(state):
 
 
 @pytest.mark.parametrize("attn_block_size,dcp", [(16, 1), (16, 8), (128, 1)])
-def test_mamba_decode_common_boundary_capacity_reservation(attn_block_size, dcp):
-    """A coarser attention grid no longer needs a third private state."""
+@pytest.mark.parametrize("enable_checkpoint_cache", [True, False])
+def test_mamba_decode_common_boundary_capacity_reservation(
+    attn_block_size, dcp, enable_checkpoint_cache
+):
+    """Only the block cache holds a third state on a coarser attention grid."""
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(
             block_size=attn_block_size,
             prefix_cache_retention_interval=0,
+            enable_checkpoint_cache=enable_checkpoint_cache,
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
     )
+    vllm_config.parallel_config.decode_context_parallel_size = dcp
     mamba_group = config.kv_cache_groups[1]
-    assert (
-        mamba_group.max_allocated_blocks_per_request(
-            vllm_config  # type: ignore[arg-type]
-        )
-        == 2
-    )
+    expected = 3 if not enable_checkpoint_cache and attn_block_size * dcp > 16 else 2
+    assert mamba_group.max_allocated_blocks_per_request(vllm_config) == expected
 
 
 def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():

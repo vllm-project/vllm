@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import itertools
+from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
@@ -12,9 +14,12 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashList,
+    BlockHashListWithBlockSize,
     BlockHashWithGroupId,
     KVCacheBlock,
     get_block_hash,
+    resolve_block_hashes,
     trim_null_head,
 )
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
@@ -29,14 +34,18 @@ from vllm.v1.kv_cache_interface import (
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
+# Sentinel value in `MambaManager._tips` marking a cached tip that has already
+# been extended once (retained as a one-turn rollback fallback).
+_FALLBACK_TIP: Final = BlockHash(b"")
 
-class SingleTypeKVCacheManager:
+
+class SingleTypeKVCacheManager(ABC):
     """Manage the KV cache for a single group of layers."""
 
     @dataclass(frozen=True, slots=True)
@@ -820,6 +829,61 @@ class SingleTypeKVCacheManager:
         skipped = self.get_num_skipped_tokens(processed_computed_tokens)
         return 0, skipped // self.block_size
 
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Deprecated. Publish the block cache's retained state on release."""
+        return None
+
+    def reset_prefix_cache(self) -> None:
+        """Reset any per-manager prefix-cache metadata."""
+        return None
+
+    @classmethod
+    @abstractmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        """Deprecated. Only the block prefix cache uses per-manager lookup.
+
+        Get the longest cache hit prefix of the blocks that is not longer than
+        `max_length`. The prefix should be a common prefix hit for all the
+        kv cache groups in `kv_cache_group_ids`. If no cache hit is found,
+        return an empty list.
+
+        Args:
+            block_hashes: The block hashes of the request.
+            max_length: The maximum length of the cache hit prefix.
+            kv_cache_group_ids: The ids of the kv cache groups.
+            block_pool: The block pool.
+            block_size: The groups' block size.
+            manager_config: The groups' manager config.
+            alignment_tokens: The returned cache hit length (in tokens) should
+                be a multiple of this value (in tokens). By default, it should
+                be set to the block_size.
+            dcp_world_size: The world size of decode context parallelism.
+            num_request_tokens: The length of the request being looked up, for
+                managers whose hit rule depends on where it ends. `None`
+                means `max_length`.
+
+        Returns:
+            A tuple containing cached blocks and the exact cache-hit length in
+            tokens. The cached block tuple has skipped blocks replaced by null
+            blocks for each kv cache group in `kv_cache_group_ids`.
+            For example, sliding window manager should return a list like
+            ([NULL, NULL, KVCacheBlock(7), KVCacheBlock(8)]) for block size 4
+            and sliding window 8 and len(kv_cache_group_ids) = 1.
+
+        """
+        raise NotImplementedError
+
     def remove_skipped_blocks(
         self,
         request_id: str,
@@ -890,6 +954,88 @@ class SingleTypeKVCacheManager:
 
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        if dcp_world_size > 1:
+            # DCP shards each block's KV across ranks; hashes must be viewed at
+            # the sharded block size.
+            block_size *= dcp_world_size
+        block_hashes = resolve_block_hashes(
+            block_hashes,
+            block_pool.hash_block_size,
+            block_size,
+            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
+            alignment_tokens=alignment_tokens,
+        )
+
+        # Fine-grained mode (alignment_tokens == hash_block_size <
+        # block_size): resolve_block_hashes kept the raw hash-granularity
+        # list so interior boundaries can be probed.
+        fine_grained = (
+            alignment_tokens < block_size and block_size % alignment_tokens == 0
+        )
+        if fine_grained:
+            # list or lazy BlobBlockHashes view
+            assert isinstance(block_hashes, Sequence)
+            full_block_hashes: BlockHashList = BlockHashListWithBlockSize(
+                block_hashes, alignment_tokens, block_size
+            )
+        else:
+            full_block_hashes = block_hashes
+
+        computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
+            [] for _ in range(len(kv_cache_group_ids))
+        )
+        # Phase 1: longest run of cached full blocks from the start. A missing
+        # block implies every later block misses too (chained hashes).
+        for block_hash in itertools.islice(full_block_hashes, max_length // block_size):
+            cached_block = block_pool.get_cached_block(block_hash, kv_cache_group_ids)
+            if not cached_block:
+                break
+            for computed, cached in zip(computed_blocks, cached_block):
+                computed.append(cached)
+        hit_length = len(computed_blocks[0]) * block_size
+
+        # Phase 2 (fine-grained only): extend into the first non-full block by
+        # probing its interior hash boundaries high-to-low (longest hit first).
+        if fine_grained:
+            # list or lazy BlobBlockHashes view
+            assert isinstance(block_hashes, Sequence)
+            scale_factor = block_size // alignment_tokens
+            first_partial_idx = len(computed_blocks[0]) * scale_factor
+            max_partial_idx = min(
+                first_partial_idx + scale_factor - 1,
+                max_length // alignment_tokens,
+                len(block_hashes),
+            )
+            for fine_idx in range(max_partial_idx - 1, first_partial_idx - 1, -1):
+                cached_tail = block_pool.get_cached_block(
+                    block_hashes[fine_idx], kv_cache_group_ids
+                )
+                if not cached_tail:
+                    continue
+                for computed, cached in zip(computed_blocks, cached_tail):
+                    computed.append(cached)
+                hit_length = (fine_idx + 1) * alignment_tokens
+                break
+
+        hit_length -= hit_length % alignment_tokens
+        num_blocks = cdiv(hit_length, block_size)
+        for computed in computed_blocks:
+            del computed[num_blocks:]
+        return computed_blocks, hit_length
 
     def cache_blocks(
         self,
@@ -1154,6 +1300,93 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
 
     def new_step_starts(self) -> None:
         self.cached_block_ids_this_step.clear()
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        assert isinstance(manager_config.params, SlidingWindowManager.Params), (
+            "SlidingWindowManager can only be used for sliding window groups"
+        )
+        assert dcp_world_size == 1, "DCP not support sliding window attn now."
+        # Sliding-window cache hits must stay at the group's physical block
+        # granularity. resolve_block_hashes() converts finer-grained hashes to
+        # that view when the hybrid-cache alignment is smaller than block_size.
+        block_hashes = resolve_block_hashes(
+            block_hashes,
+            block_pool.hash_block_size,
+            block_size,
+            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
+            alignment_tokens=alignment_tokens,
+        )
+
+        # The number of contiguous blocks needed for a prefix cache hit: every
+        # block the hit retains (see get_num_skipped_tokens).
+        sliding_window_contiguous_blocks = cdiv(
+            cls.sliding_window_reach(manager_config), block_size
+        )
+
+        # TODO: reduce i by sliding_window_contiguous_blocks when cache miss, to
+        # optimize the time complexity from O(max_num_blocks) to
+        # O(max_num_blocks / sliding_window_contiguous_blocks +
+        # sliding_window_contiguous_blocks),
+        # which is good for low cache hit rate scenarios.
+        max_num_blocks = max_length // block_size
+        computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
+            [block_pool.null_block] * max_num_blocks
+            for _ in range(len(kv_cache_group_ids))
+        )
+        num_contiguous_blocks = 0
+        match_found = False
+        # Search from right to left and early stop when a match is found.
+        for i in range(max_num_blocks - 1, -1, -1):
+            if cached_block := block_pool.get_cached_block(
+                block_hashes[i], kv_cache_group_ids
+            ):
+                # Skip prefix matching check if the block is not aligned with
+                # `alignment_tokens`.
+                if (
+                    num_contiguous_blocks == 0
+                    and block_size != alignment_tokens
+                    and ((i + 1) * block_size) % alignment_tokens != 0
+                ):
+                    continue
+                # Add the cached block to the computed blocks.
+                for computed, cached in zip(computed_blocks, cached_block):
+                    computed[i] = cached
+                num_contiguous_blocks += 1
+                if num_contiguous_blocks >= sliding_window_contiguous_blocks:
+                    # Trim the trailing blocks.
+                    # E.g., [NULL, NULL, 8, 3, NULL, 9] -> [NULL, NULL, 8, 3]
+                    # when sliding_window_contiguous_blocks=2.
+                    for computed in computed_blocks:
+                        del computed[i + num_contiguous_blocks :]
+                    match_found = True
+                    break
+            else:
+                num_contiguous_blocks = 0
+        if not match_found:
+            # The first `num_contiguous_blocks` is a cache hit even if
+            # `num_contiguous_blocks < sliding_window_contiguous_blocks`.
+            for computed in computed_blocks:
+                del computed[num_contiguous_blocks:]
+            while (
+                block_size != alignment_tokens  # Faster for common case.
+                and len(computed_blocks[0]) * block_size % alignment_tokens != 0
+            ):
+                for computed in computed_blocks:
+                    computed.pop()
+        hit_length = len(computed_blocks[0]) * block_size
+        return computed_blocks, hit_length
 
     @classmethod
     def reachable_block_mask(
@@ -1490,6 +1723,62 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
 
     @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        """Longest hit whose blocks in `[L - sliding_window + 1, hit)` are cached.
+
+        `num_request_tokens` (`L`) defaults to `max_length`, which asks
+        for the tail before the hit itself, like plain sliding window.
+        Underestimating `L` only asks for more blocks than needed.
+        """
+        assert isinstance(manager_config.params, DFlashSlidingWindowManager.Params)
+        assert dcp_world_size == 1
+        assert alignment_tokens % block_size == 0
+        block_hashes = resolve_block_hashes(
+            block_hashes,
+            block_pool.hash_block_size,
+            block_size,
+            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
+            alignment_tokens=alignment_tokens,
+        )
+        if num_request_tokens is None:
+            num_request_tokens = max_length
+        max_num_blocks = max_length // block_size
+        num_retained_tokens = cls.sliding_window_reach(manager_config)
+        first_block = max(num_request_tokens - num_retained_tokens, 0) // block_size
+        computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
+            [block_pool.null_block] * max_num_blocks for _ in kv_cache_group_ids
+        )
+        num_blocks = min(first_block, max_num_blocks)
+        while num_blocks < max_num_blocks and (
+            cached_block := block_pool.get_cached_block(
+                block_hashes[num_blocks], kv_cache_group_ids
+            )
+        ):
+            for computed, cached in zip(computed_blocks, cached_block):
+                computed[num_blocks] = cached
+            num_blocks += 1
+        num_blocks = (
+            num_blocks
+            * block_size
+            // alignment_tokens
+            * (alignment_tokens // block_size)
+        )
+        for computed in computed_blocks:
+            del computed[num_blocks:]
+        return computed_blocks, num_blocks * block_size
+
+    @classmethod
     def reachable_block_mask(
         cls,
         start_block: int,
@@ -1603,6 +1892,21 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     ) -> None:
         self._claim_ring_block(request_id, record_for_zeroing)
 
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        return tuple([] for _ in kv_cache_group_ids), 0
+
     def cache_blocks(
         self,
         request: Request,
@@ -1671,6 +1975,99 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
             self.manager_config.params, ChunkedLocalAttentionManager.Params
         )
         self.attention_chunk_size = self.manager_config.params.attention_chunk_size
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        """For chunked local attention, we need to find the longest cache hit
+        prefix of the blocks that is not longer than `max_length`. The prefix
+        should be a common prefix hit for all the kv cache groups in
+        `kv_cache_group_ids`. If no cache hit is found, return an empty list.
+        note we mark as computed if the whole block is outside of the local
+        window, and set the block as null. Examples:
+
+        1. Attention chunk size of 8, block size of 4, max length of 15
+        for next token at 15th (zero-indexed), 8th - 14th tokens are in
+        the window(needs lookup), 0th - 7th are not in the window,
+        so they are already marked as computed. We check the complete
+        block3 (8th - 11th tokens), Assume block 3 is hit, we will return
+        [null, null, block 3], otherwise, we return [null, null]
+
+        2. Attention chunk size of 8, block size of 4, max length of 16
+        for next token at 16th (zero-indexed), 0th - 15th tokens are not
+        in the window, so they are already marked as computed.
+        we return 4 blocks[null, null, null, null]
+
+        Args:
+            block_hashes: The block hashes of the request.
+            max_length: The maximum length of the cache hit prefix.
+            kv_cache_group_ids: The ids of the kv cache groups.
+            block_pool: The block pool.
+            block_size: The groups' block size.
+            manager_config: The groups' manager config.
+            dcp_world_size: The world size of decode context parallelism.
+            alignment_tokens: The returned cache hit length (in tokens) should
+                be a multiple of this value (in tokens).
+            num_request_tokens: Unused; see the base class.
+
+        Returns:
+            A list of cached blocks
+
+        """
+        params = manager_config.params
+        assert isinstance(params, ChunkedLocalAttentionManager.Params), (
+            "ChunkedLocalAttentionManager can only be used for "
+            "chunked local attention groups"
+        )
+        assert dcp_world_size == 1, "DCP not support chunked local attn now."
+        assert block_size == alignment_tokens, (
+            "KV cache groups with different block sizes are not compatible with "
+            "chunked local attention now"
+        )
+        block_hashes = resolve_block_hashes(
+            block_hashes,
+            block_pool.hash_block_size,
+            block_size,
+            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
+            alignment_tokens=alignment_tokens,
+        )
+        max_num_blocks = max_length // block_size
+        if max_length > 0:
+            local_attention_start_idx = (
+                max_length // params.attention_chunk_size * params.attention_chunk_size
+            )
+        else:
+            local_attention_start_idx = 0
+        # we marked blocks out of window as computed
+        # with null blocks, and blocks inside window based on cache lookup
+        # result [null] [null] ... [null] [hit block 1 (1st block contain
+        # last window)] [hit block 2] ... [hit block x]
+        local_attention_start_block_idx = local_attention_start_idx // block_size
+        computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
+            [block_pool.null_block] * local_attention_start_block_idx
+            for _ in range(len(kv_cache_group_ids))
+        )
+        for i in range(local_attention_start_block_idx, max_num_blocks):
+            block_hash = block_hashes[i]
+            if cached_block := block_pool.get_cached_block(
+                block_hash, kv_cache_group_ids
+            ):
+                for computed, cached in zip(computed_blocks, cached_block):
+                    computed.append(cached)
+            else:
+                break
+        hit_length = len(computed_blocks[0]) * block_size
+        return computed_blocks, hit_length
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens that will be skipped for attention computation.
@@ -1779,9 +2176,27 @@ class MambaManager(SingleTypeKVCacheManager):
         params = config.params
         assert isinstance(params, MambaManager.Params)
         if params.enable_prefix_caching:
-            # Only the previous and current states need request references.
+            # Sparse retention holds the decode state at the last boundary of the
+            # common block grid (LCM of all groups' block sizes) so a follow-up
+            # turn can resume from it. When that grid is coarser than the Mamba
+            # block, the held state lags behind the running state and needs a
+            # third block next to the usual two (previous state copied from, and
+            # current state). Mamba and attention blocks normally have the same
+            # token size, so in practice this happens only with DCP > 1, where
+            # attention blocks are DCP times larger, or when the Mamba block was
+            # lowered below the attention block.
+            dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+            attn_block_size = vllm_config.cache_config.block_size or block_size
+            decode_hold = int(
+                not vllm_config.cache_config.enable_checkpoint_cache
+                and vllm_config.cache_config.prefix_cache_retention_interval == 0
+                and attn_block_size * dcp_size > block_size
+            )
             return (
-                2 + params.num_speculative_blocks + params.num_prefill_checkpoint_blocks
+                2
+                + decode_hold
+                + params.num_speculative_blocks
+                + params.num_prefill_checkpoint_blocks
             )
         return 1 + params.num_speculative_blocks
 
@@ -1822,6 +2237,12 @@ class MambaManager(SingleTypeKVCacheManager):
         self.has_prefill_checkpoint_blocks = (
             self.enable_caching and params.num_prefill_checkpoint_blocks > 0
         )
+        # Sparse retention caches the latest decode state when freed.
+        self.keep_decode_resume_state = (
+            self.block_pool.use_legacy_cache
+            and self.enable_caching
+            and self.retention_interval == 0
+        )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
             # The set of the requests that have been allocated blocks
@@ -1835,6 +2256,108 @@ class MambaManager(SingleTypeKVCacheManager):
             # source directly.
             self._producer_partial_tail_reqs: dict[str, tuple[KVCacheBlock, int]] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
+
+            if self.block_pool.use_legacy_cache:
+                self.last_state_block_idx: dict[str, int] = {}
+                self._decode_resume_blocks: dict[str, int] = {}
+                self._tips: dict[BlockHash, BlockHash | None] = {}
+                self._req_hit: dict[str, BlockHash] = {}
+
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        if (
+            self.block_pool.use_legacy_cache
+            and self.enable_caching
+            and new_computed_blocks
+            and new_computed_blocks[-1].block_hash is not None
+        ):
+            self._req_hit[request_id] = get_block_hash(
+                new_computed_blocks[-1].block_hash
+            )
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        assert dcp_world_size == 1, "DCP not support mamba now."
+        block_hashes = resolve_block_hashes(
+            block_hashes,
+            block_pool.hash_block_size,
+            block_size,
+            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
+            alignment_tokens=alignment_tokens,
+        )
+        computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
+            [] for _ in range(len(kv_cache_group_ids))
+        )
+        hit_length = 0
+        if alignment_tokens < block_size and block_size % alignment_tokens == 0:
+            # list or lazy BlobBlockHashes view
+            assert isinstance(block_hashes, Sequence)
+            hash_block_size = alignment_tokens
+            scale_factor = block_size // hash_block_size
+            max_num_partial_units = min(
+                max_length // hash_block_size, len(block_hashes)
+            )
+            for fine_idx in range(max_num_partial_units - 1, -1, -1):
+                num_tokens = (fine_idx + 1) * hash_block_size
+                block_hash = block_hashes[fine_idx]
+                if cached_block := block_pool.get_cached_block(
+                    block_hash, kv_cache_group_ids
+                ):
+                    block_idx = fine_idx // scale_factor
+                    for computed, cached in zip(computed_blocks, cached_block):
+                        computed.extend([block_pool.null_block] * block_idx)
+                        computed.append(cached)
+                    hit_length = num_tokens
+                    break
+            return computed_blocks, hit_length
+
+        max_num_blocks = max_length // block_size
+        # Search from right to left and early stop when a match is found.
+        for i in range(max_num_blocks - 1, -1, -1):
+            if cached_block := block_pool.get_cached_block(
+                block_hashes[i], kv_cache_group_ids
+            ):
+                # When enable Mamba prefix caching, `block_size` will be aligned
+                # across full attention layers and Mamba layers to ensure the
+                # prefix hit length aligned at block
+                if (
+                    block_size != alignment_tokens  # Faster for common case.
+                    and (i + 1) * block_size % alignment_tokens != 0
+                ):
+                    continue
+                for computed, cached in zip(computed_blocks, cached_block):
+                    # the hit length logic later assumes:
+                    #  hit_length = len(hit_blocks_other_attn[0])
+                    #               * self.other_block_size
+                    # so we insert dummy blocks at the beginning:
+                    computed.extend([block_pool.null_block] * i)
+                    computed.append(cached)
+                hit_length = (i + 1) * block_size
+                break  # we just need the last match - early stopping
+
+        return computed_blocks, hit_length
 
     @classmethod
     def reachable_block_mask(
@@ -1880,6 +2403,77 @@ class MambaManager(SingleTypeKVCacheManager):
                 mask[boundary_block - start_block] = True
 
         return mask
+
+    def _remove_blocks_in_range(
+        self, request_id: str, first_block: int, last_block: int
+    ) -> None:
+        blocks = self.req_to_blocks.get(request_id, [])
+        first_block = max(first_block, self._num_retired_blocks.get(request_id, 0))
+        last_block = min(last_block, len(blocks))
+        if first_block >= last_block:
+            return
+        freed: list[KVCacheBlock] = []
+        resume_idx = self._decode_resume_blocks.get(request_id)
+        # Mamba prefill leaves null gaps between states awaiting retirement.
+        for i in range(last_block - 1, first_block - 1, -1):
+            if i == resume_idx or blocks[i].is_null:
+                continue
+            freed.append(blocks[i])
+            blocks[i] = self._null_block
+        if freed:
+            self.block_pool.free_blocks(freed)
+        # Keep a held pin inside the range so it is retired once superseded.
+        self._num_retired_blocks[request_id] = (
+            resume_idx
+            if resume_idx is not None and first_block <= resume_idx < last_block
+            else last_block
+        )
+
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        processed_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> None:
+        if not self.block_pool.use_legacy_cache or not self.prefix_caching:
+            return super().remove_skipped_blocks(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
+        if self.keep_decode_resume_state and num_prompt_tokens is not None:
+            resume_idx = self._decode_resume_block_idx(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
+            blocks = self.req_to_blocks.get(request_id, [])
+            if (
+                resume_idx is not None
+                and resume_idx < len(blocks)
+                and not blocks[resume_idx].is_null
+            ):
+                # Hold one common-boundary state; `_remove_blocks_in_range`
+                # retires the previous one and the states in between.
+                self._decode_resume_blocks[request_id] = resume_idx
+        first, end = self._get_skipped_block_range(
+            processed_computed_tokens, num_prompt_tokens
+        )
+        self._remove_blocks_in_range(request_id, first, end)
+        # `last_state_block_idx` refers to the block index allocated two steps ago.
+        # The block allocated in the previous step is used to copy Mamba states
+        # into the block allocated in the current step; the earlier block is
+        # no longer needed and should be freed here.
+        last_state_block_idx = self.last_state_block_idx.get(request_id)
+        # Blocks allocated during prefill may be non-contiguous. Use
+        # `last_state_block_idx` to free the appropriate block and replace it
+        # with a null block.
+        if (
+            last_state_block_idx is not None
+            and last_state_block_idx != self._decode_resume_blocks.get(request_id)
+            and last_state_block_idx
+            < cdiv(processed_computed_tokens, self.block_size) - 1
+        ):
+            blocks = self.req_to_blocks[request_id]
+            if blocks[last_state_block_idx] != self._null_block:
+                self.block_pool.free_blocks([blocks[last_state_block_idx]])
+                blocks[last_state_block_idx] = self._null_block
 
     @staticmethod
     def _is_prefill_chunk(
@@ -2068,6 +2662,19 @@ class MambaManager(SingleTypeKVCacheManager):
             blocks_allocated = request_id in self._allocated_block_reqs
 
             if num_required_blocks > prev_block_len:
+                if self.block_pool.use_legacy_cache:
+                    # Record the last state block
+                    if blocks_allocated:
+                        # We always save the running state at the last
+                        # (1 + num_speculative_blocks) block
+                        self.last_state_block_idx[request_id] = (
+                            prev_block_len - 1 - self.num_speculative_blocks
+                        )
+                    elif prev_block_len > 0:
+                        # When a new request hits the prefix cache, the last block
+                        # saves the hit state.
+                        self.last_state_block_idx[request_id] = prev_block_len - 1
+
                 num_skipped_blocks = (
                     num_required_blocks - self.num_speculative_blocks - 1
                 )
@@ -2251,6 +2858,10 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         if self.prefix_caching:
+            if self.block_pool.use_legacy_cache:
+                self.last_state_block_idx.pop(request_id, None)
+                self._decode_resume_blocks.pop(request_id, None)
+                self._req_hit.pop(request_id, None)
             self._allocated_block_reqs.discard(request_id)
             self._mid_block_states.pop(request_id, None)
             self._producer_partial_tail_reqs.pop(request_id, None)
@@ -2326,7 +2937,11 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def acquire_blocks_for_connector(self, request: Request) -> list[KVCacheBlock]:
         blocks = super().acquire_blocks_for_connector(request)
-        if not self.prefix_caching or self.retention_interval != 0:
+        if (
+            self.block_pool.use_legacy_cache
+            or not self.prefix_caching
+            or self.retention_interval != 0
+        ):
             return blocks
 
         # Decode may have released the last complete checkpoint from the table.
@@ -2349,6 +2964,55 @@ class MambaManager(SingleTypeKVCacheManager):
             blocks[idx] = cached[0]
         return blocks
 
+    def _decode_resume_block_idx(
+        self, request_id: str, processed_tokens: int, num_prompt_tokens: int
+    ) -> int | None:
+        """Index of the state block at the latest common boundary past the
+        prompt, or `None` if there is none."""
+        boundary = round_down(processed_tokens, self.scheduler_block_size)
+        idx = boundary // self.block_size - 1
+        if idx < num_prompt_tokens // self.block_size:
+            return None
+        blocks = self.req_to_blocks.get(request_id, ())
+        if idx < len(blocks) and blocks[idx].is_null:
+            return None
+        if self.prefix_caching and idx in self._mid_block_states.get(request_id, ()):
+            return None
+        return idx
+
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Cache the held latest decode-crossed boundary state and deprioritize
+        superseded states."""
+        if self.keep_decode_resume_state:
+            blocks = self.req_to_blocks.get(request.request_id, [])
+            idx = self._decode_resume_block_idx(
+                request.request_id,
+                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+                request.num_prompt_tokens,
+            )
+            num_hashed_tokens = (
+                len(request.block_hashes) * self.block_pool.hash_block_size
+            )
+            if (
+                idx is not None
+                and idx < len(blocks)
+                and not blocks[idx].is_null
+                and blocks[idx].block_hash is None
+                and num_hashed_tokens >= (idx + 1) * self.block_size
+            ):
+                self.block_pool.cache_full_blocks(
+                    request=request,
+                    blocks=blocks,
+                    num_cached_blocks=idx,
+                    num_full_blocks=idx + 1,
+                    block_size=self.block_size,
+                    kv_cache_group_id=self.kv_cache_group_id,
+                    materialized=True,
+                )
+                self._record_tip(request.request_id, blocks[idx])
+        if self.enable_caching:
+            self._deprioritize_superseded_state(request)
+
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:
             return
@@ -2358,6 +3022,65 @@ class MambaManager(SingleTypeKVCacheManager):
                 block.block_hash_num_tokens,
                 get_block_hash(block.block_hash),
             )
+
+    def _deprioritize_superseded_state(self, request: Request) -> None:
+        hit_hash = self._req_hit.pop(request.request_id, None)
+        tip = self._req_tip.pop(request.request_id, None)
+        if request.status not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            return
+
+        pool = self.block_pool
+        gids = [self.kv_cache_group_id]
+        tips = self._tips
+
+        align = self.cache_hit_alignment_tokens
+        j_idx = (
+            request.shared_prefix_boundary // align * align // pool.hash_block_size - 1
+        )
+        junction_hash = (
+            request.block_hashes[j_idx]
+            if 0 <= j_idx < len(request.block_hashes)
+            else None
+        )
+        if junction_hash is not None:
+            tips.pop(junction_hash, None)
+
+        tip_hash = tip[1] if tip is not None else None
+        if tip_hash is None or tip_hash in (hit_hash, junction_hash):
+            return
+
+        if hit_hash is None or hit_hash not in tips:
+            tips[tip_hash] = None
+        elif (prev := tips[hit_hash]) == _FALLBACK_TIP:
+            # Shared fork point: stop tracking so it stays in normal LRU.
+            tips.pop(hit_hash)
+            tips[tip_hash] = None
+        else:
+            tips[hit_hash] = _FALLBACK_TIP
+            tips[tip_hash] = hit_hash
+            if (
+                prev is not None
+                and tips.pop(prev, None) is not None
+                and (stale := pool.get_cached_block(prev, gids))
+            ):
+                pool.deprioritize_blocks(stale)
+
+        if len(tips) > pool.num_gpu_blocks:
+            self._tips = {
+                h: v
+                for h, v in tips.items()
+                if pool.get_cached_block(h, gids) is not None
+            }
+
+    def reset_prefix_cache(self) -> None:
+        if self.prefix_caching:
+            self._tips.clear()
+            self._req_hit.clear()
+            self._req_tip.clear()
 
     def new_step_starts(self) -> None:
         super().new_step_starts()
@@ -2480,6 +3203,27 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         # requests, so this method is not relevant.
         raise ValueError("Should not be called as prefix caching is disabled.")
 
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        # Cross-attention does not benefit from prefix caching since:
+        # 1. Encoder states are unique per request (different audio/image
+        #    inputs)
+        # 2. Encoder states are computed once per request, not incrementally
+        # 3. No reusable prefix exists between different multimodal inputs
+        # Return empty blocks to indicate no cache hits
+        raise NotImplementedError("CrossAttentionManager does not support caching")
+
 
 class SinkFullAttentionManager(FullAttentionManager):
     @dataclass(frozen=True, kw_only=True, slots=True)
@@ -2517,7 +3261,12 @@ class HiSparseHostManager(FullAttentionManager):
     def bind_host_pool(self, num_blocks: int) -> None:
         """Replace the device pool this group was built with by a host one."""
         device_pool = self.block_pool
-        self.block_pool = SharedEventQueueBlockPool(
+        pool_cls = SharedEventQueueBlockPool
+        if device_pool.use_legacy_cache:
+            from vllm.v1.core.legacy_block_pool import LegacySharedEventQueueBlockPool
+
+            pool_cls = LegacySharedEventQueueBlockPool
+        self.block_pool = pool_cls(
             num_gpu_blocks=num_blocks,
             enable_caching=self.enable_caching
             and self.prefix_cacheable(self.manager_config),
@@ -2672,6 +3421,21 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
         replay_boundaries: Sequence[int],
     ) -> None:
         return None
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        return tuple([] for _ in kv_cache_group_ids), 0
 
 
 class HiSparseHotManager(_HiSparseAuxiliaryManager):

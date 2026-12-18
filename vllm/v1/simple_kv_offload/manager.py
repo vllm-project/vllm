@@ -208,6 +208,7 @@ class SimpleCPUOffloadScheduler:
 
         num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.cpu_coordinator: KVCacheCoordinator = get_kv_cache_coordinator(
+            enable_checkpoint_cache=vllm_config.cache_config.enable_checkpoint_cache,
             kv_cache_config=self.cpu_kv_cache_config,
             max_model_len=vllm_config.model_config.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
@@ -604,6 +605,8 @@ class SimpleCPUOffloadScheduler:
     ]:
         """Prepare store specs for the store event."""
         if self._lazy_mode:
+            if not self.vllm_config.cache_config.enable_checkpoint_cache:
+                return self._prepare_legacy_lazy_store_specs()
             return self._prepare_lazy_store_specs(scheduler_output)
         else:
             return self._prepare_eager_store_specs(scheduler_output)
@@ -673,6 +676,54 @@ class SimpleCPUOffloadScheduler:
         # A transfer can change the eviction order when it completes.
         pending = gpu_ids or self._store_event_to_blocks or self._reqs_to_load
         self._num_free_at_last_scan = None if pending else num_gpu_free
+
+        # Batch-allocate CPU blocks.
+        if gpu_ids:
+            cpu_blocks = cpu_pool.get_new_blocks(len(gpu_ids))
+            cpu_ids = [blk.block_id for blk in cpu_blocks]
+            # Touch GPU blocks to prevent eviction during async copy.
+            gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
+        else:
+            cpu_ids = []
+
+        return gpu_ids, cpu_ids, [], None
+
+    def _prepare_legacy_lazy_store_specs(
+        self,
+    ) -> tuple[
+        list[int],
+        list[int],
+        list[str],
+        list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None,
+    ]:
+        """Offload cached GPU blocks near eviction.
+
+        Walks the GPU free queue from its head, counting blocks that are
+        free-or-offloaded (safe for the allocator to evict). Stops when
+        target_free blocks are covered or CPU capacity is reached.
+        """
+        gpu_pool = self._gpu_block_pool
+        if gpu_pool is None or self._target_free <= 0:
+            return [], [], [], None
+
+        free_queue = gpu_pool.free_block_queue
+        cpu_pool = self.cpu_block_pool
+        num_cpu_free = cpu_pool.get_num_free_blocks()
+
+        gpu_ids: list[int] = []
+
+        for covered, node in enumerate(free_queue.iter_blocks_after(None)):
+            if covered >= self._target_free or len(gpu_ids) >= num_cpu_free:
+                break
+
+            bhash = node.block_hash
+
+            if (
+                bhash is not None
+                and not node.is_null
+                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
+            ):
+                gpu_ids.append(node.block_id)
 
         # Batch-allocate CPU blocks.
         if gpu_ids:
