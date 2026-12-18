@@ -178,7 +178,7 @@ enum KimiK3Event {
     ResponseClose,
     ToolsOpen,
     ToolsClose,
-    /// The assistant message closed; everything after it is ignored.
+    /// The assistant message closed; later output is dropped unless EOS is ignored.
     MessageEnd,
     CallOpen {
         name: String,
@@ -263,6 +263,7 @@ enum CallBody {
 
 /// Unified parser for Kimi K3 XTML think / response / tools channels.
 pub struct KimiK3UnifiedParser {
+    ignore_eos: bool,
     buffer: DecodedText,
     mode: KimiK3Mode,
     markers: Markers,
@@ -278,6 +279,7 @@ impl KimiK3UnifiedParser {
         let marker_tokens = MarkerTokens::new(tokenizer.as_ref())?;
 
         Ok(Self {
+            ignore_eos: false,
             buffer: DecodedText::default(),
             mode: KimiK3Mode::default(),
             markers: Markers::new(&marker_tokens),
@@ -357,7 +359,13 @@ impl KimiK3UnifiedParser {
             }
             KimiK3Event::ToolsOpen => self.mode = KimiK3Mode::Tools,
             KimiK3Event::ToolsClose => self.mode = KimiK3Mode::Epilogue,
-            KimiK3Event::MessageEnd => self.mode = KimiK3Mode::Done,
+            KimiK3Event::MessageEnd => {
+                self.mode = if self.ignore_eos {
+                    KimiK3Mode::Idle
+                } else {
+                    KimiK3Mode::Done
+                };
+            }
             KimiK3Event::CallOpen { name } => {
                 // An empty/garbage call block without a tool name is dropped,
                 // matching the Python parser.
@@ -461,7 +469,9 @@ impl KimiK3UnifiedParser {
     }
 
     pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
-        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+        let mut parser = Self::new(ctx.tools, ctx.tokenizer)?;
+        parser.ignore_eos = ctx.ignore_eos;
+        Ok(Box::new(parser))
     }
 }
 
