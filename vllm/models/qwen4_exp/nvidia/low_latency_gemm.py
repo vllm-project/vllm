@@ -869,10 +869,10 @@ QWEN4_EXP_SM120_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
 }
 
 
-# A800 (SM80) plans for Qwen4-35B-A3B TP=1, selected by CUDA graph replay
-# measurements over M={1, 2, 3, 4, 6, 8, 12, 16}. Only points that beat
-# F.linear in both hot-cache and L2-flush measurements without aux-stream
-# contention against routed MoE experts are retained.
+# Ampere (A100/A800, SM80) plans for Qwen4-35B-A3B TP=1, TP=2, and TP=4,
+# selected by CUDA graph replay measurements over M={1, 2, 3, 4, 6, 8, 12, 16}.
+# Only points that beat F.linear in both hot-cache and L2-flush measurements
+# without aux-stream contention against routed MoE experts are retained.
 QWEN4_EXP_SM80_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
     # mlp.shared_expert_gate.
     (1, 2048): {
@@ -955,10 +955,101 @@ QWEN4_EXP_SM80_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
         3: SkinnyGemmConfig(3, 128, 1, k_unroll=2, static_k=8192),
         4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, static_k=8192),
     },
-    # lm_head.
+    # lm_head (TP=1).
     (248320, 2048): {
         1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, static_k=2048),
         2: SkinnyGemmConfig(2, 64, 2, k_unroll=2, static_k=2048),
+    },
+    # --- Qwen4-35B-A3B TP=2 sharded shapes ---
+    # linear_attn.in_proj_ba (TP=2).
+    (32, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=4, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, k_unroll=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, static_k=2048),
+    },
+    # shared_expert.gate_up_proj (TP=2; M<=2 avoids aux-stream MoE contention).
+    (512, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 2, k_unroll=4, vector_width=4, static_k=2048),
+    },
+    # shared_expert.down_proj (TP=2; M<=2 avoids aux-stream MoE contention).
+    (2048, 256): {
+        1: SkinnyGemmConfig(1, 32, 4, k_unroll=2),
+        2: SkinnyGemmConfig(2, 32, 4, k_unroll=4),
+    },
+    # self_attn.qkv_proj + index_qk (TP=2).
+    (5248, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=4, static_k=2048),
+    },
+    # linear_attn.in_proj_qkvz (TP=2).
+    (6144, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 2, k_unroll=4, static_k=2048),
+    },
+    # lm_head (TP=2).
+    (124160, 2048): {
+        1: SkinnyGemmConfig(1, 128, 4, k_unroll=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 4, k_unroll=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 4, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 4, k_unroll=2, static_k=2048),
+    },
+    # --- Qwen4-35B-A3B TP=4 sharded shapes ---
+    # linear_attn.in_proj_ba (TP=4).
+    (16, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, k_unroll=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, k_unroll=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, static_k=2048),
+    },
+    # shared_expert.down_proj (TP=4; M<=2 avoids aux-stream MoE contention).
+    (2048, 128): {
+        1: SkinnyGemmConfig(1, 32, 4, k_unroll=4, vector_width=4),
+        2: SkinnyGemmConfig(2, 32, 4, k_unroll=2, vector_width=4),
+    },
+    # GDN and QSA out_proj (TP=4).
+    (2048, 1024): {
+        1: SkinnyGemmConfig(1, 128, 1),
+        2: SkinnyGemmConfig(2, 64, 1, vector_width=4, static_k=1024),
+        3: SkinnyGemmConfig(3, 32, 2, static_k=1024),
+        4: SkinnyGemmConfig(4, 32, 2, k_unroll=4, vector_width=4, static_k=1024),
+        6: SkinnyGemmConfig(6, 32, 2, k_unroll=4, static_k=1024),
+        8: SkinnyGemmConfig(8, 32, 2, k_unroll=2, static_k=1024),
+    },
+    # self_attn.qkv_proj + replicated KV/index_qk (TP=4).
+    (3200, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 4, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 2, k_unroll=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 2, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    # linear_attn.in_proj_qkvz (TP=4).
+    (3072, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 4, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 2, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 2, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 2, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    # lm_head (TP=4).
+    (62080, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2),
+        2: SkinnyGemmConfig(2, 128, 4, k_unroll=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 4, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 4, k_unroll=2, static_k=2048),
     },
 }
 
