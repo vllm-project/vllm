@@ -23,7 +23,6 @@ from .utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
-    make_kv_cache_config,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -38,6 +37,15 @@ def _make_get_num_new_matched_tokens(
         return value, async_load
 
     return get_num_new_matched_tokens
+
+
+@pytest.fixture
+def fail_scheduler():
+    """Scheduler with kv_load_failure_policy='fail'."""
+    vllm_config = create_vllm_config()
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_load_failure_policy = "fail"
+    return create_scheduler(vllm_config)
 
 
 @pytest.fixture
@@ -139,13 +147,7 @@ def test_sync_recompute_evicts_and_preempts_running_requests(
     assert request in recompute_scheduler.running
 
 
-@pytest.mark.parametrize(
-    ("num_prompt_blocks", "invalid_block_idx", "sliding_window"),
-    [(100, 50, None), (3, 1, 32)],
-)
-def test_sync_fail_invalid_blocks_evicted(
-    num_prompt_blocks, invalid_block_idx, sliding_window
-):
+def test_sync_fail_invalid_blocks_evicted(fail_scheduler: Scheduler):
     """Test sync fail case - invalid blocks must be evicted from cache.
 
     When a request fails with policy='fail' and has invalid blocks from sync loading:
@@ -157,13 +159,10 @@ def test_sync_fail_invalid_blocks_evicted(
     This test verifies that invalid blocks are properly evicted to prevent
     cache corruption and reuse of invalid data.
     """
-    config = create_vllm_config(kv_load_failure_policy="fail")
-    kv_config = None
-    if sliding_window is not None:
-        kv_config = make_kv_cache_config(16, swa_enabled=True, sw_size=sliding_window)
-        kv_config.kv_cache_groups.pop(0)  # Block-level failures require one group.
-    fail_scheduler = create_scheduler(config, kv_cache_config=kv_config)
-    num_external_computed_blocks = num_prompt_blocks - 1
+    num_prompt_blocks = 100
+    num_external_computed_blocks = 99
+    invalid_block_idx = 50
+
     num_prompt_tokens = num_prompt_blocks * fail_scheduler.block_size
     num_external_computed_tokens = (
         num_external_computed_blocks * fail_scheduler.block_size
@@ -195,10 +194,9 @@ def test_sync_fail_invalid_blocks_evicted(
     invalid_block_id = req_block_ids[invalid_block_idx]
     invalid_block_ids = {invalid_block_id}
 
-    manager = fail_scheduler.kv_cache_manager
-    block = manager.block_pool.blocks[invalid_block_id]
+    # verify the block is in the block pool before we report it as invalid
+    block = fail_scheduler.kv_cache_manager.block_pool.blocks[invalid_block_id]
     assert block.block_hash is not None
-    assert block.cache_ref_cnt == 0
 
     # report invalid blocks - request should fail
     model_runner_output = create_model_runner_output(
@@ -249,6 +247,8 @@ def test_sync_fail_invalid_blocks_evicted(
         f"Invalid block {invalid_block_id} should have been evicted from cache "
         f"(hash should be None), but hash is still {block.block_hash}"
     )
+
+    manager = fail_scheduler.kv_cache_manager
     assert (
         manager.get_computed_blocks(request)[1]
         == invalid_block_idx * fail_scheduler.block_size

@@ -23,7 +23,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
     collect_finished_decode_states,
 )
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_down
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
@@ -98,30 +99,109 @@ def _req_status(config: SchedulerOffloadConfig, request) -> RequestOffloadState:
 
 
 @pytest.mark.cpu_test
+def test_collect_finished_decode_states_uses_common_grid_384_768():
+    """Finish offload aligns with Core sparse retention at lcm(384, 768)."""
+    config = _hybrid_scheduler_config(attn_block_size=384, mamba_block_size=384, dcp=2)
+    assert config.scheduler_block_size == 768
+
+    prompt_tokens = 48
+    computed_tokens = 2784
+    request = create_request(
+        num_tokens=prompt_tokens, block_size=config.tokens_per_hash
+    )
+    _finish_request(
+        request,
+        computed_tokens=computed_tokens,
+        tokens_per_hash=config.tokens_per_hash,
+    )
+    request.status = RequestStatus.FINISHED_STOPPED
+    mamba_block_idx = 2304 // config.kv_group_configs[1].tokens_per_block - 1
+    block_ids = (
+        [list(range(10))],
+        [0] * mamba_block_idx + [42],
+    )
+
+    states = collect_finished_decode_states(
+        config, _req_status(config, request), block_ids
+    )
+    assert states == [(1, 42, 2304)]
+    assert all(boundary != 2688 for _, _, boundary in states)
+
+
+@pytest.mark.cpu_test
+def test_collect_finished_decode_states_equal_block_sizes():
+    """When lcm equals the Mamba block, behavior matches the prior per-group rule."""
+    block_size = 16
+    config = _hybrid_scheduler_config(
+        attn_block_size=block_size, mamba_block_size=block_size, dcp=1
+    )
+    assert config.scheduler_block_size == block_size
+
+    prompt_tokens = 48
+    computed_tokens = 107
+    request = create_request(
+        num_tokens=prompt_tokens, block_size=config.tokens_per_hash
+    )
+    _finish_request(
+        request,
+        computed_tokens=computed_tokens,
+        tokens_per_hash=config.tokens_per_hash,
+    )
+    request.status = RequestStatus.FINISHED_STOPPED
+    mamba_block_idx = 96 // block_size - 1
+    block_ids = ([list(range(10))], [0] * mamba_block_idx + [7])
+
+    states = collect_finished_decode_states(
+        config, _req_status(config, request), block_ids
+    )
+    assert states == [(1, 7, 96)]
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "block_size,dcp,prompt_tokens,computed_tokens,in_flight,lookahead,boundary",
+    (
+        "attn_block_size",
+        "mamba_block_size",
+        "dcp",
+        "prompt_tokens",
+        "computed_tokens",
+        "in_flight_tokens",
+        "num_speculative_tokens",
+    ),
     [
-        (16, 1, 48, 107, 0, 0, 96),
-        # The common boundary is a multiple of 768 even with 384-token states.
-        (384, 2, 48, 2784, 0, 0, 2304),
-        # The state at 112 is still in flight.
-        (16, 1, 48, 112, 5, 0, 96),
-        # No completed boundary beyond the prompt.
-        (16, 1, 112, 115, 0, 0, None),
-        # Async MTP confirms 107 tokens, enough to hash the state at 96.
-        (16, 1, 48, 112, 5, 1, 96),
-        # At exactly 96, lookahead leaves the last block unhashed.
-        (16, 1, 48, 96, 0, 1, None),
+        # Equal block sizes: the common grid is the Mamba block.
+        (16, 16, 1, 48, 107, 0, 0),
+        # lcm(384 * 2, 384): the retained boundary is the common grid, not the
+        # Mamba block that `num_computed_tokens` alone would pick.
+        (384, 384, 2, 48, 2784, 0, 0),
+        # Async scheduling: the last 5 tokens are still in flight, so the
+        # confirmed boundary is 96 (not the 112 `num_computed_tokens` gives).
+        (16, 16, 1, 48, 112, 5, 0),
+        # The last common boundary is still inside the prompt: Core keeps no
+        # decode state, so no checkpoint may be stored.
+        (16, 16, 1, 112, 115, 0, 0),
+        # Async MTP: lookahead=1 with confirmed=107 keeps the boundary at 96.
+        (16, 16, 1, 48, 112, 5, 1),
+        # Lookahead=1 lags at exact boundary 96 (80 hashed): neither Core nor
+        # the connector stores 96.
+        (16, 16, 1, 48, 96, 0, 1),
     ],
 )
-def test_collect_finished_decode_states(
-    block_size, dcp, prompt_tokens, computed_tokens, in_flight, lookahead, boundary
+def test_collect_finished_decode_states_matches_core_decode_resume_idx(
+    attn_block_size: int,
+    mamba_block_size: int,
+    dcp: int,
+    prompt_tokens: int,
+    computed_tokens: int,
+    in_flight_tokens: int,
+    num_speculative_tokens: int,
 ):
+    """The finish-time store picks the block Core keeps as its resume state."""
     config = _hybrid_scheduler_config(
-        attn_block_size=block_size,
-        mamba_block_size=block_size,
+        attn_block_size=attn_block_size,
+        mamba_block_size=mamba_block_size,
         dcp=dcp,
-        num_speculative_tokens=lookahead,
+        num_speculative_tokens=num_speculative_tokens,
     )
     request = create_request(
         num_tokens=prompt_tokens, block_size=config.tokens_per_hash
@@ -130,16 +210,60 @@ def test_collect_finished_decode_states(
         request,
         computed_tokens=computed_tokens,
         tokens_per_hash=config.tokens_per_hash,
-        lookahead=lookahead,
+        lookahead=num_speculative_tokens,
     )
     request.status = RequestStatus.FINISHED_STOPPED
-    request.num_in_flight_tokens = in_flight
+    request.num_in_flight_tokens = in_flight_tokens
 
-    blocks = list(range(1, cdiv(computed_tokens, block_size) + 1))
-    states = collect_finished_decode_states(
-        config, _req_status(config, request), ([], blocks)
+    # The Mamba group of a real Core manager, on the same common grid.
+    num_mamba_blocks = cdiv(computed_tokens, mamba_block_size)
+    block_pool = BlockPool(
+        num_gpu_blocks=num_mamba_blocks + 1,
+        enable_caching=True,
+        hash_block_size=config.tokens_per_hash,
+        num_hash_lookahead_tokens=num_speculative_tokens,
     )
-    if boundary is None:
+    manager = MambaManager(
+        make_kv_cache_group(
+            ["mamba_layer"],
+            MambaSpec(
+                block_size=mamba_block_size, shapes=((1, 1),), dtypes=(torch.float32,)
+            ),
+            MambaManager,
+            MambaManager.config(
+                enable_prefix_caching=True,
+                num_speculative_blocks=1 if num_speculative_tokens else 0,
+            ),
+        ),
+        block_pool=block_pool,
+        enable_caching=True,
+        kv_cache_group_id=1,
+        scheduler_block_size=config.scheduler_block_size,
+        retention_interval=0,
+    )
+    blocks = block_pool.get_new_blocks(num_mamba_blocks)
+    manager.req_to_blocks[request.request_id] = blocks
+
+    confirmed_tokens = max(0, computed_tokens - in_flight_tokens)
+    core_idx = manager._decode_resume_block_idx(
+        request.request_id, confirmed_tokens, request.num_prompt_tokens
+    )
+    manager.cache_blocks_on_free(request)
+    cached_by_core = (
+        core_idx is not None
+        and core_idx < len(blocks)
+        and not blocks[core_idx].is_null
+        and blocks[core_idx].block_hash is not None
+    )
+    block_ids = ([], [block.block_id for block in blocks])
+    states = collect_finished_decode_states(
+        config, _req_status(config, request), block_ids
+    )
+
+    if not cached_by_core:
         assert states == []
-    else:
-        assert states == [(1, blocks[boundary // block_size - 1], boundary)]
+        return
+    assert core_idx is not None
+    boundary = (core_idx + 1) * mamba_block_size
+    assert boundary == round_down(confirmed_tokens, config.scheduler_block_size)
+    assert states == [(1, blocks[core_idx].block_id, boundary)]

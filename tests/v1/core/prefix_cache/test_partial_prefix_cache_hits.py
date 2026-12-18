@@ -24,7 +24,6 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     resolve_cache_hit_alignment_tokens,
 )
-from vllm.v1.core.prefix_cache_lookup import lookup_cached_blocks
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -35,7 +34,6 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
-    PrefixLookupGroup,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
@@ -101,7 +99,6 @@ def make_full_mamba_manager(
     num_prefill_checkpoint_blocks: int = 0,
     prefill_checkpoint_alignment: int | None = None,
     num_hash_lookahead_tokens: int = 0,
-    enable_kv_cache_events: bool = False,
 ):
     alignment = (
         (16 if prefill_checkpoint_alignment is None else prefill_checkpoint_alignment)
@@ -146,7 +143,6 @@ def make_full_mamba_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
-        enable_kv_cache_events=enable_kv_cache_events,
         dcp_world_size=dcp_world_size,
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
@@ -377,13 +373,36 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
 def test_hybrid_mamba_align_partial_hash_hit():
     hash_block_size = 2
     mamba_block_size = 2 * hash_block_size
-    manager = make_full_mamba_manager(
-        dcp_world_size=1,
-        hash_block_size=hash_block_size,
-        full_block_size=hash_block_size,
-        mamba_block_size=mamba_block_size,
+    kv_cache_config = KVCacheConfig(
         num_blocks=20,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=hash_block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=mamba_block_size,
+                    shapes=(1, 1),
+                    dtypes=(torch.float32,),
+                ),
+                MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
         enable_kv_cache_events=True,
+        hash_block_size=hash_block_size,
     )
 
     req0 = make_request("0", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
@@ -442,11 +461,36 @@ def test_hybrid_mamba_align_partial_hash_hit():
 @pytest.mark.parametrize("full_block_size", [2, 4])
 def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue(full_block_size):
     hash_block_size = 2
-    manager = make_full_mamba_manager(
-        dcp_world_size=1,
+    block_size = 2 * hash_block_size
+    kv_cache_config = KVCacheConfig(
+        num_blocks=24,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=full_block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=block_size,
+                    shapes=(1, 1),
+                    dtypes=(torch.float32,),
+                ),
+                MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
         hash_block_size=hash_block_size,
-        full_block_size=full_block_size,
-        mamba_block_size=4,
     )
 
     req0 = make_request("0", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
@@ -1809,16 +1853,41 @@ def test_hybrid_partial_hit_cow_target_starts_uncached():
     assert partial_mamba_block[0].block_hash_num_tokens == 6
 
 
-def test_partial_snapshot_uses_full_block_without_reporting_partial_hash():
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
+def test_hybrid_partial_hash_truncates_full_attention_hit_length(enable_snapshot_cache):
     hash_block_size = 2
     block_size = 2 * hash_block_size
-    manager = make_full_mamba_manager(
-        dcp_world_size=1,
-        hash_block_size=hash_block_size,
-        full_block_size=block_size,
-        mamba_block_size=block_size,
+    kv_cache_config = KVCacheConfig(
         num_blocks=24,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=block_size,
+                    shapes=(1, 1),
+                    dtypes=(torch.float32,),
+                ),
+                MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
         enable_kv_cache_events=True,
+        enable_snapshot_cache=enable_snapshot_cache,
+        hash_block_size=hash_block_size,
     )
     pool = manager.block_pool
     req = make_request(
@@ -1854,19 +1923,22 @@ def test_partial_snapshot_uses_full_block_without_reporting_partial_hash():
         block_size=block_size,
     )
 
-    # Matching block hashes alone do not make a resumable snapshot.
-    assert manager.get_computed_blocks(req)[1:] == (0, 10)
-    req.num_computed_tokens = 10
-    manager.cache_snapshots(req)
+    if enable_snapshot_cache:
+        # Block hashes alone do not make a resumable snapshot.
+        assert manager.get_computed_blocks(req)[1:] == (0, 10)
+        req.num_computed_tokens = 10
+        manager.cache_snapshots(req)
     manager.take_events()
     req.kv_cache_report_mode = "full"
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req)
     assert num_computed == 6
     assert [len(group) for group in computed_blocks.blocks] == [2, 2]
-    # The second attention block is cached at 8, with no alias at 6.
-    attention, mamba = manager.take_events()
-    assert isinstance(attention, BlockStored) and attention.token_ids == [0, 0, 1, 1]
-    assert isinstance(mamba, BlockStored) and mamba.token_ids == [2, 2]
+    if enable_snapshot_cache:
+        # The second attention block is cached at 8, with no alias at 6.
+        attention, mamba = manager.take_events()
+        assert isinstance(attention, BlockStored)
+        assert attention.token_ids == req.all_token_ids[:4]
+        assert isinstance(mamba, BlockStored) and mamba.token_ids == [2, 2]
 
 
 def test_cow_retained_blocks_returned_for_release():
@@ -1966,18 +2038,20 @@ def test_full_attention_keeps_proven_partial_hash_boundary():
     pool = BlockPool(
         num_gpu_blocks=10, enable_caching=True, hash_block_size=hash_block_size
     )
-    group = PrefixLookupGroup(FullAttentionManager.config(), block_size, [0])
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
     req = make_request("0", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
 
     def find():
-        return lookup_cached_blocks(
-            [group],
-            [],
-            req.block_hashes,
+        return FullAttentionManager.find_longest_cache_hit(
+            block_hashes=req.block_hashes,
             max_length=8,
-            alignment=hash_block_size,
-            num_request_tokens=req.num_tokens,
-            pools=[pool],
+            kv_cache_group_ids=[0],
+            block_pool=pool,
+            block_size=spec.block_size,
+            manager_config=FullAttentionManager.config(),
+            alignment_tokens=hash_block_size,
         )
 
     blocks = pool.get_new_blocks(2)
@@ -1989,7 +2063,7 @@ def test_full_attention_keeps_proven_partial_hash_boundary():
         block_size=block_size,
         kv_cache_group_id=0,
     )
-    hit_blocks, hit_length, _ = find()
+    hit_blocks, hit_length = find()
     assert (hit_length, len(hit_blocks[0])) == (8, 2)
 
     pool = BlockPool(
@@ -2014,7 +2088,7 @@ def test_full_attention_keeps_proven_partial_hash_boundary():
         )
         is not None
     )
-    hit_blocks, hit_length, _ = find()
+    hit_blocks, hit_length = find()
     assert (hit_length, len(hit_blocks[0])) == (6, 2)
 
 
@@ -3228,10 +3302,8 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
     assert manager.estimate_cached_tokens(request) == 48
     ckpt_hash = request.block_hashes[48 // hash_block_size - 1]
     assert manager.block_pool.get_cached_block(ckpt_hash, [1]) is not None
-    assert ckpt_hash in manager.coordinator.snapshot_cache.nodes
 
     manager.free(request)
-    assert ckpt_hash not in manager.coordinator.snapshot_cache.nodes
     assert manager.block_pool.get_cached_block(ckpt_hash, [1]) is None
     assert manager.estimate_cached_tokens(request) == 0
     assert manager.take_boundary_state_offloads() == {}

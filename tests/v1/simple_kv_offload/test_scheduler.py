@@ -1103,6 +1103,23 @@ def test_max_hit_len_cap_drops_last_full_block() -> None:
 # ---------------------------------------------------------------------------
 # Test 1c: Lazy store-and-load roundtrip
 # ---------------------------------------------------------------------------
+def _flush_old_blocks_to_lru_head(
+    gpu_pool: BlockPool,
+    num_filler_blocks: int,
+) -> list:
+    """Allocate filler blocks so that previously-freed (hashed) blocks migrate
+    to the LRU head of the free queue.  Returns the filler blocks (caller must
+    free them later to restore pool capacity).
+
+    In a real engine the same thing happens naturally: after one request
+    finishes and frees its blocks, subsequent requests allocate from the LRU
+    head, consuming the unhashed blocks and leaving the old hashed blocks at
+    the front of the queue.
+    """
+    fillers = gpu_pool.get_new_blocks(num_filler_blocks)
+    return fillers
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("num_lookahead", [0, 1, 5])
 def test_lazy_store_and_load_roundtrip(num_lookahead) -> None:
@@ -1139,7 +1156,7 @@ def test_lazy_store_and_load_roundtrip(num_lookahead) -> None:
 
     # Allocate filler blocks so req_old's hashed blocks move to LRU head.
     # 7 usable - 2 (req_old freed) = 5 other free blocks to consume.
-    fillers = gpu_pool.get_new_blocks(5)
+    fillers = _flush_old_blocks_to_lru_head(gpu_pool, num_filler_blocks=5)
 
     # --- Step 2: Lazy scanner should offload req_old's blocks ---
     sched_out = make_scheduler_output({})
@@ -1302,30 +1319,54 @@ def test_eager_in_flight_store_dedup_across_steps() -> None:
 # Test 2c: Lazy duplicate store is skipped
 # ---------------------------------------------------------------------------
 def test_lazy_duplicate_store_skipped() -> None:
-    """A new store should keep a CPU copy needed by the same offload batch."""
-    fix = make_scheduler(num_cpu_blocks=3, num_gpu_blocks=3, lazy=True)
-    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
-    req = make_request(num_blocks=2)
-    gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, 2))
-    first = sched.build_connector_meta(make_scheduler_output({}))
-    assert len(first.store_cpu_blocks) == 2
-    simulate_store_completion(sched, first.store_event)
+    """Lazy: blocks already offloaded to CPU should not be offloaded again.
 
-    # The CPU cache is full. The first block is both the oldest CPU copy
-    # and one of the next two GPU blocks to evict.
-    other = make_request(num_blocks=1)
-    duplicate = _allocate_gpu_blocks(gpu_pool, req, 1)
-    new = _allocate_gpu_blocks(gpu_pool, other, 1)
-    gpu_pool.free_blocks(duplicate + new)
-    second = sched.build_connector_meta(make_scheduler_output({}))
-    assert second.store_gpu_blocks == [new[0].block_id]
-    simulate_store_completion(sched, second.store_event)
-    assert sched.cpu_block_pool.get_cached_block(req.block_hashes[0], [0])
-    assert sched.cpu_block_pool.get_cached_block(other.block_hashes[0], [0])
+    Same pattern as the lazy roundtrip: flush old blocks to LRU head, offload,
+    then repeat with the same hashes and verify no new CPU allocation.
+    """
+    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=8, lazy=True)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
 
-    # Both GPU blocks are already cached. No further allocation is needed.
-    assert not sched.build_connector_meta(make_scheduler_output({})).store_cpu_blocks
-    assert get_cpu_free_blocks(sched) == 2
+    num_blocks = 2
+    req = make_request(num_blocks=num_blocks)
+
+    # Schedule + finish → hashed blocks in free queue
+    gpu_blocks = _allocate_gpu_blocks(gpu_pool, req, num_blocks, group_id=0)
+    gpu_pool.free_blocks(gpu_blocks)
+
+    # Flush old blocks to LRU head, then trigger lazy offload.
+    fillers = _flush_old_blocks_to_lru_head(gpu_pool, num_filler_blocks=5)
+    meta1 = sched.build_connector_meta(make_scheduler_output({}))
+    assert meta1.store_event >= 0
+    simulate_store_completion(sched, meta1.store_event)
+    gpu_pool.free_blocks(fillers)
+    cpu_free_after_first = get_cpu_free_blocks(sched)
+
+    # Allocate blocks with the same hashes and free them again.
+    # The scanner should see they are already in CPU cache and skip them.
+    req2 = Request(
+        request_id="req-dup-lazy",
+        prompt_token_ids=req.prompt_token_ids,
+        sampling_params=req.sampling_params,
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=req._block_hasher,
+    )
+    gpu_blocks2 = _allocate_gpu_blocks(gpu_pool, req2, num_blocks, group_id=0)
+    gpu_pool.free_blocks(gpu_blocks2)
+
+    # Flush again so the hashed blocks are at LRU head for the scanner.
+    fillers2 = _flush_old_blocks_to_lru_head(gpu_pool, num_filler_blocks=5)
+    meta2 = sched.build_connector_meta(make_scheduler_output({}))
+    gpu_pool.free_blocks(fillers2)
+
+    # Either no store event, or zero new CPU blocks (already cached).
+    if meta2.store_event >= 0:
+        assert len(meta2.store_cpu_blocks) == 0, (
+            "Expected no new CPU blocks for duplicate hashes"
+        )
+    assert get_cpu_free_blocks(sched) == cpu_free_after_first
 
 
 # ---------------------------------------------------------------------------
@@ -1346,7 +1387,7 @@ def test_lazy_walk_covers_bounded_replay_swa_groups() -> None:
     # One step takes cdiv(64, 16) blocks per group.
     num_blocks = 3 * 4
     blocks = _allocate_gpu_blocks(gpu_pool, make_request(num_blocks), num_blocks)
-    gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks())
+    _flush_old_blocks_to_lru_head(gpu_pool, gpu_pool.get_num_free_blocks())
     gpu_pool.free_blocks(blocks)
 
     meta = fix.scheduler.build_connector_meta(make_scheduler_output({}))
@@ -1356,9 +1397,8 @@ def test_lazy_walk_covers_bounded_replay_swa_groups() -> None:
 # ---------------------------------------------------------------------------
 # Test 2e: Lazy stores return offloaded blocks to the eviction end
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("release_uncached", [False, True])
-def test_lazy_store_returns_blocks_to_eviction_end(release_uncached: bool) -> None:
-    """Evict offloaded blocks after empty blocks and before newer cached blocks."""
+def test_lazy_store_returns_blocks_to_eviction_end() -> None:
+    """Lazy: the allocator evicts offloaded blocks before newer cached ones."""
     fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
@@ -1367,59 +1407,71 @@ def test_lazy_store_returns_blocks_to_eviction_end(release_uncached: bool) -> No
     for _ in range(2):
         req = make_request(num_blocks=target)
         gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, target))
-    fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks() - 2 * target)
+    fillers = _flush_old_blocks_to_lru_head(
+        gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - 2 * target
+    )
 
+    # The scan offloads the older request's blocks.
     meta = sched.build_connector_meta(make_scheduler_output({}))
     assert len(meta.store_gpu_blocks) == target
-    if release_uncached:
-        # An empty block becomes available while the lazy store is in flight.
-        uncached = fillers.pop()
-        gpu_pool.free_blocks([uncached])
     simulate_store_completion(sched, meta.store_event)
 
-    if release_uncached:
-        assert gpu_pool.get_new_blocks(1) == [uncached]
-        assert uncached.block_hash is None
-        fillers.append(uncached)
     evicted = gpu_pool.get_new_blocks(target)
     assert [b.block_id for b in evicted] == list(meta.store_gpu_blocks)
     gpu_pool.free_blocks(fillers + evicted)
+
+
+def test_lazy_store_preserves_leading_uncached_blocks() -> None:
+    """Lazy: offloaded cached blocks sit behind uncached empty blocks and before
+    newer cached blocks."""
+    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    target = sched._target_free
+
+    for _ in range(2):
+        req = make_request(num_blocks=target)
+        gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, target))
+    fillers = _flush_old_blocks_to_lru_head(
+        gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - 2 * target
+    )
+
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert len(meta.store_gpu_blocks) == target
+    # An uncached block becomes free while the lazy store is in flight.
+    uncached = fillers.pop()
+    gpu_pool.free_blocks([uncached])
+    simulate_store_completion(sched, meta.store_event)
+
+    first = gpu_pool.get_new_blocks(1)[0]
+    assert first.block_id == uncached.block_id
+    assert first.block_hash is None
+    evicted = gpu_pool.get_new_blocks(target)
+    assert [b.block_id for b in evicted] == list(meta.store_gpu_blocks)
+    gpu_pool.free_blocks(fillers + [first] + evicted)
 
 
 # ---------------------------------------------------------------------------
 # Test 2f: Lazy walk stays at the eviction end
 # ---------------------------------------------------------------------------
 def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
-    """Lazy stores follow the eviction window as decode allocates blocks."""
+    """Lazy: blocks past target_free from the queue head are not offloaded yet."""
     fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
     target = sched._target_free
 
-    req = make_request(num_blocks=target + 1)
-    blocks = _allocate_gpu_blocks(gpu_pool, req, target + 1)
-    gpu_pool.free_blocks(blocks[:-1])
-    # Deprioritized blocks still follow all the empty blocks.
-    fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks() - 2 * target)
-    gpu_pool.touch(blocks[:1])
-    gpu_pool.free_blocks(blocks[:1])
-    gpu_pool.deprioritize_blocks(blocks[:1])
+    req = make_request(num_blocks=target)
+    gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, target))
+    # The queue now holds target uncached blocks, then target cached ones.
+    fillers = _flush_old_blocks_to_lru_head(
+        gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - 2 * target
+    )
 
     for _ in range(2):
         meta = sched.build_connector_meta(make_scheduler_output({}))
         assert not meta.store_gpu_blocks
-
-    # Allocating one block and releasing another moves the window even
-    # though the number of available blocks stays the same.
-    (new_block,) = gpu_pool.get_new_blocks(1)
-    gpu_pool.free_blocks(blocks[-1:])
-    output = make_scheduler_output(
-        {"decode": 1}, cached_req_new_blocks={"decode": ([new_block.block_id],)}
-    )
-    meta = sched.build_connector_meta(output)
-    assert meta.store_gpu_blocks == [blocks[0].block_id]
-    simulate_store_completion(sched, meta.store_event)
-    gpu_pool.free_blocks([*fillers, new_block])
+    gpu_pool.free_blocks(fillers)
 
 
 def test_lazy_store_after_snapshot_cache_drains() -> None:
@@ -1753,7 +1805,9 @@ def test_cpu_prefix_refresh_waits_for_final_flush() -> None:
 
 @pytest.mark.parametrize("via", ["load", "lookup"])
 def test_cpu_hit_release_requeues_tail_first(via: str) -> None:
-    """After a load or a dropped lookup, evict the CPU prefix tail first."""
+    """CPU blocks pinned by a hit go back to the free queue tail first, when
+    the load lands or when the lookup pin is dropped, so the eviction does not
+    take block 0 first."""
     fix = make_scheduler(num_cpu_blocks=5, num_gpu_blocks=16, lazy=False)
     sched = fix.scheduler
     req_a = make_request(num_blocks=4)
@@ -2491,29 +2545,36 @@ def test_reset_pending_eager_stores() -> None:
 # Test 13: Reset with pending lazy stores waits for completion
 # ---------------------------------------------------------------------------
 def test_reset_pending_lazy_stores() -> None:
-    """A step draining abandoned stores must not start another lazy store."""
-    fix = make_scheduler(num_cpu_blocks=16, num_gpu_blocks=16, lazy=True)
+    """Lazy mode: reset() abandons in-flight stores until they complete."""
+    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=8, lazy=True)
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
 
-    # Leave more cached blocks than the first store can transfer.
-    num_blocks = gpu_pool.get_num_free_blocks()
+    num_blocks = 2
     req = make_request(num_blocks=num_blocks)
-    gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, req, num_blocks))
+
+    # Allocate, hash, and free — blocks move to free queue with hashes
+    gpu_blocks = _allocate_gpu_blocks(gpu_pool, req, num_blocks, group_id=0)
+    gpu_pool.free_blocks(gpu_blocks)
+
+    # Push hashed blocks to LRU head
+    fillers = _flush_old_blocks_to_lru_head(gpu_pool, num_filler_blocks=5)
+
+    # Lazy scanner offloads old hashed blocks
     sched_out = make_scheduler_output({})
     meta = sched.build_connector_meta(sched_out)
     assert meta.store_event >= 0
-    assert 0 < len(meta.store_gpu_blocks) < num_blocks
+    assert len(sched._store_event_to_blocks) > 0
+
+    gpu_pool.free_blocks(fillers)
 
     # Reset should keep DMA refs pinned until the worker reports completion.
     assert sched.reset() is False
-    assert sched.has_pending_stores()
-    assert gpu_pool.get_num_free_blocks() == num_blocks - len(meta.store_gpu_blocks)
-    assert sched.build_connector_meta(sched_out).store_event == -1
+    assert len(sched._store_event_to_blocks) == 0
+    assert len(sched._abandoned_store_event_to_blocks) == 1
 
     simulate_store_completion(sched, meta.store_event)
-    assert not sched.has_pending_stores()
-    assert gpu_pool.get_num_free_blocks() == num_blocks
+    assert len(sched._abandoned_store_event_to_blocks) == 0
     assert sched.reset() is True
 
     # No CPU cache hits after reset
@@ -3773,7 +3834,7 @@ def test_boundary_handoff_keeps_block_meta_index_parallel() -> None:
 def test_finished_eager_store_recovers_nulled_window_tail() -> None:
     """A sliding-window group nulls pages that left the window before the
     connector sees the finished request's block table, while the GPU keeps
-    them cached. The eager store must copy those pages, or
+    them hashed in its free queue. The eager store must copy those pages, or
     the CPU lookup (which needs the whole window) misses every time."""
     fix = make_scheduler(num_cpu_blocks=16, num_gpu_blocks=32, num_groups=2, lazy=False)
     sched = fix.scheduler

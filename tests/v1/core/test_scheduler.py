@@ -9854,9 +9854,7 @@ def test_hybrid_per_group_hit_divergence_with_connector(
         block_size=block_size,
         req_ids=["replay"],
     )
-    _, per_group_hits = manager.coordinator.find_connector_cache_hits(
-        replay.block_hashes, replay.num_tokens - 1
-    )
+    per_group_hits = manager.get_num_cached_tokens_per_group(replay)
     assert per_group_hits == (2 * block_size, 4 * block_size)  # diverged
 
     scheduler.add_request(replay)
@@ -9942,9 +9940,7 @@ def test_hybrid_fa_deeper_hit_respects_connector_lookup_policy(
         block_size=block_size,
         req_ids=["replay"],
     )
-    _, per_group_hits = manager.coordinator.find_connector_cache_hits(
-        replay.block_hashes, replay.num_tokens - 1
-    )
+    per_group_hits = manager.get_num_cached_tokens_per_group(replay)
     assert per_group_hits == (4 * block_size, 1 * block_size)  # FA deeper
 
     scheduler.add_request(replay)
