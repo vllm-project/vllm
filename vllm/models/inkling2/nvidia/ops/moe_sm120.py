@@ -8,6 +8,7 @@ R8c4/R128c4 layout and its four-or-six quantization and outer row scales.
 
 import torch
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -180,6 +181,7 @@ def bmm(
             and n == 2304
             and k in (1152, 2304)
             and current_platform.is_device_capability_family(120)
+            and not envs.VLLM_BATCH_INVARIANT
         )
         if native_mxfp8:
             block_n, block_t, num_warps = 128, 64, 4
