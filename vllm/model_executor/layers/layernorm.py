@@ -9,17 +9,14 @@ import torch.nn.functional as F
 # Import kernels
 import vllm.kernels  # noqa: F401
 from vllm import envs, ir
+from vllm.kernels.triton.fused_add_layer_norm import (
+    MAX_FUSED_LAYER_NORM_SIZE,
+    fused_add_layer_norm,
+)
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
-
-if HAS_TRITON:
-    from vllm.kernels.triton.fused_add_layer_norm import (
-        MAX_FUSED_LAYER_NORM_SIZE,
-        fused_add_layer_norm,
-    )
 
 
 def poly_norm(
@@ -108,34 +105,30 @@ class RMSNorm(CustomOp):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        pass_weight = self.pass_weight_add if residual is not None else self.pass_weight
+        weight = self.weight.data if pass_weight else None
         if envs.VLLM_BATCH_INVARIANT:
             assert self.variance_size_override is None, (
                 "Batch invariance is not supported for variance_size_override"
             )
-            pass_weight = (
-                self.pass_weight_add if residual is not None else self.pass_weight
-            )
             return rms_norm_batch_invariant(
-                x,
-                self.weight.data if pass_weight else None,
-                self.variance_epsilon,
-                residual=residual,
+                x, weight, self.variance_epsilon, residual=residual
             )
 
         # VLLM_COMPILE sets global IR priority to "native" for Inductor;
         # eager enforce_enable callers (e.g. ViTs) invoke vllm_c directly.
-        if self._enforce_enable and self.variance_size_override is None:
+        if (
+            self._enforce_enable
+            and self.variance_size_override is None
+            and (weight is None or weight.dtype == x.dtype)
+        ):
             if residual is None:
-                op = ir.ops.rms_norm
-                weight = self.weight.data if self.pass_weight else None
-                args: tuple = (x, weight, self.variance_epsilon)
-            else:
-                op = ir.ops.fused_add_rms_norm
-                weight = self.weight.data if self.pass_weight_add else None
-                args = (x, residual, weight, self.variance_epsilon)
-            impl = op.impls.get("vllm_c")
-            if impl is not None and impl.supports_args(*args):
-                return impl.impl_fn(*args)
+                return ir.ops.rms_norm.impls["vllm_c"].impl_fn(
+                    x, weight, self.variance_epsilon
+                )
+            return ir.ops.fused_add_rms_norm.impls["vllm_c"].impl_fn(
+                x, residual, weight, self.variance_epsilon
+            )
 
         return self.forward_native(x, residual)
 
@@ -313,15 +306,14 @@ class LayerNorm(CustomOp):
         scale: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if (
-            residual is None
-            or not HAS_TRITON
-            or envs.VLLM_BATCH_INVARIANT
-            or self.normalized_shape[0] > MAX_FUSED_LAYER_NORM_SIZE
+            residual is not None
+            and not envs.VLLM_BATCH_INVARIANT
+            and self.normalized_shape[0] <= MAX_FUSED_LAYER_NORM_SIZE
         ):
-            return self.forward_native(x, residual, scale)
-        return fused_add_layer_norm(
-            x, residual, self.weight, self.bias, self.eps, scale=scale
-        )
+            return fused_add_layer_norm(
+                x, residual, self.weight, self.bias, self.eps, scale=scale
+            )
+        return self.forward_native(x, residual, scale)
 
     def forward_xpu(
         self,

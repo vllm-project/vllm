@@ -27,6 +27,7 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalConfig, MultiModalDummyOptions
 from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict
+from vllm.kernels.triton.fused_vit_rope import fused_vit_complex_rope
 from vllm.model_executor.layers.activation import SiluAndMul, get_act_and_mul_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
@@ -39,10 +40,6 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.triton_utils import HAS_TRITON
-
-if HAS_TRITON:
-    from vllm.kernels.triton.fused_vit_rope import fused_vit_complex_rope
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalKwargsItems
@@ -1016,7 +1013,7 @@ def apply_rotary_emb_vit(
         freqs_cis.shape,
         xq.shape,
     )
-    if HAS_TRITON and xq.is_cuda:
+    if xq.is_cuda:
         return fused_vit_complex_rope(xq, xk, freqs_cis)
     return _apply_rotary_emb_vit_complex(xq, xk, freqs_cis)
 
