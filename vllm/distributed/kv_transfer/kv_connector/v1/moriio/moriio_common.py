@@ -113,8 +113,8 @@ class RemoteAllocInfo:
     """Information about remote block allocation."""
 
     block_ids: BlockIds | None
-    # Leading blocks the consumer already holds from its own prefix cache, for
-    # every group or per group.
+    # Leading blocks the consumer already holds or loads from another source,
+    # for every group or per group.
     num_skip_blocks: int | list[int] = 0
     writes_done: int = 0
     writes_expected: int | None = None

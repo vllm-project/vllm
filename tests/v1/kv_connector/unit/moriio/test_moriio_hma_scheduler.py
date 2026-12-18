@@ -17,6 +17,7 @@ from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import msgpack
 import pytest
 import torch
 
@@ -752,9 +753,13 @@ def test_hybrid_write_resolves_current_state_instead_of_cached_block_ids():
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
-@pytest.mark.parametrize("external_tokens", [0, 9])
+@pytest.mark.parametrize(
+    "external_tokens,window_load",
+    # A range load can leave MoRIIO only the windows P writes.
+    [(0, False), (9, False), (0, True)],
+)
 def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
-    external_tokens,
+    external_tokens, window_load
 ):
     config = _dspark_multi_layer_attention_config()
     config.select_transfer_block_ids = lambda blocks: tuple(blocks)
@@ -774,9 +779,15 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
     )
     req.request_id = "req"
     sched.update_state_after_alloc(
-        req, _FakeBlocks(([10, 11, 12], [1, 2, 3])), external_tokens
+        req,
+        _FakeBlocks(([10, 11, 12], [1, 2, 3])),
+        external_tokens,
+        window_load=window_load,
     )
-    if external_tokens:
+    assert ("req" in sched._write_recvs_in_flight) is bool(
+        external_tokens or window_load
+    )
+    if external_tokens or window_load:
         sched.send_notify_block.assert_called_once_with(
             req_id="req",
             transfer_id="tx",
@@ -804,20 +815,12 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
         (0, KVLoadRange(16, 20), [10, 11], 1),
     ],
 )
+@pytest.mark.usefixtures("restore_moriio_role")
 def test_plain_write_notify_skips_blocks_of_the_local_prefix_hit(
     num_cached, load, notified, num_skip_blocks
 ):
-    sched = _FakeScheduler(
-        mode=MoRIIOMode.WRITE,
-        is_producer=False,
-        _write_recvs_in_flight={},
-        _has_mamba=False,
-        block_size=16,
-        tp_size=1,
-        _is_kv_master=True,
-        request_id_to_transfer_id={},
-        transfer_id_to_request_id={},
-    )
+    connector = _range_connector([_attn_group()])
+    sched = connector.connector_scheduler
     sched.send_notify_block = Mock()
     req = _mk_request(
         list(range(40)),
@@ -835,8 +838,6 @@ def test_plain_write_notify_skips_blocks_of_the_local_prefix_hit(
 
     blocks = KVCacheBlocks((table,))
     if isinstance(load, KVLoadRange):
-        connector = _range_connector([_group(FullAttentionManager)])
-        connector.connector_scheduler = sched
         assert connector.supports_load_range
         connector.update_state_after_alloc_for_range(req, blocks, load)
     else:
@@ -2404,19 +2405,71 @@ def test_write_completes_divergent_hits(attrs, transferred, expected):
     assert connector.supports_divergent_local_hybrid_hits is expected
 
 
-def _group(manager_cls, block_size=16):
-    return SimpleNamespace(
-        manager_cls=manager_cls, block_size=block_size, dcp_sharded=False
-    )
-
-
 def _range_connector(groups):
-    """MoRIIO on D in WRITE mode; a mock scheduler records the range load."""
-    sched = Mock(mode=MoRIIOMode.WRITE, is_producer=False)
-    connector = _FakeConnector(sched)
-    connector.connector_worker = None
-    connector._kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
-    connector._vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+    return moriio_connector.MoRIIOConnector(
+        _gate_vllm_config(read_mode=False),
+        moriio_connector.KVConnectorRole.SCHEDULER,
+        KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups),
     )
-    return connector
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize(
+    "lagging,start,end,full_skip",
+    [
+        (("swa",), 112, 127, 7),
+        # Windows only. The store owns the partial last block too.
+        (("swa",), 127, 127, 8),
+        (("swa", "ring"), 112, 127, 7),
+        (("mamba",), 112, 127, 7),
+        (("ring",), 112, 128, 7),
+    ],
+)
+def test_write_range_load_pushes_lagging_groups_whole(
+    lagging, start, end, full_skip, monkeypatch
+):
+    """Skip the store prefix in full attention and only local hits in the window."""
+    swa = KVCacheGroup.from_layers(
+        {"swa": SlidingWindowManager.layer_config(_tail_spec(16), sliding_window=48)}
+    )
+    ring = KVCacheGroup.from_layers(
+        {"ring": CircularBufferManager.layer_config(_tail_spec(8))}
+    )
+    groups = {"swa": swa, "ring": ring, "mamba": _mamba_group()}
+    connector = _range_connector([_attn_group(), *(groups[k] for k in lagging)])
+    sock = Mock()
+    monkeypatch.setattr(moriio_connector, "make_zmq_socket", lambda **kw: sock)
+    request = _mk_request(
+        range(128),
+        params={
+            "do_remote_prefill": True,
+            "transfer_id": "tx",
+            "remote_host": "127.0.0.2",
+            "remote_notify_port": 7000,
+        },
+    )
+    window_ids = tuple(range(1, len(lagging) + 1))
+    assert connector.load_range_alignment == 16
+    assert connector.get_num_new_matched_tokens(request, 96) == (end - 96, True)
+    assert connector.get_loadable_window_group_ids(request, end) == window_ids
+    assert connector.get_loadable_window_group_ids(request, end - 1) == ()
+
+    # D holds 96 tokens. The window starts at
+    # block 5, so only its first notified block is already on D.
+    tables = {
+        "swa": _hit_blocks([0] * 5 + [25, 26, 27], 1),
+        "ring": _hit_blocks([30], 0),
+        "mamba": _hit_blocks([40], 0),
+    }
+    blocks = KVCacheBlocks(
+        (_hit_blocks(range(10, 18), 6), *(tables[k] for k in lagging))
+    )
+    connector.update_state_after_alloc_for_range(
+        request, blocks, KVLoadRange(start, end, window_ids, end)
+    )
+    notify = msgpack.loads(sock.send.call_args.args[0])
+    assert notify["num_skip_blocks_per_group"] == [full_skip] + [
+        int(k == "swa") for k in lagging
+    ]
+    if "swa" in lagging:
+        assert notify["block_notify_list"][1] == [25, 26, 27]
