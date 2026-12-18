@@ -303,7 +303,9 @@ def test_beam_search_passes_multimodal_data(
             audios=audios,
         )
 
-    with vllm_runner(model, dtype=dtype, **EXTRA_ENGINE_KWARGS) as vllm_model:
+    with vllm_runner(
+        model, dtype=dtype, max_model_len=2048, **EXTRA_ENGINE_KWARGS
+    ) as vllm_model:
         vllm_outputs = vllm_model.generate_beam_search(
             prompts,
             beam_width=beam_width,

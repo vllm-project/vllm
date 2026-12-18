@@ -18,9 +18,11 @@ from vllm.model_executor.models.transformers.fusers.base import (
     RewriteFuser,
     fused_head_size,
     local_output_sizes,
+    shard_merged,
 )
 from vllm.model_executor.models.transformers.fx_utils import (
     compile_forward,
+    fixes_head_count,
     is_fn,
     is_linear,
     is_method,
@@ -30,6 +32,7 @@ from vllm.model_executor.models.transformers.fx_utils import (
     upstream_linear,
 )
 from vllm.model_executor.models.transformers.utils import (
+    Style,
     log_replacement,
     replace_linear_class,
 )
@@ -126,6 +129,9 @@ class PackedQKVFuser(RewriteFuser):
                 and module.get_submodule(o_name).in_features != q_size
             ):
                 o_name = None
+            # q/k/v viewed with a fixed head count can't be sharded
+            if any(fixes_head_count(u) for part in node.users for u in part.users):
+                o_name = None
             return cls(
                 source_cls=type(module).__name__,
                 qkv_name=qkv_name,
@@ -218,7 +224,12 @@ class PackedQKVFuser(RewriteFuser):
         return compatible
 
     def update_attrs(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        tp_plan: dict[str, Style] | None = None,
     ) -> None:
         quant_config = vllm_config.quant_config
         head_size = fused_head_size(module, vllm_config)
@@ -233,6 +244,7 @@ class PackedQKVFuser(RewriteFuser):
             quant_config=quant_config,
             prefix=qkv_prefix,
             return_bias=False,
+            disable_tp=not shard_merged(prefix, [self.qkv_name], self.o_name, tp_plan),
         )
         setattr(module, self.qkv_name, merged)
         log_replacement(qkv_prefix, qkv, merged)
