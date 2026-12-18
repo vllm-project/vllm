@@ -571,9 +571,11 @@ class SpeculativeConfig:
     Spark DSpark drafter's own heads on ROCm and the single_forward and
     double_forward draft heads. Takes an lm_head spec, or "fp8" for
     `fp8_per_channel` and "nvfp4" for `nvfp4_weight_only`;
-    `quantization_config.draft_lm_head` sets it. Its kernel follows the
-    drafter's `linear_backend`. The target verifies with its own head, so only
-    the acceptance length can change."""
+    `quantization_config.draft_lm_head` sets it. The copy and heads the drafter
+    builds select their kernel under the drafter's `linear_backend`; the
+    single_forward and double_forward heads are built with the target and use
+    its backend. The target verifies with its own head, so only the acceptance
+    length can change."""
     use_local_argmax_reduction: bool | None = None
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
