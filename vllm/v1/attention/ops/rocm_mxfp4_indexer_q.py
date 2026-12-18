@@ -86,8 +86,6 @@ def _q_rope_mxfp4_quant_kernel(
     q_scale_ptr,
     q_scale_stride_t,
     q_scale_stride_h,
-    weights_ptr,
-    weights_stride,
     weights_scale,
     weights_out_ptr,
     weights_out_stride,
@@ -95,12 +93,10 @@ def _q_rope_mxfp4_quant_kernel(
     HEAD_SIZE: tl.constexpr,
     ROPE_DIM: tl.constexpr,
     BLOCK_H: tl.constexpr,
-    HAS_WEIGHTS: tl.constexpr,
     hidden_ptr,
     hidden_stride,
     proj_ptr,
     proj_stride,
-    PROJECT: tl.constexpr,
     HIDDEN: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -113,18 +109,17 @@ def _q_rope_mxfp4_quant_kernel(
     head_mask = heads < num_heads
     dims = tl.arange(0, HEAD_SIZE)
 
-    if PROJECT:
-        ks = tl.arange(0, BLOCK_K)
-        acc = tl.zeros((BLOCK_H, BLOCK_K), dtype=tl.float32)
-        for k in tl.static_range(0, HIDDEN, BLOCK_K):
-            x = tl.load(hidden_ptr + tok * hidden_stride + k + ks).to(tl.float32)
-            wp = tl.load(
-                proj_ptr + heads[:, None] * proj_stride + k + ks[None, :],
-                mask=head_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            acc += wp * x[None, :]
-        projected = tl.sum(acc, axis=1).to(hidden_ptr.dtype.element_ty)
+    ks = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_H, BLOCK_K), dtype=tl.float32)
+    for k in tl.static_range(0, HIDDEN, BLOCK_K):
+        x = tl.load(hidden_ptr + tok * hidden_stride + k + ks).to(tl.float32)
+        wp = tl.load(
+            proj_ptr + heads[:, None] * proj_stride + k + ks[None, :],
+            mask=head_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        acc += wp * x[None, :]
+    projected = tl.sum(acc, axis=1).to(hidden_ptr.dtype.element_ty)
 
     q = tl.load(
         q_ptr + tok * q_stride_t + heads[:, None] * q_stride_h + dims[None, :],
@@ -166,40 +161,21 @@ def _q_rope_mxfp4_quant_kernel(
         mask=head_mask[:, None],
     )
 
-    if HAS_WEIGHTS:
-        if PROJECT:
-            w = projected
-        else:
-            w = tl.load(weights_ptr + tok * weights_stride + heads, mask=head_mask)
-        tl.store(
-            weights_out_ptr + tok * weights_out_stride + heads,
-            w.to(tl.float32) * weights_scale,
-            mask=head_mask,
-        )
+    tl.store(
+        weights_out_ptr + tok * weights_out_stride + heads,
+        projected.to(tl.float32) * weights_scale,
+        mask=head_mask,
+    )
 
 
-def _launch_config(num_tokens: int, num_heads: int, head_size: int) -> tuple[int, int]:
-    rows = num_tokens * num_heads
-    if rows <= 8192:
-        block_h = 4
-    elif rows <= 262144:
-        block_h = 16
-    else:
-        block_h = 64
-    block_h = min(triton.next_power_of_2(num_heads), block_h)
-    return block_h, max(1, block_h * head_size // 2048)
-
-
-def q_rope_mxfp4_quant(
+def q_rope_mxfp4_quant_project(
     q: torch.Tensor,
     positions: torch.Tensor,
     cos_sin_cache: torch.Tensor,
-    weights: torch.Tensor | None = None,
+    hidden_states: torch.Tensor,
+    weights_proj: torch.Tensor,
     weights_scale: float = 1.0,
-    *,
-    hidden_states: torch.Tensor | None = None,
-    weights_proj: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if q.ndim != 3 or q.stride(2) != 1:
         raise ValueError(
             f"q must be [T, H, D] with unit last stride, got "
@@ -216,23 +192,13 @@ def q_rope_mxfp4_quant(
         raise ValueError(
             f"positions {tuple(positions.shape)} must cover q's T={num_tokens}"
         )
-    project = hidden_states is not None
-    if hidden_states is not None and (
-        weights is not None
-        or weights_proj is None
-        or not can_project_weights(hidden_states, weights_proj, num_heads)
+    if (
+        not can_project_weights(hidden_states, weights_proj, num_heads)
         or hidden_states.shape[0] != num_tokens
     ):
         raise ValueError(
-            f"pass weights, or [T={num_tokens}, K] hidden_states with an "
-            f"[H={num_heads}, K] weights_proj that can_project_weights accepts"
-        )
-    if weights is not None and (
-        tuple(weights.shape) != (num_tokens, num_heads) or weights.stride(1) != 1
-    ):
-        raise ValueError(
-            f"weights {tuple(weights.shape)} must be q's [T={num_tokens}, "
-            f"H={num_heads}] with unit head stride"
+            f"pass [T={num_tokens}, K] hidden_states with an [H={num_heads}, K] "
+            f"weights_proj that can_project_weights accepts"
         )
     q_fp4 = torch.empty(
         (num_tokens, num_heads, head_size // 2), dtype=torch.uint8, device=q.device
@@ -242,19 +208,14 @@ def q_rope_mxfp4_quant(
         dtype=torch.uint8,
         device=q.device,
     )
-    weights_out = None
-    if weights is not None or project:
-        weights_out = torch.empty(
-            (num_tokens, num_heads), dtype=torch.float32, device=q.device
-        )
+    weights_out = torch.empty(
+        (num_tokens, num_heads), dtype=torch.float32, device=q.device
+    )
     if num_tokens == 0:
         return q_fp4, q_scale, weights_out
 
-    if project:
-        block_h, num_warps = PROJECT_BLOCK_H, PROJECT_NUM_WARPS
-    else:
-        block_h, num_warps = _launch_config(num_tokens, num_heads, head_size)
-    _q_rope_mxfp4_quant_kernel[(num_tokens, triton.cdiv(num_heads, block_h))](
+    grid = (num_tokens, triton.cdiv(num_heads, PROJECT_BLOCK_H))
+    _q_rope_mxfp4_quant_kernel[grid](
         q,
         q.stride(0),
         q.stride(1),
@@ -267,24 +228,20 @@ def q_rope_mxfp4_quant(
         q_scale,
         q_scale.stride(0),
         q_scale.stride(1),
-        weights,
-        0 if weights is None else weights.stride(0),
         weights_scale,
         weights_out,
-        0 if weights_out is None else weights_out.stride(0),
+        weights_out.stride(0),
         num_heads,
         HEAD_SIZE=head_size,
         ROPE_DIM=rope_dim,
-        BLOCK_H=block_h,
-        HAS_WEIGHTS=weights_out is not None,
+        BLOCK_H=PROJECT_BLOCK_H,
         hidden_ptr=hidden_states,
-        hidden_stride=None if hidden_states is None else hidden_states.stride(0),
+        hidden_stride=hidden_states.stride(0),
         proj_ptr=weights_proj,
-        proj_stride=None if weights_proj is None else weights_proj.stride(0),
-        PROJECT=project,
-        HIDDEN=0 if hidden_states is None else hidden_states.shape[1],
+        proj_stride=weights_proj.stride(0),
+        HIDDEN=hidden_states.shape[1],
         BLOCK_K=PROJECT_BLOCK_K,
-        num_warps=num_warps,
+        num_warps=PROJECT_NUM_WARPS,
     )
     return q_fp4, q_scale, weights_out
 

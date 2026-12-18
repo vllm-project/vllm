@@ -3656,3 +3656,55 @@ def test_v41_indexer_forward_q(quant_tuple, from_hidden):
         "use_fp4": False,
         "weights_out_dtype": torch.float32,
     }
+
+
+@pytest.mark.skipif(not _on_gfx950(), reason="gfx950-only kernel")
+def test_q_quant_matches_aiter_and_projects_weights():
+    from aiter.ops.triton.rope.q_rope_mxfp4_quant import q_rope_mxfp4_quant
+
+    from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
+        rocm_mxfp4_indexer_q_projects_weights,
+        rocm_mxfp4_indexer_q_quant,
+    )
+
+    rows, heads, head_dim = 128, 32, 128
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    q = torch.randn(rows, heads, head_dim, generator=g, device="cuda") * 3
+    q = q.to(torch.bfloat16)
+    pos = torch.randint(0, 4096, (rows,), generator=g, device="cuda")
+    cos_sin = torch.randn(4096, 64, generator=g, device="cuda")
+    hidden = torch.randn(rows, 5120, generator=g, device="cuda").to(torch.bfloat16)
+    weight = torch.randn(heads, 5120, generator=g, device="cuda") * 0.02
+    weight = weight.to(torch.bfloat16)
+    weights = (hidden.float() @ weight.float().T).to(torch.bfloat16)
+    scales = (head_dim**-0.5, heads**-0.5)
+    scale = scales[0] * scales[1]
+    e_q, e_scale, _ = q_rope_mxfp4_quant(q, pos, cos_sin, weights, scale)
+    e_scale = e_scale.view(torch.int32).squeeze(-1)
+    assert rocm_mxfp4_indexer_q_projects_weights(hidden, weight)
+    assert not rocm_mxfp4_indexer_q_projects_weights(
+        hidden.new_empty(129, 5120), weight
+    )
+
+    def project(r, dtype=torch.bfloat16):
+        return rocm_mxfp4_indexer_q_quant(
+            pos[r],
+            q[r],
+            cos_sin,
+            None,
+            *scales,
+            hidden_states=hidden[r].to(dtype),
+            weights_proj=weight.to(dtype),
+        )
+
+    (q_fp4, q_scale), w = project(slice(None))
+    assert torch.equal(q_fp4, e_q) and torch.equal(q_scale, e_scale)
+    full = project(slice(None), torch.float16)[1]
+    alone = [project(slice(r, r + 1), torch.float16)[1] for r in range(rows)]
+    assert torch.equal(torch.cat(alone), full)
+    exact = hidden.double() @ weight.double().T
+    ulp = torch.exp2(torch.floor(torch.log2(exact.abs().clamp(min=2.0**-120))) - 7)
+    bound = ulp / 2 + (hidden.double().abs() @ weight.double().abs().T) * 2.0**-18
+    assert bool(((w / scale).double() - exact).abs().le(bound).all())
+    rounded = exact.float().to(torch.bfloat16).float()
+    assert int((w / scale != rounded).sum()) <= 1 + w.numel() // 1000
