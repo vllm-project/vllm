@@ -55,3 +55,25 @@ def test_resolve_num_sms_uses_device_budget(
     )
     assert cuda_module._resolve_num_sms(0) == expected
     cuda_module._resolve_num_sms.cache_clear()
+
+
+def test_occupancy_fraction_override(monkeypatch):
+    """Transfer-bound deployments can raise the grid's SM occupancy budget."""
+
+    class _Props:
+        multi_processor_count = 48
+        max_threads_per_multi_processor = 1536
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: _Props())
+    blocks_per_sm = 1536 // (32 * cuda_module.NUM_WARPS)
+
+    monkeypatch.setattr(cuda_module, "OCCUPANCY_FRACTION", 0.3)
+    cuda_module._resolve_num_sms.cache_clear()
+    assert cuda_module._resolve_num_sms(0) == int(0.3 * 48 * blocks_per_sm)
+
+    # More than the device's resident block slots is capped at one full pass.
+    monkeypatch.setattr(cuda_module, "OCCUPANCY_FRACTION", 2.0)
+    cuda_module._resolve_num_sms.cache_clear()
+    assert cuda_module._resolve_num_sms(0) == 48 * blocks_per_sm
+
+    cuda_module._resolve_num_sms.cache_clear()
