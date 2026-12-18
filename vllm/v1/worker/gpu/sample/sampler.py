@@ -10,6 +10,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.sampling_params import SamplingParams
+from vllm.v1.sample.ops.logprobs import beam_logit_rows
 from vllm.v1.sample.ops.topk_topp_sampler import (
     apply_top_k_top_p,
     flashinfer_sample,
@@ -182,6 +183,11 @@ class Sampler:
                 expanded_idx_mapping=input_batch.expanded_idx_mapping,
                 max_per_req_token_ids=max_per_req_token_ids,
                 logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
+                stable_rows=beam_logit_rows(
+                    self.sampling_states.stable_logprob_topk[idx_mapping_np],
+                    logits.device,
+                    cu_num_logits_np if expanded_logits else None,
+                ),
             )
         else:
             logprobs_tensors = None
