@@ -5,11 +5,15 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 
 if TYPE_CHECKING:
     # avoid circuit import
     from vllm.lora.layers import LoRAMapping
+
+_LORA_MAPPING_BLOCK_SIZE = 256
 
 
 def compute_meta(
@@ -48,12 +52,27 @@ def compute_meta(
     )
 
 
-# TODO see if this can be vectorized
+def _map_lora_ids(
+    mapping: "LoRAMapping",
+    lora_index_to_id: list[int | None],
+) -> tuple[list[int], list[int]]:
+    lora_id_to_index = {
+        lora_id: index
+        for index, lora_id in enumerate(lora_index_to_id)
+        if lora_id is not None
+    }
+    lora_indices = [lora_id_to_index[x] if x > 0 else -1 for x in mapping.index_mapping]
+    prompt_mapping = [
+        lora_id_to_index[x] if x > 0 else -1 for x in mapping.prompt_mapping
+    ]
+    return lora_indices, prompt_mapping
+
+
 def convert_mapping(
     mapping: "LoRAMapping",
     lora_index_to_id: list[int | None],
     max_loras: int,
-    device: torch.device,
+    device: torch.device | str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
     """Converts LoRAMapping to index tensors.
 
@@ -82,61 +101,30 @@ def convert_mapping(
                 embeddings_indices).
 
     """
-    index_mapping_indices: list[int] = list(mapping.index_mapping).copy()
-    embedding_indices = index_mapping_indices.copy()
-    lora_indices = index_mapping_indices.copy()
+    lora_indices, prompt_mapping = _map_lora_ids(mapping, lora_index_to_id)
 
-    # Build a reverse lookup (LoRA id -> index) once instead of repeatedly
-    # calling list.index(), which is an O(num_loras) linear scan performed for
-    # every prompt token and every batch token on each step.
-    lora_id_to_index = {
-        lora_id: index
-        for index, lora_id in enumerate(lora_index_to_id)
-        if lora_id is not None
-    }
+    base_indices = async_tensor_h2d(lora_indices, device=device, dtype=torch.long)
+    sampler_indices = async_tensor_h2d(prompt_mapping, device=device, dtype=torch.long)
 
-    prompt_mapping: list[int] = [
-        lora_id_to_index[x] if x > 0 else -1 for x in mapping.prompt_mapping
-    ]
-    lora_idx = None
-    for i in range(len(index_mapping_indices)):
-        lora_idx = (
-            lora_id_to_index[index_mapping_indices[i]]
-            if index_mapping_indices[i] > 0
-            else -1
-        )
-        embedding_indices[i] = lora_idx if index_mapping_indices[i] > 0 else 0
-        lora_indices[i] = lora_idx
+    # Unmapped tokens (-1) map to slot 0 for embeddings_indices.
+    embeddings_indices = base_indices.clamp_min(0)
 
-    indices_list: list[list[int] | torch.Tensor] = [
-        index_mapping_indices,
-        lora_indices,
-        embedding_indices,
-    ]
-
-    indices = async_tensor_h2d(indices_list, dtype=torch.long, device=device)
-    prompt_mapping_tensor = async_tensor_h2d(
-        prompt_mapping, dtype=torch.long, device=device
-    )
-    embeddings_indices = indices[2]
-    base_indices = indices[1]
-    sampler_indices = prompt_mapping_tensor
-    sampler_indices_padded = sampler_indices.clone()
+    # Unmapped prompts (-1) map to max_loras - 1 in sampler_indices_padded.
+    num_prompts = len(prompt_mapping)
     sampler_indices_padded = torch.where(
-        sampler_indices_padded == -1, max_loras - 1, sampler_indices_padded
+        sampler_indices == -1, max_loras - 1, sampler_indices
     )
-    sampler_indices_padded = torch.arange(
-        0, len(sampler_indices_padded), device=device, dtype=torch.long
-    ) + (sampler_indices_padded * len(sampler_indices_padded))
+    sampler_indices_padded = (
+        torch.arange(0, num_prompts, device=device, dtype=torch.long)
+        + sampler_indices_padded * num_prompts
+    )
 
-    # Contain length of indices tensors. Used to index into each tensor.
     indices_len = [
-        base_indices.shape[-1],
-        sampler_indices.shape[-1],
-        sampler_indices_padded.shape[-1],
-        embeddings_indices.shape[-1],
+        len(lora_indices),
+        num_prompts,
+        num_prompts,
+        len(lora_indices),
     ]
-
     return (
         base_indices,
         sampler_indices,
@@ -144,3 +132,126 @@ def convert_mapping(
         embeddings_indices,
         indices_len,
     )
+
+
+if HAS_TRITON:
+
+    @triton.jit(
+        do_not_specialize=["num_tokens", "num_prompts", "max_loras"],
+        do_not_specialize_on_alignment=[
+            "token_lora_ptr",
+            "embeddings_ptr",
+            "sampler_ptr",
+            "sampler_padded_ptr",
+        ],
+    )
+    def _update_lora_mapping_kernel(
+        src_ptr,
+        token_lora_ptr,
+        embeddings_ptr,
+        sampler_ptr,
+        sampler_padded_ptr,
+        num_tokens,
+        num_prompts,
+        max_loras,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+
+        token_mask = offsets < num_tokens
+        base_idx = tl.load(src_ptr + offsets, mask=token_mask, other=0)
+        tl.store(token_lora_ptr + offsets, base_idx, mask=token_mask)
+        tl.store(embeddings_ptr + offsets, tl.maximum(base_idx, 0), mask=token_mask)
+
+        prompt_mask = offsets < num_prompts
+        sampler_idx = tl.load(src_ptr + num_tokens + offsets, mask=prompt_mask, other=0)
+        tl.store(sampler_ptr + offsets, sampler_idx, mask=prompt_mask)
+        padded_lora = tl.where(sampler_idx == -1, max_loras - 1, sampler_idx)
+        padded_idx = offsets.to(tl.int64) + padded_lora * num_prompts
+        tl.store(sampler_padded_ptr + offsets, padded_idx, mask=prompt_mask)
+
+
+class LoRAMappingUvaUploader:
+    """Uploads LoRA mapping metadata via a UVA ring buffer and fused kernel.
+
+    Avoids the H2D copy engine so small LoRA mapping updates do not stall
+    behind large KV-cache restore transfers queued on another stream.
+    """
+
+    def __init__(
+        self,
+        max_num_batched_tokens: int,
+        device: torch.device,
+        max_concurrency: int = 4,
+    ) -> None:
+        device = torch.device(device)
+        self.device = device
+        device_idx = (
+            device.index
+            if device.index is not None
+            else torch.accelerator.current_device_index()
+        )
+        with torch.accelerator.device_index(device_idx):
+            self._pool = UvaBufferPool(
+                size=max(max_num_batched_tokens * 2, 1),
+                dtype=torch.int64,
+                max_concurrency=max_concurrency,
+            )
+        self._events: list[torch.cuda.Event | None] = [
+            None
+        ] * self._pool.max_concurrency
+        self._slot = 0
+
+    def update(
+        self,
+        mapping: "LoRAMapping",
+        lora_index_to_id: list[int | None],
+        max_loras: int,
+        token_lora_indices: torch.Tensor,
+        embeddings_indices: torch.Tensor,
+        sampler_indices: torch.Tensor,
+        sampler_indices_padded: torch.Tensor,
+    ) -> list[int]:
+        lora_indices, prompt_mapping = _map_lora_ids(mapping, lora_index_to_id)
+        num_tokens = len(lora_indices)
+        num_prompts = len(prompt_mapping)
+        if num_tokens == 0 and num_prompts == 0:
+            return [0, 0, 0, 0]
+
+        assert token_lora_indices.is_contiguous()
+        assert embeddings_indices.is_contiguous()
+        assert sampler_indices.is_contiguous()
+        assert sampler_indices_padded.is_contiguous()
+        assert token_lora_indices.numel() >= num_tokens
+        assert embeddings_indices.numel() >= num_tokens
+        assert sampler_indices.numel() >= num_prompts
+        assert sampler_indices_padded.numel() >= num_prompts
+
+        slot = self._slot
+        event = self._events[slot]
+        if event is not None and not event.query():
+            event.synchronize()
+
+        with torch.accelerator.device_index(token_lora_indices.device.index):
+            src_uva = self._pool.copy_to_uva(lora_indices + prompt_mapping)
+            num_elems = max(num_tokens, num_prompts)
+            grid = (triton.cdiv(num_elems, _LORA_MAPPING_BLOCK_SIZE),)
+            _update_lora_mapping_kernel[grid](
+                src_uva,
+                token_lora_indices,
+                embeddings_indices,
+                sampler_indices,
+                sampler_indices_padded,
+                num_tokens,
+                num_prompts,
+                max_loras,
+                BLOCK_SIZE=_LORA_MAPPING_BLOCK_SIZE,
+            )
+            if event is None:
+                event = torch.cuda.Event()
+                self._events[slot] = event
+            event.record()
+
+        self._slot = (slot + 1) % len(self._events)
+        return [num_tokens, num_prompts, num_prompts, num_tokens]
