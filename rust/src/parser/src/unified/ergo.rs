@@ -13,7 +13,7 @@
 //! starts inside reasoning; every other prompt shape (thinking off, a continued
 //! assistant message, no generation prompt) leaves the output in content.
 //! After reasoning, text and calls interleave until `<ctrl100>` or `<eos>` ends
-//! the turn; output after the turn end is dropped.
+//! the turn; output after the turn end is dropped unless EOS is ignored.
 //!
 //! Framing pieces are recognized by token identity only, so the parser needs
 //! token-attributed input: text spelling `<ctrl3>` with ordinary tokens is
@@ -171,6 +171,7 @@ enum CallState {
 
 /// Unified parser for Ergo reasoning, text, and JSON tool calls.
 pub struct ErgoUnifiedParser {
+    ignore_eos: bool,
     buffer: DecodedText,
     mode: ErgoMode,
     markers: Markers,
@@ -193,6 +194,7 @@ impl ErgoUnifiedParser {
         special_ids.sort_unstable();
         special_ids.dedup();
         Ok(Self {
+            ignore_eos: false,
             buffer: DecodedText::default(),
             mode: ErgoMode::default(),
             markers,
@@ -243,7 +245,13 @@ impl ErgoUnifiedParser {
                     self.mode = ErgoMode::Call(CallState::End);
                 }
             }
-            ErgoEvent::TurnEnd => self.mode = ErgoMode::Done,
+            ErgoEvent::TurnEnd => {
+                self.mode = if self.ignore_eos {
+                    ErgoMode::Content
+                } else {
+                    ErgoMode::Done
+                };
+            }
             ErgoEvent::Skip => {}
         }
     }
@@ -255,7 +263,9 @@ impl ErgoUnifiedParser {
     }
 
     pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
-        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+        let mut parser = Self::new(ctx.tools, ctx.tokenizer)?;
+        parser.ignore_eos = ctx.ignore_eos;
+        Ok(Box::new(parser))
     }
 }
 
