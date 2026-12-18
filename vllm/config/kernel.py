@@ -403,6 +403,26 @@ class AmdKernelsConfig:
     `amd_kernels` `fp8kv_prefill` (default 4096; raising to 8192 covers
     8K-token chunked-prefill extends over long FP8 global KV prefixes)."""
 
+    ergo_expert_placement: str | None = None
+    """Ergo: a static expert placement for expert parallelism, as an
+    `EPLBConfig.initial_placement` plan file (`.npz` path, or the bare name of
+    a plan in `vllm/distributed/eplb/plans/`) without redundant slots, made for
+    the running EP size: each MoE layer's `phys2log` is a permutation of the
+    experts, and expert `j` of the layer is loaded from checkpoint expert
+    `phys2log[j]`, so EP rank `j // (num_experts / ep_size)` holds it. The
+    model computes the same function (only the order in which the ranks'
+    partial sums are added changes); the plan balances the per-rank expert
+    load. Unlike EPLB there is no runtime mapping: the expert slot map stays
+    contiguous, which the `moe_fused_ep` route requires. None: checkpoint
+    order. Make a plan with `python -m
+    vllm.models.ergo.amd.expert_placement_plan` from `ergo_expert_counts`."""
+
+    ergo_expert_counts: str | None = None
+    """Ergo: a directory that every rank writes its routed-expert counts of
+    the eagerly run (prefill-carrying) steps to, per step and MoE layer, for
+    `vllm.models.ergo.amd.expert_placement_plan`; see
+    `vllm.models.ergo.amd.expert_counts`. None: nothing is counted."""
+
     @field_validator("disabled_routes", mode="before")
     @classmethod
     def _split_disabled_routes(cls, value: Any) -> Any:
@@ -414,7 +434,16 @@ class AmdKernelsConfig:
         """The routes decide which kernels the compiled graphs call, and so does
         the installed `amd_kernels` revision."""
         factors = get_compile_factors(
-            self, {"disabled_routes", "prefill_warmup", "serving_transient_gib"}
+            self,
+            {
+                "disabled_routes",
+                "prefill_warmup",
+                "serving_transient_gib",
+                # reorders the loaded weights only
+                "ergo_expert_placement",
+                # eager-only counting, outside the compiled graphs
+                "ergo_expert_counts",
+            },
         )
         factors["disabled_routes"] = sorted(set(self.disabled_routes))
         factors["amd_kernels"] = _amd_kernels_version() if self.enabled else None

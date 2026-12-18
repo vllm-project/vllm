@@ -5,6 +5,7 @@ output RMSNorm before the top-k sum, plus a shared expert."""
 
 from collections.abc import Iterable
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -16,6 +17,7 @@ from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.eplb import initial_placement
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
@@ -53,7 +55,10 @@ from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.model_executor.models.utils import (
+    extract_layer_index,
+    sequence_parallel_chunk,
+)
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm.utils.torch_utils import aux_stream
@@ -70,6 +75,9 @@ from .ops.moe import (
     pack_routes,
     rocm_aiter_relu2_mxfp4_routes,
 )
+
+if TYPE_CHECKING:
+    from .expert_counts import ExpertCounter
 
 logger = init_logger(__name__)
 
@@ -97,6 +105,69 @@ def fused_ep_prefill_enabled(vllm_config: VllmConfig) -> bool:
 def fused_ep_shared_mxfp8_enabled(vllm_config: VllmConfig) -> bool:
     """Whether replicated prefill shared-expert weights prefer MXFP8."""
     return vllm_config.kernel_config.amd_kernels.ergo_fused_ep_shared_mxfp8
+
+
+# Checkpoint tensors with one row per expert (after the model's name mapping).
+EXPERT_ROW_WEIGHTS = (
+    "up_proj",
+    "up_proj_scale",
+    "down_proj",
+    "down_proj_scale",
+    "gate.weight",
+    "router_bias",
+    "experts.routed_experts.expert_output_norm_scale",
+)
+
+
+def expert_placement(
+    vllm_config: VllmConfig, prefix: str, num_experts: int, ep_size: int
+) -> torch.Tensor | None:
+    """`kernel_config.amd_kernels.ergo_expert_placement` of the MoE layer at
+    `prefix`: the checkpoint expert of each expert id, or None."""
+    path = vllm_config.kernel_config.amd_kernels.ergo_expert_placement
+    if path is None:
+        return None
+    if vllm_config.parallel_config.enable_eplb:
+        raise ValueError("Ergo ergo_expert_placement does not combine with EPLB.")
+    if ep_size == 1:
+        raise ValueError("Ergo ergo_expert_placement needs expert parallelism.")
+    plan = initial_placement.load(initial_placement.resolve(path))
+    # one slot per expert: a permutation
+    row = plan.row(extract_layer_index(prefix), num_experts, num_experts, ep_size)
+    return torch.from_numpy(row)
+
+
+def expert_counter(vllm_config: VllmConfig) -> "ExpertCounter | None":
+    """The process's `expert_counts.ExpertCounter` with
+    `kernel_config.amd_kernels.ergo_expert_counts`, else None (and the module
+    is not imported)."""
+    out_dir = vllm_config.kernel_config.amd_kernels.ergo_expert_counts
+    if out_dir is None:
+        return None
+    import torch.distributed as dist
+
+    from vllm.distributed import get_tensor_model_parallel_rank
+
+    from . import expert_counts
+
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    tp_rank = get_tensor_model_parallel_rank() if dist.is_initialized() else 0
+    return expert_counts.counter(out_dir, rank, tp_rank)
+
+
+def place_expert_rows(
+    weight: torch.Tensor, perm: torch.Tensor, rows: torch.Tensor | None = None
+) -> torch.Tensor:
+    """`weight` (one row per checkpoint expert) with row `j` taken from
+    checkpoint row `perm[j]`. With `rows`, only those rows are filled: the
+    stacked expert weights of the other ranks are never read."""
+    perm = perm.to(weight.device)
+    if rows is None:
+        return weight[perm]
+    rows = rows.to(weight.device)
+    out = torch.empty_like(weight)
+    out[rows] = weight[perm[rows]]
+    return out
 
 
 def non_expert_linear_quant_config(
@@ -452,11 +523,22 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         )
         self.use_fused_ep_shared_mxfp8 = fused_ep_shared_mxfp8_enabled(vllm_config)
         self.overlap_shared = False
+        # checkpoint expert of each expert id (`ergo_expert_placement`)
+        self.expert_perm = expert_placement(
+            vllm_config, prefix, num_experts, moe_parallel.ep_size
+        )
+        self.layer_id = extract_layer_index(prefix)
+        # `ergo_expert_counts`
+        self.expert_counter = expert_counter(vllm_config)
+        if self.expert_counter is not None:
+            self.expert_counter.register(self.layer_id, num_experts, self.expert_perm)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         for name, weight in weights:
+            if self.expert_perm is not None and name in EXPERT_ROW_WEIGHTS:
+                weight = self._place_experts(name, weight)
             if name.startswith(("up_proj", "down_proj")):
                 # Stacked `[E, ...]` routed experts and their scales.
                 experts_loaded = self.experts.load_weights([(name, weight)])
@@ -466,6 +548,19 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             getattr(param, "weight_loader", default_weight_loader)(param, weight)
             loaded.add(name)
         return loaded
+
+    def _place_experts(self, name: str, weight: torch.Tensor) -> torch.Tensor:
+        assert self.expert_perm is not None
+        if weight.shape[0] != self.n_logical_experts:
+            raise ValueError(
+                f"Ergo ergo_expert_placement: {name} has {weight.shape[0]} rows, "
+                f"not {self.n_logical_experts}"
+            )
+        rows = None
+        expert_map = self._expert_slot_map
+        if name.startswith(("up_proj", "down_proj")) and expert_map is not None:
+            rows = (expert_map >= 0).nonzero().flatten().cpu()
+        return place_expert_rows(weight, self.expert_perm, rows)
 
     def validate_weight_reload(self) -> None:
         # The routes' weight copies are made once, and captured graphs hold them.
@@ -609,6 +704,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             r = akr.route(x)
             if r is not None:
                 # amd_kernels route `moe_router` (moe.expert_routing)
+                if self.expert_counter is not None:
+                    self.expert_counter.count(self.layer_id, r.topk_ids, False)
                 return r.codes, r.scales, r.topk_weights, r.topk_ids
             router_logits, _ = self.gate(x)
         router = self.experts.router
@@ -620,6 +717,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         is_padding = get_moe_padding_mask(x.shape[0])
         if is_padding is not None and not router.masks_padding:
             topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+        if self.expert_counter is not None:
+            self.expert_counter.count(self.layer_id, topk_ids, False)
         return x, None, topk_weights, topk_ids
 
     def _forward_amd_kernels(
@@ -668,6 +767,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             router_logits=router_logits,
             topk_indices_dtype=torch.int32,
         )
+        if self.expert_counter is not None:
+            # this rank's token shard (its few padding rows included)
+            self.expert_counter.count(self.layer_id, topk_ids, True)
         routed = self.akr_fused_ep(x, topk_weights, topk_ids, self.eps)
         if self.replicated_shared is not None:
             shared = self.replicated_shared(x, self.shared_act_fn)
