@@ -406,6 +406,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Spec Decode Draft Model"
   key: spec-decode-draft-model-nightly-b200
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 40
   device: b200-k8s
@@ -477,6 +478,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Spec Decode DeepSeek MTP Parallel Load"
   key: spec-decode-deepseek-mtp-parallel-load-2xb200-2xmi300
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 30
   device: b200-k8s
