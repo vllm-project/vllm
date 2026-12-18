@@ -13,6 +13,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterExperts,
     AiterQuantType,
+    _write_moe_output,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -187,15 +188,4 @@ class AiterFlydslMxfp4Experts(AiterExperts):
             beta=moe_config.activation_situ_beta,
             linear_beta=moe_config.activation_situ_linear_beta,
         )
-        # avoid redundant copy when output is a view of the result
-        if (
-            output.shape == result.shape
-            and output.dtype == result.dtype
-            and output.device == result.device
-            and output.is_contiguous()
-            and result.is_contiguous()
-            and output._base is None
-        ):
-            output.set_(result)
-        else:
-            output.copy_(result)
+        _write_moe_output(output, result)
