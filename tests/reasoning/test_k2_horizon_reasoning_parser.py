@@ -4,6 +4,7 @@
 import string
 from collections.abc import Sequence
 from typing import cast
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -11,6 +12,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParserManager
 from vllm.reasoning.k2_horizon_reasoning_parser import K2HorizonReasoningParser
+from vllm.renderers import BaseRenderer
 from vllm.tokenizers import TokenizerLike
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -89,11 +91,11 @@ def test_reasoning_effort_precedence_and_default():
         reasoning_effort="medium",
         chat_template_kwargs={"reasoning_effort": "low"},
     )
-    resolved_kwargs = (
-        request.build_chat_params(None, "auto")
-        .with_defaults({"reasoning_effort": "high"})
-        .chat_template_kwargs
-    )
+    resolved_kwargs = BaseRenderer.resolve_chat_params(
+        MagicMock(chat_template_config=None),
+        request.build_chat_params(),
+        template_kwargs={"reasoning_effort": "high"},
+    ).chat_template_kwargs
 
     parser = K2HorizonReasoningParser(
         tokenizer,
@@ -130,6 +132,25 @@ def test_non_streaming_explicit_and_implicit_boundaries():
     )
 
 
+def test_unfinished_reasoning_matches_streaming():
+    """Output cut off before any boundary is reasoning in both modes."""
+    output = "<ifm|think>still planning"
+    streaming_parser = K2HorizonReasoningParser(_k2_tokenizer())
+    delta = streaming_parser.extract_reasoning_streaming(
+        previous_text="",
+        current_text=output,
+        delta_text=output,
+        previous_token_ids=[],
+        current_token_ids=[],
+        delta_token_ids=[],
+    )
+    assert delta is not None
+    assert (delta.reasoning, delta.content) == ("still planning", None)
+
+    parser = K2HorizonReasoningParser(_k2_tokenizer())
+    assert parser.extract_reasoning(output, _request()) == ("still planning", None)
+
+
 @pytest.mark.parametrize("reasoning", ["plan", " ", "\n", " \n"])
 def test_character_split_reasoning_stream(reasoning: str):
     parser = K2HorizonReasoningParser(_k2_tokenizer())
@@ -164,8 +185,7 @@ def test_latest_boundary_controls_reasoning_state():
     assert not parser.is_reasoning_end([vocab[TOOL_CALLS_START], vocab["<ifm|think>"]])
 
 
-def test_composed_streaming_reasoning_to_tool_handoff():
-    tokenizer = _k2_tokenizer()
+def _composed_parser(tokenizer: TokenizerLike):
     tools = [
         {
             "type": "function",
@@ -187,6 +207,12 @@ def test_composed_streaming_reasoning_to_tool_handoff():
         request.tools,
         chat_template_kwargs={"reasoning_effort": "high"},
     )
+    return parser, request
+
+
+def test_composed_streaming_reasoning_to_tool_handoff():
+    tokenizer = _k2_tokenizer()
+    parser, request = _composed_parser(tokenizer)
     output = "plan<ifm|tool_calls><ifm|tool_call>ping</ifm|tool_call></ifm|tool_calls>"
     reasoning_parts: list[str] = []
     tool_names: list[str] = []
@@ -210,6 +236,41 @@ def test_composed_streaming_reasoning_to_tool_handoff():
             )
 
     assert "".join(reasoning_parts) == "plan"
+    assert tool_names == ["ping"]
+
+
+def test_composed_streaming_empty_reasoning_before_tool_call():
+    """An empty think block streamed token by token before a tool call must
+    surface as reasoning="" so the Responses output keeps a reasoning item."""
+    tokenizer = _k2_tokenizer()
+    parser, request = _composed_parser(tokenizer)
+    output = (
+        "<ifm|think></ifm|think>"
+        "<ifm|tool_calls><ifm|tool_call>ping</ifm|tool_call></ifm|tool_calls>"
+    )
+    token_ids = tokenizer.encode(output)
+    reasoning_parts: list[str] = []
+    tool_names: list[str] = []
+
+    for index, token_id in enumerate(token_ids):
+        delta = parser.parse_delta(
+            delta_text=tokenizer.decode([token_id]),
+            delta_token_ids=[token_id],
+            request=request,
+            prompt_token_ids=[] if index == 0 else None,
+            finished=index == len(token_ids) - 1,
+        )
+        if delta is not None:
+            if delta.reasoning is not None:
+                reasoning_parts.append(delta.reasoning)
+            tool_names.extend(
+                tool_call.function.name
+                for tool_call in delta.tool_calls
+                if tool_call.function is not None
+                and tool_call.function.name is not None
+            )
+
+    assert reasoning_parts == [""]
     assert tool_names == ["ping"]
 
 

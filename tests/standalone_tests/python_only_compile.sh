@@ -2,7 +2,7 @@
 # This script tests if the python only compilation works correctly
 # for users who do not have any compilers installed on their system
 #
-# Set PYTHON_ONLY_COMPILE_PYTHON (e.g. 3.14) to install into a fresh uv venv
+# Set PYTHON_ONLY_COMPILE_PYTHON (e.g. 3.12) to install into a fresh uv venv
 # with that interpreter and run a short generation, as a smoke test for
 # Python versions other than the one the CI image is built with.
 
@@ -47,6 +47,9 @@ else
     # passes CI_STANDALONE_MERGE_BASE from the agent checkout.
     if [[ -n "${CI_STANDALONE_MERGE_BASE:-}" ]]; then
         merge_base_commit="${CI_STANDALONE_MERGE_BASE}"
+    elif [[ -s /vllm-workspace/.ci-merge-base ]]; then
+        # Recorded when the CUDA CI image was built (docker/Dockerfile).
+        merge_base_commit="$(cat /vllm-workspace/.ci-merge-base)"
     elif merge_base_commit="$(git -C /vllm-workspace merge-base HEAD origin/main 2>/dev/null)"; then
         :
     elif merge_base_commit="$(git merge-base HEAD origin/main 2>/dev/null)"; then
@@ -170,6 +173,16 @@ set -x
 
 cd /vllm-workspace/
 
+# Without a git checkout setuptools-scm cannot derive the version for the
+# source install below, so reuse the version of the wheel the image came with.
+# Use VLLM_VERSION_OVERRIDE (handled by setup.py) rather than exporting
+# SETUPTOOLS_SCM_PRETEND_VERSION, which would leak into dependency source builds.
+if [[ ! -e .git && -z "${VLLM_VERSION_OVERRIDE:-}" ]]; then
+    VLLM_VERSION_OVERRIDE="$(python3 -P -c 'from importlib.metadata import version; print(version("vllm"))')"
+    [[ -n "${VLLM_VERSION_OVERRIDE}" ]] || exit 1
+    export VLLM_VERSION_OVERRIDE
+fi
+
 # uninstall vllm
 pip3 uninstall -y vllm
 # restore the original files
@@ -208,8 +221,10 @@ print(torch.cuda.get_device_properties(0).gcnArchName.split(":")[0],
         --index-strategy unsafe-best-match \
         "torch[device-${rocm_arch}]==${torch_version}" \
         "torchvision[device-${rocm_arch}]==${torchvision_version}"
-    # Use the venv's own ROCm SDK and amdsmi bindings, not the image's.
-    unset LD_LIBRARY_PATH
+    # Use the venv's own ROCm SDK and amdsmi bindings, not the image's. Also
+    # drop the env of CI's kernel recorder: it is built for the image's ROCm,
+    # and its spawn default cannot re-import the stdin script below.
+    unset LD_LIBRARY_PATH LD_PRELOAD ROCP_TOOL_LIBRARIES VLLM_WORKER_MULTIPROC_METHOD
     PYTHONPATH="$(python3 -c 'import _rocm_sdk_core as c; print(c.__path__[0])')/share/amd_smi"
     export PYTHONPATH
 # ROCm CI uses setuptools develop for editable installs (see Dockerfile.rocm and run-amd-test.sh).
@@ -221,7 +236,9 @@ elif [[ -n "${PYTHON_ONLY_COMPILE_PYTHON:-}" ]]; then
     # Use the CUDA build the image's own torch was installed with, for both the
     # new venv's torch and the precompiled wheel variant.
     cuda_variant="$(python3 -c 'import torch; print("cu" + torch.version.cuda.replace(".", ""))')"
-    uv venv --python "${PYTHON_ONLY_COMPILE_PYTHON}" /tmp/python-only-venv
+    # A uv-managed interpreter ships the Python headers that Triton needs to
+    # build its driver at runtime; the image's system python3.12 has none.
+    uv venv --python "${PYTHON_ONLY_COMPILE_PYTHON}" --managed-python /tmp/python-only-venv
     source /tmp/python-only-venv/bin/activate
     # --torch-backend lists non-torch packages (e.g. outlines-core) at older versions,
     # so add the index for the image's CUDA build instead and let uv take the best
@@ -248,7 +265,7 @@ actual = f"{sys.version_info.major}.{sys.version_info.minor}"
 assert actual == expected, f"expected Python {expected}, got {actual}"
 
 llm = LLM(
-    "vllm-project/tiny-random-LlamaForCausalLM",
+    "vllm/tiny-random-LlamaForCausalLM",
     max_model_len=256,
     gpu_memory_utilization=0.3,
 )

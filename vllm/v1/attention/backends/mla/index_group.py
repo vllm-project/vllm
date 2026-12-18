@@ -21,6 +21,7 @@ from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 
 @dataclass
@@ -103,6 +104,7 @@ class SparseMLAIndexGroup:
             attn_metadata.block_size,
             block_stride_rows=block_stride_rows,
             return_valid_counts=return_valid_counts,
+            topk_start=attn_metadata.topk_start,
         )
 
     def _convert_once(
@@ -116,9 +118,14 @@ class SparseMLAIndexGroup:
         block_stride_rows: int | None,
         return_valid_counts: bool,
         idx_mapping: torch.Tensor | None = None,
+        topk_start: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        num_tokens = logical_topk_indices.shape[0]
-        if num_tokens > self.physical_topk_indices.shape[0]:
+        # A mixed ShardQ step converts its token shard after the decode tokens,
+        # into the rows after theirs, so the group keeps both conversions. A
+        # DBO microbatch likewise converts into its own rows of the step.
+        topk_start += dbo_current_ubatch_token_offset()
+        rows = slice(topk_start, topk_start + logical_topk_indices.shape[0])
+        if rows.stop > self.physical_topk_indices.shape[0]:
             return triton_convert_req_index_to_global_index(
                 req_id_per_token,
                 block_table,
@@ -130,8 +137,8 @@ class SparseMLAIndexGroup:
                 idx_mapping=idx_mapping,
             )
 
-        physical_topk_indices = self.physical_topk_indices[:num_tokens]
-        valid_topk_counts = self.valid_topk_counts[:num_tokens]
+        physical_topk_indices = self.physical_topk_indices[rows]
+        valid_topk_counts = self.valid_topk_counts[rows]
         compute_stream = self._current_stream()
         if layer_index == 0:
             if self.has_indexer and not in_piecewise_cudagraph():
@@ -232,12 +239,12 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         num_tokens = logical_topk_indices.shape[0]
         req_id_per_token = attn_metadata.req_id_per_token[:num_tokens]
         if num_tokens > cache.runtime.max_swap_rows or (
-            cache.all_context_pages_resident
-            and cache.num_decode_tokens < cache.num_actual_tokens
+            cache.all_context_pages_on_device
+            and cache.forward.num_decode_tokens < cache.forward.num_actual_tokens
         ):
             # Prefill-sized batches do not fit the decode residency workspace.
-            # Non-resident prefills are staged before reaching this path.
-            assert cache.all_context_pages_resident
+            # Prefills that read from host are staged before reaching this path.
+            assert cache.all_context_pages_on_device
             leader = self.cache(0)
             assert leader.view is not None and leader.block_table is not None
             return self._convert_once(
@@ -249,12 +256,13 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
                 block_stride_rows=leader.view.attention_block_stride,
                 return_valid_counts=return_valid_counts,
                 idx_mapping=leader.runtime.request_state_indices,
+                topk_start=attn_metadata.topk_start,
             )
-        source_block_table = cache.source_block_table
-        assert source_block_table is not None
-        return cache.swap_in(
+        host_block_table = cache.host_block_table
+        assert host_block_table is not None
+        return cache.resolve_residency(
             req_id_per_token,
-            block_table=source_block_table,
+            block_table=host_block_table,
             logical_topk_indices=logical_topk_indices,
             block_size=attn_metadata.block_size,
             return_valid_counts=return_valid_counts,
@@ -268,24 +276,10 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         prefill = attn_metadata.prefill
         staging_plan = prefill.host_staging_plan if prefill is not None else None
         assert staging_plan is not None
-        resident_cache = None
-        if cache.view is not None and cache.block_table is not None:
-            state_indices = cache.runtime.request_state_indices
-            assert state_indices is not None
-            staging_plan.ensure_gpu_sources(
-                cache.block_table,
-                state_indices[attn_metadata.num_decodes :],
-                cache.view.block_size,
-            )
-            resident_cache = cache.view.cache
-        staged_cache = cache.runtime.gather_prefill_cache(
-            kv_cache,
-            staging_plan,
-            resident_cache=resident_cache,
-        )
+        staged_cache = cache.stage_prefill_rows(kv_cache, staging_plan)
         req_ids = attn_metadata.req_id_per_token[attn_metadata.num_decode_tokens :]
-        if attn_metadata.num_decodes > 0:
-            req_ids = req_ids - attn_metadata.num_decodes
+        if staging_plan.first_request > 0:
+            req_ids = req_ids - staging_plan.first_request
         return staged_cache, staging_plan.block_table, req_ids
 
     def _prefill_gather_plan(
@@ -295,14 +289,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         prefill = attn_metadata.prefill
         plan = prefill.host_staging_plan if prefill is not None else None
         assert plan is not None
-        assert cache.view is not None and cache.block_table is not None
-        state_indices = cache.runtime.request_state_indices
-        assert state_indices is not None
-        plan.ensure_gpu_sources(
-            cache.block_table,
-            state_indices[attn_metadata.num_decodes :],
-            cache.view.block_size,
-        )
+        cache.ensure_prefill_gpu_sources(plan)
         assert plan.gpu_row_ids is not None
         return plan
 
@@ -345,9 +332,16 @@ class SparseMLAIndexGroupBuilder:
     """Assign sparse MLA layers to their index-producing layer."""
 
     def __init__(
-        self, logical_topk_indices: torch.Tensor, max_decode_rows: int | None = None
+        self,
+        logical_topk_indices: torch.Tensor,
+        max_decode_rows: int | None = None,
+        ubatch_rows: bool = False,
     ) -> None:
         self.logical_topk_indices = logical_topk_indices
+        # Whether each microbatch reads and writes its own rows of the logical
+        # buffer. Requires the model to write it through the impl's
+        # `topk_indices_buffer`.
+        self.ubatch_rows = ubatch_rows
         self.max_decode_rows = (
             logical_topk_indices.shape[0]
             if max_decode_rows is None
