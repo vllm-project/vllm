@@ -49,6 +49,12 @@ def test_swap_w13_to_w31_in_place_falls_back(x):
     assert torch.equal(swap_w13_to_w31_(x.clone()), swap_w13_to_w31(x.clone()))
 
 
+@pytest.mark.parametrize("shape", [(0, 8, 6), (3, 8, 0)], ids=["no-experts", "empty-k"])
+def test_swap_w13_to_w31_in_place_empty(shape):
+    x = torch.empty(shape, dtype=torch.uint8)
+    assert swap_w13_to_w31_(x) is x
+
+
 def test_cutlass_mxfp4_prepare_swaps_w13_in_place(monkeypatch):
     """The CUTLASS MXFP4 prepare keeps the layer's w13 storage, so the swap
     needs no second copy of the layer's w13."""

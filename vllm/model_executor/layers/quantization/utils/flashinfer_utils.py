@@ -93,6 +93,8 @@ def swap_w13_to_w31_(x: torch.Tensor, max_chunk_bytes: int = 64 << 20) -> torch.
     shapes it cannot view."""
     if x.dim() < 3 or x.shape[-2] % 2 or not x.is_contiguous():
         return swap_w13_to_w31(x)
+    if x.numel() == 0:
+        return x
     halves = x.view(-1, 2, x.shape[-2] // 2, x.shape[-1])
     half_bytes = halves[0, 0].numel() * x.element_size()
     step = max(1, max_chunk_bytes // max(half_bytes, 1))
