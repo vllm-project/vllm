@@ -411,6 +411,10 @@ class Cosmos4ForCausalLM(nn.Module):
                 if proj != "qkv":
                     load(target, tensor, proj)
                     continue
+                if kind != "weight" and kind != "bias" and tensor.numel() == 1:
+                    for shard in ("q", "k", "v"):
+                        load(target, tensor, shard)
+                    continue
                 # Fused rows [Hkv, Hq/Hkv + 2, hd]: per KV group its query heads, key, value.
                 hkv, hd = self.config.num_key_value_heads, self.config.head_dim
                 groups = self.config.num_attention_heads // hkv
