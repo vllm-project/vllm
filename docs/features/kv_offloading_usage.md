@@ -764,8 +764,9 @@ every child must make the claim for the engine to qualify. The default is
 
 ## Finish-time checkpoints with `SimpleCPUOffloadConnector`
 
-In eager mode (`lazy_offload: false`), a normal request finish also stores
-retained checkpoint blocks and published partial-prefix keys that the ordinary
+In eager mode (`lazy_offload: false`), a normal request finish publishes
+retained checkpoint keys before connector completion, and the finish flush
+stores retained checkpoints and published partial-prefix keys that the ordinary
 eager scan missed. This includes Mamba/GDN states and partial attention
 blocks. A continuation can reuse these checkpoints from CPU after GPU
 prefix-cache eviction, subject to available CPU cache capacity.

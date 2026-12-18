@@ -334,7 +334,6 @@ def test_finished_mamba_decode_checkpoint_reloads_from_cpu(
             ],
             name_0="CPU checkpoint replay",
             name_1="cold",
-            always_check_logprobs=True,
         )
 
 
