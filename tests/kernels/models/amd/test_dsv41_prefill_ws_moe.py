@@ -155,3 +155,18 @@ def test_folded_w13_codes_refuse_the_prefill_hook(monkeypatch):
         return SimpleNamespace(ffn=ffn)
 
     assert prefill_ws.build_hook(layer_with(folded), 4, torch.device("cpu")) is None
+    # merged vllm#74922 form: codes keep the plain width and the fold bases are a
+    # fifth element of mono942; build_hook must refuse it too.
+    assert prefill_ws.build_hook(
+        SimpleNamespace(
+            ffn=SimpleNamespace(
+                experts=SimpleNamespace(
+                    routed_experts=SimpleNamespace(
+                        mono942=(w13, plain, plain, plain, torch.zeros(1, 2, 2, dtype=torch.uint8))
+                    )
+                )
+            )
+        ),
+        4,
+        torch.device("cpu"),
+    ) is None

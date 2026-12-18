@@ -874,9 +874,11 @@ def plain_w13_codes(w13: torch.Tensor, codes: torch.Tensor) -> bool:
     """Whether a routed expert's gfx942 w13 copy is the plain encoding.
 
     A plain copy's codes are HIDDEN // 32 bytes a row: w13's row is HIDDEN // 2
-    bytes, so the width is `w13.shape[-1] // 16`. vllm#74922's TP8 fast build
-    stores w13 fold-encoded (`mono.weights942.fold_copy`), adding FOLD_TAIL
-    columns to the codes; this kernel reads the plain copy only."""
+    bytes, so the width is `w13.shape[-1] // 16`. One vllm#74922 head stored the
+    fold-encoded copy with FOLD_TAIL columns added to the codes (this check
+    rejects it); the merged form keeps the codes' width and appends the fold
+    bases as a fifth element of `mono942`, which `build_hook` checks (len > 4).
+    This kernel reads the plain copy only."""
     return codes.shape[-1] == w13.shape[-1] // 16
 
 
@@ -887,7 +889,15 @@ def build_hook(layer, tp: int, device):
         return None
     experts = getattr(getattr(layer.ffn, "experts", None), "routed_experts", None)
     mono = getattr(experts, "mono942", None)
-    if mono is None or not plain_w13_codes(mono[0], mono[1]):
+    # vllm#74922's TP8 fast build stores a folded w13 copy either by widening the
+    # codes (older head: extra FOLD_TAIL columns) or, in the merged form, by
+    # keeping the codes' width and appending the fold bases as a fifth element
+    # of `mono942` (`weights942.fold_copy`). This kernel reads the plain copy only.
+    if (
+        mono is None
+        or len(mono) > 4
+        or not plain_w13_codes(mono[0], mono[1])
+    ):
         logger.warning_once(
             "VLLM_DSV41_GFX942_PREFILL_WS: a layer's w13 mono copy is fold-encoded "
             "(vllm#74922 fast build); the prefill MoE stays off"
