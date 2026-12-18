@@ -286,9 +286,15 @@ class QSAIndexer(nn.Module):
         """Expanded token-selection columns per row (used by HiSparse)."""
         return self.token_topk + self.compress_ratio - 1
 
-    def should_shard_early(self, rows: int) -> bool:
-        # Share the selected index order before other ranks consume these rows.
-        return self.early_prefill and not self.skip_topk and rows >= 12288
+    def should_shard_early(self, rows: int, max_seq_len: int) -> bool:
+        # Smaller chunks can still have enough indexer work late in prefill.
+        # Use the same CPU metadata for index selection and grouped attention.
+        min_rows = 12288
+        return (
+            self.early_prefill
+            and not self.skip_topk
+            and (rows >= min_rows or rows * max_seq_len >= min_rows**2)
+        )
 
     def _metadata(
         self,
@@ -523,7 +529,9 @@ class QSAIndexer(nn.Module):
                 compressed_metadata.max_seq_len,
                 self.token_topk,
                 self.compress_ratio,
-                early=self.should_shard_early(prefill_q.shape[0]),
+                early=self.should_shard_early(
+                    prefill_q.shape[0], compressed_metadata.max_seq_len
+                ),
             ):
                 tp_group = get_tp_group()
             qsa_select_paged_prefill(

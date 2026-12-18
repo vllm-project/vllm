@@ -591,9 +591,11 @@ and configurations with disabled PyNccl or NCCL symmetric memory.
 By default, both options are off. Each enabled path requires at least 4,096
 prefill rows and a longest sequence of at least 65,536 tokens in the same
 scheduling step. On SM89 TP4, when both paths are enabled and eligible,
-steps with at least 12,288 prefill rows can also shard before reaching
-65,536 tokens. This allows the ranks to share the same Top-K order from
-the first large chunk. Steps that reuse Top-K keep the original thresholds.
+both paths can start earlier. They still require at least 4,096 prefill
+rows. They start together if the step has at least 12,288 prefill rows or
+if `prefill_rows * max_seq_len >= 12288**2`. The product estimates indexer
+work using the longest sequence in the batch. It can overestimate work
+for mixed lengths. Steps that reuse Top-K keep the original thresholds.
 
 For example, with a 16,384-token budget and 576-token blocks, a single
 uncached 65,536-token prompt can run as four 16,128-token chunks followed
@@ -601,3 +603,8 @@ by 1,024 tokens. The first four steps reach only 64,512 tokens. On SM89 TP4
 with both paths eligible, those four steps shard. On SM90 or with only one
 option enabled, none of the five steps shard. The final step has too few
 prefill rows on either architecture.
+
+With an 8,192-token budget and the same block size, the same prompt can
+run as eight 8,064-token chunks and a 1,024-token tail. On eligible SM89
+TP4 runs, steps three through eight shard. The first two steps and the
+tail keep the original path.

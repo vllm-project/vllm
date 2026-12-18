@@ -884,11 +884,9 @@ def _qsa_sparse_paged_splitk(
         positions_or_counts = valid_counts
         block_topk = 0
         selection_width = indices.shape[1]
-    # Keep the unsharded SM90 reduction order when a local shard falls
-    # below the 2048-program boundary. The launch still uses the local rows.
-    config_rows = q.shape[0]
-    if unsharded_rows is not None and _is_sm90():
-        config_rows = unsharded_rows
+    # Preserve the tile size and reduction order across the 2048-program
+    # boundary. Only the configuration uses the original row count.
+    config_rows = unsharded_rows if unsharded_rows is not None else q.shape[0]
     block_n, partial_warps, num_tiles, num_splits = _select_config(
         config_rows, k_cache.shape[2], use_prefill_config, selection_width, is_fp8
     )
