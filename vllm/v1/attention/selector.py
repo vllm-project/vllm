@@ -144,19 +144,25 @@ def get_attn_backend(
         kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance
     )
 
+    from vllm.compilation.backends import model_tag
+
     speculative_config = vllm_config.speculative_config
     use_adaptive_verification = (
         speculative_config is not None
         and speculative_config.enable_adaptive_verification
     )
     if use_adaptive_verification:
-        from vllm.compilation.backends import model_tag
-
         # The drafter always runs full-length blocks; only the verifier sees
         # the trimmed, device-decided query lengths.
         use_adaptive_verification = model_tag != "dspark_head"
 
     attn_type = attn_type or AttentionType.DECODER
+    # DFlash/DSpark drafts always run rank-local (never PCP-partitioned),
+    # mirroring check_attention_cp_compatibility's target-layer PCP check.
+    use_pcp = (
+        vllm_config.parallel_config.prefill_context_parallel_size > 1
+        and model_tag not in ("dflash_head", "dspark_head")
+    )
     attn_selector_config = AttentionSelectorConfig(
         head_size=head_size,
         dtype=dtype,
@@ -172,7 +178,7 @@ def get_attn_backend(
         use_non_causal=vllm_config.attention_config.use_non_causal,
         use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
         use_kv_connector=use_kv_connector,
-        use_pcp=vllm_config.parallel_config.prefill_context_parallel_size > 1,
+        use_pcp=use_pcp,
         use_adaptive_verification=use_adaptive_verification,
         use_dcp=vllm_config.parallel_config.decode_context_parallel_size > 1,
         use_rswa=(
