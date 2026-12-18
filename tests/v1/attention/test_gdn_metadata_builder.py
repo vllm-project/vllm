@@ -847,6 +847,19 @@ def test_builder_drops_slots_only_where_cp_runs(
     assert not builder._flashinfer_takes_cp(tokens, prefills, rows)
 
 
+def test_builder_keeps_slots_under_batch_invariance(monkeypatch):
+    """The layer skips CP under batch invariance, so dropping slots for it
+    would only cost the dense checkpoint writes."""
+    from vllm.v1.attention.backends import gdn_attn
+
+    builder = _cp_builder(monkeypatch, *_RTX_5090, 16)
+    monkeypatch.setattr(gdn_attn.envs, "VLLM_BATCH_INVARIANT", False)
+    assert builder._flashinfer_takes_cp(8192, 1, 1)
+
+    monkeypatch.setattr(gdn_attn.envs, "VLLM_BATCH_INVARIANT", True)
+    assert not builder._flashinfer_takes_cp(8192, 1, 1)
+
+
 def test_dense_flashinfer_checkpoint_rows_index_every_emitted_state():
     """With all 7 emitted states written, rows index them directly."""
     offsets = [0, 128, 0, 192]
