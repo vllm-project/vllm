@@ -643,6 +643,8 @@ class MoRIIOWriter:
                 and self.worker.layer_to_spec[task.layer_name].dcp_sharded
             )
             skip = request_info.num_skip_blocks
+            if not isinstance(skip, int):
+                skip = skip[group]
             # A consumer block of a DCP-sharded layer holds dcp_size producer blocks.
             local_skip = skip * dcp_size if dcp_write else skip
             local_blocks = task.local_block_ids[group][local_skip:]
@@ -1386,7 +1388,9 @@ class MoRIIOWrapper:
                     if isinstance(block_notify_list[0], int)
                     else block_notify_list
                 ),
-                num_skip_blocks=int(data.get("num_skip_blocks", 0)),
+                num_skip_blocks=data.get(
+                    "num_skip_blocks_per_group", data.get("num_skip_blocks", 0)
+                ),
                 decode_dp_rank=decode_dp_rank,
             )
 
