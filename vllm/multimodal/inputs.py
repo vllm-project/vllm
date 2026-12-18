@@ -382,6 +382,12 @@ class MultiModalFeatureSpec:
     is_metadata_only: bool = False
     """Whether `data` only supplies the layout, not inputs for the encoder."""
 
+    encoder_input_is_fallback: bool = False
+    """Whether local input was borrowed for an originally metadata-only item."""
+
+    shm_encoder_input_source: int | None = None
+    """Input in the same request whose resolved SHM payload the worker can reuse."""
+
     @staticmethod
     def gather_kwargs(features: list["MultiModalFeatureSpec"], keys: set[str]):
         kwargs = defaultdict[str, list[NestedTensors]](list)
