@@ -44,7 +44,14 @@ steps:
   - requirements/xpu.txt
   - tests/models/inkling2/
   commands:
-    - pytest -v -s tests/models/inkling2
+    # The deselected tests build a ModelConfig with ModelOpt NVFP4 / Quark
+    # quantization, which XPU does not support, so ModelConfig validation
+    # rejects them on this platform.
+    - >-
+      pytest -v -s tests/models/inkling2
+      --deselect 'tests/models/inkling2/test_model.py::test_quant_config_without_companion[modelopt-nvfp4]'
+      --deselect 'tests/models/inkling2/test_model.py::test_quant_config_without_companion[quark]'
+      --deselect tests/models/inkling2/test_model.py::test_non_native_companion_does_not_override_outer_method
     - >-
       pytest -v -s
       'tests/models/test_initialization.py::test_can_initialize_large_subset[Inkling2ForConditionalGeneration]'
