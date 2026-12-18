@@ -111,7 +111,7 @@ class ECMooncakeScheduler:
         self._model_config = vllm_config.model_config
         if self._memfd_prefetch:
             from ..mooncake_store_embedding.data import build_embedding_namespace
-            from ..mooncake_store_embedding.memfd_prefetch import MemfdSchedulerPrefetch
+            from ..mooncake_store_embedding.loading import MemfdSchedulerPrefetch
 
             self._scheduler_prefetch = MemfdSchedulerPrefetch(
                 build_embedding_namespace(vllm_config),

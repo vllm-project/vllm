@@ -18,15 +18,11 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data imp
     TensorSpec,
     make_embedding_key,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (
-    StoreLoadSpec,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.memfd_prefetch import (  # noqa: E501
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (  # noqa: E501
+    MemfdRegion,
     MemfdSchedulerPrefetch,
     MemfdWorkerLoader,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.memfd_region import (  # noqa: E501
-    MemfdRegion,
+    StoreLoadSpec,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (  # noqa: E501
     EmbeddingStoreError,
@@ -62,10 +58,10 @@ def test_memfd_fresh_process_and_bidirectional_visibility():
         child = """
 import json,sys
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
-    memfd_region,
+    loading,
 )
-MemfdRegion = memfd_region.MemfdRegion
-MemfdDescriptor = memfd_region.MemfdDescriptor  # noqa: E501
+MemfdRegion = loading.MemfdRegion
+MemfdDescriptor = loading.MemfdDescriptor  # noqa: E501
 r=MemfdRegion.attach(MemfdDescriptor(**json.loads(sys.argv[1])))
 assert int(r.blocks[10])==17
 r.blocks[11]=33
@@ -201,7 +197,7 @@ def test_completed_pending_miss_is_consumed_before_next_admission(monkeypatch, o
     from vllm.distributed.ec_transfer.ec_connector.mooncake import metadata as meta
     from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler as sched
     from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
-        memfd_prefetch as shared,
+        loading as shared,
     )
     from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
     from vllm.v1.outputs import ECConnectorOutput
