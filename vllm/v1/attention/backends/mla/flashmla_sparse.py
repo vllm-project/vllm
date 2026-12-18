@@ -907,6 +907,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             )
 
         self.pcp_dcp_kv_gather = False
+        self.has_prefill_head_padding = False
         self.fp8_use_mixed_batch = False
         self.workspace_specs: list[tuple[tuple[int, ...], torch.dtype]] = [
             (q_concat_shape, torch.bfloat16)
@@ -941,26 +942,38 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             prefill_query_heads = num_heads
             if self.pcp_dcp_kv_gather and self.dcp_world_size > self.pcp_world_size:
                 prefill_query_heads *= parallel_config.tensor_parallel_size
-            padded_head_rows = max_tokens * round_up(
-                prefill_query_heads, self.prefill_padding
+            self.has_prefill_head_padding = (
+                num_heads % self.prefill_padding != 0
+                or prefill_query_heads % self.prefill_padding != 0
             )
-            if self.use_shardq and not self.fp8_use_mixed_batch:
-                padded_head_rows = max(
-                    padded_head_rows,
-                    shardq_rank_tokens(vllm_config, max_tokens)
-                    * round_up(
-                        num_heads * parallel_config.tensor_parallel_size,
-                        self.prefill_padding,
-                    ),
+            if self.has_prefill_head_padding:
+                padded_head_rows = max_tokens * round_up(
+                    prefill_query_heads, self.prefill_padding
                 )
-            self.workspace_specs.extend(
-                (shape, torch.bfloat16)
-                for shape in (
-                    (padded_head_rows * self.q_head_size,),
-                    (padded_head_rows * self.kv_lora_rank,),
-                    (max_tokens, prefill_query_heads, self.kv_lora_rank),
+                if self.use_shardq and not self.fp8_use_mixed_batch:
+                    padded_head_rows = max(
+                        padded_head_rows,
+                        shardq_rank_tokens(vllm_config, max_tokens)
+                        * round_up(
+                            num_heads * parallel_config.tensor_parallel_size,
+                            self.prefill_padding,
+                        ),
+                    )
+                self.workspace_specs.extend(
+                    (shape, torch.bfloat16)
+                    for shape in (
+                        (padded_head_rows * self.q_head_size,),
+                        (padded_head_rows * self.kv_lora_rank,),
+                        (max_tokens, prefill_query_heads, self.kv_lora_rank),
+                    )
                 )
-            )
+            else:
+                self.workspace_specs.append(
+                    (
+                        (max_tokens, prefill_query_heads, self.kv_lora_rank),
+                        torch.bfloat16,
+                    )
+                )
         # Reserve capacity without retaining views that prevent old storage
         # from being released when another layer grows the shared workspace.
         current_workspace_manager().get_simultaneous(*self.workspace_specs)
@@ -1330,16 +1343,26 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 q, decode_topk if decode_topk is not None else topk_indices
             )
         else:
-            _, prefill_bf16_workspace, *_, padded_out, compact_out = (
-                current_workspace_manager().get_simultaneous(*self.workspace_specs)
-            )
+            has_prefill_head_padding = getattr(self, "has_prefill_head_padding", True)
             padded_heads = round_up(q.shape[1], self.prefill_padding)
-            padded_out = padded_out[
-                : num_mqa_tokens * padded_heads * self.kv_lora_rank
-            ].view(num_mqa_tokens, padded_heads, self.kv_lora_rank)
-            if fp8_metadata.is_shardq_local:
-                attn_out = padded_out[:, : q.shape[1]]
+            if has_prefill_head_padding:
+                _, prefill_bf16_workspace, *_, padded_out, compact_out = (
+                    current_workspace_manager().get_simultaneous(*self.workspace_specs)
+                )
+                padded_out = padded_out[
+                    : num_mqa_tokens * padded_heads * self.kv_lora_rank
+                ].view(num_mqa_tokens, padded_heads, self.kv_lora_rank)
+                if fp8_metadata.is_shardq_local:
+                    attn_out = padded_out[:, : q.shape[1]]
+                else:
+                    attn_out = compact_out[:num_mqa_tokens]
             else:
+                _, prefill_bf16_workspace, *_, compact_out = (
+                    current_workspace_manager().get_simultaneous(*self.workspace_specs)
+                )
+                assert q.shape[1] == padded_heads
+                assert not fp8_metadata.is_shardq_local
+                padded_out = None
                 attn_out = compact_out[:num_mqa_tokens]
 
             if num_decode_tokens > 0:
@@ -1401,14 +1424,31 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                     assert topk_length is not None
                     chunk_topk_length = topk_length[chunk.tokens_slice]
 
+                dst = attn_out[chunk.tokens_slice]
+                use_direct_dst = padded_out is None or (
+                    not fp8_metadata.is_shardq_local
+                    and (
+                        q.shape[1] == padded_heads
+                        or self._should_use_bf16_small_head_kernel(q.shape[1])
+                    )
+                )
+                if use_direct_dst:
+                    chunk_out_buf = dst
+                else:
+                    assert padded_out is not None
+                    chunk_out_buf = padded_out[chunk.tokens_slice]
                 chunk_out, chunk_lse = self._bf16_flash_mla_kernel(
                     chunk_q,
                     chunk_workspace,
                     chunk_topk_indices_workspace,
                     chunk_topk_length,
-                    out=padded_out[chunk.tokens_slice],
+                    out=chunk_out_buf,
                 )
-                attn_out[chunk.tokens_slice].copy_(chunk_out)
+                if (
+                    chunk_out.data_ptr() != dst.data_ptr()
+                    or chunk_out.stride() != dst.stride()
+                ):
+                    dst.copy_(chunk_out)
                 del chunk_out, chunk_lse
 
         if self.pcp_dcp_kv_gather and lse is None:
