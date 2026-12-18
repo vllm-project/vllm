@@ -35,6 +35,7 @@ from vllm.model_executor.kernels.linear.fp8.pytorch import (
     PerTensorTorchFp8LinearKernel,
     RowWiseTorchFp8LinearKernel,
 )
+from vllm.model_executor.kernels.linear.fp8.xpu import XPUW8A8Fp8LinearKernel
 from vllm.model_executor.kernels.linear.int8.base import (
     Int8LinearKernel,
     Int8LinearLayerConfig,
@@ -70,8 +71,11 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     expose_input_quant_key,
     get_input_quant_key,
 )
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
     kFp8Dynamic128Sym,
+    kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
@@ -177,6 +181,68 @@ def _resolved_apply_weights(cls: type):
 def test_only_known_backends_support_prequantized_input():
     declarers = {c for c in _all_kernel_classes() if _probe(c).input_quant_key()}
     assert declarers == SUPPORTING
+
+
+@pytest.mark.parametrize(
+    "act_key, expected",
+    [
+        (kFp8DynamicTokenSym, kFp8DynamicTokenSym),
+        (kFp8DynamicTensorSym, None),
+        (kFp8StaticTensorSym, None),
+    ],
+)
+def test_xpu_w8a8_fp8_accepts_only_dynamic_per_token(act_key, expected):
+    obj = _probe(XPUW8A8Fp8LinearKernel)
+    obj.config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8StaticChannelSym,
+        activation_quant_key=act_key,
+        weight_shape=(16, 16),
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+    )
+    assert obj.input_quant_key() == expected
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+def test_xpu_w8a8_fp8_prequantized_nd_input_matches_unfused(default_vllm_config):
+    """A 3-D activation quantized upstream keeps `[B, S, 1]` token scales; the
+    kernel must give the same output as when it quantizes the input itself."""
+    torch.manual_seed(0)
+    k, n = 256, 128
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8StaticChannelSym,
+        activation_quant_key=kFp8DynamicTokenSym,
+        weight_shape=(n, k),
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+    )
+    kernel = XPUW8A8Fp8LinearKernel(
+        config, ["weight", "weight_scale", "input_scale", "input_scale_ub"]
+    )
+    fp8 = current_platform.fp8_dtype()
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.randn(n, k, device="xpu").to(fp8), requires_grad=False
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        torch.rand(n, device="xpu") / 10 + 0.01, requires_grad=False
+    )
+    kernel.process_weights_after_loading(layer)
+
+    x = torch.randn(2, 5, k, device="xpu", dtype=torch.bfloat16)
+    x_q, x_s = QuantFP8(static=False, group_shape=GroupShape.PER_TOKEN)(x.view(-1, k))
+    qa = QuantizedActivation(
+        data=x_q.view(2, 5, k),
+        scale=x_s.view(2, 5, 1),
+        orig_dtype=x.dtype,
+        orig_shape=x.shape,
+        quant_key=kFp8DynamicTokenSym,
+    )
+
+    fused = kernel.apply_weights(layer, qa)
+    unfused = kernel.apply_weights(layer, x)
+    assert fused.shape == (2, 5, n)
+    torch.testing.assert_close(fused, unfused, atol=0, rtol=0)
 
 
 def test_supporting_backend_declares_consume_via_helper():
