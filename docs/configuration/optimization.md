@@ -187,6 +187,10 @@ The counts must sum to the model's layer count. Use the same setting on all node
 For example, if the last stage needs more memory for the LM head,
 `VLLM_PP_LAYER_PARTITION=5,6,7,4` moves one layer to the preceding stage.
 
+When [speculative decoding](../features/speculative_decoding/README.md#speculative-decoding-with-pipeline-parallelism)
+uses a draft model, the entire draft model runs on the last stage.
+`VLLM_PP_LAYER_PARTITION` applies only to the target model.
+
 #### Sizing prefill chunks
 
 With [chunked prefill](#chunked-prefill), different stages can process successive

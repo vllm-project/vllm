@@ -117,9 +117,10 @@ class SchedulerConfig:
     long_prefill_token_threshold is nonzero."""
 
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
-    """Pipeline parallelism only. Size prefill chunks at the uncached prefill
-    backlog / pp_size, but not below this value, so they fill every stage.
-    0 disables."""
+    """Lower bound on the per-step prefill token limit for pipeline parallelism.
+    vLLM computes the limit by dividing the uncached prefill backlog by the
+    number of stages and rounding up. Individual chunks can be smaller.
+    Set to 0 to disable this limit without disabling chunked prefill."""
 
     max_num_queued_reqs: int | None = Field(default=None, ge=0)
     """Maximum number of requests that can be in-flight (waiting or running)
