@@ -117,7 +117,7 @@ DINLINE nv_bfloat16& assign_add(nv_bfloat16& a, nv_bfloat16 b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   a = __hadd(a, b);
 #else
-  a = downcast_s(upcast_s(a) + upcast_s(b));
+  a = downcast_s<nv_bfloat16>(upcast_s(a) + upcast_s(b));
 #endif
   return a;
 }
