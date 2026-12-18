@@ -13,13 +13,13 @@ meta:
   # Verified with this recipe's commands on vLLM main (chat with reasoning, tool
   # call, streaming): B200 TP4 and H100 TP8 on 0.36.0rc1.dev347+gc9d9a1274;
   # B300 TP4 and GB200 TP4 on 0.36.0rc1.dev382+gcc0198894.
-  # H200 (TP4, Hopper command) is not yet verified.
+  # H200 TP4 (Hopper command) verified in an earlier, separate run.
   hardware:
     b200: verified
     h100: verified
     b300: verified
     gb200: verified
-    h200: supported
+    h200: verified
   default_hardware: b200
 
 model:
