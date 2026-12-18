@@ -138,7 +138,7 @@ fn render(output: &UnifiedParserOutput) -> String {
         .iter()
         .map(|event| match event {
             UnifiedParserEvent::Reasoning(reasoning) => format!("reasoning {:?}\n", reasoning.text),
-            UnifiedParserEvent::Text(text) => format!("text {text:?}\n"),
+            UnifiedParserEvent::Text(piece) => format!("text {:?}\n", piece.text),
             UnifiedParserEvent::ToolCall(call) => {
                 let mut line = format!("call[{}]", call.tool_index);
                 if let Some(name) = &call.name {
@@ -521,7 +521,7 @@ fn ergo_reset_returns_uncommitted_text_and_restarts_calls() {
     for delta in whole(r#"a<ctrl3>{"na"#) {
         parser.parse_into(delta, &mut output).unwrap();
     }
-    assert_eq!(parser.reset(), r#"{"na"#);
+    assert_eq!(parser.reset().text, r#"{"na"#);
 
     expect![[r#"
         call[0] name "g" arguments "{}"
