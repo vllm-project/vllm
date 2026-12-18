@@ -560,9 +560,10 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             self.fused_ends[:num_decodes] = row_ends(fused_lens, 128)
         return dense_lens, fused_lens, dense_row_lens
 
-    def update_draft_decode_metadata(self, metadata: SdsaIndexerMetadata) -> None:
+    def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
         # A draft decode step from the `common` views the runner wrote, in place:
         # a CUDA graph replay of the draft steps runs no build.
+        assert isinstance(metadata, SdsaIndexerMetadata)
         assert metadata.prefill is None and metadata.dcp_rounds is None
         common, num_decodes = metadata.common, metadata.num_decodes
         rows, first_rows = metadata.decode_rows, None
