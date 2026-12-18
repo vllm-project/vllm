@@ -343,12 +343,9 @@ def grammar_is_likely_lark(grammar_str: str) -> bool:
 
     for line in grammar_str.split("\n"):
         # Remove both comment styles
-        line = re.sub(r"(#|//).*$", "", line).strip()
-        if not line:
-            continue
-
+        line = line.split("#", 1)[0].split("//", 1)[0].strip()
         # Look for EBNF rule definition
-        if "::=" in line:
+        if line and "::=" in line:
             return False
 
     return True

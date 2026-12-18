@@ -16,9 +16,11 @@ class StructuredOutputsConfig:
 
     backend: StructuredOutputsBackend = "auto"
     """Which engine will be used for structured outputs (e.g. JSON schema,
-    regex, etc) by default. With "auto", we will make opinionated choices
-    based on request contents and what the backend libraries currently support,
-    so the behavior is subject to change in each release."""
+    regex, etc) by default. With "auto", xgrammar is preferred and guidance is
+    used when xgrammar cannot compile the request. Outlines is only used when
+    selected explicitly, or as the fallback for non-Tekken Mistral tokenizers,
+    which guidance does not support. The choice is subject to change in each
+    release."""
     disable_any_whitespace: bool = False
     """If `True`, json output will always be compact without any whitespace.
     If `False`, the model may generate whitespace between JSON fields,

@@ -5,14 +5,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from re import _constants, _parser  # type: ignore[attr-defined]
 from typing import TYPE_CHECKING
 
 import torch
 from regex import escape as regex_escape
 
-from vllm.exceptions import VLLMValidationError
-from vllm.sampling_params import SamplingParams
 from vllm.utils.import_utils import LazyLoader
 from vllm.v1.structured_output.backend_types import (
     StructuredOutputBackend,
@@ -71,7 +68,8 @@ class OutlinesBackend(StructuredOutputBackend):
             regex = "(" + "|".join(choices) + ")"
         else:
             raise ValueError(
-                f"Invalid request type for Outlines backend ({request_type!s})"
+                "Outlines structured outputs backend does not support "
+                f"{request_type.name.lower()} specifications"
             )
         index = self._compile_index(regex, self.vocabulary)
         max_rollback_tokens = (
@@ -181,189 +179,3 @@ class OutlinesGrammar(StructuredOutputGrammar):
         self.num_processed_tokens = 0
         self._is_terminated = False
         self.guide.reset()
-
-
-def validate_structured_output_request_outlines(params: SamplingParams):
-    if params.structured_outputs is None:
-        return
-
-    so_params = params.structured_outputs
-
-    if so_params.regex is not None:
-        validate_regex_is_buildable(so_params.regex)
-    elif so_params.json is not None:
-        if isinstance(so_params.json, str):
-            try:
-                # make sure schema is valid json
-                json.loads(so_params.json)
-                schema = so_params.json
-            except json.JSONDecodeError as e:
-                raise VLLMValidationError("Invalid JSON grammar specification.") from e
-        else:
-            try:
-                schema = json.dumps(so_params.json)
-            except Exception as e:
-                raise VLLMValidationError(
-                    f"Error serializing structured outputs jsonschema: {e}"
-                ) from e
-        try:
-            pattern = json_schema.build_regex_from_schema(schema)
-        except Exception as e:
-            raise VLLMValidationError(
-                f"Failed to transform json schema into a regex: {e}"
-            ) from e
-        validate_regex_is_buildable(pattern)
-    elif so_params.choice:
-        choices = [regex_escape(str(choice)) for choice in so_params.choice]
-        regex = "(" + "|".join(choices) + ")"
-        validate_regex_is_buildable(regex)
-    elif so_params.json_object:
-        raise VLLMValidationError(
-            "Outlines structured outputs backend "
-            "does not support json_object specifications"
-        )
-    elif so_params.grammar:
-        raise VLLMValidationError(
-            "Outlines structured outputs backend "
-            "does not support grammar specifications"
-        )
-    elif so_params.structural_tag:
-        raise VLLMValidationError(
-            "Outlines structured outputs backend "
-            "does not support structural_tag specifications"
-        )
-    else:
-        raise VLLMValidationError(
-            "Outlines structured outputs backend "
-            "does not support this structured outputs specification"
-        )
-
-
-_CONSUMERS = (_parser.LITERAL, _parser.NOT_LITERAL, _parser.IN, _parser.ANY)
-_REPEATS = (_parser.MAX_REPEAT, _parser.MIN_REPEAT, _parser.POSSESSIVE_REPEAT)
-
-
-def _prefix_needs_context(parsed) -> bool:
-    """Return True if there's a look-around/anchor before any consumer."""
-
-    def always_consumes(parsed) -> bool:
-        """Return True if every match of the subpattern consumes a character."""
-        tokens = parsed.data if hasattr(parsed, "data") else parsed
-        for ttype, tval in tokens:
-            # literal, negated literal, character class, or dot always consumes
-            if ttype in _CONSUMERS:
-                return True
-            # quantified subpattern (greedy, lazy or possessive): consumes
-            # only if it must repeat at least once and the inner pattern does
-            elif ttype in _REPEATS:
-                mn, _, sub = tval
-                if mn > 0 and always_consumes(sub):
-                    return True
-            # alternation: consumes only if every branch does
-            elif ttype == _parser.BRANCH:
-                _, branches = tval
-                if all(always_consumes(br) for br in branches):
-                    return True
-            # grouped subpattern: recurse into its contents
-            elif ttype == _parser.SUBPATTERN and always_consumes(tval[3]):
-                return True
-        # No consumers, return False
-        return False
-
-    tokens = parsed.data if hasattr(parsed, "data") else parsed
-    for ttype, tval in tokens:
-        # Direct anchors or look-around
-        if ttype == _parser.AT or ttype in (_constants.ASSERT, _constants.ASSERT_NOT):
-            return True
-
-        # Nested subpattern: check
-        if ttype == _parser.SUBPATTERN:
-            # tval: (group, add_flags, del_flags, subpattern)
-            if _prefix_needs_context(tval[3]):
-                return True
-            if always_consumes(tval[3]):
-                return False
-
-        # if any branch has a prefix anchor => True,
-        # else if every branch consumes => prefix ends => False
-        elif ttype == _parser.BRANCH:
-            for br in tval[1]:
-                if _prefix_needs_context(br):
-                    return True
-            if all(always_consumes(br) for br in tval[1]):
-                return False
-
-        # Immediate consumer tokens
-        elif ttype in _CONSUMERS:
-            return False
-
-        # if subpattern has anchor => True, if it must consume => stop
-        elif ttype in _REPEATS:
-            if _prefix_needs_context(tval[2]):
-                return True
-            if tval[0] > 0 and always_consumes(tval[2]):
-                return False
-
-    return False
-
-
-def _check_unsupported(parsed) -> None:
-    """Check for regex features unsupported by regex-automata."""
-    tokens = parsed.data if hasattr(parsed, "data") else parsed
-    for ttype, tval in tokens:
-        # backreference
-        if ttype in (_parser.GROUPREF, _parser.GROUPREF_EXISTS):
-            raise ValueError("Backreferences are unsupported.")
-
-        # look-around assertion
-        elif ttype in (_constants.ASSERT, _constants.ASSERT_NOT):
-            raise ValueError("Look-Around assertion are unsupported.")
-
-        # unicode word boundaries
-        elif ttype == _parser.AT:
-            if tval in (_constants.AT_BOUNDARY, _constants.AT_NON_BOUNDARY):
-                raise ValueError("Unicode word boundaries are unsupported.")
-
-        elif ttype == _parser.BRANCH:
-            # tval is (None, branches)
-            for branch in tval[1]:
-                _check_unsupported(branch)
-
-        else:
-            nested = tval if isinstance(tval, tuple) else (tval,)
-            for sub in nested:
-                if isinstance(sub, _parser.SubPattern):
-                    _check_unsupported(sub)
-
-
-def validate_regex_is_buildable(pattern: str) -> None:
-    """Validates that the input regex is not using unsupported features
-    of the `regex-automata` crate (outlines_core regex engine) and has a
-    universal start state.
-    definition of universal start state used can be found at:
-    https://docs.rs/regex-automata/latest/regex_automata/dfa/trait.Automaton.html#method.universal_start_state
-    """
-    try:
-        parsed = _parser.parse(pattern)
-
-    except _constants.error as e:
-        raise VLLMValidationError(f"Error parsing regex: {e}") from e
-
-    try:
-        _check_unsupported(parsed)
-    except ValueError as e:
-        raise VLLMValidationError(
-            f"Regex uses unsupported feature for structured outputs: {e}. "
-            "Only basic matching constructs are supported—lookarounds, "
-            "backreferences, and unicode boundaries are not."
-        ) from e
-
-    if _prefix_needs_context(parsed):
-        raise VLLMValidationError(
-            "Regex does not have a anchored universal start state"
-            "This means that the Regex uses anchors (^) or look-arounds "
-            "in a way which requires context before any token is matched."
-            "structured outputs needs regexes that can match without needing "
-            "that context. Try rewriting the pattern without using these "
-            f"constructs. Pattern:\n{pattern}"
-        )

@@ -19,11 +19,13 @@ from vllm.sampling_params import (
 )
 from vllm.tokenizers import TokenizerLike
 from vllm.v1.structured_output.backend_selection import (
+    compile_structured_output,
     create_structured_output_backend,
-    resolve_structured_output_backend,
 )
-from vllm.v1.structured_output.backend_types import StructuredOutputBackend
-from vllm.v1.structured_output.request import get_structured_output_key
+from vllm.v1.structured_output.backend_types import (
+    StructuredOutputBackend,
+    StructuredOutputKey,
+)
 from vllm.v1.structured_output.utils import allocate_token_bitmask
 
 from .utils import (
@@ -225,7 +227,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
         beam_width: int,
         sort_beams_key: Callable,
         structured_output_backend: StructuredOutputBackend | None,
-        structured_output_key: tuple | None,
+        structured_output_key: StructuredOutputKey | None,
         structured_output_bitmask: torch.Tensor | None,
     ) -> bool:
         """Run one token step of beam search across a batch of instances.
@@ -393,10 +395,8 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
         self,
         sampling_params: SamplingParams,
         tokenizer: TokenizerLike,
-    ) -> tuple[StructuredOutputBackend, tuple, torch.Tensor]:
-        """Initialize the structured output backend for beam search."""
-        structured_outputs = sampling_params.structured_outputs
-        assert structured_outputs is not None
+    ) -> tuple[StructuredOutputBackend, StructuredOutputKey, torch.Tensor]:
+        """Select and compile the backend for beam search."""
         vllm_config = self.llm_engine.vllm_config
         so_config = vllm_config.structured_outputs_config
         if so_config is None:
@@ -405,31 +405,29 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                 "with structured outputs"
             )
 
-        # Resolve the backend the same way EngineCore does; beam search
+        # Select the backend the same way EngineCore does; beam search
         # compiles grammars locally instead of passing through the engine.
-        backend_name = resolve_structured_output_backend(
+        compiled = compile_structured_output(
             sampling_params,
             so_config.backend,
             tokenizer,
+            lambda backend_name: create_structured_output_backend(
+                backend_name,
+                vllm_config,
+                tokenizer,
+                self.model_config.get_vocab_size(),
+            ),
         )
-        backend = create_structured_output_backend(
-            backend_name,
-            vllm_config,
-            tokenizer,
-            self.model_config.get_vocab_size(),
-        )
-
-        structured_output_key = get_structured_output_key(structured_outputs)
         bitmask = allocate_token_bitmask(1, self.model_config.get_vocab_size())
 
-        return backend, structured_output_key, bitmask
+        return compiled.backend, compiled.key, bitmask
 
     def _build_beam_sampling_params(
         self,
         beams: list[BeamSearchSequence],
         base_params: SamplingParams,
         backend: StructuredOutputBackend,
-        structured_output_key: tuple,
+        structured_output_key: StructuredOutputKey,
         bitmask: torch.Tensor,
     ) -> list[tuple[SamplingParams, list[int]] | None]:
         """Build per-beam SamplingParams and allowed token IDs from grammar.

@@ -901,7 +901,7 @@ def test_regex_flows(
 
 
 def test_mixed_backend_flows(tokenizer):
-    """One auto manager runs flows compiled by three different backends."""
+    """One auto manager runs flows compiled by different backends."""
     manager = _create_manager(use_reasoner=False)
     cases = [
         (
@@ -913,17 +913,6 @@ def test_mixed_backend_flows(tokenizer):
             "guidance",
             StructuredOutputsParams(json={"type": "integer", "multipleOf": 2}),
             tokenizer.encode("2"),
-        ),
-        (
-            "outlines",
-            StructuredOutputsParams(
-                json={
-                    "type": "object",
-                    "properties": {"a": {"type": "string"}},
-                    "patternProperties": {"^a$": {"type": "string"}},
-                }
-            ),
-            tokenizer.encode('{"a": "x"}'),
         ),
     ]
 

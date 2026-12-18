@@ -1,14 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Select and validate the backend that compiles a structured-output request."""
+"""Select and compile the backend for a structured-output request."""
 
-import json
-from typing import TYPE_CHECKING, Literal
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams
 from vllm.utils.mistral import is_mistral_tokenizer
-from vllm.v1.structured_output.backend_types import StructuredOutputBackend
+from vllm.v1.structured_output.backend_types import (
+    StructuredOutputBackend,
+    StructuredOutputGrammar,
+    StructuredOutputKey,
+)
+from vllm.v1.structured_output.request import get_structured_output_key
 from vllm.v1.structured_output.utils import grammar_is_likely_lark
 
 if TYPE_CHECKING:
@@ -18,114 +23,112 @@ if TYPE_CHECKING:
 
 
 BackendName = Literal["xgrammar", "guidance", "outlines"]
+BackendFactory = Callable[[BackendName], StructuredOutputBackend]
 
 
-def _is_non_tekken_mistral(tokenizer: "TokenizerLike") -> bool:
-    return is_mistral_tokenizer(tokenizer) and not tokenizer.is_tekken
+class CompiledStructuredOutput(NamedTuple):
+    backend_name: BackendName
+    backend: StructuredOutputBackend
+    grammar: StructuredOutputGrammar
+    key: StructuredOutputKey
 
 
-def _get_llg_tokenizer(tokenizer: "TokenizerLike"):
-    return tokenizer.llg_tokenizer if is_mistral_tokenizer(tokenizer) else None
+def _guidance_tokenizer_supported(tokenizer: "TokenizerLike") -> bool:
+    from vllm.v1.structured_output.backend_guidance import GuidanceBackend
+
+    return GuidanceBackend.is_tokenizer_supported(tokenizer)
 
 
-def resolve_structured_output_backend(
+def _raise_guidance_tokenizer_error() -> None:
+    raise VLLMValidationError(
+        "The 'guidance' structured output backend does not support this "
+        "tokenizer. Use the 'xgrammar' or 'outlines' backend, or configure a "
+        "fast tokenizer instead."
+    )
+
+
+def compile_structured_output(
     sampling_params: SamplingParams,
     backend: "StructuredOutputsBackend",
     tokenizer: "TokenizerLike",
-) -> BackendName:
-    """Resolve and return the backend that compiles `sampling_params`."""
-    from vllm.v1.structured_output import backend_guidance
-    from vllm.v1.structured_output.backend_outlines import (
-        validate_structured_output_request_outlines,
-    )
-    from vllm.v1.structured_output.backend_xgrammar import (
-        validate_xgrammar_grammar,
-    )
+    backend_factory: BackendFactory,
+) -> CompiledStructuredOutput:
+    """Compile `sampling_params`, returning the backend that succeeded.
 
+    An explicitly selected backend is tried alone and its failure is raised. With
+    "auto", xgrammar and guidance are tried in order and the first one that
+    compiles wins; Lark grammars on Tekken Mistral tokenizers go straight to
+    guidance. Guidance supports Tekken Mistral but not other Mistral tokenizers,
+    so outlines is the fallback for the latter.
+    """
     structured_outputs = sampling_params.structured_outputs
     assert structured_outputs is not None
 
-    if backend.startswith("xgrammar"):
-        validate_xgrammar_grammar(sampling_params)
-        return "xgrammar"
-
-    if backend.startswith("guidance"):
-        if not backend_guidance.GuidanceBackend.is_tokenizer_supported(tokenizer):
-            raise VLLMValidationError(
-                "The 'guidance' structured output backend does not support this "
-                "tokenizer. Use the 'xgrammar' or 'outlines' backend, or "
-                "configure a fast tokenizer instead."
-            )
-        backend_guidance.validate_guidance_grammar(
-            sampling_params,
-            tokenizer=_get_llg_tokenizer(tokenizer),
-        )
-        return "guidance"
-
-    if backend == "outlines":
-        validate_structured_output_request_outlines(sampling_params)
-        return "outlines"
-
-    if backend != "auto":
+    is_auto = backend == "auto"
+    is_mistral = is_mistral_tokenizer(tokenizer)
+    backend_names: tuple[BackendName, ...]
+    if is_auto:
+        if (
+            is_mistral
+            and tokenizer.is_tekken
+            and structured_outputs.grammar
+            and grammar_is_likely_lark(structured_outputs.grammar)
+        ):
+            # Tekken Mistral tool parsers generate Lark grammars for llguidance,
+            # which never lets a regex consume special tokens; xgrammar can match
+            # e.g. `[TOOL_CALLS]` as plain text, so guidance is the only candidate.
+            backend_names = ("guidance",)
+        elif is_mistral and not tokenizer.is_tekken:
+            backend_names = ("xgrammar", "outlines")
+        else:
+            backend_names = ("xgrammar", "guidance")
+    elif backend == "xgrammar":
+        backend_names = ("xgrammar",)
+    elif backend == "guidance":
+        backend_names = ("guidance",)
+    elif backend == "outlines":
+        backend_names = ("outlines",)
+    else:
         raise VLLMValidationError(f"Unsupported structured output backend: {backend}")
 
-    if (
-        is_mistral_tokenizer(tokenizer)
-        and tokenizer.is_tekken
-        and structured_outputs.grammar
-        and grammar_is_likely_lark(structured_outputs.grammar)
-    ):
-        # Lark grammars for Tekken Mistral tokenizers, including the ones the
-        # Mistral tool parser generates, go to guidance. llguidance takes the
-        # tokenizer from mistral-common and never lets a regex match a special
-        # token. The xgrammar backend declares no special tokens for Mistral
-        # tokenizers, so a regex like `.` can match `[TOOL_CALLS]` or `[INST]`
-        # as plain text.
-        backend_guidance.validate_guidance_grammar(
-            sampling_params, tokenizer=_get_llg_tokenizer(tokenizer)
-        )
-        return "guidance"
-
     try:
-        validate_xgrammar_grammar(sampling_params)
-        return "xgrammar"
-    except VLLMValidationError:
-        # The request either failed validation or includes JSON schema
-        # feature(s) that are not supported in xgrammar.
-        skip_guidance = _is_non_tekken_mistral(tokenizer)
+        key = get_structured_output_key(structured_outputs)
+    except (TypeError, ValueError) as e:
+        raise VLLMValidationError(str(e)) from e
+    request_type, grammar_spec = key
 
-        if not skip_guidance and structured_outputs.json:
-            if isinstance(structured_outputs.json, str):
-                try:
-                    schema = json.loads(structured_outputs.json)
-                except json.JSONDecodeError as e:
-                    raise VLLMValidationError(
-                        "Invalid JSON grammar specification."
-                    ) from e
-            else:
-                schema = structured_outputs.json
-            skip_guidance = backend_guidance.has_guidance_unsupported_json_features(
-                schema
+    errors: list[str] = []
+    for backend_name in backend_names:
+        if backend_name == "guidance" and not _guidance_tokenizer_supported(tokenizer):
+            if is_auto:
+                errors.append("guidance: unsupported tokenizer")
+                continue
+            _raise_guidance_tokenizer_error()
+
+        try:
+            backend_instance = backend_factory(backend_name)
+            grammar = backend_instance.compile_grammar(
+                request_type,
+                grammar_spec,
+                stop_token_ids=sampling_params.all_stop_token_ids,
             )
-
-        if skip_guidance:
-            # Fall back to outlines for non-Tekken Mistral tokenizers or
-            # schemas containing features unsupported by guidance.
-            validate_structured_output_request_outlines(sampling_params)
-            return "outlines"
-
-        if not backend_guidance.GuidanceBackend.is_tokenizer_supported(tokenizer):
+            return CompiledStructuredOutput(
+                backend_name, backend_instance, grammar, key
+            )
+        except Exception as e:
+            if is_auto:
+                errors.append(f"{backend_name}: {e}")
+                continue
+            if isinstance(e, VLLMValidationError):
+                raise
             raise VLLMValidationError(
-                "No compatible structured output backend was found for "
-                "this request. XGrammar rejected the constraint, and "
-                "Guidance does not support this tokenizer. Configure a "
-                "fast tokenizer or select a compatible backend explicitly."
-            ) from None
-        backend_guidance.validate_guidance_grammar(
-            sampling_params,
-            tokenizer=_get_llg_tokenizer(tokenizer),
-        )
-        return "guidance"
+                f"Failed to compile the structured output constraint with "
+                f"the '{backend_name}' backend: {e}"
+            ) from e
+
+    raise VLLMValidationError(
+        "No structured output backend could compile this request: " + "; ".join(errors)
+    )
 
 
 def create_structured_output_backend(
