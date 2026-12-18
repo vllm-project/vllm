@@ -32,10 +32,12 @@ self-polling.
 """
 
 import queue
+import sys
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import Future
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -74,6 +76,13 @@ logger = init_logger(__name__)
 _PUSH_WRITER_POLL_INTERVAL_MS = 1.0
 # Interval (s) between warnings about expired leases held for in-flight WRITEs.
 _HELD_LEASE_WARNING_INTERVAL_S = 30.0
+
+
+@dataclass
+class _RankRegistration:
+    deadline: float
+    payload: dict[str, Any] | None
+    ranks: set[int] = field(default_factory=set)
 
 
 class NixlPushConnectorWorker(NixlBaseConnectorWorker):
@@ -126,6 +135,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # not yet been matched with a finished P request. Keyed by transfer_id
         # since D request ids can repeat across D instances.
         self._pending_d_registrations: dict[TransferId, dict[str, Any]] = {}
+        self._rank_registrations: OrderedDict[TransferId, _RankRegistration] = (
+            OrderedDict()
+        )
         # Requests being submitted or with WRITEs in flight -> destination
         # engine. Guarded by ``_sending_transfers_lock``.
         self._inflight_pushes: dict[ReqId, EngineId] = {}
@@ -304,8 +316,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         rid = self._evict_finished_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    self._push_finished_blocks.pop(rid, None)
+                    expired = self._push_finished_blocks.pop(rid, None)
                     self._push_kv_checksums.pop(rid, None)
+                    if expired and (entry := self._rank_registrations.get(expired[1])):
+                        entry.payload = None
 
                 # 4. NIXL notifs: route PUSH_REG; forward the rest.
                 for notifs in self.nixl_wrapper.get_new_notifs().values():
@@ -341,6 +355,13 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             logger.warning("PUSH_REG notif for %s missing transfer_id; dropping", rid)
             return
 
+        if (
+            self.pp_size > 1
+            and not self.use_mla
+            and not self._all_targets_ready(transfer_id, reg_data)
+        ):
+            return
+
         match = self._pop_matching_finished_blocks(transfer_id)
         if match is not None:
             fin_id, blocks = match
@@ -348,9 +369,64 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         else:
             self._pending_d_registrations[transfer_id] = reg_data
 
+    def _all_targets_ready(self, transfer_id: TransferId, data: dict[str, Any]) -> bool:
+        """Wait for every destination of this rank's WRITE batch to register."""
+        # A complete registration already owns this dispatch until P finishes.
+        if transfer_id in self._pending_d_registrations:
+            return False
+        size = data.get("decode_tp_size", 1)
+        valid_size = type(size) is int and 1 <= size <= sys.maxsize
+        if (
+            valid_size
+            and size <= self.world_size
+            and transfer_id not in self._rank_registrations
+        ):
+            return True
+        rank = data.pop("decode_tp_rank", None)
+        if (
+            not valid_size
+            or size <= self.world_size
+            or size % self.world_size
+            or self.dcp_size != 1
+        ):
+            logger.error("Invalid decode TP size for %s", transfer_id)
+            return False
+        assert self.transfer_topo is not None
+        targets = self.transfer_topo.handshake_target_groups(size)
+        if type(rank) is not int or rank not in targets:
+            logger.error("Missing or invalid decode TP rank for %s", transfer_id)
+            return False
+
+        now = time.perf_counter()
+        registrations = self._rank_registrations
+        self._expire_registrations(now)
+        entry = registrations.get(transfer_id)
+        if entry is None:
+            entry = _RankRegistration(now + self._kv_lease_duration, data)
+            registrations[transfer_id] = entry
+        elif entry.payload is None:
+            return False
+        elif entry.payload != data:
+            logger.error("Inconsistent PUSH_REG payload for %s", transfer_id)
+            return False
+        entry.ranks.add(rank)
+        if len(entry.ranks) < len(targets):
+            return False
+        # Keep only a tombstone until the lease expires to reject late retries.
+        entry.payload = None
+        entry.ranks.clear()
+        return True
+
+    def _expire_registrations(self, now: float) -> None:
+        registrations = self._rank_registrations
+        while registrations and next(iter(registrations.values())).deadline <= now:
+            registrations.popitem(last=False)
+
     def _handle_finished_blocks(
         self, request_id: str, blocks: BlockIds, transfer_id: TransferId
     ) -> None:
+        if self._rank_registrations:
+            self._expire_registrations(time.perf_counter())
         matched = self._pending_d_registrations.pop(transfer_id, None)
         if matched is not None:
             self._do_start_push_kv(request_id, blocks, matched)
@@ -408,6 +484,13 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     def _do_send_reg_notif(self, req_id: str, reg_data: dict[str, Any]) -> None:
         engine_id = reg_data["remote_engine_id"]
+        if (
+            reg_data.get("remote_pp_size", 1) > 1
+            and self.world_size > reg_data["remote_tp_size"]
+            and self.dcp_size == 1
+            and not self.use_mla
+        ):
+            reg_data = dict(reg_data, decode_tp_rank=self.tp_rank)
         notif_msg = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg_data)
         # _remote_agents is mutated on other threads; snapshot under the lock.
         with self._handshake_lock:
@@ -656,10 +739,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # Publish all the request's WRITE handles in one locked update: a
         # partial set would let ``_pop_done_transfers`` finish the request
-        # early, then double-report it as the remaining writes land. A rank
-        # whose KV other ranks write (a replica) has nothing to write: done.
-        if handles or not ranks:
-            with self._sending_transfers_lock:
+        # early, then double-report it as the remaining writes land. Replicas
+        # and fully cached stages complete with an empty list of handles.
+        with self._sending_transfers_lock:
+            if handles or req_id not in self._send_failures:
                 self._sending_transfers[req_id].extend(handles)
 
     def _xfer_blocks(
@@ -723,6 +806,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         handle = None
         try:
+            if not len(local_block_descs_ids):
+                agent = self._remote_agents[dst_engine_id][stage.pp_rank, remote_rank]
+                self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
+                return None
             handle = self.nixl_wrapper.make_prepped_xfer(
                 "WRITE",
                 stage.local_descs.handle,

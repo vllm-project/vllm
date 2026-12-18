@@ -138,7 +138,10 @@ Current push PP + HMA limitations:
 - Only the prefiller (producer) may be PP-sharded; decode-side PP is not supported.
 - DCP requires the same DCP size on P and D.
 - HMA requires the same block size on P and D.
-- Non-MLA attention under HMA requires decode TP to be no greater than prefill TP.
+- For non-MLA attention with decode TP greater than prefill TP, use per-layer
+  `LBHNC` on both sides, attention-only groups, and DCP size 1. CSA-linear and
+  Mamba/SSM are unsupported for this split. Upgrade both endpoints together
+  so D includes its TP rank in each registration.
 - Packed layouts under PP require MLA caches. Local and remote packed block strides may differ; layer pages must have equal sizes. MLA supports decode TP greater than prefill TP because its KV is replicated.
 
 ### Quantized KV cache

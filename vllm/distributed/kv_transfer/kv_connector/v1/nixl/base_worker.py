@@ -632,15 +632,17 @@ class NixlBaseConnectorWorker:
         self.nixl_backends = vllm_config.kv_transfer_config.get_from_extra_config(
             "backends", ["UCX"]
         )
-        kv_lease_duration: int = vllm_config.kv_transfer_config.get_from_extra_config(
-            "kv_lease_duration", 30
+        self._kv_lease_duration: int = (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "kv_lease_duration", 30
+            )
         )
         # NOTE (NickLucche): For now we use a hardcoded value for a simpler interface.
-        self._lease_extension = kv_lease_extension(kv_lease_duration)
+        self._lease_extension = kv_lease_extension(self._kv_lease_duration)
         # At most the heartbeat interval so heartbeats can keep a short lease
         # alive (assumes both sides share kv_lease_duration, like the interval).
         self._lease_safety_margin = min(
-            _KV_BLOCKS_EXPIRY_SAFETY_MARGIN, kv_lease_duration / 6
+            _KV_BLOCKS_EXPIRY_SAFETY_MARGIN, self._kv_lease_duration / 6
         )
 
         self._bidirectional_kv_xfer_enabled: bool = (
@@ -2094,19 +2096,29 @@ class NixlBaseConnectorWorker:
 
         assert self.transfer_topo is not None
         transfer_topo = self.transfer_topo
-        if (
-            self._supports_pp_hma
-            and self.pp_size > 1
-            and (self._is_hma_required or self._has_packed_cache)
-        ):
-            if self.block_size != nixl_agent_meta.block_size:
+        if self._supports_pp_hma and self.pp_size > 1:
+            if (
+                self._is_hma_required or self._has_packed_cache
+            ) and self.block_size != nixl_agent_meta.block_size:
                 raise NotImplementedError(
                     "Attention-HMA push requires identical P/D block sizes."
                 )
-            if remote_tp_size > transfer_topo.tp_size and not self.use_mla:
+            # Per-layer LBHNC attention has contiguous head slices. The stage's
+            # paired layers are sharded by _tp_byte_ranges just as for PP=1.
+            if (
+                remote_tp_size > transfer_topo.tp_size
+                and not self.use_mla
+                and (
+                    self._has_mamba
+                    or self._is_csa_linear
+                    or self.dcp_size > 1
+                    or self.transfer_kv_cache_layout != "LBHNC"
+                    or nixl_agent_meta.kv_cache_layout != "LBHNC"
+                )
+            ):
                 raise NotImplementedError(
-                    "Attention-HMA push does not support decode TP greater than "
-                    "prefill TP yet"
+                    "Non-MLA PP push with decode TP greater than prefill TP "
+                    "requires per-layer LBHNC attention without DCP."
                 )
         if remote_pp_size > 1:
             check_remote_pp_supported(self, nixl_agent_meta)
@@ -3041,7 +3053,8 @@ class NixlBaseConnectorWorker:
                 num_decode_blocks = len(decode_block_ids[i])
                 assert num_decode_blocks <= len(prefill_group)
                 if num_decode_blocks < len(prefill_group):
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    start = len(prefill_group) - num_decode_blocks
+                    prefill_block_ids[i] = prefill_group[start:]
         else:
             # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
             # due to logical block rounding.
@@ -3076,7 +3089,9 @@ class NixlBaseConnectorWorker:
                     )
                     num_blocks = min(num_decode_blocks, num_prefill_blocks)
                     if num_decode_blocks < num_prefill_blocks:
-                        prefill_block_ids[i] = prefill_group[-num_blocks:]
+                        prefill_block_ids[i] = prefill_group[
+                            num_prefill_blocks - num_blocks :
+                        ]
                     else:
                         decode_block_ids[i] = decode_block_ids[i][:num_blocks]
                 elif (
@@ -3084,7 +3099,9 @@ class NixlBaseConnectorWorker:
                     and num_decode_blocks < num_prefill_blocks
                 ):
                     # Partial prefix cache hit for FA group.
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    prefill_block_ids[i] = prefill_group[
+                        num_prefill_blocks - num_decode_blocks :
+                    ]
                 else:
                     # TODO Handle prefix caching with different block_sizes
                     # Allocation rounding legitimately leaves up to

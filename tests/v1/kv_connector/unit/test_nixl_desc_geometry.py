@@ -2878,8 +2878,12 @@ def _make_pp_attn_worker(
     kernel_block_size=4,
     nixl_wrapper=_RecordingNixl,
     layout=KVCacheLayout.LBHNC,
+    num_kv_heads=1,
+    tp_size=1,
+    tp_rank=0,
+    worker_cls=NixlPullConnectorWorker,
 ):
-    """Pull worker holding `layer_names` of a model with full-attention
+    """Worker holding `layer_names` of a model with full-attention
     `_PP_TARGET_LAYERS` and a draft's `_PP_DRAFT_LAYER`.
 
     With `hma` the draft layer is sliding-window, in a cache group of its own
@@ -2891,7 +2895,10 @@ def _make_pp_attn_worker(
     PP stage.
     """
     kwargs = dict(
-        block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=8,
+        dtype=torch.float16,
     )
     spec = AttentionSpec(**kwargs)
     full = FullAttentionManager.config()
@@ -2938,8 +2945,13 @@ def _make_pp_attn_worker(
     )
 
     config = create_vllm_config(
-        block_size=block_size, kv_role="kv_producer" if pp_stage else "kv_consumer"
+        block_size=block_size,
+        kv_role="kv_producer" if pp_stage else "kv_consumer",
+        kv_connector="NixlPushConnector"
+        if worker_cls is NixlPushConnectorWorker
+        else "NixlConnector",
     )
+    config.parallel_config.tensor_parallel_size = tp_size
     config.cache_config.kv_cache_layout = layout.name
     config.scheduler_config.disable_hybrid_kv_cache_manager = not hma
     assert config.kv_transfer_config is not None
@@ -2954,8 +2966,8 @@ def _make_pp_attn_worker(
     platform.get_nixl_memory_type.return_value = "VRAM"
     with (
         patch.object(bw, "NixlWrapper", nixl_wrapper),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=tp_rank),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=tp_size),
         patch.object(bw, "get_current_attn_backends", return_value=[backend]),
         patch.object(
             bw,
@@ -2965,7 +2977,7 @@ def _make_pp_attn_worker(
         patch.object(bw, "current_platform", platform),
         patch("threading.Thread"),
     ):
-        worker = NixlPullConnectorWorker(config, engine_id, kv_cache_config)
+        worker = worker_cls(config, engine_id, kv_cache_config)
         worker.register_kv_caches(caches)
     return worker
 
@@ -3119,6 +3131,163 @@ def _expected_page_pairs(decode, stages, local_block_ids, remote_block_ids):
             strict=True,
         )
     }
+
+
+def _handshake_push_peers(worker, peers, *, receiving):
+    """Serve the real peer handshake payloads in PP or TP rank order."""
+    ready = Event()
+    nixl = worker.nixl_wrapper
+    nixl.peers = {str(i): peer.nixl_wrapper for i, peer in enumerate(peers)}
+    nixl.add_remote_agent = MagicMock(side_effect=list(nixl.peers))
+    with patch.object(bw, "zmq_ctx") as ctx, patch.object(bw, "current_platform"):
+        sock = ctx.return_value.__enter__.return_value
+        sock.recv_multipart.side_effect = [
+            (
+                msgspec.msgpack.encode(peer.xfer_handshake_metadata),
+                msgspec.msgpack.encode(0.0),
+            )
+            for peer in peers
+        ]
+        future = worker._ensure_handshake(
+            peers[0].engine_id,
+            "localhost",
+            1234,
+            tp_size=peers[0].world_size,
+            pp_size=len(peers) if receiving else 1,
+            notif_agents_only=receiving,
+        )
+        future.add_done_callback(lambda _: ready.set())
+        future.result(timeout=5)
+        assert ready.wait(timeout=5)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("d_blocks", [([6, 7], [2]), ([], [2])])
+@pytest.mark.parametrize(("p_tp", "p_rank"), [(1, 0), (2, 0), (2, 1)])
+def test_push_from_pp_stages_shards_uncached_kv_heads_across_decode_ranks(
+    d_blocks, p_tp, p_rank
+):
+    """No early writes, stale prefix writes or premature PP completions."""
+    d_tp = 8
+    heads = d_tp // p_tp
+    first = p_rank * heads
+    pp = len(_PP_TARGET_LAYERS)
+    layers = [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER]
+    options = dict(worker_cls=NixlPushConnectorWorker, nixl_wrapper=_NotifyingNixl)
+    decoders = [
+        _make_pp_attn_worker("decode", layers, tp_size=d_tp, tp_rank=rank, **options)
+        for rank in range(first, first + heads)
+    ]
+    stages = [
+        _make_pp_attn_worker(
+            "prefill",
+            [name] if i < pp - 1 else [name, _PP_DRAFT_LAYER],
+            pp_stage=(i, pp),
+            num_kv_heads=heads,
+            tp_size=p_tp,
+            tp_rank=p_rank,
+            **options,
+        )
+        for i, name in enumerate(_PP_TARGET_LAYERS)
+    ]
+    p_blocks = ([1, 2, 3], [4, 5])
+    p_meta = NixlConnectorMetadata()
+    p_meta.reqs_in_batch = {"p-req"}
+    for stage in stages:
+        _handshake_push_peers(stage, decoders, receiving=False)
+        stage.start_load_kv(p_meta)
+    reg = dict(
+        request_id="d-req",
+        transfer_id="transfer",
+        local_block_ids=d_blocks,
+        decode_host="localhost",
+        decode_port=1234,
+        decode_engine_id="decode",
+        decode_tp_size=d_tp,
+        remote_engine_id="prefill",
+        remote_tp_size=p_tp,
+        remote_pp_size=pp,
+    )
+    for decoder in reversed(decoders):
+        _handshake_push_peers(decoder, stages, receiving=True)
+        d_meta = NixlConnectorMetadata()
+        d_meta.add_new_req_to_recv(
+            "d-req",
+            d_blocks,
+            dict(
+                remote_engine_id="prefill",
+                remote_host="localhost",
+                remote_port=1234,
+                remote_request_id="p-req",
+                remote_block_ids=(),
+                tp_size=p_tp,
+                pp_size=pp,
+            ),
+            awaiting_kvs=True,
+        )
+        decoder.start_load_kv(d_meta)
+        decoder._do_send_reg_notif("d-req", reg)
+
+    for i, stage in enumerate(stages):
+        nixl = stage.nixl_wrapper
+        assert len(nixl.notifications) == heads
+        for j, notif in enumerate(nixl.notifications):
+            if j == i:
+                stage._handle_finished_blocks("p-req", p_blocks, "transfer")
+            assert not nixl.xfers and not nixl.sent_notifications
+            stage._handle_push_reg_notif(notif)
+            if j == 2:
+                stage._handle_push_reg_notif(notif)
+        expected = []
+        for local_head, decoder in enumerate(decoders):
+            for layer, cache in stage.device_kv_caches.items():
+                group = decoder.kv_cache_config.transfer_group_index_by_layer[layer]
+                start = len(p_blocks[group]) - len(d_blocks[group])
+                for src, dst in zip(
+                    p_blocks[group][start:], d_blocks[group], strict=True
+                ):
+                    head = cache[src, local_head]
+                    expected.append(
+                        (head.data_ptr(), _page_addr(decoder, layer, dst), head.nbytes)
+                    )
+        assert len(nixl.xfers) == (heads if expected else 0)
+        actual = []
+        for op, src_handle, src_ids, dst_handle, dst_ids in nixl.xfers:
+            assert op == "WRITE"
+            for src, dst in zip(
+                nixl.dlists[src_handle][src_ids],
+                nixl.dlists[dst_handle][dst_ids],
+                strict=True,
+            ):
+                assert src[1] == dst[1]
+                actual.append((int(src[0]), int(dst[0]), int(src[1])))
+        assert sorted(actual) == sorted(expected)
+        nixl.default_state = "DONE"
+        for rank, handle in stage._single_remote_stage(
+            "decode"
+        ).xfer_side_handles.items():
+            assert first <= rank < first + heads
+            nixl.peers[handle] = decoders[rank - first].nixl_wrapper
+        assert stage.get_transfer_results().finished_sending == {"p-req"}
+        for decoder in decoders:
+            [notif] = decoder.nixl_wrapper.get_new_notifs()["peer"]
+            decoder._pending_completion_notifs.put(notif)
+            assert decoder.get_transfer_results().finished_recving == (
+                {"d-req"} if i == pp - 1 else set()
+            )
+
+
+@pytest.mark.cpu_test
+def test_push_pp_rejects_interleaved_heads_before_registering():
+    layers = [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER]
+    kwargs = dict(layout=KVCacheLayout.LBNHC, worker_cls=NixlPushConnectorWorker)
+    stage = _make_pp_attn_worker(
+        "prefill", layers[:2], pp_stage=(0, 2), num_kv_heads=2, **kwargs
+    )
+    decoder = _make_pp_attn_worker("decode", layers, tp_size=2, **kwargs)
+    with pytest.raises(NotImplementedError, match="LBHNC"):
+        stage.add_remote_agent(_pp_stage_metadata(decoder, 0), remote_tp_size=2)
+    assert not stage.source_ranks
 
 
 @pytest.mark.cpu_test
