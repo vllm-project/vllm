@@ -17,6 +17,7 @@ import torch
 import vllm.envs as envs
 from vllm.config.kernel import PASSTHROUGH_ALL2ALL_BACKEND, QWEN4_MEGA_MOE
 from vllm.config.parallel import _ep_spans_hosts, _is_gb200_gb300_or_vr200
+from vllm.config.quantization import quant_key_name, user_activation_override
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -70,10 +71,12 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
     capability: DeviceCapability | None,
     *,
     multi_node_nvlink: bool,
+    auto: bool,
 ) -> list[str]:
     """Every requirement of the megakernel that the deployment on GPUs of
     `capability` does not meet; `multi_node_nvlink`: NVLink connects the
-    GPUs of several hosts (GB200 / GB300 / VR200 racks).
+    GPUs of several hosts (GB200 / GB300 / VR200 racks); `auto`: for
+    `--moe-backend auto` rather than an explicit qwen4_mega_moe.
 
     Expert bias and SwiGLU variants are not in this list: the supported
     architectures build their routed experts without them.
@@ -106,6 +109,12 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
         reasons.append(f"activation {hidden_act} (needs silu)")
     if (reason := _routed_experts_quant_reason(vllm_config)) is not None:
         reasons.append(reason)
+    activation, _ = user_activation_override("moe", vllm_config)
+    if activation is not None:
+        reasons.append(
+            f"MoE activation override {quant_key_name(activation)} "
+            "(needs the checkpoint's NVFP4)"
+        )
     if model_config.dtype != torch.bfloat16:
         reasons.append(f"dtype {model_config.dtype} (needs bfloat16)")
 
@@ -123,11 +132,23 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
         if size != 1:
             reasons.append(f"{what} parallel size {size} (needs 1)")
     # Every rank maps the symmetric buffers of all EP ranks over NVLink.
-    if not multi_node_nvlink and _ep_spans_hosts(parallel, parallel.data_parallel_size):
-        reasons.append(
-            "expert parallel ranks on several hosts without multi-node NVLink "
-            "(needs one host, or a GB200 / GB300 / VR200 rack)"
-        )
+    if not multi_node_nvlink:
+        if _ep_spans_hosts(parallel, parallel.data_parallel_size):
+            reasons.append(
+                "expert parallel ranks on several hosts without multi-node NVLink "
+                "(needs one host, or a GB200 / GB300 / VR200 rack)"
+            )
+        # Each external-LB or Ray launch only knows its own DP ranks: an
+        # explicit choice trusts that they share a host, `auto` does not.
+        elif auto and (
+            parallel.data_parallel_external_lb
+            or parallel.data_parallel_backend == "ray"
+        ):
+            reasons.append(
+                "external DP load balancing or Ray DP without multi-node NVLink "
+                "(needs one vLLM launch for all DP ranks, or a GB200 / GB300 / "
+                "VR200 rack)"
+            )
     all2all = parallel.all2all_backend
     if all2all not in _REPLACEABLE_ALL2ALL_BACKENDS and not (
         all2all == "flashinfer_nvlink_one_sided"
@@ -163,7 +184,7 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
     return reasons
 
 
-def _unsupported_reasons(vllm_config: "VllmConfig") -> list[str]:
+def _unsupported_reasons(vllm_config: "VllmConfig", auto: bool) -> list[str]:
     # Every node of a multi-node deployment resolves its own config, and the
     # kernels dispatch and combine collectively: the decision may only read
     # the config and the device capability, which all EP ranks share.
@@ -171,6 +192,7 @@ def _unsupported_reasons(vllm_config: "VllmConfig") -> list[str]:
         vllm_config,
         current_platform.get_device_capability(),
         multi_node_nvlink=_is_gb200_gb300_or_vr200(),
+        auto=auto,
     )
 
 
@@ -183,7 +205,7 @@ def maybe_select_qwen4_mega_moe(vllm_config: "VllmConfig") -> None:
     if not QWEN4_MEGA_MOE_ARCHITECTURES.intersection(architectures):
         return
     if kernel_config.moe_backend == "auto":
-        reasons = _unsupported_reasons(vllm_config)
+        reasons = _unsupported_reasons(vllm_config, auto=True)
         if reasons:
             logger.info_once(
                 "moe_backend='auto': not using %s (%s).",
@@ -209,7 +231,7 @@ def maybe_select_qwen4_mega_moe(vllm_config: "VllmConfig") -> None:
 def validate_qwen4_mega_moe_deployment(vllm_config: "VllmConfig") -> None:
     """Reject an explicit `--moe-backend qwen4_mega_moe` the megakernel cannot
     run, naming every unmet requirement."""
-    reasons = _unsupported_reasons(vllm_config)
+    reasons = _unsupported_reasons(vllm_config, auto=False)
     if reasons:
         raise ValueError(
             f"moe_backend={QWEN4_MEGA_MOE!r} does not support this deployment: "

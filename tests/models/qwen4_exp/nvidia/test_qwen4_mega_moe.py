@@ -53,6 +53,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.kernel import PASSTHROUGH_ALL2ALL_BACKEND, QWEN4_MEGA_MOE
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.distributed import get_ep_group
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -327,6 +328,14 @@ def _quantization(quantization_config: dict) -> dict:
     return {"hf_overrides": {"quantization_config": quantization_config}}
 
 
+_EXTERNAL_LB = {
+    "data_parallel_size": 2,
+    "data_parallel_size_local": 1,
+    "data_parallel_external_lb": True,
+    "data_parallel_rank": 1,
+}
+
+
 @pytest.mark.parametrize(
     ("change", "reasons"),
     [
@@ -353,6 +362,19 @@ def _quantization(quantization_config: dict) -> dict:
             {"data_parallel_size": 8, "data_parallel_size_local": 4},
             ("several hosts without multi-node NVLink",),
         ),
+        # Each external-LB launch only knows its own DP rank: an explicit choice
+        # trusts that the ranks share a host, `auto` does not.
+        (_EXTERNAL_LB, ()),
+        ({**_EXTERNAL_LB, "auto": True}, ("external DP load balancing",)),
+        ({**_EXTERNAL_LB, "auto": True, "multi_node_nvlink": True}, ()),
+        (
+            {
+                "quantization_config": QuantizationConfigArgs(
+                    moe={"activation": "nvfp4_per_token"}
+                )
+            },
+            ("MoE activation override nvfp4_per_token",),
+        ),
         (
             {"all2all_backend": "deepep_low_latency", "lora": True},
             ("all2all backend deepep_low_latency", "LoRA"),
@@ -377,7 +399,8 @@ def test_deployment_requirements(
 ):
     """`auto` picks the megakernel exactly where no requirement is unmet, and
     an explicit qwen4_mega_moe fails naming every unmet one. Each row changes
-    the NVFP4 Qwen4Exp on DEP4 on one SM100 host."""
+    the NVFP4 Qwen4Exp on DEP4 on one SM100 host, for an explicit choice
+    unless it sets `auto`."""
     change = dict(change)
     if change.pop("batch_invariant", False):
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
@@ -388,12 +411,14 @@ def test_deployment_requirements(
             model=qwen4_checkpoint,
             skip_tokenizer_init=True,
             hf_overrides=change.pop("hf_overrides", {}),
+            quantization_config=change.pop("quantization_config", None),
         )
     capability = change.pop("capability", DeviceCapability(10, 0))
     multi_node_nvlink = change.pop("multi_node_nvlink", False)
+    auto = change.pop("auto", False)
     vllm_config = _deployment(model_config, **{"data_parallel_size": 4, **change})
     unmet = qwen4_mega_moe_deployment_unsupported_reasons(
-        vllm_config, capability, multi_node_nvlink=multi_node_nvlink
+        vllm_config, capability, multi_node_nvlink=multi_node_nvlink, auto=auto
     )
     assert len(unmet) == len(reasons), unmet
     for reason, expected in zip(unmet, reasons):
