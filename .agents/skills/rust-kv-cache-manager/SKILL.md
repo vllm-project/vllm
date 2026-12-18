@@ -8,6 +8,8 @@ description: "Boundary rules and development workflow for `RustKVCacheManager` (
 `RustKVCacheManager` is a self-contained native backend behind the
 `KVCacheManager` contract. Keep the boundary strict so both Python and Rust
 implementations stay interchangeable without leaking internals.
+For how the Rust crates and the PyO3 binding divide the work, see the
+[`rust-python-boundary`](../rust-python-boundary/SKILL.md) skill.
 
 ## Strict `KVCacheManager` Boundary
 
