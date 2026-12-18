@@ -196,8 +196,9 @@ def _replayssm_spec_kernel(
             other=0.0,
         ).to(tl.float32)
     writes_B = (pid_m == 0) & (pid_h % nheads_ngroups_ratio == 0)
+    MAX_SEQLEN: tl.constexpr = RING_BUFFER_LEN - MAX_WINDOW
     offs_t = tl.arange(0, BLOCK_T)
-    for start in range(0, seqlen, BLOCK_T):
+    for start in range(0, MAX_SEQLEN, BLOCK_T):
         t = start + offs_t
         token = bos + t
         row = (ring_start + num_replay + t) % RING_BUFFER_LEN
@@ -250,7 +251,7 @@ def _replayssm_spec_kernel(
 
         # Only a following chunk needs the updated state. The checkpoint
         # and acceptance trackers still describe the pre-verify state.
-        if start + BLOCK_T < seqlen:
+        if start + BLOCK_T < MAX_SEQLEN:
             last_g = tl.sum(A * dt, axis=0)
             scaled_x = tl.exp(last_g - g)[:, None] * dt_x
             S = tl.exp(last_g) * S + tl.sum(
@@ -403,7 +404,7 @@ def selective_state_update_replayssm_spec(
             BLOCK_T=min(triton.next_power_of_2(max_seqlen), 4),
             RING_BUFFER_LEN=ring_len,
             BLOCK_SIZE_M=block_size_m,
-            num_warps=4,
+            num_warps=1,
         )
     return out
 
