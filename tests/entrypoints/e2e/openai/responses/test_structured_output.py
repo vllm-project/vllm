@@ -6,6 +6,13 @@ import openai
 import pytest
 from pydantic import BaseModel
 
+from tests.utils import ROCM_JSON_WHITESPACE_ARGS
+
+
+@pytest.fixture(scope="module")
+def default_server_args(default_server_args):
+    return default_server_args + ROCM_JSON_WHITESPACE_ARGS
+
 
 @pytest.mark.asyncio
 async def test_structured_output(client: openai.AsyncOpenAI):

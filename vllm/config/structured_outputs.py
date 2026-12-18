@@ -3,7 +3,7 @@
 
 from typing import Literal, Self
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from vllm.config.utils import CompileFactors, config
 
@@ -24,6 +24,10 @@ class StructuredOutputsConfig:
     If `False`, the model may generate whitespace between JSON fields,
     which is still valid JSON. This is only supported for xgrammar
     and guidance backends."""
+    max_whitespace_cnt: int | None = Field(default=None, ge=1)
+    """Maximum consecutive whitespace characters the xgrammar backend allows
+    between JSON tokens, including JSON inside structural tags. A limit such as
+    32 stops a model from padding JSON until it runs out of tokens."""
     disable_additional_properties: bool = False
     """If `True`, the `guidance` backend will not use `additionalProperties`
     in the JSON schema. This is only supported for the `guidance` backend and
