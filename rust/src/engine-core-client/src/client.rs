@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::prompt_block_hasher::PromptBlockHasher;
 use futures::future::join_all;
 use itertools::Itertools;
 use serde::Serialize;
@@ -13,7 +14,6 @@ use serde_json::Value as JsonValue;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, trace};
-use vllm_block_hash::PromptBlockHasher;
 
 use crate::client::imp::{ClientInner, run_abort_loop, run_output_dispatcher_loop};
 use crate::client::readiness::{RecheckGuard, run_readiness_loop};

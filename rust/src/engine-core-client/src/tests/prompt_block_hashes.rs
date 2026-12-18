@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
+use crate::prompt_block_hasher::{BlockHash, PrefixHashConfig, PromptBlockHasher};
 use serde::Deserialize;
-use vllm_block_hash::{BlockHash, PrefixHashConfig, PromptBlockHasher};
 
 use crate::protocol::lora::LoraRequest;
 use crate::protocol::request::EngineCoreRequest;

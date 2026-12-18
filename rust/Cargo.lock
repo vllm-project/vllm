@@ -5324,16 +5324,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vllm-block-hash"
-version = "0.1.0"
-dependencies = [
- "hex",
- "serde",
- "serde_with",
- "sha2",
-]
-
-[[package]]
 name = "vllm-build-info"
 version = "0.1.0"
 
@@ -5454,6 +5444,7 @@ dependencies = [
  "serde_repr",
  "serde_tuple",
  "serde_with",
+ "sha2",
  "socket2",
  "task-local",
  "tempfile",
@@ -5463,7 +5454,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "vllm-block-hash",
  "vllm-metrics",
  "zeromq",
 ]
