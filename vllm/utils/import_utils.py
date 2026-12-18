@@ -447,6 +447,11 @@ def has_deep_ep() -> bool:
     return _has_module("deep_ep")
 
 
+def has_deep_symm() -> bool:
+    """Whether the optional `deep_symm` package is available."""
+    return _has_module("deep_symm")
+
+
 @cache
 def mayiuse_deepklox() -> bool:
     """Whether `deepklox` is installed and supported on the current Xe3P XPU."""
