@@ -2,39 +2,51 @@
 
 ## Introduction
 
-FusedMoEModularKernel is implemented [here](../../vllm/model_executor/layers/fused_moe/modular_kernel.py)
+The MoE kernel framework is implemented in [`modular_kernel.py`](../../vllm/model_executor/layers/fused_moe/modular_kernel.py). The top-level class is `FusedMoEKernel`, which wraps either a `FusedMoEKernelModularImpl` (for modular kernels) or a `FusedMoEKernelMonolithicImpl` (for monolithic kernels that handle routing internally).
 
-Based on the format of the input activations, fused MoE implementations are broadly classified into 2 types.
+The prepare/finalize adapter determines the activation format that the experts receive.
 
-* Contiguous / Standard / Non-Batched, and
-* Batched
+* `Standard` uses token-major activations of shape `(M, K)`, with top-k IDs and weights of shape `(M, num_topk)`. `DeepEPHTPrepareAndFinalize` is an example.
+* `PaddedStandard` uses the same token-major layout with a row count that bounds the number of received tokens. Every top-k ID slot in an inactive row is `-1`, and the row may contain uninitialized activation data. Experts must ignore inactive rows completely. `DeepEPV2PrepareAndFinalize` is an example.
+* `BatchedExperts` groups activations by expert in a tensor of shape `(num_experts, max_tokens, K)`. The accompanying `expert_num_tokens[i]` gives the number of valid rows for expert `i`. `DeepEPLLPrepareAndFinalize` is an example.
 
-!!! note
-    The terms Contiguous, Standard, and Non-Batched are used interchangeably throughout the document.
-
-The input activation format completely depends on the All2All Dispatch being used.
-
-* In the Contiguous variant, the All2All Dispatch returns the activations as a contiguous tensor of shape (M, K) along with TopK Ids and TopK weights of shape (M, num_topk). Look at `DeepEPHTPrepareAndFinalize` for an example.
-* In the Batched variant, the All2All Dispatch returns the activations as a tensor of shape (num_experts, max_tokens, K). Here, the activations/tokens that subscribe to the same expert are batched together. Note that not all entries of the tensor are valid. The activations tensor is typically accompanied by an `expert_num_tokens` tensor of size `num_experts`, where `expert_num_tokens[i]` indicates the number of valid tokens that subscribe to the ith expert. Look at `DeepEPLLPrepareAndFinalize` for an example.
-
-The fused MoE operation is generally made of multiple operations, in both the Contiguous and Batched variants, as described in the diagrams below
+The diagrams illustrate the `Standard` and `BatchedExperts` paths.
 
 ![Fused MoE Non-Batched](../assets/design/fused_moe_modular_kernel/fused_moe_non_batched.png)
 
 ![Fused MoE Batched](../assets/design/fused_moe_modular_kernel/fused_moe_batched.png)
 
 !!! note
-    The main difference, in terms of operations, between the Batched and Non-Batched cases is the Permute / Unpermute operations. All other operations remain.
+    The token-major path shown in the first diagram permutes and unpermutes tokens around the expert computation. The batched path receives activations already grouped by expert.
 
 ## Motivation
 
 As can be seen from the diagrams, there are a lot of operations and there can be a variety of implementations for each operation. The set of ways the operations can be put together to make a valid fused MoE implementation quickly becomes intractable. The Modular Kernel framework addresses this issue,  by grouping the operations into logical components. This broad categorization makes the combinations manageable and prevents code-duplication. This also decouples the All2All Dispatch & Combine implementations from the fused MoE implementations and allows for their independent development and testing. Furthermore, the Modular Kernel framework introduces Abstract classes for the different components thus providing a well-defined skeleton for future implementations.
 
-The rest of the document will focus on the Contiguous / Non-Batched case. Extrapolating to the Batched case should be straight-forward.
+The examples below focus on the token-major path.
+
+## Class Hierarchy
+
+The kernel framework uses two parallel hierarchies — one for prepare/finalize (dispatch/combine) and one for experts (the actual computation):
+
+```text
+FusedMoEPrepareAndFinalize (ABC)
+  ├── FusedMoEPrepareAndFinalizeModular  (topk_ids/weights interface)
+  └── FusedMoEPrepareAndFinalizeMonolithic  (router_logits interface)
+
+FusedMoEExperts (ABC)
+  ├── FusedMoEExpertsModular  (receives pre-routed tokens)
+  └── FusedMoEExpertsMonolithic  (handles routing internally)
+
+FusedMoEKernel  (top-level wrapper)
+  └── impl: FusedMoEKernelModularImpl | FusedMoEKernelMonolithicImpl
+```
+
+`FusedMoEExperts` is the common base for both modular and monolithic experts. It provides the oracle/support-checking system via `is_supported_config()` — a static method that checks quantization type, activation format, platform capabilities, and other constraints to determine whether a particular experts class can handle a given deployment configuration.
 
 ## ModularKernel Components
 
-FusedMoEModularKernel splits the fused MoE operation into 3 parts,
+`FusedMoEKernelModularImpl` splits the fused MoE operation into 3 parts:
 
 1. TopKWeightAndReduce
 2. FusedMoEPrepareAndFinalizeModular
@@ -42,20 +54,33 @@ FusedMoEModularKernel splits the fused MoE operation into 3 parts,
 
 ### TopKWeightAndReduce
 
-The TopK Weight Application and Reduction components happen right after the Unpermute operation and before the All2All Combine. Note that the `FusedMoEExpertsModular` is responsible for the Unpermute and `FusedMoEPrepareAndFinalizeModular` is responsible for the All2All Combine. There is value in doing the TopK Weight Application and Reduction in the `FusedMoEExpertsModular`. But some implementations choose to do it `FusedMoEPrepareAndFinalizeModular`. In order to enable this flexibility, we have a TopKWeightAndReduce abstract class.
+Output-side top-k weighting and reduction can be fused into the experts or delegated to prepare/finalize. The `TopKWeightAndReduce` interface lets the experts describe what finalization still needs to do. The adapter combines the outputs for its own dispatch.
+
+For models that set `apply_router_weight_on_input=True`, the experts' `router_weight_application()` selects the pre-activation weighting stage. With `RouterWeightApplication.PREPARE` (the default), prepare applies the weights to the inputs. With `RouterWeightApplication.GEMM1`, prepare leaves the inputs unweighted and the experts apply the weights in the first GEMM. For example, [static INT8 `TritonExperts`](../../vllm/model_executor/layers/fused_moe/experts/triton_moe.py) applies them after GEMM1 bias and before activation. In both cases, GEMM2 and finalization skip weighting and perform any remaining reduction.
 
 Please find the implementations of TopKWeightAndReduce [here](../../vllm/model_executor/layers/fused_moe/topk_weight_and_reduce.py).
 
-`FusedMoEPrepareAndFinalizeModular::finalize()` method accepts a `TopKWeightAndReduce` argument that is invoked inside the method.
-The `FusedMoEModularKernel` acts as a bridge between the `FusedMoEExpertsModular` and `FusedMoEPrepareAndFinalize` implementations to determine where the TopK Weight Application and Reduction happens.
+`FusedMoEKernelModularImpl` passes the experts' `TopKWeightAndReduce` choice to the adapter's `finalize()` or `finalize_async()` method.
 
-* `FusedMoEExpertsModular::finalize_weight_and_reduce_impl` method returns `TopKWeightAndReduceNoOp` if the `FusedMoEExpertsModular` implementation does the weight application and reduction itself.
+* `FusedMoEExpertsModular::finalize_weight_and_reduce_impl` returns `TopKWeightAndReduceNoOP` when the expert output is ready to combine without further weighting or top-k reduction.
 * `FusedMoEExpertsModular::finalize_weight_and_reduce_impl` method returns `TopKWeightAndReduceContiguous` / `TopKWeightAndReduceNaiveBatched` / `TopKWeightAndReduceDelegate` if the `FusedMoEExpertsModular` implementation needs the `FusedMoEPrepareAndFinalizeModular::finalize()` to do the weight application and reduction.
 
 ### FusedMoEPrepareAndFinalizeModular
 
-The `FusedMoEPrepareAndFinalizeModular` abstract class exposes `prepare`, `prepare_no_receive`  and `finalize` functions.
-The `prepare` function is responsible for input activation Quantization and All2All Dispatch. If implemented, The `prepare_no_receive` is like `prepare` except it does not wait to receive results from other workers.  Instead it returns a "receiver" callback that must be invoked to wait for the final results of worker. It is not required that this method is supported by all `FusedMoEPrepareAndFinalizeModular` classes, but if it is available, it can be used to interleave work with the initial all to all communication, e.g. interleaving shared experts with fused experts.  The `finalize` function is responsible for invoking the All2All Combine. Additionally the `finalize` function may or may not do the TopK weight application and reduction (Please refer to the TopKWeightAndReduce section)
+The `FusedMoEPrepareAndFinalizeModular` abstract class (inheriting from `FusedMoEPrepareAndFinalize`) exposes `prepare`, `prepare_async`, `finalize`, and `finalize_async` functions.
+The `prepare` function handles input activation quantization and All2All Dispatch. Input quantization may instead belong to the experts: when `FusedMoEExperts.expects_unquantized_inputs` is True, the kernel passes `defer_input_quant=True` to `prepare` or `prepare_async`. The prepare/finalize implementation must support leaving those inputs unquantized; implementations such as `DeepEPLLPrepareAndFinalize` reject this mode. Matching activation layouts and quantization schemes alone is therefore not sufficient to establish compatibility.
+
+The `finalize` function invokes All2All Combine and may also perform top-k weight application and reduction. The prepare/finalize object's `output_is_reduced()` method tells `MoERunner` whether combine already performed the reduction that the runner would otherwise do with its TP all-reduce. The flag affects the all-reduce of both routed and shared expert outputs. The runner handles [PCP collectives](./fused_moe_design.md#runner-owned-communication) separately. See [TopKWeightAndReduce](#topkweightandreduce) for per-token reduction.
+
+#### Asynchronous prepare and finalize
+
+If `supports_async()` returns True, the class implements `prepare_async` and `finalize_async`. Both initiate work without waiting for the final result and return either a `receiver` callback or a `(hook, receiver)` pair.
+
+* The optional `hook` handles communication completion separately from result processing. Outside DBO (Dual Batch Overlap), the kernel invokes it before the receiver; with DBO, the kernel registers it with the microbatch scheduler and yields before invoking the receiver.
+* The `prepare_async` receiver completes preparation and returns the same tuple as `prepare`: activations, scales, expert-token metadata, and optional dispatched top-k IDs and weights.
+* The `finalize_async` receiver completes finalization into the caller-provided `output` buffer. As with synchronous `finalize`, the result is written in place rather than returned as a tensor. The output is ready for use only after the hook/receiver sequence has completed.
+
+This split allows communication to overlap other work, including shared expert computation during combine. `DeepEPLLPrepareAndFinalize` is an example that returns a hook/receiver pair.
 
 ![FusedMoEPrepareAndFinalizeModular Blocks](../assets/design/fused_moe_modular_kernel/prepare_and_finalize_blocks.png)
 
@@ -65,6 +90,7 @@ The `FusedMoEExpertsModular` class is where the crux of the MoE operations happe
 
 * apply()
 * workspace_shapes()
+* workspace_dtype()
 * finalize_weight_and_reduce_impl()
 
 #### apply()
@@ -81,52 +107,92 @@ The `apply` method is where the implementations perform
 
 #### workspace_shapes()
 
-The core fused MoE implementation performs a series of operations. It would be inefficient to create output memory for each of these operations separately. To that effect, implementations are required to declare 2 workspace shapes, the workspace datatype and the fused MoE output shape as outputs of the workspace_shapes() method. This information is used to allocate the workspace tensors and the output tensor in `FusedMoEModularKernel::forward()` and passed on to the `FusedMoEExpertsModular::apply()` method. The workspaces could then be used as intermediate buffers in the fused MoE implementation.
+The core fused MoE implementation performs a series of operations. It would be inefficient to create output memory for each of these operations separately. To that effect, implementations are required to declare 2 workspace shapes and the fused MoE output shape as outputs of the `workspace_shapes()` method, and the workspace dtype via the separate `workspace_dtype()` method. This information is used to allocate the workspace tensors and the output tensor in `FusedMoEKernelModularImpl` and passed on to the `FusedMoEExpertsModular::apply()` method. The workspaces could then be used as intermediate buffers in the fused MoE implementation.
 
 #### finalize_weight_and_reduce_impl()
 
 It is sometimes efficient to perform TopK weight application and Reduction inside the `FusedMoEExpertsModular::apply()`. Find an example [here](https://github.com/vllm-project/vllm/pull/20228). We have a `TopKWeightAndReduce` abstract class to facilitate such implementations. Please refer to the TopKWeightAndReduce section.
 `FusedMoEExpertsModular::finalize_weight_and_reduce_impl()` returns the `TopKWeightAndReduce` object that the implementation wants the `FusedMoEPrepareAndFinalizeModular::finalize()` to use.
 
-![FusedMoEExpertsModular Blocks](../assets/design/fused_moe_modular_kernel/fused_experts_blocks.png)
+![FusedMoEExpertsModular Blocks](../assets/design/fused_moe_modular_kernel/fused_experts_blocks.svg)
 
-### FusedMoEModularKernel
+### FusedMoEKernel
 
-`FusedMoEModularKernel` is composed of the `FusedMoEPrepareAndFinalizeModular` and `FusedMoEExpertsModular` objects.
-`FusedMoEModularKernel` pseudocode/sketch,
+`FusedMoEKernel` is the top-level wrapper that composes a `FusedMoEPrepareAndFinalize` and a `FusedMoEExperts`. Based on whether both components are modular or monolithic, it creates either a `FusedMoEKernelModularImpl` or `FusedMoEKernelMonolithicImpl`.
+
+`FusedMoEKernelModularImpl` pseudocode with routine arguments omitted.
 
 ```py
-class FusedMoEModularKernel:
+class FusedMoEKernel:
+    def __init__(self,
+                 prepare_finalize: FusedMoEPrepareAndFinalize,
+                 fused_experts: FusedMoEExperts):
+        # Creates FusedMoEKernelModularImpl or FusedMoEKernelMonolithicImpl
+        # based on the types of prepare_finalize and fused_experts.
+        if both_modular:
+            self.impl = FusedMoEKernelModularImpl(prepare_finalize, fused_experts)
+        elif both_monolithic:
+            self.impl = FusedMoEKernelMonolithicImpl(prepare_finalize, fused_experts)
+        else:
+            raise ValueError("Prepare/finalize and experts must use the same interface")
+
+class FusedMoEKernelModularImpl:
     def __init__(self,
                  prepare_finalize: FusedMoEPrepareAndFinalizeModular,
                  fused_experts: FusedMoEExpertsModular):
 
         self.prepare_finalize = prepare_finalize
         self.fused_experts = fused_experts
+        self.router_weight_application = fused_experts.router_weight_application()
 
-    def forward(self, DP_A):
+    def apply(self, hidden_states, topk_weights, topk_ids,
+              apply_router_weight_on_input, ...):
+        # Allocate final output in the original token layout.
+        output = hidden_states.new_empty(
+            (
+                *hidden_states.shape[:-1],
+                self.fused_experts.output_hidden_dim(hidden_states.size(-1)),
+            )
+        )
 
-        Aq, A_scale, _, _, _ = self.prepare_finalize.prepare(DP_A, ...)
+        # Quantize when needed and dispatch. Keep the routing returned by prepare.
+        weight_in_prepare = (
+            apply_router_weight_on_input
+            and self.router_weight_application == RouterWeightApplication.PREPARE
+        )
+        a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
+            hidden_states, topk_weights, topk_ids,
+            apply_router_weight_on_input=weight_in_prepare,
+            ...,
+        )
 
-        workspace13_shape, workspace2_shape, _, _ = self.fused_experts.workspace_shapes(...)
+        # Allocate workspaces and run the experts on the prepared inputs.
+        fused_out = self._fused_experts(
+            a1q=a1q,
+            a1q_scale=a1q_scale,
+            expert_tokens_meta=expert_tokens_meta,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            ...,
+        )
 
-        # allocate workspaces
-        workspace_13 = torch.empty(workspace13_shape, ...)
-        workspace_2 = torch.empty(workspace2_shape, ...)
+        # Hand off deferred output when the adapter allows it.
+        if isinstance(fused_out, UnfinalizedMoEOutput):
+            if not self.prepare_finalize.supports_deferred_moe_finalize():
+                raise RuntimeError("Adapter cannot pass through deferred MoE output")
+            return fused_out
 
-        # execute fused_experts
-        fe_out = self.fused_experts.apply(Aq, A_scale, workspace13, workspace2, ...)
-
-        # war_impl is an object of type TopKWeightAndReduceNoOp if the fused_experts implementations
-        # performs the TopK Weight Application and Reduction.
-        war_impl = self.fused_experts.finalize_weight_and_reduce_impl()
-
-        output = self.prepare_finalize.finalize(fe_out, war_impl,...)
-
-        return output
+        # Finish any remaining top-k aggregation and combine into output.
+        return self._finalize(
+            output, fused_out, hidden_states, topk_weights, topk_ids,
+            apply_router_weight_on_input, ...,
+        )
 ```
 
 ## How-To
+
+For end-to-end workflows covering production selection, weight loading, and validation, see [Contributing Fused MoE Implementations](../contributing/fused_moe.md). The sections below describe the individual kernel interfaces.
 
 ### How To Add a FusedMoEPrepareAndFinalizeModular Type
 
@@ -143,21 +209,25 @@ The purpose of the All2All Manager is to set up the All2All kernel implementatio
 
 This section describes the significance of the various functions exposed by the `FusedMoEPrepareAndFinalizeModular` abstract class.
 
-`FusedMoEPrepareAndFinalizeModular::prepare()`: The prepare method implements the Quantization and All2All Dispatch. Typically the Dispatch function from the relevant All2All Manager is invoked.
+`FusedMoEPrepareAndFinalizeModular::prepare()`: Implements input quantization and All2All Dispatch, typically by invoking the relevant All2All Manager. Honor `defer_input_quant=True` when the experts require unquantized inputs, or reject that pairing explicitly if unsupported.
 
-`FusedMoEPrepareAndFinalizeModular::has_prepare_no_receive()`: Indicates whether or not this subclass implements `prepare_no_receive`. Defaults to False.
+`FusedMoEPrepareAndFinalize::supports_async()`: Indicates whether or not this subclass implements `prepare_async` and `finalize_async`. Defaults to False.
 
-`FusedMoEPrepareAndFinalizeModular::prepare_no_receive()`: The prepare_no_receive method implements the Quantization and All2All Dispatch. It does not wait for the result of the dispatch operation but instead returns a thunk that can be invoked to wait for the final results. Typically the Dispatch function from the relevant All2All Manager is invoked.
+`FusedMoEPrepareAndFinalizeModular::prepare_async()`: Initiates preparation and returns a receiver or `(hook, receiver)` pair, following the [asynchronous contract](#asynchronous-prepare-and-finalize). The receiver returns the same result tuple as `prepare`.
+
+`FusedMoEPrepareAndFinalizeModular::finalize_async()`: Initiates finalization and returns a receiver or `(hook, receiver)` pair, allowing combine to overlap other work. Completion writes into the supplied `output` buffer; it does not return an output tensor.
 
 `FusedMoEPrepareAndFinalizeModular::finalize()`: Maybe perform TopK Weight Application and Reduction and All2All Combine. Typically the Combine function from the relevant All2AllManager is invoked.
 
-`FusedMoEPrepareAndFinalizeModular::activation_format()`: Return `FusedMoEActivationFormat.BatchedExperts` if the output of the prepare method (i.e. the All2All dispatch) is Batched. Return `FusedMoEActivationFormat.Standard` otherwise.
+Implement `FusedMoEPrepareAndFinalize.output_is_reduced()` to report whether the routed output already includes the reduction that the runner would otherwise perform with its TP all-reduce. An incorrect value can cause a missing or duplicate all-reduce.
 
-`FusedMoEPrepareAndFinalizeModular::topk_indices_dtype()`: Data type of the TopK ids. Some All2All kernels have strict requirements pertaining to the data type of the TopK ids. This requirement is passed on to the `FusedMoe::select_experts` function so it could be respected. If there are no strict requirements return None.
+Implement `FusedMoEPrepareAndFinalize.activation_format` with `@property`. Return `BatchedExperts` for per-expert batches and `PaddedStandard` when the adapter requires experts to ignore inactive token-major rows as described in the [introduction](#introduction). Return `Standard` for the ordinary token-major contract. For example, MoRI EPv2 declares `Standard` and manages receive padding through valid-row metadata and conditional clearing.
 
-`FusedMoEPrepareAndFinalizeModular::max_num_tokens_per_rank()`: This is the maximum number of tokens that would be submitted to the All2All Dispatch at once.
+Implement `FusedMoEPrepareAndFinalize.topk_indices_dtype()` to declare the required top-k ID dtype. In the modular path, `MoERunner` passes the quantization method's `topk_indices_dtype` to `FusedMoERouter.select_experts()`. Return `None` when the adapter accepts the router's default dtype.
 
-`FusedMoEPrepareAndFinalizeModular::num_dispatchers()`: Total number of dispatching units. This value determines the size of the Dispatch output. The Dispatch output is of shape (num_local_experts, max_num_tokens, K). Here max_num_tokens = num_dispatchers() * max_num_tokens_per_rank().
+`FusedMoEPrepareAndFinalizeModular::max_num_tokens_per_rank()` gives the configured per-rank dispatch limit. The kernel builder requires a concrete value for `BatchedExperts` and forwards it as `max_num_tokens` to the experts constructor.
+
+`FusedMoEPrepareAndFinalizeModular::num_dispatchers()` gives the dispatch count used for capacity planning. For a batched adapter, `num_dispatchers() * max_num_tokens_per_rank()` is a common bound on the number of rows per expert. The runtime tensor has shape `(num_local_experts, capacity, K)`. An adapter can return a smaller capacity, as `BatchedPrepareAndFinalize` does for small batches. Use `expert_num_tokens` to determine how many rows are valid for each expert.
 
 We suggest picking an already existing `FusedMoEPrepareAndFinalizeModular` implementation that matches your All2All implementation closely and using it as a reference.
 
@@ -165,81 +235,71 @@ We suggest picking an already existing `FusedMoEPrepareAndFinalizeModular` imple
 
 FusedMoEExpertsModular performs the core of the fused MoE operations. The various functions exposed by the abstract class and their significance is as follows,
 
-`FusedMoEExpertsModular::activation_formats()`: Return the supported Input and Output activation formats. i.e. Contiguous / Batched format.
+`FusedMoEExperts.activation_format()` is a static method returning the activation format consumed by `apply()`. Experts declaring `PaddedStandard` can consume either token-major format. An adapter that produces `PaddedStandard` requires experts that explicitly declare support for it.
 
-`FusedMoEExpertsModular::supports_expert_map()`: Return True if the implementation supports expert map.
+`FusedMoEExperts::is_supported_config()`: A static method used by the oracle system to determine whether a particular experts class can handle a given deployment configuration. Checks quantization type, activation format, platform capabilities, and other constraints.
 
 `FusedMoEExpertsModular::workspace_shapes()` /
 `FusedMoEExpertsModular::finalize_weight_and_reduce_impl` /
 `FusedMoEExpertsModular::apply`: Refer to `FusedMoEExpertsModular` section above.
 
-### FusedMoEModularKernel Initialization
+### FusedMoEKernel Initialization — The Oracle System
 
-`FusedMoEMethodBase` class has 3 methods that are collectively responsible in creating the `FusedMoEModularKernel` object. They are,
+Shared kernel selection uses **oracles** under [`fused_moe/oracle/`](../../vllm/model_executor/layers/fused_moe/oracle/), organized by quantization family. Some integrations assemble kernels through quantization-specific helpers. See the [architecture design](./fused_moe_design.md#9-moe-kernel-oracle-oracle) for the assembly paths.
 
-* maybe_make_prepare_finalize,
-* select_gemm_impl, and
-* init_prepare_finalize
+`MoEKernelOracle` (in `oracle/base.py`) defines the target shared interface. Migration is incremental, so class-based implementations and module-level compatibility functions currently coexist. The interface covers four operations.
 
-#### maybe_make_prepare_finalize
+* `select_backend()` selects a supported backend and experts class. Automatic selection uses a priority order and candidate mappings.
+* `convert_to_kernel_format()` prepares loaded weights and scales for the selected experts.
+* `make_quant_config()` builds the runtime quantization configuration where applicable.
+* `make_kernel()` constructs the `FusedMoEKernel` from the selected experts and prepare/finalize adapter.
 
-The `maybe_make_prepare_finalize` method is responsible for constructing an instance of `FusedMoEPrepareAndFinalizeModular` when appropriate based on the current all2all backend, e.g. when EP + DP is enabled.  The base class method currently constructs all the `FusedMoEPrepareAndFinalizeModular` objects for the EP+DP case.  Derived classes can override this method to construct prepare/finalize objects for different scenarios, e.g. `ModelOptNvFp4FusedMoE` can construct a `FlashInferCutlassMoEPrepareAndFinalize` for the EP+TP case.
-Please refer to the implementations in,
+Each `FusedMoEExperts` subclass declares its capabilities via the static `is_supported_config()` method. The oracle iterates through backends in priority order, finds a compatible experts class, pairs it with the appropriate `FusedMoEPrepareAndFinalize`, and constructs the `FusedMoEKernel`.
 
-* `ModelOptNvFp4FusedMoE`
-
-#### select_gemm_impl
-
-The `select_gemm_impl` method is undefined in the base class. It is the responsibility of the derived class to implement a method that constructs a valid/appropriate `FusedMoEExpertsModular` object.
-Please refer to the implementations in,
-
-* `UnquantizedFusedMoEMethod`
-* `CompressedTensorsW8A8Fp8MoEMethod`
-* `CompressedTensorsW8A8Fp8MoECutlassMethod`
-* `Fp8MoEMethod`
-* `ModelOptNvFp4FusedMoE`
-derived classes.
-
-#### init_prepare_finalize
-
-Based on the input and env settings, the `init_prepare_finalize` method creates the appropriate `FusedMoEPrepareAndFinalizeModular` object. The method then queries `select_gemm_impl` for the appropriate `FusedMoEExpertsModular` object and builds the `FusedMoEModularKernel` object
-
-Please take a look at [init_prepare_finalize](https://github.com/vllm-project/vllm/blob/1cbf951ba272c230823b947631065b826409fa62/vllm/model_executor/layers/fused_moe/layer.py#L188).
-**Important**: The `FusedMoEMethodBase` derived classes use the `FusedMoEMethodBase::fused_experts` object in their `apply` methods. When settings permit the construction of a valid `FusedMoEModularKernel` object, we override `FusedMoEMethodBase::fused_experts` with it. This essentially makes the derived classes agnostic to what fused MoE implementation is used.
+The resulting `FusedMoEKernel` is stored on the quantization method's `moe_kernel` attribute. Concrete quantization methods implement `apply()` and/or `apply_monolithic()` for their supported execution modes, forwarding the layer's weights and execution settings to the kernel. The base implementations in `FusedMoEMethodBase` raise `NotImplementedError`; setting `moe_kernel` makes `supports_internal_mk` True but does not provide automatic forwarding. See the [contribution guide](../contributing/fused_moe.md#4-implement-execution-entry-points) for details.
 
 ### How To Unit Test
 
-We have `FusedMoEModularKernel` unit tests at [test_modular_kernel_combinations.py](../../tests/kernels/moe/test_modular_kernel_combinations.py).
+The modular `FusedMoEKernel` combinations are tested by [test_modular_kernel_combinations.py](../../tests/kernels/moe/test_modular_kernel_combinations.py).
 
-The unit test iterates through all combinations of `FusedMoEPrepareAndFinalizeModular` and `FusedMoEPremuteExpertsUnpermute` types and if they are
-compatible, runs some correctness tests.
-If you are adding some `FusedMoEPrepareAndFinalizeModular` / `FusedMoEExpertsModular` implementations,
-
-1. Add the implementation type to `MK_ALL_PREPARE_FINALIZE_TYPES` and `MK_FUSED_EXPERT_TYPES` in [mk_objects.py](../../tests/kernels/moe/modular_kernel_tools/mk_objects.py) respectively.
-2. Update `Config::is_batched_prepare_finalize()`, `Config::is_batched_fused_experts()`, `Config::is_standard_fused_experts()`,
-`Config::is_fe_16bit_supported()`,  `Config::is_fe_fp8_supported()`, `Config::is_fe_block_fp8_supported()`
-methods in [/tests/kernels/moe/modular_kernel_tools/common.py](../../tests/kernels/moe/modular_kernel_tools/common.py)
-
-Doing this will add the new implementation to the test suite.
+The test filters registered `FusedMoEPrepareAndFinalizeModular` and `FusedMoEExpertsModular` combinations using the layout and quantization metadata in [mk_objects.py](../../tests/kernels/moe/modular_kernel_tools/mk_objects.py). When adding an implementation, use `register_prepare_and_finalize()` or `register_experts()` and verify that the expected cases run. An experts class registered as `Standard` will be excluded from `PaddedStandard` combinations even if its production class accepts that layout. See the [contribution guide](../contributing/fused_moe.md#4-validate-selection-and-computation-separately) for additional coverage.
 
 ### How To Check `FusedMoEPrepareAndFinalizeModular` & `FusedMoEExpertsModular` Compatibility
 
-The unit test file [test_modular_kernel_combinations.py](../../tests/kernels/moe/test_modular_kernel_combinations.py) can also be executed as a standalone script.
-Example: `python3 -m tests.kernels.moe.test_modular_kernel_combinations --pf-type DeepEPLLPrepareAndFinalize --experts-type BatchedTritonExperts`
-As a side effect, this script can be used to test `FusedMoEPrepareAndFinalizeModular` & `FusedMoEExpertsModular` compatibility. When invoked
-with incompatible types, the script will error.
+Run [test_modular_kernel_combinations.py](../../tests/kernels/moe/test_modular_kernel_combinations.py) as a standalone script to exercise a specific registered pair. The script checks the harness's compatibility rules for the selected configuration before running the pair. The DeepEP LL example below requires the same two-GPU setup and dependencies as the profiling example.
+
+```bash
+.venv/bin/python -m tests.kernels.moe.test_modular_kernel_combinations \
+    --pf-type DeepEPLLPrepareAndFinalize \
+    --experts-type BatchedTritonExperts \
+    --world-size 2 \
+    --topk 4
+```
 
 ### How To Profile
 
-Please take a look at [profile_modular_kernel.py](../../tests/kernels/moe/modular_kernel_tools/profile_modular_kernel.py)
-The script can be used to generate Torch traces for a single `FusedMoEModularKernel::forward()` call for any compatible
-`FusedMoEPrepareAndFinalizeModular` and `FusedMoEExpertsModular` types.
-Example: `python3 -m tests.kernels.moe.modular_kernel_tools.profile_modular_kernel --pf-type DeepEPLLPrepareAndFinalize --experts-type BatchedTritonExperts`
+Use [profile_modular_kernel.py](../../tests/kernels/moe/modular_kernel_tools/profile_modular_kernel.py) to trace an `apply()` call for a registered pair that can run with the profiler's synthetic tensors. The correctness harness can convert test weights for some backends, such as TRT-LLM block FP8. The profiler uses the generated weights directly. Use a backend-specific benchmark when the pair needs packed weights or other preparation the profiler lacks.
+
+Run the following example from the repository root after installing vLLM and the test dependencies. It requires two CUDA GPUs and a communication setup supported by DeepEP low-latency, with the [DeepEP dependencies installed](../serving/expert_parallel_deployment.md#prerequisites). The test registry currently excludes this backend on devices with compute capability 10.0 or higher.
+
+The `--torch-trace-dir-path` argument is required, and its directory must already exist:
+
+```bash
+moe_trace_dir=$(mktemp -d)
+.venv/bin/python -m tests.kernels.moe.modular_kernel_tools.profile_modular_kernel \
+    --pf-type DeepEPLLPrepareAndFinalize \
+    --experts-type BatchedTritonExperts \
+    --world-size 2 \
+    --topk 4 \
+    --torch-trace-dir-path "$moe_trace_dir"
+```
+
+This writes one trace per rank to `$moe_trace_dir`. Filenames include the token count and rank. Use one top-k value per directory to keep traces for different values from overwriting each other.
 
 ## FusedMoEPrepareAndFinalizeModular Implementations
 
-See [Fused MoE Kernel features](./moe_kernel_features.md#fused-moe-modular-all2all-backends) for a list of all the available modular prepare and finalize subclasses.
+See [Fused MoE Kernel features](./moe_kernel_features.md#fused-moe-modular-all2all-backends) for an overview of the modular prepare and finalize subclasses.
 
 ## FusedMoEExpertsModular
 
-See [Fused MoE Kernel features](./moe_kernel_features.md#fused-experts-kernels) for a list of all the available modular experts.
+See [Fused MoE Kernel features](./moe_kernel_features.md#fused-experts-kernels) for an overview of the modular experts.
