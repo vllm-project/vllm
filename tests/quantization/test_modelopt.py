@@ -2453,41 +2453,34 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
 
 
 @pytest.mark.parametrize(
-    "backend,alternate",
+    "backend,hint",
     [
         ("auto", "NVFP4"),
         ("marlin", "NVFP4"),
-        ("dynamic", "NVFP4"),
-        ("dynamic", "fp8_per_tensor_dynamic"),
+        (None, "NVFP4"),
+        (None, "fp8_per_tensor_dynamic"),
     ],
 )
 @torch.inference_mode()
-def test_modelopt_disaggregated_quantization(
-    backend, alternate, dist_init, workspace_init
-):
+def test_modelopt_disaggregated_quantization(backend, hint, dist_init, workspace_init):
     """Allow precision changes only on the normally selected backend."""
     from tests.kernels.quantization.nvfp4_utils import dequantize_nvfp4_to_dtype
     from vllm._custom_ops import scaled_fp4_quant
     from vllm.model_executor.layers.linear import ReplicatedLinear
 
+    sm12x = current_platform.is_device_capability_family(120)
     if not current_platform.is_cuda() or not (
-        current_platform.is_device_capability_family(100)
-        or current_platform.is_device_capability_family(120)
+        sm12x or current_platform.is_device_capability_family(100)
     ):
         pytest.skip("Requires a Blackwell NVFP4 kernel")
 
-    recipe = {
-        "quant_algo": "W4A16_NVFP4",
-        "group_size": 16,
-        "input_quant_algo": alternate,
-    }
+    recipe = {"quant_algo": "W4A16_NVFP4", "group_size": 16, "input_quant_algo": hint}
     quant = _mixed_precision_config({"proj": recipe})
     quant.allow_disaggregated_quantization = True
     config = VllmConfig()
-    sm12x = current_platform.is_device_capability_family(120)
-    if backend == "dynamic":
-        backend = "b12x" if sm12x else "flashinfer_cutedsl"
-    config.kernel_config.linear_backend = backend
+    config.kernel_config.linear_backend = backend or (
+        "b12x" if sm12x else "flashinfer_cutedsl"
+    )
     marlin = backend == "marlin" or (backend == "auto" and sm12x)
     with set_current_vllm_config(config), torch.device("cuda"):
         layer = ReplicatedLinear(
@@ -2503,20 +2496,13 @@ def test_modelopt_disaggregated_quantization(
         layer.weight_scale.copy_(torch.rand(256, 32) + 0.5)
         layer.weight_scale_2.fill_(0.125)
         layer.input_scale.fill_(1 / 448)
-        weight = dequantize_nvfp4_to_dtype(
-            layer.weight,
-            layer.weight_scale,
-            8,
-            torch.float32,
-            "cuda",
-            is_sf_linear_layout=True,
-        )
+        weight = layer.quant_method.dequantize_weight(layer).float()
         layer.quant_method.process_weights_after_loading(layer)
         for rows in (1, 32):
             x = torch.randn(rows, 512, dtype=torch.bfloat16)
             result, _ = layer(x)
             ref = x.float()
-            if not marlin and alternate == "NVFP4" and rows == 32:
+            if not marlin and hint == "NVFP4" and rows == 32:
                 packed, scales = scaled_fp4_quant(x, torch.tensor(448.0))
                 ref = dequantize_nvfp4_to_dtype(
                     packed, scales, 448, torch.float32, "cuda"
