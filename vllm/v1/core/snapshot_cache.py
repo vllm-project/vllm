@@ -289,38 +289,24 @@ class SnapshotCache:
 
     def invalidate(self, block_ids: set[int]) -> list[KVCacheBlock]:
         """Drop snapshots that lost a required block, directly or by inheritance."""
-        missing: dict[BlockHash, dict[int, int]] = {}
-        for key, node in self.nodes.items():
-            # Parents precede children. A window that has passed the last
-            # missing block in a group has passed all earlier ones too.
-            if node.parent is not None and node.parent in missing:
-                for gid, index in missing[node.parent].items():
-                    if index >= node.first_block[gid]:
-                        missing.setdefault(key, {})[gid] = index
-
-            for gid, blocks in enumerate(node.blocks):
-                for offset in reversed(range(len(blocks))):
-                    if blocks[offset].block_id not in block_ids:
-                        continue
-                    if gid not in self.block_sizes:
-                        # Losing optional draft KV leaves the target usable.
-                        self.block_pool.release_from_snapshot(blocks.pop(offset))
-                        continue
-
-                    lost = missing.setdefault(key, {})
-                    size = self.block_sizes[gid]
-                    index = cdiv(node.num_tokens, size) - len(blocks) + offset
-                    # A partial tail invalidates this snapshot alone.
-                    if index < node.num_tokens // size:
-                        lost[gid] = index
-                        break
-
-        # Remove children first to avoid copying history into invalid nodes.
         released: list[KVCacheBlock] = []
-        for key in reversed(missing):
-            self.lru.pop(key, None)
-            self._evict_first.pop(key, None)
-            released.extend(self._evict(key))
+        # Parents precede children. Eviction transfers only the blocks a child
+        # needs, so we check inherited blocks when we reach that child.
+        for key in list(self.nodes):
+            node = self.nodes[key]
+            invalid = False
+            for gid, blocks in enumerate(node.blocks):
+                if gid in self.block_sizes:
+                    invalid = invalid or any(b.block_id in block_ids for b in blocks)
+                    continue
+                # Losing optional draft KV leaves the target usable.
+                for offset in reversed(range(len(blocks))):
+                    if blocks[offset].block_id in block_ids:
+                        self.block_pool.release_from_snapshot(blocks.pop(offset))
+            if invalid:
+                self.lru.pop(key, None)
+                self._evict_first.pop(key, None)
+                released.extend(self._evict(key))
         return released
 
     def _evict(self, prefix_hash: BlockHash) -> list[KVCacheBlock]:
@@ -350,7 +336,17 @@ class SnapshotCache:
                 first_child = child
             child.parent = node.parent
             for gid, blocks in enumerate(node.blocks):
-                if (size := self.block_sizes.get(gid)) is not None:
+                size = self.block_sizes.get(gid)
+                # Avoid copying a growing prefix down a chain of evictions.
+                if len(node.children) == 1 and (
+                    size is None
+                    or (child.first_block[gid] == 0 and node.num_tokens % size == 0)
+                ):
+                    blocks.extend(child.blocks[gid])
+                    child.blocks[gid] = blocks
+                    node.blocks[gid] = []
+                    continue
+                if size is not None:
                     inherited = node.inherited_block_slice(size, child.first_block[gid])
                     blocks = blocks[inherited]
                 child.blocks[gid][:0] = blocks

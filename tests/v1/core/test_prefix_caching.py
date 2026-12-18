@@ -8497,7 +8497,10 @@ def test_connector_can_reuse_attention_after_snapshot_eviction():
     pool.free_blocks(allocated)
 
 
-def test_evicted_prefix_history_survives_until_last_child_leaves():
+@pytest.mark.parametrize(
+    "group_id, child_hit", [(0, 0), (1, 80)], ids=["full", "mamba"]
+)
+def test_invalidate_shared_prefix(group_id, child_hit):
     manager = _make_hybrid_manager(
         ["full", "mamba", "sliding_window_large", "dflash"], retention_interval=0
     )
@@ -8510,15 +8513,19 @@ def test_evicted_prefix_history_survives_until_last_child_leaves():
         assert _run_finished_request(manager, child, [80]) == 32
         probes.append(make_request("probe", prompt + [0], 16, sha256))
 
-    # Losing a parent's Mamba state must leave both children resumable.
+    # Both children inherit full attention, but have their own Mamba state.
     for i, probe in enumerate(probes):
         blocks, hit, _ = manager.get_computed_blocks(probe)
-        assert hit == (32 if i == 0 else 80)
-        manager.evict_blocks({blocks.blocks[1][-1].block_id})
+        assert hit == (32 if i == 0 else child_hit)
+        if not hit:
+            continue
+        manager.evict_blocks({blocks.blocks[group_id][-1].block_id})
         assert manager.get_computed_blocks(probe)[1] == 0
         for child in probes[i + 1 :]:
-            assert manager.get_computed_blocks(child)[1] == 80
-    assert all(block.cache_ref_cnt == 0 for block in manager.block_pool.blocks)
+            assert manager.get_computed_blocks(child)[1] == child_hit
+    pool = manager.block_pool
+    assert all(block.cache_ref_cnt == 0 for block in pool.blocks)
+    pool.free_blocks(pool.get_new_blocks(pool.num_gpu_blocks - 1))
 
 
 @pytest.mark.parametrize("computed,expected", [(48, 32), (49, 48)])

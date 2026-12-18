@@ -253,6 +253,7 @@ class SnapshotBlockPool(BlockPool):
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         invalidate_snapshots = False
+        free, cached = [], []
         for block_id in block_ids:
             assert block_id < len(self.blocks), (
                 f"Invalid block_id {block_id} >= {len(self.blocks)}. "
@@ -269,13 +270,16 @@ class SnapshotBlockPool(BlockPool):
                 if block.prev_free_block is not None:
                     self.free_block_queue.remove(block)
                 if block_id in self._reuse_watchers:
-                    self.free_block_queue.append(block)
+                    cached.append(block)
                 else:
-                    self.free_block_queue.prepend_n([block])
+                    free.append(block)
 
+        # Finish transferring snapshot references before returning blocks.
         if invalidate_snapshots:
-            released = self.snapshot_cache.invalidate(block_ids)
-            self.free_block_queue.append_n(released)
+            cached.extend(self.snapshot_cache.invalidate(block_ids))
+        free.reverse()
+        self.free_block_queue.prepend_n(free)
+        self.free_block_queue.append_n(cached)
 
     def reset_prefix_cache(self) -> bool:
         if not super().reset_prefix_cache():
