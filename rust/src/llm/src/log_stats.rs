@@ -2,13 +2,14 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::fmt::Write;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info};
 use vllm_engine_core_client::protocol::stats::KvFetchReqsByStage;
 use vllm_metrics::{
-    EngineLabels, F64Gauge, KvFetchStageLabels, METRICS, PromptTokenSourceLabels,
+    CachingMetrics, EngineLabels, F64Gauge, KvFetchStageLabels, METRICS, PromptTokenSourceLabels,
     SchedulerLogStatsAccumulator, SchedulerLogStatsInterval, U64Counter, U64Gauge,
     WaitingReasonLabels,
 };
@@ -24,12 +25,6 @@ struct EngineMetrics {
     // Counters for throughput deltas.
     prompt_tokens_computed: U64Counter,
     generation_tokens: U64Counter,
-    prefix_cache_queries: U64Counter,
-    prefix_cache_hits: U64Counter,
-    external_prefix_cache_queries: U64Counter,
-    external_prefix_cache_hits: U64Counter,
-    mm_cache_queries: U64Counter,
-    mm_cache_hits: U64Counter,
     num_preemptions: U64Counter,
     request_success: RequestSuccessCounters,
     spec_decode_num_drafts: U64Counter,
@@ -40,6 +35,11 @@ struct EngineMetrics {
     estimated_read_bytes_per_gpu: U64Counter,
     estimated_write_bytes_per_gpu: U64Counter,
     log_stats: SchedulerLogStatsAccumulator,
+
+    // Hit rates over the most recent requests.
+    prefix_cache: CachingMetrics,
+    external_prefix_cache: CachingMetrics,
+    mm_cache: CachingMetrics,
 
     // Gauges for instantaneous scheduler state.
     scheduler_running: U64Gauge,
@@ -56,12 +56,6 @@ struct EngineMetrics {
 struct CounterSnapshot {
     prompt_tokens: u64,
     generation_tokens: u64,
-    prefix_cache_queries: u64,
-    prefix_cache_hits: u64,
-    external_prefix_cache_queries: u64,
-    external_prefix_cache_hits: u64,
-    mm_cache_queries: u64,
-    mm_cache_hits: u64,
     num_preemptions: u64,
     num_finished_reqs: u64,
     spec_decode_num_drafts: u64,
@@ -76,6 +70,7 @@ struct CounterSnapshot {
 /// Derived spec-decoding values for one logging interval.
 struct SpecDecodingLogStats {
     mean_acceptance_length: f64,
+    mean_draft_length: f64,
     accepted_throughput: f64,
     draft_throughput: f64,
     accepted_tokens: u64,
@@ -138,20 +133,6 @@ fn resolve_engine_metrics(model_name: &str, engine_indices: &[u32]) -> Vec<Engin
                 // `iteration_stats.prompt_token_stats.computed`.
                 prompt_tokens_computed: m.request.prompt_tokens_by_source.get_or_create_owned(&pt),
                 generation_tokens: m.request.generation_tokens.get_or_create_owned(&el),
-                prefix_cache_queries: m.scheduler.prefix_cache.queries.get_or_create_owned(&el),
-                prefix_cache_hits: m.scheduler.prefix_cache.hits.get_or_create_owned(&el),
-                external_prefix_cache_queries: m
-                    .scheduler
-                    .prefix_cache
-                    .external_queries
-                    .get_or_create_owned(&el),
-                external_prefix_cache_hits: m
-                    .scheduler
-                    .prefix_cache
-                    .external_hits
-                    .get_or_create_owned(&el),
-                mm_cache_queries: m.mm_cache.queries.get_or_create_owned(&el),
-                mm_cache_hits: m.mm_cache.hits.get_or_create_owned(&el),
                 num_preemptions: m.scheduler.state.num_preemptions.get_or_create_owned(&el),
                 request_success: RequestSuccessCounters::resolve(model_name, engine),
                 spec_decode_num_drafts: m.scheduler.spec_decode.num_drafts.get_or_create_owned(&el),
@@ -186,6 +167,13 @@ fn resolve_engine_metrics(model_name: &str, engine_indices: &[u32]) -> Vec<Engin
                     .estimated_write_bytes_per_gpu
                     .get_or_create_owned(&el),
                 log_stats: m.scheduler.log_stats.get_or_create_owned(&el),
+                prefix_cache: m.scheduler.prefix_cache.recent.get_or_create_owned(&el),
+                external_prefix_cache: m
+                    .scheduler
+                    .prefix_cache
+                    .external_recent
+                    .get_or_create_owned(&el),
+                mm_cache: m.mm_cache.recent.get_or_create_owned(&el),
                 scheduler_running: m.scheduler.state.running.get_or_create_owned(&el),
                 scheduler_waiting: m.scheduler.state.waiting.get_or_create_owned(&el),
                 scheduler_deferred: m
@@ -208,6 +196,7 @@ fn resolve_engine_metrics(model_name: &str, engine_indices: &[u32]) -> Vec<Engin
 
 async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval: Duration) {
     let engines = resolve_engine_metrics(&model_name, &engine_indices);
+    let log_prefix = log_prefix(&engine_indices);
 
     // A zero period panics, so round it up to the shortest one.
     let mut interval = tokio::time::interval(interval.max(Duration::from_nanos(1)));
@@ -267,22 +256,6 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
         let delta_preemptions = curr.num_preemptions.wrapping_sub(prev.num_preemptions);
         let delta_finished_reqs = curr.num_finished_reqs.wrapping_sub(prev.num_finished_reqs);
 
-        // Compute prefix cache hit rate over this interval.
-        let delta_queries = curr.prefix_cache_queries.wrapping_sub(prev.prefix_cache_queries);
-        let delta_hits = curr.prefix_cache_hits.wrapping_sub(prev.prefix_cache_hits);
-        let prefix_cache_hit_rate = cache_hit_rate(delta_hits, delta_queries);
-
-        let delta_external_queries = curr
-            .external_prefix_cache_queries
-            .wrapping_sub(prev.external_prefix_cache_queries);
-        let delta_external_hits =
-            curr.external_prefix_cache_hits.wrapping_sub(prev.external_prefix_cache_hits);
-        let external_prefix_cache_hit_rate =
-            cache_hit_rate(delta_external_hits, delta_external_queries);
-
-        let delta_mm_queries = curr.mm_cache_queries.wrapping_sub(prev.mm_cache_queries);
-        let delta_mm_hits = curr.mm_cache_hits.wrapping_sub(prev.mm_cache_hits);
-        let mm_cache_hit_rate = cache_hit_rate(delta_mm_hits, delta_mm_queries);
         let spec_decoding_log_stats =
             spec_decoding_log_stats(&curr, &prev, elapsed, &raw_log_stats);
         let mfu_log_stats = mfu_log_stats(&curr, &prev, elapsed, engines.len());
@@ -291,10 +264,10 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
         msg.clear();
         write!(
             msg,
-            "Avg prompt tput: {prompt_throughput:.1} toks/s, \
-             Avg generation tput: {generation_throughput:.1} toks/s, \
-             Reqs Running: {num_running}, \
-             Waiting: {num_waiting}"
+            "{log_prefix}Avg prompt throughput: {prompt_throughput:.1} tokens/s, \
+             Avg generation throughput: {generation_throughput:.1} tokens/s, \
+             Running: {num_running} reqs, \
+             Waiting: {num_waiting} reqs"
         )
         .unwrap();
         if num_deferred > 0 {
@@ -315,21 +288,29 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
         }
         write!(
             msg,
-            ", {} KV cache used: {:.1}%, \
-             Prefix cache hit rate: {prefix_cache_hit_rate:.1}%",
+            ", {} KV cache usage: {:.1}%",
             METRICS.scheduler.kv_cache_device(),
             kv_cache_usage * 100.0,
         )
         .unwrap();
-        if delta_external_queries > 0 {
-            write!(
-                msg,
-                ", External prefix cache hit rate: {external_prefix_cache_hit_rate:.1}%"
-            )
-            .unwrap();
-        }
-        if delta_mm_queries > 0 {
-            write!(msg, ", MM cache hit rate: {mm_cache_hit_rate:.1}%").unwrap();
+        let hit_rates = [
+            (
+                "Prefix cache",
+                CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.prefix_cache)),
+            ),
+            (
+                "External prefix cache",
+                CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.external_prefix_cache)),
+            ),
+            (
+                "MM cache",
+                CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.mm_cache)),
+            ),
+        ];
+        for (cache, hit_rate) in hit_rates {
+            if let Some(hit_rate) = hit_rate {
+                write!(msg, ", {cache} hit rate: {hit_rate:.1}%").unwrap();
+            }
         }
 
         log_stats_line!("{msg}");
@@ -340,12 +321,14 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
                 msg,
                 "SpecDecoding metrics: \
                  Mean acceptance length: {:.2}, \
+                 Mean draft length: {:.2}, \
                  Accepted throughput: {:.2} tokens/s, \
                  Drafted throughput: {:.2} tokens/s, \
                  Accepted: {} tokens, \
                  Drafted: {} tokens, \
                  Verified: {} tokens",
                 spec_stats.mean_acceptance_length,
+                spec_stats.mean_draft_length,
                 spec_stats.accepted_throughput,
                 spec_stats.draft_throughput,
                 spec_stats.accepted_tokens,
@@ -371,7 +354,7 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
 
         if let Some(mfu_stats) = mfu_log_stats {
             log_stats_line!(
-                "MFU: {:.1} TF/s/GPU {:.1} GB/s/GPU",
+                "{log_prefix}MFU: {:.1} TF/s/device {:.1} GB/s/device",
                 mfu_stats.tflops_per_gpu,
                 mfu_stats.gbps_per_gpu,
             );
@@ -384,18 +367,20 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
     }
 }
 
+/// Name the engines a stats line covers, like Python's `log_prefix`.
+fn log_prefix(engine_indices: &[u32]) -> String {
+    match engine_indices {
+        [engine] => format!("Engine {engine:03}: "),
+        engines => format!("{} Engines Aggregated: ", engines.len()),
+    }
+}
+
 /// Read the current cumulative counter values for throughput computation.
 fn read_counters(engines: &[EngineMetrics]) -> CounterSnapshot {
     let mut snap = CounterSnapshot::default();
     for e in engines {
         snap.prompt_tokens += e.prompt_tokens_computed.get();
         snap.generation_tokens += e.generation_tokens.get();
-        snap.prefix_cache_queries += e.prefix_cache_queries.get();
-        snap.prefix_cache_hits += e.prefix_cache_hits.get();
-        snap.external_prefix_cache_queries += e.external_prefix_cache_queries.get();
-        snap.external_prefix_cache_hits += e.external_prefix_cache_hits.get();
-        snap.mm_cache_queries += e.mm_cache_queries.get();
-        snap.mm_cache_hits += e.mm_cache_hits.get();
         snap.num_preemptions += e.num_preemptions.get();
         snap.num_finished_reqs += e.request_success.total();
         snap.spec_decode_num_drafts += e.spec_decode_num_drafts.get();
@@ -445,15 +430,6 @@ fn read_kv_fetch_by_stage(engines: &[EngineMetrics]) -> [u64; 3] {
         }
     }
     counts
-}
-
-/// Return the cache hit rate as a percentage for a counter delta.
-fn cache_hit_rate(hits: u64, queries: u64) -> f64 {
-    if queries > 0 {
-        hits as f64 / queries as f64 * 100.0
-    } else {
-        0.0
-    }
 }
 
 /// Compute aggregate spec-decoding stats for one logging interval.
@@ -511,6 +487,7 @@ fn spec_decoding_log_stats(
 
     Some(SpecDecodingLogStats {
         mean_acceptance_length: 1.0 + accepted_tokens as f64 / num_drafts as f64,
+        mean_draft_length: draft_tokens as f64 / num_drafts as f64,
         accepted_throughput,
         draft_throughput,
         accepted_tokens,
@@ -582,9 +559,104 @@ fn format_position_rates(output: &mut String, rates: &[f64]) {
 
 #[cfg(test)]
 mod tests {
-    use vllm_metrics::FinishedReasonLabels;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use expect_test::expect;
+    use vllm_metrics::{BaseCacheStats, FinishedReasonLabels, PrefixCacheStats};
 
     use super::*;
+
+    /// Captures formatted log output in memory.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Log one interval with traffic and one without, 10 s each.
+    async fn log_two_intervals(model_name: &str, engine_indices: &[u32]) -> String {
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let buffer = buffer.clone();
+                move || buffer.clone()
+            })
+            .with_ansi(false)
+            .without_time()
+            .with_level(false)
+            .with_target(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let engines = resolve_engine_metrics(model_name, engine_indices);
+        let traffic = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            for &engine in engine_indices {
+                let cache_stats = |hits| PrefixCacheStats {
+                    base: BaseCacheStats {
+                        requests: 1,
+                        queries: 8,
+                        hits,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                METRICS
+                    .scheduler
+                    .resolve_handles(model_name, engine, Default::default())
+                    .prefix_cache
+                    .record(&cache_stats(4), Some(&cache_stats(2)));
+                METRICS.mm_cache.resolve(model_name, engine).record(4, 3);
+            }
+            for engine in &engines {
+                engine.prompt_tokens_computed.inc_by(1000);
+                engine.generation_tokens.inc_by(205);
+                engine.estimated_flops_per_gpu.inc_by(20_000_000_000_000);
+                engine.scheduler_running.set(2);
+                engine.scheduler_waiting.set(1);
+                engine.kv_cache_usage.set(0.125);
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            for engine in &engines {
+                engine.scheduler_running.set(0);
+                engine.scheduler_waiting.set(0);
+                engine.kv_cache_usage.set(0.0);
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        };
+        tokio::select! {
+            _ = run_stats_logger(
+                model_name.to_string(),
+                engine_indices.to_vec(),
+                Duration::from_secs(10),
+            ) => unreachable!("the stats logger runs until it is aborted"),
+            _ = traffic => {}
+        }
+
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        logs.lines().map(str::trim_start).collect::<Vec<_>>().join("\n")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stats_lines_are_worded_like_python() {
+        expect![[r#"
+            Engine 003: Avg prompt throughput: 100.0 tokens/s, Avg generation throughput: 20.5 tokens/s, Running: 2 reqs, Waiting: 1 reqs, Finished: 0 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
+            Engine 003: MFU: 2.0 TF/s/device 0.0 GB/s/device
+            Engine 003: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]].assert_eq(&log_two_intervals("stats-lines-one-engine", &[3]).await);
+        expect![[r#"
+            2 Engines Aggregated: Avg prompt throughput: 200.0 tokens/s, Avg generation throughput: 41.0 tokens/s, Running: 4 reqs, Waiting: 2 reqs, Finished: 0 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
+            2 Engines Aggregated: MFU: 2.0 TF/s/device 0.0 GB/s/device
+            2 Engines Aggregated: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]].assert_eq(&log_two_intervals("stats-lines-two-engines", &[0, 1]).await);
+    }
 
     #[tokio::test]
     async fn stats_logger_runs_with_zero_interval() {
@@ -619,12 +691,6 @@ mod tests {
     }
 
     #[test]
-    fn cache_hit_rate_returns_percent_for_non_empty_queries() {
-        assert_eq!(cache_hit_rate(25, 100), 25.0);
-        assert_eq!(cache_hit_rate(0, 0), 0.0);
-    }
-
-    #[test]
     fn spec_decoding_log_stats_uses_interval_deltas() {
         // Two of the four drafts stopped short of the last position.
         let raw_log_stats = SchedulerLogStatsInterval {
@@ -649,6 +715,7 @@ mod tests {
         let stats = spec_decoding_log_stats(&curr, &prev, 2.0, &raw_log_stats).unwrap();
 
         assert_eq!(stats.mean_acceptance_length, 4.0);
+        assert_eq!(stats.mean_draft_length, 5.0);
         assert_eq!(stats.accepted_throughput, 6.0);
         assert_eq!(stats.draft_throughput, 10.0);
         assert_eq!(stats.accepted_tokens, 12);
