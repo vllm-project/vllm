@@ -23,6 +23,8 @@ import vllm.model_executor.parameter as parameter_module
 import vllm.models.qwen4_exp.common.ngram_embedding as ngram_embedding_module
 import vllm.models.qwen4_exp.nvidia.ngram_embedding as nvidia_ngram_embedding_module
 import vllm.utils.gpu_sync_debug as gpu_sync_debug
+from tests.models.registry import HF_EXAMPLE_MODELS
+from tests.utils import large_gpu_test
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import (
     EngramConfig,
@@ -623,6 +625,39 @@ def test_nvfp4_ple_cuda_lookup_and_graph_replay(monkeypatch, pinned, module_cls)
         atol=0,
         rtol=0,
     )
+
+
+def _ple_embedding_state(model) -> list[tuple[str, bool]]:
+    # Module-level so the engine process can unpickle it.
+    return [
+        (
+            type(m.ngram_embedding.embedding_method).__name__,
+            bool(m.ngram_embedding.weight_scale.view(torch.uint8).any()),
+        )
+        for m in model.modules()
+        if type(m).__name__ == "Qwen4ExpNGramEmbedding"
+    ]
+
+
+@large_gpu_test(min_gb=30)
+def test_nvfp4_ple_checkpoint_loads_and_generates(vllm_runner, enable_pickle):
+    """Load a real checkpoint's NVFP4 PLE shards (`shard_<i>.weight` and
+    `shard_<i>.weight_scale`) and generate the expected greedy text."""
+    model_info = HF_EXAMPLE_MODELS.get_hf_info("Qwen4MoeForConditionalGeneration")
+    model_info.check_available_online(on_fail="skip")
+    model_info.check_transformers_version(on_fail="skip")
+    with vllm_runner(
+        model_info.extras["nvfp4-ple"],
+        tokenizer_name=model_info.default,
+        trust_remote_code=model_info.trust_remote_code,
+        language_model_only=True,
+        max_num_seqs=2,
+    ) as runner:
+        states = [s for ss in runner.llm.apply_model(_ple_embedding_state) for s in ss]
+        assert states == [("Qwen4ExpPLENvFp4EmbeddingMethod", True)] * len(states)
+        assert states
+        outputs = runner.generate_greedy(["The capital of France is"], max_tokens=8)
+    assert "Paris" in outputs[0][1]
 
 
 @pytest.mark.parametrize(("dp_rank", "local_tokens"), [(0, 2), (1, 3)])
