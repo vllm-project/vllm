@@ -383,7 +383,7 @@ impl ChatMessage {
     /// Return message-scoped tool declarations carried by this message.
     pub fn declared_tools(&self) -> Option<&[ChatTool]> {
         match self {
-            Self::ToolDeclaration { tools, .. } if !tools.is_empty() => Some(tools),
+            Self::ToolDeclaration { tools, .. } => Some(tools),
             _ => None,
         }
     }
@@ -1208,6 +1208,26 @@ mod tests {
             parameters: json!({"type": "object"}),
             strict: None,
             defer_loading: None,
+        }
+    }
+
+    /// Content that is empty in any form is no text.
+    #[test]
+    fn tool_declaration_with_empty_content_has_no_text() {
+        let empty: [ChatContent; 3] = [
+            "".into(),
+            Vec::new().into(),
+            vec![ChatContentPart::text(""), ChatContentPart::text("")].into(),
+        ];
+        for content in empty {
+            assert_eq!(
+                ChatMessage::tool_declaration_with_text(
+                    vec![chat_tool("lookup")],
+                    OperatorRole::Developer,
+                    content,
+                ),
+                ChatMessage::tool_declaration(vec![chat_tool("lookup")]),
+            );
         }
     }
 

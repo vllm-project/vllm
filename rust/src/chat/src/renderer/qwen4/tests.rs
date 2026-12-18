@@ -438,13 +438,13 @@ fn tool_declaration_without_text_keeps_tool_results_in_call_order() {
     assert_eq!(sources, [(4, 1), (2, 1)]);
 }
 
-/// A tool that a search loaded is not listed up front with the declared
-/// ones, so the prompt before the search stays its prefix.
 #[test]
 fn tool_declaration_text_renders_as_its_message() {
     assert_tool_declaration_lists_tools_up_front(render);
 }
 
+/// A tool that a search loaded is not listed up front with the declared
+/// ones, so the prompt before the search stays its prefix.
 #[test]
 fn tools_loaded_by_tool_search_are_not_listed_up_front() {
     let tokenizer: DynTokenizer = Arc::new(test_tokenizer());

@@ -461,9 +461,6 @@ fn tool_references_list_deferred_tools_like_deepseek_recipe() {
         .assert_eq(&render(&tool_search_request(&["get_weather", "get_time"])));
 }
 
-/// A tool that a search loaded is not listed up front, so the prompt before
-/// the search stays its prefix, and it is listed in the system turn after the
-/// result, like a deferred tool.
 /// The text of a tool declaration opens its system segment, whatever its
 /// role.
 #[test]
@@ -474,6 +471,9 @@ fn tool_declaration_text_renders_the_same_for_either_role() {
     );
 }
 
+/// A tool that a search loaded is not listed up front, so the prompt before
+/// the search stays its prefix, and it is listed in the system turn after the
+/// result, like a deferred tool.
 #[test]
 fn tools_loaded_by_tool_search_list_after_the_result() {
     let prompt = assert_tool_search_keeps_prompt_prefix(render);
