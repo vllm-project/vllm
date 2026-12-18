@@ -12,6 +12,7 @@ evictions must never return wrong KV, and no cached block may be left that no
 request can resume from."""
 
 from tests.models.utils import check_logprobs_close
+from tests.v1.core.prefix_cache.snapshot_cache_utils import check_cache
 from vllm import LLM, SamplingParams
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.snapshot_prefix_cache import SnapshotKVCacheCoordinator
@@ -80,7 +81,7 @@ def _check_no_dead_kv(llm: LLM) -> int:
     assert isinstance(scheduler, Scheduler)
     coordinator = scheduler.kv_cache_manager.coordinator
     assert isinstance(coordinator, SnapshotKVCacheCoordinator)
-    coordinator.snapshot_cache.check(quiescent=True)
+    check_cache(coordinator.snapshot_cache, quiescent=True)
     return len(coordinator.snapshot_cache.owner)
 
 
