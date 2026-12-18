@@ -447,6 +447,8 @@ class ParsableContext(ConversationContext):
     def need_builtin_tool_call(self) -> bool:
         """Return true if the last message is a builtin tool call
         that the request has enabled."""
+        if len(self.response_messages) == self.num_init_messages:
+            return False
         last_message = self.response_messages[-1]
         if last_message.type != "function_call":
             return False
