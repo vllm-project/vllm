@@ -1731,8 +1731,8 @@ class MooncakeStoreWorker:
             extra_config.get("reuse_pd_transfer_engine") is True
         )
         self.store = MooncakeDistributedStore()
-        self.store_service = MooncakeStoreService(self.store)
         self._setup_store(store_config)
+        self.store_service = MooncakeStoreService(self.store)
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment

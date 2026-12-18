@@ -5,7 +5,7 @@
 import json
 import os
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import regex as re
 
@@ -63,7 +63,7 @@ class MooncakeStoreConfig:
             raise ValueError("standalone-store mode requires global_segment_size == 0")
 
     @classmethod
-    def from_file(cls, file_path: str) -> "MooncakeStoreConfig":
+    def from_file(cls, file_path: str) -> Self:
         with open(file_path) as file:
             config = json.load(file)
         return cls(
@@ -89,7 +89,7 @@ class MooncakeStoreConfig:
         )
 
     @classmethod
-    def load_from_config(cls) -> "MooncakeStoreConfig":
+    def load_from_config(cls) -> Self:
         config_path = os.getenv("MOONCAKE_CONFIG_PATH")
         if not config_path:
             raise ValueError(

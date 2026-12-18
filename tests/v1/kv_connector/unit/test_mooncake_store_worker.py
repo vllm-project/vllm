@@ -6365,6 +6365,7 @@ def test_config_environment_override_validation(tmp_path, monkeypatch, segment, 
 def test_worker_setup_hook_preserves_transport(tmp_path, monkeypatch, reuse_engine):
     class CustomWorker(worker.MooncakeStoreWorker):
         def _setup_store(self, config):
+            self.store = MagicMock(wraps=self.store)
             super()._setup_store(replace(config, local_buffer_size=128 * 1024**2))
 
     store = MagicMock()
@@ -6398,7 +6399,8 @@ def test_worker_setup_hook_preserves_transport(tmp_path, monkeypatch, reuse_engi
         },
     )
     store_worker = CustomWorker(config, _make_kv_cache_config(num_kv_heads=4))
-    assert store_worker.store is store
+    assert store_worker.store is not store
+    assert store_worker.store_service.store is store_worker.store
     assert store.setup.call_args.args == (
         "10.9.8.7:16000" if reuse_engine else "10.0.0.7",
         "" if reuse_engine else "P2PHANDSHAKE",
