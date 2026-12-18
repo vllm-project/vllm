@@ -1378,6 +1378,9 @@ def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeyp
     s = _moriio_scheduler(monkeypatch, region)
     try:
         # A consumer session with one READ in flight, as admission leaves it.
+        entry = s._cache.alloc("h1", 1)
+        assert entry is not None
+        (target_block,) = entry.block_ids
         session = ConsumerSession(
             addr=("127.0.0.1", 1),
             zmq_conn=MagicMock(),
@@ -1386,7 +1389,7 @@ def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeyp
             compat_hash=s._compat_hash,
         )
         s._sessions[session.addr] = session
-        session.start_xfer("h1", [2], deadline=time.monotonic() + 60)
+        session.start_xfer("h1", [target_block], deadline=time.monotonic() + 60)
         session._dispatch_ack(
             XferAck(
                 mm_hash="h1",
@@ -1403,6 +1406,14 @@ def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeyp
         transport = weakref.ref(s._data)
         status = weakref.ref(xfer.transfer_handle.status)
         path = region._mmap_path
+        s._on_peer_down(session.addr)
+        assert s.has_pending_push_work()
+        assert s._cache.alloc("save", 1) is not None
+        s.request_shutdown()
+        assert s.has_pending_push_work()
+        s._cache.mark_ready("save")
+        assert not s.has_pending_push_work()
+        assert s._cache.get("h1") is entry
         del session, xfer
 
         s.shutdown()
@@ -1414,7 +1425,7 @@ def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeyp
         (kept,) = moriio_mod._UNSETTLED
         assert kept is transport()
         assert region._mmap_obj is not None and not region._mmap_obj.closed
-        assert region.blocks[2].eq(7).all()  # still readable, not unmapped
+        assert region.blocks[target_block].eq(7).all()
         # Only the file name is gone.
         assert not os.path.exists(path)
     finally:

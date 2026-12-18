@@ -1266,9 +1266,14 @@ class ECCPUScheduler:
         once shutdown is requested.
         """
         keep_alive = self._nixl_enabled and not self._shutdown_requested
+        # Teardown retains the mapping for quarantined READs that cannot settle.
+        # Keep draining ordinary saves, loads, and transfers.
+        quarantined = (
+            self._quarantined_blocks.keys() if self._shutdown_requested else None
+        )
         return (
             keep_alive
-            or self._cache.has_unready_entries()
+            or self._cache.has_unready_entries(excluding=quarantined)
             or bool(self._load_acks)
             or (
                 self._producer_session is not None
