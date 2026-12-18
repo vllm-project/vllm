@@ -144,6 +144,12 @@ continue normal encoding before reserving GPU load targets. Incomplete or
 mixed groups may defer scheduling; prefetch does not eliminate all cold-miss
 waiting. Preprocessing and E-to-PD delivery remain necessary for Store hits.
 
+Before rechecking admission, the memfd backend also consumes completed misses
+from previously queued loads that have not been dispatched to the Worker.
+This releases their pending state without waiting for another metadata build.
+The check does not wait for unfinished GETs or initiate new reads; hits retain
+the normal copy and acknowledgement lifecycle.
+
 Publication uses one asynchronous PUT worker and a retained-storage byte
 budget. Optional prefetch backpressure does not disable formal reads.
 Unknown unsafe native I/O errors propagate while retaining their mappings;
