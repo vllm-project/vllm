@@ -58,6 +58,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import (
     resolve_dcp_kv_block_size,
@@ -67,6 +68,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
     KVQuantMode,
+    group_kernel_blocks,
 )
 
 if TYPE_CHECKING:
@@ -458,8 +460,12 @@ class DecodeBenchConnectorWorker:
 
         # Layers whose uint8 KV cache stores plain fp8 values
         self._fp8_dtypes: dict[str, torch.dtype] = {}
+        self._attention_blocks: dict[str, int] = {}
         for group in kv_cache_config.kv_cache_groups:
+            capacity = kv_cache_config.pool_num_blocks(int(group.host_resident))
             for layer_name, spec in group.kv_cache_specs.items():
+                if isinstance(spec, AttentionSpec):
+                    self._attention_blocks[layer_name] = capacity
                 fp8_dtype = _get_fp8_dtype(spec, vllm_config.cache_config.cache_dtype)
                 if fp8_dtype is not None:
                     self._fp8_dtypes[layer_name] = fp8_dtype
@@ -601,13 +607,8 @@ class DecodeBenchConnectorWorker:
 
             kv_cache = self.kv_caches[layer_name]
 
-            # Attention layers store KV as a single block-indexed tensor whose
-            # first dim is num_blocks; fill the requested block rows. Hybrid /
-            # linear-attention layers (e.g. Mamba, Kimi Delta Attention) store
-            # their state as a list/tuple of tensors that are NOT block-indexed
-            # — each tensor is a single state buffer with no num_blocks
-            # dimension — so fill each tensor in its entirety with the same
-            # dummy values.
+            # A sequence may hold separate paged attention components or
+            # non-attention state. Only the latter keeps whole-buffer fills.
             if isinstance(kv_cache, torch.Tensor):
                 fill_dtype = self._fp8_dtypes.get(layer_name, kv_cache.dtype)
                 self._fill_block_tensor(
@@ -616,9 +617,21 @@ class DecodeBenchConnectorWorker:
             elif isinstance(kv_cache, (list, tuple)) and all(
                 isinstance(t, torch.Tensor) for t in kv_cache
             ):
-                for state_tensor in kv_cache:
-                    self._fill_tensor(
-                        state_tensor, fill_mean, fill_std, state_tensor.dtype
+                num_blocks = self._attention_blocks.get(layer_name)
+                for plane in kv_cache:
+                    if not plane.numel():
+                        continue
+                    if num_blocks is None:
+                        self._fill_tensor(plane, fill_mean, fill_std, plane.dtype)
+                        continue
+                    self._fill_block_tensor(
+                        group_kernel_blocks(plane, num_blocks),
+                        block_ids,
+                        fill_mean,
+                        fill_std,
+                        self._fp8_dtypes.get(layer_name, plane.dtype)
+                        if plane.dtype == torch.uint8
+                        else plane.dtype,
                     )
             else:
                 logger.warning_once(
@@ -659,17 +672,14 @@ class DecodeBenchConnectorWorker:
                 of a uint8 fp8 cache.
 
         """
-        # Convert block_ids to tensor on device
-        block_ids_tensor = torch.tensor(
-            block_ids, dtype=torch.long, device=kv_cache.device
-        )
-
-        # Filter invalid block IDs
-        valid_mask = block_ids_tensor < kv_cache.shape[0]
-        valid_block_ids = block_ids_tensor[valid_mask]
-
-        if len(valid_block_ids) == 0:
+        # Filter on the host before uploading indices to avoid a device sync
+        # for each component of a paged cache.
+        valid = [i for i in block_ids if 0 <= i < kv_cache.shape[0]]
+        if not valid:
             return
+        valid_block_ids = async_tensor_h2d(
+            valid, dtype=torch.long, device=kv_cache.device
+        )
 
         fill_values = self._make_fill_values(
             (len(valid_block_ids),) + kv_cache.shape[1:],

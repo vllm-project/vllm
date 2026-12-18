@@ -934,7 +934,9 @@ def test_decode_bench_connector_concurrent_requests():
     assert len(metadata2.reqs_to_fill) == 0
 
 
-def _fill_single_block(cache_dtype, spec_dtype, kv_quant_mode, cache, fill_std=0.0):
+def _fill_single_block(
+    cache_dtype, spec_dtype, kv_quant_mode, cache, fill_std=0.0, *, num_blocks=None
+):
     """Fill block 1 of a one-layer cache through the worker connector."""
     vllm_config = create_vllm_config(
         block_size=16,
@@ -953,7 +955,7 @@ def _fill_single_block(cache_dtype, spec_dtype, kv_quant_mode, cache, fill_std=0
         vllm_config,
         KVConnectorRole.WORKER,
         KVCacheConfig(
-            num_blocks=cache.shape[0],
+            num_blocks=cache.shape[0] if num_blocks is None else num_blocks,
             kv_cache_tensors=[],
             kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
         ),
@@ -997,6 +999,21 @@ def test_decode_bench_connector_fills_fp8_caches(
     else:
         assert torch.isfinite(filled).all()
         assert filled.std() > 0
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+@pytest.mark.parametrize("pages_per_block", [1, 4])
+def test_decode_bench_connector_paged_attention_components(container, pages_per_block):
+    """Only the selected manager block may change, including split kernel pages."""
+    # K and V share an allocation with padding and have distinct storage offsets.
+    storage = torch.full((4 * pages_per_block, 3, 16 // pages_per_block, 8), -1.0)
+    cache = container((storage[:, 0], storage[:, 2]))
+    _fill_single_block("auto", torch.float32, KVQuantMode.NONE, cache, num_blocks=4)
+
+    expected = torch.full_like(storage, -1.0)
+    expected[pages_per_block : 2 * pages_per_block, 0] = 0.015
+    expected[pages_per_block : 2 * pages_per_block, 2] = 0.015
+    torch.testing.assert_close(storage, expected)
 
 
 def test_decode_bench_connector_zero_fills_packed_uint8_caches():
