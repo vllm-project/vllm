@@ -12,9 +12,11 @@ Why: the bias adds the same offset to every cached key of that layer. The
 quantizer sets its per-token range from that offset instead of from the
 signal, so the signal rounds away. The rotated query then reads noise.
 Leaving the first layer unquantized (`--kv-cache-dtype-skip-layers 0`)
-recovers most or, with `nvfp4`, part of the accuracy and costs a few percent of
-the quantized option's throughput. With an FP8 cache on FlashAttention 3
-that setting currently crashes for some models (#65821).
+recovers most or, with `nvfp4`, part of the accuracy. On an RTX 5090 it cost
+two Qwen2.5 models 2.1 to 2.6 percent of the quantized option's throughput.
+On ROCm it can cost more (see the KV-cache quantization docs). With an FP8
+cache on FlashAttention 3 that setting currently crashes for some models
+(#65821).
 
 What this check reads: the largest absolute key-bias entry on the slowest
 rotating eighth of the rotary pairs of the first attention layer. Those dims
@@ -171,7 +173,7 @@ def _first_attention_key_bias(
     """The first attention layer's key bias and its head geometry, or None.
 
     Walks the module tree in registration order. Stops at the first module
-    that has a `head_dim` and a key bias fitting its layout, in one of two forms:
+    that has a `head_dim` and a key bias, in one of two forms:
 
     - a fused `qkv_proj`; the K slice is `bias[q_size : q_size + kv_size]`,
       with the sizes from `_qkv_split_sizes`;
@@ -183,8 +185,10 @@ def _first_attention_key_bias(
     Encoder attention (an `MMEncoderAttention` child, `is_causal = False`, or
     no rotary at all without `is_causal = True`) is passed over. The first
     other module with a key bias decides. If its rotary layout is unknown
-    (interleaved Hugging Face), the walk ends with None; so does partial
-    rotary without an int `rotary_ndims`.
+    (interleaved Hugging Face), the walk ends with None. So does partial
+    rotary without an int `rotary_ndims`. So does a key bias that is not
+    whole heads. That is a fused bias shorter than `q_size + kv_size`, or a
+    `k_proj` bias whose length is not a multiple of `head_dim`.
     """
     from vllm.model_executor.layers.attention import MMEncoderAttention
     from vllm.model_executor.layers.rotary_embedding.phi3_long_rope_scaled_rope import (
@@ -221,18 +225,19 @@ def _first_attention_key_bias(
         qkv = getattr(module, "qkv_proj", None)
         bias = getattr(qkv, "bias", None) if qkv is not None else None
         q_size, kv_size = _qkv_split_sizes(module, qkv)
+        k_bias: torch.Tensor | None = None
         if (
             isinstance(bias, torch.Tensor)
             and isinstance(q_size, int)
             and isinstance(kv_size, int)
-            and bias.numel() >= q_size + kv_size
         ):
-            k_bias = bias[q_size : q_size + kv_size]
+            if bias.numel() >= q_size + kv_size:  # else too short: not read
+                k_bias = bias[q_size : q_size + kv_size]
         else:
             k_proj = getattr(module, "k_proj", None)
             k_bias = getattr(k_proj, "bias", None) if k_proj is not None else None
-            if not isinstance(k_bias, torch.Tensor) or k_bias.numel() % head_dim:
-                continue
+            if not isinstance(k_bias, torch.Tensor):
+                continue  # no key bias, e.g. a k_norm design such as Qwen3
         if hf and is_neox is None:
             if getattr(module, "is_causal", None) is True:
                 return None  # a decoder attention whose rotary layout is unknown
@@ -241,6 +246,8 @@ def _first_attention_key_bias(
             return None  # Hugging Face interleaved (Helium)
         if hf and partial and not isinstance(rotary_dim, int):
             return None  # partial rotary of unknown width (GLM)
+        if k_bias is None or k_bias.numel() % head_dim:
+            return None  # not whole heads; a later layer is not read
         if _attention_op_cache_dtype(module) == "auto":
             return None  # its cache is not quantized, e.g. a skipped layer type
         if _attention_layer_index(module) not in (None, 0):
@@ -302,9 +309,10 @@ def check_key_bias_under_quantized_kv(
             "and Qwen2.5 families, their derivatives, StableLM-2) can answer "
             "at chance or worse under kv_cache_dtype=%s: the bias dominates "
             "the quantization of every cached key in that layer. Keeping layer 0 "
-            "unquantized recovers most or, with nvfp4, part of the accuracy (it "
-            "cost two Qwen2.5 models 2 to 3 percent of throughput with "
-            "int4_per_token_head): pass --kv-cache-dtype-skip-layers 0 (with an "
+            "unquantized recovers most or, with nvfp4, part of the accuracy (on "
+            "an RTX 5090 it cost two Qwen2.5 models 2.1 to 2.6 percent of "
+            "throughput with int4_per_token_head; on other hardware it can cost "
+            "more): pass --kv-cache-dtype-skip-layers 0 (with an "
             "FP8 cache on FlashAttention 3 this currently crashes for some "
             "models, see vllm-project/vllm#65821). Otherwise verify your "
             "workload against the unquantized cache before serving.",

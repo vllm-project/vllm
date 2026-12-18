@@ -68,7 +68,8 @@ class _SplitAttention(torch.nn.Module):
         self.k_proj = _Linear(k_bias)
 
 
-# NeoX, as in Hugging Face modeling files; read for HF attention
+# A NeoX stand-in for a modeling file's rotate_half. The HF-style modules defined
+# here read it; the rotary layout tests read the real Transformers files.
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
     x1, x2 = x.chunk(2, dim=-1)
     return torch.cat((-x2, x1), dim=-1)
@@ -262,6 +263,21 @@ def test_fused_bias_with_a_narrower_value_head_is_read():
     assert check_key_bias_under_quantized_kv(_Model(first), "fp8") == 250.0
 
 
+def test_key_bias_that_is_not_whole_heads_ends_the_walk():
+    # the first key bias decides; one the check cannot size is not replaced
+    # by a later layer's
+    first = _FusedAttention(_bias_with(250.0))
+    full = first.qkv_proj.bias
+    assert full is not None
+    short = full[: first.q_size + first.kv_size - 8].detach()  # no whole K slice
+    first.qkv_proj.bias = torch.nn.Parameter(short)
+    model = _Model(first, _FusedAttention(_bias_with(400.0)))
+    assert check_key_bias_under_quantized_kv(model, "fp8") is None
+    split = _SplitAttention(torch.ones(NUM_KV_HEADS * HEAD_DIM - 8))
+    model = _Model(split, _FusedAttention(_bias_with(400.0)))
+    assert check_key_bias_under_quantized_kv(model, "fp8") is None
+
+
 def test_partial_rotary_without_a_key_bias_does_not_end_the_walk():
     first = _FusedAttention(None)  # no key bias, partial rotary of unknown width
     del first.rotary_emb
@@ -312,12 +328,17 @@ def test_unknown_rotary_layout_ends_the_walk():
     assert check_key_bias_under_quantized_kv(model, "fp8") is None
 
 
-def test_hugging_face_rotary_emb_is_read_from_rotate_half():
+@pytest.mark.parametrize("arch, expected", [("qwen2", 250.0), ("helium", None)])
+def test_hugging_face_rotary_emb_is_read_from_rotate_half(arch, expected):
     # a Hugging Face attention that holds its own rotary_emb (not vLLM's, no
-    # is_neox_style) is read from its modeling file's rotate_half (NeoX here)
-    first = _SplitAttention(_bias_with(250.0))
+    # is_neox_style) is read from its Transformers modeling file's rotate_half
+    modeling = pytest.importorskip(f"transformers.models.{arch}.modeling_{arch}")
+    neox = modeling.rotate_half(torch.arange(4.0)).tolist() == [-2.0, -3.0, 0.0, 1.0]
+    assert neox == (expected is not None)  # Qwen2 NeoX, Helium interleaved
+    cls = type("A", (_SplitAttention,), {"__module__": modeling.__name__})
+    first = cls(_bias_with(250.0))
     del first.rotary_emb.is_neox_style
-    assert check_key_bias_under_quantized_kv(_Model(first), "fp8") == 250.0
+    assert check_key_bias_under_quantized_kv(_Model(first), "fp8") == expected
 
 
 def test_multimodal_encoder_attention_is_passed_over(default_vllm_config):
