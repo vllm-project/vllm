@@ -126,9 +126,11 @@ class Request:
                 self.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 
             if sampling_params.extra_args is not None:
-                self.kv_transfer_params = sampling_params.extra_args.get(
-                    "kv_transfer_params"
-                )
+                # Parallel samples can share SamplingParams. Each request owns
+                # one dict so all its connectors observe the same updates.
+                params = sampling_params.extra_args.get("kv_transfer_params")
+                if params is not None:
+                    self.kv_transfer_params = params.copy()
                 self.ec_transfer_params = sampling_params.extra_args.get(
                     "ec_transfer_params"
                 )
@@ -319,6 +321,24 @@ class Request:
         )
         del self.block_hashes[num_valid_hashes:]
         self._prompt_embeds_per_block_hashes.clear()
+
+    def truncate_prompt(
+        self, stop: int, hash_block_size: int, num_hash_lookahead_tokens: int
+    ) -> None:
+        """Shorten an unscheduled prompt to its first `stop` tokens.
+
+        The cut must be inside the prompt and must not split a multimodal item.
+        """
+        if self.prompt_token_ids is not None:
+            del self.prompt_token_ids[stop:]
+        if self.prompt_embeds is not None:
+            self.prompt_embeds = self.prompt_embeds[:stop]
+        if self.prompt_is_token_ids is not None:
+            self.prompt_is_token_ids = self.prompt_is_token_ids[:stop]
+        del self._all_token_ids[stop:]
+        self.num_prompt_tokens = stop
+        self.mm_features = [f for f in self.mm_features if f.mm_position.offset < stop]
+        self.truncate_block_hashes(hash_block_size, num_hash_lookahead_tokens)
 
     @property
     def use_structured_output(self) -> bool:

@@ -8,6 +8,10 @@ from unittest.mock import patch
 import pytest
 
 from tests.v1.core.utils import uniform_spec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.metrics.stats import KV_FETCH_STAGES
 from vllm.v1.outputs import (
@@ -1286,3 +1290,49 @@ def test_load_covers_every_allocated_sliding_window_block(kv_connector):
             list(reqs_to_recv[request.request_id].local_block_ids)
             == blocks.get_unhashed_block_ids_all_groups()
         )
+
+
+_SWA = SlidingWindowManager.config(sliding_window=128)
+
+
+@pytest.mark.parametrize(
+    "kv_connector,local_attention,prompt_len",
+    [
+        ("NixlConnector", _SWA, 143),
+        ("NixlPushConnector", _SWA, 143),
+        ("MooncakeConnector", _SWA, 143),
+        ("NixlConnector", _SWA.replace_params(bounded_replay=True), 143),
+        (
+            "NixlConnector",
+            ChunkedLocalAttentionManager.config(attention_chunk_size=128),
+            128,
+        ),
+    ],
+)
+def test_remote_prefill_retains_recomputed_token_window(
+    kv_connector, local_attention, prompt_len
+):
+    """SWA token 142 needs token 15. Chunk-local token 127 needs the entire chunk."""
+    config = create_vllm_config(
+        kv_connector=kv_connector, block_size=16, disable_hybrid_kv_cache_manager=False
+    )
+    cache = make_kv_cache_config(block_size=16, swa_enabled=True)
+    cache.kv_cache_groups[1].manager_config = local_attention
+    scheduler = create_scheduler(config, kv_cache_config=cache)
+    req = create_request(num_tokens=prompt_len, block_size=16, do_remote_prefill=True)
+    assert req.kv_transfer_params is not None
+    req.kv_transfer_params.update(
+        remote_bootstrap_addr="http://my-host:1234", transfer_id=req.request_id
+    )
+    scheduler.add_request(req)
+    scheduler.update_from_output(scheduler.schedule(), EMPTY_MODEL_RUNNER_OUTPUT)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        create_model_runner_output([], finished_recving={req.request_id}),
+    )
+    (resumed,) = scheduler.schedule().scheduled_new_reqs
+    assert resumed.num_computed_tokens == prompt_len - 1
+    assert (
+        resumed.block_ids[1][0]
+        != scheduler.kv_cache_manager.block_pool.null_block.block_id
+    )
