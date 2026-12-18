@@ -12,9 +12,14 @@ meta:
     - deepseek-ai/DeepSeek-V4-Flash
   # Verified with this recipe's commands on vLLM main (0.36.0rc1.dev347+gc9d9a1274):
   # B200 TP4 and H100 TP8 (chat with reasoning, tool call, streaming).
+  # B300, GB200 and H200 also serve this checkpoint (4 GPUs each), not yet
+  # through this recipe's exact command.
   hardware:
     b200: verified
     h100: verified
+    b300: supported
+    gb200: supported
+    h200: supported
   default_hardware: b200
 
 model:
@@ -83,7 +88,7 @@ hardware_overrides:
       - "--moe-backend"
       - "marlin"
 
-# 4 GPUs hold the 296 GB of weights with room for KV cache on B200, B300 and
+# 4 GPUs hold the 296 GB of weights with room for KV cache on B200, B300, GB200 and
 # H200; H100 (80 GB) needs a full node of 8.
 strategy_min_gpus:
   h100: 8
@@ -129,7 +134,7 @@ guide: |
   ## Prerequisites
 
   - vLLM nightly: the `intellect4` tokenizer mode and parsers ship in 0.37.0.
-  - 4 GPUs of 141 GB or more (B200, B300, H200) for the 296 GB of weights plus
+  - 4 GPUs of 141 GB or more (B200, B300, GB200, H200) for the 296 GB of weights plus
     KV cache; 8 GPUs on H100.
   - Blackwell runs the MXFP8 experts on native MX tensor cores. Hopper has none,
     so the experts run through Marlin with weight-only dequantization and are
