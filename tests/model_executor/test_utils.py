@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -25,6 +26,9 @@ from vllm.model_executor.utils import (
     retire_parameter,
     set_kernel_parameter,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEExperts
 
 
 @pytest.fixture
@@ -545,6 +549,23 @@ def test_refill_derived(held: bool, shape: tuple[int, int], in_place: bool) -> N
     assert not dict(layer.named_parameters())
 
 
+def _kept_across_reruns(experts_cls: "type[FusedMoEExperts]", init) -> bool:
+    """Whether two reruns, each building new experts (set up by `init`) and
+    keeping constants on one layer, leave the second holding the first's
+    tensors."""
+    layer = torch.nn.Module()
+    kept = []
+    for _ in range(2):
+        experts = object.__new__(experts_cls)
+        init(experts)
+        experts.keep_constants(layer)
+        kept.append(vars(experts))
+    first, second = kept
+    return first.keys() == second.keys() and all(
+        first[name] is second[name] for name in first
+    )
+
+
 def test_mxfp4_lora_experts_keep_mxfp4_constants() -> None:
     """The LoRA experts keep the MXFP4 SwiGLU constants (the MRO would otherwise
     resolve the base class's empty tuple) and the bias index, so a rerun's new
@@ -560,12 +581,25 @@ def test_mxfp4_lora_experts_keep_mxfp4_constants() -> None:
     assert set(TrtLlmMxfp4ExpertsBase.kept_constants) <= set(names)
     assert "_w13_bias_up_gate_index" in names
 
-    layer = torch.nn.Module()
-    kept = []
-    for _ in range(2):  # every rerun builds new experts
-        experts = object.__new__(TrtLlmMxfp4LoRAExperts)
+    def init(experts):
         for name in names:
             setattr(experts, name, torch.rand(4))
-        experts.keep_constants(layer)
-        kept.append([getattr(experts, name) for name in names])
-    assert all(first is second for first, second in zip(*kept))
+
+    assert _kept_across_reruns(TrtLlmMxfp4LoRAExperts, init)
+
+
+def test_nvfp4_experts_keep_unfolded_swiglu_constants() -> None:
+    """A rerun's new NVFP4 experts object holds only the first one's tensors,
+    including the unfolded SwiGLU clamp/beta that post-load processing reads."""
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
+        TrtLlmNvFp4ExpertsMonolithic,
+    )
+
+    def init(experts):
+        for name in ("g1_scale_c", "gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit"):
+            setattr(experts, name, torch.rand(4))
+        # aliased as in __init__
+        experts._gemm1_beta_unfolded = experts.gemm1_beta
+        experts._gemm1_clamp_limit_unfolded = experts.gemm1_clamp_limit
+
+    assert _kept_across_reruns(TrtLlmNvFp4ExpertsMonolithic, init)
