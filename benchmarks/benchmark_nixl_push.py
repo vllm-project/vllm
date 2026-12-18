@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Profile the NIXL push writer with one prefill and one decode GPU.
+r"""Profile the NIXL push writer with one GPU each for prefill and decode.
 
 CUDA_VISIBLE_DEVICES=0,1 python benchmarks/benchmark_nixl_push.py \
     --model Qwen/Qwen3-0.6B --concurrency 1 4 8 16
-
-Each batch starts both engines together and drains before the next batch.
-The first batch at each concurrency is a warmup. Times are host observations
-on the producer. Completion includes the delay until the engine polls DONE.
 """
 
 import argparse
@@ -48,8 +44,7 @@ def profile_writer(worker):
         handle = submit(**kwargs)
         end = perf_counter_ns()
         rid = kwargs["request_id"]
-        # Only the writer dequeues and submits. The counter difference is
-        # exactly the time spent submitting other WRITEs between these events.
+        # The same thread dequeues and submits, so the delta covers other WRITEs.
         ready, previous_ns = taken.pop(rid)
         times = (queued.pop(rid), ready, start, end)
         posted[handle] = times, submit_ns - previous_ns
@@ -193,13 +188,22 @@ def run(rank, args, devices, ports, barrier):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--model", required=True)
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 4, 8, 16])
     parser.add_argument("--input-len", type=int, default=128)
     parser.add_argument("--output-len", type=int, default=8)
-    parser.add_argument("--iters", type=int, default=10)
-    parser.add_argument("--no-profile", action="store_true")
+    parser.add_argument(
+        "--iters",
+        type=int,
+        default=10,
+        help="Measured batches per concurrency level after one warmup batch.",
+    )
+    parser.add_argument(
+        "--no-profile", action="store_true", help="Measure throughput without probes."
+    )
     args = parser.parse_args()
     devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
     if len(devices) != 2 or devices[0] == devices[1]:
