@@ -1477,7 +1477,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
     def make_replayssm_materializer(
         self, layers: Sequence[Self], plan: ReplaySSMPlan
-    ) -> Callable[[int], None]:
+    ) -> Callable[[int, torch.Tensor | None], None]:
         assert all(layer.A.dtype == self.A.dtype for layer in layers), (
             "ReplaySSM trackers require equal materialization geometry"
         )
@@ -1513,7 +1513,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
         if not self.use_flashinfer_replayssm:
 
-            def materialize(num_reqs: int) -> None:
+            def materialize(num_reqs: int, idx_mapping: torch.Tensor | None) -> None:
                 replayssm_materialize(
                     *tables,
                     *plan,
@@ -1542,7 +1542,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
         max_window = self.replayssm_buffer_len
         assert max_window is not None
 
-        def materialize_flashinfer(num_reqs: int) -> None:
+        def materialize_flashinfer(
+            num_reqs: int, idx_mapping: torch.Tensor | None
+        ) -> None:
             rand_seed = None
             philox_rounds = 0
             if mamba_config.enable_stochastic_rounding:

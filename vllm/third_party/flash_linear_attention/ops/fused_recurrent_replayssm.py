@@ -29,6 +29,7 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     k_cache,
     g_cache,
     ssm_state_indices,
+    ring_indices,
     write_pos,
     is_flush,
     scale,
@@ -67,7 +68,8 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     # Resolve the physical state slot; zero the output and bail for padded rows.
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
     p_o = o + (i_n * HV + i_hv) * V + o_v
-    if state_idx <= 0:
+    ring_idx = tl.load(ring_indices + i_n).to(tl.int64)
+    if (state_idx <= 0) | (ring_idx < 0):
         tl.store(
             p_o, tl.zeros([BV], dtype=tl.float32).to(p_o.dtype.element_ty), mask=mask_v
         )
@@ -92,7 +94,7 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     beta_val = tl.sigmoid(b_val)
 
     # Replay decay over the committed cache, from the cached per-step gates g.
-    p_g_main = g_cache + state_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + o_c
+    p_g_main = g_cache + ring_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + o_c
     b_g_all = tl.load(p_g_main, mask=cache_valid, other=0.0).to(tl.float32)
     b_g_prefix = tl.cumsum(b_g_all, axis=0)
     b_g_total = tl.sum(b_g_all, axis=0)
@@ -100,8 +102,8 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
     b_total_decay = tl.exp(b_g_total)
 
     # Cached delta-rule update vectors d (K-independent), scaled by the replay decay.
-    p_d_slot = d_cache + state_idx * stride_d_slot + i_hv * MAX_CACHE_LEN * V
-    p_k_slot = k_cache + state_idx * stride_k_slot + i_h * MAX_CACHE_LEN * K
+    p_d_slot = d_cache + ring_idx * stride_d_slot + i_hv * MAX_CACHE_LEN * V
+    p_k_slot = k_cache + ring_idx * stride_k_slot + i_h * MAX_CACHE_LEN * K
 
     # Current token value (for the delta-rule update).
     v_off = (2 * H * K) + i_hv * V + o_v
@@ -180,9 +182,12 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
 
     # Loaded after the K loop so the tile holds no registers inside it.
     p_d_main = p_d_slot + (o_c[None, :] * V + o_v[:, None])
-    b_d_scaled = tl.load(
-        p_d_main, mask=mask_v[:, None] & cache_valid[None, :], other=0
-    ).to(tl.float32) * b_replay_decay[None, :]  # [BV, BC]
+    b_d_scaled = (
+        tl.load(p_d_main, mask=mask_v[:, None] & cache_valid[None, :], other=0).to(
+            tl.float32
+        )
+        * b_replay_decay[None, :]
+    )  # [BV, BC]
     b_state_q = b_state_q * b_total_decay + tl.sum(
         b_d_scaled * b_cache_q[None, :], axis=1
     )
@@ -247,7 +252,7 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
         # cache (the k chunks were already written inside the loop above).
         p_cur_d = (
             d_cache
-            + state_idx * stride_d_slot
+            + ring_idx * stride_d_slot
             + ((i_hv * MAX_CACHE_LEN + b_write_pos) * V + o_v)
         )
         tl.store(
@@ -257,7 +262,7 @@ def fused_recurrent_gated_delta_rule_replayssm_kernel(
         )
         if i_v == 0:
             p_cur_g = (
-                g_cache + state_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + b_write_pos
+                g_cache + ring_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + b_write_pos
             )
             tl.store(p_cur_g, g_val, mask=b_write_pos < MAX_CACHE_LEN)
 
@@ -277,6 +282,7 @@ def fused_recurrent_gated_delta_rule_replayssm(
     ssm_state_indices: torch.Tensor,
     write_pos: torch.Tensor,
     is_flush: torch.Tensor,
+    ring_indices: torch.Tensor,
     use_qk_l2norm_in_kernel: bool = False,
     block_v: int | None = None,
     num_warps: int | None = None,
@@ -285,10 +291,9 @@ def fused_recurrent_gated_delta_rule_replayssm(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Cached GDN autoregressive decode (one new token per sequence).
 
-    Same call surface as ``fused_recurrent_gated_delta_rule_packed_decode``
-    plus the three ring caches (``d_cache``/``k_cache``/``g_cache``) and the
-    per-decode-row ``write_pos`` cursor. ``initial_state`` is both the
-    checkpoint read (h0) and the (flush-only) checkpoint write (ht), in place.
+    Each row reads its checkpoint from ``initial_state[ssm_state_indices[i]]``
+    and updates it in place on flush. ``ring_indices[i]`` selects the request's
+    d, k and g rings independently of the checkpoint page.
     """
     B, H, HV, K, V = validate_packed_decode_inputs(
         mixed_qkv, a, b, A_log, dt_bias, initial_state, out, ssm_state_indices
@@ -333,7 +338,16 @@ def fused_recurrent_gated_delta_rule_replayssm(
     if nk is None:
         nk = min(cfg_nk, max(1, triton.next_power_of_2(K) // 16))
 
-    # Cache shape sanity (per state slot): d=(HV, L, V), k=(H, L, K), g=(HV, L).
+    if (
+        ring_indices.shape != (B,)
+        or ring_indices.device != mixed_qkv.device
+        or ring_indices.dtype not in (torch.int32, torch.int64)
+        or not ring_indices.is_contiguous()
+    ):
+        raise ValueError("Expected a contiguous integer ring index per decode row.")
+    num_slots = d_cache.shape[0]
+
+    # Cache shape sanity (per ring slot): d=(HV, L, V), k=(H, L, K), g=(HV, L).
     if tuple(d_cache.shape[1:]) != (HV, max_cache_len, V):
         raise ValueError(
             f"`d_cache` per-slot shape must be {(HV, max_cache_len, V)} "
@@ -354,10 +368,10 @@ def fused_recurrent_gated_delta_rule_replayssm(
         ("k_cache", k_cache),
         ("g_cache", g_cache),
     ):
-        if cache.shape[0] != initial_state.shape[0] or not cache[0].is_contiguous():
+        if cache.shape[0] != num_slots or not cache[0].is_contiguous():
             raise ValueError(
                 f"`{name}` must hold one contiguous ring for each of the "
-                f"{initial_state.shape[0]} state slots (got shape "
+                f"{num_slots} slots (got shape "
                 f"{tuple(cache.shape)}, stride {cache.stride()})."
             )
     if g_cache.dtype != torch.float32:
@@ -388,6 +402,7 @@ def fused_recurrent_gated_delta_rule_replayssm(
         k_cache=k_cache,
         g_cache=g_cache,
         ssm_state_indices=ssm_state_indices,
+        ring_indices=ring_indices,
         write_pos=write_pos,
         is_flush=is_flush,
         scale=scale,

@@ -177,6 +177,8 @@ class GDNAttentionMetadata:
     non_spec_state_indices_tensor: torch.Tensor | None = (
         None  # shape: [batch - num_spec_decodes,]
     )
+    spec_ring_indices: torch.Tensor | None = None
+    non_spec_ring_indices: torch.Tensor | None = None
     spec_sequence_masks: torch.Tensor | None = None  # shape: [batch,]
     spec_sequence_masks_cpu: torch.Tensor | None = None  # shape: [batch,]
     spec_token_indx: torch.Tensor | None = None
@@ -301,8 +303,14 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 self.compilation_config.max_cudagraph_capture_size,
             )
 
+        self.use_replayssm: bool = (
+            vllm_config.cache_config.use_replayssm
+            and not vllm_config.cache_config.use_kda_recoverssm
+        )
+        # GDN verifies all draft tokens against a single live checkpoint.
+        self.num_state_columns = 1 if self.use_replayssm else self.num_spec + 1
         self.spec_state_indices_tensor: torch.Tensor = torch.empty(
-            (self.decode_cudagraph_max_bs, self.num_spec + 1),
+            (self.decode_cudagraph_max_bs, self.num_state_columns),
             dtype=torch.int32,
             device=device,
         )
@@ -342,10 +350,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             device=device,
         )
 
-        self.use_replayssm: bool = (
-            vllm_config.cache_config.use_replayssm
-            and not vllm_config.cache_config.use_kda_recoverssm
-        )
         self.replayssm_buffer_len: int | None = (
             vllm_config.cache_config.replayssm_buffer_len
             if self.use_replayssm
@@ -364,6 +368,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.decode_is_flush_d: torch.Tensor = torch.zeros(
                 (replayssm_max_bs,), dtype=torch.int8, device=device
             )
+            if self.use_full_cuda_graph:
+                self.decode_ring_indices = torch.empty(
+                    self.decode_cudagraph_max_bs, dtype=torch.int64, device=device
+                )
 
     @staticmethod
     def _check_chunk_metadata_override(
@@ -440,6 +448,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         num_accepted_tokens: torch.Tensor | None = None,
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
+        replay_request_indices: torch.Tensor | None = None,
     ) -> GDNAttentionMetadata:
         m = common_attn_metadata
 
@@ -460,6 +469,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             )
 
         uniform_spec_sequence_length = None
+        spec_ring_indices = non_spec_ring_indices = None
         spec_sequence_masks_cpu: torch.Tensor | None = None
         if not self.use_spec_decode or num_decode_draft_tokens_cpu is None:
             spec_sequence_masks = None
@@ -490,7 +500,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             )
             # Capture batches also have seq_len == query_len, but are not
             # prefills.
-            if m.is_prefilling is not None:
+            if replay_request_indices is not None and self.use_spec_decode:
+                # Without verify rows the runner clears every tracker. Commit
+                # even a one-token prefill tail to the checkpoint.
+                no_prior_state = query_lens_cpu > 0
+            elif m.is_prefilling is not None:
                 no_prior_state &= m.is_prefilling
             else:
                 no_prior_state = torch.zeros_like(no_prior_state)
@@ -513,6 +527,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_token_indx = None
             spec_state_indices_tensor = None
             non_spec_state_indices_tensor = block_table_tensor[:, 0]
+            non_spec_ring_indices = replay_request_indices
             spec_query_start_loc = None
             non_spec_query_start_loc = query_start_loc
             non_spec_query_start_loc_cpu = query_start_loc_cpu
@@ -570,8 +585,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 # Padded sequences trail the spec decodes, so slice them off
                 # rather than gather with the host mask (an H2D copy + a kernel).
                 spec_state_indices_tensor = block_table_tensor[
-                    :num_spec_decodes, : self.num_spec + 1
+                    :num_spec_decodes, : self.num_state_columns
                 ]
+                if replay_request_indices is not None:
+                    spec_ring_indices = replay_request_indices[:num_spec_decodes]
                 non_spec_state_indices_tensor = None
                 # Padded sequences are always at the back, so the first
                 # num_spec_decodes + 1 entries of query_start_loc already
@@ -591,11 +608,18 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 spec_token_indx = index[num_non_spec_tokens:]
 
                 spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu, : self.num_spec + 1
+                    spec_sequence_masks_cpu, : self.num_state_columns
                 ]
                 non_spec_state_indices_tensor = block_table_tensor[
                     non_spec_sequence_masks_cpu, 0
                 ]
+                if replay_request_indices is not None:
+                    # Only verify rows replay. Prefill commits by batch row.
+                    rows = async_tensor_h2d(
+                        spec_sequence_masks_cpu.nonzero().flatten(),
+                        device=query_start_loc.device,
+                    )
+                    spec_ring_indices = replay_request_indices.index_select(0, rows)
 
                 spec_query_start_loc = torch.zeros(
                     num_spec_decodes + 1,
@@ -791,6 +815,24 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         # token-padded for FULL graph replay, but the GDN state/query/accepted
         # metadata below is indexed by request.
         batch_size = m.num_reqs
+        if (
+            self.use_replayssm
+            and self.use_full_cuda_graph
+            and num_prefills == 0
+            and batch_size <= self.decode_cudagraph_max_bs
+        ):
+            # idx_mapping excludes padding and changes address on each step.
+            slots = self.decode_ring_indices[:batch_size]
+            if replay_request_indices is None:
+                slots.fill_(-1)
+            else:
+                n = replay_request_indices.numel()
+                slots[:n].copy_(replay_request_indices, non_blocking=True)
+                slots[n:].fill_(-1)
+            if spec_sequence_masks is None:
+                non_spec_ring_indices = slots
+            else:
+                spec_ring_indices = slots
 
         if self._stage_spec_decode(
             num_prefills, num_decodes, num_spec_decodes, num_spec_decode_tokens
@@ -873,6 +915,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_query_start_loc=non_spec_query_start_loc,
             spec_state_indices_tensor=spec_state_indices_tensor,
             non_spec_state_indices_tensor=non_spec_state_indices_tensor,
+            spec_ring_indices=spec_ring_indices,
+            non_spec_ring_indices=non_spec_ring_indices,
             spec_sequence_masks=spec_sequence_masks,
             spec_sequence_masks_cpu=spec_sequence_masks_cpu,
             spec_token_indx=spec_token_indx,
@@ -938,9 +982,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_indices = non_spec_indices[m.num_decodes :]
         elif m.num_prefills == 0:
             # Same as build(): padded sequences trail the spec decodes.
-            spec_indices = blk_table[: m.num_spec_decodes, : self.num_spec + 1]
+            spec_indices = blk_table[: m.num_spec_decodes, : self.num_state_columns]
         else:
-            spec_indices = blk_table[masks, : self.num_spec + 1]
+            spec_indices = blk_table[masks, : self.num_state_columns]
             non_spec_indices = prefill_indices = blk_table[~masks, 0]
 
         if self._stage_spec_decode(

@@ -717,7 +717,7 @@ class VllmConfig:
 
     @property
     def use_replayssm_trackers(self) -> bool:
-        """Mamba2 ReplaySSM whose rings follow the runner-committed trackers."""
+        """ReplaySSM whose rings follow the runner-committed trackers."""
         return (
             self.cache_config.use_replayssm
             and not self.cache_config.use_kda_recoverssm

@@ -170,6 +170,71 @@ def test_replayssm_gdn_decode_matches_baseline(vllm_runner, model_name):
     _check_replayssm_parity(vllm_runner, model_name)
 
 
+@large_gpu_mark(min_gb=40)
+@pytest.mark.parametrize("mtp", [False, True], ids=["decode", "mtp3"])
+@pytest.mark.parametrize("prefix_caching", [False, True], ids=["uncached", "prefix"])
+def test_gdn_request_slots_matches_baseline_after_preemption(
+    vllm_runner, mtp, prefix_caching
+):
+    """Compare GDN with and without ReplaySSM across forced recomputation."""
+    results = []
+    for use_replayssm in (False, True):
+        with vllm_runner(
+            GDN_MODEL,
+            enforce_eager=True,
+            block_size=None,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=prefix_caching,
+            use_replayssm=use_replayssm,
+            mamba_backend="triton",
+            gdn_prefill_backend="triton",
+            max_model_len=1024,
+            max_num_seqs=2,
+            async_scheduling=True,
+            disable_log_stats=False,
+            speculative_config={"method": "mtp", "num_speculative_tokens": 3}
+            if mtp
+            else None,
+        ) as runner:
+            llm = runner.get_llm()
+            engine = llm.llm_engine
+
+            params = SamplingParams(
+                temperature=0, max_tokens=64, ignore_eos=True, logprobs=5
+            )
+            engine.add_request("0", PROMPTS[0], params)
+            mixed = preempted = False
+            finished = {}
+            for _ in range(256):
+                for result in engine.step():
+                    output = result.outputs[0]
+                    if not mixed and len(output.token_ids) >= 8:
+                        engine.add_request("1", PROMPTS[1], params)
+                        mixed = True
+                    if not preempted and len(output.token_ids) >= 16:
+                        assert llm.reset_prefix_cache(reset_running_requests=True)
+                        preempted = True
+                    if result.finished:
+                        finished[result.request_id] = (
+                            output.token_ids,
+                            output.text,
+                            output.logprobs,
+                        )
+                if not engine.has_unfinished_requests():
+                    break
+            counts = _metric_counts(llm)
+            assert len(finished) == len(PROMPTS) and counts["vllm:num_preemptions"] >= 1
+            if mtp:
+                assert counts["vllm:spec_decode_num_accepted_tokens"] > 0
+            results.append([finished[k] for k in sorted(finished)])
+    check_logprobs_close(
+        outputs_0_lst=results[0],
+        outputs_1_lst=results[1],
+        name_0="baseline",
+        name_1="request_slots",
+    )
+
+
 _GDN_SUBJECTS = [
     "a lighthouse keeper",
     "a retired pilot",
@@ -548,10 +613,98 @@ def test_triton_replayssm_gdn_align_prefix_cache_matches_baseline(
     )
 
 
+def _overwrite_gdn_replay_slots(worker) -> None:
+    """No producer is live. A cached prefix must survive reuse of every slot."""
+    from vllm.config import get_layers_from_vllm_config
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+
+    layers = get_layers_from_vllm_config(worker.vllm_config, QwenGatedDeltaNetAttention)
+    assert layers
+    for layer in layers.values():
+        assert layer.request_replay_buffers is not None
+        d, k, g, trackers = layer.request_replay_buffers
+        trackers.fill_(7)
+        for ring in (d, k, g):
+            ring.fill_(float("nan"))
+
+
+@large_gpu_mark(min_gb=40)
+@pytest.mark.usefixtures("enable_pickle")
+@pytest.mark.parametrize("mtp", [False, True], ids=["decode", "mtp3"])
+def test_gdn_request_slots_prefix_cache_matches_baseline(vllm_runner, mtp):
+    """Resume a chunked prefill checkpoint and a decode boundary after slot reuse."""
+    outputs = []
+    prefixes = []
+    for use_replayssm in (False, True):
+        with vllm_runner(
+            GDN_MODEL,
+            async_scheduling=True,
+            compilation_config={
+                "mode": 0,
+                "cudagraph_mode": "FULL_DECODE_ONLY",
+                "cudagraph_capture_sizes": [4, 8, 16] if mtp else [1, 2, 4],
+            },
+            use_replayssm=use_replayssm,
+            mamba_backend="triton",
+            gdn_prefill_backend="triton",
+            enable_prefix_caching=True,
+            enable_chunked_prefill=True,
+            prefix_match_unit=16,
+            block_size=1024,
+            max_num_batched_tokens=1024,
+            max_model_len=4096,
+            max_num_seqs=4,
+            disable_log_stats=False,
+            speculative_config={"method": "mtp", "num_speculative_tokens": 3}
+            if mtp
+            else None,
+        ) as runner:
+            llm = runner.get_llm()
+            ids = llm.get_tokenizer()(_PC_PREFIX).input_ids
+            # The first prompt exports an interior checkpoint at 1280. The
+            # second completes its block eight tokens into decode.
+            prompts = [ids[:1285], ids[1:2041]]
+            producers = llm.generate(
+                [{"prompt_token_ids": p} for p in prompts],
+                SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True),
+                use_tqdm=False,
+            )
+            if mtp:
+                assert _metric_counts(llm)["vllm:spec_decode_num_accepted_tokens"] > 0
+            if use_replayssm:
+                runner.collective_rpc(_overwrite_gdn_replay_slots)
+            else:
+                # MTP hashes include the first token after the checkpoint.
+                prefixes = [
+                    prompts[0][:1281],
+                    prompts[1] + list(producers[1].outputs[0].token_ids[:9]),
+                ]
+            resumed = llm.generate(
+                [
+                    {"prompt_token_ids": prefix + ids[:extra]}
+                    for prefix in prefixes
+                    for extra in (0, 21)
+                ],
+                SamplingParams(temperature=0.0, max_tokens=32, logprobs=5),
+                use_tqdm=False,
+            )
+            hits = [o.num_cached_tokens for o in resumed]
+            assert hits == [1280, 1280, 2048, 2048], hits
+            outputs.append(
+                [o[:3] for o in runner._final_steps_generate_w_logprobs(resumed)]
+            )
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="baseline",
+        name_1="request_slots",
+    )
+
+
 def _leave_rings_mid_way(worker) -> None:
-    """Leave every ReplaySSM ring as a request that stopped mid-ring would:
-    the cursor half way, the rings full of its inputs. The rings overlay other
-    groups' pages, so this is safe only while no block holds data."""
+    """Simulate a request stopping mid-ring before any pages are in use."""
     from vllm.config import get_layers_from_vllm_config
     from vllm.model_executor.layers.mamba.abstract import MambaBase
 
@@ -562,7 +715,7 @@ def _leave_rings_mid_way(worker) -> None:
             layer._replayssm_ring_start.fill_(
                 vllm_config.cache_config.replayssm_buffer_len // 2
             )
-            for ring in layer.kv_cache[2:5]:
+            for ring in layer.replayssm_buffers[:3]:
                 ring.normal_()
 
 
@@ -573,7 +726,7 @@ def test_triton_replayssm_prefix_hit_inside_block_matches_baseline(
 ):
     """A prefix-cache hit on a prefix-match-unit boundary inside a Mamba block
     resumes a request whose last prompt token runs as a one-token decode, in a
-    copied state block whose ring cursor an earlier request left behind."""
+    slot whose ring cursor an earlier request left behind."""
     unit = 16
     sampling = SamplingParams(temperature=0.0, max_tokens=32, logprobs=5)
     outputs: dict[bool, list] = {}
@@ -596,7 +749,6 @@ def test_triton_replayssm_prefix_hit_inside_block_matches_baseline(
             hit = next(n for n in range(1280, 2560, 256) if n % block_size)
             ids = llm.get_tokenizer()(_PC_PREFIX).input_ids
             # Caches the Mamba state at `hit`, its last prompt hash boundary.
-            # The copy of that block keeps its ring region.
             llm.generate(
                 [{"prompt_token_ids": ids[: hit + 5]}],
                 SamplingParams(temperature=0.0, max_tokens=1),

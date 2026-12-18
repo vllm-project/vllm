@@ -140,21 +140,14 @@ class MambaStateDtypeCalculator:
         model_dtype: ModelDType | torch.dtype,
         mamba_cache_dtype: MambaDType,
         mamba_ssm_cache_dtype: MambaSSMDType = "auto",
-        use_replayssm: bool = False,
     ) -> tuple[torch.dtype, ...]:
-        """`(conv, ssm)`, plus the ReplaySSM `(d, k, g)` rings and the int32
-        ring trackers when enabled.
-
-        The state is rebuilt from the `d`/`k` rings, so they use the SSM state
-        dtype; `g` is float32.
-        """
-        base_dtypes = cls._mamba_state_dtype(
+        return cls._mamba_state_dtype(
             model_dtype, mamba_cache_dtype, mamba_ssm_cache_dtype
         )
-        if not use_replayssm:
-            return base_dtypes
-        ring_dtype = base_dtypes[1]
-        return (*base_dtypes, ring_dtype, ring_dtype, torch.float32, torch.int32)
+
+    @staticmethod
+    def gdn_replay_dtypes(ssm_dtype: torch.dtype) -> tuple[torch.dtype, ...]:
+        return ssm_dtype, ssm_dtype, torch.float32
 
     @classmethod
     def kda_state_dtype(
@@ -301,11 +294,7 @@ class MambaStateShapeCalculator:
         head_v_dim: int,
         conv_kernel_size: int,
         num_spec: int = 0,
-        replayssm_buffer_len: int | None = None,
     ):
-        """Append the ReplaySSM `(d, k, g)` rings of length
-        `replayssm_buffer_len` and the per-slot ring trackers
-        `(ring_start, num_committed)` when it is set."""
         conv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads
         conv_state_shape = cls._orient_conv_shape(
             divide(conv_dim, tp_world_size),
@@ -314,18 +303,23 @@ class MambaStateShapeCalculator:
 
         local_v_heads = divide(num_v_heads, tp_world_size)
         temporal_state_shape = (local_v_heads, head_v_dim, head_k_dim)
-        if replayssm_buffer_len is None:
-            return conv_state_shape, temporal_state_shape
+        return conv_state_shape, temporal_state_shape
+
+    @staticmethod
+    def gdn_replay_shapes(
+        local_k_heads: int,
+        temporal_state_shape: tuple[int, ...],
+        replayssm_buffer_len: int,
+        num_spec: int,
+    ) -> tuple[tuple[int, ...], ...]:
+        local_v_heads, head_v_dim, head_k_dim = temporal_state_shape
         if num_spec > 0:
             # The tracker contract keeps the live and current verify windows.
             replayssm_buffer_len += 1 + num_spec
         return (
-            conv_state_shape,
-            temporal_state_shape,
             (local_v_heads, replayssm_buffer_len, head_v_dim),
-            (divide(num_k_heads, tp_world_size), replayssm_buffer_len, head_k_dim),
+            (local_k_heads, replayssm_buffer_len, head_k_dim),
             (local_v_heads, replayssm_buffer_len),
-            (2,),
         )
 
     @classmethod

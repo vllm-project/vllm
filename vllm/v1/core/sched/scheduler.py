@@ -2177,6 +2177,12 @@ class Scheduler(SchedulerInterface):
             self.dropped_streaming_updates.append(session)
             return False
 
+        # Re-admission resets GDN replay history. Resume from a cached
+        # checkpoint via prefix lookup and recompute the remaining tokens.
+        if self.cache_config.use_replayssm and self.kv_cache_config.has_gdn_layers:
+            self._free_request_blocks(session)
+            session.num_computed_tokens = 0
+
         # Keep all output tokens but the final sampled one.
         keep_end = session.num_tokens - 1
         assert keep_end >= session.num_computed_tokens

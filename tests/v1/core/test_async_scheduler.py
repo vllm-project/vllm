@@ -810,11 +810,25 @@ def test_kv_pressure_preempt_mid_handoff(kv_role: str, defer_free: bool):
         assert handoff.num_output_tokens == 1
 
 
-def test_resumable_request_handoff():
+@pytest.mark.parametrize("gdn_replay", [False, True])
+def test_resumable_request_handoff(gdn_replay):
     """New streaming input resumes with the correct context and stale results
     are ignored.
     """
-    scheduler = create_scheduler(async_scheduling=True)
+    from dataclasses import replace
+
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
+    from .utils import mamba_layer, new_mamba_spec
+
+    spec = replace(new_mamba_spec(), mamba_type=MambaAttentionBackendEnum.GDN_ATTN)
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        mamba_layer_config=mamba_layer(spec, num_speculative_blocks=0)
+        if gdn_replay
+        else None,
+    )
+    scheduler.cache_config.use_replayssm = gdn_replay
     engine = PipelinedEngine(scheduler, queue_size=3)
     engine._next_token = EOS_TOKEN_ID
 
@@ -840,7 +854,9 @@ def test_resumable_request_handoff():
     scheduler.add_request(continuation)
     assert engine._schedule()
     new_step, _ = engine.queue[0]
-    assert new_step.scheduled_new_reqs[0].num_computed_tokens == old_prompt_len
+    # A request slot can contain uncommitted GDN history at a streaming handoff.
+    expected = 0 if gdn_replay else old_prompt_len
+    assert new_step.scheduled_new_reqs[0].num_computed_tokens == expected
 
     all_token_ids_before_stale = list(request.all_token_ids)
     for _ in range(2):
