@@ -39,6 +39,7 @@ from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
+from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -739,6 +740,7 @@ class ReplicatedSharedExpert:
             from vllm._aiter_ops import rocm_aiter_ops
             from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
                 mxfp8_e4m3_quantize,
+                mxfp8_e4m3_quantize_relu2,
             )
 
             xq, xs = mxfp8_e4m3_quantize(x.contiguous())
@@ -749,8 +751,11 @@ class ReplicatedSharedExpert:
                 self.up_mxfp8[1],
                 torch.bfloat16,
             )
-            act = act_fn(up)
-            aq, as_ = mxfp8_e4m3_quantize(act.contiguous())
+            if isinstance(act_fn, ReLUSquaredActivation):
+                # ReLU² in the down projection's MXFP8 quant: the same codes
+                aq, as_ = mxfp8_e4m3_quantize_relu2(up)
+            else:
+                aq, as_ = mxfp8_e4m3_quantize(act_fn(up).contiguous())
             return rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
                 aq,
                 self.down_mxfp8[0],
