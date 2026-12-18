@@ -4,7 +4,7 @@
 import itertools
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import TYPE_CHECKING, Literal, overload
 
 from vllm.config.cache import PrefixCachingMode
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
@@ -35,6 +35,9 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
+
+if TYPE_CHECKING:
+    from vllm.v1.core.snapshot_prefix_cache import SnapshotCache, SnapshotNode
 
 logger = init_logger(__name__)
 
@@ -147,6 +150,19 @@ class KVCacheBlocks:
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
 
 
+@dataclass
+class SnapshotHit(KVCacheBlocks):
+    """A local hit is a borrowed snapshot until allocation accepts it.
+
+    Slicing or combining block tables produces plain KVCacheBlocks. The
+    resulting prefix no longer identifies the snapshot we matched.
+    """
+
+    snapshot: "SnapshotNode | None"
+    num_tokens: int
+    extra: int = 0
+
+
 class KVCacheManager:
     def __init__(
         self,
@@ -193,6 +209,9 @@ class KVCacheManager:
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
             prefix_caching_mode=prefix_caching_mode,
+        )
+        self.snapshot_cache: SnapshotCache | None = getattr(
+            self.coordinator, "snapshot_cache", None
         )
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
@@ -428,11 +447,20 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        computed_blocks, num_new_computed_tokens, num_uncached = (
-            self.coordinator.find_longest_cache_hit(
+        cache = self.snapshot_cache
+        if cache is not None:
+            hit = cache.match(
                 request.block_hashes, max_cache_hit_length, request.num_tokens
             )
-        )
+            num_new_computed_tokens, num_uncached = hit.num_tokens, hit.extra
+            blocks = hit if num_new_computed_tokens else self.empty_kv_cache_blocks
+        else:
+            computed_blocks, num_new_computed_tokens, num_uncached = (
+                self.coordinator.find_longest_cache_hit(
+                    request.block_hashes, max_cache_hit_length, request.num_tokens
+                )
+            )
+            blocks = self.create_kv_cache_blocks(computed_blocks)
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
@@ -442,7 +470,7 @@ class KVCacheManager:
             and self.enable_kv_cache_events
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
         ):
-            self.coordinator.emit_cached_block_events(request, computed_blocks)
+            self.coordinator.emit_cached_block_events(request, blocks.blocks)
 
         # The junction to pin is where the lagging sparse-retention group stops
         # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.
@@ -452,7 +480,6 @@ class KVCacheManager:
             num_new_computed_tokens + num_uncached if num_uncached else 0
         )
 
-        blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
 
     def get_computed_blocks_for_connector(
@@ -748,6 +775,19 @@ class KVCacheManager:
         ):
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
+            cache = self.snapshot_cache
+            if cache is not None and num_new_computed_tokens:
+                hit = new_computed_blocks
+                if (
+                    not isinstance(hit, SnapshotHit)
+                    or hit.num_tokens != num_local_computed_tokens
+                ):
+                    # A connector shortened the hit. Preserve the borrowed
+                    # length for rollback without pinning the original prefix.
+                    hit = SnapshotHit(
+                        new_computed_block_list, None, num_local_computed_tokens
+                    )
+                cache.acquire(request.request_id, hit)
             self.coordinator.allocate_new_computed_blocks(
                 request_id=request.request_id,
                 new_computed_blocks=new_computed_block_list,

@@ -35,6 +35,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool, Released
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
+from vllm.v1.core.kv_cache_manager import SnapshotHit
 from vllm.v1.core.kv_cache_utils import (
     FreeKVCacheBlockQueue,
     KVCacheBlock,
@@ -54,8 +55,10 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SparseSlidingWindowManager,
 )
 from vllm.v1.core.snapshot_prefix_cache import (
+    Snapshot,
     SnapshotCache,
     SnapshotKVCacheCoordinator,
+    SnapshotLayout,
     SnapshotNode,
 )
 from vllm.v1.kv_cache_interface import (
@@ -973,14 +976,25 @@ def test_exact_snapshot_hit_uses_held_blocks(layout: str, unit: int, monkeypatch
         pytest.fail("A snapshot hit looked up a physical copy by hash")
 
     monkeypatch.setattr(
-        cache.pool.cached_block_hash_to_block, "get_one_block", unexpected_lookup
+        scheduler.kv_cache_manager.block_pool.cached_block_hash_to_block,
+        "get_one_block",
+        unexpected_lookup,
     )
-    blocks, hit, extra = cache.match(request.block_hashes, end)
-    assert (hit, extra) == (end, 0)
+    hit, length, _ = scheduler.kv_cache_manager.get_computed_blocks(request)
+    assert isinstance(hit, SnapshotHit)
+    assert hit.snapshot is node and not node.pins
+    assert (hit.num_tokens, hit.extra) == (length, 0) == (end, 0)
+    blocks = hit.blocks
     assert blocks[0][-1] is node.blocks[0][-1]
     assert [b.block_id for b in blocks[1] if not b.is_null] == [
         b.block_id for b in node.state
     ]
+    cache.acquire(request.request_id, hit)
+    assert cache.reqs[request.request_id].tip is node and node.pins == 1
+    scheduler.kv_cache_manager.block_pool.release_cache_held(
+        cache.finish_request(request)
+    )
+    check_cache(cache, quiescent=True)
 
 
 def _sessions(
@@ -1107,7 +1121,7 @@ def test_tail_block_shared_with_a_deeper_snapshot():
     assert n64.blocks[3] == [block]
     assert block.cache_ref_cnt == 2
     assert block.block_hash_num_tokens == 64
-    assert make_block_hash_with_group_id(n32.key, 3) in cache._keys(block)
+    assert make_block_hash_with_group_id(n32.key, 3) in cache.pool.block_keys(block)
     assert _eviction_order(scheduler, {n32: "32", n64: "64"}) == ["32", "64"]
     assert not _hashed(scheduler)
 
@@ -1202,14 +1216,28 @@ def test_session_window_takes_another_request_s_copy(mode: str):
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
-def test_drafter_reads_only_before_the_request_end(mode: str):
+def test_drafter_reads_only_before_the_request_end(mode: str, monkeypatch):
     """DFlash/DSpark drafter (window 40): a 100-token request caches drafter
     KV only near its end. A 100-token request sharing its first 80 tokens
     reads drafter blocks only from 61 on, which are cached, and hits 80."""
     scheduler = _scheduler(LAYOUTS["dflash"](), num_blocks=400, mode=mode)
     prompt = list(range(100))
     _run(scheduler, _request(prompt, max_tokens=4))
+    if mode == "snapshot":
+        pool = scheduler.kv_cache_manager.block_pool
+        lookup = pool.get_cached_block
+        reads = []
+
+        def read(key, gids):
+            if gids == [1]:
+                reads.append(key)
+            return lookup(key, gids)
+
+        monkeypatch.setattr(pool, "get_cached_block", read)
     assert _hit(scheduler, prompt[:80] + [5] * 20) == 80
+    if mode == "snapshot":
+        # The two cached draft blocks are fetched once each, including validation.
+        assert len(reads) == len(set(reads)) == 2
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
@@ -1969,7 +1997,9 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
     _drain(scheduler)
     assert scheduler.reset_prefix_cache()
     assert not cache.nodes and not cache.lru
-    assert not any(b.cache_ref_cnt for b in cache.pool.blocks)
+    assert not any(
+        b.cache_ref_cnt for b in scheduler.kv_cache_manager.block_pool.blocks
+    )
     assert not _hashed(scheduler)
     _run(scheduler, _request(prompt))
     assert _hit(scheduler, prompt) == 48
@@ -2436,7 +2466,6 @@ def _pressure_trace(layout: str, dcp: int, pmu: int | None) -> Iterator[Schedule
     )
     rng = random.Random(dcp)
     hbs = _hash_block_size(scheduler)
-    cache = _cache(scheduler)
     pending = _trace_prompts(rng, 40)
     while pending or scheduler.requests:
         while pending and rng.random() < 0.5:
@@ -2448,7 +2477,11 @@ def _pressure_trace(layout: str, dcp: int, pmu: int | None) -> Iterator[Schedule
         if scheduler.running and rng.random() < 0.08:
             abort = rng.choice(scheduler.running)
         _step(scheduler, abort=abort)
-        held = [b.block_id for b in cache.pool.blocks if b.cache_ref_cnt]
+        held = [
+            b.block_id
+            for b in scheduler.kv_cache_manager.block_pool.blocks
+            if b.cache_ref_cnt
+        ]
         if held and rng.random() < 0.1:
             block_id = rng.choice(held)
             scheduler.kv_cache_manager.evict_blocks({block_id})
@@ -2552,7 +2585,7 @@ def test_rejected_commit_adds_no_key():
     (tail, state) = pool.get_new_blocks(2)
     num_keys = len(pool.cached_block_hash_to_block)
 
-    released = cache.commit(request, ([held, tail], []), 16, {(1, 24): [state]})
+    released = cache.commit(Snapshot(request, 24, ([held, tail], []), [state]))
     pool.release_cache_held(released)
     assert not cache.reqs[request.request_id].committing
     assert tail.block_hash is None
@@ -2586,6 +2619,12 @@ class _TwoClassPool:
 
     def _class(self, block: KVCacheBlock) -> int:
         return int(block.block_id >= self.num_kv)
+
+    def block_keys(self, block):
+        return [block.block_hash] if block.block_hash else []
+
+    def cached_copies(self, key):
+        return self.cached_block_hash_to_block.get_blocks(key)
 
     def get_cached_block(self, block_hash, kv_cache_group_ids):
         blocks = [
@@ -2644,7 +2683,7 @@ def test_cache_runs_on_a_two_class_pool():
     short of."""
     pool = _TwoClassPool(num_kv=2, num_states=2, hash_block_size=BS)
     group = PrefixLookupGroup(_mamba_group().manager_config, BS, [1])
-    cache = SnapshotCache(
+    layout = SnapshotLayout(
         pool,
         (BS, BS),
         [0],
@@ -2654,6 +2693,7 @@ def test_cache_runs_on_a_two_class_pool():
         pending_group_ids=[1],
         tail_groups={},
     )
+    cache = SnapshotCache(layout)
     pool.cache = cache
     request = _request(list(range(48)))
     keys = [
@@ -2662,12 +2702,12 @@ def test_cache_runs_on_a_two_class_pool():
     ]
     kv = [pool.allocate(0, keys[0][i], (i + 1) * BS) for i in range(2)]
     states = {
-        (1, (i + 1) * BS): [pool.allocate(1, keys[1][i], (i + 1) * BS)]
-        for i in range(2)
+        (1, (i + 1) * BS): pool.allocate(1, keys[1][i], (i + 1) * BS) for i in range(2)
     }
-    pool.release(cache.commit(request, (kv, []), 2 * BS, states))
+    for (_, pos), block in states.items():
+        pool.release(cache.commit(Snapshot(request, pos, (kv, []), [block])))
     pool.release(cache.finish_request(request))
-    pool.free([*kv, *(s for (s,) in states.values())])
+    pool.free([*kv, *states.values()])
     check_cache(cache, quiescent=True)
     first, second = sorted(cache.nodes.values(), key=lambda n: n.position)
 

@@ -3,7 +3,7 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
@@ -2243,6 +2243,7 @@ class MambaManager(SingleTypeKVCacheManager):
         self.keep_decode_resume_state = (
             self.enable_caching and self.retention_interval == 0
         )
+        self.on_checkpoint: Callable[[str, int, int, KVCacheBlock], None] | None = None
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
@@ -2813,20 +2814,6 @@ class MambaManager(SingleTypeKVCacheManager):
             self._pending_prefill_checkpoints[request.request_id] = (offset, block)
         return (offset, block)
 
-    def get_state_block_candidates(self, request_id: str) -> Sequence[KVCacheBlock]:
-        """Blocks that may gain a state hash in this step, including partial tails.
-
-        Call before cache_blocks() advances the first uncached slot. It hashes
-        these blocks in place. Reading a detached checkpoint here does not
-        consume it or transfer its ownership.
-        """
-        first = self.num_cached_block.get(request_id, 0)
-        blocks = self.req_to_blocks.get(request_id, ())
-        checkpoint = self._pending_prefill_checkpoints.get(request_id)
-        if checkpoint is not None:
-            return [checkpoint[1], *blocks[first:]]
-        return blocks[first:] if first < len(blocks) else ()
-
     def take_pending_prefill_checkpoints(
         self,
     ) -> dict[str, tuple[int, KVCacheBlock]]:
@@ -2921,6 +2908,10 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def _record_cached_boundary(self, request_id: str, block: KVCacheBlock) -> None:
         assert block.block_hash is not None and block.block_hash_num_tokens is not None
+        if self.on_checkpoint is not None:
+            self.on_checkpoint(
+                request_id, self.kv_cache_group_id, block.block_hash_num_tokens, block
+            )
         self._record_tip(request_id, block)
         self._pending_boundary_state_offloads.append(
             (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
@@ -3002,6 +2993,19 @@ class MambaManager(SingleTypeKVCacheManager):
                     materialized=True,
                 )
                 self._record_tip(request.request_id, blocks[idx])
+        if self.on_checkpoint is not None:
+            # An earlier eviction may have dropped the cache's last hold on
+            # the completed boundary while the request still owned it.
+            end = round_down(
+                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+                self.scheduler_block_size,
+            )
+            table = self.req_to_blocks.get(request.request_id, ())
+            i = end // self.block_size - 1
+            if 0 <= i < len(table) and table[i].block_hash_num_tokens == end:
+                self.on_checkpoint(
+                    request.request_id, self.kv_cache_group_id, end, table[i]
+                )
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 
@@ -3116,6 +3120,13 @@ class MambaManager(SingleTypeKVCacheManager):
             block_size=self.block_size,
         )
         if partial_hash is not None:
+            if (
+                self.on_checkpoint is not None
+                and block_idx >= self.num_cached_block.get(request.request_id, 0)
+            ):
+                self.on_checkpoint(
+                    request.request_id, self.kv_cache_group_id, num_tokens, source_block
+                )
             self._record_tip(request.request_id, source_block)
         if partial_hash is not None and num_tokens % self.block_size:
             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)

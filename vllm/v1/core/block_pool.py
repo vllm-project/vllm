@@ -243,6 +243,16 @@ class BlockPool:
         goes idle. When the queue runs short, `get_new_blocks` has it evict."""
         self.eviction_source = source
 
+    def block_keys(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
+        """Every prefix-cache key of `block`."""
+        if block.block_hash is None:
+            return []
+        extra = self.cached_block_hashes_by_block.get(block.block_id, ())
+        return [block.block_hash, *extra]
+
+    def cached_copies(self, key: BlockHashWithGroupId) -> Sequence[KVCacheBlock]:
+        return self.cached_block_hash_to_block.get_blocks(key)
+
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock] | None:
