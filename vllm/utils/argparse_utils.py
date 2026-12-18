@@ -17,6 +17,7 @@ from argparse import (
     _ArgumentGroup,
 )
 from collections import defaultdict
+from fractions import Fraction
 from typing import Any, NoReturn
 
 import regex as re
@@ -57,7 +58,7 @@ def human_readable_int(value: str) -> int:
         number, suffix = match.groups()
         if suffix in decimal_multiplier:
             mult = decimal_multiplier[suffix]
-            return int(float(number) * mult)
+            return int(Fraction(number) * mult)
         elif suffix in binary_multiplier:
             mult = binary_multiplier[suffix]
             # Do not allow decimals with binary multipliers

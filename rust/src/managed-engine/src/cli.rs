@@ -485,9 +485,36 @@ pub fn parse_human_readable_int(value: &str) -> Option<i64> {
     match suffixed {
         Some((number, multiplier, true)) => number.parse::<i64>().ok()?.checked_mul(multiplier),
         Some((number, multiplier, false)) => {
-            Some((number.parse::<f64>().ok()? * multiplier as f64) as i64)
+            let (whole, frac) = number.split_once('.').unwrap_or((number, ""));
+            let scale = multiplier.ilog10() as usize;
+            let frac: String = frac.chars().chain(std::iter::repeat('0')).take(scale).collect();
+            whole
+                .parse::<i64>()
+                .ok()?
+                .checked_mul(multiplier)?
+                .checked_add(frac.parse::<i64>().ok()?)
         }
         None => value.parse().ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_human_readable_int;
+
+    #[test]
+    fn parses_human_readable_int_without_floating_point_precision_loss() {
+        assert_eq!(parse_human_readable_int("1k"), Some(1_000));
+        assert_eq!(parse_human_readable_int("1K"), Some(1_024));
+        assert_eq!(parse_human_readable_int("25.6k"), Some(25_600));
+        assert_eq!(
+            parse_human_readable_int("9007199254740.993k"),
+            Some(9_007_199_254_740_993)
+        );
+
+        assert_eq!(parse_human_readable_int(".5k"), None);
+        assert_eq!(parse_human_readable_int("1.k"), None);
+        assert_eq!(parse_human_readable_int("1.2k trailing"), None);
     }
 }
 
