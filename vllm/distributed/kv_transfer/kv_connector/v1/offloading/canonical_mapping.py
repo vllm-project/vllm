@@ -471,19 +471,13 @@ def derive_canonical_mappings(
     Empty when the workers are not exactly the PP x PCP x TP grid; layers
     absent from the result have no canonical representation.
     """
-    parallel_config = vllm_config.parallel_config
-    group_size = (
-        parallel_config.tensor_parallel_size
-        * parallel_config.prefill_context_parallel_size
-    )
-    if (
-        parallel_config.world_size
-        != parallel_config.pipeline_parallel_size * group_size
-    ):
+    pc = vllm_config.parallel_config
+    group_size = pc.tensor_parallel_size * pc.prefill_context_parallel_size
+    if pc.world_size != pc.pipeline_parallel_size * group_size:
         return {}
     contexts = [_rank_context(vllm_config, rank) for rank in range(group_size)]
     # Workers are ordered by PP rank, then by PCP and TP rank.
-    my_rank = parallel_config.rank % group_size
+    my_rank = pc.rank % group_size
     num_blocks = kv_cache_config.num_blocks
 
     mappings: dict[str, CanonicalPageMapping] = {}

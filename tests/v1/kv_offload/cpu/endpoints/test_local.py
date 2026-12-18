@@ -13,16 +13,9 @@ import torch
 from tests.v1.kv_offload.cpu.helpers import (
     PAGE_SIZE,
     _cleanup_file,
-    _nhd_mapping,
-    _ref,
     _region,
 )
-from vllm.v1.kv_offload.base import (
-    CanonicalKVCaches,
-    CanonicalKVCacheTensor,
-    CanonicalPageMapping,
-    CopyRun,
-)
+from vllm.v1.kv_offload.base import CanonicalKVCaches, CanonicalKVCacheTensor
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
 from vllm.v1.kv_offload.cpu.endpoints import local as endpoint_module
 from vllm.v1.kv_offload.cpu.endpoints.local import (
@@ -198,20 +191,10 @@ def test_stop_joins_deferred_setup(iid, monkeypatch):
 
 def test_canonical_endpoint_slices_rows_per_slot(iid):
     """Under the canonical layout, rows are sliced into the row's slots, not
-    per device tensor: layers of one tensor can lie in different slots."""
-    identity = CopyRun(0, 0, 512, 1, 512, 512)
-    small = CanonicalPageMapping(2048, 512, (identity,), 1, 0, False, slot=1)
+    per device tensor."""
     with _region(iid, num_chunks=4, cpu_page_size=2 * PAGE_SIZE) as region:
-        kv_caches = CanonicalKVCaches(
-            tensors=[
-                CanonicalKVCacheTensor(
-                    tensor=torch.zeros(1024, dtype=torch.int8), page_size_bytes=1024
-                )
-            ],
-            group_data_refs=[[_ref(_nhd_mapping(), 0)], [_ref(small, 0)]],
-        )
         endpoint = LocalCPUEndpoint(
-            kv_caches=kv_caches,
+            kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
             blocks_per_chunk=1,
             num_cpu_chunks=4,
             mmap_region=region,

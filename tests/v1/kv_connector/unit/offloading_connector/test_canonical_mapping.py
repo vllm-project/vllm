@@ -9,6 +9,11 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.utils import (
+    as_pipeline_stage,
+    as_single_stage,
+    make_stage_configs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
     _opaque_fallback_mapping,
@@ -365,7 +370,7 @@ def _sliding_window_mappings(
         for group in groups
         for name, spec in group.kv_cache_specs.items()
     }
-    mappings = _derive(config, groups, caches)
+    mappings = derive_canonical_mappings(config, _kv_cache_config(groups), caches)
     assert mappings.keys() == caches.keys()
     assert all(mapping.parallelism_agnostic for mapping in mappings.values())
     return mappings
@@ -574,15 +579,11 @@ def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
     return config
 
 
-def _derive(vllm_config, groups, kv_caches, global_groups=None):
-    """Mappings of a worker holding `groups`, a stage of `global_groups`."""
-    kv_cache_config = KVCacheConfig(
-        num_blocks=NUM_BLOCKS,
-        kv_cache_tensors=[],
-        kv_cache_groups=groups,
-        global_kv_cache_groups=tuple(global_groups or groups),
+def _kv_cache_config(groups) -> KVCacheConfig:
+    config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=groups
     )
-    return derive_canonical_mappings(vllm_config, kv_cache_config, kv_caches)
+    return as_single_stage(config)
 
 
 def test_derive_mixed_model_with_dcp():
@@ -591,16 +592,20 @@ def test_derive_mixed_model_with_dcp():
     quant_spec = _full_spec(
         num_kv_heads=1, kv_quant_mode=KVQuantMode.FP8_PER_TOKEN_HEAD
     )
-    groups = [
-        make_kv_cache_group(["attn"], attn_spec),
-        make_kv_cache_group(["mla"], mla_spec),
-        make_kv_cache_group(["quant"], quant_spec),
-    ]
+    kv_cache_config = _kv_cache_config(
+        [
+            make_kv_cache_group(["attn"], attn_spec),
+            make_kv_cache_group(["mla"], mla_spec),
+            make_kv_cache_group(["quant"], quant_spec),
+        ]
+    )
     kv_caches = {
         "attn": _split_nhd_cache(attn_spec),
         "quant": _split_nhd_cache(quant_spec),
     }
-    mappings = _derive(_vllm_config(tp=4, dcp=2, total_kv_heads=2), groups, kv_caches)
+    mappings = derive_canonical_mappings(
+        _vllm_config(tp=4, dcp=2, total_kv_heads=2), kv_cache_config, kv_caches
+    )
     assert set(mappings) == {"attn", "mla", "quant"}
     assert not mappings["attn"].parallelism_agnostic
     assert mappings["attn"].runs
@@ -614,11 +619,12 @@ def test_derive_mixed_model_with_dcp():
 
 def test_derive_refuses_foreign_worker_groups():
     attn_spec = _full_spec()
-    groups = [make_kv_cache_group(["attn"], attn_spec)]
+    kv_cache_config = _kv_cache_config([make_kv_cache_group(["attn"], attn_spec)])
+    kv_caches = {"attn": _split_nhd_cache(attn_spec)}
     config = _vllm_config(tp=2, pp=2, total_kv_heads=4)
     # An external launcher's workers include its data-parallel replicas.
     config.parallel_config.world_size *= 2
-    assert _derive(config, groups, {"attn": _split_nhd_cache(attn_spec)}) == {}
+    assert derive_canonical_mappings(config, kv_cache_config, kv_caches) == {}
 
 
 @pytest.mark.parametrize(
@@ -642,19 +648,15 @@ def test_unrecognized_layout_needs_its_slot_size(tp, dcp, total_heads, kept):
         spec.head_size,
         dtype=torch.int8,
     )
-    mappings = _derive(config, groups, {"attn": cache})
+    mappings = derive_canonical_mappings(
+        config, _kv_cache_config(groups), {"attn": cache}
+    )
     assert ("attn" in mappings) is kept
     if kept:
         assert not mappings["attn"].parallelism_agnostic
         assert (mappings["attn"].canonical_page_size_bytes,) == canonical_row(
             config, groups
         )
-
-
-def _layer_page(form, layer: int, tokens, heads, head_size) -> bytes:
-    """`_reference_page`, distinct for each layer."""
-    page = _reference_page(form, tokens, heads, head_size)
-    return bytes((value + 17 * layer) % 256 for value in page)
 
 
 @pytest.mark.parametrize("total_heads", [1, 2], ids=["replicated", "sharded"])
@@ -666,8 +668,8 @@ def test_pipeline_stages_fill_one_canonical_row(form, total_heads):
     pages share the first group's slots."""
     group_layers = (("a0", "a1", "a2"), ("b0", "b1"))
     head_sizes = (64, 32)
-    stage_layers = ({"a0", "b0", "a1"}, {"a2", "b1"})
     layers = sum(group_layers, ())
+    stage_layers = {1: [set(layers)], 2: [{"a0", "b0", "a1"}, {"a2", "b1"}]}
 
     def model_groups(tp: int):
         heads = max(1, total_heads // tp)
@@ -677,8 +679,10 @@ def test_pipeline_stages_fill_one_canonical_row(form, total_heads):
         ]
 
     def page(name: str, heads) -> bytes:
+        """`_reference_page`, distinct for each layer."""
         size = head_sizes[0 if name in group_layers[0] else 1]
-        return _layer_page(form, layers.index(name), range(4), heads, size)
+        reference = _reference_page(form, range(4), heads, size)
+        return bytes((value + 17 * layers.index(name)) % 256 for value in reference)
 
     single_rank = _vllm_config(total_kv_heads=total_heads)
     largest_page = len(page("a0", range(total_heads)))
@@ -686,19 +690,24 @@ def test_pipeline_stages_fill_one_canonical_row(form, total_heads):
 
     for pp, tp in ((1, 1), (1, 2), (2, 1), (2, 2)):
         global_groups = model_groups(tp)
+        model = KVCacheConfig(
+            num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=global_groups
+        )
+        stages = make_stage_configs(
+            as_pipeline_stage(model, global_groups, stage_layers[pp])
+        )
         local_heads = max(1, total_heads // tp)
         stored: dict[str, list] = {name: [] for name in layers}
         for rank in range(pp * tp):
             config = _vllm_config(tp=tp, pp=pp, total_kv_heads=total_heads)
             config.parallel_config.rank = rank
-            stage = stage_layers[rank // tp] if pp > 1 else layers
-            groups = [group.for_layers(stage) for group in global_groups]
+            kv_cache_config = stages[rank // tp]
             caches = {
                 name: CACHE_BUILDERS[form](spec)
-                for group in groups
+                for group in kv_cache_config.kv_cache_groups
                 for name, spec in group.kv_cache_specs.items()
             }
-            mappings = _derive(config, groups, caches, global_groups)
+            mappings = derive_canonical_mappings(config, kv_cache_config, caches)
             assert mappings.keys() == caches.keys()
             shard = rank % tp // max(1, tp // total_heads)
             heads = range(shard * local_heads, (shard + 1) * local_heads)
