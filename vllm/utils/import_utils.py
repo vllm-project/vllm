@@ -454,7 +454,7 @@ def has_deep_symm() -> bool:
 
 def has_deep_symm_moe_tp() -> bool:
     """Whether `deep_symm.moe_tp` is available for XPU sequence-parallel MoE."""
-    return _has_module("deep_symm.moe_tp")
+    return has_deep_symm() and _has_module("deep_symm.moe_tp")
 
 
 @cache
