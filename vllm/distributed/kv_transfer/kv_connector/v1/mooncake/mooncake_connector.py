@@ -32,6 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     TransferTopology,
     get_current_attn_backends,
     sliding_window_transfer_blocks,
+    would_split_unchunked_mm_input,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -1732,6 +1733,10 @@ class MooncakeConnectorScheduler:
         # GDN is represented as a MambaSpec in vLLM. This Mooncake MambaSpec
         # path is currently tested with GDN; Mamba2 is not validated yet.
         self._has_mamba = kv_cache_config.has_mamba_layers
+        self._has_sliding_window = any(
+            issubclass(g.manager_cls, SlidingWindowManager)
+            for g in kv_cache_config.kv_cache_groups
+        )
         self._bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
         )
@@ -1795,7 +1800,9 @@ class MooncakeConnectorScheduler:
         """Trailing prompt tokens the prefiller must not compute; the decoder
         recomputes them locally."""
         return max(
-            1 if self._has_mamba or self._bounded_replay else 0,
+            1
+            if self._has_mamba or self._has_sliding_window or self._bounded_replay
+            else 0,
             self.vllm_config.num_reprefillable_tokens,
         )
 
@@ -1841,7 +1848,9 @@ class MooncakeConnectorScheduler:
         remote_num_tokens = params.get("remote_num_tokens")
         if not remote_num_tokens or remote_num_tokens == expected:
             return expected
-        if remote_num_tokens <= max_tokens or not self._has_mamba:
+        if remote_num_tokens <= max_tokens or not (
+            self._has_mamba or self._has_sliding_window
+        ):
             logger.warning_once(
                 "Prefiller stopped at %d of %d prompt tokens, but this decoder "
                 "expected %d; outputs are correct but the transferred state may "
@@ -1879,6 +1888,9 @@ class MooncakeConnectorScheduler:
             # A request that skips reading external KV (prompt logprobs)
             # loads nothing on the decoder, which recomputes past its local hit.
             and not request.skip_reading_external_kv
+            # With disable_chunked_mm_input, cutting into a trailing MM
+            # placeholder leaves P permanently unable to schedule its tail.
+            and not would_split_unchunked_mm_input(self.vllm_config, request, backoff)
         ):
             if request.prompt_token_ids is not None:
                 del request.prompt_token_ids[-backoff:]

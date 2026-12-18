@@ -85,9 +85,16 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # The tokens will be loaded if not already present
             # in the prefill node local cache
             remote_num_tokens = params.get("remote_num_tokens") or 0
-            count = (
-                min(remote_num_tokens, request.num_prompt_tokens) - num_computed_tokens
+            # Keep at least one prompt token for P to compute when sliding
+            # window is active, matching `_update_waiting_for_remote_kv`'s
+            # `num_tokens - 1` rewind so `remove_skipped_blocks` does not free
+            # the oldest window block ahead of recomputation.
+            max_remote = (
+                max(request.num_prompt_tokens - 1, 0)
+                if self._has_sliding_window or self._bounded_replay
+                else request.num_prompt_tokens
             )
+            count = min(remote_num_tokens, max_remote) - num_computed_tokens
             if count > 0:
                 # Check kv_recompute_threshold: skip pull if
                 # remote tokens are below the threshold.
