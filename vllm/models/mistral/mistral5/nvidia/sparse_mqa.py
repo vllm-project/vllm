@@ -42,13 +42,13 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
-from vllm.models.mistral.mistral_large5.nvidia.indexer import MistralLarge5Indexer
-from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
+from vllm.models.mistral.mistral5.nvidia.indexer import Mistral5Indexer
+from vllm.models.mistral.mistral5.nvidia.sp_residual import call_row_parallel
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     write_fp8_rows,
 )
-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import (
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa_triton import (
     triton_sparse_mqa_fp8_fwd,
     triton_sparse_mqa_fp8_gather_bf16,
     triton_sparse_mqa_fwd,
@@ -716,7 +716,7 @@ if "MISTRAL_SPARSE_MQA" not in AttentionBackendEnum._member_map_:
 
 
 class MistralSparseMQAAttention(nn.Module):
-    """Sparse MQA (DSA) attention layer for Mistral Large 5 (NoPE)."""
+    """Sparse MQA (DSA) attention layer for Mistral 5 (NoPE)."""
 
     def __init__(
         self,
@@ -766,8 +766,8 @@ class MistralSparseMQAAttention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
 
-        self.indexer: MistralLarge5Indexer | None = (
-            MistralLarge5Indexer(
+        self.indexer: Mistral5Indexer | None = (
+            Mistral5Indexer(
                 vllm_config=vllm_config,
                 config=config,
                 topk_indices_buffer=topk_indices_buffer,

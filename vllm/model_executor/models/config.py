@@ -2090,8 +2090,8 @@ class VoyageQwen3BidirectionalEmbedModelConfig(VerifyAndUpdateConfig):
         model_config.hf_config.embedding_size = model_config.hf_config.num_labels
 
 
-class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
-    """Model config verification for vLLM-native Mistral Large 5."""
+class Mistral5ForCausalLMConfig(VerifyAndUpdateConfig):
+    """Model config verification for vLLM-native Mistral 5."""
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2102,7 +2102,7 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
         if config_utils.is_runtime_default(kernel_config.enable_flashinfer_autotune):
             kernel_config.enable_flashinfer_autotune = False
             logger.info_once(
-                "MistralLarge5: FlashInfer autotuning disabled (pinned MoE tactics)."
+                "Mistral5: FlashInfer autotuning disabled (pinned MoE tactics)."
             )
 
         model_config = vllm_config.model_config
@@ -2112,12 +2112,12 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
         cache_config = vllm_config.cache_config
         if getattr(text_config, "index_topk", None):
             _set_deepseek_indexer_logits_dtype(vllm_config)
-            # Default to fp8_ds_mla KV cache for MistralLarge5 DSA layers to
+            # Default to fp8_ds_mla KV cache for Mistral5 DSA layers to
             # halve KV-cache footprint with matching accuracy; pass
             # --kv-cache-dtype to override.
             if cache_config.cache_dtype == "auto":
                 cache_config.cache_dtype = "fp8_ds_mla"
-                logger.info_once("Using fp8_ds_mla kv-cache for MistralLarge5 DSA")
+                logger.info_once("Using fp8_ds_mla kv-cache for Mistral5 DSA")
             if not cache_config.user_specified_block_size:
                 cache_config.block_size = 64
 
@@ -2130,7 +2130,7 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
             from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
             mm_config.mm_encoder_attn_backend = AttentionBackendEnum.TORCH_SDPA
-            logger.info_once("MistralLarge5: using TORCH_SDPA for ViT on Blackwell.")
+            logger.info_once("Mistral5: using TORCH_SDPA for ViT on Blackwell.")
 
 
 class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
@@ -2311,8 +2311,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
         MiniMaxM3SparseForConditionalGenerationConfig
     ),
     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
-    "MistralLarge5ForCausalLM": MistralLarge5ForCausalLMConfig,
-    "MistralLarge5ForConditionalGeneration": MistralLarge5ForCausalLMConfig,
+    "Mistral5ForCausalLM": Mistral5ForCausalLMConfig,
+    "Mistral5ForConditionalGeneration": Mistral5ForCausalLMConfig,
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
     "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,
