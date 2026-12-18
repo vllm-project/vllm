@@ -131,6 +131,19 @@ def owners(picked: np.ndarray, copies: np.ndarray, block: int) -> np.ndarray:
     return out
 
 
+def copy_ids(slots: list[dict[int, int]], block: int, rows: int) -> np.ndarray:
+    """Where each expert's copy sits, in the numbering of a launch that holds
+    `rows` experts a rank (a rank's own block, then its copy slots): block b's
+    expert i in slot s is row `block + s` of rank b + 1. `slots[b]`: block b's
+    {expert in the block: slot} in force. -1: no copy."""
+    nb = len(slots)
+    out = np.full(nb * block, -1, np.int32)
+    for b, held in enumerate(slots):
+        for i, s in held.items():
+            out[b * block + i] = (b + 1) % nb * rows + block + s
+    return out
+
+
 def choose(counts: np.ndarray, active: set[int], hot: int, pool: int) -> set[int]:
     """A block's new hot set from its experts' pick counts: the `hot`
     most-picked, bringing in at most as many new experts as the pool has slots

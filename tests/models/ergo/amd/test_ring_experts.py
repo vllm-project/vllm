@@ -4,7 +4,9 @@
 (`KernelConfig.ring_expert_copies`, `AkrExperts.attach_ring`) at TP8 + EP8:
 the 8 ranks' routed outputs at decode widths sum to the expert-parallel sum,
 and every rank runs exactly the picked experts `ring_policy.owners` gives it,
-some of them on the next rank."""
+some of them on the next rank. The fused-EP launch on the ring's storage takes
+`ring_routes`' plan (the same ids as a reference) and gives the outputs of the
+experts' own rows, before and after re-plans."""
 
 import numpy as np
 import pytest
@@ -145,7 +147,98 @@ def _check(rank: int, device, hot: int, row_skip: bool) -> None:
         rp.close()
 
 
-def _worker(monkeypatch, tp_size, pp_size, rank, port, hot, row_skip) -> None:
+def _routes_reference(ids, copy, rows: int, min_rows: int) -> np.ndarray:
+    """`ring_routes` in numpy: the smallest busiest load the copies allow, the
+    moves to the next rank, quotas hottest first, the same hash."""
+    flat = ids.reshape(-1)
+    c = np.bincount(flat[flat >= 0], minlength=TP * LOCAL)
+    held = copy >= 0
+    load = c.reshape(TP, LOCAL).sum(1)
+    cap = (c * held).reshape(TP, LOCAL).sum(1)
+
+    def moves(t):
+        arcs = [[load[(b - np.arange(n)) % TP].sum() - n * t for n in range(1, TP + 1)]
+                for b in range(TP)]  # fmt: skip
+        return np.maximum(np.max(arcs, axis=1), 0)
+
+    t = -(-load.sum() // TP)
+    while (moves(t) > cap).any():
+        t += 1
+    left = moves(t) if len(ids) >= min_rows else np.zeros(TP, int)
+    q = np.zeros(TP * LOCAL, np.int64)
+    for e in sorted(np.flatnonzero(held), key=lambda e: (-c[e], e)):
+        q[e] = min(left[e // LOCAL], c[e])
+        left[e // LOCAL] -= q[e]
+    e = np.where(flat >= 0, flat, 0)
+    h = (np.arange(flat.size, dtype=np.uint64) * 0x9E3779B1 & 0xFFFFFFFF) >> 8
+    out = np.where(
+        h % np.maximum(c[e], 1) < q[e], copy[e], e // LOCAL * rows + e % LOCAL
+    )
+    return np.where(flat >= 0, out, -1).reshape(ids.shape)
+
+
+def _check_fused_ep(rank: int, device) -> None:
+    import importlib
+
+    from amd_kernels.moe import prepare_relu2_norm_expert_parallel
+
+    from vllm.distributed import get_ep_group, get_tp_group
+    from vllm.models.ergo.amd import ring_policy as RP
+    from vllm.models.ergo.amd.mono.ring import RingPool
+    from vllm.models.ergo.amd.ops.moe import RING_ROUTES_MIN_ROWS, ring_routes
+
+    tp, ep = get_tp_group(), get_ep_group()
+    rp = RingPool({LAYER: _experts(rank, device)}, tp, 8, device)
+    try:
+        rows = rp.block + rp.slots
+        rt = prepare_relu2_norm_expert_parallel(
+            ep.rank_in_group, ep.world_size, ep.cpu_group, device,
+            hidden=H, inter=INTER, top_k=TOPK, experts_per_rank=rows, max_tokens=1,
+        )  # fmt: skip
+        assert not isinstance(rt, str), rt
+        ext = rp.ext[LAYER]
+        w = importlib.import_module(type(rt).__module__).ExpertWeights.from_shuffled(
+            ext["w13"], ext["w13s"], ext["w2"], ext["w2s"]
+        )
+        rp.norm_tables[LAYER] = norm = ep.all_gather(
+            ext["enorm"].view(rows, -1).contiguous(), dim=0
+        ).contiguous()
+        moved = 0
+        for k, n in enumerate((RING_ROUTES_MIN_ROWS - 1, 300, 1024)):
+            if k == 2:
+                _drift(rp, rank)  # new copies: the copy table and their norm rows
+            g = torch.Generator(device=device).manual_seed(17 * rank + n)
+            x = torch.randn(n, H, generator=g, device=device).bfloat16()
+            # each rank its own skew: blocks 0 and 1 hot
+            odds = torch.rand(RP.EXPERTS, generator=g, device=device)
+            odds[: 2 * LOCAL] += 2
+            noise = torch.rand(n, RP.EXPERTS, generator=g, device=device)
+            ids = (odds - torch.log(-torch.log(noise))).topk(TOPK, 1).indices.int()
+            ids[::5, -1] = -1  # not routed
+            wt = torch.rand(n, TOPK, generator=g, device=device)
+            planned = ring_routes(ids, rp, LAYER)
+            half = int(rp.tables[RP.T_PHASE])
+            copy = rp.copies[half, LAYER].cpu().numpy()
+            want = _routes_reference(
+                ids.cpu().numpy(), copy, rows, RING_ROUTES_MIN_ROWS
+            )
+            assert (planned.cpu().numpy() == want).all(), n
+            moved += int(((planned >= 0) & (planned % rows >= LOCAL)).sum())
+            own = torch.where(ids >= 0, ids // LOCAL * rows + ids % LOCAL, ids)
+            out = [
+                rt(x, None, w, wt, i, norm, EPS, rows_hint=n) for i in (planned, own)
+            ]
+            cos = torch.nn.functional.cosine_similarity(
+                out[0].double().flatten(), out[1].double().flatten(), dim=0
+            )
+            assert cos >= 0.99999, (n, cos)
+        # non-vacuity: routes went to copies
+        assert moved > 0
+    finally:
+        rp.close()
+
+
+def _worker(monkeypatch, tp_size, pp_size, rank, port, check, *args) -> None:
     with monkeypatch.context() as m:
         m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
         device = torch.device(f"cuda:{rank}")
@@ -153,14 +246,14 @@ def _worker(monkeypatch, tp_size, pp_size, rank, port, hot, row_skip) -> None:
         init_test_distributed_environment(tp_size, pp_size, rank, port)
         ensure_model_parallel_initialized(tp_size, pp_size)
         with torch.inference_mode():
-            _check(rank, device, hot, row_skip)
+            check(rank, device, *args)
 
 
-def _remote(hot: int, row_skip: bool):
+def _remote(check, *args):
     @ray.remote(num_gpus=1, max_calls=1)
     def run(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
         _worker(
-            monkeypatch, tp_size, pp_size, rank, distributed_init_port, hot, row_skip
+            monkeypatch, tp_size, pp_size, rank, distributed_init_port, check, *args
         )
 
     return run
@@ -176,4 +269,13 @@ def test_moe_experts_route_on_the_ring(
         pytest.skip(f"needs {TP} GPUs")
     if (reason := _ring_kernel(row_skip)) is not None:
         pytest.skip(reason)
-    multi_process_parallel(monkeypatch, TP, 1, _remote(hot, row_skip))
+    multi_process_parallel(monkeypatch, TP, 1, _remote(_check, hot, row_skip))
+
+
+@pytest.mark.skipif(not M.on_gfx950(), reason="the fused-EP kernel targets gfx950")
+def test_fused_ep_routes_on_the_ring(monkeypatch: pytest.MonkeyPatch) -> None:
+    if torch.accelerator.device_count() < TP:
+        pytest.skip(f"needs {TP} GPUs")
+    if (reason := _ring_kernel()) is not None:
+        pytest.skip(reason)
+    multi_process_parallel(monkeypatch, TP, 1, _remote(_check_fused_ep))

@@ -453,6 +453,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.use_fused_ep_shared_mxfp8 = (
             vllm_config.kernel_config.amd_kernels.ergo_fused_ep_shared_mxfp8
         )
+        # with ring copies, the fused-EP route waits for the placement
+        # (`prepare_fused_ep`)
+        self.ring_copies = vllm_config.kernel_config.ring_expert_copies
+        self.fused_ep_deferred = False
         self.overlap_shared = False
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -525,11 +529,18 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             self.akr_experts = AkrExperts.prepare(
                 self, experts, None, relaid=self.relu2_row_skip
             )
-        if self.akr_fused_ep is not None:
-            self.akr_fused_ep = AkrFusedEp.prepare(self, experts)
-            if self.akr_fused_ep is None:
-                self.release_fused_ep()
-                self.plan.decline_fused_ep("the fused-EP kernel did not prepare")
+
+    def prepare_fused_ep(self, ring, layer: int) -> None:
+        """The fused-EP route once the ring placement is made (`ring`, MoE layer
+        `layer`) or not (None)."""
+        if not self.fused_ep_deferred or self.plan.fused_ep_min is None:
+            return
+        self.fused_ep_deferred = False
+        experts = self.experts.routed_experts.quant_method.moe_kernel.fused_experts
+        self.akr_fused_ep = AkrFusedEp.prepare(self, experts, ring, layer)
+        if self.akr_fused_ep is None:
+            self.release_fused_ep()
+            self.plan.decline_fused_ep("the fused-EP kernel did not prepare")
 
     def attach_ring(self, pool, layer: int) -> None:
         """Run the experts route on `pool`'s ring placement (`mono.ring`), when
@@ -579,7 +590,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             )
         if not run_fused_ep:
             return
-        if reason is None:
+        if reason is None and self.ring_copies:
+            self.fused_ep_deferred = True
+        elif reason is None:
             self.akr_fused_ep = AkrFusedEp.prepare(self, experts)
             if self.akr_fused_ep is None:
                 reason = "the fused-EP kernel did not prepare"
