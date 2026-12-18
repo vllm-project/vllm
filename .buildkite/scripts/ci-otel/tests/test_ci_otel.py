@@ -1439,6 +1439,9 @@ def test_hami_rejects_unverifiable_memory(monkeypatch, queue, quota, used, total
         ("h100-k8s-hami", "Seccomp", False),
         ("b200-k8s-hami", "workdir", False),
         ("h100-k8s-hami", "workdir", False),
+        ("b200-k8s-hami", "workspace_dir", False),
+        ("h100-k8s-hami", "workspace_dir", False),
+        ("mithril-h100-pool", "workspace_dir", False),
         ("b200-k8s-hami", "kubernetes", False),
         ("h100-k8s-hami", "kubernetes", False),
         ("other", None, False),
@@ -1454,6 +1457,9 @@ def test_restricted_k8s_pod_sampler(tmp_path, queue, invalid, expect_samples):
     workdir = tmp_path / "workdir"
     if invalid == "workdir":
         workdir.mkdir()
+    workspace_dir = tmp_path / "custom-workspace"
+    if invalid == "workspace_dir":
+        workspace_dir.mkdir()
     wrapper = tmp_path / "wrapper.sh"
     wrapper.write_text(
         (SCRIPTS_DIR / "ci_otel.sh")
@@ -1480,6 +1486,8 @@ def test_restricted_k8s_pod_sampler(tmp_path, queue, invalid, expect_samples):
         "CI_INFRA_OTEL_DIR": str(SCRIPTS_DIR),
         "CI_INFRA_OTEL_RUNTIME_DIR": str(tmp_path / "runtime"),
     }
+    if invalid == "workspace_dir":
+        env["CI_INFRA_OTEL_WORKSPACE_DIR"] = str(workspace_dir)
     if hami:
         env["VLLM_CI_HAMI_GPUMEM_MIB"] = str(total)
     shell = f"""
@@ -1515,3 +1523,76 @@ def test_restricted_k8s_pod_sampler(tmp_path, queue, invalid, expect_samples):
         assert attrs["gpu.memory.used"] == 512 * 1024**2
         assert attrs["gpu.memory.total"] == total * 1024**2
         assert attrs.get("gpu.utilization") == (None if hami else 87)
+
+
+@pytest.mark.parametrize("mode", ["direct-mig", "cdi-mig"])
+def test_restricted_sampler_preserves_isolation_flags_for_mig_subprocesses(
+    tmp_path, mode
+):
+    sentinel = tmp_path / "hook-ran"
+    evil_dir = tmp_path / "evil"
+    evil_dir.mkdir()
+    (evil_dir / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('pwned')\n"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(
+        bin_dir / "nvidia-smi",
+        'echo "0, GPU-parent, H100, 99, 100, 200, Enabled"\n',
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PYTHONPATH": str(evil_dir),
+        "BUILDKITE": "false",
+        "CI_INFRA_TRACE_ID": "01" * 16,
+        "CI_INFRA_COMMAND_SPAN_ID": "02" * 8,
+        "CI_INFRA_OTEL_SPOOL_DIR": str(tmp_path / "spans"),
+    }
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    if mode == "direct-mig":
+        env["NVIDIA_VISIBLE_DEVICES"] = "MIG-00010203-0405-0607-0809-0a0b0c0d0e0f"
+    else:
+        env["NVIDIA_VISIBLE_DEVICES"] = "void"
+
+    driver = f"""
+import sys, threading
+from types import SimpleNamespace
+sys.path.insert(0, {str(SCRIPTS_DIR)!r})
+import ci_gpu
+ci_gpu.INTERVAL_SECONDS = 0
+stop = threading.Event()
+seen = []
+orig_run = ci_gpu.subprocess.run
+def wrapped_run(cmd, **kwargs):
+    seen.append(cmd)
+    if cmd and cmd[0] == sys.executable:
+        assert "-B" in cmd and "-E" in cmd and "-S" in cmd, cmd
+        res = orig_run(cmd, **{{**kwargs, "check": False}})
+        if "--discover-mig" in cmd:
+            return SimpleNamespace(
+                stdout='["MIG-00010203-0405-0607-0809-0a0b0c0d0e0f"]'
+            )
+        stop.set()
+        if res.returncode != 0:
+            raise ci_gpu.subprocess.CalledProcessError(res.returncode, cmd)
+        return res
+    return orig_run(cmd, **kwargs)
+ci_gpu.subprocess.run = wrapped_run
+ci_gpu.collect(ci_gpu.os.getppid(), stop)
+py_cmds = [c for c in seen if c and c[0] == sys.executable]
+assert py_cmds, seen
+if {mode!r} == "cdi-mig":
+    assert any("--discover-mig" in c for c in py_cmds), py_cmds
+assert any("--query-mig" in c for c in py_cmds), py_cmds
+"""
+    result = subprocess.run(
+        [sys.executable, "-BES", "-c", driver],
+        capture_output=True,
+        text=True,
+        timeout=8,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not sentinel.exists()

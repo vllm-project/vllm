@@ -217,14 +217,26 @@ def sample_span(events: list[dict]) -> Span:
     )
 
 
+def _python_flags() -> list[str]:
+    flags = []
+    if sys.flags.dont_write_bytecode:
+        flags.append("-B")
+    if sys.flags.ignore_environment:
+        flags.append("-E")
+    if sys.flags.no_site:
+        flags.append("-S")
+    return flags
+
+
 def collect(parent_pid: int, stop: threading.Event) -> None:
     events: list[dict] = []
     batch_started = time.monotonic()
     failures = 0
     discovery_attempted = False
+    python_cmd = [sys.executable, *_python_flags(), __file__]
     mig_devices = visible_mig_devices()
     query = (
-        [sys.executable, __file__, "--query-mig", *mig_devices]
+        [*python_cmd, "--query-mig", *mig_devices]
         if mig_devices
         else [
             "nvidia-smi",
@@ -263,7 +275,7 @@ def collect(parent_pid: int, stop: threading.Event) -> None:
                     # Only CUDA-visible devices are inspected, never NVML siblings.
                     try:
                         discovered = subprocess.run(
-                            [sys.executable, __file__, "--discover-mig"],
+                            [*python_cmd, "--discover-mig"],
                             capture_output=True,
                             text=True,
                             timeout=QUERY_TIMEOUT_SECONDS,
@@ -273,7 +285,7 @@ def collect(parent_pid: int, stop: threading.Event) -> None:
                     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
                         mig_devices = []
                     if mig_devices:
-                        query = [sys.executable, __file__, "--query-mig", *mig_devices]
+                        query = [*python_cmd, "--query-mig", *mig_devices]
                         continue  # Do not create an extra parent-device series.
                 if not samples:
                     break
