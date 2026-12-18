@@ -884,7 +884,7 @@ async def test_abort_before_pull_fails_at_once_without_a_placeholder(pair):
     metadata = MooncakeConnectorMetadata()
     metadata.reqs_not_processed = {"xfer-gone"}
     await run_on(producer.sender_loop, producer.record_send_reqs(metadata))
-    assert "xfer-gone" in producer._expired_transfer_ids
+    assert "xfer-gone" in producer._freed_transfer_ids
 
     pair.read({"d-req-gone": ("xfer-gone", [[10]])})
     # The abort timeout is 30 s, so only the tombstone can answer this fast.
