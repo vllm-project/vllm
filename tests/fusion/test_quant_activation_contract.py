@@ -52,6 +52,7 @@ from vllm.model_executor.kernels.linear.mxfp8.pytorch import TorchMxFp8LinearKer
 from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
     RocmDotScaledMxfp8LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp8.xpu import XPUMxFp8LinearKernel
 from vllm.model_executor.kernels.linear.nvfp4.base import (
     NvFp4LinearKernel,
     NvFp4LinearLayerConfig,
@@ -105,6 +106,7 @@ SUPPORTING = {
     FlashInferB12xNvFp4LinearKernel,
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
+    XPUMxFp8LinearKernel,
 }
 if current_platform.is_cuda():
     SUPPORTING.add(TorchMxFp8LinearKernel)
