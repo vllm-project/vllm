@@ -65,12 +65,6 @@ def ring_refusals(vllm_config) -> list[str]:
         reasons.append(
             "ring_expert_copies and monokernel_tp_experts exclude each other"
         )
-    akr = kc.amd_kernels
-    if akr.enabled and akr.ergo_fused_ep_prefill:
-        reasons.append(
-            "ring_expert_copies and ergo_fused_ep_prefill exclude each other: the "
-            "fused-EP route's weights would keep viewing the experts' pre-ring storage"
-        )
     if vllm_config.model_config.hf_config.num_hidden_layers > LAYERS:
         reasons.append(f"ring_expert_copies takes at most {LAYERS} layers")
     if not mono and vllm_config.model_config.enable_sleep_mode:

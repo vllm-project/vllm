@@ -162,8 +162,6 @@ def test_the_recipe_is_served(refusals, over):
             "exclude each other",
         ),
         ({"ring_expert_copies": 8, "num_hidden_layers": 80}, "at most 64 layers"),
-        # the fused-EP route's weight views would pin the pre-ring storage
-        ({"ring_expert_copies": 8, "ergo_fused_ep_prefill": True}, "ergo_fused_ep"),
         # the ring's causes the monokernel refuses itself are named once
         ({"ring_expert_copies": 8, "enable_expert_parallel": False}, "needs TP in"),
         ({"ring_expert_copies": 8, "weight_transfer_config": object()}, "no weight"),
@@ -181,7 +179,6 @@ def test_unservable_deployments_are_refused(refusals, over, reason):
         ({"enable_expert_parallel": False}, "needs TP8 with expert parallelism"),
         ({"weight_transfer_config": object()}, "no weight transfer"),
         ({"enable_sleep_mode": True}, "no sleep mode"),
-        ({"ergo_fused_ep_prefill": True}, "ergo_fused_ep_prefill"),
     ],
 )
 def test_the_route_alone_refuses_the_ring(over, reason):
