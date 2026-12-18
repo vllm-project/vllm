@@ -677,6 +677,11 @@ class SnapshotCache:
             out.extend(window)
         return out
 
+    def can_skip_state_commit(self, request_id: str) -> bool:
+        """Without a new state, only initialization or a lost tip needs work."""
+        rs = self.reqs.get(request_id)
+        return rs is not None and (rs.tip is None or rs.tip.alive)
+
     def commit(
         self,
         request: Request,
@@ -1829,13 +1834,20 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         rid = request.request_id
         firsts = [m.num_cached_block.get(rid, 0) for _, m in self.state_managers]
         super().cache_blocks(request, num_computed_tokens)
-        tables = self.get_blocks(rid)
         states: dict[tuple[int, int], list[KVCacheBlock]] = {}
         for (gid, manager), first in zip(self.state_managers, firsts):
             if (checkpoint := manager.pending_prefill_checkpoint(rid)) is not None:
                 self._new_states(request, gid, (checkpoint,), states)
-            self._new_states(request, gid, tables[gid][first:], states)
-        self._commit(request, tables, states)
+            blocks = manager.req_to_blocks.get(rid)
+            if blocks and first < len(blocks):
+                self._new_states(request, gid, blocks[first:], states)
+        if (
+            self.state_managers
+            and not states
+            and self.snapshot_cache.can_skip_state_commit(rid)
+        ):
+            return
+        self._commit(request, self.get_blocks(rid), states)
 
     def _cache_windows_on_free(
         self, request: Request, tables: Sequence[list[KVCacheBlock]], boundary: int
@@ -1919,8 +1931,16 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                     )
                 ):
                     pool.evict_blocks((block.block_id,))
-                elif cache.sub_block and block.cache_held:
-                    # Keys the request added to blocks snapshots hold.
+                elif (
+                    cache.sub_block
+                    and block.cache_held
+                    and (
+                        block.block_hash_num_tokens != (i + 1) * bs
+                        or block.block_id in pool.cached_block_hashes_by_block
+                    )
+                ):
+                    # A held block always keeps its full key. Only partial
+                    # or additional keys can need trimming.
                     pool.retain_block_hashes(block, cache.kept_keys(block))
         pool.release_cache_held(cache.release(request))
 
