@@ -38,12 +38,16 @@ class FaultToleranceConfig:
     error, it waits up to this many seconds for vLLM to receive
     instructions on how to handle the error and then recover from the fault.
     If vLLM does not recover during this time, the original error is raised.
+    An engine in the `dead` status (for example, its executor failed or a
+    `scale_down` failed) cannot recover: it fails its requests at once but
+    raises the original error only at this timeout.
     """
 
     request_failure_policy: Literal["recompute", "fail"] = "fail"
     """Policy for handling unfinished requests when the engine encounters a fault.
     'recompute': preempt requests back to the waiting queue to recompute their
     KV cache and continue generation after recovery, without abort notifications.
+    If the engine becomes `dead`, they fail at once with a retryable error.
     'fail': abort unfinished requests immediately (default).
     Passing `params={"abort": true}` to the `retry` instruction discards
     queued requests even when the policy is 'recompute'.

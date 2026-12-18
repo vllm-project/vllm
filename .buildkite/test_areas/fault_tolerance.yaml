@@ -14,11 +14,13 @@ steps:
   source_file_dependencies:
   - vllm/v1/fault_tolerance/
   - vllm/v1/worker/sentinel/
+  - vllm/v1/engine/core.py
   - tests/v1/fault_tolerance/test_engine_core_sentinel.py
   commands:
   - pytest -v -s tests/v1/fault_tolerance/test_engine_core_sentinel.py
 
-# test_injected_fault_retry_recovers_all_ranks uses dp_size=2 (2 GPUs).
+# test_injected_fault_retry_recovers_all_ranks and
+# test_dead_engine_fails_held_stream_at_once use dp_size=2 (2 GPUs).
 # No AMD mirror: test_fault_tolerance_e2e requires CUDA-only nixl_ep (ROCm MoRI baseline stays on fault-tolerance-e2e-4xh100).
 - label: ":nvidia: (H100) Fault Tolerance E2E (2 GPUs)"
   key: fault-tolerance-e2e-2xh100
@@ -47,6 +49,7 @@ steps:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
   - pytest -v -s tests/v1/fault_tolerance/test_fault_tolerance_e2e.py::test_injected_fault_retry_recovers_all_ranks
+  - pytest -v -s tests/v1/fault_tolerance/test_fault_tolerance_e2e.py::test_dead_engine_fails_held_stream_at_once
 
 - label: ":nvidia: (H100) Fault Tolerance E2E"
   key: fault-tolerance-e2e-4xh100

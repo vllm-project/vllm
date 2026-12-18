@@ -108,7 +108,7 @@ For further details on speech to text, please refer to [this page](speech_to_tex
 | `engine_dead` | An engine process has died. |
 | `sleeping` | An engine rank is sleeping or paused, e.g. during a weight sync. |
 | `probe_timeout` | An engine rank did not answer in time. Its busy loop is blocked, e.g. in a hung collective, or a single step is taking longer than the timeout. |
-| `probe_failed` | The GPU probe on an idle engine rank raised an error. |
+| `probe_failed` | The GPU probe on an idle engine rank raised an error, or the rank is `dead` under fault tolerance. |
 
 A busy engine rank is reported ready without extra GPU work. An idle rank runs one dummy forward pass on every worker. For MoE models with data parallelism, idle ranks only check that the engine answers, because a dummy batch outside a DP wave could deadlock.
 
