@@ -2735,6 +2735,15 @@ class MambaManager(SingleTypeKVCacheManager):
         if request is None:
             # Without a request only the returned block has an owner.
             positions = positions[:1]
+        elif len(positions) == 2 and self._pending_prefill_checkpoints:
+            # Only the optional fallback can be shared. Each sibling still
+            # computes from its own input and exports its own fine checkpoint.
+            index = positions[1] // self.block_pool.hash_block_size - 1
+            existing = self.block_pool.get_cached_block(
+                request.block_hashes[index], [self.kv_cache_group_id]
+            )
+            if existing and self.block_pool.is_block_unmaterialized(existing[0]):
+                positions = positions[:1]
         blocks = self.block_pool.get_new_blocks(len(positions))
         pending = []
         for ckpt_pos, block in zip(positions, blocks):

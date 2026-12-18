@@ -72,7 +72,7 @@ class MambaPrefillCheckpointBuilder:
         if ckpts.keys().isdisjoint(request_rows):
             return None
         # Interleave the optional fallback with the tail. Unused slots stay null.
-        slots = 2 if any(len(c) == 4 for c in ckpts.values()) else 1
+        slots = 2 if any(len(ckpts.get(row, ())) == 4 for row in request_rows) else 1
         checkpoint_offsets = [0] * (len(request_rows) * slots)
         state_indices = [NULL_BLOCK_ID] * len(checkpoint_offsets)
         for i, row in enumerate(request_rows):

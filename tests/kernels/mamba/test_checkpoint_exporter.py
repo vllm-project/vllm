@@ -231,3 +231,30 @@ def test_exporter_int64_token_offset():
     )
 
     assert torch.equal(conv_state, expected_conv)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA Triton GDN")
+def test_dual_checkpoint_mixed_rows():
+    """The second sibling has no fallback but still uses its own conv window."""
+    device = torch.device("cuda")
+    starts = torch.tensor([0, 192, 384], dtype=torch.int32, device=device)
+    offsets = torch.tensor([128, 64, 128, 0], dtype=torch.int32, device=device)
+    slots = torch.tensor([1, 2, 3, NULL_BLOCK_ID], dtype=torch.int32, device=device)
+    checkpoint = MambaPrefillCheckpointMetadata(offsets, slots, slots_per_sequence=2)
+    qkv = torch.arange(384 * 16, device=device, dtype=torch.float32).view(384, 16)
+    conv = torch.zeros(4, 16, 3, device=device)
+    emitted = torch.randn(4, 2, 16, 16, device=device)
+    state = torch.zeros_like(emitted)
+    MambaPrefillCheckpointExporter(state_len=3).export(
+        checkpoint,
+        raw_qkv=qkv,
+        conv_state=conv,
+        cu_seqlens=starts,
+        recurrent_checkpoint=emitted,
+        recurrent_state=state,
+    )
+    for slot, end in enumerate((128, 64, 320), start=1):
+        assert torch.equal(conv[slot], qkv[end - 3 : end].T)
+        assert torch.equal(state[slot], emitted[slot - 1])
+    assert not conv[0].any()
+    assert not state[0].any()

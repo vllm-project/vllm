@@ -209,7 +209,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             m_h4 = m_v[:, None] & m_k4[None, :]
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
         if STORE_CHECKPOINT:
-            if (i_t == i_c) | (i_t == i_fallback):
+            store = i_t == i_c
+            if DUAL_CHECKPOINT:
+                store = store | (i_t == i_fallback)
+            if store:
                 # Both snapshots come from the same fp32 accumulator, unlike h.
                 dest = checkpoint_state
                 if DUAL_CHECKPOINT:

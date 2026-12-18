@@ -3333,3 +3333,36 @@ def test_dual_prefill_checkpoint_sibling_and_tail(rollback, retention_interval):
     continuation = make_request("continuation", tokens + [901], 16, sha256)
     assert manager.get_computed_blocks(sibling)[1] == 64
     assert manager.get_computed_blocks(continuation)[1] == 112
+
+
+@pytest.mark.parametrize("preempt_owner", [False, True])
+def test_siblings_share_only_the_optional_block_checkpoint(preempt_owner):
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=16,
+        full_block_size=16,
+        mamba_block_size=64,
+        num_prefill_checkpoint_blocks=2,
+        num_blocks=64,
+    )
+    shared = list(range(80))
+    a, b, c = [
+        make_request(name, shared + [token] * 40, 16, sha256)
+        for name, token in zip("abc", (101, 102, 103))
+    ]
+    assert manager.allocate_slots(a, 120) is not None
+    assert manager.allocate_slots(b, 120) is not None
+    if preempt_owner:
+        manager.free(a)
+        a, c = c, a
+        assert manager.allocate_slots(a, 120) is not None
+    checkpoints, retained = manager.take_mamba_prefill_checkpoints()
+    assert len(retained) == 3
+    assert checkpoints[1][a.request_id][::2] == (112, 64)
+    assert checkpoints[1]["b"][::2] == (112,)
+    manager.block_pool.free_blocks(retained)
+    manager.free(a)
+    manager.free(b)
+    manager.new_step_starts()
+    for req, hit in ((a, 112), (b, 112), (c, 64)):
+        assert manager.get_computed_blocks(req)[1] == hit
