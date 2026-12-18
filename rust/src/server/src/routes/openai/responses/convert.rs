@@ -26,12 +26,12 @@ use vllm_text::{EffectiveSampling, SamplingParams};
 
 use super::tools::{ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, hoist_additional_tools};
 use super::types::{
-    AgentMessageContentPart, InputTokensDetails, OutputTokensDetails, ResponseEchoFields, ResponseInclude,
-    ResponseInputAgentMessage, ResponseInputContentPart, ResponseInputItem, ResponseInputReasoning,
-    ResponseInputRole, ResponseItemStatus, ResponseMessageContent, ResponseObject,
-    ResponseTextConfig, ResponseTextFormat, ResponseToolChoice, ResponseToolChoiceObject,
-    ResponseTruncation, ResponseUsage, ResponsesInput, ResponsesReasoning, ResponsesRequest,
-    ResponsesResponse, ResponsesTool, ServiceTier,
+    AgentMessageContentPart, InputTokensDetails, OutputTokensDetails, ResponseEchoFields,
+    ResponseInclude, ResponseInputAgentMessage, ResponseInputContentPart, ResponseInputItem,
+    ResponseInputReasoning, ResponseInputRole, ResponseItemStatus, ResponseMessageContent,
+    ResponseObject, ResponseTextConfig, ResponseTextFormat, ResponseToolChoice,
+    ResponseToolChoiceObject, ResponseTruncation, ResponseUsage, ResponsesInput,
+    ResponsesReasoning, ResponsesRequest, ResponsesResponse, ResponsesTool, ServiceTier,
 };
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error};
