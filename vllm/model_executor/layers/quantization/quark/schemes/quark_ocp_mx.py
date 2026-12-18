@@ -93,18 +93,15 @@ class QuarkOCP_MX(QuarkScheme, InputHadamardFusable):
             # warnings below do not apply.
             return
 
-        supports_mx = current_platform.supports_mx()
-        warn_emulation = not supports_mx
-        if (
-            warn_emulation
-            and current_platform.is_rocm()
-            and self.weight_dtype == "mxfp4"
-        ):
+        if current_platform.is_rocm() and self.weight_dtype == "mxfp4":
             from vllm.platforms.rocm import on_rdna4
 
-            warn_emulation = not on_rdna4()
+            if on_rdna4():
+                # FlyDSL can run MXFP4 weights without native MX support.
+                return
 
-        if warn_emulation:
+        supports_mx = current_platform.supports_mx()
+        if not supports_mx:
             logger.warning_once(
                 "The current platform does not support native MXFP4/MXFP6 "
                 "computation. Simulated weight dequantization and activation "
