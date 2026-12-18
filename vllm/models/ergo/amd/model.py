@@ -647,7 +647,6 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         self.model.validate_weight_reload()
-        loaded = AutoWeightsLoader(self).load_weights(
+        return AutoWeightsLoader(self).load_weights(
             self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper
         )
-        return loaded
