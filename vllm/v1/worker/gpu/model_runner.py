@@ -42,11 +42,13 @@ from vllm.compilation.wrapper import (
 )
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.config.utils import hash_config_cached
 from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
 )
+from vllm.distributed.expert_load import ExpertLoadState
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
@@ -70,7 +72,10 @@ from vllm.model_executor.model_loader.utils import (
     get_draft_load_config,
     log_layer_backends,
 )
-from vllm.model_executor.models.interfaces import requires_raw_input_tokens
+from vllm.model_executor.models.interfaces import (
+    get_mixture_of_experts_model,
+    requires_raw_input_tokens,
+)
 from vllm.model_executor.offloader import (
     create_offloader,
     get_offloader,
@@ -110,6 +115,12 @@ from vllm.v1.watermarking.spec_decode import (
     speculative_target_watermark_key,
 )
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+from vllm.v1.worker.expert_load_stats import (
+    ExpertLoadStats,
+    ExpertLoadStatsGroup,
+    ExpertLoadStatsMetadata,
+    _SummaryJobOwner,
+)
 from vllm.v1.worker.extensible_kv_cache import (
     ExtensibleKVCache,
     kv_cache_export_handle_types,
@@ -143,7 +154,12 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
-from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
+from vllm.v1.worker.gpu.eplb_utils import (
+    EPLBController,
+    eplb_draft_model_name,
+    finish_eplb_step_no_forward,
+    step_eplb_after,
+)
 from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -403,7 +419,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.execute_model_state: ExecuteModelState | None = None
 
         # Expert parallelism load balancer.
-        self.eplb = EPLBController(self.parallel_config, self.device)
+        self._summary_job_owner = _SummaryJobOwner()
+        self.eplb = EPLBController(
+            self.parallel_config,
+            self.device,
+            self.vllm_config.expert_load_stats_config,
+        )
+        self.expert_load_state: ExpertLoadState | None = None
+        self.expert_load_stats_metadata: ExpertLoadStatsMetadata | None = None
+        self.expert_load_stats: ExpertLoadStatsGroup | None = None
+        self._deferred_expert_load_stats_registration = False
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
 
@@ -438,7 +463,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         time_before_load = time.perf_counter()
         if model is None and load_dummy_weights:
             self.load_config.load_format = "dummy"
-        self.eplb.prepare_load()
+        self.expert_load_state = ExpertLoadStats.create_state_owner(
+            self.vllm_config, self.device, settings=self.eplb.stats_settings
+        )
+        self.expert_load_stats_metadata = ExpertLoadStats.create_metadata_owner(
+            self.vllm_config, settings=self.eplb.stats_settings
+        )
+        self.eplb.prepare_load(self.expert_load_state, self.expert_load_stats_metadata)
         eplb_models_added = False
         weights_ctx = weights_allocation_context or nullcontext()
         with weights_ctx, DeviceMemoryProfiler() as m:
@@ -618,6 +649,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model, self.model_config
         )
         self.eplb.maybe_start_async_loop(eplb_models_added, load_dummy_weights)
+        defer_stats_registration = (
+            load_dummy_weights and self.parallel_config.enable_elastic_ep
+        )
+        self._deferred_expert_load_stats_registration = defer_stats_registration
+        if defer_stats_registration:
+            self.eplb.set_stats_owner(False)
+        else:
+            self._register_expert_load_stats()
 
         if not self.is_first_pp_rank:
             # For non-first PP ranks, create intermediate tensors sized
@@ -636,6 +675,97 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
             compile_model_with_stock_torch(self.model, self.vllm_config)
+
+    def _register_expert_load_stats(self) -> None:
+        stats_trackers = []
+        target_stats = ExpertLoadStats.create(
+            self.vllm_config,
+            self.model,
+            self.device,
+            load_state_owner=self.expert_load_state,
+            summary_job_owner=self._summary_job_owner,
+            settings=self.eplb.stats_settings,
+            map_metadata_owner=self.expert_load_stats_metadata,
+        )
+        if target_stats is not None:
+            stats_trackers.append(target_stats)
+
+        draft_model = None
+        draft_registration_attempted = False
+        if (
+            isinstance(self.speculator, DraftModelSpeculator)
+            and self.speculative_config is not None
+            and not self.speculative_config.prefill_context_kv_only
+        ):
+            draft_config = self.speculative_config
+            if (
+                self.eplb.compatibility_reporting
+                and draft_config.draft_model_config is not None
+                and self.eplb.state is not None
+            ):
+                draft_state = self.eplb.state.model_states.get(
+                    hash_config_cached(draft_config.draft_model_config)
+                )
+                draft_model_name = eplb_draft_model_name(
+                    draft_config.draft_model_config
+                )
+                if (
+                    draft_state is not None
+                    and draft_state.model_name == draft_model_name
+                ):
+                    draft_model = draft_state.model
+                    draft_registration_attempted = True
+            elif self.eplb.stats_enabled:
+                draft_model = self.speculator.model
+                draft_moe = get_mixture_of_experts_model(draft_model)
+                draft_eligible = (
+                    draft_moe is not None
+                    and draft_config.draft_model_config is not None
+                    and type(draft_config.speculator_config).supports_draft_eplb(
+                        draft_config.draft_model_config
+                    )
+                )
+                if draft_moe is not None and not draft_eligible:
+                    logger.warning_once(
+                        "Skipping expert-load stats for the draft MoE model because "
+                        "its speculative method does not support draft EPLB."
+                    )
+                elif draft_eligible:
+                    draft_registration_attempted = True
+
+        draft_stats = ExpertLoadStats.create_optional(
+            self.vllm_config,
+            draft_model,
+            self.device,
+            attempted=draft_registration_attempted,
+            model_role="draft",
+            load_state_owner=self.expert_load_state,
+            summary_job_owner=self._summary_job_owner,
+            settings=self.eplb.stats_settings,
+            map_metadata_owner=self.expert_load_stats_metadata,
+        )
+        if isinstance(self.speculator, DraftModelSpeculator):
+            self.speculator.set_expert_load_stats(draft_stats)
+        if draft_stats is not None:
+            stats_trackers.append(draft_stats)
+        self.expert_load_stats = (
+            ExpertLoadStatsGroup(stats_trackers) if stats_trackers else None
+        )
+        self.eplb.set_stats_owner(self.expert_load_stats is not None)
+
+    def reinitialize_expert_load_stats_after_topology_change(self) -> None:
+        old_stats = self.expert_load_stats
+        was_active = old_stats.active if old_stats is not None else False
+        deferred = self._deferred_expert_load_stats_registration
+        if old_stats is not None:
+            for tracker in old_stats.trackers:
+                tracker.close(wait=False)
+        self.expert_load_stats = None
+        self._register_expert_load_stats()
+        if self.expert_load_stats is not None:
+            self.expert_load_stats.warmup()
+            self.expert_load_stats.active = was_active or deferred
+        self._deferred_expert_load_stats_registration = False
 
     @property
     def dp_size(self) -> int:
@@ -978,6 +1108,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         is_profile: bool = False,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        stats_scheduler_step: bool = False,
         num_active_loras: int | None = None,
         allow_skip_drafts: bool = False,
         **kwargs,
@@ -986,6 +1117,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             raise ValueError(
                 "skip_attn must only be True for initial memory profiling."
             )
+        if stats_scheduler_step and self.expert_load_stats is not None:
+            self.expert_load_stats.begin_step(
+                0,
+                is_dummy=True,
+                report_step=self.eplb.compatibility_step,
+            )
+            self.eplb.set_stats_recording(self.expert_load_stats.recording_enabled)
 
         # Create a dummy scheduler output. Standalone AR speculation adds
         # one correction slot per request during prefill. The scheduler
@@ -1968,6 +2106,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
+        stats = self.expert_load_stats
+        zero_token_dp_call = (
+            self.parallel_config.data_parallel_size > 1
+            and scheduler_output.total_num_scheduled_tokens == 0
+        )
+        stats_step = (
+            stats is not None
+            and not dummy_run
+            and not is_profile
+            and not zero_token_dp_call
+        )
+        if stats is not None and stats_step:
+            stats.begin_step(0, report_step=self.eplb.compatibility_step)
+            self.eplb.set_stats_recording(stats.recording_enabled)
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
@@ -1990,6 +2142,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
+                # A zero-token DP call may not have a paired dummy after idle
+                # consensus; let an actual dummy own the shared stats step.
+                if not is_profile and not zero_token_dp_call:
+                    finish_eplb_step_no_forward(self)
                 output = self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
@@ -2048,6 +2204,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
+            if not dummy_run and not is_profile:
+                finish_eplb_step_no_forward(self)
             output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
             return self.kv_connector.add_kv_checksums(output)
 
@@ -2284,13 +2442,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ubatch_slices,
             input_batch.has_prefill,
         )
+        if stats is not None and stats_step:
+            stats.set_valid_tokens(input_batch.num_tokens)
 
         self.step_timing.record_batch(
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
 
-        # Run model.
+        # The recording gate remains armed until sample_tokens or pool returns.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
@@ -2698,8 +2858,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def shutdown(self) -> None:
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
+        shutdown_deadline = time.monotonic() + max(
+            0.0, envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
+        )
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
+        if self.expert_load_stats is not None:
+            self.expert_load_stats.flush_trace_window(local_only=True)
+            self.expert_load_stats.close(
+                wait_timeout=max(0.0, shutdown_deadline - time.monotonic()),
+                wait_for_summaries=False,
+            )
+            self.expert_load_stats = None
+        self._summary_job_owner.wait_for_pending(shutdown_deadline)
         torch.accelerator.synchronize()
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:
@@ -2766,7 +2937,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @eep_eplb_suppressed.setter
     def eep_eplb_suppressed(self, suppressed: bool) -> None:
-        self.eplb.suppressed = suppressed
+        self.eplb.set_suppressed(suppressed)
 
     def setup_eplb_from_mapping(
         self, expanded_physical_to_logical: torch.Tensor

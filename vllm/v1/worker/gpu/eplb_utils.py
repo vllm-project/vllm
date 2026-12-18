@@ -10,12 +10,16 @@ import torch
 import torch.nn as nn
 
 from vllm.config import ModelConfig
+from vllm.config.expert_load import ExpertLoadStatsConfig
+from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.expert_load import ExpertLoadState
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
     get_mixture_of_experts_model,
 )
+from vllm.v1.worker.expert_load_stats import ExpertLoadStatsSettings
 
 logger = init_logger(__name__)
 
@@ -41,20 +45,88 @@ def draft_model_supports_eplb(
     )
 
 
+def finish_eplb_step(
+    model_runner: Any,
+    *,
+    is_dummy: bool = False,
+    is_profile: bool = False,
+    skip_eplb: bool = False,
+    skip_policy_recording: bool = False,
+    skip_counter_clear: bool = False,
+    stats_scheduler_step: bool = False,
+    advance_eplb: bool = True,
+    skip_compatibility_reporting: bool = False,
+) -> None:
+    stats = getattr(model_runner, "expert_load_stats", None)
+    eplb = model_runner.eplb
+    history_step = eplb.prepare_load_step(
+        is_dummy=is_dummy,
+        is_profile=is_profile,
+        skip_eplb=skip_eplb,
+        skip_policy_recording=skip_policy_recording,
+        skip_counter_clear=skip_counter_clear,
+        stats_scheduler_step=stats_scheduler_step,
+    )
+    try:
+        if eplb.suppressed:
+            if stats is not None:
+                stats.discard_step()
+            return
+        if stats is not None and (not is_dummy or stats_scheduler_step):
+            if skip_compatibility_reporting and eplb.compatibility_reporting:
+                stats.discard_step()
+            else:
+                stats.finish_step(
+                    clear_shared=skip_eplb,
+                    history_step=history_step,
+                )
+    finally:
+        eplb.finish_load_step()
+    if skip_eplb:
+        return
+    if advance_eplb:
+        eplb.step(is_dummy=is_dummy, is_profile=is_profile if is_dummy else False)
+
+
+def finish_eplb_step_no_forward(model_runner: Any) -> None:
+    finish_eplb_step(
+        model_runner,
+        skip_policy_recording=True,
+        skip_counter_clear=True,
+        advance_eplb=False,
+        skip_compatibility_reporting=True,
+    )
+
+
 def step_eplb_after(*, is_dummy: bool = False) -> Callable:
     """Step EPLB after a model runner method completes successfully."""
 
     def decorator(fn: Callable) -> Callable:
         @wraps(fn)
         def wrapper(self: Any, *args, **kwargs) -> Any:
-            if kwargs.get("skip_eplb", False):
-                # The router kernel records load before step() is reached.
-                with self.eplb.suppress():
-                    return fn(self, *args, **kwargs)
+            stats = getattr(self, "expert_load_stats", None)
+            try:
+                if kwargs.get("skip_eplb", False):
+                    # The router kernel records load before step() is reached.
+                    with self.eplb.suppress(
+                        stats_active=(stats is not None and stats.recording_enabled)
+                    ):
+                        result = fn(self, *args, **kwargs)
+                else:
+                    result = fn(self, *args, **kwargs)
+            except BaseException:
+                if stats is not None:
+                    stats.abort_step()
+                self.eplb.abort_load_step()
+                raise
 
-            result = fn(self, *args, **kwargs)
-            is_profile = kwargs.get("is_profile", False) if is_dummy else False
-            self.eplb.step(is_dummy=is_dummy, is_profile=is_profile)
+            finish_eplb_step(
+                self,
+                is_dummy=is_dummy,
+                is_profile=kwargs.get("is_profile", False),
+                skip_eplb=kwargs.get("skip_eplb", False),
+                stats_scheduler_step=kwargs.get("stats_scheduler_step", False),
+            )
             return result
 
         return wrapper
@@ -63,15 +135,32 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
 
 
 class EPLBController:
-    def __init__(self, parallel_config: Any, device: torch.device):
+    def __init__(
+        self,
+        parallel_config: Any,
+        device: torch.device,
+        stats_config: ExpertLoadStatsConfig | None = None,
+    ):
         self.parallel_config = parallel_config
         self.device = device
+        self.stats_config = stats_config
         self.state: EplbState | None = None
+        self.expert_load_state: ExpertLoadState | None = None
         self.suppressed = False
         self._has_registered_models = False
+        self.stats_owner = False
+        self.stats_settings = ExpertLoadStatsSettings.resolve(
+            parallel_config, stats_config
+        )
+        self.compatibility_reporting = self.stats_settings.mode == "legacy"
+        self.stats_enabled = self.stats_settings.mode == "explicit"
+        self.reporting_config = self.stats_settings.reporting_config
+        self.stats_recording = False
+        self._load_step_clear = False
+        self._suppressed_clear_pending = False
 
     @contextmanager
-    def suppress(self) -> Generator[None]:
+    def suppress(self, *, stats_active: bool = False) -> Generator[None]:
         """Keep warmup forwards from stepping EPLB or recording expert load."""
         should_record = (
             self.state.should_record_tensor if self.state is not None else None
@@ -80,7 +169,7 @@ class EPLBController:
         was_recording = should_record.clone() if should_record is not None else None
         self.suppressed = True
         if should_record is not None:
-            should_record.fill_(False)
+            should_record.fill_(stats_active)
         try:
             yield
         finally:
@@ -88,13 +177,174 @@ class EPLBController:
                 should_record.copy_(was_recording)
             self.suppressed = was_suppressed
 
-    def prepare_load(self) -> None:
+    def prepare_load(
+        self,
+        expert_load_state: ExpertLoadState | None = None,
+        stats_metadata_owner: Any | None = None,
+    ) -> None:
         if self.state is not None:
             self.state.stop_async_loop()
         self.state = None
+        self.expert_load_state = expert_load_state
         self._has_registered_models = False
         if self.parallel_config.enable_eplb:
-            self.state = EplbState(self.parallel_config, self.device)
+            trace_window_size = (
+                self.stats_config.window_size
+                if self.stats_config is not None
+                and self.stats_config.enabled
+                and self.stats_config.trace_output_dir
+                else 0
+            )
+            policy_window_size = self.parallel_config.eplb_config.window_size
+            if self.expert_load_state is None:
+                self.expert_load_state = ExpertLoadState(
+                    self.device,
+                    policy_window_size + trace_window_size,
+                    policy_window_size=policy_window_size,
+                    trace_window_size=trace_window_size,
+                )
+            self.state = EplbState(
+                self.parallel_config,
+                self.device,
+                trace_window_size,
+                self.expert_load_state,
+                stats_metadata_owner,
+            )
+
+    def set_stats_owner(self, enabled: bool) -> None:
+        self.stats_owner = enabled
+        self.stats_recording = False
+        if self.state is not None:
+            self.refresh_recording_gate()
+
+    def has_registered_model(self, model_config: ModelConfig) -> bool:
+        return (
+            self.state is not None
+            and hash_config_cached(model_config) in self.state.model_states
+        )
+
+    @property
+    def compatibility_step(self) -> int | None:
+        if not self.compatibility_reporting or self.state is None:
+            return None
+        return self.state.expert_rearrangement_step
+
+    def set_stats_recording(self, enabled: bool) -> None:
+        if not self.stats_owner or self.stats_recording == enabled:
+            return
+        self.stats_recording = enabled
+        if self.state is not None:
+            self.refresh_recording_gate()
+
+    def refresh_recording_gate(self) -> None:
+        if self.state is None:
+            return
+        if self.suppressed:
+            should_record = self.state.should_record_tensor
+            if should_record is not None:
+                should_record.fill_(False)
+                self.state._should_record_value = False
+            return
+        self.state._update_layer_should_record(
+            stats_record=self.stats_recording,
+        )
+
+    def set_suppressed(self, suppressed: bool) -> None:
+        if suppressed and not self.suppressed:
+            self._suppressed_clear_pending = True
+        elif not suppressed and self._suppressed_clear_pending:
+            if self.expert_load_state is not None:
+                self.expert_load_state.clear_current()
+            self._suppressed_clear_pending = False
+        self.suppressed = suppressed
+        self.refresh_recording_gate()
+
+    def _should_record_policy_sample(
+        self, *, skip_eplb: bool, skip_policy_recording: bool
+    ) -> bool:
+        return (
+            self.state is not None
+            and not skip_eplb
+            and not skip_policy_recording
+            and self.state._should_record_current_step()
+        )
+
+    def prepare_load_step(
+        self,
+        *,
+        is_dummy: bool,
+        is_profile: bool,
+        skip_eplb: bool,
+        skip_policy_recording: bool = False,
+        skip_counter_clear: bool = False,
+        stats_scheduler_step: bool = False,
+    ) -> int | None:
+        self._load_step_clear = False
+        if self.suppressed:
+            if (
+                self._suppressed_clear_pending
+                and not skip_counter_clear
+                and self.expert_load_state is not None
+            ):
+                self.expert_load_state.clear_current()
+                self._suppressed_clear_pending = False
+            return None
+        if (
+            self.state is None
+            or not self.parallel_config.enable_eplb
+            or not self._has_registered_models
+        ):
+            if is_dummy and self.expert_load_state is not None:
+                self.expert_load_state.clear_current()
+            return None
+        if is_profile:
+            if is_dummy and self.expert_load_state is not None:
+                self.expert_load_state.clear_current()
+            return None
+        if (
+            self.expert_load_state is not None
+            and self.expert_load_state.trace_window_size
+            and (not is_dummy or stats_scheduler_step)
+        ):
+            self.expert_load_state.advance_step()
+        if is_dummy:
+            assert self.expert_load_state is not None
+            if not skip_counter_clear:
+                self.expert_load_state.clear_current()
+            return None
+
+        policy_recording = self._should_record_policy_sample(
+            skip_eplb=skip_eplb, skip_policy_recording=skip_policy_recording
+        )
+        stats_trace = (
+            self.stats_recording
+            and self.stats_config is not None
+            and self.stats_config.enabled
+            and bool(self.stats_config.trace_output_dir)
+        )
+        assert self.expert_load_state is not None
+        history_step = self.expert_load_state.commit_step(
+            policy_record=policy_recording,
+            trace_record=stats_trace,
+            clear_current=False,
+        )
+        assert self.state is not None
+        self.state.record_policy_sample_kind(history_step, policy_recording)
+        self._load_step_clear = not skip_counter_clear and (
+            skip_eplb or policy_recording or stats_trace or self.stats_recording
+        )
+        return history_step
+
+    def finish_load_step(self) -> None:
+        if self._load_step_clear:
+            assert self.expert_load_state is not None
+            self.expert_load_state.clear_current()
+        self._load_step_clear = False
+
+    def abort_load_step(self) -> None:
+        if self.expert_load_state is not None:
+            self.expert_load_state.clear_current()
+        self._load_step_clear = False
 
     def maybe_register_speculator(
         self,
@@ -164,16 +414,16 @@ class EPLBController:
             self.state.start_async_loop()
 
     def step(self, is_dummy: bool = False, is_profile: bool = False) -> None:
+        if self.suppressed:
+            return
         if (
             not self.parallel_config.enable_eplb
-            or self.suppressed
             or self.state is None
             or not self._has_registered_models
         ):
             return
 
-        log_stats = self.parallel_config.eplb_config.log_balancedness
-        self.state.step(is_dummy, is_profile, log_stats=log_stats)
+        self.state.advance_step(is_profile, stats_record=self.stats_recording)
 
     def prepare_forward(
         self,

@@ -18,6 +18,7 @@ def eplb_map_and_record(
     num_physical,
     record_enabled,
     num_unpadded_tokens,
+    token_offset=0,
 ):
     """Map logical expert ids to physical replicas and record expert load.
 
@@ -42,6 +43,6 @@ def eplb_map_and_record(
         & (physical_ids < num_physical)
     )
     if num_unpadded_tokens is not None:
-        record &= token_idx < tl.load(num_unpadded_tokens)
+        record &= token_idx + token_offset < tl.load(num_unpadded_tokens)
     tl.atomic_add(expert_load + tl.where(record, physical_ids, 0), 1, mask=record)
     return physical_ids

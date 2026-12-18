@@ -24,6 +24,7 @@ from vllm.v1.worker.sentinel.expert_reload import _placement_weight_loader
 
 if TYPE_CHECKING:
     from vllm.distributed.eplb.eplb_state import EplbState
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
 
@@ -264,8 +265,17 @@ def reload_experts_from_disk(
     )
 
 
-def reset_eplb_async_state(eplb_state: EplbState | None) -> None:
+def reset_eplb_async_state(
+    eplb_state: EplbState | None,
+    *,
+    model_runner: GPUModelRunner | None = None,
+    stats_resume_iterations: list[int] | None = None,
+) -> None:
     """Clear stale EPLB async state after fault or scale-down."""
+    if model_runner is not None and model_runner.expert_load_stats is not None:
+        model_runner.expert_load_stats.reset_trace_window(stats_resume_iterations)
+        if model_runner.eep_eplb_suppressed:
+            model_runner.expert_load_stats.active = False
     if eplb_state is None:
         return
 
@@ -285,8 +295,9 @@ def reset_eplb_async_state(eplb_state: EplbState | None) -> None:
             # Wake an async worker waiting on consumed_event; the in-flight
             # layer result is discarded, not applied.
             result.consumed_event.record()
-        ms.expert_load_pass.zero_()
-        ms.expert_load_window.zero_()
 
+    eplb_state.expert_load_state.reset()
+    eplb_state.expert_load_window_has_prefill.zero_()
     eplb_state.expert_rearrangement_step = 0
-    eplb_state.expert_load_window_step = 0
+    if model_runner is not None:
+        model_runner.eplb.refresh_recording_gate()

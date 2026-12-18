@@ -5,7 +5,10 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
+import torch
 
+from vllm.config import ParallelConfig
+from vllm.v1.worker.gpu.eplb_utils import EPLBController
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
@@ -40,6 +43,7 @@ def _run_dummy_batch(
         captured["scheduler_output"] = scheduler_output
         raise _StopDummyRun
 
+    parallel_config = ParallelConfig()
     runner = SimpleNamespace(
         max_num_reqs=max_num_reqs,
         max_num_tokens=2048,
@@ -49,6 +53,9 @@ def _run_dummy_batch(
         speculator=speculator,
         speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=0),
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
+        parallel_config=parallel_config,
+        expert_load_stats=None,
+        eplb=EPLBController(parallel_config, torch.device("cpu")),
         is_first_pp_rank=True,
         lora_config=None,
         maybe_dummy_run_with_lora=lambda *args, **kwargs: nullcontext(),

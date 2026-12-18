@@ -238,6 +238,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
+  num_devices: 2
   source_file_dependencies:
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
   - vllm/models/deepseek_v4/common/ops/
@@ -246,6 +247,11 @@ steps:
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/model_executor/layers/fused_moe/prepare_megamoe.py
   - vllm/utils/deep_gemm.py
+  - vllm/config/expert_load.py
+  - vllm/config/vllm.py
+  - vllm/distributed/eplb/eplb_state.py
+  - vllm/distributed/expert_load.py
+  - vllm/v1/worker/expert_load_stats.py
   - tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
   - tests/kernels/moe/test_deep_gemm_mega_moe.py
   - tests/models/test_deepseek_v4_mega_moe.py
@@ -257,7 +263,7 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
-    - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py
+    - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py -k "not test_native_megamoe_stats_registration"
     - pytest -v -s tests/models/test_deepseek_v4_mega_moe.py
     # DeepSeek V4.1 sparse MQA logits (MXFP4 and FP8 indexer cache); SM100 only.
     - pytest -v -s tests/model_executor/layers/test_mla_short_prefill_indexer.py -k "sparse_mqa_logits or prefill_top_k_backend or bounds_nan_rows"
@@ -1499,6 +1505,9 @@ steps:
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/layers/quantization/
   - vllm/distributed/device_communicators/
+  - vllm/distributed/eplb/eplb_state.py
+  - vllm/distributed/expert_load.py
+  - vllm/v1/worker/expert_load_stats.py
   - vllm/config
   working_dir: "/vllm-workspace/"
   commands:
@@ -1506,6 +1515,7 @@ steps:
     - pytest -v -s tests/kernels/moe/test_deepep_v2_moe.py
     - pytest -v -s tests/kernels/moe/test_deepep_v2_async_finalize.py
     - pytest -v -s tests/kernels/moe/test_expert_substitution.py
+    - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py::test_native_megamoe_stats_registration
   mirror:
     amd:
       automatic_shard: true

@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import vllm.v1.worker.gpu.kv_connector as kv_connector_module
-from vllm.config import KVTransferConfig
+from vllm.config import KVTransferConfig, ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorTransferResults,
@@ -23,6 +23,7 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
 )
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
+from vllm.v1.worker.gpu.eplb_utils import EPLBController
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
@@ -687,6 +688,10 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
     runner = object.__new__(runner_cls)
     if isinstance(runner, MMEncoderModelRunner):
         monkeypatch.setattr(runner, "input_tensor_semaphore", nullcontext)
+    parallel_config = ParallelConfig()
+    runner.parallel_config = parallel_config
+    runner.expert_load_stats = None
+    runner.eplb = EPLBController(parallel_config, torch.device("cpu"))
     runner.kv_connector = connector
     runner.aux_output_connector = None
     runner.encoder_cache = None
@@ -713,9 +718,6 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
         runner.lora_config = None
         runner.is_encoder_decoder = False
         runner.cudagraph_manager = None
-        runner.parallel_config = SimpleNamespace(
-            data_parallel_size=1, data_parallel_rank=0
-        )
         runner.ubatch_runner = None
         runner.decode_query_len = 1
         runner.execute_model(output, dummy_run=True, is_profile=True)
