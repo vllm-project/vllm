@@ -1144,6 +1144,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Humming DeepEP"
   key: lm-eval-humming-h100-deepep
+  gpu_memory_gib: 19
   automatic_shard: true
   optional: true
   timeout_in_minutes: 60
@@ -1417,6 +1418,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] GPQA Eval (GPT-OSS)"
   key: gpqa-eval-gpt-oss-2xh100
+  gpu_memory_gib: 19
   automatic_shard: true
   timeout_in_minutes: 35
   device: h100
