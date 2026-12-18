@@ -14,6 +14,7 @@ from utils import (
 
 from vllm import LLM, SamplingParams
 from vllm.platforms import current_platform
+from vllm.utils.mem_constants import GiB_bytes
 
 # FLASH_ATTN is CUDA-only.
 E2E_BACKENDS = ["TRITON_ATTN"] if current_platform.is_rocm() else ["FLASH_ATTN"]
@@ -23,13 +24,26 @@ NVFP4_TEST_MODEL = os.getenv(
 )
 
 
+GPU_MEMORY_UTILIZATION = float(
+    os.getenv("VLLM_NVFP4_TEST_GPU_MEMORY_UTILIZATION", "0.05")
+)
+# The default TinyLlama NVFP4 weights alone take ~0.8 GiB.
+_MIN_GPU_BUDGET_GIB = 1
+skip_if_gpu_budget_too_small = pytest.mark.skipif(
+    current_platform.is_cuda_alike()
+    and current_platform.get_device_total_memory() * GPU_MEMORY_UTILIZATION
+    < _MIN_GPU_BUDGET_GIB * GiB_bytes,
+    reason=f"gpu_memory_utilization={GPU_MEMORY_UTILIZATION} leaves < "
+    f"{_MIN_GPU_BUDGET_GIB} GiB on this GPU; raise "
+    "VLLM_NVFP4_TEST_GPU_MEMORY_UTILIZATION",
+)
+
+
 def _make_llm(max_num_seqs: int, backend: str) -> LLM:
     return LLM(
         model=NVFP4_TEST_MODEL,
         max_num_seqs=max_num_seqs,
-        gpu_memory_utilization=float(
-            os.getenv("VLLM_NVFP4_TEST_GPU_MEMORY_UTILIZATION", "0.05")
-        ),
+        gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         max_model_len=int(os.getenv("VLLM_NVFP4_TEST_MAX_MODEL_LEN", "2048")),
         dtype="auto",
         tensor_parallel_size=int(os.getenv("VLLM_NVFP4_TEST_TP_SIZE", "1")),
@@ -40,6 +54,7 @@ def _make_llm(max_num_seqs: int, backend: str) -> LLM:
 
 
 @skip_if_not_cuda_alike
+@skip_if_gpu_budget_too_small
 @pytest.mark.parametrize("backend", E2E_BACKENDS)
 def test_dense_nvfp4_generation_is_deterministic_across_batch_sizes_e2e(backend):
     seed = int(os.getenv("VLLM_TEST_SEED", "12345"))
