@@ -846,7 +846,6 @@ steps:
   - csrc/quantization/activation_kernels.cu
   - cmake/external_projects/deepgemm.cmake
   - tools/build_deepgemm_C.py
-  - tools/setup_deepgemm_pythons.sh
   - tools/check_wheel_deepgemm.py
   - vllm/utils/deep_gemm.py
   - vllm/model_executor/layers/fused_moe
@@ -1006,6 +1005,7 @@ steps:
   - vllm/config/attention.py
   - vllm/v1/attention/backends/registry.py
   - vllm/_custom_ops.py
+  - vllm/utils/torch_utils.py
   - csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu
   - csrc/ops.h
   - csrc/torch_bindings.cpp
