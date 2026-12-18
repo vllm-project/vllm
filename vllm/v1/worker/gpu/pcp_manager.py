@@ -29,14 +29,20 @@ logger = init_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class PCPBatchMetadata:
-    """Per-step metadata of a PCP rank-local batch."""
+    """Per-step metadata of a PCP-partitioned batch.
+
+    Presence on `InputBatch.pcp` marks the batch as PCP-partitioned (see
+    `CommonAttentionMetadata.pcp_partitioned`). Global-batch fields are
+    populated by `partition_batch` and left `None` on unsharded capture/dummy
+    batches.
+    """
 
     # Unpadded token count before PCP partitioning. Under adaptive verification,
     # this can be smaller than the sum of global_query_lens_np.
-    global_num_tokens: int
+    global_num_tokens: int | None = None
     # [num_reqs], aligned with local request segments; requests may repeat.
-    global_query_lens_np: np.ndarray
-    global_seq_lens_cpu_upper_bound_np: np.ndarray
+    global_query_lens_np: np.ndarray | None = None
+    global_seq_lens_cpu_upper_bound_np: np.ndarray | None = None
     # [num_reqs_after_padding], set only under PCP+DCP.
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
 
@@ -716,7 +722,11 @@ class PCPManager:
         batch_desc: "BatchExecutionDescriptor | None" = None,
         dp_sync_state: "DPSyncState | None" = None,
     ) -> tuple[InputBatch, "DPSyncState | None"]:
-        """Shard fresh profile prefills and stage all other dummy batches in full."""
+        """Shard fresh profile prefills and stage all other dummy batches in full.
+
+        Unsharded batches are still marked partitioned: their slot mappings
+        come from `get_dummy_slot_mappings`, which covers every PCP rank's rows.
+        """
         if input_batch.has_prefill:
             assert batch_desc is not None
             input_batch = self.partition_batch(input_batch, batch_desc)
@@ -739,6 +749,7 @@ class PCPManager:
         num_tokens = input_batch.num_tokens_after_padding
         input_batch = replace(
             input_batch,
+            pcp=PCPBatchMetadata(),
             input_ids=input_buffers.input_ids[:num_tokens].copy_(input_batch.input_ids),
             positions=input_buffers.positions[:num_tokens].copy_(input_batch.positions),
             is_padding=self.moe_is_padding(
