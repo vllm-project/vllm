@@ -23,6 +23,15 @@ MODELS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def use_spawn_for_ocr2(monkeypatch):
+    # vqa_ppl_test is decorated with @torch.inference_mode(); using spawn
+    # avoids EngineCore inheriting inference_mode via fork and creating
+    # pos_embed as an inference tensor (which lacks _version for
+    # InterpolatedPosEmbed).
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
+
 @pytest.mark.parametrize("model_info", MODELS)
 @pytest.mark.parametrize("mm_device_do_normalize", [True, False])
 def test_ppl(
