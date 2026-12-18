@@ -630,42 +630,44 @@ def test_gate_linear_ll_fp32w_torch_compile_and_edge_cases(monkeypatch):
             device=hidden_states.device,
         )
 
-    monkeypatch.setattr(
-        "vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w.LL_FP32W_GEMM_KERNEL",
-        fake_ll_fp32w,
-    )
-    out_large, _ = compiled_gate(
-        torch.randn(33, 2048, dtype=torch.bfloat16, device="cuda")
-    )
-    assert out_large.shape == (33, 64)
-    assert calls == []
-    out_small, _ = compiled_gate(
-        torch.randn(4, 2048, dtype=torch.bfloat16, device="cuda")
-    )
-    assert torch.all(out_small == 7.0)
-    assert calls == [4]
-    monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w.LL_FP32W_GEMM_KERNEL",
+            fake_ll_fp32w,
+        )
+        out_large, _ = compiled_gate(
+            torch.randn(33, 2048, dtype=torch.bfloat16, device="cuda")
+        )
+        assert out_large.shape == (33, 64)
+        assert calls == []
+        out_small, _ = compiled_gate(
+            torch.randn(4, 2048, dtype=torch.bfloat16, device="cuda")
+        )
+        assert torch.all(out_small == 7.0)
+        assert calls == [4]
 
-    # Empty batch (M=0), non-contiguous slice, and 3D input.
+    # Empty batch (M=0), non-contiguous slice, and 3D input (eager & compiled).
     x_empty = torch.empty(0, 2048, dtype=torch.bfloat16, device="cuda")
-    out_empty, _ = gate(x_empty)
-    assert out_empty.shape == (0, 64)
-    assert out_empty.dtype == torch.float32
-
     x_nc = torch.randn(4, 4096, dtype=torch.bfloat16, device="cuda")[:, ::2]
     assert not x_nc.is_contiguous()
-    out_nc, _ = gate(x_nc)
-    _assert_close(out_nc, _ref(x_nc, gate.weight), context="non-contiguous")
-
     x_3d = torch.randn(2, 3, 2048, dtype=torch.bfloat16, device="cuda")
-    out_3d, _ = gate(x_3d)
-    assert out_3d.shape == (2, 3, 64)
-    assert out_3d.dtype == torch.float32
-    _assert_close(
-        out_3d.reshape(-1, 64),
-        _ref(x_3d.reshape(-1, 2048), gate.weight),
-        context="3D input",
-    )
+
+    for label, mod in (("eager", gate), ("compiled", compiled_gate)):
+        out_empty, _ = mod(x_empty)
+        assert out_empty.shape == (0, 64)
+        assert out_empty.dtype == torch.float32
+
+        out_nc, _ = mod(x_nc)
+        _assert_close(out_nc, _ref(x_nc, gate.weight), context=f"{label} non-contig")
+
+        out_3d, _ = mod(x_3d)
+        assert out_3d.shape == (2, 3, 64)
+        assert out_3d.dtype == torch.float32
+        _assert_close(
+            out_3d.reshape(-1, 64),
+            _ref(x_3d.reshape(-1, 2048), gate.weight),
+            context=f"{label} 3D input",
+        )
 
 
 if __name__ == "__main__":

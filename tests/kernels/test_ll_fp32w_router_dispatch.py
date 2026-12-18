@@ -198,16 +198,25 @@ def test_sm120_gate_linear_force_fp32_compute_enables_ll_fp32w(monkeypatch):
     assert gate._ll_fp32w_max_tokens == 16
 
 
-def test_sm120_gate_linear_respects_subclass_max_tokens_override(monkeypatch):
+@pytest.mark.parametrize("override", [24, 32])
+def test_sm120_gate_linear_respects_subclass_max_tokens_override(monkeypatch, override):
     from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 
     class _CustomGateLinear(GateLinear):
-        LL_FP32W_MAX_TOKENS = 24
+        LL_FP32W_MAX_TOKENS = override
 
     gate = _make_router_gate_linear(monkeypatch, gate_cls=_CustomGateLinear)
     assert gate.allow_ll_fp32w_gemm
-    assert gate._ll_fp32w_max_tokens == 24
+    assert gate._ll_fp32w_max_tokens == override
     assert gate._ll_fp32w_fp32_max_tokens == 4
+
+    class _PlainSubclass(GateLinear):
+        pass
+
+    plain = _make_router_gate_linear(monkeypatch, gate_cls=_PlainSubclass)
+    assert plain.allow_ll_fp32w_gemm
+    assert plain._ll_fp32w_max_tokens == 16
+    assert plain._ll_fp32w_fp32_max_tokens == 4
 
 
 @pytest.mark.parametrize(
@@ -313,6 +322,42 @@ def test_sm120_gate_linear_forward_calls_custom_op(monkeypatch):
     assert out.shape == (8, 16)
     assert torch.all(out == 7.0)
     assert op_calls == [(8, 16, 4, False)]
+
+
+def test_ll_fp32w_dispatch_bf16x3_fallback_makes_noncontiguous_contiguous(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.router import gate_linear
+
+    gate = _make_router_gate_linear(
+        monkeypatch, capability=100, input_size=64, output_size=16
+    )
+    gate.weight.data.normal_(0.0, 0.02)
+    seen = []
+
+    def fake_bf16x3(x, weight):
+        assert x.is_contiguous()
+        seen.append(x.shape)
+        return torch.nn.functional.linear(x.float(), weight)
+
+    monkeypatch.setattr(
+        gate_linear,
+        "bf16x3_router_gemm_module",
+        lambda: SimpleNamespace(_bf16x3_router_gemm=fake_bf16x3),
+    )
+    x_nc = torch.randn(33, 128, dtype=torch.bfloat16)[:, ::2]
+    assert not x_nc.is_contiguous()
+    out = gate_linear.ll_fp32w_router_gemm_dispatch_impl(
+        x_nc,
+        gate.weight,
+        gate._ll_fp32w_max_tokens,
+        gate._ll_fp32w_fp32_max_tokens,
+        True,
+    )
+    assert seen == [(33, 64)]
+    assert torch.allclose(out, torch.nn.functional.linear(x_nc.float(), gate.weight))
 
 
 def test_sm100_gate_linear_keeps_m32_limit_and_warmup(monkeypatch):

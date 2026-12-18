@@ -243,7 +243,10 @@ class GateLinear(ReplicatedLinear):
                 and self.weight.dtype == torch.float32
                 and self.out_dtype == torch.float32
             )
-            if type(self).LL_FP32W_MAX_TOKENS is GateLinear.LL_FP32W_MAX_TOKENS:
+            if not any(
+                "LL_FP32W_MAX_TOKENS" in cls.__dict__
+                for cls in type(self).__mro__[: type(self).__mro__.index(GateLinear)]
+            ):
                 self._ll_fp32w_max_tokens = self.SM120_LL_FP32W_MAX_TOKENS
             self._ll_fp32w_fp32_max_tokens = min(
                 self._ll_fp32w_max_tokens, self.SM120_LL_FP32W_FP32_MAX_TOKENS
@@ -685,7 +688,7 @@ def ll_fp32w_router_gemm_dispatch_impl(
         return LL_FP32W_GEMM_KERNEL(x.contiguous(), weight)
 
     if x.dim() == 2 and allow_bf16x3_router_gemm and x.dtype == torch.bfloat16:
-        return bf16x3_router_gemm_module()._bf16x3_router_gemm(x, weight)
+        return bf16x3_router_gemm_module()._bf16x3_router_gemm(x.contiguous(), weight)
 
     return torch.nn.functional.linear(x.float(), weight)
 
