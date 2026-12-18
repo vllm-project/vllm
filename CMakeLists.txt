@@ -1064,7 +1064,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     if("gfx942" IN_LIST VLLM_GPU_ARCHES)
       set(VLLM_ROCM_HAS_GFX942 ON)
       list(APPEND VLLM_STABLE_EXT_SRC
-        "csrc/rocm/moe_w4a16_mfma_cdna.cu")
+        "csrc/rocm/moe_w4a16_mfma_cdna.cu"
+        "csrc/rocm/moe_decode_tail_cdna.cu"
+        "csrc/rocm/gdn_mtp_decode_cdna.cu")
     endif()
 
     # RDNA attention kernels (gfx1150, gfx1151, gfx1152, gfx1153; RDNA4: gfx1200,

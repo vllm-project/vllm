@@ -99,16 +99,18 @@ __global__ void __launch_bounds__(W * 64)
   const int lane_lo = lane & 15;
   const int lane_hi = lane >> 4;
   const int m_tile = blockIdx.y;
-  if (m_tile * BR >= num_tokens_post_padded[0]) return;
+  // The three index loads go out together; the weight and A loads wait on
+  // them, so chaining them would add two memory latencies to every block.
+  const int num_post_pad = num_tokens_post_padded[0];
   const int e = expert_ids[m_tile];
-  if (e < 0) return;
+  const int tok_a =
+      lane_lo < BR ? sorted_token_ids[m_tile * BR + lane_lo] : num_valid;
+  if (m_tile * BR >= num_post_pad || e < 0) return;
   static_assert(KS == 1 || KS == W);
   const int t0 = (KS > 1 ? blockIdx.x : blockIdx.x * W + wave) * CT;
   const int tiles = size_n / 16;
   if (t0 >= tiles) return;
 
-  const int tok_a =
-      lane_lo < BR ? sorted_token_ids[m_tile * BR + lane_lo] : num_valid;
   static_assert(!ACT || CT % 2 == 0, "ACT pairs gate and up tiles");
   // A is loaded unconditionally (row 0 for padding lanes, zeroed after the
   // load): a branch per load would drain the weight loads in flight.

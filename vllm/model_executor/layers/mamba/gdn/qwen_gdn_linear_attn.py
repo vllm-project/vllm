@@ -99,6 +99,7 @@ from vllm.third_party.flash_linear_attention.ops import (
 )
 from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
+    _gdn_mtp_gated_rmsnorm_kernel,
     fused_gdn_decode_post_conv_mtp_triton,
 )
 from vllm.third_party.flash_linear_attention.ops.utils import (
@@ -294,8 +295,95 @@ def supports_fused_mtp_decode() -> bool:
     )
 
 
+def _gdn_mtp_decode_cdna(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+    state: torch.Tensor,
+    output_gate: torch.Tensor,
+    norm_weight: torch.Tensor,
+    out: torch.Tensor,
+    scale: float,
+    norm_eps: float,
+    output_gate_activation: str,
+) -> torch.Tensor:
+    """The CDNA3 HIP update where its layout holds (128-dim heads, int32
+    metadata, up to 4 tokens per request), then the Triton port's gated
+    RMSNorm; else the Triton port."""
+    if not (
+        state.shape[-2:] == (128, 128)
+        and state_indices.dtype == cu_seqlens.dtype == torch.int32
+        and num_accepted_tokens.dtype == torch.int32
+        and state_indices.shape[1] <= 4
+        and mixed_qkv.dtype in (torch.float16, torch.bfloat16)
+    ):
+        return fused_gdn_decode_post_conv_mtp_triton(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state_indices,
+            cu_seqlens,
+            num_accepted_tokens,
+            state,
+            output_gate,
+            norm_weight,
+            out,
+            scale,
+            norm_eps,
+            output_gate_activation,
+        )
+    num_requests = cu_seqlens.numel() - 1
+    HV = out.shape[1]
+    # Split each head's rows over more blocks while few heads leave CUs idle.
+    cus = current_platform.num_compute_units(out.device.index)
+    heads = num_requests * HV
+    splits = 8 if heads * 8 <= cus else 4 if heads * 4 <= cus else 2
+    sum_sq = torch.empty(
+        (out.shape[0], HV, 4 * splits), dtype=torch.float32, device=out.device
+    )
+    torch.ops._rocm_C.gdn_mtp_decode_cdna(
+        mixed_qkv,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        state_indices,
+        cu_seqlens,
+        num_accepted_tokens,
+        state,
+        out,
+        sum_sq,
+        splits,
+        scale,
+    )
+    _gdn_mtp_gated_rmsnorm_kernel[(num_requests, HV, state_indices.shape[1])](
+        out,
+        sum_sq,
+        output_gate,
+        norm_weight,
+        cu_seqlens,
+        output_gate.stride(0),
+        norm_eps,
+        HV=HV,
+        V=out.shape[2],
+        NV=4 * splits,
+        SIGMOID_GATE=output_gate_activation == "sigmoid",
+        num_warps=2,
+    )
+    return out
+
+
 def fused_mtp_decode_impl() -> Callable[..., torch.Tensor]:
     if current_platform.is_rocm():
+        if hasattr(torch.ops._rocm_C, "gdn_mtp_decode_cdna"):
+            return _gdn_mtp_decode_cdna
         return fused_gdn_decode_post_conv_mtp_triton
     return ops.fused_gdn_decode_post_conv_mtp
 
@@ -918,6 +1006,13 @@ class QwenGDNAttentionBackend(GDNAttentionBackend):
         return current_platform.is_cuda()
 
 
+def _fused_gdn_model_dtypes() -> tuple[torch.dtype, ...]:
+    # The ROCm Triton port follows the tensor dtypes; the CUDA op is BF16.
+    if current_platform.is_rocm():
+        return (torch.bfloat16, torch.float16)
+    return (torch.bfloat16,)
+
+
 @PluggableLayer.register("qwen_gated_delta_net_attention")
 class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def get_attn_backend(self) -> type[AttentionBackend]:
@@ -1348,8 +1443,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             or self.head_k_dim != 128
             or self.head_v_dim != 128
             or self.norm.activation not in ("silu", "sigmoid")
-            or vllm_config.model_config.dtype != torch.bfloat16
-            or conv_state_dtype != torch.bfloat16
+            or vllm_config.model_config.dtype not in _fused_gdn_model_dtypes()
+            or conv_state_dtype != vllm_config.model_config.dtype
             or recurrent_state_dtype not in FUSED_GDN_STATE_DTYPES
             or not current_platform.has_device_capability(80)
         ):
@@ -1779,8 +1874,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         use_fused_gdn_spec_decode = (
             self.enable_fused_gdn_spec_decode
-            and hidden_states.dtype == torch.bfloat16
-            and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
+            and hidden_states.dtype in _fused_gdn_model_dtypes()
+            and self.norm.weight.dtype in (hidden_states.dtype, torch.float32)
         )
         if use_fused_gdn_spec_decode:
             # Uninitialized like the non-fused path below.
