@@ -43,12 +43,27 @@ class HydraToolParser(Glm47MoeModelToolParser):
         tag = super().get_structural_tag(
             request, reasoning=reasoning, strict_level=strict_level
         )
-        if tag is None or request.tool_choice == "auto":
+        if tag is None:
             return tag
 
         body = tag.format
         if isinstance(body, SequenceFormat):
             body = body.elements[-1]
+        if request.tool_choice == "auto":
+            if not isinstance(body, TriggeredTagsFormat):
+                return tag
+            # Hydra renders text only before the first call.
+            body.stop_after_first = True
+            if request.parallel_tool_calls is not False:
+                rest = TagsWithSeparatorFormat(
+                    tags=body.tags, separator="", at_least_one=False
+                )
+                if isinstance(tag.format, SequenceFormat):
+                    tag.format.elements.append(rest)
+                else:
+                    tag.format = SequenceFormat(elements=[body, rest])
+            return tag
+
         # The template emits assistant content before the first required call.
         # Consume the opening marker once, then dispatch on the tool name.
         if isinstance(body, TagFormat):

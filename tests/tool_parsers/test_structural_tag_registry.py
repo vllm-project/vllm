@@ -2049,6 +2049,7 @@ def hydra_tokenizer():
     [
         ("auto", 0, "Sunny", "", "low", True),
         ("auto", 1, "Checking", "Plan", "high", False),
+        ("auto", 2, "Checking", "Plan", "high", True),
         ("required", 2, "Checking", "Plan", "max", True),
         ("required", 1, "", "", "high", False),
         ("named", 1, "Checking", "Plan", "low", False),
@@ -2123,7 +2124,7 @@ def test_hydra_round_trip(
         messages=messages,
         tools=tools,
         tool_choice=named if choice == "named" else choice,
-        parallel_tool_calls=count > 1,
+        parallel_tool_calls=count != 1,
     )
     parser_cls = ParserManager.get_parser(
         tool_parser_name="hydra",
@@ -2167,6 +2168,11 @@ def test_hydra_round_trip(
             assert not _is_grammar_accept_string(
                 grammar, suffix.replace(">city<", ">wrong<")
             )
+        if choice == "auto":
+            assert not _is_grammar_accept_string(grammar, suffix + "after")
+            if count > 1:
+                between = suffix.replace("</tool_call>", "</tool_call>between", 1)
+                assert not _is_grammar_accept_string(grammar, between)
         if count == 1:
             assert not _is_grammar_accept_string(
                 grammar, suffix + suffix[suffix.index("<tool_call>") :]
