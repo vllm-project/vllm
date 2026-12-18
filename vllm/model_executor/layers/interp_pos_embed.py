@@ -131,10 +131,7 @@ class InterpolatedPosEmbed(PluggableLayer):
                 and (cached := self._entries.get(tgt)) is not None
             ):
                 return cached
-            if (
-                not torch.compiler.is_compiling()
-                and not current_platform.is_current_stream_capturing()
-            ):
+            if not current_platform.is_current_stream_capturing():
                 if self._entries and self._weight_id != weight_id:
                     self.refresh(weight)
                     if (cached := self._entries.get(tgt)) is not None:

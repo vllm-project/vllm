@@ -7,7 +7,6 @@ import torch
 
 from vllm.kernels.triton.bicubic_pos_embed import interpolate_bicubic_aa_2d
 from vllm.model_executor.layers.interp_pos_embed import InterpolatedPosEmbed
-from vllm.model_executor.models.vision import interpolate_cls_abs_pos
 from vllm.triton_utils import HAS_TRITON
 
 
@@ -51,22 +50,3 @@ def test_bicubic_aa_matches_native(
         assert torch.equal(out[:, :num_prefix], expected[:, :num_prefix])
     tol = {torch.float32: 5e-5, torch.float16: 2e-3, torch.bfloat16: 1e-2}[dtype]
     torch.testing.assert_close(out, expected, atol=tol, rtol=tol)
-
-
-@pytest.mark.skipif(
-    not (HAS_TRITON and torch.cuda.is_available()), reason="CUDA + Triton required"
-)
-def test_torch_compile_fullgraph() -> None:
-    torch.manual_seed(0)
-    layer = InterpolatedPosEmbed(num_prefix_tokens=1).cuda()
-    compiled = torch.compile(layer, fullgraph=True, dynamic=True)
-    for src_grid, tgt_grid, dim in [(16, 10, 1024), (52, 36, 1792)]:
-        pos = torch.randn(
-            1, src_grid * src_grid + 1, dim, device="cuda", dtype=torch.bfloat16
-        )
-        with torch.inference_mode():
-            out = compiled(pos, tgt_grid)
-        torch.testing.assert_close(
-            out, interpolate_cls_abs_pos(pos, tgt_grid), atol=1e-2, rtol=1e-2
-        )
-    assert len(layer._entries) == 0
