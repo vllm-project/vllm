@@ -15,7 +15,7 @@ when it can tell a tool call from a final answer
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.logger import init_logger
 from vllm.renderers.params import ChatParams
@@ -25,8 +25,10 @@ if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import (
         ChatCompletionRequest,
     )
+    from vllm.inputs.llm import TextPrompt, TokensPrompt
     from vllm.parser.abstract_parser import Parser
     from vllm.renderers.base import BaseRenderer
+    from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
 logger = init_logger(__name__)
 
@@ -62,10 +64,12 @@ def _remainder(
     a prefix of it."""
     if isinstance(prompt, str) and isinstance(followup, str):
         return followup[len(prompt) :] if followup.startswith(prompt) else None
-    prompt, followup = list(prompt), list(followup)
-    if followup[: len(prompt)] != prompt:
+    if isinstance(prompt, str) or isinstance(followup, str):
         return None
-    return decode(followup[len(prompt) :])
+    n = len(prompt)
+    if list(followup[:n]) != list(prompt):
+        return None
+    return decode(followup[n:])
 
 
 def _in_order(text: str, parts: Sequence[str]) -> bool:
@@ -152,11 +156,15 @@ class TemplateReasoning:
     async def _render(
         self, chat_params: ChatParams, messages: list[dict[str, Any]]
     ) -> Rendered:
-        _, prompt = await self._renderer.render_messages_async(
-            messages,  # type: ignore[arg-type]
-            chat_params,
+        _, rendered = await self._renderer.render_messages_async(
+            cast("list[ChatCompletionMessageParam]", messages), chat_params
         )
-        return prompt.get("prompt_token_ids") or prompt["prompt"]  # type: ignore[typeddict-item]
+        token_ids = cast("TokensPrompt", rendered).get("prompt_token_ids")
+        return (
+            token_ids
+            if token_ids is not None
+            else cast("TextPrompt", rendered)["prompt"]
+        )
 
     def _end_tokens(self, parser: "Parser | None") -> list[int] | None:
         """The token id that closes a tool call, if the tool parser has an end

@@ -3115,7 +3115,7 @@ class MambaManager(SingleTypeKVCacheManager):
         parent = lineage.get(hit_hash) if hit_hash is not None else None
         if parent is not None and parent.extended:
             # Shared fork point: stop tracking so it stays in normal LRU.
-            lineage.pop(hit_hash)
+            lineage.pop(hit_hash, None)
         elif parent is not None:
             parent.extended = True
             prev = hit_hash

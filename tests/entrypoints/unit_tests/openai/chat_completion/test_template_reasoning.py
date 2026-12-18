@@ -123,6 +123,7 @@ def qwen3():
         enable_auto_tools=True,
         tokenizer=tokenizer,
     )
+    assert parser_cls is not None
     return renderer, parser_cls(tokenizer, [LOOKUP])
 
 
