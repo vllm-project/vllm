@@ -138,7 +138,7 @@ WRITE mode is used by default. READ mode can be configured by setting `--kv-tran
 
 ### Hybrid attention and recurrent state
 
-WRITE mode supports hybrid attention plus Mamba/KDA models, including DSpark. Use matching cache layouts on both instances, keep prefix caching enabled, and `read_mode: false` in each instance's `kv_connector_extra_config`. Both peers must support hybrid WRITE. Sliding-window WRITE and hybrid speculative methods other than DSpark remain unsupported.
+WRITE mode supports hybrid attention plus Mamba/KDA models, including DSpark. Use matching cache layouts on both instances, keep prefix caching enabled, and `read_mode: false` in each instance's `kv_connector_extra_config`. Both peers must support hybrid WRITE. Hybrid speculative methods other than DSpark remain unsupported.
 
 For DSpark, configure the same draft model on both instances through `--speculative-config`. Target and draft attention groups retain their own block IDs and token spans; only the running recurrent state is transferred, not speculative scratch slots. The producer transfers the state after the first N-1 prompt tokens, and the consumer recomputes the last prompt token. Convolution and SSM transfers must both finish before the layer is complete.
 
@@ -149,10 +149,13 @@ the window ending at the producer-computed prompt prefix (`max(1, N-1)` tokens o
 This includes the cache manager's extra retained tokens, but excludes allocated
 speculative lookahead pages. Each group uses its own block size and DCP sharding,
 including replicated draft groups. Both peers must use this prompt-relative selection;
-mixing it with older tail-relative window clipping is not supported. WRITE support
-for these windows requires a hybrid model with Mamba state; the existing restriction
-to DSpark speculation on hybrid WRITE remains. Non-Mamba sliding-window WRITE is
-still unsupported.
+mixing it with older tail-relative window clipping is not supported. The extra retained
+tokens depend on the speculative config, so run both instances with the same one: the
+handshake refuses peers whose per-group window reach differs.
+
+Without Mamba state, WRITE supports sliding-window groups that hold MLA latents (for
+example DeepSeek-V4.1), including with speculative decoding. Other non-Mamba
+sliding-window groups need READ mode or `--disable-hybrid-kv-cache-manager`.
 
 ### Kimi-K3 specialized decode
 

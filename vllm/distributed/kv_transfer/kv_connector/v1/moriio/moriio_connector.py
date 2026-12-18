@@ -2770,7 +2770,7 @@ class MoRIIOConnectorWorker:
                     tp_size=self.world_size,
                     peer_tp_size=metadata.tp_size,
                 )
-                if self.mode == MoRIIOMode.WRITE:
+                if self.mode == MoRIIOMode.WRITE or self._has_mamba:
                     validate_peer_window_reaches(
                         self.sliding_window_reaches, metadata.sliding_window_reaches
                     )

@@ -9,6 +9,7 @@ GPU or the `mori` runtime: per-group block-id splitting, the READ/WRITE
 wiring.
 """
 
+import contextlib
 import importlib
 import mmap
 import threading
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgpack
+import msgspec
 import pytest
 import torch
 
@@ -383,6 +385,62 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
     else:
         assert results == [expected, expected]
     assert config.transfer_group_ids == (0, 1, 2)
+
+
+@pytest.mark.parametrize(
+    ("mode", "has_mamba", "refused"),
+    [
+        (MoRIIOMode.WRITE, False, True),
+        (MoRIIOMode.WRITE, True, True),
+        (MoRIIOMode.READ, True, True),
+        (MoRIIOMode.READ, False, False),
+    ],
+)
+def test_handshake_window_reach_mismatch(mode, has_mamba, refused, monkeypatch):
+    """Peers that cut sliding-window spans from N - reach must agree on reach."""
+    peer = moriio_common.MoRIIOAgentMetadata(
+        engine_id="peer",
+        agent_metadata=b"",
+        kv_caches_base_addr=[],
+        num_blocks=1,
+        block_len=1,
+        attn_backend_name="x",
+        sliding_window_reaches=[0, 10, 0],
+    )
+
+    @contextlib.contextmanager
+    def handshake_socket(_socket_type, _path):
+        frame = [b"", msgspec.msgpack.encode(peer)]
+        yield SimpleNamespace(send=lambda _m: None, recv_multipart=lambda: frame)
+
+    class _Validated(Exception):
+        pass
+
+    def register_remote_engine(_metadata):
+        raise _Validated
+
+    monkeypatch.setattr(moriio_connector, "zmq_ctx", handshake_socket)
+    monkeypatch.setattr(moriio_connector, "validate_peer_dcp_layout", Mock())
+    worker = _FakeWorker(
+        mode=mode,
+        _has_mamba=has_mamba,
+        sliding_window_reaches=[0, 7, 0],
+        moriio_wrapper=SimpleNamespace(register_remote_engine=register_remote_engine),
+        dcp_size=1,
+        cp_kv_cache_interleave_size=1,
+        is_producer=mode == MoRIIOMode.WRITE,
+        block_size=16,
+        world_size=1,
+    )
+    worker._non_mla_dcp_layer = lambda: None
+    worker._whole_block_dcp_layer = lambda _size: None
+    expected = (
+        pytest.raises(moriio_common.HandshakeRefusedError, match="reach")
+        if refused
+        else pytest.raises(_Validated)
+    )
+    with expected:
+        worker._moriio_handshake("peer", 6001, 1, "peer", remote_tp_rank=0)
 
 
 def test_split_block_groups_separates_attention_and_mamba():
