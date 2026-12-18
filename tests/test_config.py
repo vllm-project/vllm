@@ -1133,6 +1133,23 @@ def test_hisparse_rejects_pipeline_parallelism(monkeypatch):
         )
 
 
+def test_hisparse_microbatches_only_decode_steps(monkeypatch):
+    config = _hisparse_vllm_config(
+        monkeypatch,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+        ),
+        parallel_config=ParallelConfig(
+            enable_dbo=True,
+            all2all_backend="deepep_low_latency",
+            dbo_decode_token_threshold=8,
+            dbo_prefill_token_threshold=8,
+        ),
+    )
+    assert config.parallel_config.dbo_decode_token_threshold == 8
+    assert config.parallel_config.dbo_prefill_token_threshold == sys.maxsize
+
+
 def test_hisparse_rejects_full_cudagraph_mode(monkeypatch):
     monkeypatch.setattr(
         current_platform,

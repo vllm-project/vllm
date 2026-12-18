@@ -37,6 +37,10 @@ class CUDAGraphStat:
     # No prefill rows, apart from one-token prefills that run as decodes.
     is_decode: bool
 
+    @property
+    def batch(self) -> str:
+        return "decode" if self.is_decode else "prefill"
+
 
 def _markdown_table(headers: list[str], rows: list[list[str]]) -> str:
     widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
@@ -99,21 +103,21 @@ class CUDAGraphLogging:
         self.stats.append(cudagraph_stat)
 
     def summary(self) -> str:
-        groups: dict[tuple[str, bool], list[CUDAGraphStat]] = defaultdict(list)
+        groups: dict[tuple[str, str], list[CUDAGraphStat]] = defaultdict(list)
         for stat in self.stats:
-            groups[(stat.runtime_mode, stat.is_decode)].append(stat)
+            groups[(stat.runtime_mode, stat.batch)].append(stat)
         num_steps = len(self.stats)
         rows = []
         for mode in ("FULL", "PIECEWISE", "NONE"):
-            for is_decode in (True, False):
-                if not (group := groups.get((mode, is_decode))):
+            for batch in ("decode", "prefill"):
+                if not (group := groups.get((mode, batch))):
                     continue
                 tokens = sum(s.num_unpadded_tokens for s in group)
                 padded = sum(s.num_padded_tokens for s in group)
                 rows.append(
                     [
                         mode,
-                        "decode" if is_decode else "prefill",
+                        batch,
                         str(len(group)),
                         f"{len(group) / num_steps:.1%}",
                         f"{tokens / len(group):.0f}",
@@ -145,7 +149,7 @@ class CUDAGraphLogging:
                     str(s.num_padded_tokens),
                     str(s.num_paddings),
                     s.runtime_mode,
-                    "decode" if s.is_decode else "prefill",
+                    s.batch,
                     str(count),
                 ]
                 for s, count in counts
