@@ -18,6 +18,7 @@
 
 import json
 
+import msgspec
 import numpy as np
 import pytest
 import ray
@@ -217,10 +218,19 @@ CASES = {
     "tp8-ep-packed-proj": (8, "ep", (False, False), (1, 16)),
     "tp8-ep-ring8": (8, "ep", (False, False), (1, 2, 7, 14, 16)),
     "tp8-ep-ring32": (8, "ep", (False, False), (1, 2, 7, 14, 16)),
+    "tp8-ep-row-skip": (8, "ep", (False, False), (1, 7, 14, 16)),
+    "tp8-ep-ring8-row-skip": (8, "ep", (False, False), (1, 7, 14)),
 }
 # cases with the ring placement (`KernelConfig.ring_expert_copies`): H copies a
 # block of the previous rank's experts, each block's first H at load
-RING = {"tp8-ep-ring8": 8, "tp8-ep-ring32": 32}
+RING = {"tp8-ep-ring8": 8, "tp8-ep-ring32": 32, "tp8-ep-ring8-row-skip": 8}
+# cases with w2 in the row layout (`AmdKernelsConfig.ergo_relu2_row_skip`): the
+# routed down reads only the rows ReLU² leaves live. Without the ring, the
+# dense build (AITER's layout) also runs on the same inputs and must agree
+# exactly: same kernel and inputs, and a dead row only adds exact zeros, so the
+# FP32 accumulation order is unchanged. The ring case has no dense run: a second
+# launch a step would move the ring's epoch-driven table switch.
+ROW_SKIP = {"tp8-ep-row-skip", "tp8-ep-ring8-row-skip"}
 # cases whose KV cache passes 4 GiB, a buffer store's 32-bit offset, with the
 # launch's slots in the blocks past it
 KV_PAST_4GIB = {"tp8-ep-kv-past-4gib"}
@@ -244,6 +254,7 @@ class _Rank:
         self.h, self.local = L.HIDDEN, L.local(tp)
         self.qh, self.kvh = L.qh(tp), L.kvh(tp)
         self.ids = torch.empty(0, dtype=torch.long)  # the last reference's picks
+        self.dead_rows = 0  # rows no pick of a slot reaches, over the references
 
     def randn(self, seed, shape, scale=1.0, dtype=torch.float32):
         g = torch.Generator(device=self.device).manual_seed(seed)
@@ -375,11 +386,9 @@ class _Rank:
             if t.numel() == 0:
                 continue
             g = xq[t] @ dequant_mxfp4(w1[le], w1s[le]).t()
-            y = (
-                _mxfp8_values(torch.relu(g).square())
-                @ dequant_mxfp4(w2[le], w2s[le]).t()
-            )
-            y = bf16_rne(y)
+            a = _mxfp8_values(torch.relu(g).square())
+            self.dead_rows += int((a == 0).all(0).sum())
+            y = bf16_rne(a @ dequant_mxfp4(w2[le], w2s[le]).t())
             y = bf16_rne(y * _rstd(y) * self.w["enorm"][le].to(F64))
             part.index_add_(0, t, y * weights[t, k, None])
         return part
@@ -498,6 +507,7 @@ def _rstd(x: torch.Tensor) -> torch.Tensor:
 def _check_layer(
     tp: int, rank: int, device, experts: str, mxfp8, widths,
     kv_past_4gib: bool = False, packed: bool = False, ring: int = 0,
+    w2_rows: bool = False,
 ) -> None:  # fmt: skip
     from vllm.distributed import get_tp_group
     from vllm.models.ergo.amd.mono import layer as K
@@ -521,6 +531,18 @@ def _check_layer(
 
     me = _Rank(tp, rank, device)
     ep = me.weights(mxfp8)
+    dense = None
+    if w2_rows:
+        from amd_kernels.moe import prepare_relu2_norm_expert_weights
+
+        if not ring:
+            dense = {n: ep[n].clone() for n in ("w2", "w2s")}
+        # w2 re-laid in place, as the experts route does at load
+        got = prepare_relu2_norm_expert_weights(
+            ep["w13"], ep["w13s"], ep["w2"], ep["w2s"], me.L.TOPK,
+            shuffled=True, tokens=max(widths), w2_rows=True,
+        )  # fmt: skip
+        assert not isinstance(got, str), got
     # TP-sharded: this rank's slices of every expert
     tensors = ep | (me.tp_experts() if experts == "tp" else {})
     if ring:
@@ -551,15 +573,27 @@ def _check_layer(
                 wo_packed=packed,
                 wqkv_packed=packed,
                 ring=pool_slots(ring, 32) if ring else 0,
+                w2_rows=w2_rows,
             )
             # every rank compiles before the first launch's waits start
             compile_only(K.build_layer(key))
             scratch = torch.zeros(
-                K.scratch_bytes(K.scratch_layout(s, tp)),
+                K.scratch_bytes(K.scratch_layout(s, tp, w2_rows)),
                 dtype=torch.uint8,
                 device=device,
             )
             K.arm_scratch(scratch, s, tp)
+            other = None
+            if dense is not None:
+                dkey = msgspec.structs.replace(key, w2_rows=False)
+                compile_only(K.build_layer(dkey))
+                dscratch = torch.zeros(
+                    K.scratch_bytes(K.scratch_layout(s, tp)),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+                K.arm_scratch(dscratch, s, tp)
+                other = (dkey, tensors | dense, dscratch)
             if ring and not rp.static and s == widths[0]:
                 # a switch the launches cross: this width's first step runs on
                 # the tables in force, its second on the new ones
@@ -569,7 +603,7 @@ def _check_layer(
                 ran = _ran(rp) if ring and not rp.static else None
                 failures += _check_step(
                     me, key, tensors, scratch, peer, epoch, step, kv_past_4gib,
-                    rp if ring else None,
+                    rp if ring else None, other,
                 )  # fmt: skip
                 if ring:
                     copies = _copies(rp, rp.sched.slots[0])
@@ -583,8 +617,10 @@ def _check_layer(
             rp.close()
         peer.close()
     assert not failures, failures
-    # non-vacuity: some step's routing moves picks to the next rank, and below
-    # the full ring some copy sits away from its expert's index
+    # non-vacuity: the row skip's inputs have dead rows; some step's routing
+    # moves picks to the next rank, and below the full ring some copy sits
+    # away from its expert's index
+    assert not w2_rows or me.dead_rows > 0
     assert not ring or moving > 0
     assert (
         not ring
@@ -594,8 +630,11 @@ def _check_layer(
 
 
 def _check_step(
-    me, key, tensors, scratch, peer, epoch, step, kv_past_4gib=False, ring=None
-) -> list[str]:
+    me, key, tensors, scratch, peer, epoch, step, kv_past_4gib=False, ring=None,
+    other=None,
+) -> list[str]:  # fmt: skip
+    """One launch against the reference; `other`: (key, tensors, scratch) of
+    another build that must give the same outputs on the same inputs."""
     from vllm.distributed import get_tp_group
     from vllm.models.ergo.amd.mono import layer as K
     from vllm.models.ergo.amd.mono.common import guard
@@ -618,41 +657,50 @@ def _check_step(
         slots += (blocks - KV_BLOCKS) * KV_BLOCK
     if s > 2:
         slots[-1] = -1  # a padding row
-    out = {
-        "out": torch.zeros(s, L.HIDDEN, dtype=BF, device=device),
-        "res_out": torch.zeros(s, L.HIDDEN, device=device),
-        "q_out": torch.zeros(s, L.qh(tp) * d, dtype=BF, device=device),
-        "k_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
-        "v_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
-        "kv_cache": torch.zeros(
-            blocks, kvh, KV_BLOCK, 2 * d, dtype=torch.uint8, device=device
-        ),
-    }
-    args = tensors | x | out
-    args |= {
-        "positions": positions,
-        "slot_mapping": slots,
-        "k_scale": torch.full((1,), K_SCALE, device=device),
-        "v_scale": torch.full((1,), V_SCALE, device=device),
-    }
-    epoch[:1].add_(1)
-    if ring is not None:
-        ring.set_phase(epoch)
-    torch.accelerator.synchronize()
-    torch.distributed.barrier(group=get_tp_group().cpu_group)
-    K.run_layer(
-        key, args, scratch=scratch, peers=peer.addresses, rank=rank,
-        epoch=epoch, layer=0, front=True, rope=True, kv=2,
-    )  # fmt: skip
-    torch.accelerator.synchronize()
+
+    def launch(key, tensors, scratch) -> dict:
+        out = {
+            "out": torch.zeros(s, L.HIDDEN, dtype=BF, device=device),
+            "res_out": torch.zeros(s, L.HIDDEN, device=device),
+            "q_out": torch.zeros(s, L.qh(tp) * d, dtype=BF, device=device),
+            "k_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
+            "v_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
+            "kv_cache": torch.zeros(
+                blocks, kvh, KV_BLOCK, 2 * d, dtype=torch.uint8, device=device
+            ),
+        }
+        args = tensors | x | out
+        args |= {
+            "positions": positions,
+            "slot_mapping": slots,
+            "k_scale": torch.full((1,), K_SCALE, device=device),
+            "v_scale": torch.full((1,), V_SCALE, device=device),
+        }
+        epoch[:1].add_(1)
+        if ring is not None:
+            ring.set_phase(epoch)
+        torch.accelerator.synchronize()
+        torch.distributed.barrier(group=get_tp_group().cpu_group)
+        K.run_layer(
+            key, args, scratch=scratch, peers=peer.addresses, rank=rank,
+            epoch=epoch, layer=0, front=True, rope=True, kv=2,
+        )  # fmt: skip
+        torch.accelerator.synchronize()
+        return out
+
     where = f"rank {rank} rows {s} step {step}"
+    bad: dict = {}
+    out = launch(key, tensors, scratch)
+    if other is not None:
+        got = launch(*other)
+        if diff := [n for n in out if not torch.equal(out[n], got[n])]:
+            bad["unequal to the other build"] = diff
     errors = epoch[list(guard.ERROR_WORDS)].tolist()
     if any(errors):
         return [f"{where}: guard error words {errors}"]
     ref = me.reference(x)
     me.ids = ref["ids"]
     rows = ref["clear"]
-    bad: dict = {}
     if int((~rows).sum()) > max(1, s // 4):
         bad["near-tie rows"] = int((~rows).sum())
     # bf16 / fp32 stores of the same values, fp32 accumulation in a different
@@ -690,7 +738,7 @@ def _worker(monkeypatch, tp_size, pp_size, rank, port, case) -> None:
         _, experts, mxfp8, widths = CASES[case]
         _check_layer(
             tp_size, rank, device, experts, mxfp8, widths, case in KV_PAST_4GIB,
-            case in PACKED_PROJ, RING.get(case, 0),
+            case in PACKED_PROJ, RING.get(case, 0), case in ROW_SKIP,
         )  # fmt: skip
 
 
@@ -711,4 +759,6 @@ def test_layer_launch_matches_the_reference(
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
+    if case in ROW_SKIP and not M.w2_rows_ready():
+        pytest.skip("needs amd_kernels with w2 rows")
     multi_process_parallel(monkeypatch, tp, 1, _remote(case))
