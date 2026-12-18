@@ -92,6 +92,14 @@ class SimpleCPUOffloadWorker:
         self._pending_store_event_indices: set[int] = set()
         # Completed store events to report via build_connector_worker_meta
         self._completed_store_events: dict[int, int] = {}
+        # Store events whose copy raised, reported the same way
+        self._failed_store_events: dict[int, int] = {}
+        # Store event indices whose copy raised, kept until the event is
+        # reported (a failure behind an in-flight store waits for a later step)
+        self._store_failures: set[int] = set()
+        # Request ids whose load copy raised, drained by the connector's
+        # get_transfer_results() as failed_recving.
+        self._failed_recving_req_ids: set[str] = set()
 
     def register_kv_caches(self, kv_caches: "KVCacheViews") -> None:
         """Register GPU KV caches and allocate pinned CPU tensors.
@@ -335,22 +343,83 @@ class SimpleCPUOffloadWorker:
                 if req_ids := self._load_event_to_reqs.get(j):
                     finished_recving.update(req_ids)
 
+        backend = self._backend
+        if backend is not None:
+            for j in backend.take_failed_load_events():
+                self._pending_load_event_indices.discard(j)
+                req_ids = self._load_event_to_reqs.get(j)
+                if req_ids:
+                    # A failed restore still finishes recving: the request is
+                    # reported here and recomputed, never resumed on a hole.
+                    finished_recving.update(req_ids)
+                    self._failed_recving_req_ids.update(req_ids)
+
         return None, finished_recving or None
 
+    def take_failed_recving(self) -> set[str]:
+        """Drain the req_ids whose load copy failed since the last call."""
+        failed = self._failed_recving_req_ids
+        self._failed_recving_req_ids = set()
+        return failed
+
     def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
-        """Return completed store events since the last call."""
+        """Return completed and failed store events since the last call."""
+        # Polled before the drain: a failed copy records its event index before
+        # it appends the completing event, so any failure the poll can see is
+        # already drained below. Failures are held across steps, because the
+        # poll stops at an earlier in-flight store.
+        store_wm = -1
         if self._pending_store_event_indices:
             store_wm = self._poll_stream_events(is_store=True)
-            for j in [j for j in self._pending_store_event_indices if j <= store_wm]:
-                self._pending_store_event_indices.discard(j)
+        backend = self._backend
+        if backend is not None:
+            self._store_failures |= backend.take_store_failures()
+        for j in [j for j in self._pending_store_event_indices if j <= store_wm]:
+            self._pending_store_event_indices.discard(j)
+            if j in self._store_failures:
+                self._store_failures.discard(j)
+                self._failed_store_events[j] = 1
+            else:
                 self._completed_store_events[j] = 1
-        if not self._completed_store_events:
+        # A failed index whose event is no longer pending cannot be classified
+        # again, so report it now instead of stranding it.
+        stranded = [
+            j
+            for j in self._store_failures
+            if j not in self._pending_store_event_indices
+        ]
+        for j in stranded:
+            self._store_failures.discard(j)
+            self._failed_store_events[j] = 1
+        if not self._completed_store_events and not self._failed_store_events:
             return None
         meta = SimpleCPUOffloadWorkerMetadata(
             completed_store_events=self._completed_store_events,
+            failed_store_events=self._failed_store_events,
         )
         self._completed_store_events = {}
+        self._failed_store_events = {}
         return meta
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """Return GPU block ids whose load copy failed since the last call.
+
+        Reported to the engine as `invalid_block_ids`, so a request whose
+        restore did not land is recomputed instead of resuming on a hole.
+        """
+        backend = self._backend
+        if backend is None:
+            return set()
+        failed = backend.take_load_failures()
+        kv_cache_config = self.kv_cache_config
+        if kv_cache_config is None or len(kv_cache_config.kv_cache_groups) > 1:
+            # The scheduler raises on invalid_block_ids once a model has more
+            # than one KV cache group, which would drop the whole step, so the
+            # failure has to travel as failed_recving instead. The group count
+            # is what decides this -- not nixl's `_is_hmr_required`, which also
+            # matches on the group manager type.
+            return set()
+        return failed
 
     def handle_preemptions(
         self, kv_connector_metadata: SimpleCPUOffloadMetadata

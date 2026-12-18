@@ -45,9 +45,14 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
     `aggregate()` sums counts across workers within a step.
     The scheduler-side manager accumulates across steps and processes
     a store completion only when count reaches `world_size`.
+
+    `failed_store_events` holds event indices whose store copy raised on that
+    worker. Any worker failing is enough: the manager drops the transfer
+    without caching the blocks.
     """
 
     completed_store_events: dict[int, int]
+    failed_store_events: dict[int, int] = field(default_factory=dict)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -56,4 +61,9 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
         merged = dict(self.completed_store_events)
         for k, v in other.completed_store_events.items():
             merged[k] = merged.get(k, 0) + v
-        return SimpleCPUOffloadWorkerMetadata(completed_store_events=merged)
+        merged_failed = dict(self.failed_store_events)
+        for k, v in other.failed_store_events.items():
+            merged_failed[k] = merged_failed.get(k, 0) + v
+        return SimpleCPUOffloadWorkerMetadata(
+            completed_store_events=merged, failed_store_events=merged_failed
+        )

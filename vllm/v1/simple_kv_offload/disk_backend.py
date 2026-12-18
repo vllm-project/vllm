@@ -19,6 +19,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.host_memory import pin_tensor
+from vllm.v1.simple_kv_offload.copy_backend import CopyFailures
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
     CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
@@ -65,6 +66,8 @@ class DiskBackend:
         self._store_stream: torch.cuda.Stream | None = None
         self._store_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._load_queue: queue.SimpleQueue = queue.SimpleQueue()
+        # Copies that raised, drained by the worker on the next step.
+        self._failures = CopyFailures()
         self._store_thread: threading.Thread | None = None
         self._load_thread: threading.Thread | None = None
         self._shutdown: bool = False
@@ -198,6 +201,27 @@ class DiskBackend:
         q = self._store_queue if is_store else self._load_queue
         q.put((src_blocks, dst_blocks, event_idx, events_list, wait_event))
 
+    def take_load_failures(self) -> set[int]:
+        """Drain the block ids whose load copy failed (GPU blocks)."""
+        with self._failures.lock:
+            failed = set(self._failures.loads)
+            self._failures.loads.clear()
+            return failed
+
+    def take_store_failures(self) -> set[int]:
+        """Drain the event indices whose store copy failed."""
+        with self._failures.lock:
+            failed = set(self._failures.stores)
+            self._failures.stores.clear()
+            return failed
+
+    def take_failed_load_events(self) -> set[int]:
+        """Drain the event indices whose load copy failed."""
+        with self._failures.lock:
+            failed = set(self._failures.load_events)
+            self._failures.load_events.clear()
+            return failed
+
     def shutdown(self) -> None:
         if self._shutdown:
             return
@@ -244,11 +268,24 @@ class DiskBackend:
             if item is None:
                 return
             (src_blocks, dst_blocks, event_idx, events_list, wait_event) = item
-            if wait_event is not None:
-                stream.wait_event(wait_event)
-            self._do_store(src_blocks, dst_blocks, stream)
-            event = torch.Event()
-            event.record(stream)
+            try:
+                if wait_event is not None:
+                    stream.wait_event(wait_event)
+                self._do_store(src_blocks, dst_blocks, stream)
+                event = torch.Event()
+                event.record(stream)
+            except Exception:
+                # A raise here would end this thread, so every later store
+                # would silently never complete and the block it was copying
+                # would stay pinned forever. Report the event and complete the
+                # item so the high-water mark advances.
+                logger.exception(
+                    "Disk store of %d blocks failed; dropping the transfer",
+                    len(dst_blocks),
+                )
+                with self._failures.lock:
+                    self._failures.stores.add(event_idx)
+                event = torch.Event()
             events_list.append((event_idx, event))
 
     def _writev_slot(self, buf_slot: int, file_offset: int) -> None:
@@ -280,9 +317,24 @@ class DiskBackend:
             (src_blocks, dst_blocks, event_idx, events_list, wait_event) = item
             if wait_event is not None:
                 stream.wait_event(wait_event)
-            self._do_load(src_blocks, dst_blocks, stream)
-            event = torch.Event()
-            event.record(stream)
+            try:
+                self._do_load(src_blocks, dst_blocks, stream)
+                event = torch.Event()
+                event.record(stream)
+            except Exception:
+                # A raise here would end this thread, so every later load would
+                # silently never complete and get_finished would hang. Report
+                # the blocks and complete the item instead: the worker marks
+                # them invalid so the request is recomputed, not resumed on a
+                # hole.
+                logger.exception(
+                    "Disk load of %d blocks failed; reporting them invalid",
+                    len(dst_blocks),
+                )
+                with self._failures.lock:
+                    self._failures.loads.update(dst_blocks)
+                    self._failures.load_events.add(event_idx)
+                event = torch.Event()
             events_list.append((event_idx, event))
 
     def _do_store(
@@ -304,9 +356,15 @@ class DiskBackend:
                 prev[0].synchronize()
                 self._writev_slot(buf_slot, prev[1])
 
-            copy_blocks([gpu_blk], [buf_slot], self._store_params)
-            ev = torch.Event()
-            ev.record(stream)
+            try:
+                copy_blocks([gpu_blk], [buf_slot], self._store_params)
+                ev = torch.Event()
+                ev.record(stream)
+            except Exception:
+                # Report the whole transfer: a partially written block is not
+                # cacheable, and the manager drops the event rather than hashing
+                # host memory that never received the data.
+                raise
             pending[buf_slot] = (ev, disk_slot * self._total_block_bytes)
 
         for slot, last in enumerate(pending):
@@ -331,11 +389,22 @@ class DiskBackend:
             if prev is not None:
                 prev.synchronize()
 
-            self._readv_slot(buf_slot, disk_slot * self._total_block_bytes)
+            try:
+                self._readv_slot(buf_slot, disk_slot * self._total_block_bytes)
 
-            copy_blocks([buf_slot], [gpu_blk], self._load_params)
-            ev = torch.Event()
-            ev.record(stream)
+                copy_blocks([buf_slot], [gpu_blk], self._load_params)
+                ev = torch.Event()
+                ev.record(stream)
+            except BaseException:
+                # A slot that raised leaves earlier DMA in flight. The caller
+                # reports these blocks invalid, and the engine frees or reuses
+                # them as soon as it has the report, so wait for that DMA before
+                # letting the exception out.
+                for queued in prev_dma_events:
+                    if queued is not None:
+                        with contextlib.suppress(Exception):
+                            queued.synchronize()
+                raise
             prev_dma_events[buf_slot] = ev
 
         for ev in prev_dma_events:
