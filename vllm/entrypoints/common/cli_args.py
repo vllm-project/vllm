@@ -422,7 +422,7 @@ class FrontendArgs(BaseFrontendArgs):
     """Total seconds that endpoint plugin drains may run during shutdown, out of
     `--shutdown-timeout`. Must be at least 0 and less than `--shutdown-timeout`.
     If unset, drains get half of `--shutdown-timeout`. Engine shutdown gets the
-    time that remains, and at least the part not given to drains."""
+    time that remains."""
 
     @classmethod
     def _customize_cli_kwargs(

@@ -306,26 +306,37 @@ async def serve_http(
             else getattr(app.state, "vllm_config", None)
         )
         timeout = vllm_config.shutdown_timeout if vllm_config is not None else 0
-        remaining = await drain_endpoint_plugins(app.state, timeout)
+        # Plugin drains and engine shutdown share one deadline for requests.
+        abort_task = (
+            loop.create_task(_abort_after(engine_client, timeout))
+            if engine_client is not None and timeout > 0
+            else None
+        )
+        try:
+            remaining = await drain_endpoint_plugins(app.state, timeout)
 
-        if engine_client is not None:
-            mode = "abort" if remaining == 0 else "drain"
+            if engine_client is not None:
+                mode = "abort" if remaining == 0 else "drain"
 
-            logger.info(
-                "[shutdown] API server: stopping engine client mode=%s timeout=%.1fs",
-                mode,
-                remaining,
-            )
+                logger.info(
+                    "[shutdown] API server: stopping engine client mode=%s "
+                    "timeout=%.1fs",
+                    mode,
+                    remaining,
+                )
 
-            # EngineCore aborts what is left at the drain deadline; give it time
-            # to deliver those aborts and tear down before it is killed.
-            engine_timeout = (
-                (remaining + _ENGINE_TEARDOWN_S) if timeout > 0 else timeout
-            )
-            await loop.run_in_executor(
-                None, partial(engine_client.shutdown, timeout=engine_timeout)
-            )
-            logger.info_once("[shutdown] API server: engine client stopped")
+                # Requests left at the drain deadline are aborted; give EngineCore
+                # time to process those aborts and tear down before it is killed.
+                engine_timeout = (
+                    (remaining + _ENGINE_TEARDOWN_S) if timeout > 0 else timeout
+                )
+                await loop.run_in_executor(
+                    None, partial(engine_client.shutdown, timeout=engine_timeout)
+                )
+                logger.info_once("[shutdown] API server: engine client stopped")
+        finally:
+            if abort_task is not None:
+                abort_task.cancel()
 
         server.cancel_startup()
         # Finish binding before requesting exit: older Uvicorn otherwise skips
@@ -365,6 +376,16 @@ async def serve_http(
             watchdog_task.cancel()
         if ssl_cert_refresher:
             ssl_cert_refresher.stop()
+
+
+async def _abort_after(engine_client: EngineClient, timeout: float) -> None:
+    """Abort the client's unfinished requests once `timeout` seconds pass."""
+    await asyncio.sleep(timeout)
+    logger.info("[shutdown] API server: shutdown timeout expired; aborting requests")
+    try:
+        await engine_client.abort_all()
+    except Exception:
+        logger.exception("[shutdown] API server: failed to abort requests")
 
 
 async def watchdog_loop(server: uvicorn.Server, engine: EngineClient):

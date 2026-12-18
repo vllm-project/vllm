@@ -165,9 +165,9 @@ class SupportsDrain(Protocol):
         await all owned work so it cannot submit later engine requests. The
         server does not track plugin sessions or provide an abort hook.
 
-        Hooks run concurrently under a shared deadline. Cancellation cleanup
-        remains cooperative: a hook that ignores it holds shutdown before
-        engine shutdown. `stop` runs after it settles.
+        Hooks run concurrently under a shared deadline and are then cancelled.
+        The server waits for cancelled hooks to settle until `--shutdown-timeout`
+        expires, then continues engine shutdown and `stop` without them.
         """
         ...
 
@@ -508,9 +508,10 @@ def _endpoint_plugin_ready(plugin: SupportsReady, name: str, state: State) -> bo
 
 async def drain_endpoint_plugins(state: State, shutdown_timeout: float) -> float:
     """Run plugin drains concurrently in their share of `shutdown_timeout`, once
-    the caller has set `state.draining`. Return the seconds left for engine
-    shutdown, never less than the engine's share."""
+    the caller has set `state.draining`. Return the seconds left of
+    `shutdown_timeout`; drains still running then are left behind."""
     start = time.monotonic()
+    shutdown_deadline = start + shutdown_timeout
     drain_timeout = getattr(
         getattr(state, "args", None), "endpoint_plugin_drain_timeout", None
     )
@@ -547,25 +548,34 @@ async def drain_endpoint_plugins(state: State, shutdown_timeout: float) -> float
         )
     for task in pending:
         task.cancel()
-    # Like a TaskGroup, defer repeated cancellation until the drains settle.
-    while pending:
+    # Like a TaskGroup, defer repeated cancellation until the drains settle, but
+    # not past the shutdown deadline.
+    while pending and (left := shutdown_deadline - time.monotonic()) > 0:
         try:
-            await asyncio.wait(pending)
+            await asyncio.wait(pending, timeout=left)
         except asyncio.CancelledError:
             cancelled = True
         pending = [task for task in pending if not task.done()]
+    if pending:
+        logger.warning(
+            "Endpoint plugin drains did not settle by the shutdown deadline; "
+            "continuing shutdown without: %s",
+            ", ".join(tasks[task] for task in pending),
+        )
+    for task in pending:
+        _abandoned_tasks.add(task)
+        task.add_done_callback(_abandoned_tasks.discard)
     if cancelled:
         raise asyncio.CancelledError
-    elapsed = time.monotonic() - start
-    return max(shutdown_timeout - drain_timeout, shutdown_timeout - elapsed)
+    return max(0.0, shutdown_deadline - time.monotonic())
 
 
-# Plugin tasks whose `stop` outlived the time limit, referenced until they end.
-_abandoned_stop_tasks: set[asyncio.Task] = set()
+# Plugin tasks that outlived their time limit, referenced until they end.
+_abandoned_tasks: set[asyncio.Task] = set()
 
 
 def _discard_abandoned_stop_task(name: str, task: asyncio.Task) -> None:
-    _abandoned_stop_tasks.discard(task)
+    _abandoned_tasks.discard(task)
     # Retrieve the exception so the event loop does not report it.
     if not task.cancelled() and (error := task.exception()) is not None:
         logger.debug(
@@ -597,7 +607,7 @@ async def _stop_endpoint_plugin(lifecycle: _PluginLifecycle, deadline: float) ->
             task.cancel()
     if not task.done():
         task.cancel()
-        _abandoned_stop_tasks.add(task)
+        _abandoned_tasks.add(task)
         task.add_done_callback(partial(_discard_abandoned_stop_task, name))
         return False
     try:

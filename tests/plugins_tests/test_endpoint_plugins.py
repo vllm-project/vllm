@@ -21,6 +21,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import warnings
 from argparse import Namespace
@@ -498,13 +499,36 @@ class _ServingEngineClient(_FakeEngineClient):
         self.errored = False
         self.is_running = True
         self.should_keep_api_server_alive = False
+        self.aborted_at: float | None = None
 
     async def check_health(self) -> None:
         pass
 
+    async def abort_all(self) -> None:
+        self.aborted_at = time.monotonic()
+
     def shutdown(self, timeout: float | None = None) -> None:
         self.shutdown_allowance = timeout
         self.events.append("engine_shutdown")
+
+
+class _EngineWithRequests(_ServingEngineClient):
+    """Engine double with unfinished requests: like EngineCore, `shutdown`
+    returns once they are aborted, or when its timeout ends."""
+
+    def __init__(self, events: list[str], shutdown_timeout: float):
+        super().__init__(events, shutdown_timeout)
+        self.requests_aborted = threading.Event()
+
+    async def abort_all(self) -> None:
+        await super().abort_all()
+        self.events.append("abort_all")
+        self.requests_aborted.set()
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        super().shutdown(timeout)
+        self.requests_aborted.wait(timeout)
+        self.events.append("engine_stopped")
 
 
 class _NativeServing:
@@ -1773,9 +1797,9 @@ async def test_accepted_owner_finishes_before_engine_shutdown(monkeypatch):
         "stop:dummy_admin_endpoint_plugin",
     ]
     assert engine.shutdown_allowance is not None
-    # Drains finished early, and engine shutdown gets at least half of 30 s
-    # plus its teardown time.
-    assert 20 <= engine.shutdown_allowance < 35
+    # Drains finished early, so engine shutdown gets nearly all of 30 s plus
+    # its 5 s teardown time.
+    assert 30 < engine.shutdown_allowance <= 35
 
 
 @pytest.mark.asyncio
@@ -1806,7 +1830,8 @@ async def test_drain_timeout_isolates_errors_and_settles_peers(
     assert events.index("settled:healthy") < events.index("settled:hanging")
     assert events.index("settled:hanging") < events.index("engine_shutdown")
     assert events.index("engine_shutdown") < events.index("stop:error")
-    assert engine.shutdown_allowance == 5.5
+    assert engine.shutdown_allowance is not None
+    assert 5 < engine.shutdown_allowance <= 5.5
     assert _messages(plugin_logs, "deadline") == [
         (
             "Endpoint plugin drain deadline expired; cancelling drains still "
@@ -1820,7 +1845,8 @@ async def test_drain_past_half_the_shutdown_timeout_leaves_engine_the_rest(
     monkeypatch,
 ):
     """Plugin drains get the first half of `--shutdown-timeout`: a drain still
-    running then is cancelled, and engine shutdown gets the other half."""
+    running then is cancelled, and engine shutdown gets the other half plus its
+    teardown time."""
     events: list[str] = []
     plugin = _DrainPlugin(events)
     engine = _ServingEngineClient(events, shutdown_timeout=1)
@@ -1830,14 +1856,15 @@ async def test_drain_past_half_the_shutdown_timeout_leaves_engine_the_rest(
         await _wait_closed(task)
     assert not plugin.release.is_set()
     assert events == ["drain:drain", "settled:drain", "engine_shutdown", "stop:drain"]
-    assert engine.shutdown_allowance == 5.5
+    assert engine.shutdown_allowance is not None
+    assert 5 < engine.shutdown_allowance <= 5.5
 
 
 @pytest.mark.asyncio
 async def test_drain_past_the_drain_timeout_leaves_engine_the_rest(monkeypatch):
     """`--endpoint-plugin-drain-timeout` replaces the half split: a drain still
     running after 1 of 3 seconds is cancelled, and engine shutdown gets the
-    other 2 seconds rather than 1.5."""
+    other 2 seconds rather than 1.5, plus its teardown time."""
     events: list[str] = []
     plugin = _DrainPlugin(events)
     engine = _ServingEngineClient(events, shutdown_timeout=3)
@@ -1852,17 +1879,19 @@ async def test_drain_past_the_drain_timeout_leaves_engine_the_rest(monkeypatch):
         await _wait_closed(task)
     assert not plugin.release.is_set()
     assert events == ["drain:drain", "settled:drain", "engine_shutdown", "stop:drain"]
-    assert engine.shutdown_allowance == 7
+    assert engine.shutdown_allowance is not None
+    assert 6 < engine.shutdown_allowance <= 7
 
 
 @pytest.mark.asyncio
-async def test_drain_deadline_warning_is_logged_before_drains_settle(
+async def test_drain_that_ignores_cancellation_is_left_at_the_shutdown_deadline(
     monkeypatch, plugin_logs
 ):
-    """The warning names the drains still running when the deadline expires,
-    before they are cancelled, so a drain that ignores cancellation is named
-    while it holds shutdown. Settling after the whole `--shutdown-timeout`
-    still leaves engine shutdown its share."""
+    """The first warning names the drains still running when the drain deadline
+    expires, before they are cancelled. A drain that ignores cancellation is
+    named again and left running when `--shutdown-timeout` expires, so engine
+    shutdown and `stop` run on time, and engine shutdown gets only its
+    teardown time."""
     events: list[str] = []
     release = asyncio.Event()
 
@@ -1873,27 +1902,68 @@ async def test_drain_deadline_warning_is_logged_before_drains_settle(
                     await release.wait()
             events.append("settled:ignores")
 
-    warning = (
-        "Endpoint plugin drain deadline expired; cancelling drains still "
-        "running: ignores"
-    )
     engine = _ServingEngineClient(events, shutdown_timeout=1)
     plugin = _IgnoresCancellation(events, "ignores")
-    try:
-        async with _serving(monkeypatch, [plugin], engine) as (state, task, _):
+    async with _serving(monkeypatch, [plugin], engine) as (state, task, _):
+        try:
             await _wait_started(state, task)
             state.request_shutdown()
             async with asyncio.timeout(_TIMEOUT_S):
-                while _messages(plugin_logs, "deadline") != [warning]:
+                while "engine_shutdown" not in events:
                     await asyncio.sleep(0.01)
-            assert events == []
-            await asyncio.sleep(0.5)
-            release.set()
             await _wait_closed(task)
-    finally:
-        release.set()
-    assert events == ["settled:ignores", "engine_shutdown", "stop:ignores"]
-    assert engine.shutdown_allowance == 5.5
+        finally:
+            release.set()
+    assert events[:2] == ["engine_shutdown", "stop:ignores"]
+    assert engine.shutdown_allowance == 5
+    assert _messages(plugin_logs, "ignores") == [
+        (
+            "Endpoint plugin drain deadline expired; cancelling drains still "
+            "running: ignores"
+        ),
+        (
+            "Endpoint plugin drains did not settle by the shutdown deadline; "
+            "continuing shutdown without: ignores"
+        ),
+    ]
+    async with asyncio.timeout(_TIMEOUT_S):
+        while events[-1] != "settled:ignores":
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_unfinished_requests_are_aborted_at_the_shutdown_deadline(
+    monkeypatch,
+):
+    """Plugin drains and engine shutdown share `--shutdown-timeout`. A drain cut
+    off after 2 of 3 seconds leaves engine shutdown 1 second plus its teardown
+    time, and the requests still unfinished at 3 seconds are aborted while
+    engine shutdown waits, before the engine processes are killed."""
+    events: list[str] = []
+    plugin = _DrainPlugin(events)
+    engine = _EngineWithRequests(events, shutdown_timeout=3)
+    drain_timeout = "--endpoint-plugin-drain-timeout=2"
+    async with _serving(monkeypatch, [plugin], engine, drain_timeout) as (
+        state,
+        task,
+        _,
+    ):
+        await _wait_started(state, task)
+        start = time.monotonic()
+        state.request_shutdown()
+        await _wait_closed(task)
+    assert events == [
+        "drain:drain",
+        "settled:drain",
+        "engine_shutdown",
+        "abort_all",
+        "engine_stopped",
+        "stop:drain",
+    ]
+    assert engine.aborted_at is not None
+    assert 3 <= engine.aborted_at - start < 4
+    assert engine.shutdown_allowance is not None
+    assert 5.5 < engine.shutdown_allowance <= 6
 
 
 @pytest.mark.asyncio
