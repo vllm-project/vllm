@@ -920,6 +920,13 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
             seq_len, num_videos, max_frames_per_video=max_frames_per_video
         )
 
+    def get_max_image_tokens(self) -> int:
+        max_tokens = super().get_max_image_tokens()
+        pruning_spec = self.ctx.get_mm_config().get_vision_pruning_spec()
+        if pruning_spec is not None and pruning_spec[0] in IMAGE_PRUNING_METHODS:
+            return rate_compute_retained_tokens_count(max_tokens, pruning_spec[1])
+        return max_tokens
+
     def get_max_video_tokens(
         self,
         seq_len: int,

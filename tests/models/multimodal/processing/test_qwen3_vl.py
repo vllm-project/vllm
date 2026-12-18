@@ -347,6 +347,7 @@ def test_processor_image_pruning_reduces_placeholders(
 
     grid_thw = processed["mm_kwargs"].get_data()["image_grid_thw"][0]
     assert isinstance(grid_thw, torch.Tensor)
+    assert isinstance(processor.info, Qwen3VLProcessingInfo)
     merge_length = processor.info.get_image_processor().merge_size ** 2
     full_tokens = int(grid_thw.prod()) // merge_length
 
@@ -1084,3 +1085,42 @@ def test_video_budget_rejects_num_frames_before_sampling(
     monkeypatch.setattr(np, "linspace", fail_sampling)
     with pytest.raises(VLLMValidationError, match="VLLM_MAX_MEDIA_PREPROCESSING_BYTES"):
         process(64)
+
+
+@pytest.mark.parametrize("vision_pruning_rate", [0.5, 0.75])
+def test_qwen3_vl_rate_image_pruning_encoder_budget(
+    vision_pruning_rate: float,
+) -> None:
+    """`get_max_image_tokens()` reflects RATE pruning so `MultiModalBudget`
+    does not size encoder cache to unpruned tokens and then profile `1/(1-q)`
+    max-size images simultaneously during warmup.
+    """
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.multimodal.encoder_budget import MultiModalBudget
+
+    base_args = EngineArgs(
+        model="Qwen/Qwen3-VL-4B-Instruct",
+        max_model_len=8192,
+        limit_mm_per_prompt={"image": 2, "video": 0},
+    )
+    pruned_args = EngineArgs(
+        model="Qwen/Qwen3-VL-4B-Instruct",
+        max_model_len=8192,
+        limit_mm_per_prompt={"image": 2, "video": 0},
+        vision_pruning_rate=vision_pruning_rate,
+        vision_pruning_method="rate",
+    )
+
+    base_budget = MultiModalBudget(
+        base_args.create_engine_config(), MULTIMODAL_REGISTRY, enable_cache=False
+    )
+    pruned_budget = MultiModalBudget(
+        pruned_args.create_engine_config(), MULTIMODAL_REGISTRY, enable_cache=False
+    )
+
+    expected_max_tokens = rate_retained_tokens_count(
+        base_budget.mm_max_toks_per_item["image"], vision_pruning_rate
+    )
+    assert pruned_budget.mm_max_toks_per_item["image"] == expected_max_tokens
+    assert pruned_budget.get_encoder_budget() == expected_max_tokens
+    assert len(pruned_budget.get_dummy_encoder_profile_inputs()) == 1
