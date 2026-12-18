@@ -731,6 +731,7 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
         use_dcp: bool = False,
         use_rswa: bool = False,
         use_hisparse: bool = False,
+        has_logits_soft_cap: bool = False,
     ) -> list[str]:
         invalid_reasons = super().validate_configuration(
             head_size=head_size,
@@ -753,6 +754,7 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
             use_dcp=use_dcp,
             use_rswa=use_rswa,
             use_hisparse=use_hisparse,
+            has_logits_soft_cap=has_logits_soft_cap,
         )
         # The DCP merge needs an LSE, which the sink and RoPE-free BF16
         # (Triton) paths do not return.

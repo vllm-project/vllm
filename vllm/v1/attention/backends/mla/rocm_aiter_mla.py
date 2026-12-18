@@ -797,6 +797,7 @@ class AiterMLABackend(MLACommonBackend):
         use_dcp: bool = False,
         use_rswa: bool = False,
         use_hisparse: bool = False,
+        has_logits_soft_cap: bool = False,
     ) -> list[str]:
         invalid_reasons = super().validate_configuration(
             head_size=head_size,
@@ -819,6 +820,7 @@ class AiterMLABackend(MLACommonBackend):
             use_dcp=use_dcp,
             use_rswa=use_rswa,
             use_hisparse=use_hisparse,
+            has_logits_soft_cap=has_logits_soft_cap,
         )
         # Arch/signature cannot express this: the backend still advertises
         # fp16, so a DSpark draft with kv_cache_dtype="auto" would select

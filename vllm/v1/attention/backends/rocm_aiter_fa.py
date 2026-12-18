@@ -1139,6 +1139,10 @@ class AiterFlashAttentionBackend(AttentionBackend):
     def supports_sliding_window(cls) -> bool:
         return True
 
+    @classmethod
+    def supports_logits_soft_cap(cls) -> bool:
+        return True
+
     @staticmethod
     def get_impl_cls() -> type["AiterFlashAttentionImpl"]:
         return AiterFlashAttentionImpl

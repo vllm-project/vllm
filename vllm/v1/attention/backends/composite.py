@@ -452,6 +452,13 @@ def create_composite_attention_backend(
             )
 
         @classmethod
+        def supports_logits_soft_cap(cls):
+            return all(
+                backend.supports_logits_soft_cap()
+                for backend in (general_backend, causal_backend)
+            )
+
+        @classmethod
         def supports_rswa(cls):
             return all(
                 backend.supports_rswa() for backend in (general_backend, causal_backend)

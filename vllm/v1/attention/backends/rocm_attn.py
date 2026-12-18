@@ -271,6 +271,11 @@ class RocmAttentionImpl(AttentionImpl):
         kv_sharing_target_layer_name: int | None = None,
         sinks: torch.Tensor | None = None,
     ) -> None:
+        if logits_soft_cap:
+            raise NotImplementedError(
+                "ROCM_ATTN does not support logits_soft_cap; use TRITON_ATTN "
+                "or an AITER attention backend instead."
+            )
         self.attn_type = attn_type
         self.num_heads = num_heads
         self.head_size = head_size

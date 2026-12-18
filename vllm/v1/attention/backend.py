@@ -204,6 +204,10 @@ class AttentionBackend(ABC):
         return False
 
     @classmethod
+    def supports_logits_soft_cap(cls) -> bool:
+        return False
+
+    @classmethod
     def supports_rswa(cls) -> bool:
         return False
 
@@ -315,6 +319,7 @@ class AttentionBackend(ABC):
         use_dcp: bool = False,
         use_rswa: bool = False,
         use_hisparse: bool = False,
+        has_logits_soft_cap: bool = False,
     ) -> list[str]:
         invalid_reasons = []
         if not cls.supports_head_size(head_size):
@@ -336,6 +341,8 @@ class AttentionBackend(ABC):
                 invalid_reasons.append("non-MLA not supported")
         if has_sink and not cls.supports_sink():
             invalid_reasons.append("attention sinks not supported")
+        if has_logits_soft_cap and not cls.supports_logits_soft_cap():
+            invalid_reasons.append("logits_soft_cap not supported")
         if use_sparse != cls.is_sparse():
             if use_sparse:
                 invalid_reasons.append("sparse not supported")
