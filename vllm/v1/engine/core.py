@@ -2079,7 +2079,7 @@ class EngineCoreProc(EngineCore):
             return
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
-            if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
+            if self._reject_add(req):
                 return
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
@@ -2113,29 +2113,31 @@ class EngineCoreProc(EngineCore):
                 "Unrecognized input request type encountered: %s", request_type
             )
 
-    def _reject_add_in_shutdown(self, request: Request) -> bool:
-        if self.shutdown_state == EngineShutdownState.RUNNING:
+    def _reject_add(self, request: Request) -> bool:
+        """Reject new requests with a retryable error while the engine is
+        shutting down or paused."""
+        if self.shutdown_state != EngineShutdownState.RUNNING:
+            error = RequestError(
+                code="engine_shutting_down",
+                message="Server is shutting down. Please retry on another instance.",
+                retryable=True,
+            )
+        elif self.reject_new_requests:
+            error = RequestError(
+                code="engine_paused",
+                message="Generation is paused. Please retry after it resumes.",
+                retryable=True,
+            )
+        else:
+            return False
+        # KV cleanup markers and inputs to open streaming sessions are not new work.
+        if request.abort_immediately or self.scheduler.has_request(request.request_id):
             return False
 
         logger.debug(
-            "[shutdown] EngineCore: rejecting new request request_id=%s",
+            "EngineCore: rejecting new request request_id=%s code=%s",
             request.request_id,
-        )
-        self._send_abort_outputs_to_client([request.request_id], request.client_index)
-        return True
-
-    def _reject_add_while_paused(self, request: Request) -> bool:
-        # KV cleanup markers and inputs to open streaming sessions are not new work.
-        if (
-            not self.reject_new_requests
-            or request.abort_immediately
-            or self.scheduler.has_request(request.request_id)
-        ):
-            return False
-        error = RequestError(
-            code="engine_paused",
-            message="Generation is paused. Please retry after it resumes.",
-            retryable=True,
+            error.code,
         )
         self._send_finish_outputs_to_client(
             [request.request_id], request.client_index, FinishReason.ERROR, error
@@ -2842,6 +2844,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 self.current_wave = request_wave
             if (
                 not self.engines_running
+                and not request.abort_immediately  # needs no model execution
                 and self.scheduler.pause_state == PauseState.UNPAUSED
             ):
                 # Engines alone start waves: have the coordinator wake the others.
