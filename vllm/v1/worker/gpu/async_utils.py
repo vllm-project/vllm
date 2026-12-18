@@ -128,6 +128,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        committed_chunks_per_req: torch.Tensor | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -140,6 +141,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
+        self.committed_chunks_per_req = committed_chunks_per_req
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
@@ -169,6 +171,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.num_verified_tokens_per_req_np = (
                 async_copy_to_np(num_verified_tokens_per_req)
                 if num_verified_tokens_per_req is not None
+                else None
+            )
+            self.committed_chunks_np = (
+                async_copy_to_np(committed_chunks_per_req)
+                if committed_chunks_per_req is not None
                 else None
             )
             self.sampling_mask_tensors: SamplingMaskTensors | None = None
@@ -222,6 +229,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
             num_verified = self.num_verified_tokens_per_req_np.tolist()
             self.model_runner_output.num_drafted_tokens_per_req = num_drafted
             self.model_runner_output.num_verified_tokens_per_req = num_verified
+
+        if self.committed_chunks_np is not None:
+            self.model_runner_output.committed_chunks_per_req = (
+                self.committed_chunks_np.tolist()
+            )
 
         if self.sampling_mask_tensors is not None:
             self.model_runner_output.sampling_masks = (

@@ -95,6 +95,7 @@ steps:
     - vllm/v1/
     - examples/disaggregated/kv_load_failure_recovery_offline/
     - tests/v1/core
+    - tests/v1/dynamic_chunk
     - tests/v1/executor
     - tests/v1/kv_offload
     - tests/v1/simple_kv_offload
@@ -107,7 +108,10 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    - pytest -v -s -m 'not cpu_test' tests/v1/core
+    - >-
+      pytest -v -s -m 'not cpu_test'
+      tests/v1/core
+      tests/v1/dynamic_chunk
   mirror:
     amd:
       automatic_shard: true
