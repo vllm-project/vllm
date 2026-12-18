@@ -21,6 +21,7 @@ from tests.entrypoints.unit_tests.scale_out.derender.test_derender_stream import
     _make_stream_chunk,
 )
 from tests.utils import RemoteLaunchRenderServer
+from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 from vllm.tokenizers import get_tokenizer
 
 pytestmark = pytest.mark.skip_rust_frontend(
@@ -905,21 +906,31 @@ async def test_derender_exact_logprob_token_ids(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "server",
-    [["--max-logprobs", "-1", "--hf-overrides", '{"vocab_size": 4}']],
-    indirect=True,
+    ("server", "max_candidates"),
+    [
+        pytest.param([], MAX_LOGPROB_TOKEN_IDS + 1, id="exact-ids"),
+        pytest.param(["--max-logprobs", "300"], 301, id="top-k"),
+        pytest.param(
+            ["--max-logprobs", "-1", "--hf-overrides", '{"vocab_size": 512}'],
+            512,
+            id="full-vocabulary",
+        ),
+    ],
+    indirect=["server"],
     scope="module",
 )
-async def test_streaming_derender_full_vocabulary_logprobs(client):
+async def test_streaming_derender_logprob_candidate_limits(client, max_candidates):
     logprobs = _generate_logprobs([3])
     logprobs["content"][0]["top_logprobs"] = [
-        {"token_id": token_id, "logprob": -0.5} for token_id in range(4)
+        {"token_id": token_id, "logprob": -0.5} for token_id in range(max_candidates)
     ]
     chunk = _make_stream_chunk([3], logprobs=logprobs).model_dump(mode="json")
     payload = {"stream": True, "generate_chunk": chunk}
     path = "/v1/chat/completions/derender"
     response = await client.post(path, json=payload)
     assert response.status_code == 200, response.text
+    content = response.json()["chunk"]["choices"][0]["logprobs"]["content"]
+    assert len(content[0]["top_logprobs"]) == max_candidates
 
     candidates = chunk["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
     candidates.append(candidates[0])
