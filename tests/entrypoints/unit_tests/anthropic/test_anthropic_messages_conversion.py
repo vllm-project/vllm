@@ -250,6 +250,37 @@ class TestVllmXargs:
 # ======================================================================
 
 
+_TEXT_DOCUMENT = {
+    "type": "document",
+    "title": "Release notes",
+    "context": "Internal draft",
+    "citations": {"enabled": True},
+    "source": {
+        "type": "text",
+        "media_type": "text/plain",
+        "data": "The scheduler now batches prefill.",
+    },
+}
+_PDF_DOCUMENT = {
+    "type": "document",
+    "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="},
+}
+_SEARCH_RESULT = {
+    "type": "search_result",
+    "title": "vLLM docs",
+    "source": "https://docs.vllm.ai",
+    "content": [{"type": "text", "text": "Serve with vllm serve."}],
+}
+_TEXT_DOCUMENT_TEXT = (
+    "Title: Release notes\nContext: Internal draft\nThe scheduler now batches prefill."
+)
+_SEARCH_RESULT_TEXT = (
+    "Title: vLLM docs\nSource: https://docs.vllm.ai\nServe with vllm serve."
+)
+_DOCUMENT_OMITTED = "[Document omitted: only inline text documents can be read.]"
+_PNG = {"type": "base64", "media_type": "image/png", "data": "AAAA"}
+
+
 class TestToolResultContent:
     def _make_tool_result_request(
         self, tool_result_content
@@ -281,6 +312,27 @@ class TestToolResultContent:
                 },
             ]
         )
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            ([_TEXT_DOCUMENT], _TEXT_DOCUMENT_TEXT),
+            (
+                [_PDF_DOCUMENT, {"type": "text", "text": "done"}],
+                _DOCUMENT_OMITTED + "\ndone",
+            ),
+            (
+                [_SEARCH_RESULT, _SEARCH_RESULT],
+                _SEARCH_RESULT_TEXT + "\n" + _SEARCH_RESULT_TEXT,
+            ),
+        ],
+        ids=["text-document", "pdf-document", "search-results"],
+    )
+    def test_tool_result_documents_and_search_results(self, content, expected):
+        result = _convert(self._make_tool_result_request(content))
+
+        tool_msg = [m for m in result.messages if m["role"] == "tool"]
+        assert tool_msg[0]["content"] == expected
 
     def test_tool_result_string_content(self):
         request = self._make_tool_result_request("file contents here")
@@ -470,6 +522,130 @@ class TestToolResultContent:
 # ======================================================================
 # Attribution header stripping
 # ======================================================================
+
+
+class TestDocumentAndSearchResultBlocks:
+    @pytest.mark.parametrize(
+        ("block", "expected"),
+        [
+            (_TEXT_DOCUMENT, _TEXT_DOCUMENT_TEXT),
+            (
+                {
+                    "type": "document",
+                    "source": {
+                        "type": "content",
+                        "content": [
+                            {"type": "text", "text": "part one"},
+                            {"type": "image", "source": _PNG},
+                            {"type": "text", "text": "part two"},
+                        ],
+                    },
+                },
+                "part one\npart two\n[Document images omitted.]",
+            ),
+            (
+                {"type": "document", "source": {"type": "content", "content": "plain"}},
+                "plain",
+            ),
+            (_PDF_DOCUMENT, _DOCUMENT_OMITTED),
+            (
+                {"type": "document", "source": {"type": "file", "file_id": "f1"}},
+                _DOCUMENT_OMITTED,
+            ),
+            (_SEARCH_RESULT, _SEARCH_RESULT_TEXT),
+        ],
+        ids=["text", "content", "content-string", "pdf", "file", "search_result"],
+    )
+    def test_user_block_becomes_text_before_the_question(self, block, expected):
+        request = _make_request(
+            [
+                {
+                    "role": "user",
+                    "content": [block, {"type": "text", "text": "Summarise it."}],
+                }
+            ]
+        )
+
+        result = _convert(request)
+
+        assert result.messages[0]["content"] == [
+            {"type": "text", "text": expected},
+            {"type": "text", "text": "Summarise it."},
+        ]
+
+    def test_empty_text_document_adds_nothing(self):
+        empty = {"type": "document", "source": {"type": "text", "data": ""}}
+        request = _make_request(
+            [{"role": "user", "content": [empty, {"type": "text", "text": "Hi"}]}]
+        )
+
+        assert _convert(request).messages[0]["content"] == "Hi"
+
+    @pytest.mark.parametrize(
+        "request_kwargs",
+        [
+            {
+                "messages": [{"role": "user", "content": "Hi"}],
+                "system": [_SEARCH_RESULT],
+            },
+            {
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": [_TEXT_DOCUMENT]},
+                ]
+            },
+            {
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "system", "content": [_TEXT_DOCUMENT]},
+                ]
+            },
+        ],
+        ids=["system-field", "assistant-message", "system-message"],
+    )
+    def test_block_outside_user_content_is_rejected(self, request_kwargs):
+        with pytest.raises(
+            ValidationError, match='only allowed in messages with role "user"'
+        ):
+            _make_request(**request_kwargs)
+
+    @pytest.mark.parametrize(
+        "block",
+        [
+            {"type": "document"},
+            {"type": "document", "source": "https://example.com/a.pdf"},
+            {"type": "document", "source": {"type": "typo"}},
+            {"type": "document", "source": {"type": "text", "data": 42}},
+            {"type": "document", "source": {"type": "content", "content": 42}},
+            {
+                "type": "document",
+                "source": {"type": "content", "content": [{"type": "audio"}]},
+            },
+            {"type": "search_result", "title": "t", "source": {"url": "https://e"}},
+            {"type": "search_result", "title": "t", "content": []},
+            {"type": "search_result", "source": "https://e", "content": []},
+            {"type": "search_result", "title": "t", "source": "https://e"},
+            {
+                "type": "search_result",
+                "title": "t",
+                "source": "https://e",
+                "content": [{"type": "image"}],
+            },
+        ],
+    )
+    @pytest.mark.parametrize("nested", [False, True], ids=["user", "tool_result"])
+    def test_malformed_block_is_rejected(self, block, nested):
+        if nested:
+            block = {"type": "tool_result", "tool_use_id": "call_1", "content": [block]}
+
+        with pytest.raises(ValidationError):
+            _make_request([{"role": "user", "content": [block]}])
+
+    def test_image_source_must_stay_an_object(self):
+        image = {"type": "image", "source": "https://example.com/a.png"}
+
+        with pytest.raises(ValidationError, match="image source must be an object"):
+            _make_request([{"role": "user", "content": [image]}])
 
 
 class TestAttributionHeaderStripping:
