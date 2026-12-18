@@ -21,16 +21,18 @@ vLLM supports basic model inferencing and serving on x86 CPU platform, with data
 Pre-built vLLM wheels for x86 with AVX512/AVX2 are available since version 0.17.0. To install release wheels:
 
 ```bash
-export VLLM_VERSION=$(curl -s https://api.github.com/repos/vllm-project/vllm/releases/latest | jq -r .tag_name | sed 's/^v//')
+# For a specific release, replace `latest` with `tags/v<version>`.
+export VLLM_WHEEL=$(curl -s https://api.github.com/repos/vllm-project/vllm/releases/latest | \
+    jq -r '.assets[] | select(.name | contains("+cpu-") and endswith("_x86_64.whl")) | .browser_download_url')
 
 # use uv
-uv pip install "https://github.com/vllm-project/vllm/releases/download/v${VLLM_VERSION}/vllm-${VLLM_VERSION}+cpu-cp38-abi3-manylinux_2_34_x86_64.whl" --torch-backend cpu
+uv pip install "${VLLM_WHEEL}" --torch-backend cpu
 ```
 
 ??? console "pip"
     ```bash
     # use pip
-    pip install "https://github.com/vllm-project/vllm/releases/download/v${VLLM_VERSION}/vllm-${VLLM_VERSION}+cpu-cp38-abi3-manylinux_2_34_x86_64.whl" --extra-index-url https://download.pytorch.org/whl/cpu
+    pip install "${VLLM_WHEEL}" --extra-index-url https://download.pytorch.org/whl/cpu
     ```
 !!! warning "set `LD_PRELOAD`"
     Before use vLLM CPU installed via wheels, make sure Intel OpenMP is added to `LD_PRELOAD`:
@@ -214,7 +216,7 @@ For Xeon 6, the script enables hardware detection automatically, generates
 `/vllm-workspace` as its working directory so relative recipe assets under
 `examples/` continue to resolve.
 
-See the [Recipes tool documentation](../../../tools/recipes/README.md) for
+See the [Recipes tool documentation](https://github.com/vllm-project/vllm/blob/main/tools/recipes/README.md) for
 interactive discovery and additional options.
 
 --8<-- [end:pre-built-images]
@@ -273,7 +275,15 @@ Otherwise, vLLM falls back to the default `CpuPlatform` (oneDNN / sgl-kernel pat
 
 ### Supported dtypes
 
-`float16` is **not** supported on `ZenCpuPlatform`. `ZenCpuPlatform.supported_dtypes` advertises only `bfloat16` and `float32`, so models declared with `torch_dtype=float16` are auto-downcast to `bfloat16` at load time with the standard `"Your device 'cpu' doesn't support torch.float16. Falling back to torch.bfloat16 for compatibility."` warning emitted from `vllm/config/model.py`.
+`ZenCpuPlatform.supported_dtypes` always advertises `bfloat16` and `float32`, and adds `float16` when `torch.ops.zentorch.zentorch_is_fp16_supported()` reports AVX512-FP16, which AMD ships from Venice (6th Gen EPYC) onwards. On Turin (5th Gen EPYC) and earlier, models declared with `torch_dtype=float16` are auto-downcast to `bfloat16` at load time with the standard `"Your device 'cpu' doesn't support torch.float16. Falling back to torch.bfloat16 for compatibility."` warning emitted from `vllm/config/model.py`.
+
+`bfloat16` is listed first either way, so `--dtype auto` keeps resolving to it.
+
+### MXFP4 checkpoints
+
+On `ZenCpuPlatform`, zentorch serves MXFP4 MoE experts from `mxfp4` checkpoints such as `openai/gpt-oss-20b`, and MXFP4 dense linear layers, with no extra flag. This needs [zentorch 2.14.0.4](https://pypi.org/project/zentorch/2.14.0.4/) or later; with an older zentorch these layers are declined at load.
+
+The MoE path is validated on gpt-oss. MXFP4 MoE layers from other loaders (compressed-tensors, Quark) select the same experts when the kernel accepts their configuration, and dense layers that declare MXFP4 activations run them as int8, which `VLLM_STRICT_QUANT_SCHEME=1` refuses. The weights are never expanded or requantized: the E2M1 codes and E8M0 scales reach ZenDNN as the checkpoint stores them and stay four-bit in its packed copy, and the kernel quantizes activations to int8 per token on the fly. To confirm, start with `VLLM_LOGGING_LEVEL=DEBUG` and look for `Using ZEN_CPU Mxfp4 MoE backend` or `Using ZentorchMxFp4LinearKernel for MXFP4 GEMM`.
 
 ### Environment variables
 

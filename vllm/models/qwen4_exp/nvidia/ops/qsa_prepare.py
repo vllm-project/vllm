@@ -4,30 +4,25 @@
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+from .qsa_nvfp4 import _store_qat_row
 
 
 @triton.jit
-def _norm_rope(
-    x,
+def _load_cos_sin(
     pos_t,
     pos_h,
     pos_w,
     cos_sin_ptr,
     cos_sin_stride,
-    norm_weight_ptr,
-    eps,
+    QUARTER: tl.constexpr,
     IS_MROPE: tl.constexpr,
     MROPE_H: tl.constexpr,
     MROPE_W: tl.constexpr,
 ):
-    """Apply Gemma RMSNorm and selected-axis NeoX RoPE to register rows."""
-    TILE_T: tl.constexpr = x.shape[0]
-    TILE_H: tl.constexpr = x.shape[1]
-    D: tl.constexpr = x.shape[2]
-    ROWS: tl.constexpr = TILE_T * TILE_H
-    HALF: tl.constexpr = D // 2
-    QUARTER: tl.constexpr = D // 4
+    TILE_T: tl.constexpr = pos_t.shape[0]
     pairs = tl.arange(0, QUARTER)
     if IS_MROPE:
         # Qwen interleaves temporal, height, and width rotary pairs. Each axis
@@ -56,7 +51,18 @@ def _norm_rope(
         sin = tl.load(
             cos_sin_ptr + pos_t[:, None] * cos_sin_stride + QUARTER + pairs[None, :]
         )
+    return cos, sin
 
+
+@triton.jit
+def _norm_rope_preloaded(x, cos, sin, weight, eps):
+    """Apply Gemma RMSNorm and NeoX RoPE using preloaded cos/sin and weight."""
+    TILE_T: tl.constexpr = x.shape[0]
+    TILE_H: tl.constexpr = x.shape[1]
+    D: tl.constexpr = x.shape[2]
+    ROWS: tl.constexpr = TILE_T * TILE_H
+    HALF: tl.constexpr = D // 2
+    QUARTER: tl.constexpr = D // 4
     cos = tl.reshape(
         tl.broadcast_to(cos[:, None, :], (TILE_T, TILE_H, QUARTER)),
         (ROWS, QUARTER),
@@ -66,7 +72,6 @@ def _norm_rope(
         (ROWS, QUARTER),
     )
     x = tl.reshape(x, (ROWS, D)).to(tl.float32)
-    weight = tl.load(norm_weight_ptr + tl.arange(0, D)).to(tl.float32) + 1.0
     rrms = tl.rsqrt(tl.sum(x * x, axis=1) / D + eps)
     y = (x * rrms[:, None] * weight[None, :]).to(cos.dtype)
     rotated, passthrough = tl.split(
@@ -92,7 +97,7 @@ def _to_dst_dtype(x, dst, scale):
 
 @triton.jit
 def _store_rotated(dst, y, o1, o2, scale):
-    """Store a normalized head whose first ``2 * len(o1)`` dims are rotated."""
+    """Store a normalized head whose first `2 * len(o1)` dims are rotated."""
     HALF: tl.constexpr = o1.shape[0]
     dims = tl.arange(0, y.shape[0])
     rot = tl.arange(0, HALF)
@@ -154,6 +159,7 @@ def _qsa_prepare_kernel(
     MROPE_H: tl.constexpr,
     MROPE_W: tl.constexpr,
     main_qkv_ptr,
+    main_qkv_stride_token,
     main_q_norm_weight_ptr,
     main_k_norm_weight_ptr,
     main_eps,
@@ -170,7 +176,14 @@ def _qsa_prepare_kernel(
     MAIN_HK: tl.constexpr,
     MAIN_D: tl.constexpr,
     MAIN_PAGE_SIZE: tl.constexpr,
+    MAIN_NVFP4: tl.constexpr,
+    NATIVE_E4M3: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
 ):
+    if launch_pdl:
+        # Trigger dependent indexer CTAs on idle SMs immediately; their
+        # gdc_wait() still waits for all CTAs of this grid to exit.
+        tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
     num_index_work = num_k_work + tl.cdiv(num_tokens, TILE_T_Q) * tl.cdiv(HQ, TILE_H_Q)
     if pid >= num_index_work:
@@ -178,12 +191,12 @@ def _qsa_prepare_kernel(
         # indexer work. RoPE covers the first D // 2 dims, the width of the
         # shared cos/sin table.
         main_pid = pid - num_index_work
-        token = main_pid // (MAIN_HQ + MAIN_HK)
+        token = (main_pid // (MAIN_HQ + MAIN_HK)).to(tl.int64)
         head = main_pid % (MAIN_HQ + MAIN_HK)
         HALF: tl.constexpr = D // 4
         dims = tl.arange(0, MAIN_D)
         rot = tl.arange(0, HALF)
-        row = main_qkv_ptr + token * (2 * (MAIN_HQ + MAIN_HK) * MAIN_D)
+        row = main_qkv_ptr + token * main_qkv_stride_token
         is_k = head >= MAIN_HQ
         kv_head = head - MAIN_HQ
         if is_k:
@@ -192,16 +205,9 @@ def _qsa_prepare_kernel(
         else:
             src = row + 2 * head * MAIN_D
             weight_ptr = main_q_norm_weight_ptr
-        x = tl.load(src + dims).to(tl.float32)
-        inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / MAIN_D + main_eps)
         w = tl.load(weight_ptr + dims).to(tl.float32) + 1.0
-        y = x * inv_rms * w
-        x1 = tl.load(src + rot).to(tl.float32)
-        x2 = tl.load(src + HALF + rot).to(tl.float32)
         w1 = tl.load(weight_ptr + rot).to(tl.float32) + 1.0
         w2 = tl.load(weight_ptr + HALF + rot).to(tl.float32) + 1.0
-        x1 = (x1 * inv_rms * w1).to(tl.bfloat16).to(tl.float32)
-        x2 = (x2 * inv_rms * w2).to(tl.bfloat16).to(tl.float32)
         pos = tl.load(pos_ptr + token * pos_stride_token).to(tl.int64)
         if IS_2D_POSITIONS:
             pos_h = tl.load(pos_ptr + pos_stride_axis + token * pos_stride_token)
@@ -213,6 +219,15 @@ def _qsa_prepare_kernel(
             )
         cos = tl.load(cos_sin_ptr + pos * (D // 2) + rot).to(tl.float32)
         sin = tl.load(cos_sin_ptr + pos * (D // 2) + HALF + rot).to(tl.float32)
+        if launch_pdl:
+            tl.extra.cuda.gdc_wait()
+        x = tl.load(src + dims).to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / MAIN_D + main_eps)
+        y = x * inv_rms * w
+        x1 = tl.load(src + rot).to(tl.float32)
+        x2 = tl.load(src + HALF + rot).to(tl.float32)
+        x1 = (x1 * inv_rms * w1).to(tl.bfloat16).to(tl.float32)
+        x2 = (x2 * inv_rms * w2).to(tl.bfloat16).to(tl.float32)
         o1 = x1 * cos - x2 * sin
         o2 = x2 * cos + x1 * sin
         if is_k:
@@ -224,12 +239,33 @@ def _qsa_prepare_kernel(
                     + (slot % MAIN_PAGE_SIZE) * main_cache_stride_token
                     + kv_head * main_cache_stride_head
                 )
-                _store_rotated(dst, y, o1, o2, main_k_scale)
                 v = tl.load(src + MAIN_HK * MAIN_D + dims)
-                tl.store(dst + MAIN_D + dims, _to_dst_dtype(v, dst, main_v_scale))
+                if MAIN_NVFP4:
+                    rotated_dim = dims % HALF
+                    lower = tl.gather(o1, rotated_dim, 0)
+                    upper = tl.gather(o2, rotated_dim, 0)
+                    key = tl.where(
+                        dims < HALF, lower, tl.where(dims < 2 * HALF, upper, y)
+                    )
+                    _store_qat_row(
+                        dst,
+                        key.to(tl.bfloat16).to(tl.float32),
+                        MAIN_D,
+                        NATIVE_E4M3,
+                    )
+                    _store_qat_row(
+                        dst + MAIN_D // 2 + MAIN_D // 16,
+                        v.to(tl.float32),
+                        MAIN_D,
+                        NATIVE_E4M3,
+                    )
+                else:
+                    _store_rotated(dst, y, o1, o2, main_k_scale)
+                    tl.store(dst + MAIN_D + dims, _to_dst_dtype(v, dst, main_v_scale))
         else:
             out = (token * MAIN_HQ + head) * MAIN_D
-            _store_rotated(main_q_out_ptr + out, y, o1, o2, None)
+            # Unit scale for FP8: normalized Q is far inside e4m3's range.
+            _store_rotated(main_q_out_ptr + out, y, o1, o2, 1.0)
             gate = tl.load(src + MAIN_D + dims)
             tl.store(main_gate_out_ptr + out + dims, gate)
         return
@@ -241,20 +277,12 @@ def _qsa_prepare_kernel(
         num_head_tiles: tl.constexpr = tl.cdiv(HQ, TILE_H_Q)
         token_tile = q_pid // num_head_tiles
         head_tile = q_pid % num_head_tiles
-        tokens = token_tile * TILE_T_Q + tl.arange(0, TILE_T_Q)
+        tokens = (token_tile * TILE_T_Q + tl.arange(0, TILE_T_Q)).to(tl.int64)
         heads = head_tile * TILE_H_Q + tl.arange(0, TILE_H_Q)
         valid_tokens = tokens < num_tokens
         valid_heads = heads < HQ
         dims = tl.arange(0, D)
         mask = valid_tokens[:, None, None] & valid_heads[None, :, None]
-        x = tl.load(
-            q_ptr
-            + tokens[:, None, None] * q_stride_token
-            + heads[None, :, None] * D
-            + dims[None, None, :],
-            mask=mask,
-            other=0.0,
-        )
         pos_t = tl.load(pos_ptr + tokens * pos_stride_token, mask=valid_tokens, other=0)
         if IS_2D_POSITIONS:
             pos_h = tl.load(
@@ -270,19 +298,29 @@ def _qsa_prepare_kernel(
         else:
             pos_h = pos_t
             pos_w = pos_t
-        y = _norm_rope(
-            x,
+        cos, sin = _load_cos_sin(
             pos_t,
             pos_h,
             pos_w,
             cos_sin_ptr,
             D // 2,
-            q_norm_weight_ptr,
-            eps,
+            D // 4,
             IS_2D_POSITIONS,
             MROPE_H,
             MROPE_W,
         )
+        weight = tl.load(q_norm_weight_ptr + dims).to(tl.float32) + 1.0
+        if launch_pdl:
+            tl.extra.cuda.gdc_wait()
+        x = tl.load(
+            q_ptr
+            + tokens[:, None, None] * q_stride_token
+            + heads[None, :, None] * D
+            + dims[None, None, :],
+            mask=mask,
+            other=0.0,
+        )
+        y = _norm_rope_preloaded(x, cos, sin, weight, eps)
         tl.store(
             q_out_ptr
             + tokens[:, None, None] * q_out_stride_token
@@ -295,6 +333,10 @@ def _qsa_prepare_kernel(
     if pid < num_k_work:
         # One work item owns one completed compression group. Work item zero
         # additionally commits the request's current raw-K suffix below.
+        dims = tl.arange(0, D)
+        k_weight = tl.load(k_norm_weight_ptr + dims).to(tl.float32) + 1.0
+        if launch_pdl:
+            tl.extra.cuda.gdc_wait()
         work_metadata = tl.load(k_work_metadata_ptr + pid * 2 + tl.arange(0, 2))
         request, work_in_request = tl.split(work_metadata)
         if request < 0:
@@ -306,7 +348,6 @@ def _qsa_prepare_kernel(
         chunk_end = tl.load(logical_positions_ptr + query_end - 1)
         chunk_start = chunk_end - query_len + 1
         num_groups = (chunk_end + 1) // COMPRESS_RATIO - chunk_start // COMPRESS_RATIO
-        dims = tl.arange(0, D)
 
         if work_in_request < num_groups:
             first_boundary = (
@@ -330,7 +371,7 @@ def _qsa_prepare_kernel(
                 & (compressed_slot < num_compressed_blocks * COMP_PAGE_SIZE)
             )
             state_block = tl.load(state_table_ptr + request * state_table_stride_req)
-            state_block_valid = (state_block >= 0) & (state_block < num_state_blocks)
+            state_block_valid = (state_block > 0) & (state_block < num_state_blocks)
             safe_state_block = tl.maximum(state_block, 0).to(tl.int64)
             group_offsets = tl.arange(0, COMPRESS_RATIO)
             source_positions = end_position - (COMPRESS_RATIO - 1) + group_offsets
@@ -342,7 +383,8 @@ def _qsa_prepare_kernel(
                 & (source_tokens < num_tokens)
             )
             current_base = (
-                k_ptr + tl.maximum(source_tokens, 0)[:, None] * k_stride_token
+                k_ptr
+                + tl.maximum(source_tokens, 0).to(tl.int64)[:, None] * k_stride_token
             )
             cached_base = (
                 state_cache_ptr
@@ -418,18 +460,19 @@ def _qsa_prepare_kernel(
                 pos_t = first_position
                 pos_h = first_position
                 pos_w = first_position
-            y = _norm_rope(
-                tl.reshape(pooled, (1, 1, D)),
+            cos_k, sin_k = _load_cos_sin(
                 pos_t + tl.arange(0, 1),
                 pos_h + tl.arange(0, 1),
                 pos_w + tl.arange(0, 1),
                 cos_sin_ptr,
                 D // 2,
-                k_norm_weight_ptr,
-                eps,
+                D // 4,
                 IS_K_MROPE,
                 MROPE_H,
                 MROPE_W,
+            )
+            y = _norm_rope_preloaded(
+                tl.reshape(pooled, (1, 1, D)), cos_k, sin_k, k_weight, eps
             )
             compressed_block = (compressed_slot // COMP_PAGE_SIZE).to(tl.int64)
             compressed_row = compressed_slot % COMP_PAGE_SIZE
@@ -449,7 +492,7 @@ def _qsa_prepare_kernel(
             # One CTA per request commits only the suffix retained by the ring.
             num_state_rows = tl.minimum(query_len, STATE_SIZE)
             for state_offset in tl.range(0, num_state_rows):
-                token = query_end - num_state_rows + state_offset
+                token = (query_end - num_state_rows + state_offset).to(tl.int64)
                 valid_token = (
                     (token >= query_start) & (token < query_end) & (token < num_tokens)
                 )
@@ -528,18 +571,21 @@ def qsa_prepare(
     main_slot_mapping: torch.Tensor,
     main_k_scale: float,
     main_v_scale: float,
+    main_nvfp4: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalize Q, compress K, then update the circular raw state.
 
     Also prepares the main attention (QK-norm/RoPE, gate copy, K/V cache write)
-    and returns its Q and gate.
+    and returns its Q (in the cache's dtype, so FP8 with an FP8 cache; BF16 with
+    NVFP4) and gate.
     """
     num_tokens = q.shape[0]
-    main_head_dim = main_kv_cache.shape[-1] // 2
+    main_head_dim = main_q_norm_weight.numel()
     num_main_kv_heads = main_kv_cache.shape[2]
     num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
-    main_q_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
-    main_gate_out = torch.empty_like(main_q_out)
+    main_gate_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
+    main_q_dtype = torch.bfloat16 if main_nvfp4 else main_kv_cache.dtype
+    main_q_out = torch.empty_like(main_gate_out, dtype=main_q_dtype)
     if num_tokens == 0:
         return main_q_out, main_gate_out
     num_q_heads, head_dim = q_out.shape[1:]
@@ -567,7 +613,8 @@ def qsa_prepare(
     section = mrope_section if mrope_section is not None else (0, 0, 0)
     assert len(section) == 3
     qkv_width = 2 * (num_main_q_heads + num_main_kv_heads) * main_head_dim
-    assert main_qkv.shape == (num_tokens, qkv_width) and main_qkv.is_contiguous()
+    assert main_qkv.shape == (num_tokens, qkv_width)
+    assert main_qkv.stride(-1) == 1
     assert main_slot_mapping.shape == (num_tokens,)
 
     if num_tokens <= 4096:
@@ -577,7 +624,11 @@ def qsa_prepare(
     num_k_work = k_work_metadata.shape[0]
     num_q_work = triton.cdiv(num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
     num_main_work = num_tokens * (num_main_q_heads + num_main_kv_heads)
-    _qsa_prepare_kernel[(num_k_work + num_q_work + num_main_work,)](
+    grid_size = num_k_work + num_q_work + num_main_work
+    # ~1 wave at num_warps=1 on B300; larger grids regress in decode (c=64,
+    # dql=4 at 4,928 CTAs) and prefill (M >= 384).
+    use_pdl = current_platform.is_arch_support_pdl() and grid_size <= 4096
+    _qsa_prepare_kernel[(grid_size,)](
         q,
         q.stride(0),
         k,
@@ -622,6 +673,7 @@ def qsa_prepare(
         MROPE_H=section[1],
         MROPE_W=section[2],
         main_qkv_ptr=main_qkv,
+        main_qkv_stride_token=main_qkv.stride(0),
         main_q_norm_weight_ptr=main_q_norm_weight,
         main_k_norm_weight_ptr=main_k_norm_weight,
         main_eps=main_eps,
@@ -637,7 +689,10 @@ def qsa_prepare(
         MAIN_HQ=num_main_q_heads,
         MAIN_HK=num_main_kv_heads,
         MAIN_D=main_head_dim,
+        MAIN_NVFP4=main_nvfp4,
+        NATIVE_E4M3=current_platform.supports_fp8(),
         MAIN_PAGE_SIZE=main_kv_cache.shape[1],
+        launch_pdl=use_pdl,
         num_warps=1,
     )
     return main_q_out, main_gate_out

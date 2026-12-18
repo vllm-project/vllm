@@ -36,6 +36,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "deepseek_v41_engine_reasoning_parser",
         "DeepSeekV41ParserReasoningAdapter",
     ),
+    "ergo": (
+        "ergo_engine_reasoning_parser",
+        "ErgoParserReasoningAdapter",
+    ),
     "poolside_v1": (
         "poolside_v1_reasoning_parser",
         "PoolsideV1ReasoningParser",
@@ -80,6 +84,14 @@ _REASONING_PARSERS_TO_REGISTER = {
         "granite_thinking_engine_reasoning_parser",
         "GraniteThinkingParserReasoningAdapter",
     ),
+    "hf": (
+        "response_template_reasoning_parser",
+        "ResponseTemplateReasoningParser",
+    ),
+    "beam": (
+        "beam_reasoning_parser",
+        "BeamReasoningParser",
+    ),
     "holo2": (
         "deepseek_v3_reasoning_parser",
         "DeepSeekV3ReasoningWithThinkingParser",
@@ -112,6 +124,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "mimo_engine_reasoning_parser",
         "MiMoParserReasoningAdapter",
     ),
+    "minicpmv": (
+        "minicpmv_reasoning_parser",
+        "MiniCPMVParserReasoningAdapter",
+    ),
     "minimax_m2": (
         "minimax_m2_reasoning_parser",
         "MiniMaxM2ReasoningParser",
@@ -140,13 +156,30 @@ _REASONING_PARSERS_TO_REGISTER = {
         "plamo3_engine_reasoning_parser",
         "Plamo3ParserReasoningAdapter",
     ),
+    "muse": (
+        "muse_engine_reasoning_parser",
+        "MuseEngineReasoningParser",
+    ),
     "muse_glimmer": (
         "muse_glimmer_reasoning_parser",
         "MuseGlimmerReasoningParser",
     ),
+    # Alias of "muse".
+    "musespark": (
+        "muse_engine_reasoning_parser",
+        "MuseEngineReasoningParser",
+    ),
     "qwen3": (
         "qwen3_engine_reasoning_parser",
         "Qwen3ParserReasoningAdapter",
+    ),
+    "qwen4": (
+        "qwen4_engine_reasoning_parser",
+        "Qwen4ParserReasoningAdapter",
+    ),
+    "ripple": (
+        "ripple_engine_reasoning_parser",
+        "RippleParserReasoningAdapter",
     ),
     "seed_oss": (
         "seed_oss_engine_reasoning_parser",
@@ -157,12 +190,24 @@ _REASONING_PARSERS_TO_REGISTER = {
         "Step3ReasoningParser",
     ),
     "step3p5": (
-        "step3p5_reasoning_parser",
-        "Step3p5ReasoningParser",
+        "step3p5_engine_reasoning_parser",
+        "Step3p5ParserReasoningAdapter",
+    ),
+    "step5": (
+        "deepseek_r1_reasoning_parser",
+        "DeepSeekR1ReasoningParser",
     ),
     "inkling": (
         "inkling_reasoning_parser",
         "InklingParserReasoningAdapter",
+    ),
+    "intellect4": (
+        "intellect4_reasoning_parser",
+        "Intellect4ReasoningParser",
+    ),
+    "zaya": (
+        "zaya_engine_reasoning_parser",
+        "ZayaParserReasoningAdapter",
     ),
 }
 
