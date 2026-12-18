@@ -30,7 +30,7 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
 )
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
-from vllm.parser.utils import JsonMemberScan
+from vllm.parser.utils import JsonMemberScan, JsonStringMemberScan
 from vllm.renderers.chat_utils import get_tool_call_id_type, make_tool_call_id
 from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
@@ -73,6 +73,7 @@ class ToolCallSlot:
         "open_value_streams",
         "_name_window",
         "_name_parts_seen",
+        "_name_scan",
         "_json_name",
         "arg_scan",
     )
@@ -91,6 +92,7 @@ class ToolCallSlot:
         self.open_value_streams: bool = False
         self._name_window = ""
         self._name_parts_seen = 0
+        self._name_scan: JsonStringMemberScan | None = None
         self._json_name: str | None = None
         self.arg_scan: JsonMemberScan | None = None
 
@@ -129,6 +131,25 @@ class ToolCallSlot:
                 self._name_window = text[partial.start() :] if partial else ""
                 return None
             self._json_name = m.group(1)
+        return self._json_name
+
+    def scan_top_level_name(self, key: str = "name") -> str | None:
+        """Return the top-level JSON string value for `key`, or `None`.
+
+        Each call scans only the args appended since the last call using a
+        depth- and string-aware JSON scanner so nested `"name"` keys inside
+        `arguments`/`parameters` cannot shadow the outer envelope's tool name.
+        """
+        if self._json_name is None:
+            if self._name_scan is None:
+                self._name_scan = JsonStringMemberScan(key)
+            scan = self._name_scan
+            text, scan.parts_seen = self.args_since(scan.parts_seen)
+            scan.feed(text)
+            if scan.value:
+                self._json_name = scan.value
+            elif scan.value is not None:
+                return scan.value
         return self._json_name
 
     @property
@@ -1290,7 +1311,7 @@ class ParserEngine(Parser):
     _NAME_RE = re.compile(r'"name"\s*:\s*"([^"]*)"')
 
     def _try_extract_name(self, idx: int) -> str | None:
-        return self._tool_slots[idx].search_name(self._NAME_RE) or None
+        return self._tool_slots[idx].scan_top_level_name() or None
 
     # ── Build ExtractedToolCallInformation ─────────────────────────────
 
@@ -1370,7 +1391,8 @@ class ParserEngine(Parser):
         if not isinstance(parsed, dict):
             return "", raw_body
 
-        name = parsed.get("name", "")
+        raw_name = parsed.get("name", "")
+        name = raw_name if isinstance(raw_name, str) else ""
         args = self._extract_args_value(parsed)
         if args is not None:
             return name, args
