@@ -1096,6 +1096,13 @@ def test_cleanup_non_creator_all_effects(iid):
         _cleanup_file(path)
 
 
+def test_cleanup_idempotent(iid):
+    """Calling cleanup() twice must not raise any exception."""
+    r = _make_region(iid)
+    r.cleanup()
+    r.cleanup()  # must be a no-op
+
+
 def test_no_barrier_unlink_owner_failure_removes_joined_path(iid, monkeypatch):
     """A failed non-owner preserves the caller's file for the terminal owner."""
     initializer = _make_region(iid, unlink_owner=False)
