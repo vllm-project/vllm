@@ -13,7 +13,7 @@ import torch
 import vllm.envs as envs
 from vllm.triton_utils import tl, tldevice, triton
 
-from .norm import rms_norm, rsqrt
+from .norm import rsqrt
 
 
 @triton.jit
@@ -55,6 +55,40 @@ def _project_blend_kernel(
     )
 
 
+@triton.jit
+def _stream_rms_norm_kernel(
+    X,
+    NormW,
+    Out,
+    stride_w_s,
+    T,
+    norm_eps,
+    D: tl.constexpr,
+):
+    # Match _blend_rms_norm_kernel's head-tail reduction order.
+    HEAD: tl.constexpr = triton.next_power_of_2(D + 1) // 2
+    s = tl.program_id(0).to(tl.int64)
+    t = tl.program_id(1).to(tl.int64)
+    row = s * T + t
+    X += row * D
+    NormW += s * stride_w_s
+    Out += row * D
+    head = tl.arange(0, HEAD)
+    x = tl.load(X + head)
+    sum_sq = tl.sum(x * x)
+    if D > HEAD:
+        tail = HEAD + tl.arange(0, triton.next_power_of_2(D - HEAD))
+        mask = tail < D
+        x_tail = tl.load(X + tail, mask, other=0.0)
+        sum_sq += tl.sum(x_tail * x_tail)
+    rstd = rsqrt(tl.div_rn(sum_sq, D) + norm_eps)
+    y = x * rstd * tl.load(NormW + head).to(tl.float32)
+    tl.store(Out + head, y.to(Out.dtype.element_ty))
+    if D > HEAD:
+        w = tl.load(NormW + tail, mask, other=0).to(tl.float32)
+        tl.store(Out + tail, (x_tail * rstd * w).to(Out.dtype.element_ty), mask)
+
+
 def project_blend_rms_norm(
     dest: torch.Tensor,
     message: torch.Tensor,
@@ -70,28 +104,47 @@ def project_blend_rms_norm(
     assert up.shape == (streams, 2 * dim, rank) and up.is_contiguous()
     assert message.is_contiguous() and dest.shape == message.shape
     assert dest.stride(1) == dim and dest.stride(2) == 1
-    blend = torch.empty_like(message)
-    block_m, block_n, warps = (
-        (64, 128, 8) if streams == 3 and tokens >= 2048 else (32, 64, 4)
-    )
-    _project_blend_kernel[
-        (triton.cdiv(tokens, block_m), triton.cdiv(dim, block_n), streams)
-    ](
-        hidden,
-        up,
-        dest,
-        message,
-        blend,
-        tokens,
-        dest.stride(0),
-        D=dim,
-        RANK=rank,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        num_warps=warps,
-        enable_fp_fusion=False,
-    )
-    return rms_norm(blend, norm_weight, norm_eps, torch.bfloat16)
+    assert dest.dtype == message.dtype == torch.float32
+    assert norm_weight.shape == (streams, dim) and norm_weight.stride(1) == 1
+    out = message.new_empty((streams, tokens, dim), dtype=torch.bfloat16)
+    if tokens:
+        blend = torch.empty_like(message)
+        block_m, block_n, warps = (
+            (64, 128, 8)
+            if streams == 3 and tokens >= 2048 and not envs.VLLM_BATCH_INVARIANT
+            else (32, 64, 4)
+        )
+        _project_blend_kernel[
+            (triton.cdiv(tokens, block_m), triton.cdiv(dim, block_n), streams)
+        ](
+            hidden,
+            up,
+            dest,
+            message,
+            blend,
+            tokens,
+            dest.stride(0),
+            D=dim,
+            RANK=rank,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=warps,
+            enable_fp_fusion=False,
+        )
+        _stream_rms_norm_kernel[(streams, tokens)](
+            blend,
+            norm_weight,
+            out,
+            norm_weight.stride(0),
+            tokens,
+            norm_eps,
+            D=dim,
+            num_warps=(
+                16 if streams * tokens <= 256 and not envs.VLLM_BATCH_INVARIANT else 8
+            ),
+            enable_fp_fusion=False,
+        )
+    return out
 
 
 @triton.jit

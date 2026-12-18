@@ -18,6 +18,7 @@ from collections.abc import Sequence
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -139,6 +140,7 @@ class Inkling2LoopDecoderLayer(Inkling2DecoderLayer):
                 and up.shape[1:] == (4608, 64)
                 and hidden.dtype == up.dtype == torch.bfloat16
                 and current_platform.is_device_capability_family(120)
+                and not envs.VLLM_BATCH_INVARIANT
             ):
                 return project_blend_rms_norm(
                     dest, message, hidden, up, norm_weight, norm_eps
