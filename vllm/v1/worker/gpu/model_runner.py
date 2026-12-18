@@ -19,6 +19,7 @@ instead of embedding feature-specific logic directly.
 import functools
 import gc
 import time
+from bisect import bisect_left
 from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
@@ -36,20 +37,27 @@ from vllm.compilation.breakable_cudagraph import (
 )
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cudagraph_pool import capture_outside_cumem_pool
 from vllm.compilation.wrapper import (
     compile_model_with_stock_torch,
     remove_bytecode_hooks,
 )
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.config.compilation import (
+    CUDAGRAPH_TUNING_SIZES,
+    CompilationMode,
+    CUDAGraphMode,
+)
 from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
 )
+from vllm.distributed.device_communicators import pynccl_allocator
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
+    get_world_group,
     single_pp_stage,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -141,6 +149,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.cudagraph_utils import (
     profile_cudagraph_memory as _profile_cudagraph_memory,
 )
+from vllm.v1.worker.gpu.cudagraph_warmup import ForwardTimings, piecewise_cutoff
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
@@ -209,6 +218,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchState,
     maybe_build_ubatch_runner,
 )
+from vllm.v1.worker.gpu.warmup import warmup_batches
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
@@ -1078,8 +1088,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
         self.execute_model_state = None
 
-        self.step_timing.forward_end()
-
         # A partitioned profile ran only this rank's token shard, so restore the
         # global extent before sampling and drafting, like a real step.
         draft_hidden_states = hidden_states
@@ -1247,6 +1255,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.cudagraph_manager.needs_capture()
         )
 
+    def capture_decoder_graphs(self, manager: ModelCudaGraphManager) -> InputBuffers:
+        input_buffers = self.input_buffers
+        if self.pcp_manager is not None:
+            input_buffers = self.pcp_manager.input_buffers
+        manager.capture(
+            self.model,
+            self.model_state,
+            input_buffers,
+            self.intermediate_tensors,
+            self.block_tables,
+            self.attn_groups,
+            self.kv_cache_config,
+            pcp_manager=self.pcp_manager,
+            use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
+            lora_capture_hook=create_lora_capture_hook(self.lora_config, self),
+            pp_handler=self.pp_handler,
+        )
+        return input_buffers
+
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         assert self.cudagraph_manager is not None
@@ -1269,30 +1296,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         with freeze_gc_for_cudagraph_capture():
             torch.accelerator.empty_cache()
             start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
+            if (
+                capture_decoder
+                and not profile_only
+                and self.compilation_config.autotune_cudagraph_capture_sizes
+            ):
+                self._tune_cudagraphs(self.cudagraph_manager)
 
             with self.maybe_setup_dummy_loras(self.lora_config):
                 if capture_encoder:
                     self.model_state.encoder_runner.capture()
 
                 if capture_decoder:
-                    input_buffers = self.input_buffers
-                    if self.pcp_manager is not None:
-                        input_buffers = self.pcp_manager.input_buffers
-                    self.cudagraph_manager.capture(
-                        self.model,
-                        self.model_state,
-                        input_buffers,
-                        self.intermediate_tensors,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                        pcp_manager=self.pcp_manager,
-                        use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
-                        lora_capture_hook=create_lora_capture_hook(
-                            self.lora_config, self
-                        ),
-                        pp_handler=self.pp_handler,
-                    )
+                    input_buffers = self.capture_decoder_graphs(self.cudagraph_manager)
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
                         self.block_tables,
@@ -1330,6 +1346,108 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cuda_graph_size / (1 << 30),
         )
         return cuda_graph_size
+
+    def _tune_cudagraphs(self, manager: ModelCudaGraphManager) -> None:
+        try:
+            cutoff = self._measure_cudagraph_cutoff(manager)
+        finally:
+            kv = self.extensible_kv_cache
+            if kv is not None:
+                kv.commit(kv.min_committed_blocks, shrink=True)
+            if self.kv_block_zeroer is not None:
+                self.kv_block_zeroer.zero_block_ids([0])
+            gc.collect()
+            torch.accelerator.empty_cache()
+
+        if cutoff is None:
+            logger.info_once("CUDA graph tuning retained the original grid")
+            return
+        sizes = self.compilation_config.prefill_cudagraph_capture_token_sizes
+        assert sizes is not None
+        stop = bisect_left(sizes, cutoff) + 1
+        if stop < len(sizes):
+            logger.info_once("Limiting piecewise graphs to %d tokens", sizes[stop - 1])
+            manager.init_candidates(sizes[:stop])
+
+    def _measure_cudagraph_cutoff(
+        self, original: ModelCudaGraphManager
+    ) -> float | None:
+        manager = ModelCudaGraphManager(
+            self.vllm_config,
+            self.device,
+            CUDAGraphMode.PIECEWISE,
+            original.decode_max_reqs,
+            prefill_token_sizes=CUDAGRAPH_TUNING_SIZES,
+        )
+        manager.pool = current_platform.graph_pool_handle()
+        previous_pool = pynccl_allocator._graph_pool_id
+        try:
+            with capture_outside_cumem_pool():
+                self.capture_decoder_graphs(manager)
+            assert manager.capture_stream is not None
+            torch.cuda.current_stream().wait_stream(manager.capture_stream)
+            with warmup_batches(
+                self, CUDAGRAPH_TUNING_SIZES, steps_per_size=5
+            ) as batches:
+                if not batches:
+                    logger.info_once("Skipping CUDA graph tuning: insufficient KV")
+                    return None
+                self.cudagraph_manager = manager
+                return piecewise_cutoff(self._measure_batches(batches))
+        finally:
+            self.cudagraph_manager = original
+            pynccl_allocator.set_graph_pool_id(previous_pool)
+            torch.accelerator.synchronize()
+            if manager.breakable_cg_runner is not None:
+                manager.breakable_cg_runner.clear_graphs()
+
+    def _measure_batches(
+        self, batches: list[list[SchedulerOutput]]
+    ) -> list[ForwardTimings]:
+        group = get_world_group()
+        timing = self.step_timing
+
+        def run_and_drain(step: SchedulerOutput, *, eager: bool = False) -> None:
+            self.execute_model(step, is_profile=eager)
+            output = self.sample_tokens(None)
+            torch.accelerator.synchronize()
+            del output
+
+        samples = []
+        for warm_eager, h1, h2, lead, replay in batches:
+            run_and_drain(warm_eager, eager=True)
+            with timing.collect() as eager:
+                for step in (h1, h2):
+                    group.barrier()
+                    run_and_drain(step, eager=True)
+
+            group.barrier()
+            # Drain before a third step reuses a UVA slot. Keep the source
+            # tensors alive until the asynchronous output copies finish.
+            with timing.collect() as pair:
+                self.execute_model(lead)
+                lead_output = self.sample_tokens(None)
+                run_and_drain(replay)
+                del lead_output
+            samples.append(
+                [
+                    eager[0].host_forward_ms,
+                    eager[1].host_forward_ms,
+                    pair[1].device_forward_ms,
+                ]
+            )
+
+        maxima = torch.tensor(samples, dtype=torch.float64, device="cpu")
+        if group.world_size > 1:
+            torch.distributed.all_reduce(
+                maxima, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
+            )
+        return [
+            ForwardTimings(width, (first + second) / 2, span)
+            for width, (first, second, span) in zip(
+                CUDAGRAPH_TUNING_SIZES, maxima.tolist(), strict=True
+            )
+        ]
 
     @torch.inference_mode()
     def profile_adaptive_verification(self) -> None:
@@ -2383,6 +2501,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
         )
 
+        self.step_timing.forward_end()
         if not self.is_last_pp_rank:
             # Non-last PP rank: return IntermediateTensors for sending. The first
             # num_tokens rows of each tensor hold all its unpadded tokens, also of

@@ -478,8 +478,10 @@ def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
 
     timings = [
         StepTimingSample(
-            forward_ms=float(batch["num_tokens"]),
-            drafter_ms=1.0,
+            host_forward_ms=0.0,
+            device_forward_ms=float(batch["num_tokens"]),
+            host_drafter_ms=0.0,
+            device_drafter_ms=1.0,
             num_target_tokens=batch["num_tokens"],
             num_reqs=batch["num_tokens"] // 8,
             # Only the captured sizes replay a graph; the tail sizes run eager.

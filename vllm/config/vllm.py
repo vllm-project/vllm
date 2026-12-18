@@ -31,6 +31,7 @@ from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
 from .cache import QUANTIZED_MAMBA_SSM_DTYPES, CacheConfig
 from .compilation import (
+    CUDAGRAPH_TUNING_SIZES,
     CompilationConfig,
     CompilationMode,
     CUDAGraphCaptureDefaults,
@@ -3020,6 +3021,32 @@ class VllmConfig:
         # complete the remaining process.
         self.compilation_config.post_init_cudagraph_sizes()
 
+    def _cudagraph_tuning_unsupported_reason(self, explicit_sizes: bool) -> str | None:
+        if explicit_sizes:
+            return "explicit capture sizes take precedence"
+        config = self.compilation_config
+        mode = config.cudagraph_mode
+        if not config.use_breakable_cudagraph or not mode.has_piecewise_cudagraphs():
+            return "requires breakable piecewise CUDA graphs"
+        scheduler = self.scheduler_config
+        if scheduler.runner_type != "generate" or self.speculative_config:
+            return "requires generation without speculative decoding"
+        if scheduler.max_num_seqs < 2:
+            return "a mixed batch requires two request slots"
+        max_width = max(CUDAGRAPH_TUNING_SIZES)
+        budget = min(scheduler.max_num_batched_tokens, self.model_config.max_model_len)
+        if budget < max_width:
+            return "the largest probe exceeds the batch or context limit"
+        pc = self.parallel_config
+        if pc.pipeline_parallel_size > 1 or pc.prefill_context_parallel_size > 1:
+            return "pipeline and prefill context parallelism are unsupported"
+        if pc.enable_elastic_ep:
+            return "elastic EP can warm up only a subset of ranks"
+        splits = pc.data_parallel_size > 1 or pc.dbo_schedule == "all-reduce-overlap"
+        if pc.use_ubatching and splits and pc.dbo_prefill_token_threshold <= max_width:
+            return "mixed batches would run as microbatches"
+        return None
+
     def _split_cudagraph_capture_sizes(
         self, legacy_sizes: bool, target_query_lens: dict[int, int]
     ) -> None:
@@ -3049,6 +3076,19 @@ class VllmConfig:
                 max_decode_requests,
             )
         )
+        if (
+            compilation_config.autotune_cudagraph_capture_sizes
+            and not compilation_config._cudagraph_sizes_resolved
+        ):
+            reason = self._cudagraph_tuning_unsupported_reason(
+                legacy_sizes or uses_split_sizes
+            )
+            if reason:
+                logger.info_once("Skipping CUDA graph tuning: %s", reason)
+                compilation_config.autotune_cudagraph_capture_sizes = False
+            else:
+                max_prefill_tokens = max(CUDAGRAPH_TUNING_SIZES)
+        compilation_config._cudagraph_sizes_resolved = True
         if legacy_sizes and not uses_split_sizes:
             logger.warning_once(
                 "cudagraph_capture_sizes and max_cudagraph_capture_size are "
