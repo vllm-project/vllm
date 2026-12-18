@@ -8,9 +8,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.kernels.utils import opcheck
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.models.qwen4_exp.amd import hyperconnection  # noqa: F401
+from vllm.models.qwen4_exp.amd import hyperconnection
 from vllm.models.qwen4_exp.amd.ops.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -244,13 +243,15 @@ def test_hc_two_stage_combine_and_mix(
         shape.lora_rank,
         max_tokens,
     )
-    op = torch.ops.vllm.qwen4_exp_hc_two_stage_combine_and_mix
-
     _assert_combine_and_mix_close(
-        op(*args), residual, block_output, injection, norm_weight, w_down_inject, w_up
+        hyperconnection._hc_two_stage_combine_and_mix(*args),
+        residual,
+        block_output,
+        injection,
+        norm_weight,
+        w_down_inject,
+        w_up,
     )
-    if num_tokens in (2, 5):
-        opcheck(op, args)
 
 
 # Up to 2 tokens the op runs the fused down and up kernels, up to 32 only the
@@ -289,13 +290,15 @@ def test_hc_rdna3_combine_and_mix(
         HC,
         shape.lora_rank,
     )
-    op = torch.ops.vllm.qwen4_exp_hc_rdna3_combine_and_mix
-
     _assert_combine_and_mix_close(
-        op(*args), residual, block_output, injection, norm_weight, w_down_inject, w_up
+        hyperconnection._hc_rdna3_combine_and_mix(*args),
+        residual,
+        block_output,
+        injection,
+        norm_weight,
+        w_down_inject,
+        w_up,
     )
-    if num_tokens in (2, 3, 33) and not padded_down:
-        opcheck(op, args)
 
 
 # Covers the module wiring: the norm fold in process_weights_after_loading and

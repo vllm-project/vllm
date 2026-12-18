@@ -134,8 +134,6 @@ class ColQwen3Model(Qwen3VLForConditionalGeneration, SupportsLateInteraction):
 
     # Mark this as a pooling model so vLLM routes to pooler path
     is_pooling_model = True
-    # Mark as false to avoid collision with the checkpoint's custom code path
-    supports_mm_device_do_normalize = False
 
     # Override hf_to_vllm_mapper to handle ColQwen3 weight naming.
     # NOTE: WeightsMapper applies ALL matching prefix rules sequentially
@@ -223,7 +221,7 @@ class ColQwen3Model(Qwen3VLForConditionalGeneration, SupportsLateInteraction):
         )
 
         if not isinstance(hidden_states, torch.Tensor):
-            return hidden_states  # type: ignore
+            return hidden_states
 
         if self.custom_text_proj is not None:
             proj_dtype = self.custom_text_proj.weight.dtype
@@ -295,6 +293,18 @@ class ColQwen3Model(Qwen3VLForConditionalGeneration, SupportsLateInteraction):
                 if self.custom_text_proj is not None:
                     param_name = name.split(".")[-1]
                     param = getattr(self.custom_text_proj, param_name, None)
+                    if param is None and param_name == "bias":
+                        # ColPali defines the projection with bias=True, so
+                        # checkpoints can carry a trained bias even though the
+                        # layer is built bias-less; attach it on demand.
+                        param = nn.Parameter(
+                            torch.empty(
+                                weight.shape,
+                                device=self.custom_text_proj.weight.device,
+                                dtype=self.custom_text_proj.weight.dtype,
+                            )
+                        )
+                        self.custom_text_proj.bias = param
                     if param is not None:
                         weight = weight.to(device=param.device, dtype=param.dtype)
                         default_weight_loader(param, weight)

@@ -36,16 +36,12 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import direct_register_custom_op
 
 from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
 from .ops.hc import (
-    _hc_combine_norm,
-    _hc_gate_mix,
-    _hc_silu,
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
@@ -67,13 +63,13 @@ def _hc_combine_and_mix_unfused(
     hc_count: int,
     hc_lowrank: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    out, xn = _hc_combine_norm(
+    out, xn = hc_combine_norm(
         residual, block_output, injection, norm_weight, eps, hc_count
     )
     down = rocm_unquantized_gemm_impl(xn, w_down_inject)
-    lowrank = _hc_silu(down[:, :hc_lowrank], hc_count)
+    lowrank = hc_silu(down[:, :hc_lowrank], hc_count)
     gate = rocm_unquantized_gemm_impl(lowrank, w_up)
-    block_input = _hc_gate_mix(xn, gate, hc_count)
+    block_input = hc_gate_mix(xn, gate, hc_count)
     return out, block_input, down[:, hc_lowrank : hc_lowrank + hc_count]
 
 
@@ -90,8 +86,6 @@ def _hc_two_stage_combine_and_mix(
     hc_lowrank: int,
     max_tokens: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # The graph is compiled for a symbolic token count, so the choice between
-    # the skinny decode kernels and the Triton chain has to be made here.
     if 1 <= residual.shape[0] <= max_tokens:
         return rocm_aiter_ops.hc_two_stage_combine_and_mix(
             residual=residual,
@@ -117,36 +111,6 @@ def _hc_two_stage_combine_and_mix(
         hc_lowrank,
     )
 
-
-def _hc_two_stage_combine_and_mix_fake(
-    residual: torch.Tensor,
-    block_output: torch.Tensor,
-    injection: torch.Tensor,
-    norm_weight: torch.Tensor,
-    w_down_inject: torch.Tensor,
-    w_down_inject_folded: torch.Tensor,
-    w_up: torch.Tensor,
-    eps: float,
-    hc_count: int,
-    hc_lowrank: int,
-    max_tokens: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Both paths return the injection as a column slice of the down output,
-    # and Inductor checks the real strides against these.
-    n, dim = residual.shape
-    down = residual.new_empty((n, w_down_inject.shape[0]))
-    return (
-        residual.new_empty(residual.shape),
-        residual.new_empty((n, dim // hc_count)),
-        down[:, hc_lowrank : hc_lowrank + hc_count],
-    )
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_hc_two_stage_combine_and_mix",
-    op_func=_hc_two_stage_combine_and_mix,
-    fake_impl=_hc_two_stage_combine_and_mix_fake,
-)
 
 # (hc_count, hidden_size, hc_lowrank) built into csrc/rocm/qwen4_hc_rdna3.cu.
 _HC_RDNA3_SHAPES = ((4, 2560, 320), (4, 2048, 256))
@@ -195,7 +159,7 @@ def _hc_rdna3_combine_and_mix(
         )
         return out, block_input, injection
     if 1 <= num_tokens <= 32:
-        out, xn = _hc_combine_norm(
+        out, xn = hc_combine_norm(
             residual, block_output, injection, norm_weight, eps, hc_count
         )
         down = rocm_unquantized_gemm_impl(xn, w_down_inject)
@@ -213,32 +177,6 @@ def _hc_rdna3_combine_and_mix(
         hc_lowrank,
     )
     return out, block_input, injection.contiguous()
-
-
-def _hc_rdna3_combine_and_mix_fake(
-    residual: torch.Tensor,
-    block_output: torch.Tensor,
-    injection: torch.Tensor,
-    norm_weight: torch.Tensor,
-    w_down_inject: torch.Tensor,
-    w_up: torch.Tensor,
-    eps: float,
-    hc_count: int,
-    hc_lowrank: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    n, dim = residual.shape
-    return (
-        residual.new_empty(residual.shape),
-        residual.new_empty((n, dim // hc_count)),
-        residual.new_empty((n, hc_count)),
-    )
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_hc_rdna3_combine_and_mix",
-    op_func=_hc_rdna3_combine_and_mix,
-    fake_impl=_hc_rdna3_combine_and_mix_fake,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +300,7 @@ class GatedResidual(nn.Module):
                     self.hc_count,
                     self.hc_lowrank,
                 )
+
         # gfx1100 fp16 kernels; batch invariance rules them out as above.
         self.hc_rdna3 = (
             use_combine
@@ -430,7 +369,7 @@ class GatedResidual(nn.Module):
             )
         )
         if fused and self.hc_two_stage_max_tokens:
-            return torch.ops.vllm.qwen4_exp_hc_two_stage_combine_and_mix(
+            return _hc_two_stage_combine_and_mix(
                 hidden_states,
                 prev_block_output,
                 prev_injection,
@@ -444,7 +383,7 @@ class GatedResidual(nn.Module):
                 self.hc_two_stage_max_tokens,
             )
         if fused:
-            return torch.ops.vllm.qwen4_exp_hc_rdna3_combine_and_mix(
+            return _hc_rdna3_combine_and_mix(
                 hidden_states,
                 prev_block_output,
                 prev_injection,
