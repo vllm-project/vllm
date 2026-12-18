@@ -88,8 +88,8 @@ Qwen4 on XPU is tested with the FP8 checkpoint on 4x Arc Pro B60 (`--tensor-para
 and 2x Arc Pro B70 (`--tensor-parallel-size 2`), with a BF16 (`--kv-cache-dtype auto` or
 `bfloat16`), FP8 (`fp8`) or NVFP4 (`nvfp4`) KV cache.
 
-Mistral 5 Nano on XPU is tested text-only (`--language-model-only`) with eager execution on
-4x Arc Pro B70 (`--tensor-parallel-size 4`). Its performance is still being optimized.
+Mistral 5 Nano on XPU is tested text-only (`--language-model-only`) on 4x Arc Pro B70
+(`--tensor-parallel-size 4`).
 
 ### Embedding and Reranker Language Models
 
