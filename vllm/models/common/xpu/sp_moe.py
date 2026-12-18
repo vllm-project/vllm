@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""XPU sequence-parallel MoE backed by DeepSymm ``SymmBuffer``."""
+"""XPU sequence-parallel MoE backed by DeepSymm `SymmBuffer`."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+from vllm.distributed.device_communicators.xpu_communicator import XpuCommunicator
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
     ZeroExpertRouter,
@@ -34,10 +35,10 @@ _SymmBufferKey = tuple[int, int, torch.dtype, torch.dtype, int | None]
 
 class DeepSymmSPMoEManager:
     """TP-level allgather+permute / unpermute+reduce-scatter manager backed by
-    DeepSymm ``SymmBuffer``.
+    DeepSymm `SymmBuffer`.
 
-    Shares a single ``SymmBuffer`` per ``(hidden_size, num_topk,
-    combine_reduce_type, dispatch_scale_dtype, dispatch_group_size)`` across
+    Shares a single `SymmBuffer` per `(hidden_size, num_topk,
+    combine_reduce_type, dispatch_scale_dtype, dispatch_group_size)` across
     MoE layers on the same TP device group.
     """
 
@@ -89,14 +90,18 @@ def _get_deepsymm_sp_moe_manager(
 ) -> DeepSymmSPMoEManager:
     tp_group = get_tp_group()
     comm = tp_group.device_communicator
-    assert comm is not None, "TP device_communicator is not initialized"
-    manager: DeepSymmSPMoEManager | None = getattr(comm, "sp_moe_manager", None)
+    if not isinstance(comm, XpuCommunicator):
+        raise TypeError(
+            "DeepSymmSPMoE requires an XpuCommunicator on the TP group, "
+            f"got {type(comm).__name__}."
+        )
+    manager: DeepSymmSPMoEManager | None = comm.sp_moe_manager
     if manager is None:
         manager = DeepSymmSPMoEManager(
             tp_group=tp_group.device_group,
             max_tokens_per_rank=max_tokens_per_rank,
         )
-        comm.sp_moe_manager = manager  # type: ignore[attr-defined]
+        comm.sp_moe_manager = manager
     elif not manager._sbufs and max_tokens_per_rank > manager._max_tokens_per_rank:
         manager._max_tokens_per_rank = max_tokens_per_rank
     return manager
@@ -107,7 +112,7 @@ class DeepSymmSPMoE:
 
     * Routing runs on the local 1/TP chunk through the layer's own router.
     * Routed experts use DeepSymm fused allgather+permute,
-      ``XPUExperts.apply_experts``, and fused unpermute+reduce-scatter.
+      `XPUExperts.apply_experts`, and fused unpermute+reduce-scatter.
     * Replicated shared experts overlap with the combine receive hook when
       supported.
     """
@@ -436,8 +441,8 @@ direct_register_custom_op(
 )
 
 
-def init_sp_moes(model: torch.nn.Module) -> None:
-    """Finalize every ``DeepSymmSPMoE`` held as ``sp_moe`` by a module."""
+def init_sp_moes(model: torch.nn.Module) -> None:  # unref: ignore[unused-function]
+    """Finalize every `DeepSymmSPMoE` held as `sp_moe` by a module."""
     for module in model.modules():
         sidecar = getattr(module, "sp_moe", None)
         if isinstance(sidecar, DeepSymmSPMoE):
