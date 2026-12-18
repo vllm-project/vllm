@@ -62,8 +62,14 @@ def sweep_widths(widths: Sequence[int], max_width: int) -> tuple[int, ...]:
     A specialized decode merges its tokens into one of a fixed set of
     widths and pads the rest, so the interesting counts are the small ones,
     each declared width, and each width's neighbours, where an off-by-one
-    in the padding shows up. `max_width + 1` is excluded: it must be
-    refused, not compared at, which
+    in the padding shows up.
+
+    `max_width` and the width below it are always swept, even when no
+    declared width is near them. `supports(max_width)` being true is not
+    the same claim as the numerics being right there, and a decode whose
+    largest merge width is well below its largest supported width would
+    otherwise never be compared at the top of its own range.
+    `max_width + 1` stays out: it must be refused, not compared at, which
     `test_a_width_past_the_maximum_is_refused` covers."""
     assert widths, "a decode that declares no widths has nothing to sweep"
     assert min(widths) >= 1, (
@@ -74,7 +80,7 @@ def sweep_widths(widths: Sequence[int], max_width: int) -> tuple[int, ...]:
     assert max_width >= max(widths), (
         f"max_width {max_width} is below the declared width {max(widths)}"
     )
-    swept = {1, 2, 3}
+    swept = {1, 2, 3, max_width - 1, max_width}
     for width in widths:
         swept.update((width - 1, width, width + 1))
     return tuple(sorted(w for w in swept if 1 <= w <= max_width))
@@ -105,6 +111,11 @@ class Routing:
             f"top-{self.topk} of {self.scores.value.shape[-1]} experts leaves "
             "no (k+1)-th score, so there is no tie margin to derive"
         )
+        distinct = self.chosen.sort(dim=-1).values.diff(dim=-1) > 0
+        assert distinct.all() or self.topk == 1, (
+            "a row chose the same expert twice, which `admissible` would "
+            "then score against one fewer competitor than the kernel ran"
+        )
 
     def reference_choice(self) -> torch.Tensor:
         """The top-k of the declared scores, sorted by id so that a set is
@@ -128,6 +139,28 @@ class Routing:
         lowest_selected = (value - error)[..., : self.topk].min(dim=-1).values
         highest_unselected = (value + error)[..., self.topk :].max(dim=-1).values
         return lowest_selected <= highest_unselected
+
+    def admissible(self) -> torch.Tensor:
+        """`[tokens]`: rows where the experts the kernel chose could be the
+        top-k within the declared bounds.
+
+        This is what the routing test asserts, rather than excusing a whole
+        row for being undetermined. A row is undetermined when *some* pair
+        straddles the boundary, which says nothing about the pair the
+        kernel actually picked: with exact scores `[10, 10, -10]` and
+        top-1, experts 0 and 1 tie, and excusing the row would accept a
+        kernel that routed to expert 2.
+
+        The chosen set is admissible when every chosen expert can still
+        reach every unchosen one, so no ordering inside the set is implied
+        and a row with no slack admits only the reference choice."""
+        picked = torch.zeros_like(self.scores.value, dtype=torch.bool)
+        picked.scatter_(-1, self.chosen, True)
+        upper = self.scores.value + self.scores.error
+        lower = self.scores.value - self.scores.error
+        weakest_chosen = upper.masked_fill(~picked, torch.inf).min(dim=-1).values
+        strongest_unchosen = lower.masked_fill(picked, -torch.inf).max(dim=-1).values
+        return weakest_chosen >= strongest_unchosen
 
 
 # ------------------------------------------------------------------- spec
@@ -300,9 +333,10 @@ class DecodeNumerics:
         """Which experts ran is a discrete choice, so it is compared by
         equality, not by tolerance.
 
-        A row is excused only where the declared score bounds leave the
-        selected and unselected sets overlapping, and the excused fraction
-        is asserted against the spec's own `max_undetermined`."""
+        What is asserted is that the set the kernel chose could be the
+        top-k within the declared bounds, not that the row it sits in had
+        some tie somewhere. The count of rows with any slack at all is
+        reported and held to the spec's own `max_undetermined`."""
         for width in sweep_widths(spec.widths, spec.max_width):
             inputs = spec.build(width, seed=width)
             routing = spec.route(inputs)
@@ -320,14 +354,14 @@ class DecodeNumerics:
                 f"{spec.max_undetermined:.3%}. Either the scores are noisier "
                 "than the spec claims or the declaration overstates them."
             )
-            chosen = routing.chosen.sort(dim=-1).values
-            differs = (chosen != routing.reference_choice()).any(dim=-1)
-            unexplained = differs & ~undetermined
-            assert not unexplained.any(), (
-                f"width {width}: {int(unexplained.sum())} rows chose different "
-                "experts than the reference with the two candidates further "
-                "apart than the declared bound, so the difference is not "
-                f"roundoff. Rows: {unexplained.nonzero().flatten().tolist()[:8]}"
+            rejected = ~routing.admissible()
+            assert not rejected.any(), (
+                f"width {width}: {int(rejected.sum())} rows chose a set of "
+                "experts that cannot be the top-k within the declared score "
+                "bounds, so the difference is not roundoff. Reference picks "
+                f"{routing.reference_choice()[rejected][:4].tolist()} where the "
+                f"kernel picked {routing.chosen[rejected][:4].tolist()}. "
+                f"Rows: {rejected.nonzero().flatten().tolist()[:8]}"
             )
 
     def test_a_width_past_the_maximum_is_refused(self, spec: DecodeSpec):
