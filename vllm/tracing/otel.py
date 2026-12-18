@@ -3,10 +3,9 @@
 
 import atexit
 import functools
-import inspect
 import os
 import traceback
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -29,6 +28,7 @@ try:
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
     from opentelemetry.trace import (
+        Span,
         SpanKind,  # noqa: F401
         Tracer,
         set_tracer_provider,
@@ -47,6 +47,7 @@ except ImportError:
     Tracer = Any
     inject = None
     Resource = None
+    Span = Any
     SpanKind = Any
 
 
@@ -126,8 +127,8 @@ def extract_trace_context(headers: Mapping[str, str] | None) -> Context | None:
     return None
 
 
-def instrument_otel(func, span_name, attributes, record_exception):
-    """Internal wrapper logic for sync and async functions."""
+def otel_function_span(func, span_name, attributes, record_exception):
+    """Build a span factory for an instrumented function."""
     # Pre-calculate static code attributes once (these don't change)
     code_attrs = {
         LoadingSpanAttributes.CODE_FUNCTION: func.__qualname__,
@@ -138,40 +139,37 @@ def instrument_otel(func, span_name, attributes, record_exception):
     if attributes:
         code_attrs.update(attributes)
 
-    final_span_name = span_name or func.__qualname__
-    module_name = func.__module__
+    return functools.partial(
+        otel_span,
+        span_name or func.__qualname__,
+        func.__module__,
+        code_attrs,
+        record_exception,
+    )
 
-    @functools.wraps(func)
-    async def async_wrapper(*args, **kwargs):
-        tracer = trace.get_tracer(module_name)
-        ctx = _get_smart_context()
-        with (
-            tracer.start_as_current_span(
-                final_span_name,
-                context=ctx,
-                attributes=code_attrs,
-                record_exception=record_exception,
-            ),
-            propagate_trace_to_env(),
-        ):
-            return await func(*args, **kwargs)
 
-    @functools.wraps(func)
-    def sync_wrapper(*args, **kwargs):
-        tracer = trace.get_tracer(module_name)
-        ctx = _get_smart_context()
-        with (
-            tracer.start_as_current_span(
-                final_span_name,
-                context=ctx,
-                attributes=code_attrs,
-                record_exception=record_exception,
-            ),
-            propagate_trace_to_env(),
-        ):
-            return func(*args, **kwargs)
-
-    return async_wrapper if inspect.iscoroutinefunction(func) else sync_wrapper
+@contextmanager
+def otel_span(
+    name: str,
+    module_name: str,
+    attributes: dict[str, str] | None = None,
+    record_exception: bool = True,
+) -> Generator[Span | None, None, None]:
+    """Make a loading span current. The caller ends it after adding timing data."""
+    if trace is None:
+        yield None
+        return
+    with (
+        trace.get_tracer(module_name).start_as_current_span(
+            name,
+            context=_get_smart_context(),
+            attributes=attributes,
+            record_exception=record_exception,
+            end_on_exit=False,
+        ) as span,
+        propagate_trace_to_env(),
+    ):
+        yield span if span.is_recording() else None
 
 
 def manual_instrument_otel(
