@@ -157,16 +157,47 @@ def test_folded_w13_codes_refuse_the_prefill_hook(monkeypatch):
     assert prefill_ws.build_hook(layer_with(folded), 4, torch.device("cpu")) is None
     # merged vllm#74922 form: codes keep the plain width and the fold bases are a
     # fifth element of mono942; build_hook must refuse it too.
-    assert prefill_ws.build_hook(
-        SimpleNamespace(
-            ffn=SimpleNamespace(
-                experts=SimpleNamespace(
-                    routed_experts=SimpleNamespace(
-                        mono942=(w13, plain, plain, plain, torch.zeros(1, 2, 2, dtype=torch.uint8))
+    assert (
+        prefill_ws.build_hook(
+            SimpleNamespace(
+                ffn=SimpleNamespace(
+                    experts=SimpleNamespace(
+                        routed_experts=SimpleNamespace(
+                            mono942=(
+                                w13,
+                                plain,
+                                plain,
+                                plain,
+                                torch.zeros(1, 2, 2, dtype=torch.uint8),
+                            )
+                        )
                     )
                 )
-            )
-        ),
-        4,
-        torch.device("cpu"),
-    ) is None
+            ),
+            4,
+            torch.device("cpu"),
+        )
+        is None
+    )
+    # a plain 4-tuple passes the guard and reaches the hook constructor
+    assert prefill_ws.plain_w13_mono_copy((w13, plain, plain, plain))
+    assert not prefill_ws.plain_w13_mono_copy(
+        (w13, plain, plain, plain, torch.zeros(1, 2, 2, dtype=torch.uint8))
+    )
+    monkeypatch.setattr(prefill_ws, "PrefillWsHook", lambda *a, **k: "HOOK")
+    assert prefill_ws.build_hook(layer_with(plain), 4, torch.device("cpu")) == "HOOK"
+    # the merged vllm#74922 fold_copy output is refused as well (when the head has it)
+    from vllm.models.deepseek_v41.amd.mono import weights942
+
+    if hasattr(weights942, "fold_copy"):
+        e, rows, kc = 1, 16, 16
+        w = torch.zeros(e, rows, kc * 16, dtype=torch.uint8)
+        c = torch.full((e, rows, kc), 127, dtype=torch.uint8)
+        fw, fc, bases = weights942.fold_copy(w, c)
+        ex = SimpleNamespace(mono942=(fw, fc, fw, fc, bases))
+        ff = SimpleNamespace(experts=SimpleNamespace(routed_experts=ex))
+        assert (
+            prefill_ws.build_hook(SimpleNamespace(ffn=ff), 4, torch.device("cpu"))
+            is None
+        )
+        assert not prefill_ws.plain_w13_mono_copy(ex.mono942)
