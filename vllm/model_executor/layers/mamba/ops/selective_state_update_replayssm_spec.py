@@ -222,12 +222,21 @@ def _replayssm_spec_kernel(
     # Handle the remainder first, leaving a full final chunk with no carry.
     # For example, T=6 splits as 2 + 4 and T=7 as 1 + 2 + 4.
     WIDTHS: tl.constexpr = (1, 2, 4)
-    BOUNDS: tl.constexpr = (0, MAX_SEQLEN % 2, MAX_SEQLEN % 4, MAX_SEQLEN)
+    REM: tl.constexpr = MAX_SEQLEN % 4
+    BOUNDS: tl.constexpr = (0, MAX_SEQLEN % 2, REM, MAX_SEQLEN)
+    # Skip the leading chunks if the row fits in one four-wide chunk instead.
+    # For T=6, lengths 1-2 keep the two-wide chunk, 3-4 use only the four-wide
+    # chunk, and 5-6 still use both.
+    if MAX_SEQLEN > 4 and REM != 0:
+        skip = tl.where((seqlen > REM) & (seqlen <= 4), REM, 0)
+    else:
+        skip = 0
+    row_end = skip + seqlen
     for i in tl.static_range(len(WIDTHS)):
         offs_t = tl.arange(0, WIDTHS[i])
-        for start in range(BOUNDS[i], BOUNDS[i + 1], WIDTHS[i]):
-            if start < seqlen:
-                t = start + offs_t
+        for offset in range(BOUNDS[i], BOUNDS[i + 1], WIDTHS[i]):
+            if (offset >= skip) & (offset < row_end):
+                t = offset - skip + offs_t
                 token = bos + t
                 row = (ring_start + num_replay + t) % RING_BUFFER_LEN
                 valid = t < seqlen
@@ -263,8 +272,8 @@ def _replayssm_spec_kernel(
                     dt = tl.where(dt <= 20.0, softplus(dt), dt)
 
                 x_f = x.to(tl.float32)
-                end = start + WIDTHS[i]
-                has_next = end < MAX_SEQLEN and end < seqlen
+                end = offset + WIDTHS[i]
+                has_next = end < MAX_SEQLEN and end < row_end
                 out, S = _verify_chunk(S, x_f, dt, A, B, C, has_next)
                 if HAS_D:
                     out += x_f * D[None, :]
