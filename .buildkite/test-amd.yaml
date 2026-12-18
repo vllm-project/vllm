@@ -3186,6 +3186,7 @@ steps:
   - vllm/models/ergo/
   - tests/models/ergo/test_amd_moe.py
   - tests/models/ergo/test_mega_moe.py
+  - tests/models/ergo/test_amd_boundary.py
   commands:
   - pytest -v -s tests/distributed/test_context_parallel.py
   - pytest -v -s tests/v1/attention/test_rocm_mla_dcp_context.py
@@ -3204,6 +3205,7 @@ steps:
   - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'distributed(num_gpus=2)'
   - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=2)'
   - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'distributed(num_gpus=2)'
+  - pytest -v -s tests/models/ergo/test_amd_boundary.py
 
 - label: ":amd: (MI355) Distributed AgRs All2All"
   timeout_in_minutes: 30
