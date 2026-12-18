@@ -123,3 +123,17 @@ class HandoffBackend(ABC):
         """What happened since the last call. Every request passed to
         `incoming` ends with a `RequestFinished`, after any `load` or
         `outgoing` for it."""
+
+
+class SupportsHandoffPlanner(ABC):
+    """A V1 connector whose P/D handoff side `HandoffPlanner` plans.
+
+    An internal interface, not a stable API for out-of-tree connectors.
+    """
+
+    @property
+    @abstractmethod
+    def handoff_backend(self) -> HandoffBackend | None:
+        """The handoff side of this connector's scheduler role, or None.
+        Core loads the requests it offers; the connector loads nothing for
+        them itself."""

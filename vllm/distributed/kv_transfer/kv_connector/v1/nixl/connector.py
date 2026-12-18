@@ -18,6 +18,9 @@ import torch
 
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
+from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
+    SupportsHandoffPlanner,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
 )
@@ -75,7 +78,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
+class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA, SupportsHandoffPlanner):
     """Base connector with common logic shared by pull and push modes."""
 
     @classmethod

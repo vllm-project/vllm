@@ -25,6 +25,9 @@ from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumScheduler
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
+    SupportsHandoffPlanner,
+)
 from vllm.distributed.kv_transfer.kv_connector.handoff.planner import HandoffPlanner
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
@@ -425,7 +428,10 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
-            if (handoff := self.connector.handoff_backend) is not None:
+            if (
+                isinstance(self.connector, SupportsHandoffPlanner)
+                and (handoff := self.connector.handoff_backend) is not None
+            ):
                 self.handoff = HandoffPlanner(
                     self.vllm_config,
                     self.kv_cache_config,
