@@ -65,6 +65,7 @@ from vllm.v1.hisparse.runtime import (
     hisparse_staging_block_capacity,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.worker.ubatching import dbo_current_ubatch_context
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -544,7 +545,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata,
             decode_threshold=self.reorder_batch_threshold or 1,
-            treat_short_extends_as_decodes=not common_attn_metadata.pcp_partitioned,
+            treat_short_extends_as_decodes=not self.use_pcp,
             require_uniform=self.require_uniform_decodes,
         )
         (
@@ -649,7 +650,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             num_decode_tokens=num_decode_tokens,
             decode_max_query_len=decode_max_query_len,
             prefill_max_seq_len=prefill_max_seq_len,
-            pcp_partitioned=common_attn_metadata.pcp_partitioned,
             prefill=prefill,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
         )
@@ -903,6 +903,8 @@ class SharedTopkIndicesBuffer:
 
     _indexer: object | None = None
     _topk_indices_buffer: torch.Tensor | None = None
+    # Under DBO, resolve to the calling microbatch's rows of the buffer.
+    _ubatch_topk_rows: bool = False
 
     def init_topk_indices_buffer(
         self,
@@ -915,8 +917,13 @@ class SharedTopkIndicesBuffer:
     @property
     def topk_indices_buffer(self) -> torch.Tensor | None:
         if self._indexer is not None:
-            return self._indexer.topk_indices_buffer  # type: ignore[attr-defined]
-        return self._topk_indices_buffer
+            buffer = self._indexer.topk_indices_buffer  # type: ignore[attr-defined]
+        else:
+            buffer = self._topk_indices_buffer
+        ubatch = dbo_current_ubatch_context() if self._ubatch_topk_rows else None
+        if buffer is None or ubatch is None:
+            return buffer
+        return buffer[ubatch.token_offset :]
 
     @topk_indices_buffer.setter
     def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
@@ -982,6 +989,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         if index_group_builder is None and self.topk_indices_buffer is not None:
             index_group_builder = SparseMLAIndexGroupBuilder(self.topk_indices_buffer)
         if index_group_builder is not None:
+            self._ubatch_topk_rows = index_group_builder.ubatch_rows
             vllm_config = get_current_vllm_config()
             self.index_group, self.index_group_index = (
                 index_group_builder.register_layer(

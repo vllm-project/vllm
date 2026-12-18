@@ -200,13 +200,13 @@ class NcclBroadcast(PPBroadcast):
     def can_defer_recv(self) -> bool:
         from vllm.distributed.parallel_state import get_pp_broadcast_group
 
-        # CPU broadcasts block the host and must precede the next send. The
-        # first receive on a device group initializes its communicator;
+        # CPU and XPU broadcasts block the host and must precede the next send.
+        # The first receive on a device group initializes its communicator;
         # deferring it can block an activation send on a peer that has not
         # joined yet.
         group = get_pp_broadcast_group().device_group
         received = self._recv_group is not None and self._recv_group() is group
-        return self.device.type != "cpu" and received
+        return self.device.type not in ("cpu", "xpu") and received
 
     def send(self, tensors: dict[str, torch.Tensor]) -> None:
         from vllm.distributed.parallel_state import get_pp_broadcast_group
