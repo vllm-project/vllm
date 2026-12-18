@@ -5,10 +5,13 @@ from collections.abc import Callable
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
@@ -1015,3 +1018,70 @@ def test_pp_microbatch_cap_progress(unchunked: str | None):
         steps.append(scheduler.schedule().total_num_scheduled_tokens)
     assert sum(steps) == 400 and 0 not in steps
     assert not unchunked or steps == [400]
+
+
+def _mamba_prefix_caching_layer(num_checkpoint_blocks: int = 0):
+    return MambaManager.layer_config(
+        MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
+        num_prefill_checkpoint_blocks=num_checkpoint_blocks,
+        prefill_checkpoint_alignment=16 if num_checkpoint_blocks else None,
+    )
+
+
+@pytest.mark.parametrize(
+    "retention,num_checkpoint_blocks,max_tokens",
+    [(0, 0, 40), (None, 1, 8)],
+)
+def test_mamba_request_waits_for_in_flight_step_instead_of_preempting(
+    retention: int | None, num_checkpoint_blocks: int, max_tokens: int
+):
+    max_model_len = 512
+    kwargs = dict(
+        max_num_seqs=1,
+        max_num_batched_tokens=32,
+        max_model_len=max_model_len,
+        enable_prefix_caching=True,
+        skip_tokenizer_init=True,
+        async_scheduling=True,
+        mamba_layer_config=_mamba_prefix_caching_layer(num_checkpoint_blocks),
+        prefix_cache_retention_interval=retention,
+    )
+    planner = create_scheduler(**kwargs)
+    num_blocks = 1 + sum(
+        group.max_allocated_blocks_per_request(planner.vllm_config)
+        for group in planner.kv_cache_config.kv_cache_groups
+    )
+    scheduler = create_scheduler(num_blocks=num_blocks, **kwargs)
+    (request,) = create_requests(
+        1, num_tokens=max_model_len - max_tokens, max_tokens=max_tokens, ignore_eos=True
+    )
+    scheduler.add_request(request)
+
+    PipelinedEngine(scheduler, queue_size=2).run()
+
+    assert request.num_output_tokens == max_tokens
+    assert request.num_preemptions == 0
+
+
+def test_mamba_wait_keeps_scheduling_higher_priority_requests():
+    scheduler = create_scheduler(
+        num_blocks=5,
+        enable_prefix_caching=True,
+        skip_tokenizer_init=True,
+        async_scheduling=True,
+        scheduling_policy="priority",
+        mamba_layer_config=_mamba_prefix_caching_layer(),
+    )
+    (low,) = create_requests(1, num_tokens=15, req_ids=["low"])
+    (high,) = create_requests(1, num_tokens=8, req_ids=["high"])
+    low.priority, high.priority = 1, 0
+    scheduler.add_request(low)
+    scheduler.schedule()
+    scheduler.add_request(high)
+    scheduler.schedule()
+
+    output = scheduler.schedule()
+
+    assert list(output.num_scheduled_tokens) == ["high"]
+    assert low.num_preemptions == 0
