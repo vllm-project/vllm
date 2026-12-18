@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Attention for gfx1151 (opt-in).
+"""Attention for gfx1150..gfx1153, and RDNA4 (opt-in there).
 
 Decodes of up to MAX_M query tokens per sequence run
 csrc/rocm/rdna_decode_attn.cu, other batches
@@ -57,12 +57,13 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def _on_gfx1151() -> bool:
+def _on_supported_gpu() -> bool:
+    """gfx1150..gfx1153, or RDNA4 (opt-in only there)."""
     if not current_platform.is_rocm():
         return False
-    from vllm.platforms.rocm import on_gfx1151
+    from vllm.platforms.rocm import on_gfx115x, on_rdna4
 
-    return on_gfx1151()
+    return on_gfx115x() or on_rdna4()
 
 
 # A kernel and its scratch buffers.
@@ -242,7 +243,7 @@ class RocmRdnaMetadataBuilder(TritonAttentionMetadataBuilder):
 
 
 class RocmRdnaAttentionBackend(TritonAttentionBackend):
-    """TRITON_ATTN with the RDNA3.5 kernels."""
+    """TRITON_ATTN with the RDNA kernels."""
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -313,7 +314,7 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: "DeviceCapability") -> bool:
-        return _on_gfx1151()
+        return _on_supported_gpu()
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -322,7 +323,7 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
 
 
 class RocmRdnaAttentionImpl(TritonAttentionImpl):
-    """Runs the RDNA3.5 kernels when they support the call, else Triton."""
+    """Runs the RDNA kernels when they support the call, else Triton."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -513,6 +514,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             )
         assert isinstance(attn_metadata, RocmRdnaMetadata)
         n = attn_metadata.num_actual_tokens
+        mm = layer.use_mm_prefix
         args = {
             "q": query[:n],
             "out": output[:n],
@@ -525,10 +527,10 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             "alibi_slopes": self.alibi_slopes,
             "sinks": self.sinks,
             "softcap": self.logits_soft_cap,
-            "mm_prefix_range": attn_metadata.mm_prefix_range_tensor,
-            "mm_future_keys": attn_metadata.mm_future_keys,
-            "mm_reach": attn_metadata.mm_reach,
-            "mm_ranges_decode": attn_metadata.mm_ranges_decode,
+            "mm_prefix_range": attn_metadata.mm_prefix_range_tensor if mm else None,
+            "mm_future_keys": mm and attn_metadata.mm_future_keys,
+            "mm_reach": attn_metadata.mm_reach if mm else -1,
+            "mm_ranges_decode": attn_metadata.mm_ranges_decode if mm else None,
             "mm_prefix_clamp": getattr(layer, "mm_prefix_clamp_sliding_window", False),
             "rswa_prefix_lens": attn_metadata.rswa_prefix_lens,
             "chunk_lookback": self.chunk_lookback,

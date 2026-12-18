@@ -18,10 +18,8 @@ class Gemma4ForSlotDecision(Gemma4ForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Gemma4Attention) and not module.is_sliding:
                 module.attn.doc_range_segments = True
+                module.attn.use_mm_prefix = True
 
     @staticmethod
     def get_model_state_cls() -> type[Gemma4SlotDecisionModelState]:
         return Gemma4SlotDecisionModelState
-
-    def _clear_mm_prefix_for_full_attn_layers(self) -> None:
-        """No-op: the model state never gives full-attention groups image ranges."""

@@ -199,7 +199,7 @@ class Nvfp4QuantizationEmulationTritonExpertsReference(TritonExperts):
 @pytest.mark.parametrize(
     ("config_kwargs", "expected_reason"),
     [
-        ({"has_bias": True}, "kernel does not support bias"),
+        ({"has_bias": True}, "kernel does not support expert bias"),
         ({"is_lora_enabled": True}, "kernel does not support LoRA"),
     ],
 )
