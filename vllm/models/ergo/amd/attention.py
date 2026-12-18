@@ -27,6 +27,10 @@ from ..configs import ErgoConfig
 from .akr_attention import ErgoAttentionKernels, decode_only
 from .ops.sequence_parallel import sp_reduce_scatter_fp32
 
+# Smaller token-sharded steps all-gather and reduce-scatter around attention:
+# Ulysses only gets ahead from about 3k tokens at TP8 on MI355X.
+ULYSSES_MIN_TOKENS = 4096
+
 
 class ErgoAttention(nn.Module):
     def __init__(
@@ -107,7 +111,7 @@ class ErgoAttention(nn.Module):
         self.akr = ErgoAttentionKernels(self, is_local)
         # Set by `ErgoModel` for `ulysses_prefill`.
         self.ulysses = False
-        self.ulysses_min_tokens = 0
+        self.ulysses_min_tokens = ULYSSES_MIN_TOKENS
         self.ulysses_weights: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def process_weights_after_loading(self) -> None:
