@@ -462,11 +462,8 @@ def test_mooncake_consumer_starts_with_two_pcp_shards(vllm_runner, monkeypatch):
     ],
 )
 @multi_gpu_test(num_gpus=2)
-def test_kimi_image_pcp_matches_unpartitioned(
-    vllm_runner, image_assets, monkeypatch, architecture
-):
+def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, architecture):
     """Compare generation when an image spans multiple prefill chunks."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model = HF_EXAMPLE_MODELS.get_hf_info(architecture).default
     image = image_assets[0].pil_image.resize((560, 560))
     mm_data: MultiModalDataDict
