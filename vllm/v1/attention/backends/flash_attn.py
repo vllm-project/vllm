@@ -46,6 +46,12 @@ from vllm.v1.attention.ops.dcp import (
     cp_lse_ag_out_rs,
     dcp_a2a_lse_reduce,
 )
+from vllm.v1.attention.ops.fa2_split_kv_decode import (
+    FA2RecentBlocks,
+    FA2SplitKVDecode,
+    fa2_packed_gqa_decode,
+    fa2_split_kv_decode,
+)
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -716,11 +722,8 @@ class FlashAttentionMetadata:
     scheduler_metadata: torch.Tensor | None = None
     max_num_splits: int = 0
 
-    # FA2 split-KV decode (see `_fa2_split_kv_decode`): the uniform query
-    # length of an eligible batch, 0 otherwise. Sliding-window groups also get
-    # (seq_lens, block_table) cut to the blocks the window can reach.
-    fa2_split_kv_query_len: int = 0
-    fa2_window_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
+    # Set when the batch can run FA2 split-KV decode.
+    fa2_split_kv: FA2SplitKVDecode | None = None
 
     causal: bool | torch.Tensor = True
 
@@ -770,48 +773,6 @@ def _maybe_symmetrize_window(
     if window is not None and window[0] >= 0 and window[1] == 0 and non_causal:
         return (window[0], window[0])
     return window
-
-
-def _fa2_split_kv_decode(
-    query: torch.Tensor,
-    key_cache: torch.Tensor,
-    value_cache: torch.Tensor,
-    output: torch.Tensor,
-    seq_lens: torch.Tensor,
-    block_table: torch.Tensor,
-    *,
-    query_len: int,
-    softmax_scale: float,
-    window_left: int,
-    alibi_slopes: torch.Tensor | None,
-    softcap: float,
-) -> None:
-    """Run a uniform causal decode batch on FA2's paged split-KV kernel."""
-    num_tokens = seq_lens.shape[0] * query_len
-    q = query[:num_tokens].unflatten(0, (-1, query_len))
-    out = output[:num_tokens].unflatten(0, (-1, query_len))
-    torch.ops._vllm_fa2_C.fwd_kvcache(
-        q,
-        key_cache,
-        value_cache,
-        None,  # k
-        None,  # v
-        seq_lens,
-        None,  # rotary_cos
-        None,  # rotary_sin
-        None,  # cache_batch_idx
-        None,  # leftpad_k
-        block_table,
-        alibi_slopes,
-        out,
-        softmax_scale,
-        True,  # is_causal
-        window_left,
-        0,  # window_size_right
-        softcap,
-        False,  # is_rotary_interleaved
-        0,  # num_splits: heuristic over block_table width * block size
-    )
 
 
 class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
@@ -900,18 +861,20 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         return scheduler_metadata
 
     def _init_fa2_split_kv(
-        self, fa_version: int | None, vllm_config: VllmConfig, layer_names: list[str]
+        self,
+        fa_versions: set[int | None],
+        layers: dict[str, Attention],
+        vllm_config: VllmConfig,
     ) -> None:
-        """Set up FA2 split-KV decode for small uniform decode batches."""
-        # Varlen splits KV only by swapping a GQA group into q (q_len 1, no window
-        # or ALiBi); otherwise one CTA per (request, head) leaves most SMs idle.
+        """Set up FA2 split-KV attention for uniform decode batches (see
+        `vllm.v1.attention.ops.fa2_split_kv_decode`)."""
         # FULL graphs only: outside capture the kernel reads max(seq_lens) on host.
         self.fa2_split_kv_max_reqs = 0
         self.fa2_decode_query_len = 1 + vllm_config.num_speculative_tokens
-        self.fa2_window_left = -1
+        self._fa2_recent: FA2RecentBlocks | None = None
         spec_config = vllm_config.speculative_config
         if not (
-            fa_version == 2
+            2 in fa_versions
             and current_platform.is_cuda()
             and self.use_full_cuda_graph
             and self.dcp_world_size == 1
@@ -922,61 +885,65 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         ):
             return
         num_sms = current_platform.num_compute_units(self.device.index or 0)
-        # Only while num_reqs * num_heads_q < num_sms.
+        # One CTA per (request, query head) and KV split: only while the
+        # requests alone leave SMs idle.
         self.fa2_split_kv_max_reqs = (num_sms - 1) // self.num_heads_q
 
-        layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
         windows = {
             getattr(layer.impl, "sliding_window", (-1, -1)) for layer in layers.values()
         }
-        if len(windows) != 1 or self.fa2_split_kv_max_reqs == 0:
+        if len(windows) != 1:
             return
-        window_left, window_right = windows.pop()
-        if window_left < 0 or window_right != 0:
+        window = windows.pop()
+        folds_gqa = (
+            window == (-1, -1)
+            and self.fa2_decode_query_len > 1
+            and self.num_heads_q > self.num_heads_kv
+            and all(
+                getattr(layer.impl, "alibi_slopes", None) is None
+                for layer in layers.values()
+            )
+        )
+        if folds_gqa:
+            # Folding the group reads the KV cache once per KV head, not once
+            # per query head: it beats varlen at any batch size.
+            self.fa2_split_kv_max_reqs = vllm_config.scheduler_config.max_num_seqs
+            window_left = 0  # The causal tail of `fa2_packed_gqa_decode`.
+        elif window[0] >= 0 and window[1] == 0 and self.fa2_split_kv_max_reqs:
+            window_left = window[0]
+        else:
             return
-        self.fa2_window_left = window_left
-        # Blocks that can hold a key in the window of any query of the batch.
-        width = cdiv(
-            window_left + self.fa2_decode_query_len + self.block_size - 1,
+        self._fa2_recent = FA2RecentBlocks(
+            window_left,
+            self.fa2_decode_query_len,
             self.block_size,
+            self.fa2_split_kv_max_reqs,
+            self.device,
         )
-        self._fa2_window_block_table = torch.zeros(
-            (self.fa2_split_kv_max_reqs, width), dtype=torch.int32, device=self.device
-        )
-        self._fa2_window_seq_lens = torch.zeros(
-            self.fa2_split_kv_max_reqs, dtype=torch.int32, device=self.device
-        )
-        self._fa2_window_offsets = torch.arange(width, device=self.device)
 
-    def _fa2_split_kv_query_len(
+    def _fa2_split_kv(
         self,
         num_reqs: int,
         num_actual_tokens: int,
         max_query_len: int,
         causal: bool | torch.Tensor,
-    ) -> int:
-        """The uniform query length if the batch runs FA2 split-KV decode."""
-        eligible = (
+        seq_lens: torch.Tensor,
+        block_table: torch.Tensor,
+    ) -> FA2SplitKVDecode | None:
+        """Inputs for FA2 split-KV decode if the batch is eligible."""
+        if not (
             0 < num_reqs <= self.fa2_split_kv_max_reqs
             and max_query_len <= self.fa2_decode_query_len
             and num_actual_tokens == num_reqs * max_query_len
             and causal is True
-        )
-        return max_query_len if eligible else 0
-
-    def _fill_fa2_window(self, metadata: FlashAttentionMetadata) -> None:
-        """Cut the block table to the window and shift the lengths to match."""
-        num_reqs = metadata.query_start_loc.shape[0] - 1
-        seq_lens = metadata.seq_lens[:num_reqs]
-        first_key = seq_lens - (metadata.fa2_split_kv_query_len + self.fa2_window_left)
-        first_block = first_key.clamp_(min=0) // self.block_size
-        index = first_block.unsqueeze(1) + self._fa2_window_offsets
-        index.clamp_(max=metadata.block_table.shape[1] - 1)
-        block_table = self._fa2_window_block_table[:num_reqs]
-        torch.gather(metadata.block_table[:num_reqs], 1, index, out=block_table)
-        window_seq_lens = self._fa2_window_seq_lens[:num_reqs]
-        torch.sub(seq_lens, first_block * self.block_size, out=window_seq_lens)
-        metadata.fa2_window_inputs = (window_seq_lens, block_table)
+        ):
+            return None
+        recent = None
+        if self._fa2_recent is not None:
+            recent = self._fa2_recent.fill(
+                seq_lens[:num_reqs], block_table[:num_reqs], max_query_len
+            )
+        return FA2SplitKVDecode(max_query_len, recent)
 
     def __init__(
         self,
@@ -1083,7 +1050,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 self.attention_config.flash_attn_max_num_splits_for_cuda_graph
             )
 
-        self._init_fa2_split_kv(fa_version, vllm_config, layer_names)
+        self._init_fa2_split_kv(fa_versions, layers, vllm_config)
 
         if self.dcp_world_size > 1:
             max_num_reqs = vllm_config.scheduler_config.max_num_seqs
@@ -1293,13 +1260,16 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             num_prefill_tokens=num_prefill_tokens,
             scheduler_metadata=scheduler_metadata,
             max_num_splits=max_num_splits,
-            fa2_split_kv_query_len=self._fa2_split_kv_query_len(
-                num_reqs, num_actual_tokens, max_query_len, causal
+            fa2_split_kv=self._fa2_split_kv(
+                num_reqs,
+                num_actual_tokens,
+                max_query_len,
+                causal,
+                seq_lens,
+                block_table_tensor,
             ),
             causal=causal,
         )
-        if attn_metadata.fa2_split_kv_query_len and self.fa2_window_left >= 0:
-            self._fill_fa2_window(attn_metadata)
 
         # Compute mm_prefix range tensor if the batch contains
         # multimodal tokens with bidirectional ranges.  Built for every FA
@@ -1355,13 +1325,20 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         new_metadata = copy.copy(metadata)
         new_metadata.block_table = blk_table
         new_metadata.slot_mapping = slot_mapping
-        # Gathered from the old block table; windowed layers fall back to varlen.
-        new_metadata.fa2_window_inputs = None
+        # Its cut tables were filled from the old block table: use varlen.
+        new_metadata.fa2_split_kv = None
         return new_metadata
 
     def update_draft_decode_metadata(self, metadata: FlashAttentionMetadata) -> None:
-        if metadata.fa2_window_inputs is not None:
-            self._fill_fa2_window(metadata)
+        split_kv = metadata.fa2_split_kv
+        if split_kv is not None and split_kv.recent is not None:
+            assert self._fa2_recent is not None
+            num_reqs = split_kv.recent[0].shape[0]
+            self._fa2_recent.fill(
+                metadata.seq_lens[:num_reqs],
+                metadata.block_table[:num_reqs],
+                split_kv.query_len,
+            )
         if metadata.scheduler_metadata is None:
             return
 
@@ -1648,20 +1625,9 @@ class FlashAttentionImpl(AttentionImpl):
             )
             return output
         else:
-            split_kv_inputs = self._fa2_split_kv_inputs(attn_metadata)
-            if split_kv_inputs is not None:
-                _fa2_split_kv_decode(
-                    query,
-                    key_cache,
-                    value_cache,
-                    output,
-                    *split_kv_inputs,
-                    query_len=attn_metadata.fa2_split_kv_query_len,
-                    softmax_scale=self.scale,
-                    window_left=self.sliding_window[0],
-                    alibi_slopes=self.alibi_slopes,
-                    softcap=self.logits_soft_cap,
-                )
+            if self._try_fa2_split_kv(
+                query, key_cache, value_cache, output, attn_metadata
+            ):
                 return output
 
             causal = attn_metadata.causal
@@ -1778,31 +1744,64 @@ class FlashAttentionImpl(AttentionImpl):
             )
             return output
 
-    def _fa2_split_kv_inputs(
-        self, attn_metadata: FlashAttentionMetadata
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Lengths and block table for `_fa2_split_kv_decode`, or None."""
-        query_len = attn_metadata.fa2_split_kv_query_len
+    def _try_fa2_split_kv(
+        self,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: FlashAttentionMetadata,
+    ) -> bool:
+        """Run FA2 split-KV attention if this layer and batch allow it."""
+        split_kv = attn_metadata.fa2_split_kv
         # Outside capture the kernel reads max(seq_lens) on the host. Eager and
         # piecewise steps stay on the varlen path to keep the step async.
         if (
-            not query_len
+            split_kv is None
             or self.vllm_flash_attn_version != 2
             or not torch.cuda.is_current_stream_capturing()
         ):
-            return None
-        if self.sliding_window[0] >= 0:
-            # Built only when every layer of the group shares this window.
-            return attn_metadata.fa2_window_inputs
-        if (
-            query_len == 1
-            and self.num_heads > self.num_kv_heads
-            and self.alibi_slopes is None
-        ):
-            # Varlen splits this case itself by swapping the GQA group in.
-            return None
+            return False
+        query_len, recent = split_kv.query_len, split_kv.recent
         num_reqs = attn_metadata.query_start_loc.shape[0] - 1
-        return attn_metadata.seq_lens[:num_reqs], attn_metadata.block_table[:num_reqs]
+        seq_lens = attn_metadata.seq_lens[:num_reqs]
+        block_table = attn_metadata.block_table[:num_reqs]
+        packs_gqa = self.num_heads > self.num_kv_heads and self.alibi_slopes is None
+        if self.sliding_window[0] >= 0:
+            # Cut to this window: every layer of the group shares it.
+            if recent is None:
+                return False
+            seq_lens, block_table, _ = recent
+        elif packs_gqa and query_len == 1:
+            # Varlen folds the group into the query rows itself.
+            return False
+        elif packs_gqa and recent is not None:
+            fa2_packed_gqa_decode(
+                query,
+                key_cache,
+                value_cache,
+                output,
+                block_table,
+                recent,
+                query_len,
+                softmax_scale=self.scale,
+                softcap=self.logits_soft_cap,
+            )
+            return True
+        fa2_split_kv_decode(
+            query,
+            key_cache,
+            value_cache,
+            output,
+            seq_lens,
+            block_table,
+            query_len,
+            softmax_scale=self.scale,
+            window_left=self.sliding_window[0],
+            alibi_slopes=self.alibi_slopes,
+            softcap=self.logits_soft_cap,
+        )
+        return True
 
     def do_kv_cache_update(
         self,
