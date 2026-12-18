@@ -49,7 +49,7 @@ A naive contiguous split of a prompt of length $L$ creates severe load imbalance
 PCP fixes this with **Head-Tail (Dual-Chunk)** partitioning. Each scheduled prefill is divided into up to $2 \times \mathrm{PCP}$ chunks of size $\lceil L / (2 \times \mathrm{PCP}) \rceil$, and each rank receives one early chunk paired with one symmetric late chunk:
 
 $$
-\text{chunks}(\text{pcp\_rank}) = \bigl(\,\text{pcp\_rank},\; 2 \times \mathrm{PCP} - 1 - \text{pcp\_rank}\,\bigr)
+\mathrm{chunks}(\mathrm{pcp\_rank}) = \bigl(\,\mathrm{pcp\_rank},\; 2 \times \mathrm{PCP} - 1 - \mathrm{pcp\_rank}\,\bigr)
 $$
 
 When chunks have equal length, pairing a light head with a heavy tail balances dense causal attention work across all PCP ranks exactly. When $L$ is not evenly divisible, trailing chunks may be shorter or empty, and standalone PCP simply skips empty trailing chunks. Each fragment keeps its global token positions and computed-prefix length so causal masking stays exact:
@@ -70,7 +70,7 @@ For decode under standalone PCP (`DCP = 1`), every PCP rank keeps a full replica
 
 Ring Attention avoids holding full KV on each GPU by passing KV blocks around a ring over `PCP` sequential communication rounds, which adds synchronization latency and complicates paged KV kernels. vLLM takes a **Partial-Query, Full-KV** approach instead.
 
-This choice pairs naturally with MLA. Because MLA compresses keys and values into a small shared latent vector plus compact RoPE keys, running a pre-cache cross-PCP KV gather stage—collecting newly projected latent KV, RoPE keys, and, where applicable, sparse indexer keys across prefill fragments and owned decode rows—is inexpensive. Each rank writes only valid, non-duplicate tokens via a masked slot mapping and then runs standard local attention kernels over its own query fragments against the full visible context.
+This choice pairs naturally with MLA. Because MLA compresses keys and values into a small shared latent vector plus compact RoPE keys, running a pre-cache cross-PCP KV gather stage—collecting newly projected latent KV, RoPE keys, and, where applicable, sparse indexer keys across prefill fragments and owned decode rows—is inexpensive. Each rank writes all gathered real tokens into its own full KV cache replica (masking out padding rows via a sentinel slot) and then runs standard local attention kernels over its own query fragments against the full visible context.
 
 For dense MLA prefill, each fragment computes causal attention over its own locally projected KV while reading earlier visible context—cached prefixes and earlier fragments from the same step—from the local KV cache, combining the two via Log-Sum-Exp (LSE) merge. Sparse attention restricts each query to selected positions in that visible context. **Chunked prefill** falls out with zero special cases: each newly scheduled chunk goes through the exact same Head-Tail split and pre-cache KV gather against the already-cached prefix.
 
@@ -104,17 +104,17 @@ For any global token position $x \ge 0$, its Virtual Block, owning rank, and loc
 
 $$
 \begin{aligned}
-\text{virtual\_block\_idx}(x) &= \left\lfloor \frac{x}{B \times \mathrm{DCP}} \right\rfloor, &
+\mathrm{virtual\_block\_idx}(x) &= \left\lfloor \frac{x}{B \times \mathrm{DCP}} \right\rfloor, &
 v &= x \bmod (B \times \mathrm{DCP}) \\[4pt]
-\text{owner\_rank}(x) &= \left\lfloor \frac{v}{I} \right\rfloor \bmod \mathrm{DCP}, &
-\text{local\_slot\_offset}(x) &= \left\lfloor \frac{v}{I \times \mathrm{DCP}} \right\rfloor \times I + (v \bmod I)
+\mathrm{owner\_rank}(x) &= \left\lfloor \frac{v}{I} \right\rfloor \bmod \mathrm{DCP}, &
+\mathrm{local\_slot\_offset}(x) &= \left\lfloor \frac{v}{I \times \mathrm{DCP}} \right\rfloor \times I + (v \bmod I)
 \end{aligned}
 $$
 
 For a sequence of total length $L$, the number of tokens stored on `dcp_rank` is:
 
 $$
-L_{\text{local}}(\text{dcp\_rank}) = \left\lfloor \frac{L}{I \times \mathrm{DCP}} \right\rfloor \times I + \operatorname{clip}\!\bigl(\,(L \bmod (I \times \mathrm{DCP})) - \text{dcp\_rank} \times I,\; 0,\; I\,\bigr)
+L_{\mathrm{local}}(\mathrm{dcp\_rank}) = \left\lfloor \frac{L}{I \times \mathrm{DCP}} \right\rfloor \times I + \operatorname{clip}\!\bigl(\,(L \bmod (I \times \mathrm{DCP})) - \mathrm{dcp\_rank} \times I,\; 0,\; I\,\bigr)
 $$
 
 ![DCP Virtual Block size and interleaved token placement](../assets/design/context_parallel/04-dcp-virtual-block.svg)

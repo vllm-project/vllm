@@ -22,9 +22,9 @@
 <path d="M 731.0 176.0 L 731.0 203.5" fill="none" stroke="#e8590c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
 <polygon points="731.0,210.0 725.5,201.0 736.5,201.0" fill="#e8590c" opacity="1" />
 <rect x="262.0" y="308.0" width="256.0" height="52.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
-<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="390.0" y="325.9">Masked KV Write</tspan><tspan x="390.0" y="342.1">(Drop Pad &amp; Duplicates)</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="390.0" y="325.9">Masked KV Write</tspan><tspan x="390.0" y="342.1">(Skip Padding)</tspan></text>
 <rect x="622.0" y="308.0" width="256.0" height="52.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
-<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="750.0" y="325.9">Masked KV Write</tspan><tspan x="750.0" y="342.1">(Drop Pad &amp; Duplicates)</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="750.0" y="325.9">Masked KV Write</tspan><tspan x="750.0" y="342.1">(Skip Padding)</tspan></text>
 <path d="M 409.0 272.0 L 409.0 299.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
 <polygon points="409.0,306.0 403.5,297.0 414.5,297.0" fill="#6741d9" opacity="1" />
 <path d="M 731.0 272.0 L 731.0 299.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
