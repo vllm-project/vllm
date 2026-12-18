@@ -45,6 +45,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
+from vllm.v1.core.checkpoint_cache import CheckpointEvictionPolicy
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
 from vllm.v1.core.kv_cache_utils import (
@@ -7717,9 +7718,12 @@ def test_checkpoint_reuse_refreshes_only_the_matched_prefix(groups):
         assert manager.get_computed_blocks(ancestor)[1] == 0
 
 
+@pytest.mark.parametrize("policy", [None, CheckpointEvictionPolicy.PREFER_LAST])
 @pytest.mark.parametrize("reuse_parent,target", [(False, 4), (True, 4), (True, 6)])
-def test_lazy_offload_previews_inherited_blocks(reuse_parent, target):
+def test_lazy_offload_previews_inherited_blocks(reuse_parent, target, policy):
     manager = _make_hybrid_manager(["full", "sliding_window"])
+    if policy is not None:
+        manager.coordinator.checkpoint_cache.eviction_policy = policy
     request = make_request("prompt", list(range(32)), 16, sha256)
     other = make_request("other", [99] * 16, 16, sha256)
     _run_finished_request(manager, request, [16, 32])
@@ -7973,10 +7977,13 @@ def test_shared_fork_remains_resumable_under_pressure():
     assert sorted(manager.get_computed_blocks(p)[1] for p in probes) == [32, 48]
 
 
+@pytest.mark.parametrize("policy", [None, CheckpointEvictionPolicy.PREFER_LAST])
 @pytest.mark.parametrize("reuse", [False, True])
-def test_sparse_decode_tail_returns_to_lru_on_reuse(reuse):
-    """Prefer a prompt to an unused decode tail, even on the last decode step."""
+def test_sparse_decode_tail_eviction(reuse, policy):
+    """A reused tail stays in LRU under either policy."""
     manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    if policy is not None:
+        manager.coordinator.checkpoint_cache.eviction_policy = policy
     rollout_a = make_request("a", [1] * 32, 16, sha256)
     assert _prefill_request(manager, rollout_a, [32]) == 0
 
@@ -7993,12 +8000,13 @@ def test_sparse_decode_tail_returns_to_lru_on_reuse(reuse):
     if reuse:
         assert _run_finished_request(manager, replay_a, [49]) == 48
     _evict_one_prefix(manager.block_pool)
-    assert manager.get_computed_blocks(older)[1] == (0 if reuse else 32)
+    keep_tail = reuse or policy is CheckpointEvictionPolicy.PREFER_LAST
+    assert manager.get_computed_blocks(older)[1] == (0 if keep_tail else 32)
 
     # Branching from the same prompt must not discard the reused continuation.
     rollout_b = make_request("b", [1] * 32 + [200] * 16, 16, sha256)
     assert _run_finished_request(manager, rollout_b, [48]) == 32
-    assert manager.get_computed_blocks(replay_a)[1] == (48 if reuse else 32)
+    assert manager.get_computed_blocks(replay_a)[1] == (48 if keep_tail else 32)
 
 
 def test_dflash_evicts_idle_prefix_before_active_prompt():

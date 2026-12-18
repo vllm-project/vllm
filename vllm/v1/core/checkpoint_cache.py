@@ -23,6 +23,7 @@ class CheckpointEvictionPolicy(Enum):
 
     TAIL_FIRST = auto()  # Oldest leaf, then its parent.
     PREFER_RECENT_PROMPTS = auto()  # Decode checkpoints and older prompts first.
+    PREFER_LAST = auto()  # Superseded decode checkpoints and older prompts first.
 
 
 @dataclass(slots=True)
@@ -259,7 +260,7 @@ class CheckpointCache:
 
     def _iter_queued_blocks(self, limit: int) -> Iterator[KVCacheBlock]:
         # A parent and child can appear in either order.
-        policy = self.eviction_policy
+        tail_first = self.eviction_policy is CheckpointEvictionPolicy.TAIL_FIRST
         pending_parents: set[BlockHash] = set()
         for key in islice(chain(self._evict_first, self.lru), limit):
             node = self.nodes[key]
@@ -276,10 +277,7 @@ class CheckpointCache:
             # In tail-first order its parent becomes the next victim.
             yield from chain.from_iterable(node.blocks)
             while node.parent is not None:
-                if (
-                    policy is CheckpointEvictionPolicy.PREFER_RECENT_PROMPTS
-                    and node.parent not in pending_parents
-                ):
+                if not tail_first and node.parent not in pending_parents:
                     # When this parent comes up, its child is already gone.
                     pending_parents.add(node.parent)
                     break
