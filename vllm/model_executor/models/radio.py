@@ -682,11 +682,6 @@ class RadioModel(nn.Module):
             prefix=f"{prefix}.encoder",
         )
 
-        # Only a compiled layer needs this; TORCH_SDPA pays one call per item for it.
-        self.pack_uniform_batches = bool(self.encoder.layer) and not (
-            self.encoder.layer[0].do_not_compile
-        )
-
         self.register_buffer(
             "summary_idxs", torch.tensor(config.summary_idxs, dtype=torch.long)
         )
@@ -702,7 +697,6 @@ class RadioModel(nn.Module):
 
         packed_batch_size = None  # Original batch size before packing.
 
-        # A compiled layer bakes the traced cu_seqlens form and ignores the others.
         if num_frames is not None and T > 1:
             # Conv3d video: all tubelets have the same sequence length.
             hidden_states = self.embeddings.forward_video(pixel_values)
@@ -715,10 +709,6 @@ class RadioModel(nn.Module):
                 # Already packed; one image gives cu_seqlens [0, n], i.e. unmasked.
                 mask_meta = self._inter_image_mask_metadata(
                     imgs_sizes, device=hidden_states.device
-                )
-            elif self.pack_uniform_batches:
-                hidden_states, mask_meta, packed_batch_size, seq_len = (
-                    self._pack_uniform_batch(hidden_states)
                 )
             else:
                 mask_meta = None
