@@ -402,6 +402,9 @@ class Scheduler(SchedulerInterface):
             hash_block_size=hash_block_size,
             metrics_collector=self.kv_metrics_collector,
             watermark=self.scheduler_config.watermark,
+            per_request_admission_headroom=(
+                self.scheduler_config.per_request_admission_headroom
+            ),
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
@@ -558,7 +561,7 @@ class Scheduler(SchedulerInterface):
         self._aborted_kv_loads: set[str] = set()
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
-        self._kv_transfer_req_ids: set[str] = set()
+        self._kv_transfer_req_ids = self.kv_cache_manager.block_pool.kv_transfer_req_ids
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -1679,7 +1682,7 @@ class Scheduler(SchedulerInterface):
                     num_encoder_tokens=num_encoder_tokens,
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
                     reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
+                    num_running_reqs=len(self.running),
                 )
 
                 if new_blocks is None:

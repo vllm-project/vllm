@@ -163,6 +163,7 @@ class BlockPool:
         # current step (via CoW or forward()) and therefore not yet materialized
         # on device before this step's forward pass starts.
         self._unmaterialized_block_ids: set[int] = set()
+        self.kv_transfer_req_ids: set[str] = set()
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
