@@ -36,7 +36,7 @@ def _rel_proj_low_latency_kernel(
     BLOCK_N: tl.constexpr,
     APPLY_LOG_SCALING: tl.constexpr,
 ):
-    row = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    row = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     inner = tl.arange(0, 16)
     token = row // NUM_Q_HEADS
@@ -84,7 +84,7 @@ def _rel_proj_throughput_kernel(
     GROUP_M: tl.constexpr,
     APPLY_LOG_SCALING: tl.constexpr,
 ):
-    row_group = tl.program_id(0)
+    row_group = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     inner = tl.arange(0, 16)
     projection = tl.load(
@@ -416,7 +416,7 @@ def _q_kernel(
     BLOCK_ROWS: tl.constexpr,
     APPLY_LOG_SCALING: tl.constexpr,
 ):
-    rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
     dims = tl.arange(0, HEAD_DIM)
     row_mask = rows < num_rows
     tokens = rows // NUM_Q_HEADS
@@ -484,7 +484,7 @@ def _kv_kernel(
     OFF_V: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
 ):
-    token = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    token = tl.program_id(0).to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
     dims = tl.arange(0, HEAD_DIM)
     row_mask = token < tokens
     head_id = tl.program_id(1)
