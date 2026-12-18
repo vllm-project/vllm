@@ -114,6 +114,17 @@ def has_flashinfer() -> bool:
     return True
 
 
+@functools.cache
+def has_flashinfer_jit_toolchain() -> bool:
+    """Return whether FlashInfer can compile kernels with JIT.
+
+    Architectures without an AOT provider need JIT enabled plus nvcc and ninja.
+    """
+    if not has_flashinfer() or os.environ.get("FLASHINFER_DISABLE_JIT"):
+        return False
+    return _flashinfer_nvcc_path() is not None and shutil.which("ninja") is not None
+
+
 def _installed_version(distribution: str) -> str | None:
     try:
         return Version(importlib.metadata.version(distribution)).public

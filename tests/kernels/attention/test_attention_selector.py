@@ -622,14 +622,17 @@ def test_flash_attn_accepts_handled_fp8_variants(
     ],
 )
 def test_flashinfer_rejects_head_size_above_256_on_sm75(
-    head_size, capability, supported
+    head_size, capability, supported, monkeypatch
 ):
     """SM75's 64 KiB opt-in smem ceiling cannot hold head_size > 256, so
     auto-selection must not pick FlashInfer for such models on Turing."""
     pytest.importorskip("flashinfer")
-    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    from vllm.v1.attention.backends import flashinfer as flashinfer_backend
 
-    reason = FlashInferBackend.supports_combination(
+    monkeypatch.setattr(
+        flashinfer_backend, "has_flashinfer_jit_toolchain", lambda: True
+    )
+    reason = flashinfer_backend.FlashInferBackend.supports_combination(
         head_size=head_size,
         dtype=torch.float16,
         kv_cache_dtype=None,
@@ -641,6 +644,33 @@ def test_flashinfer_rejects_head_size_above_256_on_sm75(
         device_capability=capability,
     )
     assert (reason is None) == supported
+
+
+def test_flashinfer_sm75_requires_jit_toolchain_and_rejects_bf16(monkeypatch):
+    pytest.importorskip("flashinfer")
+    from vllm.v1.attention.backends import flashinfer as flashinfer_backend
+
+    backend = flashinfer_backend.FlashInferBackend
+    kwargs = dict(
+        head_size=128,
+        dtype=torch.float16,
+        kv_cache_dtype=None,
+        block_size=16,
+        use_mla=False,
+        has_sink=False,
+        use_sparse=False,
+        use_mm_prefix=False,
+        device_capability=DeviceCapability(7, 5),
+    )
+    monkeypatch.setattr(
+        flashinfer_backend, "has_flashinfer_jit_toolchain", lambda: False
+    )
+    assert backend.supports_combination(**kwargs) is not None
+    monkeypatch.setattr(
+        flashinfer_backend, "has_flashinfer_jit_toolchain", lambda: True
+    )
+    assert backend.supports_combination(**kwargs) is None
+    assert backend.supports_combination(**{**kwargs, "dtype": torch.bfloat16})
 
 
 blackwell_only = pytest.mark.skipif(

@@ -53,6 +53,7 @@ from vllm.utils.flashinfer import (
     can_use_trtllm_attention,
     flashinfer_xqa_batch_decode_with_kv_cache,
     force_use_trtllm_attention,
+    has_flashinfer_jit_toolchain,
     pin_host_range_buf,
     supports_trtllm_attention,
     use_trtllm_attention,
@@ -824,8 +825,13 @@ class FlashInferBackend(AttentionBackend):
                 return f"mm_prefix is not supported with a {kv_cache_dtype} KV cache"
             if has_sink:
                 return "mm_prefix is not supported with sinks"
-        if device_capability == DeviceCapability(7, 5) and head_size > 256:
-            return "head_size > 256 not supported on SM75 (64 KiB smem)"
+        if device_capability == DeviceCapability(7, 5):
+            if head_size > 256:
+                return "head_size > 256 not supported on SM75 (64 KiB smem)"
+            if dtype == torch.bfloat16:
+                return "bfloat16 not supported on SM75"
+            if not has_flashinfer_jit_toolchain():
+                return "FlashInfer on SM75 requires JIT compilation with nvcc and ninja"
         return None
 
     @classmethod
