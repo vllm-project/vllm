@@ -72,6 +72,7 @@ from vllm.models.deepseek_v4.attention import fill_short_context_topk_indices
 from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 from vllm.models.deepseek_v41.common.ops.fused_layout import Q_CHUNK
 from vllm.models.deepseek_v41.common.rope import build_deepseek_v4_rope
+from vllm.models.deepseek_v41.common.topology import DeepseekV41Topology
 from vllm.models.deepseek_v41.compressor import DeepseekCompressor
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -384,6 +385,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self,
         vllm_config: VllmConfig,
         prefix: str,
+        topology: DeepseekV41Topology,
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
         candidate_block_buffer: torch.Tensor | None = None,
@@ -410,56 +412,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.n_groups = config.o_groups
         self.n_local_groups = self.n_groups // tp_size
         self.window_size = config.sliding_window
-        # ---- v4.1 sparse-attention topology ----
-        # compress_ratios has one entry per layer (MTP layers included):
-        # 0 = pure sliding window, 1 = full-length compressed cache,
-        # 2 = ratio-2 compressed. Compressors and compressed-KV caches live
-        # only on ``kv_source_layer_ids``; indexers only on
-        # ``index_source_layer_ids``. Consumers reuse the most recently
-        # published source below them.
-        compress_ratios = getattr(config, "compress_ratios", None)
-        if compress_ratios is not None and layer_id < len(compress_ratios):
-            self.compress_ratio = int(compress_ratios[layer_id])
-        else:
-            # MTP layers past the configured list are pure sliding-window.
-            self.compress_ratio = 0
-        if self.compress_ratio not in (0, 1, 2):
-            raise ValueError(
-                f"DeepSeek V4.1 layer {layer_id} has compress_ratio="
-                f"{self.compress_ratio}; only 0 (sliding window), 1 and 2 are "
-                "supported."
-            )
-        self.kv_source_layers = tuple(
-            getattr(config, "kv_source_layer_ids", None) or ()
-        )
-        self.index_source_layers = tuple(
-            getattr(config, "index_source_layer_ids", None) or ()
-        )
-        self.candidate_source_layer = getattr(config, "candidate_source_layer_id", -1)
-        self.candidate_topk_blocks = getattr(config, "candidate_topk_blocks", 0)
-        self.candidate_block_size = getattr(config, "candidate_block_size", 0)
-
-        is_backbone = layer_id < config.num_hidden_layers
-        self.is_kv_source = is_backbone and layer_id in self.kv_source_layers
+        role = topology.layer(layer_id)
+        self.compress_ratio = role.compress_ratio
+        self.is_kv_source = role.is_kv_source
         self.always_gathers_compressed_kv = self.is_kv_source
-        self.is_index_source = is_backbone and layer_id in self.index_source_layers
-        if self.compress_ratio > 0:
-            if not self.kv_source_layers or not self.index_source_layers:
-                raise ValueError(
-                    "DeepSeek V4.1 requires kv_source_layer_ids / "
-                    "index_source_layer_ids in the config for compressed "
-                    f"layers (layer {layer_id} has "
-                    f"compress_ratio={self.compress_ratio})."
-                )
-            self.kv_source_layer_id = max(
-                s for s in self.kv_source_layers if s <= layer_id
-            )
-            self.index_source_layer_id = max(
-                s for s in self.index_source_layers if s <= layer_id
-            )
-        else:
-            self.kv_source_layer_id = None
-            self.index_source_layer_id = None
+        self.is_index_source = role.is_index_source
+        self.kv_source_layer_id = role.kv_source
+        self.index_source_layer_id = role.index_source
+        self.candidate_source_layer = topology.candidate_source_layer_id
+        self.candidate_topk_blocks = topology.candidate_topk_blocks
+        self.candidate_block_size = topology.candidate_block_size
         self.eps = config.rms_norm_eps
         self.scale = self.head_dim**-0.5
 
@@ -567,8 +529,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                         "this rank; PP splits inside a v4.1 kv-sharing group "
                         "are not supported."
                     )
-            is_candidate_source = layer_id == self.candidate_source_layer
-            uses_candidates = 0 <= self.candidate_source_layer < layer_id
             self.indexer = self._indexer_cls(index_k_cache)(
                 vllm_config,
                 config=config,
@@ -584,11 +544,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 main_head_dim=self.head_dim,
                 candidate_block_buffer=(
                     candidate_block_buffer
-                    if (is_candidate_source or uses_candidates)
+                    if role.is_candidate_source or role.uses_candidates
                     else None
                 ),
                 candidate_block_size=self.candidate_block_size,
-                candidate_write=is_candidate_source,
+                candidate_write=role.is_candidate_source,
             )
 
         self.aux_stream_list = aux_stream_list

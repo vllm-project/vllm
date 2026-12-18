@@ -55,6 +55,7 @@ from vllm.models.deepseek_v4.common.spec_decode import (
 )
 from vllm.models.deepseek_v41.amd import akr_draft, akr_hooks, akr_sample
 
+from ..common.topology import DeepseekV41Topology
 from .model import (
     DeepseekV4DecoderLayer,
     DeepseekV4MixtureOfExperts,
@@ -131,11 +132,15 @@ class DSparkDeepseekV4Model(nn.Module):
         )
 
         current_vllm_config = get_current_vllm_config()
+        topology = DeepseekV41Topology.from_config(
+            current_vllm_config.model_config.hf_config
+        )
         self.layers = nn.ModuleList(
             [
                 DeepseekV4DecoderLayer(
                     current_vllm_config,
                     prefix=maybe_prefix(prefix, f"layers.{self.num_hidden_layers + i}"),
+                    topology=topology,
                     topk_indices_buffer=self.topk_indices_buffer,
                 )
                 for i in range(self.num_dspark_layers)

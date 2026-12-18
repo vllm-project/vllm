@@ -57,6 +57,7 @@ from vllm.models.deepseek_v4.common.spec_decode import (
 )
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
+from ..common.topology import DeepseekV41Topology
 from .model import (
     DeepseekV4DecoderLayer,
     DeepseekV4MixtureOfExperts,
@@ -137,6 +138,9 @@ class DSparkDeepseekV4Model(nn.Module):
         )
 
         current_vllm_config = get_current_vllm_config()
+        topology = DeepseekV41Topology.from_config(
+            current_vllm_config.model_config.hf_config
+        )
         # The target model already holds the GEMM-RS workspace (same hidden
         # size, same TP group); this only re-checks and binds the draft layers.
         run_gemm_rs = maybe_init_gemm_rs(
@@ -163,6 +167,7 @@ class DSparkDeepseekV4Model(nn.Module):
                 DeepseekV4DecoderLayer(
                     current_vllm_config,
                     prefix=maybe_prefix(prefix, f"layers.{self.num_hidden_layers + i}"),
+                    topology=topology,
                     topk_indices_buffer=self.topk_indices_buffer,
                     run_gemm_rs=run_gemm_rs,
                     mhc_stream=mhc_stream,

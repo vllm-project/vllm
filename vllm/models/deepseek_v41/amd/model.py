@@ -107,6 +107,7 @@ from ..common.engram import (
     gather_engram_hashes,
 )
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, image_sentinel_mask
+from ..common.topology import DeepseekV41Topology
 
 if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -259,6 +260,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self,
         vllm_config,
         prefix,
+        topology: DeepseekV41Topology,
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
         candidate_block_buffer: torch.Tensor | None = None,
@@ -288,6 +290,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.attn = _select_dsv4_attn_cls(vllm_config)(
             vllm_config,
             prefix=f"{prefix}.attn",
+            topology=topology,
             topk_indices_buffer=topk_indices_buffer,
             aux_stream_list=aux_stream_list,
             candidate_block_buffer=candidate_block_buffer,
@@ -798,16 +801,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             dtype=torch.int32,
         )
 
-        # Two-level candidate filtering: the indexer at
-        # candidate_source_layer_id publishes the top candidate blocks of
-        # compressed positions here; later ratio-1 indexers (24/28/32/36)
-        # mask their scores with it.
-        candidate_source_layer = getattr(config, "candidate_source_layer_id", -1)
-        candidate_topk_blocks = getattr(config, "candidate_topk_blocks", 0)
-        if candidate_source_layer >= 0 and candidate_topk_blocks > 0:
+        topology = DeepseekV41Topology.from_config(config)
+        if topology.candidate_enabled:
             self.candidate_block_buffer = torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
-                candidate_topk_blocks,
+                topology.candidate_topk_blocks,
                 dtype=torch.int32,
             )
         else:
@@ -838,6 +836,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             lambda prefix: DeepseekV4DecoderLayer(
                 vllm_config,
                 prefix=prefix,
+                topology=topology,
                 topk_indices_buffer=self.topk_indices_buffer,
                 aux_stream_list=aux_stream_list,
                 candidate_block_buffer=self.candidate_block_buffer,
@@ -863,7 +862,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # is compatible.
         self.decoder_replay_layers: DecoderReplayLayers | None = None
         self.decoder_replay_start = self.end_layer
-        cut = max(config.kv_source_layer_ids)
+        cut = topology.last_kv_source
         if (
             vllm_config.cache_config.swa_bounded_replay
             and cut < self.end_layer - 1
