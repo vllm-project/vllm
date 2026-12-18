@@ -5,6 +5,7 @@
 and the activations the routed experts run on."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -256,3 +257,127 @@ def test_routed_experts_follow_the_moe_activation(
             rows,
             err,
         )
+
+
+def _relu2_row_skip_ready() -> bool:
+    if not _relu2_norm_experts_ready():
+        return False
+    import inspect
+
+    from amd_kernels.moe import prepare_relu2_norm_expert_weights
+
+    return "w2_rows" in inspect.signature(prepare_relu2_norm_expert_weights).parameters
+
+
+@pytest.mark.skipif(
+    not _relu2_row_skip_ready(), reason="needs gfx950, aiter, amd_kernels with w2 rows"
+)
+@override_parallel_groups(SingleRankGroup())
+def test_relu2_row_skip_keeps_the_routed_output(
+    default_vllm_config, monkeypatch, tmp_path
+):
+    """`AmdKernelsConfig.ergo_relu2_row_skip` re-lays w2 at load and skips the
+    zero ReLU² rows at decode; one rank's 32 routed experts give the same output
+    with and without it at 16, 56 and 600 rows."""
+    from tests.models.ergo.amd import mono_reference as M
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.ergo.amd.moe import ErgoMoE
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    device = torch.device("cuda")
+    init_workspace_manager(device)
+    (tmp_path / "config.json").write_text(json.dumps(M.CONFIG | {"num_experts": 32}))
+    vc = default_vllm_config
+    vc.model_config = ModelConfig(
+        str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+    )
+    vc.quant_config = Mxfp4Config()
+    vc.kernel_config.moe_backend = "aiter"
+    # the shared expert's activation in its native form (both layers alike)
+    vc.compilation_config.custom_ops = ["none"]
+    config = vc.model_config.hf_config
+    layers = {}
+    for i, skip in enumerate((False, True)):
+        vc.kernel_config.amd_kernels.ergo_relu2_row_skip = skip
+        with set_default_torch_dtype(torch.bfloat16), device:
+            moe = ErgoMoE(vc, config, prefix=f"model.layers.{i + 1}.feed_forward")
+        for name, p in moe.named_parameters():
+            M._fill(name, p.data, 0)
+        process_weights_after_loading(moe, vc.model_config, device)
+        layers[skip] = moe
+    w2 = {
+        k: m.experts.routed_experts.w2_weight.view(torch.uint8)
+        for k, m in layers.items()
+    }
+    assert not torch.equal(w2[False], w2[True])  # the codes moved
+    assert layers[True].akr_experts.weights.w2_rows
+    gen = torch.Generator().manual_seed(0)
+    for rows in (16, 56, 600):
+        x = torch.randn(rows, config.hidden_size, generator=gen).bfloat16().cuda()
+        with set_forward_context(None, vc):
+            out = {k: m(x)[0].float() for k, m in layers.items()}
+        assert torch.equal(out[False], out[True]), (
+            rows,
+            (out[False] - out[True]).abs().max(),
+        )
+
+
+def _skip_config(**over):
+    """TP8 + EP8 with `ergo_relu2_row_skip` and the amd_kernels routes on (a
+    stand-in: a real `VllmConfig` needs a device platform, and EPLB is checked
+    per platform)."""
+    kernel = SimpleNamespace(
+        monokernel=over.pop("monokernel", False),
+        amd_kernels=SimpleNamespace(
+            enabled=True,
+            disabled_routes=over.pop("disabled_routes", ()),
+            ergo_relu2_row_skip=True,
+            ergo_fused_ep_prefill=over.pop("fused_ep_prefill", False),
+        ),
+    )
+    cfg = SimpleNamespace(
+        kernel_config=kernel,
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=over.pop("enable_expert_parallel", True),
+            enable_eplb=over.pop("enable_eplb", False),
+        ),
+        weight_transfer_config=over.pop("weight_transfer_config", None),
+    )
+    assert not over, over
+    return cfg
+
+
+@pytest.mark.parametrize(
+    "over, reason",
+    [
+        ({}, None),
+        # the monokernel reads w2 in AITER's layout
+        ({"monokernel": True}, "exclude each other"),
+        # the fused-EP prefill route reads w2 in AITER's layout too
+        ({"fused_ep_prefill": True}, "ergo_fused_ep_prefill"),
+        # the route runs one contiguous block of experts per rank
+        ({"enable_expert_parallel": False}, "needs expert parallelism"),
+        ({"enable_eplb": True}, "no EPLB"),
+        ({"disabled_routes": ("moe_experts",)}, "moe_experts route"),
+        # transferred weights arrive in AITER's layout
+        ({"weight_transfer_config": object()}, "no weight transfer"),
+    ],
+)
+def test_relu2_row_skip_runs_only_where_the_route_takes_every_call(
+    monkeypatch, over, reason
+):
+    """The re-laid w2 has no other reader: a deployment where the experts route
+    could miss a call is refused at startup, with the reason."""
+    monkeypatch.setattr(ops_moe, "available", lambda: True)
+    got = ops_moe.relu2_row_skip_refusals(_skip_config(**over))
+    if reason is None:
+        assert got == []
+    else:
+        assert len(got) == 1 and reason in got[0], got
