@@ -45,7 +45,7 @@ With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba c
 - **Resume-point prediction**: when a request finishes, vLLM refreshes its own prompt state. If `prior_reasoning` says how the chat template renders the output in the next prompt (the Python frontend finds this from the template; clients can set it), vLLM keeps the state the next request will resume from and deprioritizes the request's other states:
     - `kept`: no change (clients may rewrite the output, so the prompt state stays refreshed).
     - `always_dropped`: the prompt state; the decode state is deprioritized.
-    - `dropped_at_user`: after a tool call, the decode state; the chain base (the first prompt state of the tool loop, where the next question resumes) is refreshed and never deprioritized. After a final answer (no token of `tool_call_end_token_ids` among the last output tokens), the loop's states after the base are deprioritized. With `VLLM_MAMBA_CHAIN_BASE_MIN_GAP=1`, the base is protected only if no state is cached less than one state's size (Mamba groups x block size tokens) before it.
+    - `dropped_at_user`: after a tool call, the decode state; the chain base (the first prompt state of the tool loop, where the next question resumes) is refreshed and never deprioritized. After a final answer (no token of `tool_call_end_token_ids` among the last output tokens), the loop's states after the base are deprioritized.
 
 ### FlashInfer ReplaySSM
 

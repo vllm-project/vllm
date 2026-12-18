@@ -8060,33 +8060,6 @@ def test_mamba_finish_protects_predicted_resume_state(
     assert tuple(age(req, n) for req, n in states) == expected
 
 
-@pytest.mark.parametrize("min_gap", [False, True])
-def test_mamba_chain_base_min_gap(monkeypatch, min_gap):
-    """With `VLLM_MAMBA_CHAIN_BASE_MIN_GAP`, a chain base is protected only if
-    no state is cached less than one state's size (Mamba groups x block size)
-    before it, since resuming there costs little more."""
-    monkeypatch.setenv("VLLM_MAMBA_CHAIN_BASE_MIN_GAP", str(int(min_gap)))
-    manager = make_kv_cache_manager(
-        _make_hybrid_kv_cache_config(16, 160, ["full", "mamba", "mamba"]),
-        max_model_len=8192,
-        enable_caching=True,
-        hash_block_size=16,
-        retention_interval=0,
-    )
-    # A state at 16, one block before the base at 32 (a state is 2 blocks).
-    prefix = make_request("p", [1] * 20, 16, sha256)
-    assert _run_mamba_finished_request(manager, prefix, [16, 20]) == 0
-    first = _dau_request("r1", [1] * 40, 16, sha256)
-    assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 16
-    other = make_request("o", [9] * 40, 16, sha256)
-    assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
-    second = _dau_request("r2", list(first.all_token_ids) + [2] * 16, 16, sha256)
-    assert _run_mamba_finished_request(manager, second, [80, 88], 32) == 64
-
-    base, later = _free_position(manager, first, 32), _free_position(manager, other, 64)
-    assert (base < later) == min_gap
-
-
 def test_mamba_deprioritize_keeps_shared_prefix_junction():
     """Shared-prefix junction states keep normal LRU order even when multiple
     later turns advance past them."""

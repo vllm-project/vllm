@@ -7,7 +7,6 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
-import vllm.envs as envs
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv, round_down
@@ -2247,9 +2246,6 @@ class MambaManager(SingleTypeKVCacheManager):
             # Blocks to deprioritize once the request holding them has freed
             # them: (block, its hash when queued, steps left to wait).
             self._pending_demotions: list[tuple[KVCacheBlock, Any, int]] = []
-        # Number of Mamba KV cache groups of the model (one state spans one
-        # block of each), set by the coordinator.
-        self.num_mamba_groups = 1
 
     def add_local_computed_blocks(
         self,
@@ -2941,7 +2937,7 @@ class MambaManager(SingleTypeKVCacheManager):
         Only normal finishes apply the prediction: a preempted request resumes
         itself, and an aborted one has no follow-up to predict.
         """
-        base = protected_base = None
+        base = None
         if self.keep_decode_resume_state:
             rid = request.request_id
             hit = self._req_hit.get(rid)
@@ -2975,16 +2971,11 @@ class MambaManager(SingleTypeKVCacheManager):
                     inherited = self._inherited_base(request)
                     base = inherited or own
                     final = _ends_in_tool_call(request) is False
-                    if base is not None and self._base_worth_keeping(request, base):
-                        protected_base = base
                     if own != base:
                         if own_is_new and (final or d_block is not None):
                             self._demote_state(own)
                         else:
                             self._refresh_state(own)
-                    elif protected_base is None:
-                        # Not worth protecting as a base: as with no prediction.
-                        self._refresh_state(own)
                     if final:
                         if d_block is not None:
                             self._demote_blocks([d_block])
@@ -2992,9 +2983,9 @@ class MambaManager(SingleTypeKVCacheManager):
                         if inherited is not None and hit not in (None, base, junction):
                             self._demote_state(hit)
                     # Refreshed last, so it outlives the request's other states.
-                    self._refresh_state(protected_base)
+                    self._refresh_state(base)
         if self.enable_caching:
-            self._update_lineage(request, base, protected_base)
+            self._update_lineage(request, base)
 
     def _cache_decode_resume_state(self, request: Request) -> KVCacheBlock | None:
         """Cache the held latest decode-crossed boundary state; return its block
@@ -3061,30 +3052,6 @@ class MambaManager(SingleTypeKVCacheManager):
         if free:
             self.block_pool.deprioritize_blocks(free)
 
-    def _base_worth_keeping(self, request: Request, base: BlockHash) -> bool:
-        """Whether protecting the chain base can save at least one state's worth
-        of recompute: with `VLLM_MAMBA_CHAIN_BASE_MIN_GAP`, only if no state is
-        cached less than one state's size (Mamba groups x block size tokens)
-        before it on the request's prefix."""
-        if not envs.VLLM_MAMBA_CHAIN_BASE_MIN_GAP:
-            return True
-        gids = [self.kv_cache_group_id]
-        cached = self.block_pool.get_cached_block(base, gids)
-        if not cached or (pos := cached[0].block_hash_num_tokens) is None:
-            return False
-        align = self.cache_hit_alignment_tokens
-        hbs = self.block_pool.hash_block_size
-        min_gap = self.num_mamba_groups * self.block_size
-        p = pos - align
-        while p > 0 and pos - p < min_gap:
-            idx = p // hbs - 1
-            if idx < len(request.block_hashes) and self.block_pool.get_cached_block(
-                request.block_hashes[idx], gids
-            ):
-                return False
-            p -= align
-        return True
-
     def _inherited_base(self, request: Request) -> BlockHash | None:
         """The chain base of the lineage entry of the state the request resumed
         from, if the request continues that entry's request and the base is
@@ -3122,16 +3089,11 @@ class MambaManager(SingleTypeKVCacheManager):
                 get_block_hash(block.block_hash),
             )
 
-    def _update_lineage(
-        self,
-        request: Request,
-        base: BlockHash | None,
-        protected_base: BlockHash | None,
-    ) -> None:
+    def _update_lineage(self, request: Request, base: BlockHash | None) -> None:
         """Record a finished request's newest state in its lineage, with its
         chain base if it has one, and deprioritize the state two turns behind
         it (evicted after uncached blocks, before normal LRU-cached ones),
-        unless that is the protected chain base."""
+        unless that is the chain base."""
         hit_hash = self._req_hit.pop(request.request_id, None)
         tip = self._req_tip.pop(request.request_id, None)
         if request.status not in _FINISHED_NORMALLY:
@@ -3161,7 +3123,7 @@ class MambaManager(SingleTypeKVCacheManager):
             if (
                 stale is not None
                 and lineage.pop(stale, None) is not None
-                and stale != protected_base
+                and stale != base
                 and (blocks := pool.get_cached_block(stale, gids))
             ):
                 pool.deprioritize_blocks(blocks)
