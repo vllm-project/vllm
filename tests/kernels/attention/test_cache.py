@@ -1200,6 +1200,111 @@ def test_concat_and_cache_mla_grouped(
                 run_grouped(invalid_scales)
 
 
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8", "fp8_e5m2"])
+@pytest.mark.parametrize(
+    "kv_lora_rank,qk_rope_head_dim,unaligned_view",
+    [
+        (512, 64, True),  # misaligned pointer offset view
+        (131, 19, False),  # odd dimensions not divisible by vector width
+        (512, 0, False),  # zero pe_dim
+    ],
+)
+@pytest.mark.parametrize("skip_scale", [False, True])
+@torch.inference_mode()
+def test_concat_and_cache_mla_edge_cases(
+    device: str,
+    dtype: torch.dtype,
+    kv_cache_dtype: str,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    unaligned_view: bool,
+    skip_scale: bool,
+) -> None:
+    if kv_cache_dtype == "fp8_e5m2" and current_platform.is_rocm():
+        pytest.skip("fp8_e5m2 KV cache is not supported on ROCm/HIP")
+
+    set_random_seed(0)
+    torch.set_default_device(device)
+    torch.accelerator.set_device_index(device)
+
+    num_tokens = 19
+    num_blocks = 4
+    block_size = 16
+    entry_size = kv_lora_rank + qk_rope_head_dim
+
+    if unaligned_view:
+        kv_c = torch.randn(num_tokens, kv_lora_rank + 3, dtype=dtype)[:, 1:-2]
+        k_pe = torch.randn(num_tokens, qk_rope_head_dim + 3, dtype=dtype)[:, 1:-2]
+    else:
+        kv_c = torch.randn(num_tokens, kv_lora_rank, dtype=dtype)
+        k_pe = torch.randn(num_tokens, qk_rope_head_dim, dtype=dtype)
+
+    slot_mapping = torch.randperm(num_blocks * block_size, dtype=torch.long)[
+        :num_tokens
+    ]
+    slot_mapping[0] = -1
+    slot_mapping[-1] = -1
+
+    scale_val = 1.0 if skip_scale else 0.25
+    scale = torch.tensor(scale_val, dtype=torch.float32)
+
+    cache_dtype = dtype if kv_cache_dtype == "auto" else torch.uint8
+    kv_cache = torch.zeros(
+        num_blocks, block_size, entry_size, dtype=cache_dtype, device=device
+    )
+    ref_temp = torch.zeros(num_blocks, block_size, entry_size, dtype=dtype)
+    for i in range(num_tokens):
+        slot = slot_mapping[i].item()
+        if slot < 0:
+            continue
+        block_idx = slot // block_size
+        block_offset = slot % block_size
+        ref_temp[block_idx, block_offset, :kv_lora_rank] = kv_c[i]
+        if qk_rope_head_dim > 0:
+            ref_temp[block_idx, block_offset, kv_lora_rank:] = k_pe[i]
+
+    ops.concat_and_cache_mla(
+        kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale, skip_scale
+    )
+
+    if kv_cache_dtype == "fp8_e5m2":
+        ref_fp8 = (
+            (ref_temp.float() / scale_val)
+            .clamp(-57344.0, 57344.0)
+            .to(torch.float8_e5m2)
+        )
+        torch.testing.assert_close(
+            kv_cache.view(torch.float8_e5m2).float(),
+            ref_fp8.float(),
+            atol=0.001,
+            rtol=0.1,
+        )
+    elif kv_cache_dtype != "auto":
+        ref_kv_cache = torch.empty_like(kv_cache)
+        ops.convert_fp8(ref_kv_cache, ref_temp, scale_val, kv_dtype=kv_cache_dtype)
+        result_f16 = torch.empty_like(kv_cache, dtype=torch.float16)
+        expected_f16 = torch.empty_like(ref_kv_cache, dtype=torch.float16)
+        ops.convert_fp8(
+            result_f16, kv_cache.contiguous(), scale_val, kv_dtype=kv_cache_dtype
+        )
+        ops.convert_fp8(expected_f16, ref_kv_cache, scale_val, kv_dtype=kv_cache_dtype)
+        torch.testing.assert_close(result_f16, expected_f16, atol=0.001, rtol=0.1)
+    else:
+        torch.testing.assert_close(kv_cache, ref_temp, rtol=0, atol=0)
+
+    # Empty batch must be a safe no-op.
+    empty_kv_c = torch.empty(0, kv_lora_rank, dtype=dtype)
+    empty_k_pe = torch.empty(0, qk_rope_head_dim, dtype=dtype)
+    empty_slots = torch.empty(0, dtype=torch.long)
+    before = kv_cache.clone()
+    ops.concat_and_cache_mla(
+        empty_kv_c, empty_k_pe, kv_cache, empty_slots, kv_cache_dtype, scale, skip_scale
+    )
+    torch.testing.assert_close(kv_cache, before, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("kv_lora_rank", KV_LORA_RANKS)
 @pytest.mark.parametrize("qk_rope_head_dim", QK_ROPE_HEAD_DIMS)
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS_MLA)
