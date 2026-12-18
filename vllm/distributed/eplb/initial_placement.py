@@ -17,10 +17,14 @@ import functools
 import hashlib
 import os
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.config import ParallelConfig
 
 logger = init_logger(__name__)
 
@@ -134,3 +138,22 @@ class InitialPlacement:
 @functools.cache
 def load(path: str) -> InitialPlacement:
     return InitialPlacement(path)
+
+
+def layer_row(
+    parallel_config: "ParallelConfig",
+    prefix: str,
+    num_logical: int,
+    num_physical: int,
+    ep_size: int,
+) -> np.ndarray | None:
+    """The phys2log of the MoE layer at `prefix`, None without a plan."""
+    plan = parallel_config.eplb_config.initial_placement
+    if not parallel_config.enable_eplb or not plan:
+        return None
+    # Lazy: this module is imported by vllm.config.
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    return load(resolve(plan)).row(
+        extract_layer_index(prefix), num_logical, num_physical, ep_size
+    )

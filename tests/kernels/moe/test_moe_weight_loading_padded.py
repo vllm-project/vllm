@@ -11,9 +11,13 @@ correctly handles this mismatch.
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
+from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+from vllm.config.parallel import EPLBConfig
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
 )
@@ -21,6 +25,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
+from vllm.platforms import current_platform
 
 from .utils import make_dummy_moe_config
 
@@ -572,10 +577,12 @@ class TestLoadWeightsExpertMapping:
         layer_name="model.layers.0.mlp.experts",
         is_gated=True,
         num_redundant_experts=0,
+        initial_placement=None,
     ):
         experts = torch.nn.Module()
         experts.layer_name = layer_name
         experts.shared_expert_online_loader = None
+        experts.initial_placement = initial_placement
         experts.moe_config = SimpleNamespace(
             is_act_and_mul=is_gated,
             num_experts=16 + num_redundant_experts,
@@ -720,6 +727,102 @@ class TestLoadWeightsExpertMapping:
         ]
         for call, expected in zip(calls, [*up_proj, *up_proj[:2]]):
             torch.testing.assert_close(call[3], expected, rtol=0, atol=0)
+
+    def test_initial_placement_loads_planned_experts(self):
+        """With an EPLB initial_placement, every physical slot loads the
+        logical expert the plan puts there, from per-expert and stacked
+        checkpoint tensors alike."""
+        # Experts reversed; redundant slots 16, 17 replicate experts 15 and 3.
+        plan = np.array([*range(15, -1, -1), 15, 3])
+        mapping = self._mapping(
+            ("up_proj", "down_proj", None),
+            num_redundant_experts=2,
+            is_gated=False,
+            physical_to_logical_map=plan,
+        )
+        weight = torch.ones(4, 3)
+        calls = self._load(mapping, [("3.up_proj.weight", weight)], is_gated=False)
+        assert [call[:3] for call in calls] == [
+            ("w13_weight", "w1", 12),
+            ("w13_weight", "w1", 17),
+        ]
+
+        up_proj = torch.arange(16 * 4 * 3).reshape(16, 4, 3)
+        calls = self._load(
+            mapping,
+            [("up_proj", up_proj)],
+            is_gated=False,
+            num_redundant_experts=2,
+            initial_placement=plan,
+        )
+        assert [call[:3] for call in calls] == [
+            ("w13_weight", "w1", expert) for expert in range(18)
+        ]
+        for call, logical in zip(calls, plan):
+            torch.testing.assert_close(call[3], up_proj[logical], rtol=0, atol=0)
+
+    def test_initial_placement_must_fill_every_physical_expert(self):
+        with pytest.raises(ValueError, match="physical experts"):
+            self._mapping(num_redundant_experts=2, physical_to_logical_map=range(16))
+
+    @pytest.mark.skipif(
+        not current_platform.supports_eplb(), reason="EPLB is not supported"
+    )
+    def test_one_mapping_for_every_layer_needs_one_placement(self, tmp_path):
+        """A model that maps all layers' experts at once cannot load a plan
+        that places its layers differently."""
+
+        def model_with_plan(name: str, rows: list[list[int]]) -> torch.nn.Module:
+            path = str(tmp_path / name)
+            np.savez(
+                path,
+                phys2log=np.array(rows),
+                layer_ids=np.arange(len(rows)),
+                world_size=1,
+            )
+            # EPLB needs a parallel world; the layers themselves are single-rank.
+            vllm_config = VllmConfig(
+                parallel_config=ParallelConfig(
+                    tensor_parallel_size=2,
+                    distributed_executor_backend="mp",
+                    enable_expert_parallel=True,
+                    enable_eplb=True,
+                    eplb_config=EPLBConfig(initial_placement=path),
+                )
+            )
+            model = torch.nn.Module()
+            with set_current_vllm_config(vllm_config):
+                for i in range(len(rows)):
+                    layer = FusedMoEFactory(
+                        num_experts=2,
+                        top_k=1,
+                        hidden_size=8,
+                        intermediate_size=8,
+                        params_dtype=torch.bfloat16,
+                        prefix=f"model.layers.{i}.mlp.experts",
+                        tp_size=1,
+                        dp_size=1,
+                        pcp_size=1,
+                        enable_eplb=True,
+                        num_redundant_experts=1,
+                    )
+                    model.add_module(f"moe{i}", layer)
+            return model
+
+        args = ("gate_proj", "down_proj", "up_proj", 2, 1)
+        model = model_with_plan("per_layer.npz", [[1, 0, 1], [0, 1, 1]])
+        with pytest.raises(ValueError, match="place every layer alike"):
+            RoutedExperts.make_expert_params_mapping(model, *args)
+
+        model = model_with_plan("uniform.npz", [[1, 0, 1], [1, 0, 1]])
+        mapping = RoutedExperts.make_expert_params_mapping(model, *args)
+        assert [
+            (name, expert) for _, name, expert, shard in mapping if shard == "w1"
+        ] == [
+            ("experts.1.gate_proj.", 0),
+            ("experts.0.gate_proj.", 1),
+            ("experts.1.gate_proj.", 2),
+        ]
 
     @pytest.mark.parametrize(
         "suffix,quant_method,transposed",

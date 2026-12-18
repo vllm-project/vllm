@@ -247,8 +247,10 @@ class EPLBConfig:
     logical expert of every physical slot per layer (`phys2log`, `layer_ids`,
     `world_size`). Its slot count sets `num_redundant_experts` (an explicit
     value must match). A bare file name that is not an existing file finds the
-    plans vLLM ships. Only models that load their weights in a given placement
-    accept it. None: the default placement."""
+    plans vLLM ships. FusedMoE layers load their row of the plan; a model that
+    maps every layer's experts at once (`make_expert_params_mapping`) needs the
+    same placement in every layer, and other MoE layers need the model to
+    define `initial_physical_to_logical_map()`. None: the default placement."""
 
     rebalance: bool = True
     """Rearrange experts from the recorded load every `step_interval` steps.

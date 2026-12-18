@@ -163,6 +163,7 @@ def reload_experts_from_disk(
     if not reload_set:
         return
 
+    from vllm.distributed.eplb.eplb_state import get_initial_physical_to_logical_map
     from vllm.model_executor.model_loader import get_model_loader
     from vllm.model_executor.model_loader.reload import (
         finalize_layerwise_reload,
@@ -190,6 +191,8 @@ def reload_experts_from_disk(
     layers = [
         getattr(moe_layers[i], "routed_experts", moe_layers[i]) for i in layer_indices
     ]
+    # Checkpoint mappings enumerate the placement the model loaded in.
+    initial_map = get_initial_physical_to_logical_map(model)
     loader = get_model_loader(vllm_config.load_config)
     all_weights = loader.get_all_weights(vllm_config.model_config, model)
     matched: set[int] = set()
@@ -244,6 +247,9 @@ def reload_experts_from_disk(
                     layer.moe_config.num_logical_experts,
                     physical_to_logical_map.shape[1],
                     use_global_sf=getattr(quant_method, "use_global_sf", False),
+                    initial_physical_to_logical=(
+                        None if initial_map is None else initial_map[layer_idx].tolist()
+                    ),
                 )
 
     logger.info("[FT] Reloading %d (layer, expert) pair(s) from disk.", len(reload_set))

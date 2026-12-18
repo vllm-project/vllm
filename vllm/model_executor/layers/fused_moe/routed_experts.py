@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
+import numpy as np
 import torch
 
+from vllm.config import get_current_vllm_config_or_none
+from vllm.distributed.eplb import initial_placement
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
@@ -140,6 +143,18 @@ class RoutedExperts(PluggableLayer):
         self.global_num_experts = moe_config.num_experts
         self.local_num_experts = moe_config.num_local_experts
         self.params_dtype = params_dtype
+        # The logical expert of each physical slot when EPLB starts from an
+        # `initial_placement` plan; None: the default placement.
+        self.initial_placement: np.ndarray | None = None
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None:
+            self.initial_placement = initial_placement.layer_row(
+                vllm_config.parallel_config,
+                layer_name,
+                moe_config.num_logical_experts,
+                moe_config.num_experts,
+                moe_config.moe_parallel_config.ep_size,
+            )
 
         # Register buffers for state_dict compatibility
         self.update_expert_map_info()
@@ -1148,13 +1163,15 @@ class RoutedExperts(PluggableLayer):
                 loaded_experts = experts_shard.unbind()
                 if is_fused:
                     # Redundant physical experts replicate their logical one.
-                    physical_to_logical = (
-                        EplbState.build_initial_global_physical_to_logical_map(
-                            len(loaded_experts),
-                            self.moe_config.num_experts
-                            - self.moe_config.num_logical_experts,
+                    physical_to_logical = self.initial_placement
+                    if physical_to_logical is None:
+                        physical_to_logical = (
+                            EplbState.build_initial_global_physical_to_logical_map(
+                                len(loaded_experts),
+                                self.moe_config.num_experts
+                                - self.moe_config.num_logical_experts,
+                            )
                         )
-                    )
                     loaded_experts = [loaded_experts[i] for i in physical_to_logical]
                 for expert_id, loaded_expert in enumerate(loaded_experts, start=start):
                     success = param.weight_loader(
@@ -1194,6 +1211,7 @@ class RoutedExperts(PluggableLayer):
             routed_experts_prefix="",
             include_fused=include_fused,
             is_gated=moe_config.is_act_and_mul,
+            physical_to_logical_map=self.initial_placement,
         )
 
     @staticmethod
@@ -1213,6 +1231,20 @@ class RoutedExperts(PluggableLayer):
         matches plain checkpoint names whatever the LoRA wrapping.
         See `build_expert_params_mapping` for the returned tuple format.
         """
+        all_routed_experts = [
+            m for m in model.modules() if isinstance(m, RoutedExperts)
+        ]
+        # One mapping serves every layer, so they must share a placement.
+        placements = {
+            tuple(m.initial_placement.tolist())
+            for m in all_routed_experts
+            if m.initial_placement is not None
+        }
+        if len(placements) > 1:
+            raise ValueError(
+                f"{type(model).__name__} loads every MoE layer through one expert "
+                "mapping; its EPLB initial_placement must place every layer alike."
+            )
         mapping = RoutedExperts.build_expert_params_mapping(
             ckpt_gate_proj_name,
             ckpt_down_proj_name,
@@ -1220,12 +1252,11 @@ class RoutedExperts(PluggableLayer):
             num_experts,
             num_redundant_experts,
             routed_experts_prefix,
+            physical_to_logical_map=next(iter(placements), None),
         )
 
         # All MoE layers of a model share the same FSE and quantization setup.
-        routed_experts = next(
-            (m for m in model.modules() if isinstance(m, RoutedExperts)), None
-        )
+        routed_experts = next(iter(all_routed_experts), None)
         if routed_experts is None or routed_experts.shared_expert_online_loader is None:
             return mapping
         return routed_experts.shared_expert_online_loader.redirect_mapping(mapping)
@@ -1240,6 +1271,7 @@ class RoutedExperts(PluggableLayer):
         routed_experts_prefix: str = "routed_experts",
         include_fused: bool = False,
         is_gated: bool = True,
+        physical_to_logical_map: Sequence[int] | None = None,
     ) -> list[tuple[str, str, int, str]]:
         """Create expert parameter mapping for weight loading with redundant experts.
 
@@ -1256,6 +1288,8 @@ class RoutedExperts(PluggableLayer):
             is_gated: Whether w13 holds gate and up (gated activation) or a
                 single up projection. Selects the fused checkpoint layout.
             routed_experts_prefix: Prefix of the routed experts submodule
+            physical_to_logical_map: The logical expert of each physical
+                expert; None: EPLB's default initial placement
 
         Returns:
             List of tuples (param_name, weight_name, expert_id, shard_id)
@@ -1272,11 +1306,17 @@ class RoutedExperts(PluggableLayer):
         # - `expert_id` is the physical expert id
         # - `weight_name` contains the weight name of the logical expert
         # So that we should map the expert id to logical in `weight_name`
-        physical_to_logical_map = (
-            EplbState.build_initial_global_physical_to_logical_map(
-                num_experts, num_redundant_experts
+        if physical_to_logical_map is None:
+            physical_to_logical_map = (
+                EplbState.build_initial_global_physical_to_logical_map(
+                    num_experts, num_redundant_experts
+                )
             )
-        )
+        elif len(physical_to_logical_map) != num_physical_experts:
+            raise ValueError(
+                f"EPLB initial placement has {len(physical_to_logical_map)} "
+                f"physical experts, the expert mapping {num_physical_experts}"
+            )
 
         if routed_experts_prefix != "":
             routed_experts_prefix = f"{routed_experts_prefix}."
