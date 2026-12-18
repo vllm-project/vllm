@@ -598,6 +598,42 @@ def _wait_for(condition) -> None:
         time.sleep(0.005)
 
 
+@pytest.mark.parametrize("gates_itself", [False, True])
+def test_rocm_async_rearrange_keeps_placement_without_material_gain(
+    model_state, monkeypatch, gates_itself
+):
+    """On ROCm the async path keeps the current placement when the new one
+    lowers the rank load imbalance by less than 5%, as the sync path does; on
+    one rank no move gains anything. A policy that gates itself decides alone.
+    """
+
+    class Policy(DefaultEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            return old_global_expert_indices.flip(-1)
+
+    Policy.gates_itself = gates_itself
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    state = _State(Policy())
+    state.is_async = True
+    model_state.rebalanced = True
+    model_state.eplb_stats = EplbStats(torch.tensor([[5, 1, 1, 1]]), 4, 1, 1, 1)
+    state.model_states["test"] = model_state
+    worker = threading.Thread(
+        target=_transfer_cycle,
+        args=(state, None, False, state.ft_reset_epoch, get_eplb_group().cpu_group),
+    )
+    worker.start()
+    try:
+        _wait_for(lambda: model_state.pending_result is not None)
+        expected = torch.arange(4).flip(-1) if gates_itself else torch.arange(4)
+        torch.testing.assert_close(
+            model_state.pending_result.new_physical_to_logical_map, expected
+        )
+    finally:
+        state.async_worker_stop.set()
+        worker.join(timeout=5)
+
+
 @pytest.fixture
 def ft_async_eplb(cpu_group, request):
     """Start single-rank async EPLB under fault tolerance on real expert
@@ -607,6 +643,8 @@ def ft_async_eplb(cpu_group, request):
 
     class Policy(DefaultEplbPolicy):
         """Plans a placement that moves every expert, or fails."""
+
+        gates_itself = True  # One rank never gains balance; skip the ROCm gate.
 
         def rebalance_experts(self, stats, old_global_expert_indices=None):
             if fail:
@@ -714,6 +752,8 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
                 raise RuntimeError("injected device wait failure")
 
     class Policy(DefaultEplbPolicy):
+        gates_itself = True  # One rank never gains balance; skip the ROCm gate.
+
         def rebalance_experts(self, stats, old_global_expert_indices=None):
             plans.append(stats)
             return old_global_expert_indices.flip(-1)

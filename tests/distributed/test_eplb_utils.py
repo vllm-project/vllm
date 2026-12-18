@@ -22,7 +22,7 @@ from vllm.distributed.eplb.eplb_state import (
     EplbModelState,
     EplbState,
 )
-from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
+from vllm.distributed.eplb.eplb_utils import CpuGpuEvent, rank_load_imbalance
 from vllm.distributed.eplb.policy import (
     AbstractEplbPolicy,
     EplbStats,
@@ -602,9 +602,9 @@ def test_rank_load_imbalance_is_per_layer():
     identity = torch.arange(4).repeat(2, 1)
     loads = torch.tensor([[3, 3, 1, 1], [1, 1, 3, 3]])
     # Layer-summed rank loads are 8 and 8; each layer alone is 6 vs 2.
-    assert eplb_state_module._rank_load_imbalance(loads, identity, 2) == 1.5
+    assert rank_load_imbalance(loads, identity, 2) == 1.5
     balanced = torch.tensor([[0, 2, 1, 3], [0, 2, 1, 3]])
-    assert eplb_state_module._rank_load_imbalance(loads, balanced, 2) == 1.0
+    assert rank_load_imbalance(loads, balanced, 2) == 1.0
 
 
 def test_rank_load_imbalance_weights_layers_by_load_and_splits_replicas():
@@ -612,17 +612,13 @@ def test_rank_load_imbalance_weights_layers_by_load_and_splits_replicas():
     # sum of per-layer max (30 + 2) / sum of per-layer mean (20 + 2).
     identity = torch.arange(4).repeat(2, 1)
     loads = torch.tensor([[15, 15, 5, 5], [1, 1, 1, 1]])
-    assert eplb_state_module._rank_load_imbalance(loads, identity, 2) == pytest.approx(
-        32 / 22
-    )
+    assert rank_load_imbalance(loads, identity, 2) == pytest.approx(32 / 22)
     # Expert 0 replicated on both ranks: its load is split over the replicas.
     replicated = torch.tensor([[0, 1, 0, 2, 3, 0]])
     loads = torch.tensor([[12, 1, 1, 1]])
-    assert eplb_state_module._rank_load_imbalance(
-        loads, replicated, 2
-    ) == pytest.approx(9 / 7.5)
+    assert rank_load_imbalance(loads, replicated, 2) == pytest.approx(9 / 7.5)
     # No load at all counts as balanced.
-    assert eplb_state_module._rank_load_imbalance(torch.zeros(2, 4), identity, 2) == 1.0
+    assert rank_load_imbalance(torch.zeros(2, 4), identity, 2) == 1.0
 
 
 def test_rank_load_imbalance_matches_logged_balancedness():
@@ -637,9 +633,9 @@ def test_rank_load_imbalance_matches_logged_balancedness():
     avg_tokens, max_tokens = eplb_state_module._compute_eplb_load_stats(
         per_rank.sum(-1).float()
     )
-    assert eplb_state_module._rank_load_imbalance(
-        loads, mapping, ep_size
-    ) == pytest.approx((max_tokens / avg_tokens).item())
+    assert rank_load_imbalance(loads, mapping, ep_size) == pytest.approx(
+        (max_tokens / avg_tokens).item()
+    )
 
 
 class _SwapMiddleExpertsPolicy(AbstractEplbPolicy):
@@ -710,7 +706,7 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
         eplb_state_module, "rearrange_expert_weights_inplace", rearrange_weights
     )
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
-    monkeypatch.setattr(eplb_state_module.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
 
     model = _EplbTestModel(num_experts=4, num_redundant=0)
     model.num_moe_layers = 2

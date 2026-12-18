@@ -12,7 +12,7 @@ from torch.distributed import ProcessGroup
 from vllm.distributed.parallel_state import get_eplb_group
 from vllm.logger import init_logger
 
-from .eplb_utils import CpuGpuEvent, device_stream
+from .eplb_utils import CpuGpuEvent, device_stream, rearrangement_gain_too_small
 from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy import PhasedEplbStats
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
@@ -164,6 +164,15 @@ def _transfer_cycle(
                 new_physical_to_logical_map = run_rebalance_experts(
                     model_state, state, physical_to_logical_map_cpu, stream
                 )
+                assert model_state.eplb_stats is not None
+                if not state.policy.gates_itself and rearrangement_gain_too_small(
+                    model_state.eplb_stats.global_expert_load_window,
+                    physical_to_logical_map_cpu,
+                    new_physical_to_logical_map,
+                    eplb_group.size(),
+                    log=ep_rank == 0,
+                ):
+                    new_physical_to_logical_map = physical_to_logical_map_cpu
             except EplbPolicyProcessError as exc:
                 policy_error = exc
 
