@@ -307,8 +307,10 @@ def _run_qsa_prefill(rank: int, port: int, tp_size: int = 4) -> None:
             value = torch.randn_like(key)
             torch.manual_seed(rank + 4)
             cases = [(8, 24), (7, 24)]
-            if current_platform.is_device_capability(90):
-                # SM90 uses a different split-K tree at <= 2048 local rows.
+            if current_platform.is_device_capability(
+                89
+            ) or current_platform.is_device_capability(90):
+                # A local shard at 2048 rows changes the tile size or split-K tree.
                 cases.extend([(4096, 16), (4097, 24)])
             for num_rows, heads in cases:
                 query = torch.randn(

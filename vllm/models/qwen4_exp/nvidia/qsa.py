@@ -323,7 +323,10 @@ class Qwen4ExpQSAImpl(
             and prefill_tokens >= 4096
             and (
                 metadata.max_seq_len >= 65536
-                or (indexer is not None and indexer.should_shard_early(prefill_tokens))
+                or (
+                    indexer is not None
+                    and indexer.should_shard_early(prefill_tokens, metadata.max_seq_len)
+                )
             )
             and output.is_contiguous()
         )
