@@ -76,7 +76,6 @@ class MooncakeECConfig:
     """Read embeddings ahead into a temporary local CPU buffer."""
     store_prefetch_buffer_bytes: int = 0
     store_prefetch_workers: int = 4
-    store_prefetch_backend: str = "worker"
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> MooncakeECConfig:
@@ -129,9 +128,8 @@ class MooncakeECConfig:
                     f"{obsolete} was replaced by store_prefetch and "
                     "store_prefetch_buffer_bytes"
                 )
-        prefetch_backend = get("store_prefetch_backend", "worker")
-        if prefetch_backend not in ("worker", "memfd"):
-            raise ValueError("store_prefetch_backend must be worker or memfd")
+        if get("store_prefetch_backend", "memfd") != "memfd":
+            raise ValueError("Only memfd payload prefetch is supported")
         prefetch = get("store_prefetch", shared_reuse)
         if not isinstance(prefetch, bool):
             raise ValueError("store_prefetch must be a boolean")
@@ -190,7 +188,6 @@ class MooncakeECConfig:
             store_max_pending_bytes=_positive_int(
                 "store_max_pending_bytes", get("store_max_pending_bytes", 2 * 1024**3)
             ),
-            store_prefetch_backend=prefetch_backend,
             store_prefetch_workers=_positive_int(
                 "store_prefetch_workers", get("store_prefetch_workers", 4)
             ),

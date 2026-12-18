@@ -20,7 +20,7 @@ class _Entry:
 
 
 class EmbeddingPrefetchBuffer:
-    """Own a disjoint, bounded tail of the existing registered receive slab."""
+    """Manage prefetch and demand ranges in one bounded registered CPU pool."""
 
     def __init__(
         self,
@@ -28,12 +28,11 @@ class EmbeddingPrefetchBuffer:
         *,
         start: int,
         size: int,
-        max_items: int | None,
         workers: int = 2,
         byte_limit: int | None = None,
     ) -> None:
         self._read = read
-        self.start, self.size, self.max_items = start, size, max_items
+        self.start, self.size = start, size
         self.byte_limit = size if byte_limit is None else byte_limit
         if not 0 < self.byte_limit <= size:
             raise ValueError("Prefetch quota must fit within shared CPU pool")
@@ -52,7 +51,6 @@ class EmbeddingPrefetchBuffer:
             (
                 "submitted",
                 "reclaimed_for_demand",
-                "window_updates",
                 "deferred_checks",
                 "refills",
                 "pending_cancelled",
@@ -156,10 +154,6 @@ class EmbeddingPrefetchBuffer:
         used += sum(size for _, size in self._demand_ranges.values())
         self._counts["peak_bytes"] = max(self._counts["peak_bytes"], used)
 
-    def submit(self, spec: Any) -> bool:
-        with self._lock:
-            return self._submit_locked(spec)
-
     def _submit_locked(self, spec: Any) -> bool:
         if self._closed:
             return False
@@ -193,9 +187,7 @@ class EmbeddingPrefetchBuffer:
             self._counts["capacity_skips"] += 1
             return False
         offset = self._offset(size)
-        if offset is None or (
-            self.max_items is not None and len(self._entries) >= self.max_items
-        ):
+        if offset is None:
             self._counts["capacity_skips"] += 1
             return False
         spec = replace(spec, offset=offset)
@@ -205,59 +197,8 @@ class EmbeddingPrefetchBuffer:
         self._update_peak()
         return True
 
-    def update_window(self, specs: list[Any]) -> None:
-        """Replace a bounded descriptor window; no network I/O on this thread."""
-        with self._lock:
-            if self._closed:
-                return
-            self._counts["window_updates"] += 1
-            if self.max_items is not None and len(specs) > self.max_items:
-                raise ValueError("Store prefetch candidate window exceeds item limit")
-            pairs = {(spec.request_id, spec.identifier) for spec in specs}
-            self._consumed.intersection_update(pairs)
-            desired: OrderedDict[str, tuple[Any, set[str]]] = OrderedDict()
-            for spec in specs:
-                if (spec.request_id, spec.identifier) in self._consumed:
-                    continue
-                if self._size(spec) > self.byte_limit:
-                    continue
-                if spec.identifier in desired:
-                    previous, requests = desired[spec.identifier]
-                    if previous.output != spec.output:
-                        raise ValueError(
-                            "Conflicting Store prefetch tensor specification"
-                        )
-                    requests.add(spec.request_id)
-                else:
-                    desired[spec.identifier] = (spec, {spec.request_id})
-            self._prune()
-            for identifier, entry in tuple(self._entries.items()):
-                wanted = desired.get(identifier)
-                previous_requests = set(entry.request_ids)
-                entry.request_ids.intersection_update(wanted[1] if wanted else ())
-                if wanted is None:
-                    continue
-                spec, requests = wanted
-                if spec.output != entry.spec.output:
-                    raise ValueError("Conflicting Store prefetch tensor specification")
-                if (
-                    entry.future.done()
-                    and not entry.future.result()
-                    and requests - previous_requests
-                ):
-                    # A later request retries a completed miss. A borrowed
-                    # result remains protected until its demand poll finishes.
-                    if not entry.users:
-                        del self._entries[identifier]
-                    continue
-                entry.request_ids.update(requests)
-                desired.pop(identifier)
-            self._pending = desired
-            self._prune()
-            self._pump_locked()
-
     def enqueue_request(self, request_id, outputs, skip_identifiers=()):
-        """Append new requirements once; the pending FIFO outlives notifications."""
+        """Append new requirements once; the pending FIFO survives byte backpressure."""
         with self._lock:
             if request_id in self._request_keys:
                 return
@@ -321,17 +262,6 @@ class EmbeddingPrefetchBuffer:
                     ):
                         self._counts["cancelled"] += 1
             self._prune()
-            self._pump_locked()
-
-    def prioritize_requests(self, request_ids):
-        with self._lock:
-            keys = []
-            for request_id in request_ids:
-                for identifier in self._request_keys.get(request_id, ()):
-                    if identifier in self._pending:
-                        keys.append(identifier)
-            for identifier in reversed(keys):
-                self._pending.move_to_end(identifier, last=False)
             self._pump_locked()
 
     def _pump_locked(self) -> None:
@@ -444,23 +374,6 @@ class EmbeddingPrefetchBuffer:
                 ] += 1
             self._prune()
             self._pump_locked()
-
-    def release_request(self, request_id: str, *, refill: bool = True) -> None:
-        with self._lock:
-            self._consumed = {pair for pair in self._consumed if pair[0] != request_id}
-            self._consumed_requests.pop(request_id, None)
-            for identifier, (_, requests) in tuple(self._pending.items()):
-                requests.discard(request_id)
-                if not requests:
-                    del self._pending[identifier]
-                    self._counts["pending_cancelled"] += 1
-            for entry in self._entries.values():
-                entry.request_ids.discard(request_id)
-                if not entry.request_ids and not entry.users and entry.future.cancel():
-                    self._counts["cancelled"] += 1
-            self._prune()
-            if refill:
-                self._pump_locked()
 
     def stats(self) -> dict[str, int]:
         with self._lock:

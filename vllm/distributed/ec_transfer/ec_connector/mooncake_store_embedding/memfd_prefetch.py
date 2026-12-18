@@ -3,15 +3,15 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
 import torch
 
+from .data import make_embedding_key
 from .loading import StoreLoadSpec, StoreLoadWorker
 from .memfd_region import MemfdRegion
 from .prefetch import EmbeddingPrefetchBuffer
-from .scheduler_prefetch import SchedulerEmbeddingPrefetch
 from .store_client import (
     MooncakeEmbeddingStoreClient,
     create_mooncake_embedding_prefetch_client,
@@ -24,7 +24,14 @@ class MemfdLoad:
     success: bool
 
 
-class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
+@dataclass
+class _Lease:
+    spec: StoreLoadSpec
+    future: Future[bool]
+    dispatched: bool = False
+
+
+class MemfdSchedulerPrefetch:
     def __init__(self, namespace, size, quota, *, workers=4, client=None):
         self.region = MemfdRegion(size)
         self.descriptor = self.region.descriptor
@@ -43,11 +50,11 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
             self._read,
             start=0,
             size=size,
-            max_items=None,
             byte_limit=quota,
             workers=workers,
         )
-        self._leases, self._normal_loads, self._fallbacks = {}, {}, set()
+        self._leases: dict[str, _Lease] = {}
+        self._normal_loads: dict[str, _Lease] = {}
         self._demand_executor = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="ec-memfd-demand"
         )
@@ -57,6 +64,88 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
         self._metadata_backpressure = 0
         self._last_export_active = 0
         self._scheduler_miss_fastpath_count = 0
+
+    def _read(self, spec):
+        from .store_client import EmbeddingStoreOperationError
+
+        try:
+            return self.client.read_tensor_into_buffer(
+                make_embedding_key(self.namespace, spec.identifier),
+                spec.output,
+                spec.offset,
+            )
+        except (EmbeddingStoreOperationError, OSError):
+            return False
+
+    def ready(self, load_id: str, spec: StoreLoadSpec) -> bool:
+        normal = self._normal_loads.get(load_id)
+        if normal is not None:
+            return normal.future.done()
+        lease = self._leases.get(load_id)
+        if lease is None:
+            borrowed = self.arena.acquire(spec)
+            if borrowed is None:
+                actual = self.arena.reserve_demand(load_id, spec)
+                if actual is None:
+                    return False
+                future = self._demand_executor.submit(self._read, actual)
+                self._normal_loads[load_id] = _Lease(actual, future)
+                return future.done()
+            actual, future = borrowed
+            lease = self._leases[load_id] = _Lease(actual, future)
+        return lease.future.done()
+
+    def complete(self, results, copied):
+        for load_id in tuple(self._normal_loads):
+            if load_id in copied or (load_id in results and not results[load_id]):
+                self._normal_loads[load_id].future.result()
+                self.arena.release_demand(load_id)
+                del self._normal_loads[load_id]
+        for load_id, lease in tuple(self._leases.items()):
+            if load_id in copied or (load_id in results and not results[load_id]):
+                self.arena.release(lease.spec.identifier, copied=load_id in copied)
+                del self._leases[load_id]
+
+    def reconcile(self, live_ids):
+        for load_id, lease in tuple(self._normal_loads.items()):
+            if (
+                not lease.dispatched
+                and load_id not in live_ids
+                and (lease.future.cancel() or lease.future.done())
+            ):
+                if not lease.future.cancelled():
+                    lease.future.result()
+                self.arena.release_demand(load_id)
+                del self._normal_loads[load_id]
+        for load_id, lease in tuple(self._leases.items()):
+            if not lease.dispatched and load_id not in live_ids and lease.future.done():
+                self.arena.release(lease.spec.identifier)
+                del self._leases[load_id]
+
+    def close(self):
+        self.arena.discard_pending()
+        self._demand_executor.shutdown(wait=True)
+        # Worker mappings own the physical pages independently; after shutdown
+        # no ranges will be reused. Drain GET before releasing the RDMA mapping.
+        try:
+            for load_id, lease in tuple(self._normal_loads.items()):
+                lease.future.result()
+                self.arena.release_demand(load_id)
+                del self._normal_loads[load_id]
+            for lease in self._leases.values():
+                lease.future.result()
+                self.arena.release(lease.spec.identifier)
+        except BaseException:
+            # Stop Python workers, but retain the poisoned native client and
+            # all mapped pages. Do not mask the original unsafe-I/O exception.
+            with self.arena._lock:
+                self.arena._closed = True
+            self.arena._executor.shutdown(wait=True)
+            raise
+        self._leases.clear()
+        self.arena.shutdown()
+        self.client.close()  # uncertain I/O raises and retains its mapping
+        self.region.cleanup()
 
     def add(self, request_id, outputs):
         import json
@@ -143,11 +232,17 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
     def request_finished(self, request_id):
         self.arena.cancel_request(request_id)
         self._metadata_bytes -= self._request_sizes.pop(request_id, 0)
-        self._fallbacks = {pair for pair in self._fallbacks if pair[0] != request_id}
 
     def stats(self):
         result = {
-            **super().stats(),
+            **self.arena.stats(),
+            "normal_active_reads": sum(
+                not lease.future.done() for lease in self._normal_loads.values()
+            ),
+            "scheduler_side": 1,
+            "borrowed_loads": len(self._leases) + len(self._normal_loads),
+            "active_reads": self.arena.stats()["active_reads"]
+            + sum(not lease.future.done() for lease in self._normal_loads.values()),
             "memfd_shared": 1,
             "scheduler_miss_fastpath": self._scheduler_miss_fastpath_count,
             "worker_side": 0,
@@ -170,7 +265,12 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
         )
 
     def reset(self):
-        super().reset()
+        if self._leases or self._normal_loads:
+            raise RuntimeError(
+                "Reset requires all shared H2D leases to be acknowledged"
+            )
+        self.arena.reset()
+        self._normal_loads.clear()
         self._request_sizes.clear()
         self._metadata_bytes = 0
         self._last_export_active = 0

@@ -90,9 +90,7 @@ class ECMooncakeScheduler:
             else 0
         )
         self._scheduler_prefetch = None
-        self._memfd_prefetch = config.store_prefetch_backend == "memfd" and bool(
-            self._prefetch_buffer_bytes
-        )
+        self._memfd_prefetch = bool(self._prefetch_buffer_bytes)
         self._shared_pool_bytes = config.store_read_buffer_bytes
         self._store_candidates: list[tuple[str, str, TensorSpec]] = []
         self._cross_encoder_cache = config.cross_encoder_cache
@@ -120,15 +118,6 @@ class ECMooncakeScheduler:
                 self._shared_pool_bytes,
                 self._prefetch_buffer_bytes,
                 workers=config.store_prefetch_workers,
-            )
-        elif self._prefetch_buffer_bytes:
-            from ..mooncake_store_embedding.worker_prefetch import (
-                PrefetchNotifier,
-                notification_address,
-            )
-
-            self._scheduler_prefetch = PrefetchNotifier(
-                notification_address(config.control_addr)
             )
         self._control_client = ControlClient(config.control_timeout_ms)
         self._control_executor = ThreadPoolExecutor(
@@ -410,15 +399,6 @@ class ECMooncakeScheduler:
     def on_new_request(self, request: Any) -> None:
         if not self._prefetch_buffer_bytes:
             return
-        if self._scheduler_prefetch is None:
-            from ..mooncake_store_embedding.worker_prefetch import (
-                PrefetchNotifier,
-                notification_address,
-            )
-
-            self._scheduler_prefetch = PrefetchNotifier(
-                notification_address(self._control_addr)
-            )
         # Only this newly arrived request is inspected. No global candidate scan.
         outputs = {}
         for index, feature in enumerate(request.mm_features or []):

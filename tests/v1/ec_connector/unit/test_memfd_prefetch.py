@@ -236,7 +236,6 @@ def test_completed_pending_miss_is_consumed_before_next_admission(monkeypatch, o
     config.ec_transfer_config.ec_connector_extra_config.update(
         cross_encoder_cache=True,
         store_prefetch=True,
-        store_prefetch_backend="memfd",
         store_cpu_buffer_bytes=320,
         store_prefetch_buffer_bytes=160,
     )

@@ -75,7 +75,6 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Maximum retained tensor storage for pending publications per Encoder. Must be positive. |
 | `store_cpu_buffer_bytes` | `134217728` (128 MiB) | Registered shared CPU read capacity per Encoder. Must be positive. `store_read_buffer_bytes` is an alias. |
 | `store_prefetch` | Value of `cross_encoder_cache` | Enable bounded payload read-ahead at Scheduler enqueue. |
-| `store_prefetch_backend` | `"worker"` | Payload read owner: `worker` or `memfd`. |
 | `store_prefetch_workers` | `4` | Positive number of background prefetch read threads. |
 | `store_prefetch_buffer_bytes` | Half the read capacity | Prefetch quota within the CPU read pool. |
 
@@ -125,15 +124,15 @@ must consistently identify the same input; see [cached inputs](multimodal_inputs
 
 Set `store_prefetch: true` in the producer connector configuration to start
 background payload GETs when requests enter the Scheduler. Prefetch defaults
-to enabled when `cross_encoder_cache` is enabled. `store_prefetch_backend`
-selects `worker` (default) or `memfd`. `store_prefetch_workers` defaults to 4. The optional
+to enabled when `cross_encoder_cache` is enabled. Payload prefetch always uses
+the Scheduler-owned memfd pool. `store_prefetch_workers` defaults to 4. The optional
 `store_prefetch_buffer_bytes` quota defaults to half of
 `store_cpu_buffer_bytes`, and must be positive and strictly smaller than that
 shared read capacity. `store_read_buffer_bytes` remains a compatible alias;
 setting both capacities to different values is rejected.
 
-The `memfd` backend performs GETs in the Scheduler process using a registered
-CPU region mapped by the Worker. Configure Mooncake with an explicit
+GETs run in the Scheduler process using a registered CPU region mapped by
+the Worker. Configure Mooncake with an explicit
 `device_name`; Scheduler prefetch does not select a CUDA device. Successful
 reads retain their CPU ranges through H2D completion. Cancellation cannot
 recycle a range while native I/O or a GPU copy still owns it.
@@ -144,7 +143,7 @@ continue normal encoding before reserving GPU load targets. Incomplete or
 mixed groups may defer scheduling; prefetch does not eliminate all cold-miss
 waiting. Preprocessing and E-to-PD delivery remain necessary for Store hits.
 
-Before rechecking admission, the memfd backend also consumes completed misses
+Before rechecking admission, the Scheduler also consumes completed misses
 from previously queued loads that have not been dispatched to the Worker.
 This releases their pending state without waiting for another metadata build.
 The check does not wait for unfinished GETs or initiate new reads; hits retain
@@ -154,3 +153,7 @@ Publication uses one asynchronous PUT worker and a retained-storage byte
 budget. Optional prefetch backpressure does not disable formal reads.
 Unknown unsafe native I/O errors propagate while retaining their mappings;
 they must not be converted to ordinary misses.
+
+Existing configurations may keep `store_prefetch_backend: "memfd"` for
+compatibility. The former `"worker"` backend is no longer supported and is
+rejected at startup.

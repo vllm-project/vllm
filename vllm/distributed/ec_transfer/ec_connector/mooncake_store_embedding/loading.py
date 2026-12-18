@@ -386,27 +386,11 @@ class StoreLoadWorker:
         self,
         client: MooncakeEmbeddingStoreClient,
         namespace: str,
-        *,
-        prefetch_buffer_bytes: int = 0,
-        max_prefetch_items: int = 128,
     ) -> None:
         self._client, self._namespace = client, namespace
         self._publishing_store_identifier: str | None = None
-        self._prefetch_leases: dict[str, str] = {}
         self._shared_sources: dict[str, object] = {}
         self._shared_readers: dict[str, object] = {}
-        self._prefetch_buffer = None
-        if prefetch_buffer_bytes:
-            from .prefetch import EmbeddingPrefetchBuffer
-
-            if not 0 < prefetch_buffer_bytes < client._read_buffer_bytes:
-                raise ValueError("Store prefetch arena must fit inside read buffer")
-            self._prefetch_buffer = EmbeddingPrefetchBuffer(
-                self._run,
-                start=client._read_buffer_bytes - prefetch_buffer_bytes,
-                size=prefetch_buffer_bytes,
-                max_items=max_prefetch_items,
-            )
         self._executor = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="ec-store-get"
         )
@@ -414,52 +398,9 @@ class StoreLoadWorker:
         self._copying: dict[str, EmbeddingStoreCopy] = {}
         self._closed = False
 
-    def prefetch(self, requests, finished, device) -> None:
-        if self._prefetch_buffer is None:
-            return
-        for request_id in finished:
-            self._prefetch_buffer.release_request(request_id, refill=False)
-        if requests:
-            try:
-                self._client.prepare_read_buffer(torch.device(device))
-            except (EmbeddingStoreOperationError, OSError):
-                return
-        self._prefetch_buffer.update_window(
-            [
-                StoreLoadSpec(identifier, output, -1, request_id)
-                for request_id, outputs in requests.items()
-                if request_id not in finished
-                for identifier, output in outputs.items()
-            ]
-        )
-
-    def submit_shared(self, load_id, load, descriptor, device):
-        if load_id in self._reads:
-            return
-        from .scheduler_prefetch import SharedPrefetchReader
-
-        source = None
-        if load.success:
-            if descriptor is None:
-                raise RuntimeError("Missing shared prefetch descriptor")
-            source = self._shared_readers.get(descriptor.engine_id)
-            if source is None:
-                source = SharedPrefetchReader(descriptor, device)
-                self._shared_readers[descriptor.engine_id] = source
-        future = Future()
-        future.set_result(load.success)
-        self._shared_sources[load_id] = source
-        self._reads[load_id] = load.spec, future
-
     def _copy_client(self, load_id):
         source = self._shared_sources.get(load_id)
         return source.client if source is not None else self._client
-
-    def _release_prefetch(self, load_id: str, *, copied: bool = False) -> None:
-        identifier = self._prefetch_leases.pop(load_id, None)
-        if identifier is not None:
-            assert self._prefetch_buffer is not None
-            self._prefetch_buffer.release(identifier, copied=copied)
 
     def submit(
         self,
@@ -471,16 +412,6 @@ class StoreLoadWorker:
             raise RuntimeError("Store loader is closed")
         if load_id in self._reads:
             return
-        if self._prefetch_buffer is not None:
-            size = _MOONCAKE_TENSOR_HEADER.size + spec.output.nbytes
-            if not 0 <= spec.offset <= self._prefetch_buffer.start - size:
-                raise ValueError("Demand read overlaps the Store prefetch arena")
-            borrowed = self._prefetch_buffer.acquire(spec)
-            if borrowed is not None:
-                actual_spec, future = borrowed
-                self._reads[load_id] = actual_spec, future
-                self._prefetch_leases[load_id] = spec.identifier
-                return
         size = _MOONCAKE_TENSOR_HEADER.size + spec.output.nbytes
         for other_id, (other, future) in self._reads.items():
             if other_id in self._shared_sources:
@@ -524,7 +455,6 @@ class StoreLoadWorker:
                         on_loaded(copy.tensor, spec.identifier)
                     finally:
                         self._publishing_store_identifier = None
-                self._release_prefetch(load_id, copied=True)
                 del self._copying[load_id]
                 del self._reads[load_id]
                 self._shared_sources.pop(load_id, None)
@@ -536,7 +466,6 @@ class StoreLoadWorker:
         }
         for load_id, success in results.items():
             if not success:
-                self._release_prefetch(load_id)
                 del self._reads[load_id]
                 self._shared_sources.pop(load_id, None)
         return results, copied
@@ -576,8 +505,6 @@ class StoreLoadWorker:
 
     def reset(self) -> None:
         """Drain GET/H2D and clear tasks at a paused, drained reset boundary."""
-        if self._prefetch_buffer is not None:
-            self._prefetch_buffer.discard_pending()
         for _, future in self._reads.values():
             future.result()
         for load_id, copy in self._copying.items():
@@ -588,16 +515,8 @@ class StoreLoadWorker:
         for reader in self._shared_readers.values():
             reader.close()
         self._shared_readers.clear()
-        for load_id in tuple(self._prefetch_leases):
-            self._release_prefetch(load_id)
-        if self._prefetch_buffer is not None:
-            self._prefetch_buffer.reset()
 
     def shutdown(self) -> None:
         self._closed = True
         self._executor.shutdown(wait=True)
-        try:
-            self.reset()
-        finally:
-            if self._prefetch_buffer is not None:
-                self._prefetch_buffer.shutdown()
+        self.reset()
