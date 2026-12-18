@@ -59,8 +59,15 @@ def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0):
     """Spin-wait until the file reaches expected_size (creator truncated it)."""
     deadline = time.monotonic() + timeout
     while True:
-        if os.fstat(fd).st_size >= expected_size:
+        st = os.fstat(fd)
+        if st.st_size >= expected_size:
             return
+        if st.st_nlink == 0:
+            raise RuntimeError(
+                "EC mmap backing file was removed before it reached the "
+                f"expected size ({expected_size} bytes); the creator likely "
+                "failed during initialization"
+            )
         if time.monotonic() > deadline:
             raise TimeoutError(
                 f"Timed out waiting for EC mmap file to reach {expected_size} bytes"

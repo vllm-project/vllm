@@ -280,6 +280,23 @@ def test_wait_for_file_size_times_out_when_file_stays_empty(tmp_path):
         os.close(fd)
 
 
+def test_wait_for_file_size_raises_if_creator_unlinks_backing_file(tmp_path):
+    """A joiner that opened the inode before the creator failed must not wait
+    for the full timeout after the creator unlinks the unsized file."""
+    p = tmp_path / "f.bin"
+    fd_creator = os.open(str(p), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    try:
+        fd_joiner = os.open(str(p), os.O_RDWR)
+        try:
+            os.unlink(str(p))
+            with pytest.raises(RuntimeError, match="removed before it reached"):
+                _wait_for_file_size(fd_joiner, expected_size=4096, timeout=5.0)
+        finally:
+            os.close(fd_joiner)
+    finally:
+        os.close(fd_creator)
+
+
 # ── MADV_POPULATE_WRITE pre-faulting / fallback ──────────────────────────────
 
 
