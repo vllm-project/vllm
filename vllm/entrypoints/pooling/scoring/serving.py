@@ -161,10 +161,13 @@ class ServingScores(PoolingServing):
         if not isinstance(documents, list):
             documents = [documents]
 
-        results: list[RerankResult] = []
-        for idx, final_res in enumerate(final_res_batch):
-            classify_res = ScoringRequestOutput.from_base(final_res)
+        scores = [
+            ScoringRequestOutput.from_base(res).outputs.score for res in final_res_batch
+        ]
+        indices = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
 
+        results: list[RerankResult] = []
+        for idx in indices[:top_n]:
             rerank_document = None
             if return_documents:
                 document = documents[idx]
@@ -178,14 +181,9 @@ class ServingScores(PoolingServing):
             result = RerankResult(
                 index=idx,
                 document=rerank_document,
-                relevance_score=classify_res.outputs.score,
+                relevance_score=scores[idx],
             )
             results.append(result)
-
-        # sort by relevance, then return the top n if set
-        results.sort(key=lambda x: x.relevance_score, reverse=True)
-        if top_n < len(documents):
-            results = results[:top_n]
 
         response = RerankResponse(
             id=request_id,
