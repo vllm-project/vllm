@@ -8,6 +8,7 @@ license.workspace = true
 asynk-strim-attr.workspace = true
 chrono.workspace = true
 easy-ext.workspace = true
+fs-err.workspace = true
 futures.workspace = true
 half.workspace = true
 image.workspace = true
