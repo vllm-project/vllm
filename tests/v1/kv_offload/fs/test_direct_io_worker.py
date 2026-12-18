@@ -376,21 +376,7 @@ def test_read_block_short_read_raises(worker, tmp_path):
         worker.read_block(str(path), [FileOp(0x11, _PAGE_SIZE, _PAGE_SIZE)])
 
 
-_GDS_BACKEND = Backend(
-    gds_worker.GDSOffloadingWorker,
-    gds_worker,
-    "cuFile",
-    "cuFileSetParameterBool",
-    (
-        CUfileBoolConfigParameter.CUFILE_PARAM_PROPERTIES_ALLOW_COMPAT_MODE,
-        False,
-    ),
-    "gds_max_io_threads",
-    "Run `gdscheck -p`",
-)
-
-
-def _hold_gds_writes(fake: FakeDirectIO, monkeypatch: pytest.MonkeyPatch):
+def _hold_writes(fake: FakeDirectIO, monkeypatch: pytest.MonkeyPatch):
     entered = threading.Event()
     release = threading.Event()
     original = fake.Write
@@ -398,14 +384,14 @@ def _hold_gds_writes(fake: FakeDirectIO, monkeypatch: pytest.MonkeyPatch):
     def _write(fd: int, dev_ptr: int, size: int, file_offset: int) -> int:
         entered.set()
         if not release.wait(timeout=30):
-            raise TimeoutError("GDS write was not released")
+            raise TimeoutError("direct I/O write was not released")
         return original(fd, dev_ptr, size, file_offset)
 
-    monkeypatch.setattr(gds_worker, "cuFileWrite", _write)
+    monkeypatch.setattr(fake.backend.module, fake.backend.api + "Write", _write)
     return entered, release
 
 
-def _store_gds_block(worker: DirectIOFSWorker, block: torch.Tensor) -> None:
+def _store_block(worker: DirectIOFSWorker, block: torch.Tensor) -> None:
     device_ptrs = DevicePointers(
         ptrs=np.array([block.data_ptr()], dtype=np.uint64),
         sizes=np.array([_PAGE_SIZE], dtype=np.uint64),
@@ -413,21 +399,16 @@ def _store_gds_block(worker: DirectIOFSWorker, block: torch.Tensor) -> None:
         group_data_ref_counts=(1,),
         block_indices=(0,),
     )
-    key = make_offload_key(b"gdsreuse", 0)
+    key = make_offload_key(b"reuseblk", 0)
     assert worker.submit_store(1, device_ptrs, FSLoadStoreSpec([key]))
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="GDS offloading requires CUDA"
-)
-def test_gds_make_compute_wait_returns_before_store_future_done(
-    monkeypatch, mapper, kv_caches, tmp_path
+def test_make_compute_wait_returns_before_store_future_done(
+    fake, monkeypatch, mapper, kv_caches, tmp_path
 ):
-    """Flush wait returns on the host while the GDS store Future is still running."""
-    fake = FakeDirectIO(_GDS_BACKEND)
-    fake.install(monkeypatch)
-    worker = _make_worker(_GDS_BACKEND, mapper, kv_caches, tmp_path)
-    entered, release = _hold_gds_writes(fake, monkeypatch)
+    """Flush wait returns on the host while the store Future is still running."""
+    worker = _make_worker(fake.backend, mapper, kv_caches, tmp_path)
+    entered, release = _hold_writes(fake, monkeypatch)
     block = kv_caches.tensors[0].tensor[1]
     block.fill_(0x11)
     torch.accelerator.synchronize()
@@ -440,7 +421,7 @@ def test_gds_make_compute_wait_returns_before_store_future_done(
             release.set()
 
     try:
-        _store_gds_block(worker, block)
+        _store_block(worker, block)
         assert entered.wait(timeout=5)
         threading.Thread(target=_watchdog, daemon=True).start()
         try:
@@ -458,23 +439,18 @@ def test_gds_make_compute_wait_returns_before_store_future_done(
         worker.shutdown()
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="GDS offloading requires CUDA"
-)
-def test_gds_reused_block_is_not_rewritten_before_store_finishes(
-    monkeypatch, mapper, kv_caches, tmp_path
+def test_reused_block_is_not_rewritten_before_store_finishes(
+    fake, monkeypatch, mapper, kv_caches, tmp_path
 ):
-    """A compute-stream rewrite of a flushed block waits for the GDS write."""
-    fake = FakeDirectIO(_GDS_BACKEND)
-    fake.install(monkeypatch)
-    worker = _make_worker(_GDS_BACKEND, mapper, kv_caches, tmp_path)
-    entered, release = _hold_gds_writes(fake, monkeypatch)
+    """A compute-stream rewrite of a flushed block waits for the direct write."""
+    worker = _make_worker(fake.backend, mapper, kv_caches, tmp_path)
+    entered, release = _hold_writes(fake, monkeypatch)
     block = kv_caches.tensors[0].tensor[1]
     block.fill_(0x11)
     torch.accelerator.synchronize()
 
     try:
-        _store_gds_block(worker, block)
+        _store_block(worker, block)
         assert entered.wait(timeout=5)
         returned = threading.Event()
         blocked_on_host = threading.Event()
@@ -502,7 +478,7 @@ def test_gds_reused_block_is_not_rewritten_before_store_finishes(
         deadline = time.monotonic() + 10.0
         while not reuse_done.query():
             if time.monotonic() > deadline:
-                pytest.fail("compute stream did not resume after the GDS write")
+                pytest.fail("compute stream did not resume after the direct write")
         torch.accelerator.synchronize()
         assert int(block[0].item()) == 0x22
         worker.wait({1})

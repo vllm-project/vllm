@@ -3,17 +3,19 @@
 """Abstract base for filesystem-backed offloading workers."""
 
 import contextlib
+import ctypes
 import os
 import time
 import uuid
 from abc import abstractmethod
 from collections.abc import Generator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import torch
 
+from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import (
@@ -259,6 +261,13 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
                 pool_initializer()
 
         self._pool = ThreadPoolExecutor(max_workers=max_io_threads, initializer=_init)
+        self._device = device
+        self._io_done_stream = (
+            torch.cuda.Stream(device=device)
+            if device is not None and device.type == "cuda"
+            else None
+        )
+        self._live_completions = []
 
     @abstractmethod
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
@@ -309,13 +318,45 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
             event.synchronize()
             return fn(path, ops)
 
-        return [
+        futures: list[IOCompletion] = [
             self._pool.submit(_do_io, ready_event, io_fn, path, ops)
             for path, ops in file_ops
         ]
+        stream = self._io_done_stream
+        device = self._device
+        if stream is None or device is None:
+            return futures
+
+        self._live_completions = [
+            completion
+            for completion in self._live_completions
+            if not completion.event.query()
+        ]
+        completions: list[IOCompletion] = []
+        for future in futures:
+            assert isinstance(future, Future)
+            completion = _HostFutureCompletion(future, stream, device)
+            self._live_completions.append(completion)
+            completions.append(completion)
+        return completions
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        if self._io_done_stream is None:
+            self.wait(job_ids)
+            return
+        for job_id in job_ids:
+            transfer = self._transfers.get(job_id)
+            if transfer is None:
+                continue
+            for completion in transfer.completions:
+                assert isinstance(completion, _HostFutureCompletion)
+                torch.accelerator.current_stream().wait_event(completion.event)
 
     def shutdown_dispatch(self) -> None:
         self._pool.shutdown(wait=True)
+        stream = self._io_done_stream
+        if stream is not None:
+            stream.synchronize()
 
 
 def open_direct(path: str, flags: int) -> int:
@@ -485,6 +526,40 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
             except RuntimeError as e:
                 logger.warning("%sDriverClose failed: %s", self.api_name, e)
         logger.info("%s worker shut down", self.api_name)
+
+
+_HostFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+
+class _HostFutureCompletion:
+    """Future completion whose device event is recorded after a host wait."""
+
+    __slots__ = ("_future", "_host_fn", "event")
+
+    def __init__(
+        self,
+        future: Future,
+        stream: torch.cuda.Stream,
+        device: torch.device,
+    ):
+        self._future = future
+        self.event = torch.Event()
+
+        def _wait(_userdata: int) -> None:
+            # Host functions must not call CUDA APIs.
+            with contextlib.suppress(BaseException):
+                future.result()
+
+        self._host_fn = _HostFn(_wait)
+        with torch.accelerator.device_index(device.index):
+            CudaRTLibrary().cudaLaunchHostFunc(stream.cuda_stream, self._host_fn)
+            self.event.record(stream)
+
+    def done(self) -> bool:
+        return self._future.done()
+
+    def result(self, timeout: float | None = None) -> object:
+        return self._future.result(timeout)
 
 
 class StreamCompletion:

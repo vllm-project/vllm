@@ -2,16 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDS offloading worker — direct GPU<->NVMe via cuFile sync API."""
 
-import contextlib
-import ctypes
-from concurrent.futures import Future
 from typing import Any
 
 import torch
 
-from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.platforms import current_platform
-from vllm.v1.kv_offload.base import CanonicalKVCaches, IOCompletion
+from vllm.v1.kv_offload.base import CanonicalKVCaches
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
     CUfileBoolConfigParameter,
@@ -25,39 +21,6 @@ from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
     cuFileWrite,
 )
 from vllm.v1.kv_offload.fs.worker import DirectIOFSWorker, FileOp
-
-_CudaHostFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
-
-
-class _GDSIoCompletion:
-    """Future completion whose CUDA event is recorded after a host wait."""
-
-    __slots__ = ("_future", "_host_fn", "event")
-
-    def __init__(
-        self,
-        future: Future,
-        stream: torch.cuda.Stream,
-        device: torch.device,
-    ):
-        self._future = future
-        self.event = torch.Event()
-
-        def _wait(_userdata: int) -> None:
-            # Host functions must not call CUDA APIs.
-            with contextlib.suppress(BaseException):
-                future.result()
-
-        self._host_fn = _CudaHostFn(_wait)
-        with torch.accelerator.device_index(device.index):
-            CudaRTLibrary().cudaLaunchHostFunc(stream.cuda_stream, self._host_fn)
-            self.event.record(stream)
-
-    def done(self) -> bool:
-        return self._future.done()
-
-    def result(self, timeout: float | None = None) -> object:
-        return self._future.result(timeout)
 
 
 class GDSOffloadingWorker(DirectIOFSWorker):
@@ -95,37 +58,6 @@ class GDSOffloadingWorker(DirectIOFSWorker):
             root_dir=root_dir,
             max_io_threads=int(extra_config.get("gds_max_io_threads", 32)),
         )
-        self._device = device
-        self._io_done_stream = torch.cuda.Stream(device=device)
-        self._live_completions: list[_GDSIoCompletion] = []
-
-    def submit_io(
-        self,
-        file_ops: list[tuple[str, list[FileOp]]],
-        is_store: bool,
-        ready_event: torch.Event,
-    ) -> list[IOCompletion]:
-        self._live_completions = [
-            completion
-            for completion in self._live_completions
-            if not completion.event.query()
-        ]
-        completions: list[IOCompletion] = []
-        for future in super().submit_io(file_ops, is_store, ready_event):
-            assert isinstance(future, Future)
-            completion = _GDSIoCompletion(future, self._io_done_stream, self._device)
-            self._live_completions.append(completion)
-            completions.append(completion)
-        return completions
-
-    def make_compute_wait(self, job_ids: set[int]) -> None:
-        for job_id in job_ids:
-            transfer = self._transfers.get(job_id)
-            if transfer is None:
-                continue
-            for completion in transfer.completions:
-                assert isinstance(completion, _GDSIoCompletion)
-                torch.accelerator.current_stream().wait_event(completion.event)
 
     def open_driver(self) -> None:
         # Staged parameters only apply at driver load, so this must come
@@ -137,12 +69,7 @@ class GDSOffloadingWorker(DirectIOFSWorker):
         cuFileDriverOpen()
 
     def close_driver(self) -> None:
-        stream = getattr(self, "_io_done_stream", None)
-        try:
-            if stream is not None:
-                stream.synchronize()
-        finally:
-            cuFileDriverClose()
+        cuFileDriverClose()
 
     def register_handle(self, fd: int) -> CUfileHandle_t:
         return cuFileHandleRegister(fd)
