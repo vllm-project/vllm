@@ -424,9 +424,10 @@ class ModelConfig:
     sleep_mode_offload_cudagraph: bool = False
     """Release the CUDA graph memory pool on sleep; graph executables stay resident."""
     enable_nccl_comm_suspend: bool = False
-    """Enable releasing NCCL communicator memory during sleep mode
-    (`ncclCommSuspend`/`ncclCommResume`). Experimental; when disabled
-    (the default) sleep still releases weights/KV-cache memory as before."""
+    """Enable releasing NCCL communicator memory during sleep mode and process
+    checkpoint prepare/restore (`ncclCommSuspend`/`ncclCommResume`).
+    Experimental; when disabled (the default) sleep and checkpoint prepare
+    still release weights/KV-cache memory as before."""
     checkpoint_prepare_on_startup: bool = False
     """Prepare each engine for a process checkpoint once it starts, as
     `/checkpoint/prepare` does. It serves only after `/checkpoint/restore`.

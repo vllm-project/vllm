@@ -12,7 +12,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
 from types import NoneType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 import torch.nn as nn
@@ -278,6 +278,11 @@ class Worker(WorkerBase):
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
+        # Tracks sleep-owned communicator suspension only; checkpoint hooks
+        # pair their own suspend/resume independently.
+        self._device_comms_state: Literal["active", "transitioning", "suspended"] = (
+            "active"
+        )
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
@@ -345,7 +350,12 @@ class Worker(WorkerBase):
             )
         return set(storage.values()) - preserved
 
-    def sleep(self, level: int = 1) -> None:
+    def sleep(self, level: int = 1, *, suspend_comms: bool = True) -> None:
+        """Release worker memory pools and optionally suspend device comms.
+
+        Checkpoint prepare passes `suspend_comms=False` so communicator
+        suspension stays paired with `checkpoint_prepare`/`checkpoint_restore`.
+        """
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -366,8 +376,14 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(discardable)
-        if self.vllm_config.model_config.enable_nccl_comm_suspend:
+        if (
+            suspend_comms
+            and self.vllm_config.model_config.enable_nccl_comm_suspend
+            and self._device_comms_state != "suspended"
+        ):
+            self._device_comms_state = "transitioning"
             suspend_device_comms()
+            self._device_comms_state = "suspended"
 
         torch.accelerator.synchronize()
         deadline = time.monotonic() + (5.0 if current_platform.is_rocm() else 0)
@@ -395,8 +411,10 @@ class Worker(WorkerBase):
             extensible_kv_cache.recommit()
         if has_kv_transfer_group() and wake_kv_cache:
             get_kv_transfer_group().restore_kv_caches()
-        if self.vllm_config.model_config.enable_nccl_comm_suspend:
+        if self._device_comms_state != "active":
+            self._device_comms_state = "transitioning"
             resume_device_comms()
+            self._device_comms_state = "active"
 
         self.synchronize_device()
 
@@ -416,13 +434,17 @@ class Worker(WorkerBase):
         # Connectors are created after the communicators, so release them first.
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_prepare()
-        checkpoint_prepare_distributed_state()
+        checkpoint_prepare_distributed_state(
+            suspend_comms=self.vllm_config.model_config.enable_nccl_comm_suspend
+        )
 
     def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
         if kv_engine_id is not None:
             assert self.vllm_config.kv_transfer_config is not None
             self.vllm_config.kv_transfer_config.engine_id = kv_engine_id
-        checkpoint_restore_distributed_state()
+        checkpoint_restore_distributed_state(
+            resume_comms=self.vllm_config.model_config.enable_nccl_comm_suspend
+        )
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_restore()
 

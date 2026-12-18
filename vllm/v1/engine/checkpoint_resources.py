@@ -13,7 +13,12 @@ def prepare(engine: "EngineCore", release_weights: bool) -> None:
     """Release engine memory and communicators for a process checkpoint."""
     if release_weights:
         engine._reset_caches()
-        engine.model_executor.sleep(2)
+        # Defer communicator suspension to checkpoint_prepare when enabled;
+        # omit the kwarg otherwise to keep custom executors compatible.
+        if engine.vllm_config.model_config.enable_nccl_comm_suspend:
+            engine.model_executor.sleep(2, suspend_comms=False)
+        else:
+            engine.model_executor.sleep(2)
     else:
         engine.release_kv_cache_memory()
     # The scheduler-side connector stops first and restarts last.
