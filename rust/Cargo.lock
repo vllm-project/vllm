@@ -5384,6 +5384,7 @@ name = "vllm-cmd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "educe",
  "expect-test",

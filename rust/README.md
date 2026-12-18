@@ -66,6 +66,37 @@ SMG `VllmEngine` gRPC server in place of HTTP. The Rust listener exposes the
 `--kv-events-config`; see [the protocol notes](proto/README.md#kv-cache-events). These are different
 gRPC APIs; `--grpc` and `--grpc-port` are mutually exclusive.
 
+### Embedding the supervised frontend
+
+An extension binary can depend on `vllm-cmd` and call
+`vllm_cmd::run_with_frontend_extension` to install a
+`vllm_server::Server::router_extension`. The initializer receives the resolved log
+level and can install application tracing before the default subscriber. It
+returns a callback that receives the configured server and its shutdown token.
+`Server::config()` exposes resolved settings for extensions that need to share
+policies such as request body limits.
+
+The entrypoint retains upstream CLI parsing, tracing defaults, runtime creation,
+signal handling and server lifecycle. Both callbacks run only for `frontend`,
+before the server starts; other commands and `frontend --dry-run` do not
+initialize the extension or its logging. Dry-run retains its JSON stdout verdict.
+Set `VLLM_RUST_FRONTEND_PATH` to the extension binary when launching from Python.
+
+The [frontend extension example](src/cmd/examples/frontend_extension.rs) adds
+`GET /extension` and an `x-frontend-extension: enabled` response header. It leaves
+logging and shutdown handling to the runner. From `rust/`:
+
+```bash
+cargo build -p vllm-cmd --example frontend_extension
+VLLM_USE_RUST_FRONTEND=1 \
+VLLM_RUST_FRONTEND_PATH="$PWD/target/debug/examples/frontend_extension" \
+vllm serve <model>
+```
+
+Once the server is ready, `curl -i http://localhost:8000/extension` returns
+`extension ready` with the response header. The header also applies to the
+upstream routes.
+
 ### gRPC health checks
 
 The gRPC listener also serves `grpc.health.v1.Health`. Kubernetes probes should
