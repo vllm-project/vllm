@@ -6,6 +6,21 @@
 | -------- |
 | [Intel® Arc™ Pro B-Series Graphics](https://www.intel.com/content/www/us/en/products/docs/discrete-gpus/arc/workstations/b-series/overview.html) |
 
+## Deploy from a vLLM Recipe
+
+Browse [vLLM Recipes for Intel Arc Pro B70](https://recipes.vllm.ai/browse?hw=arc_pro_b70)
+to find published model configurations, or open a model's recipe directly,
+for example [Llama-3.1-8B-Instruct on B70](https://recipes.vllm.ai/meta-llama/Llama-3.1-8B-Instruct?hardware=arc_pro_b70).
+The Recipes catalog and the supported-model tables below serve different
+purposes: a model listed here does not necessarily have a published B70 recipe.
+
+For one-step serving with an XPU container that includes the Recipes tool, see
+[Serve with vLLM Recipes](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/#serve-with-vllm-recipes).
+The tool selects the published configuration, checks visible XPU devices,
+and starts `vllm serve`. It can also generate optional GPU-aware sweeps for
+parallel layout, concurrency, and scheduler settings. See the
+[Recipes tool documentation](https://github.com/vllm-project/vllm/blob/main/tools/recipes/README.md) for details.
+
 ## Recommended Models
 
 ### Text-only Language Models
@@ -58,11 +73,19 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 | Qwen/Qwen2.5-VL-32B-Instruct  | Qwen2VLForConditionalGeneration      | BF16/Online FP8 |
 | Qwen/Qwen3-VL-32B-Instruct    | Qwen3VLForConditionalGeneration      | BF16/Online FP8 |
 | Qwen/Qwen3.5-35B-A3B          | Qwen3_5MoeForConditionalGeneration   | BF16/Online FP8 |
+| Qwen/Qwen4-35B-A3B-FP8        | Qwen4MoeForConditionalGeneration     | FP8             |
 | google/gemma-3-27b-it         | Gemma3ForConditionalGeneration       | BF16/Online FP8 |
 | google/gemma-4-31B-it         | Gemma4ForConditionalGeneration       | BF16/Online FP8 |
 | google/gemma-4-26B-A4B-it     | Gemma4ForConditionalGeneration       | BF16/Online FP8 |
 | THUDM/GLM-4v-9B               | GLM4vForConditionalGeneration        | BF16/Online FP8 |
 | openbmb/MiniCPM-V-4           | MiniCPMVForConditionalGeneration     | BF16/Online FP8 |
+
+Qwen3.5 models on XPU use eager execution. MoE decode fusion is opt-in; see the
+[configuration and supported deployments](https://github.com/vllm-project/vllm/blob/main/vllm/models/qwen3_5/xpu/specialized_decode/README.md).
+
+Qwen4 on XPU is tested with the FP8 checkpoint on 4x Arc Pro B60 (`--tensor-parallel-size 4`)
+and 2x Arc Pro B70 (`--tensor-parallel-size 2`), with a BF16 (`--kv-cache-dtype auto` or
+`bfloat16`), FP8 (`fp8`) or NVFP4 (`nvfp4`) KV cache.
 
 ### Embedding and Reranker Language Models
 

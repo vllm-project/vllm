@@ -3,8 +3,6 @@
 
 from typing import TYPE_CHECKING
 
-from vllm.logger import init_logger
-
 from ..inc_linear import INCLinearMethod
 from .inc_scheme import INCScheme
 
@@ -14,14 +12,12 @@ if TYPE_CHECKING:
     from ..config_parser import INCLayerConfig
     from ..inc import INCConfig
 
-logger = init_logger(__name__)
-
 
 class INCMxfp4Scheme(INCScheme):
-    """MXFP4 (W4A4) scheme for AutoRound checkpoints.
+    """Packed MXFP4 weight scheme for AutoRound checkpoints.
 
-    Dispatches to :class:`INCMxfp4LinearMethod` for linear layers and
-    :class:`INCMxfp4MoEMethod` for fused MoE layers; see those classes for the
+    Dispatches to `INCMxfp4LinearMethod` for linear layers and
+    `INCMxfp4MoEMethod` for fused MoE layers; see those classes for the
     per-module weight layout and kernel-selection details.
     """
 
@@ -48,7 +44,7 @@ class INCMxfp4Scheme(INCScheme):
         prefix: str,
         layer_config: "INCLayerConfig",
     ):
-        del config, prefix, layer_config
+        del prefix, layer_config
         from .inc_mxfp4_moe import INCMxfp4MoEMethod
 
-        return INCMxfp4MoEMethod(layer.moe_config)
+        return INCMxfp4MoEMethod(layer.moe_config, act_bits=config.act_bits)
