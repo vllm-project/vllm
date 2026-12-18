@@ -474,6 +474,74 @@ def test_sampling_replay_config(config, message):
             VllmConfig._verify_sampling_replay_config(config)
 
 
+@pytest.mark.parametrize(
+    "connector,extra,role,num_spec,allowed",
+    [
+        ("NixlConnector", {}, "kv_producer", 0, True),
+        ("NixlPullConnector", {}, "kv_consumer", 3, True),
+        ("NixlConnector", {"transfer_mode": "pull"}, "kv_producer", 3, True),
+        ("NixlConnector", {"transfer_mode": "push"}, "kv_producer", 0, True),
+        ("NixlPushConnector", {}, "kv_consumer", 3, True),
+        ("NixlConnector", {"bidirectional_kv_xfer": True}, "kv_producer", 0, False),
+        ("NixlPushConnector", {"bidirectional_kv_xfer": True}, "kv_consumer", 0, False),
+        (
+            "MultiConnector",
+            {"connectors": [{"kv_connector": "NixlConnector", "kv_role": "kv_both"}]},
+            "kv_both",
+            0,
+            False,
+        ),
+        ("ExampleConnector", {}, "kv_consumer", 0, False),
+    ],
+)
+def test_gdn_replayssm_nixl_config_validation(
+    connector, extra, role, num_spec, allowed
+):
+    model = ModelConfig(model="Qwen/Qwen3.5-0.8B", max_model_len=2048)
+    parallel = ParallelConfig()
+    spec = (
+        SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=num_spec,
+            target_model_config=model,
+            target_parallel_config=parallel,
+        )
+        if num_spec
+        else None
+    )
+    transfer = KVTransferConfig(
+        kv_connector=connector, kv_role=role, kv_connector_extra_config=extra
+    )
+    with nullcontext() if allowed else pytest.raises(ValueError, match="KV connectors"):
+        config = VllmConfig(
+            model_config=model,
+            parallel_config=parallel,
+            cache_config=CacheConfig(use_replayssm=True, enable_prefix_caching=True),
+            speculative_config=spec,
+            kv_transfer_config=transfer,
+            device_config=DeviceConfig("cpu"),
+        )
+        assert config.cache_config.use_replayssm
+        assert not config.cache_config.use_kda_recoverssm
+        assert config.use_replayssm_trackers == bool(num_spec)
+
+
+@pytest.mark.parametrize("connector", ["NixlPullConnector", "NixlPushConnector"])
+def test_gdn_replayssm_rejects_external_nixl_connector(connector):
+    transfer = KVTransferConfig(
+        kv_connector=connector,
+        kv_connector_module_path="vllm.distributed.kv_transfer.kv_connector.v1.nixl",
+        kv_role="kv_consumer",
+    )
+    with pytest.raises(ValueError, match="KV connectors"):
+        VllmConfig(
+            model_config=ModelConfig(model="Qwen/Qwen3.5-0.8B", max_model_len=2048),
+            cache_config=CacheConfig(use_replayssm=True),
+            kv_transfer_config=transfer,
+            device_config=DeviceConfig("cpu"),
+        )
+
+
 def test_kda_recoverssm_derivation_is_revalidated():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -483,6 +551,7 @@ def test_kda_recoverssm_derivation_is_revalidated():
             replayssm_buffer_len=16,
         ),
         num_speculative_tokens=3,
+        speculative_config=None,
         model_config=SimpleNamespace(
             supports_replayssm=True,
             architecture="KimiLinearForCausalLM",
@@ -503,11 +572,17 @@ def test_kda_recoverssm_derivation_is_revalidated():
     assert config.cache_config.use_kda_recoverssm
 
     config.cache_config.enable_prefix_caching = True
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_consumer"
+    )
     validate_mamba_cached_kernel(config)
     config.cache_config.enable_prefix_caching = False
 
     config.model_config.architecture = "NemotronHForCausalLM"
     config.mamba_config.backend = MambaBackendEnum.FLASHINFER
+    with pytest.raises(ValueError, match="KV connectors"):
+        validate_mamba_cached_kernel(config)
+    config.kv_transfer_config = None
     validate_mamba_cached_kernel(config)
     assert not config.cache_config.use_kda_recoverssm
 

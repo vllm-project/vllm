@@ -86,6 +86,57 @@ def test_qwen4_moe_checkpoint_config_loads(tmp_path) -> None:
     assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
 
 
+@pytest.mark.parametrize(
+    "connector,num_spec",
+    [
+        ("NixlPullConnector", 0),
+        ("NixlConnector", 3),
+        ("NixlPullConnector", 3),
+        ("NixlPushConnector", 3),
+    ],
+)
+def test_qwen4_exp_gdn_replayssm_nixl(tmp_path, connector, num_spec) -> None:
+    from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
+    from vllm.models.qwen4_exp.nvidia.mtp import _make_draft_vllm_config
+
+    text_config = _text_config()
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config=text_config,
+    ).save_pretrained(tmp_path)
+    model = ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+    parallel = ParallelConfig()
+    spec = (
+        SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=num_spec,
+            target_model_config=model,
+            target_parallel_config=parallel,
+        )
+        if num_spec
+        else None
+    )
+    config = VllmConfig(
+        model_config=model,
+        parallel_config=parallel,
+        speculative_config=spec,
+        cache_config=CacheConfig(use_replayssm=True, enable_prefix_caching=True),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=connector, kv_role="kv_consumer"
+        ),
+        device_config=DeviceConfig("cpu"),
+    )
+    assert config.cache_config.use_replayssm
+    assert not config.cache_config.use_kda_recoverssm
+    if spec is not None:
+        draft = _make_draft_vllm_config(
+            config, text_config.num_hidden_layers, text_config.mtp_num_hidden_layers
+        )
+        assert draft.model_config.architecture == "Qwen4ExpMTP"
+        assert draft.use_replayssm_trackers
+        assert draft.kv_transfer_config == config.kv_transfer_config
+
+
 def test_moe_sp_rejects_pipeline_parallel() -> None:
     """Automatic MoE SP must validate HC topology even without --enable-hc-sp."""
     config = SimpleNamespace(
