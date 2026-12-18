@@ -301,7 +301,9 @@ def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
         device=torch.device("cpu"),
     )
     attention_config = SimpleNamespace(
-        sparse_mla_shard_q_min_tokens=9100, hisparse_config=None
+        sparse_mla_shard_q_min_tokens=9100,
+        sparse_mla_shard_q_min_avg_context=None,
+        hisparse_config=None,
     )
     hf_config = SimpleNamespace(index_topk=5299)
     vllm_config = SimpleNamespace(
@@ -338,6 +340,45 @@ def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
 
 
 @pytest.mark.parametrize(
+    "seq_lens,query_lens,expected",
+    [
+        ([2304] * 4, [2304] * 4, False),
+        ([4096] * 4, [4096] * 4, False),
+        ([4097] * 4, [4097] * 4, True),
+        ([65536, 2304], [2304, 2304], True),
+        ([16384] + [2304] * 8, [16384] + [2304] * 8, True),
+    ],
+    ids=["short", "at-limit", "above-limit", "deep-chunk", "mixed"],
+)
+def test_build_shardq_split_requires_long_mean_context(
+    monkeypatch, seq_lens, query_lens, expected
+):
+    """Steps of short prefills skip ShardQ even above the token minimum: the
+    query-weighted mean sequence length must exceed
+    sparse_mla_shard_q_min_avg_context, which counts a short chunk deep into a
+    long prompt by its full context."""
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=0)
+    )
+    metadata = create_common_attn_metadata(
+        BatchSpec(seq_lens=seq_lens, query_lens=query_lens),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    vllm_config = SimpleNamespace(
+        compilation_config=CompilationConfig(),
+        speculative_config=None,
+        attention_config=SimpleNamespace(
+            sparse_mla_shard_q_min_tokens=1,
+            sparse_mla_shard_q_min_avg_context=4096,
+            hisparse_config=None,
+        ),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
+    )
+    assert (build_shardq_split(metadata, vllm_config) is not None) == expected
+
+
+@pytest.mark.parametrize(
     "query_lens, num_decode_tokens",
     [([4, 2, 4096], None), ([4, 4, 4096], 8), ([1, 1, 4096], 2)],
 )
@@ -357,7 +398,9 @@ def test_build_shardq_split_uses_hisparse_builder_boundary(
             max_num_new_slots_for_drafting=0,
         ),
         attention_config=SimpleNamespace(
-            hisparse_config=object(), sparse_mla_shard_q_min_tokens=1024
+            hisparse_config=object(),
+            sparse_mla_shard_q_min_tokens=1024,
+            sparse_mla_shard_q_min_avg_context=None,
         ),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
     )
@@ -388,7 +431,9 @@ def test_build_shardq_split_uses_drafting_extra_slots(monkeypatch):
             max_num_new_slots_for_drafting=1,
         ),
         attention_config=SimpleNamespace(
-            hisparse_config=None, sparse_mla_shard_q_min_tokens=1024
+            hisparse_config=None,
+            sparse_mla_shard_q_min_tokens=1024,
+            sparse_mla_shard_q_min_avg_context=None,
         ),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
     )
@@ -487,6 +532,8 @@ def test_indexer_build_survives_next_build(monkeypatch):
     device = torch.device("cuda")
     config = create_vllm_config(max_model_len=8192)
     config.model_config.hf_text_config.index_topk = 2048
+    config.attention_config.sparse_mla_shard_q_min_tokens = 1024
+    config.attention_config.sparse_mla_shard_q_min_avg_context = None
     config.compilation_config.static_forward_context = {
         "indexer": SimpleNamespace(use_shardq=True)
     }
@@ -606,6 +653,7 @@ def _check_builder_shardq_route(rank, world, port, hisparse=False):
                     layer.get_kv_cache_config(config).spec, [prefix], config, device
                 )
                 assert layer.use_shardq == enabled
+                assert getattr(layer.impl, "use_shardq", None) == enabled
                 metadata = builder.build(0, common)
                 assert (metadata.shardq is not None) == enabled
                 assert metadata.prefill is not None
