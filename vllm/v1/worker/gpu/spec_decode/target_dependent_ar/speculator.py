@@ -27,6 +27,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     hidden states (and, for Gemma4, its KV cache) at each draft step.
     """
 
+    supports_draft_sampling_mask = True
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
