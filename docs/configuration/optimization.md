@@ -151,18 +151,14 @@ llm = LLM(model="meta-llama/Llama-3.3-70B-Instruct", tensor_parallel_size=4)
 
 ### Pipeline Parallelism (PP)
 
-Pipeline parallelism splits a model into stages, each responsible for a contiguous
-set of layers. Set `--pipeline-parallel-size` to the number of stages (default `1`).
-Check the PP column in [Supported Models](../models/supported_models.md) for your model.
+Pipeline parallelism distributes model layers across multiple GPUs. Each GPU processes different parts of the model in sequence.
 
-PP can improve throughput by running different batches on different stages
-at the same time. For a single request, each decode step must pass through all
-stages before the next token is available, so adding stages can increase
-inter-token latency.
+**When to use:**
 
-If a model exceeds the memory of one GPU, you can use PP alone or combine it
-with TP. In this example, each of the two stages uses four GPUs on a single
-eight-GPU node.
+- When you've already maxed out efficient tensor parallelism but need to distribute the model further, or across nodes
+- For very deep and narrow models where layer distribution is more efficient than tensor sharding
+
+Pipeline parallelism can be combined with tensor parallelism for very large models:
 
 ```python
 from vllm import LLM
