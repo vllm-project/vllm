@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDS offloading worker — direct GPU<->NVMe via cuFile sync API."""
 
+import contextlib
+import ctypes
+import ctypes.util
 from concurrent.futures import Future
 from typing import Any
 
@@ -23,11 +26,51 @@ from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
 )
 from vllm.v1.kv_offload.fs.worker import DirectIOFSWorker, FileOp
 
+_CudaHostFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_cudart: ctypes.CDLL | None = None
+
+
+def _get_cudart() -> ctypes.CDLL:
+    global _cudart
+    if _cudart is not None:
+        return _cudart
+
+    lib_path = ctypes.util.find_library("cudart")
+    candidates = [lib_path] if lib_path else []
+    candidates.extend(("libcudart.so", "libcudart.so.13", "libcudart.so.12"))
+    last_error: OSError | None = None
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            _cudart = ctypes.CDLL(candidate)
+            break
+        except OSError as exc:
+            last_error = exc
+    else:
+        raise OSError("Cannot find libcudart.so") from last_error
+
+    _cudart.cudaLaunchHostFunc.argtypes = [
+        ctypes.c_void_p,
+        _CudaHostFn,
+        ctypes.c_void_p,
+    ]
+    _cudart.cudaLaunchHostFunc.restype = ctypes.c_int
+    return _cudart
+
+
+def _launch_host_func(stream: torch.cuda.Stream, host_fn: Any) -> None:
+    err = _get_cudart().cudaLaunchHostFunc(
+        ctypes.c_void_p(stream.cuda_stream), host_fn, None
+    )
+    if err != 0:
+        raise RuntimeError(f"cudaLaunchHostFunc failed: {err}")
+
 
 class _GDSIoCompletion:
-    """Future completion that records a CUDA event when the I/O thread finishes."""
+    """Future completion whose CUDA event is recorded after a host wait."""
 
-    __slots__ = ("_future", "event")
+    __slots__ = ("_future", "_host_fn", "event")
 
     def __init__(
         self,
@@ -38,11 +81,15 @@ class _GDSIoCompletion:
         self._future = future
         self.event = torch.Event()
 
-        def _record(_future: Future) -> None:
-            with torch.accelerator.device_index(device.index):
-                self.event.record(stream)
+        def _wait(_userdata: int) -> None:
+            # Host functions must not call CUDA APIs.
+            with contextlib.suppress(BaseException):
+                future.result()
 
-        future.add_done_callback(_record)
+        self._host_fn = _CudaHostFn(_wait)
+        with torch.accelerator.device_index(device.index):
+            _launch_host_func(stream, self._host_fn)
+            self.event.record(stream)
 
     def done(self) -> bool:
         return self._future.done()
@@ -88,6 +135,7 @@ class GDSOffloadingWorker(DirectIOFSWorker):
         )
         self._device = device
         self._io_done_stream = torch.cuda.Stream(device=device)
+        self._live_completions: list[_GDSIoCompletion] = []
 
     def submit_io(
         self,
@@ -95,12 +143,17 @@ class GDSOffloadingWorker(DirectIOFSWorker):
         is_store: bool,
         ready_event: torch.Event,
     ) -> list[IOCompletion]:
+        self._live_completions = [
+            completion
+            for completion in self._live_completions
+            if not completion.event.query()
+        ]
         completions: list[IOCompletion] = []
         for future in super().submit_io(file_ops, is_store, ready_event):
             assert isinstance(future, Future)
-            completions.append(
-                _GDSIoCompletion(future, self._io_done_stream, self._device)
-            )
+            completion = _GDSIoCompletion(future, self._io_done_stream, self._device)
+            self._live_completions.append(completion)
+            completions.append(completion)
         return completions
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
@@ -123,7 +176,12 @@ class GDSOffloadingWorker(DirectIOFSWorker):
         cuFileDriverOpen()
 
     def close_driver(self) -> None:
-        cuFileDriverClose()
+        stream = getattr(self, "_io_done_stream", None)
+        try:
+            if stream is not None:
+                stream.synchronize()
+        finally:
+            cuFileDriverClose()
 
     def register_handle(self, fd: int) -> CUfileHandle_t:
         return cuFileHandleRegister(fd)
