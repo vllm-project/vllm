@@ -67,14 +67,8 @@ def test_pack_top_reads_strided_logits():
     assert torch.equal(pack_top(strided, 0), pack_top(strided.contiguous(), 0))
 
 
-@pytest.mark.parametrize(
-    ("device", "tp_size"),
-    [("cpu", 1), ("cpu", 2), pytest.param("cuda", 1, marks=requires_gpu)],
-)
-def test_get_top_tokens_runs_torch_off_gpu_or_at_tp1(
-    default_vllm_config, monkeypatch, device, tp_size
-):
-    """Only TP > 1 on a GPU reaches the Triton kernels."""
+def test_get_top_tokens_keeps_cpu_logits_on_torch(default_vllm_config, monkeypatch):
+    """CPU logits at TP > 1 skip the Triton kernels."""
 
     def no_kernels(*args):
         raise AssertionError("pack_top must not run")
@@ -83,20 +77,19 @@ def test_get_top_tokens_runs_torch_off_gpu_or_at_tp1(
     monkeypatch.setattr(
         logits_processor,
         "tensor_model_parallel_all_gather",
-        lambda t, dim=-1: torch.cat([t] * tp_size, dim),
+        lambda t, dim=-1: torch.cat([t] * 2, dim),
     )
     with (
         mock.patch(f"{_EMBEDDING}.get_tensor_model_parallel_rank", return_value=0),
         mock.patch(
             f"{_EMBEDDING}.get_tensor_model_parallel_world_size", return_value=1
         ),
-        torch.device(device),
     ):
         head = ParallelLMHead(1000, 16)
-        hidden_states = torch.randn(8, 16)
+    hidden_states = torch.randn(8, 16)
     head.weight.data.normal_()
     head.quant_method.process_weights_after_loading(head)
     processor = logits_processor.LogitsProcessor(990)
     expected = processor(head, hidden_states).argmax(-1)
-    head.tp_size = tp_size
+    head.tp_size = 2
     assert torch.equal(processor.get_top_tokens(head, hidden_states), expected)

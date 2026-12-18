@@ -55,6 +55,15 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     return impl(scores, k, sorted=True, deterministic=True)
 
 
+@cache
+def _fused_argmax_supported() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942
+
+    return on_gfx942()
+
+
 # --8<-- [start:logits_processor]
 @PluggableLayer.register("logits_processor")
 class LogitsProcessor(PluggableLayer):
@@ -248,7 +257,7 @@ class LogitsProcessor(PluggableLayer):
         self._mask_outside_vocab(logits, lm_head)
         vocab_start = lm_head.shard_indices.org_vocab_start_index
 
-        if tp_size > 1 and HAS_TRITON and logits.is_cuda:
+        if tp_size > 1 and HAS_TRITON and logits.is_cuda and _fused_argmax_supported():
             pairs = pack_top(logits, vocab_start)
             return select_top(tensor_model_parallel_all_gather(pairs, dim=0), tp_size)
 
