@@ -105,9 +105,10 @@ def _make_moe_config(moe_backend: MoEBackend) -> FusedMoEConfig:
 @pytest.fixture
 def no_user_override():
     with patch(
-        "vllm.model_executor.layers.fused_moe.oracle.mxfp4.get_current_vllm_config"
-    ) as mock_get_config:
-        mock_get_config.return_value.model_config.quantization_config = None
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4"
+        ".get_current_vllm_config_or_none",
+        return_value=None,
+    ):
         yield
 
 
