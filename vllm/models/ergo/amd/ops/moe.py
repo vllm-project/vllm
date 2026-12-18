@@ -45,6 +45,7 @@ path. `amd_kernels` imports are lazy.
 
 import functools
 import importlib
+import inspect
 from collections.abc import Callable
 from typing import Any, ClassVar
 
@@ -638,7 +639,7 @@ class AkrExperts:
     @property
     def w2_rows(self) -> bool:
         """w2 in the row layout (`AmdKernelsConfig.ergo_relu2_row_skip`)."""
-        return self.weights.w2_rows
+        return getattr(self.weights, "w2_rows", False)
 
     @classmethod
     def prepare(
@@ -649,7 +650,6 @@ class AkrExperts:
         from amd_kernels.moe import (
             prepare_expert_routing,
             prepare_relu2_norm_expert_weights,
-            relu2_norm_expert_weights,
         )
 
         routed = moe.experts.routed_experts
@@ -660,6 +660,13 @@ class AkrExperts:
             )
             if offset is None:
                 reason = "this rank's experts are not one contiguous block"
+        skip: dict[str, Any] = {}
+        if moe.relu2_row_skip:
+            # w2 is re-laid in place for the route's calls
+            skip = {"tokens": moe.max_step_rows, "w2_rows": True}
+            accepted = inspect.signature(prepare_relu2_norm_expert_weights).parameters
+            if reason is None and not skip.keys() <= accepted.keys():
+                reason = "the installed amd_kernels has no w2_rows"
         if reason is None:
             qc = experts.quant_config
             args = (
@@ -670,14 +677,12 @@ class AkrExperts:
                 moe.top_k,
             )
             if relaid:
+                from amd_kernels.moe import relu2_norm_expert_weights
+
                 weights = relu2_norm_expert_weights(*args, shuffled=True, w2_rows=True)
             else:
-                # with `w2_rows`, w2 is re-laid in place for the route's calls
                 weights = prepare_relu2_norm_expert_weights(
-                    *args,
-                    shuffled=True,
-                    tokens=moe.max_step_rows if moe.relu2_row_skip else 1,
-                    w2_rows=moe.relu2_row_skip,
+                    *args, shuffled=True, **skip
                 )
             if isinstance(weights, str):
                 reason = weights

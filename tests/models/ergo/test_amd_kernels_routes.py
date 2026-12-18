@@ -378,3 +378,33 @@ def test_relu2_row_skip_runs_only_where_the_route_takes_every_call(
         assert got == []
     else:
         assert len(got) == 1 and reason in got[0], got
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_prepare_keeps_to_the_installed_entry_signature(monkeypatch, skip):
+    """An amd_kernels without `w2_rows` prepares the experts route as before with
+    the option off, and declines with it on (no TypeError at either)."""
+    akm = pytest.importorskip("amd_kernels.moe")
+    calls = []
+
+    def entry_without_w2_rows(w13, w1s, w2, w2s, top_k, *, shuffled=False):
+        calls.append(top_k)
+        return "stub: declined after the call"
+
+    monkeypatch.setattr(
+        akm, "prepare_relu2_norm_expert_weights", entry_without_w2_rows, raising=False
+    )
+    monkeypatch.setattr(akm, "prepare_expert_routing", None, raising=False)
+    monkeypatch.setattr(ops_moe, "contiguous_expert_offset", lambda *a: 0)
+    moe = SimpleNamespace(
+        experts=SimpleNamespace(
+            routed_experts=SimpleNamespace(_expert_map=None, w13_weight=0, w2_weight=0)
+        ),
+        n_local_physical_experts=32,
+        top_k=8,
+        relu2_row_skip=skip,
+        max_step_rows=4096,
+    )
+    experts = SimpleNamespace(quant_config=SimpleNamespace(w1_scale=0, w2_scale=0))
+    assert ops_moe.AkrExperts.prepare(moe, experts, None) is None
+    assert calls == ([] if skip else [8])
