@@ -15,7 +15,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data imp
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class ECMooncakeLoadSpec:
     """Describe a remote reservation or resident allocation to load."""
 
@@ -29,7 +29,7 @@ class ECMooncakeLoadSpec:
     local: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class ECMooncakePushSpec:
     """Describe a destination reservation prepared before a tensor is ready."""
 
@@ -49,6 +49,8 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
     loads: list[ECMooncakeLoadSpec] = field(default_factory=list)
     pushes: list[ECMooncakePushSpec] = field(default_factory=list)
     freed: list[str] | None = None
+    # Loaded for requests that finished unscheduled; the worker drops them.
+    dropped: list[str] = field(default_factory=list)
     store_candidates: dict[str, TensorSpec] = field(default_factory=dict)
 
 
@@ -56,6 +58,7 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
 class ECMooncakeWorkerMetadata(ECConnectorWorkerMetadata):
     """Completion state reported from Workers to the Scheduler."""
 
+    # Transfer ids of the loads this step settled.
     loaded: set[str] = field(default_factory=set)
     failed_loads: set[str] = field(default_factory=set)
     # Items the receive pool dropped under pressure. The scheduler assumes an

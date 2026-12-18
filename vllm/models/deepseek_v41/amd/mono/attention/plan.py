@@ -34,6 +34,12 @@ MAX_TOKENS = 48
 # KV record (V4 fp8_ds_mla): 576 B data rows (448 e4m3 | 64 bf16), then 8 B of
 # scales a token (7 UE8M0 + pad) after the block's rows
 DATA = 576
+# A plain fp8 KV row (--kv-cache-dtype fp8_e4m3): all 512 dims e4m3, RoPE
+# dims included, under one per-tensor scale; the block's rows back to back
+PLAIN_ROW = 512
+# log2(448): softmax p is scaled by 2^P_SHIFT before its e4m3 quant, so a
+# chunk's largest p lands on e4m3's largest value
+P_SHIFT = 8.807354922057604
 
 # attention: a split is 16 keys; a token has at most TOPK + WINDOW keys
 BK = 16
@@ -42,6 +48,50 @@ COLS = 32  # PV columns a group (one MX group of the output)
 GROUPS = HEAD_DIM // COLS  # 16
 
 PAIR = 8  # a mailbox (value, tag) pair
+# A tuned build (``layer.MonoBuild.tuned``) publishes the flags every CTA polls
+# (XRDY, QRDY, CRDY, ARDY) into COPIES copies on lines of their own, and CTA b
+# polls copy b % COPIES: 256 CTAs spinning on one region's lines serialize.
+COPIES = 8
+# The heads a combine unit of K2's back merges: 8 (a wave a head); a gfx942
+# fast build (``back.BackBuild.fast``) 1 (256 threads, a RoPE pair a lane: a
+# wave a SIMD), so a SIMD's VALU work is an eighth of a generic unit's
+COMB_HEADS = 8
+COMB_HEADS_FAST = 1
+# A gfx942 fast build's (``back.BackBuild.fast``) wo_a task: one 16-row MFMA
+# tile, its four K-quarter chains on waves 0 .. 3 (the generic task's tile, the
+# same sums), half the MFMA work a SIMD of a generic 32-row task. Its output
+# goes out as bf16 (``yb``) and wo_b quantizes the rows it takes to vLLM's
+# MXFP8 itself, bit for bit the generic X8B.
+WOA_ROWS_FAST = ROWS
+# Tuned, from this many rows at widths ending in a partial token tile: wo_a's
+# ready flags a (task, token tile), wo_b taking a tile once every task
+# published it (TP2: 18 / 24 rows measured a loss; TP4: 24 a gain, 18 a loss).
+ARDY_MIN_S = 30
+ARDY_MIN_S_TP4 = 20
+
+
+def flag_stride(n: int) -> int:
+    """Pairs a copy of an n-flag region: whole 128 B lines."""
+    return -(-n // 16) * 16
+
+
+def flag_copy(c, bid, stride):
+    """The first pair of the flag copy CTA `bid` polls (generic: 0). A
+    context's `copies` (K2's back: a tuned or a fast build) overrides its
+    `tuned`."""
+    return bid % COPIES * stride if c.get("copies", c["tuned"]) else 0
+
+
+def on_copy(copy, i):
+    """Flag `i` of the copy at pair `copy` (`flag_copy`)."""
+    return i if isinstance(copy, int) and copy == 0 else copy + i
+
+
+def ardy_tiles(s: int, tuned: bool = False, tp: int = 2) -> int:
+    """Token tiles wo_a publishes ready flags for (1: one flag a task)."""
+    nt = len(token_tiles(s))
+    min_s = ARDY_MIN_S_TP4 if tp == 4 else ARDY_MIN_S
+    return nt if tuned and nt > 1 and s >= min_s and s % TILE != 0 else 1
 
 
 def cdiv(a, b):
@@ -52,7 +102,7 @@ def round_up(a, b):
     return cdiv(a, b) * b
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Dims:
     tp: int
 
@@ -66,7 +116,7 @@ class Dims:
     @property
     def head_tiles(self) -> int:
         """16-head MFMA tiles a rank: TP8's 8 heads take one, half of it
-        padding (``heads_pad``)."""
+        padding (`heads_pad`)."""
         return cdiv(self.heads, HEAD_TILE)
 
     @property
@@ -137,29 +187,46 @@ def byte_layout(items, start=0, align=256):
     return out
 
 
-def front_scratch(s: int, d: Dims) -> dict:
+def front_scratch(s: int, d: Dims, tuned: bool = False) -> dict:
     """K1's scratch regions -> (byte offset, bytes): published data (plain
-    words behind a flag) and mailbox pairs."""
+    words behind a flag) and mailbox pairs (`tuned`: the polled flags'
+    copies)."""
+    xrdy = WQKV_KPARTS * s  # a flag a (token, K half)
     return byte_layout(
         [
             ("x8", s * HIDDEN),  # e4m3 words (S > 16: quantized once, shared)
             ("x8s", s * HIDDEN // 32 * 4),  # an i32 code a group
-            ("xrdy", WQKV_KPARTS * s * PAIR),  # a flag a (token, K half)
+            ("xrdy", (COPIES * flag_stride(xrdy) if tuned else xrdy) * PAIR),
             ("qkvp", WQKV_KPARTS * s * QKV_ROWS * PAIR),
             ("qx8", s * Q_RANK),  # e4m3 words
             ("qx8s", s * Q_RANK // 32 * 4),  # an i32 code a group
-            ("qrdy", s * PAIR),
+            ("qrdy", (COPIES * flag_stride(s) if tuned else s) * PAIR),
         ]
     )
 
 
-def back_scratch(s: int, d: Dims, start: int = 0) -> dict:
-    """K2's scratch regions, laid out past ``start``: published data (plain)
-    and flag pairs."""
+def index_qx_bytes(s: int) -> int:
+    """The bytes of an index source's QX8B region: QX8's E8M0 group codes,
+    row-major [s, Q_RANK / 32]."""
+    return s * Q_RANK // 32
+
+
+def back_scratch(
+    s: int, d: Dims, start: int = 0, tuned: bool = False, fast: bool = False
+) -> dict:
+    """K2's scratch regions, laid out past `start`: published data (plain)
+    and flag pairs (`tuned`, or `fast`: a gfx942 fast build's
+    (`back.BackBuild.fast`), one ARDY flag a wo_a task and a CRDY flag a
+    combine unit of `COMB_HEADS_FAST` heads: the polled flags' copies)."""
     ck = (
         64 if GFX942 or (d.head_tiles == 2 and s * cdiv(KEYS, 64) <= 256) else 128
     )  # back.chunk_keys
     nchunk = cdiv(KEYS, ck)
+    copies = fast or tuned
+    crdy = s * d.heads // (COMB_HEADS_FAST if fast else COMB_HEADS)
+    ardy = (COPIES * (ardy_tiles(s, True, d.tp) if tuned else 1) if copies else 1) * (
+        d.o_rows // WOA_ROWS_FAST if fast else d.woa_tasks
+    )
     return byte_layout(
         [
             ("part", s * nchunk * d.heads * HEAD_DIM * 2),  # bf16 partials
@@ -167,11 +234,13 @@ def back_scratch(s: int, d: Dims, start: int = 0) -> dict:
             ("srdy", s * nchunk * PAIR),
             ("xo", s * d.q_rows),  # e4m3 words
             ("xos", s * d.q_rows // 32 * 4),  # an i32 code a group
-            ("crdy", s * d.heads // 8 * PAIR),
+            ("crdy", (COPIES * flag_stride(crdy) if copies else crdy) * PAIR),
             ("x8b", s * d.o_rows),
             ("x8bs", s * d.o_rows // 32 * 4),
-            ("ardy", d.woa_tasks * PAIR),
-        ],
+            ("ardy", ardy * PAIR),
+        ]
+        # a fast build's wo_a output, bf16 (``WOA_ROWS_FAST``)
+        + ([("yb", s * d.o_rows * 2)] if fast else []),
         start=start,
     )
 

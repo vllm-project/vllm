@@ -26,10 +26,10 @@
 # SOFTWARE.
 """Device-side primitives of the Muse Spark monokernel.
 
-Adapted from ATOM's ``atom/mono/device`` (ops.py, sync.py; MIT, AMD). Differences
+Adapted from ATOM's `atom/mono/device` (ops.py, sync.py; MIT, AMD). Differences
 from ATOM that matter:
 
-* Mailbox tags are epoch based (``tag = epoch * 64 + slot + 1`` with the epoch a
+* Mailbox tags are epoch based (`tag = epoch * 64 + slot + 1` with the epoch a
   device word bumped once per forward inside the CUDA graph) instead of ATOM's
   zero-at-step-start discipline: nothing is ever zeroed.
 * Every spin is bounded by a wall-clock timeout (s_memrealtime, 100 MHz) that
@@ -58,7 +58,7 @@ CM_NT = 2  # nontemporal: weights streamed once
 
 
 def traced(fn):
-    """FlyDSL AST rewriting for a helper (``if`` / ``while`` on traced values)."""
+    """FlyDSL AST rewriting for a helper (`if` / `while` on traced values)."""
     return ASTRewriter.transform(fn)
 
 
@@ -194,7 +194,7 @@ def wave_incl_scan(v, lane):
 
 
 def bpermute(v, src_lane):
-    """Lane ``src_lane``'s i32 v (ds_bpermute: the LDS crossbar, no LDS memory)."""
+    """Lane `src_lane`'s i32 v (ds_bpermute: the LDS crossbar, no LDS memory)."""
     return fx.Int32(
         rocdl.ds_bpermute(T.i32, fx.Int32(src_lane) * 4, fx.Int32(v).ir_value())
     )
@@ -216,6 +216,42 @@ def bf16_pair(a, b):
     )
 
 
+E4M3_MAX = 448.0
+
+
+def e4m3_dword(a, b, inv):
+    """VLLM's fp8 KV insert of a lane's pair: bf16(a), bf16(b) times `inv`,
+    saturated to +-448, RNE to e4m3. Lane 2i returns the dword of lanes 2i and
+    2i + 1 (4 bytes in lane order); odd lanes return garbage. Both lanes of a
+    pair must be active."""
+    top = fx.Float32(E4M3_MAX)
+
+    def sat(x):
+        return as_ir_value(fx.Float32(fx.max(fx.min(bf16_round(x) * inv, top), -top)))
+
+    pair = fx.Int32(
+        rocdl.cvt_pk_fp8_f32(T.i32, sat(a), sat(b), as_ir_value(fx.Int32(0)), False)
+    )
+    lo = pair & fx.Int32(0xFFFF)
+    return lo | (xshfl(lo, 1) << 16)
+
+
+def e4m3x4_bf16(w):
+    """One dword of 4 e4m3 (low byte first) -> 2 bf16 pair words (exact)."""
+    out = []
+    for hi in (False, True):
+        f = fx.Vector(
+            rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), as_ir_value(fx.Int32(w)), hi)
+        )
+        out.append(bf16_pair(f[0], f[1]))
+    return out
+
+
+def inv_kv_scale(ptr):
+    """`1 / *ptr` (fp32, wave-uniform): the stock insert's `1.0f / *k_scale`."""
+    return fx.Float32(1.0) / uniform(ld_i32(ptr, 0)).bitcast(fx.Float32)
+
+
 def bf_lo(w):
     return (w << 16).bitcast(fx.Float32)
 
@@ -225,7 +261,7 @@ def bf_hi(w):
 
 
 def fp4x8_bf16(word, scale_f32):
-    """One dword of 8 E2M1 (low nibble first) times ``scale_f32`` -> bf16x8
+    """One dword of 8 E2M1 (low nibble first) times `scale_f32` -> bf16x8
     (exact: v_cvt_scalef32_pk_bf16_fp4, the aiter Muse a16w4 decode)."""
     parts = []
     for sel in range_constexpr(4):
@@ -266,8 +302,8 @@ OOB_BOUND = 0x80000000  # num_records of a mailbox resource: every real offset i
 
 
 def ld_vec_if(ok, ptr, i, words, nbytes, cm=0):
-    """``words`` dwords at dword ``i``, or zeros without a memory access when not ``ok``
-    (out-of-range buffer offset; ``nbytes`` must bound the buffer)."""
+    """`words` dwords at dword `i`, or zeros without a memory access when not `ok`
+    (out-of-range buffer offset; `nbytes` must bound the buffer)."""
     return fx.Vector(
         bo.buffer_load(
             rsrc(ptr, nbytes),
@@ -297,12 +333,13 @@ TIMEOUT_TICKS = 2 * 100_000_000  # 2 s at 100 MHz
 
 
 @traced
-def _spin_bounded(load_all, pending, health, region_id, index, tag):
-    """Re-load until ``pending`` clears or TIMEOUT_TICKS pass; on a timeout the
-    CTA's first record goes to ``health`` (word 0 = sticky FAILED, words
-    8 + 8 bid .. = record) and later waits of this launch exit at once."""
+def _spin_bounded(load_all, pending, health, region_id, index, tag, v0=None):
+    """Re-load until `pending` clears or TIMEOUT_TICKS pass; on a timeout the
+    CTA's first record goes to `health` (word 0 = sticky FAILED, words
+    8 + 8 bid .. = record) and later waits of this launch exit at once.
+    `v0`: words already loaded (mb_issue), checked before the first re-load."""
     t0 = memrealtime()
-    v = load_all()
+    v = load_all() if v0 is None else v0
     late = fx.Int32(0)
     failed = ld_i32(health, 0, CM_DEV)
     while pending(v) & (late == 0) & (failed == 0):
@@ -359,38 +396,49 @@ def mb_put2(tag, base, i, w0, w1):
     )
 
 
-def mb_poll(tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV):
+def _mb_load(specs, oks, cm):
+    """One load of every spec's pairs (see mb_poll)."""
+    words = []
+    for si, (b, i, n) in enumerate(specs):
+        idx = fx.Int32(i) * 2
+        if oks is not None:
+            idx = oks[si].select(idx, fx.Int32(OOB_DW))
+        w = fx.Vector(
+            bo.buffer_load(
+                rsrc(b, OOB_BOUND),
+                idx,
+                vec_width=2 * n,
+                dtype=T.i32,
+                cache_modifier=cm,
+            )
+        )
+        words += [w[e] for e in range(2 * n)]
+    return fx.Vector.from_elements(words, fx.Int32)
+
+
+def mb_issue(specs, oks=None, cm=CM_DEV):
+    """Issue mb_poll's first load of `specs` (at most one batch) without
+    waiting; pass the result to mb_poll(pre=...) with the same specs and
+    `oks`, so the round trip overlaps the work issued in between."""
+    assert len(specs) <= 16, len(specs)
+    return _mb_load(specs, oks, cm)
+
+
+def mb_poll(tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV, pre=None):
     """[(base, pair index, npairs in {1, 2})] -> value words, all re-loaded
     together until every tag matches (one round trip after the last lands).
-    ``oks`` (optional, one traced bool a spec): a false spec is not loaded (an
+    `oks` (optional, one traced bool a spec): a false spec is not loaded (an
     out-of-range buffer offset, no memory access), returns zeros, and is not
-    waited for."""
+    waited for. `pre`: the words of an earlier mb_issue of the same specs."""
     if len(specs) == 0:
         return []
     if len(specs) > batch:
+        assert pre is None
         o1 = None if oks is None else oks[:batch]
         o2 = None if oks is None else oks[batch:]
         return mb_poll(tag, health, specs[:batch], region_id, batch, o1, cm) + mb_poll(
             tag, health, specs[batch:], region_id, batch, o2, cm
         )
-
-    def load_all():
-        words = []
-        for si, (b, i, n) in enumerate(specs):
-            idx = fx.Int32(i) * 2
-            if oks is not None:
-                idx = oks[si].select(idx, fx.Int32(OOB_DW))
-            w = fx.Vector(
-                bo.buffer_load(
-                    rsrc(b, OOB_BOUND),
-                    idx,
-                    vec_width=2 * n,
-                    dtype=T.i32,
-                    cache_modifier=cm,
-                )
-            )
-            words += [w[e] for e in range(2 * n)]
-        return fx.Vector.from_elements(words, fx.Int32)
 
     def pending(v):
         bad = None
@@ -404,7 +452,15 @@ def mb_poll(tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV):
             e += 2 * n
         return bad
 
-    v = _spin_bounded(load_all, pending, health, region_id, specs[0][1], tag)
+    v = _spin_bounded(
+        lambda: _mb_load(specs, oks, cm),
+        pending,
+        health,
+        region_id,
+        specs[0][1],
+        tag,
+        pre,
+    )
     outs, e = [], 0
     for _, _, n in specs:
         outs.append([v[e + 2 * q] for q in range(n)])
@@ -414,7 +470,7 @@ def mb_poll(tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV):
 
 def st_if(ok, v, base, i, cm=0):
     """buffer_store of v (i32 or i32 vector) at dword i, dropped (out-of-range offset, no
-    branch) when not ``ok``: keeps the waitcnt pass from draining at a join."""
+    branch) when not `ok`: keeps the waitcnt pass from draining at a join."""
     bo.buffer_store(
         v,
         rsrc(base, OOB_BOUND),
@@ -424,6 +480,6 @@ def st_if(ok, v, base, i, cm=0):
 
 
 def mb_put_if(ok, tag, base, i, v, cm=CM_DEV):
-    """Pair i := (v, tag) when ``ok`` (branch-free, see st_if)."""
+    """Pair i := (v, tag) when `ok` (branch-free, see st_if)."""
     bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
     st_if(ok, fx.Vector.from_elements([bits, tag], fx.Int32), base, fx.Int32(i) * 2, cm)
