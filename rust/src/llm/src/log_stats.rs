@@ -76,6 +76,7 @@ struct CounterSnapshot {
 /// Derived spec-decoding values for one logging interval.
 struct SpecDecodingLogStats {
     mean_acceptance_length: f64,
+    mean_draft_length: f64,
     accepted_throughput: f64,
     draft_throughput: f64,
     accepted_tokens: u64,
@@ -340,12 +341,14 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
                 msg,
                 "SpecDecoding metrics: \
                  Mean acceptance length: {:.2}, \
+                 Mean draft length: {:.2}, \
                  Accepted throughput: {:.2} tokens/s, \
                  Drafted throughput: {:.2} tokens/s, \
                  Accepted: {} tokens, \
                  Drafted: {} tokens, \
                  Verified: {} tokens",
                 spec_stats.mean_acceptance_length,
+                spec_stats.mean_draft_length,
                 spec_stats.accepted_throughput,
                 spec_stats.draft_throughput,
                 spec_stats.accepted_tokens,
@@ -366,7 +369,8 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
             log_stats_line!("{msg}");
         }
 
-        // TODO: Decide on best way to surface CUDAGraph interval samples.
+        // `--cudagraph-metrics` summaries are not logged here; the vllm:cudagraph_*
+        // Prometheus metrics carry the same steps.
 
         if let Some(mfu_stats) = mfu_log_stats {
             log_stats_line!(
@@ -510,6 +514,7 @@ fn spec_decoding_log_stats(
 
     Some(SpecDecodingLogStats {
         mean_acceptance_length: 1.0 + accepted_tokens as f64 / num_drafts as f64,
+        mean_draft_length: draft_tokens as f64 / num_drafts as f64,
         accepted_throughput,
         draft_throughput,
         accepted_tokens,
@@ -629,7 +634,6 @@ mod tests {
         let raw_log_stats = SchedulerLogStatsInterval {
             spec_draft_tokens_per_pos: vec![4, 4, 2],
             spec_accepted_tokens_per_pos: vec![4, 2, 1],
-            ..Default::default()
         };
         let prev = CounterSnapshot {
             spec_decode_num_drafts: 10,
@@ -649,6 +653,7 @@ mod tests {
         let stats = spec_decoding_log_stats(&curr, &prev, 2.0, &raw_log_stats).unwrap();
 
         assert_eq!(stats.mean_acceptance_length, 4.0);
+        assert_eq!(stats.mean_draft_length, 5.0);
         assert_eq!(stats.accepted_throughput, 6.0);
         assert_eq!(stats.draft_throughput, 10.0);
         assert_eq!(stats.accepted_tokens, 12);

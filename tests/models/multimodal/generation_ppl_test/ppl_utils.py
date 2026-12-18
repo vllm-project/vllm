@@ -164,6 +164,7 @@ def vqa_ppl_test(
                     padding=True,
                     return_tensors="pt",
                     **mm_processor_kwargs,
+                    **(model_info.hf_processor_kwargs or {}),
                 )
                 inputs.pop("labels", None)
                 inputs = inputs.to("cuda")
