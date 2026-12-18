@@ -6,10 +6,10 @@ use std::sync::Arc;
 use thiserror_ext::AsReport as _;
 use tracing::{info, warn};
 use vllm_text::backend::hf::{
-    HfTextBackend, ModelFileSources, ModelSource, ResolvedModelFiles, load_model_config,
-    load_tokenizer_config,
+    HfChatTemplate, HfTextBackend, HfTokenizerConfig, ModelFileSources, ModelSource,
+    ResolvedModelFiles, load_model_config, load_tokenizer_config,
 };
-use vllm_text::tokenizer::DynTokenizer;
+use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 use vllm_text::{DynTextBackend, TextBackend as _};
 
 use crate::backend::tokenizerless::TokenizerlessChatBackend;
@@ -22,7 +22,9 @@ use crate::multimodal::{MultimodalConfigFiles, MultimodalModelInfo};
 use crate::output::{DefaultChatOutputProcessor, ResolvedParsers};
 use crate::parser::unified::{HfTemplateError, ResponseTemplate};
 use crate::registry::ModelRegistry;
-use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
+use crate::renderer::hf::{
+    HfChatRenderer, MultimodalRenderInfo, load_chat_template, select_control_tokens,
+};
 use crate::renderer::{DynChatRenderer, RendererContext};
 use crate::request::ChatRequest;
 use crate::{DynChatOutputProcessor, RendererSelection};
@@ -69,7 +71,7 @@ impl HfChatBackend {
             bail_multimodal!("mm_processor_kwargs requires a supported multimodal processor");
         }
         let multimodal_render_info = resolve_multimodal_render_info(multimodal_model_info.as_ref());
-        let response_template = load_response_template(&files)?;
+        let response_template = load_response_template(&files, &*tokenizer)?;
         let output_parsers = ResolvedParsers::with_response_template(
             &model_id,
             tokenizer.clone(),
@@ -92,6 +94,7 @@ impl HfChatBackend {
                 &files,
                 options,
                 multimodal_render_info,
+                tokenizer.clone(),
             )?),
             Some((_, creator)) => creator.as_ref()(RendererContext {
                 model_type,
@@ -121,20 +124,54 @@ impl HfChatBackend {
 /// selecting the `hf` parser fail.
 fn load_response_template(
     files: &ResolvedModelFiles,
+    tokenizer: &dyn Tokenizer,
 ) -> Result<std::result::Result<Arc<ResponseTemplate>, HfTemplateError>> {
-    let Some(template) =
-        load_tokenizer_config(files.tokenizer_config_path.as_deref())?.response_template
-    else {
+    let config = load_tokenizer_config(files.tokenizer_config_path.as_deref())?;
+    let Some(template) = &config.response_template else {
         return Ok(Err(HfTemplateError::Missing));
     };
-    Ok(match ResponseTemplate::from_json(&template) {
+    Ok(match ResponseTemplate::from_json(template) {
         Ok(template) => {
             info!("loaded response_template for the `hf` parser");
-            Ok(Arc::new(template))
+            let control_tokens = control_tokens(files, &config, tokenizer)?;
+            Ok(Arc::new(template.with_control_tokens(control_tokens)))
         }
         Err(error) => {
             warn!(error = %error.as_report(), "the `hf` parser cannot execute the model's response_template");
             Err(error)
+        }
+    })
+}
+
+/// The control tokens of the checkpoint's chat templates.
+fn control_tokens(
+    files: &ResolvedModelFiles,
+    config: &HfTokenizerConfig,
+    tokenizer: &dyn Tokenizer,
+) -> Result<Vec<(String, u32)>> {
+    let templates = chat_templates(files, config)?;
+    select_control_tokens(
+        tokenizer,
+        config.chat_control_tokens.as_deref(),
+        templates.iter().map(String::as_str),
+    )
+}
+
+/// The checkpoint's chat templates: the dedicated template file, or else every
+/// template of `tokenizer_config.json`.
+fn chat_templates(files: &ResolvedModelFiles, config: &HfTokenizerConfig) -> Result<Vec<String>> {
+    if let Some(path) = files.chat_template_path.as_deref()
+        && let Some(template) = load_chat_template(path)
+            .map_err(|error| Error::ChatTemplate(error.to_report_string()))?
+        && !template.trim().is_empty()
+    {
+        return Ok(vec![template]);
+    }
+    Ok(match &config.chat_template {
+        None => Vec::new(),
+        Some(HfChatTemplate::Single(template)) => vec![template.clone()],
+        Some(HfChatTemplate::Named(templates)) => {
+            templates.iter().map(|named| named.template.clone()).collect()
         }
     })
 }

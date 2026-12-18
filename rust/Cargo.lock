@@ -5349,6 +5349,7 @@ dependencies = [
  "minijinja-contrib",
  "ndarray",
  "paste",
+ "regex",
  "reqwest 0.13.4",
  "rmp-serde",
  "serde",
