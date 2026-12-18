@@ -125,10 +125,18 @@ class MultiModalBudget:
         # the largest item the server accepts rather than the processor's
         # declared maximum, which can be a context-length video. Items above it
         # are rejected at admission (InputProcessor).
+        # Profiling size hints in limit_mm_per_prompt shrink the dummy items but
+        # are not enforced on requests, so the measurement would be too small.
         max_accepted_item_embeds = None
         mm_config = model_config.get_multimodal_config()
+        has_size_hints = any(
+            getattr(options, hint, None) is not None
+            for options in mm_config.limit_per_prompt.values()
+            for hint in ("width", "height", "num_frames", "length")
+        )
         if (
             mm_config.media_io_kwargs.get("video", {}).get("max_num_frames")
+            and not has_size_hints
             and active_mm_max_toks_per_item.keys() == tower_mm_max_toks_per_item.keys()
             and max(active_mm_max_toks_per_item.values(), default=0)
             > scheduler_config.max_num_batched_tokens

@@ -198,7 +198,7 @@ vllm serve nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4 \
   --media-io-kwargs '{"video": {"fps": 2, "num_frames": 128, "max_num_frames": 128}}'
 ```
 
-Without `max_num_frames`, the reservation is unchanged. See [Limiting frames per video](../features/multimodal_inputs.md#limiting-frames-per-video).
+Without `max_num_frames`, or when `--limit-mm-per-prompt` sets profiling size hints (such as `width`, `height` or `num_frames`), the reservation is unchanged. See [Limiting frames per video](../features/multimodal_inputs.md#limiting-frames-per-video).
 
 ## Multi-modal processor arguments
 
