@@ -376,6 +376,11 @@ The images can be used to run OpenAI compatible server and are available on Dock
 
 ROCm 10.1 images use zstd-compressed layers; pulling them needs Docker 23 or newer (or containerd 1.5 or newer).
 
+ROCm 10.1 images set `HSA_SCRATCH_SINGLE_LIMIT=2147483648` (2 GiB) to keep
+per-dispatch kernel scratch resident and avoid repeated allocation overhead in
+large prefill and communication kernels. This consumes additional HBM, so leave
+memory headroom when using a high `--gpu-memory-utilization`.
+
 ```bash
 docker run --rm \
     --group-add=video \
