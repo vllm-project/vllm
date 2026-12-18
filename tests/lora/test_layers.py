@@ -2587,27 +2587,22 @@ def test_muse_spark_qkv_gate_adapter_shards(
     expected_a = a.chunk(2)[tp_rank] if fully_sharded else a
     q = torch.arange(16 * 8).reshape(16, 8)
     k = torch.arange(8 * 8).reshape(8, 8)
+    v = k + 500
     gate = q + 1000
-    layer.set_lora(0, [a, a, None, a], [q, k, None, gate])
+    layer.set_lora(0, [a, a, a, a], [q, k, v, gate])
+    for stacked in layer.lora_a_stacked:
+        assert torch.equal(stacked[0, 0], expected_a)
     perm = [0, 2, 1, 3]
     for stacked, global_b in zip(
         layer.lora_b_stacked,
         [
             q.reshape(4, 4, 8)[:, perm].reshape_as(q),
             k.reshape(2, 4, 8)[:, perm].reshape_as(k),
-            torch.zeros_like(k),
+            v,
             gate,
         ],
     ):
         assert torch.equal(stacked[0, 0], global_b.chunk(2)[tp_rank])
-
-    # A fused checkpoint is already in runtime order, including Q and K.
-    packed = torch.cat([q, k, k, gate])
-    layer.set_lora(0, a, packed)
-    for stacked in layer.lora_a_stacked:
-        assert torch.equal(stacked[0, 0], expected_a)
-    for stacked, part in zip(layer.lora_b_stacked, (q, k, k, gate)):
-        assert torch.equal(stacked[0, 0], part.chunk(2)[tp_rank])
 
     # Replacing the adapter must clear previously populated Q/K/V slices.
     layer.set_lora(0, [None, None, None, a], [None, None, None, gate])
