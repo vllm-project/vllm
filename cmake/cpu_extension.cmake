@@ -249,6 +249,8 @@ elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
     # VLLM_RVV_VLEN selects the target VLEN. Auto-detected from /proc/cpuinfo
     # by default; set -DVLLM_RVV_VLEN=0 to force scalar RISC-V build.
     # Override with -DVLLM_RVV_VLEN=128 or -DVLLM_RVV_VLEN=256 for RVV.
+    # If /proc/cpuinfo advertises 'v' but carries no zvl<N>b token (e.g. the
+    # SpacemiT K3 vendor kernel), the VLEN is probed by reading the vlenb CSR.
     if(NOT DEFINED VLLM_RVV_VLEN)
         # Auto-detect: find the largest zvl<N>b in /proc/cpuinfo isa line.
         # Skip when cross-compiling — /proc/cpuinfo describes the build host.
@@ -262,6 +264,43 @@ elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
                     set(_best ${_n})
                 endif()
             endforeach()
+            # Fallback: some kernels advertise the base 'v' extension without
+            # any zvl<N>b token. When 'v' is present, probe the actual VLEN at
+            # configure time by reading the vlenb CSR (0xC22). On failure
+            # (compile or run), fall through to the existing paths unchanged.
+            if(_best EQUAL 0 AND _cpuinfo MATCHES "isa[ \t]*:[ \t]*rv[0-9]+[a-z]*v")
+                set(_vlen_probe_src "${CMAKE_CURRENT_BINARY_DIR}/vllm_rvv_vlen_probe.cpp")
+                file(WRITE "${_vlen_probe_src}"
+                    "#include <cstdio>\n"
+                    "int main(void) {\n"
+                    "  unsigned long vlenb;\n"
+                    "  __asm__ volatile(\"csrr %0, 0xC22\" : \"=r\"(vlenb)); /* 0xC22 = vlenb */\n"
+                    "  printf(\"%lu\", vlenb * 8UL);\n"
+                    "  return 0;\n"
+                    "}\n")
+                try_run(_vlen_run_result _vlen_compile_result
+                    "${CMAKE_CURRENT_BINARY_DIR}" "${_vlen_probe_src}"
+                    RUN_OUTPUT_VARIABLE _vlen_probe_output)
+                if(_vlen_compile_result AND _vlen_run_result EQUAL 0
+                        AND _vlen_probe_output MATCHES "^[0-9]+$")
+                    if(_vlen_probe_output GREATER_EQUAL 256)
+                        set(_best 256)
+                    elseif(_vlen_probe_output GREATER_EQUAL 128)
+                        set(_best 128)
+                    endif()
+                    if(_best EQUAL 0)
+                        message(WARNING
+                            "vlenb CSR probe returned VLEN=${_vlen_probe_output}, "
+                            "below the minimum supported VLEN=128; ignoring")
+                    elseif(_best EQUAL _vlen_probe_output)
+                        message(STATUS "RISC-V VLEN probed via vlenb CSR: ${_best}")
+                    else()
+                        message(STATUS
+                            "RISC-V VLEN probed via vlenb CSR: ${_vlen_probe_output}; "
+                            "using largest supported VLEN=${_best}")
+                    endif()
+                endif()
+            endif()
             # Only VLEN=128 and VLEN=256 are supported by the RVV kernels.
             if(_best GREATER 256)
                 message(WARNING
