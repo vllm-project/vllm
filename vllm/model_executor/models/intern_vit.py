@@ -168,11 +168,13 @@ class InternParallelAttention(nn.Module):
                 self.dummy_dim,
                 eps=config.layer_norm_eps,
                 var_hidden_size=self.embed_dim,
+                enforce_enable=True,
             )
             self.k_norm = RMSNorm(
                 self.dummy_dim,
                 eps=config.layer_norm_eps,
                 var_hidden_size=self.embed_dim,
+                enforce_enable=True,
             )
 
         self.proj = RowParallelLinear(

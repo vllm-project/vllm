@@ -672,7 +672,7 @@ class PixtralForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "vision_encoder"),
             )
             self.pre_mm_projector_norm = (
-                RMSNorm(self.vision_args.hidden_size, eps=1e-5)
+                RMSNorm(self.vision_args.hidden_size, eps=1e-5, enforce_enable=True)
                 if self.vision_args.add_pre_mm_projector_layer_norm
                 else None
             )

@@ -641,7 +641,7 @@ class MistralContrastiveVisionModel(nn.Module):
             bias=False,
         )
         self.ln_pre = (
-            RMSNorm(config.vision_dim, eps=config.vision_norm_eps)
+            RMSNorm(config.vision_dim, eps=config.vision_norm_eps, enforce_enable=True)
             if config.ln_pre
             else None
         )
@@ -656,13 +656,13 @@ class MistralContrastiveVisionModel(nn.Module):
             ]
         )
         self.pre_mm_projector_norm = RMSNorm(
-            config.vision_dim, eps=config.vision_norm_eps
+            config.vision_dim, eps=config.vision_norm_eps, enforce_enable=True
         )
         self.patch_merger = MistralContrastivePatchMerger(
             config.vision_dim, config.spatial_merge_size
         )
         self.contrastive_pre_norm = RMSNorm(
-            config.vision_dim, eps=config.vision_norm_eps
+            config.vision_dim, eps=config.vision_norm_eps, enforce_enable=True
         )
         self.visual_projection = nn.Linear(
             config.vision_dim, config.projection_dim, bias=False
