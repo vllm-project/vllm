@@ -309,16 +309,14 @@ class ErgoModel(nn.Module, EagleModelMixin):
 
 class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts, SupportsQuant):
     hf_to_vllm_mapper = WeightsMapper(
-        # RedHatAI/Ergo-NVFP4 (compressed-tensors MoEExpertPacker output) keeps
-        # the standard Ergo names everywhere except the quantized experts: the
-        # stacked routed experts (`mlp.experts.{up,down}_proj.{weight_packed,
-        # weight_scale, weight_global_scale, input_global_scale}`) and the
-        # shared-expert FP8 block scales (`mlp.shared_experts.*.weight_scale`)
-        # live under `mlp.*`, and its config targets use the transformers
-        # module names (`mlp.*`, `self_attn.qkv_proj`/`o_proj`). The substring
-        # rules below rewrite both the checkpoint weight names and - via
-        # SupportsQuant._maybe_apply_model_mapping - the config's targets onto
-        # this implementation's names.
+        # Compressed-tensors Ergo checkpoints quantize with the transformers
+        # module names: their config targets and ignore lists (rewritten via
+        # SupportsQuant), and in the older RedHatAI/Ergo-NVFP4 layout the
+        # quantized tensors too (`mlp.experts.*.weight_packed`,
+        # `mlp.shared_experts.*`). The updated layout keeps the native Ergo
+        # base names and appends the compressed-tensors parameter suffixes, so
+        # only the shared expert (`shared_up_proj.weight[_scale]` against the
+        # bare BF16 `shared_up_proj`) needs the suffix rules.
         orig_to_new_substr={
             "mlp.": "feed_forward.",
             "shared_experts.": "shared_expert.",
@@ -336,6 +334,10 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts, SupportsQuant
             ".gate_kernel": ".gate.weight",
             ".shared_up_proj": ".shared_expert.up_proj.weight",
             ".shared_down_proj": ".shared_expert.down_proj.weight",
+            ".shared_up_proj.weight": ".shared_expert.up_proj.weight",
+            ".shared_up_proj.weight_scale": ".shared_expert.up_proj.weight_scale",
+            ".shared_down_proj.weight": ".shared_expert.down_proj.weight",
+            ".shared_down_proj.weight_scale": ".shared_expert.down_proj.weight_scale",
             ".expert_output_norm.scale": (
                 ".experts.routed_experts.expert_output_norm_scale"
             ),

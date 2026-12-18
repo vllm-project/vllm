@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Naming support for compressed-tensors Ergo checkpoints (RedHatAI/Ergo-NVFP4).
+"""Naming support for compressed-tensors Ergo checkpoints.
 
-The MoEExpertPacker output keeps the native Ergo names everywhere except the
-quantized tensors: the stacked routed experts and the shared-expert scales
-live under ``mlp.*`` (transformers names), and the quantization config's
-targets and ignore list use them too. CPU-only: exercises the weight mapper
-and the ``SupportsQuant`` wiring without building the model.
+The quantization config's targets and ignore list use the transformers module
+names (`mlp.*`, `self_attn.qkv_proj`/`o_proj`); the mapper's substring
+rules rewrite them - via `SupportsQuant` - onto this implementation's names,
+together with the older `RedHatAI/Ergo-NVFP4` weight layout that keeps them
+for the quantized tensors too. The updated layout keeps the native Ergo base
+names for the quantized tensors and appends the compressed-tensors parameter
+suffixes. CPU-only: exercises the weight mapper and the `SupportsQuant`
+wiring without building the model.
 """
 
 import copy
@@ -108,10 +111,24 @@ def test_compressed_tensors_weight_names_are_mapped():
         mapper.map_name("layers.1.mlp.shared_experts.down_proj.weight_scale")
         == "model.layers.1.feed_forward.shared_expert.down_proj.weight_scale"
     )
-    # Unquantized tensors already use the native Ergo names.
+    # The updated layout keeps the native Ergo base names for the quantized
+    # tensors: the stacked experts map through unchanged, and the FP8 shared
+    # expert maps like its bare BF16 namesake.
+    assert (
+        mapper.map_name("layers.1.feed_forward.up_proj.weight_packed")
+        == "model.layers.1.feed_forward.up_proj.weight_packed"
+    )
     assert (
         mapper.map_name("layers.1.attention.wqkv.weight_scale")
         == "model.layers.1.attention.wqkv.weight_scale"
+    )
+    assert (
+        mapper.map_name("layers.1.feed_forward.shared_up_proj.weight_scale")
+        == "model.layers.1.feed_forward.shared_expert.up_proj.weight_scale"
+    )
+    assert (
+        mapper.map_name("layers.1.feed_forward.shared_down_proj.weight")
+        == "model.layers.1.feed_forward.shared_expert.down_proj.weight"
     )
 
 
