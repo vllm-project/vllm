@@ -792,9 +792,7 @@ class KVCacheManager:
         return self.create_kv_cache_blocks(new_blocks)
 
     def free(self, request: Request) -> None:
-        """Free the blocks allocated for the request. Blocks that no prefix hit
-        can reach lose their hashes first; the request's tail token positions
-        are evicted first across all groups.
+        """Free the request's blocks in tail-first eviction order.
 
         Args:
             request: The request to free the blocks.
@@ -831,7 +829,7 @@ class KVCacheManager:
             request: The request to pop the blocks for.
 
         Returns:
-            The request's blocks in eviction order, the first evicted first.
+            The request's blocks in eviction order.
 
         """
         return self.coordinator.pop_blocks_for_free(request)

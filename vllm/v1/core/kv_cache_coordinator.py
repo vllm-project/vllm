@@ -403,70 +403,23 @@ class KVCacheCoordinator(ABC):
         """
         self.block_pool.free_blocks(self.pop_blocks_for_free(request))
 
-    def drop_unreachable_tail(self, request: Request) -> None:
-        """Uncache the request's blocks that no prefix hit can reach. It runs
-        after `cache_blocks_on_free`, which can extend the reachable hit.
-
-        Args:
-            request: The request.
-
-        """
-        return None
-
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        """Pop the request's bookkeeping from all single-type managers and
-        return its blocks in eviction order, without returning them to the
-        block pool. The caller must eventually pass the returned blocks to
-        `block_pool.free_blocks` in this order.
+        """Detach the request's blocks without releasing their references.
 
-        A prefix hit must be covered by every group, so blocks are ordered by
-        the token position they end at, tail first across all groups. Under
-        pool pressure the request's remaining blocks then still form a prefix
-        that every group can hit, rather than one group losing its head while
-        the other groups' blocks stay cached but unusable.
-
-        Args:
-            request: The request.
-
-        Returns:
-            The request's blocks, the first to be evicted first. Null blocks
-            may remain; `block_pool.free_blocks` skips them.
-
+        Pass the result to `block_pool.free_blocks` in the returned order.
         """
-        managers = self.single_type_managers
-        for manager in managers:
+        tables = []
+        for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
-        self.drop_unreachable_tail(request)
-        tables = [
-            manager.pop_blocks_for_free(request.request_id) for manager in managers
-        ]
-        if len(tables) == 1:
-            return trim_null_head(tables[0])[::-1]
-        starts = [null_head_len(table) for table in tables]
-        # The group with the most blocks is copied in reversed slices; only the
-        # other groups' blocks are positioned one by one and merged into it.
-        base = max(range(len(tables)), key=lambda k: len(tables[k]) - starts[k])
-        base_table, base_block_size = tables[base], managers[base].block_size
-        inserts = [
-            ((i + 1) * managers[k].block_size, k, tables[k][i])
-            for k in range(len(tables))
-            if k != base
-            for i in range(starts[k], len(tables[k]))
-            if not tables[k][i].is_null
-        ]
-        # Later end positions first; at the same position, the lower group.
-        inserts.sort(key=lambda entry: (-entry[0], entry[1]))
+            tables.append(manager.pop_blocks_for_free(request.request_id))
+        return self._order_blocks_for_free(tables)
+
+    def _order_blocks_for_free(
+        self, tables: list[list[KVCacheBlock]]
+    ) -> list[KVCacheBlock]:
         ordered: list[KVCacheBlock] = []
-        hi = len(base_table)
-        for end, k, block in inserts:
-            # Base blocks ending later (or at `end`, from a lower group) go first.
-            lo = end // base_block_size - (base < k and end % base_block_size == 0)
-            lo = max(starts[base], lo)
-            if lo < hi:
-                ordered.extend(reversed(base_table[lo:hi]))
-                hi = lo
-            ordered.append(block)
-        ordered.extend(reversed(base_table[starts[base] : hi]))
+        for table in tables:
+            ordered.extend(reversed(trim_null_head(table)))
         return ordered
 
     def remove_skipped_blocks(
@@ -787,6 +740,41 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             return num_computed_tokens
         return round_down(num_computed_tokens, self.scheduler_block_size)
 
+    def _order_blocks_for_free(
+        self, tables: list[list[KVCacheBlock]]
+    ) -> list[KVCacheBlock]:
+        """Evict later token positions first across all groups.
+
+        A hybrid hit needs every group. Evicting one entire group first can
+        lose the whole prefix while other groups still cache its tail.
+        """
+        # Merge into the longest table in slices so we only sort the others.
+        # Keep original indices: a sliding window can have a long null prefix.
+        starts = [null_head_len(table) for table in tables]
+        base = max(range(len(tables)), key=lambda i: len(tables[i]) - starts[i])
+        base_table = tables[base]
+        base_size = self.group_block_sizes[base]
+        inserts = [
+            ((i + 1) * self.group_block_sizes[group], table[i])
+            for group, table in enumerate(tables)
+            if group != base
+            for i in range(starts[group], len(table))
+            if not table[i].is_null
+        ]
+        inserts.sort(key=lambda entry: entry[0], reverse=True)
+
+        ordered: list[KVCacheBlock] = []
+        hi = len(base_table)
+        for end, block in inserts:
+            # Emit base blocks ending strictly after this block.
+            lo = max(starts[base], end // base_size)
+            if lo < hi:
+                ordered.extend(reversed(base_table[lo:hi]))
+                hi = lo
+            ordered.append(block)
+        ordered.extend(reversed(base_table[starts[base] : hi]))
+        return ordered
+
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
@@ -908,34 +896,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             blocks if blocks is not None else [] for blocks in hit_blocks_by_group
         )
         return cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
-
-    def drop_unreachable_tail(self, request: Request) -> None:
-        """Uncache the request's blocks past the longest hit on its own tokens.
-
-        A hybrid hit ends where every group can resume, e.g. at the last
-        cached Mamba state. Blocks that start past that point can never serve
-        a hit, but freed with their hashes they would outlive older cache that
-        can. Without hashes they are reused first. Blocks that another request
-        still holds are left alone.
-
-        A group that retains a longer hit than the device groups (HiSparse's
-        host tier, which also publishes pages after the request ends) can
-        extend the reachable hit later, so nothing is dropped then.
-
-        Args:
-            request: The request.
-
-        """
-        if any(manager.retains_longer_hit for manager in self.single_type_managers):
-            return
-        _, hit_length, _ = self.find_longest_cache_hit(
-            request.block_hashes, len(request.block_hashes) * self.hash_block_size
-        )
-        for manager in self.single_type_managers:
-            blocks = manager.req_to_blocks.get(request.request_id, [])
-            for block in blocks[cdiv(hit_length, manager.block_size) :]:
-                if block.ref_cnt == 1 and block.block_hash is not None:
-                    self.block_pool._maybe_evict_cached_block(block)
 
     def find_longest_cache_hit_per_group(
         self,
