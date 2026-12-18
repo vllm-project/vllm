@@ -511,6 +511,13 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
 
         seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
         assert seq_lens_cpu is not None
+        if num_prefills > self._context_lens_cpu.shape[0]:
+            self._context_lens_cpu = torch.empty(
+                num_prefills,
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=PIN_MEMORY,
+            )
         context_lens_cpu = self._context_lens_cpu[:num_prefills]
         torch.subtract(
             seq_lens_cpu[num_decodes : num_decodes + num_prefills],
@@ -640,6 +647,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             query_start_loc=common_attn_metadata.query_start_loc,
             slot_mapping=common_attn_metadata.slot_mapping,
+            pcp_partitioned=common_attn_metadata.pcp_partitioned,
             block_table=common_attn_metadata.block_table_tensor,
             req_id_per_token=req_id_per_token,
             seq_lens=common_attn_metadata.seq_lens,

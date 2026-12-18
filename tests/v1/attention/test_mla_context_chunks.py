@@ -8,6 +8,7 @@ chunk never covers a prefill without context (which is why the partial no
 longer needs an empty-span masking pass).
 """
 
+import warnings
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +22,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     reorg_kvcache,
 )
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    SparseMLACommonMetadata,
     SparseMLACommonMetadataBuilder,
 )
 from vllm.platforms import current_platform
@@ -88,6 +90,81 @@ def test_sparse_context_lengths_do_not_force_gpu_sync(monkeypatch):
     assert metadata is not None
     assert metadata.context_lens.device.type == "cuda"
     assert metadata.context_lens.tolist() == [2048, 320]
+
+
+def test_sparse_context_lengths_grow_buffer_without_resize_warning():
+    """Virtual PCP batches can exceed max_num_seqs without a PyTorch out= resize."""
+    builder = SimpleNamespace(
+        _context_lens_cpu=torch.empty(2, dtype=torch.int32),
+        chunked_prefill_workspace=torch.empty((512, 1)),
+        chunked_prefill_workspace_size=512,
+        kv_cache_spec=SimpleNamespace(block_size=BLOCK_SIZE),
+        device=torch.device("cpu"),
+        dcp_world_size=1,
+        dcp_local_block_size=1,
+        dcp_virtual_block_size=1,
+        dcp_manager=None,
+    )
+    common_metadata = SimpleNamespace(
+        seq_lens_cpu_upper_bound=torch.tensor([20, 36, 52, 68], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4, 8, 12, 16], dtype=torch.int32),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        metadata = SparseMLACommonMetadataBuilder._build_chunked_context_fields(
+            builder,
+            common_metadata,
+            num_decodes=0,
+            num_prefills=4,
+            prefill_query_lens_cpu=torch.tensor([4, 4, 4, 4], dtype=torch.int32),
+        )
+    assert not [w for w in caught if "resized" in str(w.message)]
+    assert builder._context_lens_cpu.shape[0] == 4
+    assert metadata is not None
+    assert metadata.context_lens.tolist() == [16, 32, 48, 64]
+
+
+@pytest.mark.parametrize("pcp_partitioned", [False, True])
+def test_sparse_mla_builder_propagates_pcp_partitioned(pcp_partitioned: bool):
+    """SparseMLACommonMetadataBuilder must forward pcp_partitioned to metadata."""
+    builder = object.__new__(SparseMLACommonMetadataBuilder)
+    builder.metadata_cls = SparseMLACommonMetadata
+    builder.reorder_batch_threshold = None
+    builder.use_pcp = True
+    builder.require_uniform_decodes = False
+    builder.use_shardq = False
+    builder.dcp_shardq = None
+    builder._prefill_backend = None
+    builder.vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None)
+    )
+    builder.kv_cache_spec = SimpleNamespace(block_size=BLOCK_SIZE)
+    builder.topk_tokens = 128
+    builder.cp_kv_cache_interleave_size = 1
+    builder.device = torch.device("cpu")
+    builder._build_req_id_per_token = lambda _: torch.zeros(4, dtype=torch.int32)
+    builder._build_prefill_fields = lambda *_: (
+        torch.tensor([0, 4], dtype=torch.int32),
+        4,
+        torch.tensor([4], dtype=torch.int32),
+    )
+
+    common_attn_metadata = SimpleNamespace(
+        num_reqs=1,
+        max_query_len=4,
+        max_seq_len=4,
+        num_actual_tokens=4,
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        slot_mapping=torch.arange(4, dtype=torch.int64),
+        block_table_tensor=torch.zeros((1, 1), dtype=torch.int32),
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        pcp_partitioned=pcp_partitioned,
+    )
+    metadata = builder.build(
+        common_prefix_len=0, common_attn_metadata=common_attn_metadata
+    )
+    assert metadata.pcp_partitioned is pcp_partitioned
 
 
 @pytest.mark.parametrize(
