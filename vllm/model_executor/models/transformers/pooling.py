@@ -24,6 +24,7 @@ from transformers import AutoModelForSequenceClassification
 
 from vllm.config.utils import getattr_iter
 from vllm.model_executor.layers.pooler import DispatchPooler
+from vllm.model_executor.layers.pooler.seqwise.methods import SequencePoolingMethod
 from vllm.model_executor.models.interfaces import SupportsCrossEncoding
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 
@@ -45,6 +46,29 @@ class ClassifierWithReshape(nn.Module):
             args = (args[0].unsqueeze(1), *args[1:])
         output = super().forward(*args, **kwargs)
         return output.squeeze(1) if output.dim() == 3 else output
+
+
+class TransformersSequencePooler(SequencePoolingMethod):
+    """Apply a Hugging Face backbone's pooler before the classifier.
+
+    Transformers poolers such as `BertPooler` expect the token-level
+    `[batch, seq, hidden]` shape and select the first token internally.
+    vLLM's sequence pooling interface, however, receives flattened
+    `[num_tokens, hidden]` hidden states.
+    """
+
+    def __init__(self, pooler: nn.Module):
+        super().__init__()
+        self.pooler = pooler
+
+    def forward(self, hidden_states, pooling_metadata):
+        pooling_cursor = pooling_metadata.get_pooling_cursor()
+        if pooling_cursor.is_partial_prefill():
+            raise RuntimeError("partial prefill is not supported with CLS pooling")
+
+        cls_hidden_states = hidden_states[pooling_cursor.first_token_indices_gpu]
+        pooled_output = self.pooler(cls_hidden_states.unsqueeze(1))
+        return pooled_output[:, 0] if pooled_output.ndim == 3 else pooled_output
 
 
 class EmbeddingMixin(VllmModelForPooling, Base):
@@ -112,7 +136,15 @@ class SequenceClassificationMixin(SupportsCrossEncoding, VllmModelForPooling, Ba
                 {},
             )
 
+        # Backbones with a Hugging Face pooler (e.g. BertPooler's dense +
+        # tanh) compute `pooler_output` that the generic CLS pooling path
+        # bypasses. Reuse that pooler as the sequence pooling method.
+        hf_pooling = None
+        if getattr(self.model, "pooler", None) is not None:
+            hf_pooling = TransformersSequencePooler(self.model.pooler)
+
         self.pooler = DispatchPooler.for_seq_cls(
             pooler_config,
+            pooling=hf_pooling,
             classifier=self.classifier,
         )
