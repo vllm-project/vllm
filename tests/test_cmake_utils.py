@@ -20,24 +20,6 @@ def _get_cmake_bin() -> str:
     return "cmake"
 
 
-def test_exact_family_arch_precedes_generic_family_fallback(tmp_path: Path):
-    repo_root = Path(__file__).parents[1]
-    script = tmp_path / "test_cuda_archs.cmake"
-    script.write_text(
-        f"""
-cmake_minimum_required(VERSION 3.26)
-include("{repo_root / "cmake" / "utils.cmake"}")
-cuda_archs_loose_intersection(
-  actual "10.0f;10.7f" "10.7")
-if(NOT "${{actual}}" STREQUAL "10.7f")
-  message(FATAL_ERROR "Expected 10.7f, got '${{actual}}'")
-endif()
-"""
-    )
-
-    subprocess.run([_get_cmake_bin(), "-P", script], check=True)
-
-
 def _check_loose_intersection(
     tmp_path: Path,
     src_archs: str,
@@ -87,11 +69,6 @@ def test_family_arch_fallback_never_picks_lower_minor(
     _check_loose_intersection(tmp_path, src_archs, tgt_archs, expected)
 
 
-@pytest.mark.parametrize("src_archs", ["10.0f;10.7f", "10.7f;10.0f"])
-def test_family_arch_fallback_runs_after_name_matches(tmp_path: Path, src_archs: str):
-    _check_loose_intersection(tmp_path, src_archs, "10.7a;10.3a", "10.7a;10.3a")
-
-
 @pytest.mark.parametrize(
     ("src_archs", "tgt_archs", "expected"),
     [
@@ -103,6 +80,7 @@ def test_family_arch_fallback_runs_after_name_matches(tmp_path: Path, src_archs:
         pytest.param("9.0", "9.0a;9.0", "9.0a;9.0", id="plain-takes-tgt-suffix"),
         pytest.param("9.0a", "9.0", "9.0a", id="a-exact"),
         pytest.param("10.0a", "10.3", "", id="a-not-higher-minor"),
+        pytest.param("9.0a", "10.0", "", id="sm90a-exact-only"),
         pytest.param("10.0f", "10.0a;10.7a", "10.0a;10.7a", id="f-each-target"),
         pytest.param("10.0f", "10.1", "", id="f-sm101-own-family"),
         pytest.param("10.1f", "10.3", "", id="f-sm101-no-fallback"),
@@ -179,7 +157,10 @@ def test_family_arch_fallback_runs_after_name_matches(tmp_path: Path, src_archs:
             id="rubin-fallback-keeps-ptx",
         ),
         pytest.param("12.0f", "12.0;12.1", "12.0f", id="sm12x-family-reuse"),
-        pytest.param("9.0a", "10.0", "", id="sm90a-exact-only"),
+        pytest.param("10.0f;10.7f", "10.7", "10.7f", id="exact-before-fallback"),
+        pytest.param(
+            "10.0f;10.7f", "10.7a;10.3a", "10.7a;10.3a", id="mixed-exact-fallback"
+        ),
     ],
 )
 def test_cuda_archs_select_compatible_variants(
@@ -218,16 +199,72 @@ def test_cuda_archs_reject_invalid_input(
         _check_loose_intersection(tmp_path, src_archs, tgt_archs, "")
 
 
-@pytest.mark.parametrize("suffix", ["a", "f"])
-def test_suffixed_ptx_generates_sass_and_ptx(tmp_path, suffix):
-    """Preserved PTX requests must reach both gencode flags unchanged."""
+@pytest.mark.parametrize(
+    ("compiler", "targets", "options", "expected"),
+    [
+        pytest.param(
+            "13.5",
+            "9.0;10.0;10.7",
+            "PREFER_ARCHS 13.0: 10.0f",
+            ["sm_90", "sm_100f"],
+            id="prefer-family-with-generic-fallback",
+        ),
+        pytest.param(
+            "13.5",
+            "10.7+PTX",
+            "PREFER_ARCHS 13.0: 10.0f",
+            ["sm_100f", "compute_100f"],
+            id="preferred-image-keeps-ptx",
+        ),
+        pytest.param(
+            "12.9",
+            "10.0",
+            "EXTRA_ARCHS 12.9: 10.3a",
+            ["sm_100", "sm_103a"],
+            id="add-covered-specialization",
+        ),
+        pytest.param(
+            "12.8",
+            "10.0",
+            "EXTRA_ARCHS 12.9: 10.3a",
+            ["sm_100"],
+            id="extra-needs-newer-compiler",
+        ),
+        pytest.param(
+            "13.5",
+            "9.0;10.0a;10.7",
+            "EXTRA_ARCHS 12.9: 10.3a",
+            ["sm_90", "sm_100a", "sm_107"],
+            id="no-covering-image",
+        ),
+        pytest.param(
+            "13.5",
+            "10.0a",
+            "EXTRA_ARCHS 10.0f 10.3a",
+            ["sm_100a", "sm_100f"],
+            id="extras-cannot-trigger-extras",
+        ),
+    ],
+)
+def test_optional_cuda_sources_images(tmp_path, compiler, targets, options, expected):
+    flags = _source_flags(
+        tmp_path,
+        f"""
+set(CMAKE_CUDA_COMPILER_VERSION "{compiler}")
+set(CUDA_ARCHS "{targets}")
+optional_cuda_sources(probe ARCHS ALL {options} SRCS probe.cu)
+""",
+    )
+    assert [part.split(">")[0] for part in flags.split(",code=")[1:]] == expected
+
+
+def _source_flags(tmp_path: Path, commands: str) -> str:
     utils = Path(__file__).parents[1] / "cmake" / "utils.cmake"
     (tmp_path / "CMakeLists.txt").write_text(
         "cmake_minimum_required(VERSION 3.26)\n"
         "project(arch_flags NONE)\n"
         f'include("{utils.as_posix()}")\n'
-        f'cuda_archs_loose_intersection(OUT "11.0+PTX" "11.0{suffix}")\n'
-        'set_gencode_flags_for_srcs(SRCS probe.cu CUDA_ARCHS "${OUT}")\n'
+        f"{commands}\n"
         "get_source_file_property(FLAGS probe.cu COMPILE_OPTIONS)\n"
         'message("FLAGS:${FLAGS}")\n'
     )
@@ -237,8 +274,18 @@ def test_suffixed_ptx_generates_sass_and_ptx(tmp_path, suffix):
         text=True,
         check=True,
     )
-    assert f"arch=compute_110{suffix},code=sm_110{suffix}" in proc.stderr
-    assert f"arch=compute_110{suffix},code=compute_110{suffix}" in proc.stderr
+    return proc.stderr
+
+
+@pytest.mark.parametrize("suffix", ["a", "f"])
+def test_suffixed_ptx_generates_sass_and_ptx(tmp_path, suffix):
+    flags = _source_flags(
+        tmp_path,
+        f'cuda_archs_loose_intersection(OUT "11.0+PTX" "11.0{suffix}")\n'
+        'set_gencode_flags_for_srcs(SRCS probe.cu CUDA_ARCHS "${OUT}")',
+    )
+    assert f"arch=compute_110{suffix},code=sm_110{suffix}" in flags
+    assert f"arch=compute_110{suffix},code=compute_110{suffix}" in flags
 
 
 @pytest.mark.parametrize("suffix", ["a", "f"])
