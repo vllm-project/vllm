@@ -73,9 +73,17 @@ class FSOffloadingWorker(OffloadingWorker):
         self._blocks_per_file = blocks_per_file
         self._transfers: dict[int, _Transfer] = {}
 
+    def _completions(self, job_ids: set[int]) -> Generator[IOCompletion, None, None]:
+        for job_id in job_ids:
+            transfer = self._transfers.get(job_id)
+            if transfer is not None:
+                yield from transfer.completions
+
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """The I/O runs on host threads, so the host waits out the copies."""
-        self._wait(job_ids, raise_on_error=False)
+        for completion in self._completions(job_ids):
+            with contextlib.suppress(Exception):
+                completion.result()
 
     @abstractmethod
     def submit_io(
@@ -166,20 +174,8 @@ class FSOffloadingWorker(OffloadingWorker):
         return results
 
     def wait(self, job_ids: set[int]) -> None:
-        self._wait(job_ids, raise_on_error=True)
-
-    def _wait(self, job_ids: set[int], *, raise_on_error: bool) -> None:
-        for job_id in job_ids:
-            t = self._transfers.get(job_id)
-            if t is not None:
-                for c in t.completions:
-                    try:
-                        c.result()
-                    except Exception:
-                        # Sync loads must fail before compute. For a flush,
-                        # finish waiting and let get_finished() report errors.
-                        if raise_on_error:
-                            raise
+        for completion in self._completions(job_ids):
+            completion.result()
 
     def shutdown(self) -> None:
         try:
