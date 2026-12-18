@@ -56,18 +56,34 @@ impl Admission {
         }
     }
 
-    /// Admit `n` engine requests sharing a prompt of `prompt_len` tokens,
-    /// returning one guard per request.
-    pub(crate) fn admit(&self, n: u32, prompt_len: u64) -> Result<Vec<AdmissionGuard>> {
-        let counters = &self.counters;
-        let n = u64::from(n);
+    pub(crate) fn check(&self, n: usize) -> Result<()> {
+        let n = n as u64;
+        if n == 0 {
+            return Ok(());
+        }
+        if let Some(max) = self.limits.max_num_queued_reqs
+            && self.counters.requests.load(Ordering::Acquire).saturating_add(n) > max
+        {
+            self.rejections.queued_reqs.inc();
+            return Err(Error::QueueFull);
+        }
+        if let Some(max) = self.limits.max_num_queued_tokens
+            && self.counters.prefill_tokens.load(Ordering::Acquire) >= max
+        {
+            self.rejections.queued_tokens.inc();
+            return Err(Error::PrefillBacklogFull);
+        }
+        Ok(())
+    }
 
+    fn reserve(&self, n: u64, total_tokens: u64) -> Result<()> {
+        let counters = &self.counters;
         // Reserve the request slots in one step, so that concurrent admissions
         // never exceed the limit together.
         let max_reqs = self.limits.max_num_queued_reqs;
         (counters.requests)
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |requests| {
-                let requests = requests + n;
+                let requests = requests.checked_add(n)?;
                 max_reqs.is_none_or(|max| requests <= max).then_some(requests)
             })
             .map_err(|_| {
@@ -82,12 +98,34 @@ impl Admission {
             self.rejections.queued_tokens.inc();
             return Err(Error::PrefillBacklogFull);
         }
-        counters.prefill_tokens.fetch_add(n * prompt_len, Ordering::AcqRel);
+        counters.prefill_tokens.fetch_add(total_tokens, Ordering::AcqRel);
+        Ok(())
+    }
 
+    /// Admit `n` engine requests sharing a prompt of `prompt_len` tokens,
+    /// returning one guard per request.
+    pub(crate) fn admit(&self, n: u32, prompt_len: u64) -> Result<Vec<AdmissionGuard>> {
+        let n = u64::from(n);
+        self.reserve(n, n * prompt_len)?;
         Ok((0..n)
             .map(|_| AdmissionGuard {
-                counters: counters.clone(),
+                counters: self.counters.clone(),
                 prefill_tokens: prompt_len,
+            })
+            .collect())
+    }
+
+    pub(crate) fn admit_batch(&self, prompt_lens: &[u64]) -> Result<Vec<AdmissionGuard>> {
+        if prompt_lens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let total_tokens: u64 = prompt_lens.iter().copied().sum();
+        self.reserve(prompt_lens.len() as u64, total_tokens)?;
+        Ok(prompt_lens
+            .iter()
+            .map(|&prefill_tokens| AdmissionGuard {
+                counters: self.counters.clone(),
+                prefill_tokens,
             })
             .collect())
     }
@@ -232,5 +270,59 @@ mod tests {
         });
         assert_eq!(admitted.len(), 8);
         assert_eq!(counts(&admission), (8, 8));
+    }
+
+    #[test]
+    fn batch_admission_and_check_enforce_limits_atomically() {
+        let admission = with_limits(Some(4), Some(10));
+        assert!(admission.check(0).is_ok());
+        assert!(admission.admit_batch(&[]).unwrap().is_empty());
+
+        let mut first = admission.admit_batch(&[3, 5]).unwrap();
+        assert_eq!(counts(&admission), (2, 8));
+        assert!(admission.check(2).is_ok());
+        assert!(matches!(admission.check(3), Err(Error::QueueFull)));
+        assert!(matches!(
+            admission.admit_batch(&[1, 1, 1]),
+            Err(Error::QueueFull)
+        ));
+        assert_eq!(counts(&admission), (2, 8));
+        assert_eq!(rejections(&admission), (2, 0));
+
+        let mut second = admission.admit_batch(&[4, 6]).unwrap();
+        assert_eq!(counts(&admission), (4, 18));
+
+        drop(first.remove(0));
+        assert_eq!(counts(&admission), (3, 15));
+        assert!(matches!(admission.check(1), Err(Error::PrefillBacklogFull)));
+        assert!(matches!(
+            admission.admit_batch(&[1]),
+            Err(Error::PrefillBacklogFull)
+        ));
+        assert_eq!(counts(&admission), (3, 15));
+        assert_eq!(rejections(&admission), (2, 2));
+
+        first[0].observe_output(&EngineCoreOutput::default());
+        second[0].observe_output(&EngineCoreOutput::default());
+        assert_eq!(counts(&admission), (3, 6));
+        let third = admission.admit_batch(&[2]).unwrap();
+        assert_eq!(counts(&admission), (4, 8));
+
+        drop((first, second, third));
+        assert_eq!(counts(&admission), (0, 0));
+    }
+
+    #[test]
+    fn concurrent_batch_admissions_never_split_or_exceed_limit() {
+        let admission = with_limits(Some(6), None);
+        let admitted: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| admission.admit_batch(&[2, 3, 4]).ok()))
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(admitted.len(), 2);
+        assert_eq!(counts(&admission), (6, 18));
+        assert_eq!(rejections(&admission), (14, 0));
     }
 }

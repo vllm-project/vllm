@@ -31,7 +31,7 @@ pub use request::{Prompt, SamplingParams, TextRequest, normalize_top_k, validate
 use trait_set::trait_set;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 pub use vllm_llm::FinishReason;
-use vllm_llm::{BoxGenerateOutputStream, GenerateRequest, Llm};
+use vllm_llm::{GenerateRequest, Llm};
 use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_tokenizer::DynTokenizer;
 
@@ -339,7 +339,8 @@ impl TextLlm {
             return Err(Error::GreedyParallelSampling { n: n.get() });
         }
 
-        let raw_streams = self.submit(generate_request, n).await?;
+        self.check_structured_outputs(&generate_request)?;
+        let raw_streams = self.llm.generate_n(generate_request, n).await?;
         let tokenizer = self.processor.tokenizer();
         Ok(raw_streams
             .into_iter()
@@ -355,20 +356,43 @@ impl TextLlm {
             .collect())
     }
 
-    /// Submit one lowered request to the engine as `n` parallel samples.
-    async fn submit(
+    /// Submit prepared requests under one admission check, streaming decoded text in order.
+    pub async fn generate_prepared_batch(
         &self,
-        generate_request: GenerateRequest,
-        n: NonZeroU32,
-    ) -> Result<Vec<BoxGenerateOutputStream>> {
+        requests: Vec<PreparedTextRequest>,
+    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        for request in &requests {
+            self.check_structured_outputs(&request.generate_request)?;
+        }
+        let (text_requests, generate_requests): (Vec<_>, Vec<_>) = requests
+            .into_iter()
+            .map(|request| (request.text_request, request.generate_request))
+            .unzip();
+        let raw_streams = self.llm.generate_batch(generate_requests).await?;
+        let tokenizer = self.processor.tokenizer();
+        Ok(text_requests
+            .into_iter()
+            .zip(raw_streams)
+            .map(|(text_request, raw_stream)| {
+                output::decoded_text_event_stream(
+                    text_request.request_id,
+                    tokenizer.clone(),
+                    raw_stream,
+                    text_request.decode_options,
+                    text_request.intermediate,
+                )
+            })
+            .collect())
+    }
+
+    fn check_structured_outputs(&self, generate_request: &GenerateRequest) -> Result<()> {
         // The engine compiles grammars with its own tokenizer, which it skips
         // along with this frontend under `--skip-tokenizer-init`. A render-only
         // frontend forwards the constraint to an engine it does not configure.
         if !self.has_tokenizer() && generate_request.sampling_params.structured_outputs.is_some() {
             return Err(Error::TokenizerUnavailable);
         }
-
-        Ok(self.llm.generate_n(generate_request, n).await?)
+        Ok(())
     }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.

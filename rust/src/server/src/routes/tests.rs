@@ -2317,6 +2317,8 @@ where
     test_admin_state_on_engine(
         b"engine-openai-admin".to_vec(),
         ready,
+        "test-model",
+        Default::default(),
         backend,
         mm_cache,
         configure,
@@ -2326,10 +2328,12 @@ where
 }
 
 /// [`test_admin_state_with_backend_and_engine_script`] with the engine's
-/// identity, such as a data parallel rank.
+/// identity, model name, and admission limits.
 async fn test_admin_state_on_engine<F>(
     engine_id: impl Into<EngineId>,
     ready: EngineCoreReadyResponse,
+    model_name: &str,
+    admission_limits: crate::AdmissionLimits,
     backend: Arc<FakeChatBackend>,
     mm_cache: Option<Arc<vllm_chat::multimodal::MmProcessorCache>>,
     configure: impl FnOnce(AppState) -> AppState,
@@ -2351,7 +2355,7 @@ where
 
     let client = EngineCoreClient::connect(
         EngineCoreClientConfig::new_single(handshake_address)
-            .with_model_name("test-model")
+            .with_model_name(model_name)
             .with_local_input_output_addresses(
                 Some(ipc.input_endpoint()),
                 Some(ipc.output_endpoint()),
@@ -2361,6 +2365,7 @@ where
     .expect("connect client");
 
     let llm = test_llm(client)
+        .with_admission_limits(admission_limits)
         .with_mm_handouts(mm_cache.clone().map(|cache| cache as Arc<dyn MmHandouts>));
     let chat = ChatLlm::from_shared_backend(llm, backend).with_mm_processor_cache(mm_cache);
     (
@@ -3274,38 +3279,40 @@ async fn chat_and_completions_reject_response_format_with_structured_outputs() {
         /v1/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}"#]].assert_eq(&results.join("\n"));
 }
 
+fn admission_rejections(model_name: &str) -> (u64, u64) {
+    let rendered = METRICS.render().unwrap();
+    let count = |reason| {
+        let prefix = format!(
+            "vllm:admission_rejections_total{{model_name=\"{model_name}\",reason=\"{reason}\"}} "
+        );
+        rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix)?.parse().ok())
+            .unwrap_or_else(|| panic!("missing metric series {prefix}"))
+    };
+    (count("max_num_queued_reqs"), count("max_num_queued_tokens"))
+}
+
 /// A request over a queue limit gets a retryable 503 before it reaches the
 /// engine, on both the text and the chat path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn requests_over_a_queue_limit_return_503() {
-    let ipc = IpcNamespace::new().expect("create ipc namespace");
-    let handshake_address = ipc.handshake_endpoint();
-    let engine_task = MockEngineTask::new(spawn_mock_engine_task(
-        handshake_address.clone(),
+    let (state, engine_task) = test_admin_state_on_engine(
         b"engine-queue-limit".to_vec(),
+        default_ready_response(),
+        "test-model",
+        crate::AdmissionLimits {
+            max_num_queued_reqs: Some(0),
+            max_num_queued_tokens: None,
+        },
+        Arc::new(FakeChatBackend::new()),
+        None,
+        |state| state,
         |_dealer, _push| boxed_test_future(async {}),
-    ));
-    let client = EngineCoreClient::connect(
-        EngineCoreClientConfig::new_single(handshake_address)
-            .with_model_name("test-model")
-            .with_local_input_output_addresses(
-                Some(ipc.input_endpoint()),
-                Some(ipc.output_endpoint()),
-            ),
     )
-    .await
-    .expect("connect client");
-    let llm = test_llm(client).with_admission_limits(crate::AdmissionLimits {
-        max_num_queued_reqs: Some(0),
-        max_num_queued_tokens: None,
-    });
-    let chat = ChatLlm::from_shared_backend(llm, Arc::new(FakeChatBackend::new()))
-        .with_served_model_name("test-model");
-    let mut app = build_router(Arc::new(AppState::new(
-        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-        chat,
-    )));
+    .await;
+    let mut app = build_router(state);
 
     let mut results = Vec::new();
     for (uri, body) in [
