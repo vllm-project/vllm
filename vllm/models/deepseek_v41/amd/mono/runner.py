@@ -29,21 +29,26 @@ from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
 from .common.arch import GFX942
 from .common.numa import numa_k
-from .common.plan import BLOCKS
+from .common.plan import BLOCKS, PAIR_BYTES
 from .layer import (
+    DUAL,
     DUAL_EXTRA,
+    DUAL_TPS,
     EPOCH_WORDS,
     K2_POINTS,
     MAX_TOKENS,
     ZONE_ALIGN,
     MonoBuild,
+    _dual_offs,
     _layout,
     build_mono_ffn,
     build_mono_k1,
     build_mono_k2,
     build_mono_k2k1,
+    layout_end,
     peer_alloc_bytes,
     scratch_bytes,
+    scratch_layout,
 )
 from .stages.dims import Dims as MoeDims
 from .stages.moe_shape import EXPERTS, TOPK
@@ -429,6 +434,70 @@ class DSV41MonoLayer:
             self._qx_views[key] = views
         return views
 
+    def route_view(
+        self, tokens: int, experts: int, topk: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The picks the MoE of the last `ffn` call made, read back out of
+        scratch: `[tokens, topk]` int32 expert ids and `[tokens, topk]` f32
+        weights, the weights already scaled by `SCALE / sum`.
+
+        Which experts ran is a discrete choice, so no bound on the output can
+        speak to it: one flipped expert of a top-6-of-384 moves a token far
+        past any roundoff, and a test that only compared outputs would call
+        that a numerical failure somewhere else. The decision has to be read.
+
+        `stage_route` publishes it to the `route` region as mailbox pairs,
+        `topk` ids then `topk` weights a token (`stages/moe.load_route` is the
+        device-side reader). All `ROUTE_COPIES` copies carry the same values,
+        one per CTA group to keep them off each other's lines, so copy 0 is
+        the whole answer. Returned as copies rather than views: on the dual
+        path the words are interleaved across the zone, so there is no
+        contiguous view to hand back, and a snapshot means both paths behave
+        the same way when the next launch overwrites the region."""
+        # The FFN launch always reads the *target's* layout, with the default
+        # routing and FP4 groups, even for a draft layer whose own build says
+        # otherwise (`layer.run_ffn`). Mirrored here rather than derived from
+        # the build, or the offsets would disagree for a draft layer.
+        layout = scratch_layout(tokens, self.tp)
+        off, region_bytes = layout["route"]
+        # The addressing uses the layer's real topk (`stage_route`), while the
+        # region above was sized with the default one, so a draft layer reads
+        # a prefix of a region sized for the target.
+        pairs = tokens * 2 * topk
+        assert pairs * PAIR_BYTES <= region_bytes, (tokens, topk, region_bytes)
+        scratch = self.scratch(tokens, ug_groups=2)
+        words = scratch.view(torch.int32)
+
+        # `run_ffn` calls `_enable_dual` under this test, and `_enable_dual`
+        # then returns without doing anything when the regions do not fit one
+        # page's copies. Both halves are live at TP4 on CDNA4: the dual regions
+        # together grow about 128 KiB a token, so they fit the 1 MiB budget
+        # through an 8-token step and not past it.
+        build = self.ffn_build(tokens, experts, topk)
+        if DUAL and build.tuned_seam and self.tp in DUAL_TPS:
+            offs = _dual_offs(layout)
+        else:
+            offs = None
+        if offs is None:
+            # Plain: pair i is words [2i, 2i + 1], value then tag.
+            value = words[off // 4 : off // 4 + 2 * pairs : 2]
+        else:
+            # Dual: logical byte x of the zone lives at
+            # `(x >> 13) * 16 KiB + copy * 8 KiB + x % 8 KiB` (`sync._didx`),
+            # so the region's words are broken across the 8 KiB runs and have
+            # to be gathered. Copy 0 either way: a put writes both copies the
+            # same, and which one is near is a property of the reading CTA,
+            # not of the data.
+            base = scratch.data_ptr()
+            zone = (base + layout_end(layout) + 64 + ZONE_ALIGN - 1) & -ZONE_ALIGN
+            x = offs["route"] + PAIR_BYTES * torch.arange(
+                pairs, dtype=torch.int64, device=scratch.device
+            )
+            index = ((x >> 13) << 12) + ((x & 8191) >> 2)
+            value = words[(zone - base) // 4 + index]
+        value = value.reshape(tokens, 2 * topk)
+        return value[:, :topk].clone(), value[:, topk:].clone().view(torch.float32)
+
     def first_pre_mix(self, tokens: int) -> torch.Tensor:
         return self._first_pre[:tokens]
 
@@ -476,21 +545,24 @@ class DSV41MonoLayer:
             self._kernels[key] = (build_mono_k1(b), build_mono_k2(k2), b)
         return self._kernels[key]
 
+    def ffn_build(self, tokens: int, experts: int, topk: int) -> MonoBuild:
+        """The FFN launch's build key. Shared with `route_view`, which has to
+        agree with the kernel about where the route region landed."""
+        return MonoBuild(
+            tokens,
+            self.tp,
+            0,
+            timeline=self.timeline,
+            experts=experts,
+            topk=topk,
+            generic=self.generic,
+            ffn=True,
+        )
+
     def ffn_kernel(self, tokens: int, experts: int, topk: int):
         key = (tokens, "ffn", experts, topk)
         if key not in self._kernels:
-            self._kernels[key] = build_mono_ffn(
-                MonoBuild(
-                    tokens,
-                    self.tp,
-                    0,
-                    timeline=self.timeline,
-                    experts=experts,
-                    topk=topk,
-                    generic=self.generic,
-                    ffn=True,
-                )
-            )
+            self._kernels[key] = build_mono_ffn(self.ffn_build(tokens, experts, topk))
         return self._kernels[key]
 
     @staticmethod
