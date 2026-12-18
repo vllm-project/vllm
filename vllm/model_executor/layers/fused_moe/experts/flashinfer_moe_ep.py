@@ -230,6 +230,9 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
             else "weight_scale"
         )
         names = ("w13_weight", f"w13_{scale}", "w2_weight", f"w2_{scale}")
+        shared: FlashInferMoeEpWeights | None = getattr(
+            layer, "shared_expert_weights", None
+        )
         adapter = FlashInferMoeEp(
             self.moe_config,
             FlashInferMoeEpWeights(
@@ -244,10 +247,16 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
                 apply_router_weight_on_input=layer.apply_router_weight_on_input,
             ),
             weight_format=weight_format,
+            shared_weights=shared,
         )
         adapter.warmup()
         for name, tensor in zip(names, adapter.kernel_weights()):
             getattr(layer, name).data = tensor
+        if shared is not None:
+            # Keep only the kernel's copy of the shared expert.
+            params = (shared.w13, shared.w13_scale, shared.w2, shared.w2_scale)
+            for param, tensor in zip(params, adapter.kernel_weights(shared=True)):
+                cast(torch.Tensor, param).data = tensor
         self._adapter = adapter
 
     def apply(
