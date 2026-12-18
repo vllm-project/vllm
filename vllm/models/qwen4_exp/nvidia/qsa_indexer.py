@@ -116,21 +116,36 @@ def _tp_prefill_sharding_supported(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _supports_tp_prefill_layout(
+    dtype: torch.dtype,
+    shape: tuple[int, ...],
+    token_topk: int,
+    compress_ratio: int,
+) -> bool:
+    return (
+        dtype == torch.bfloat16
+        and shape == (4, 128)
+        and token_topk == 2048
+        and compress_ratio == 4
+    )
+
+
 def _use_tp_prefill_sharding(
     enabled: bool,
     q: torch.Tensor,
     max_seq_len: int,
     token_topk: int,
     compress_ratio: int,
+    *,
+    early: bool = False,
 ) -> bool:
     return (
         enabled
-        and q.dtype == torch.bfloat16
-        and q.shape[1:] == (4, 128)
-        and token_topk == 2048
-        and compress_ratio == 4
+        and _supports_tp_prefill_layout(
+            q.dtype, q.shape[1:], token_topk, compress_ratio
+        )
         and q.shape[0] >= 4096
-        and max_seq_len >= 65536
+        and (max_seq_len >= 65536 or early)
     )
 
 
@@ -151,6 +166,7 @@ class QSAIndexer(nn.Module):
         rotary_emb: nn.Module,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        grouped_prefill: bool = False,
     ) -> None:
         super().__init__()
         if vllm_config.cache_config is None:
@@ -231,6 +247,17 @@ class QSAIndexer(nn.Module):
                 "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
             )
         self.indexer_dtype = indexer_dtype
+        self.early_prefill = (
+            self.tp_prefill_sharding
+            and current_platform.is_device_capability(89)
+            and grouped_prefill
+            and _supports_tp_prefill_layout(
+                indexer_dtype,
+                (self.index_n_heads, self.index_head_dim),
+                self.token_topk,
+                self.compress_ratio,
+            )
+        )
         self.raw_key_cache = QSARawKeyCache(
             head_size=self.index_head_dim,
             dtype=torch.bfloat16,
@@ -253,6 +280,10 @@ class QSAIndexer(nn.Module):
     def block_topk(self) -> int:
         """Compressed blocks selected per row (the top-k buffer width)."""
         return self.token_topk // self.compress_ratio
+
+    def should_shard_early(self, rows: int) -> bool:
+        # Share the selected index order before other ranks consume these rows.
+        return self.early_prefill and not self.skip_topk and rows >= 12288
 
     def _metadata(
         self,
@@ -487,6 +518,7 @@ class QSAIndexer(nn.Module):
                 compressed_metadata.max_seq_len,
                 self.token_topk,
                 self.compress_ratio,
+                early=self.should_shard_early(prefill_q.shape[0]),
             ):
                 tp_group = get_tp_group()
             qsa_select_paged_prefill(

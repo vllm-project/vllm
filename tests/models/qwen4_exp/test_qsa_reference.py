@@ -3167,6 +3167,17 @@ def test_qsa_tp_prefill_keeps_unmeasured_workloads_replicated(
 
 
 @pytest.mark.parametrize(
+    "dtype,expected", [(torch.bfloat16, True), (torch.float8_e4m3fn, False)]
+)
+def test_qsa_tp_prefill_early_chunk_keeps_indexer_dtype_guard(dtype, expected):
+    # The first chunk of a 64K prompt has not reached the sequence threshold.
+    q = torch.empty((16128, 4, 128), dtype=dtype, device="meta")
+    args = (True, q, 16128, 2048, 4)
+    assert not qsa_indexer._use_tp_prefill_sharding(*args)
+    assert qsa_indexer._use_tp_prefill_sharding(*args, early=True) is expected
+
+
+@pytest.mark.parametrize(
     "tp,dcp,pcp,graph,disabled_env,opt_in",
     [
         (4, 1, 1, "PIECEWISE", None, False),

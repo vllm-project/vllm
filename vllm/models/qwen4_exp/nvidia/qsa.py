@@ -312,6 +312,7 @@ class Qwen4ExpQSAImpl(
         self,
         metadata: Qwen4ExpQSANvidiaMetadata | Qwen4ExpQSAHiSparseMetadata,
         output: torch.Tensor,
+        indexer: QSAIndexer | None = None,
     ) -> bool:
         sharding = self.prefill_sharding
         if sharding is None or self.index_group is not None:
@@ -320,7 +321,10 @@ class Qwen4ExpQSAImpl(
         return (
             metadata.flashinfer_prefill is None
             and prefill_tokens >= 4096
-            and metadata.max_seq_len >= 65536
+            and (
+                metadata.max_seq_len >= 65536
+                or (indexer is not None and indexer.should_shard_early(prefill_tokens))
+            )
             and output.is_contiguous()
         )
 
@@ -478,7 +482,9 @@ class Qwen4ExpQSAImpl(
                 kv_cache,
                 block_table,
                 True,
-                shard_prefill=self.can_shard_prefill(metadata, rows.output),
+                shard_prefill=self.can_shard_prefill(
+                    metadata, rows.output, layer.indexer
+                ),
                 prefill_exchange=prefill_exchange,
             )
             return
@@ -764,6 +770,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             rotary_emb=self.rotary_emb,
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
+            grouped_prefill=prefill_sharding is not None,
         )
         self.block_topk = self.indexer.token_topk // self.indexer.compress_ratio
         # An FP8 cache takes FP8 Q with unit scale; BF16 and NVFP4 keep BF16 Q.
@@ -974,7 +981,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         prefill_exchange = None
         on_main_q_ready = None
         if self.use_fused_qsa_prepare and self.impl.can_shard_prefill(
-            main_metadata, output[:num_tokens]
+            main_metadata, output[:num_tokens], self.indexer
         ):
             sharding = self.impl.prefill_sharding
             assert sharding is not None
