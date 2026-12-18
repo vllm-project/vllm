@@ -1688,6 +1688,7 @@ def test_restricted_shell_launcher_blocks_hostile_pythonpath(tmp_path, mode):
             "yes",
         ),
         (b'{"message":"Forbidden SECRET456"}', "no"),
+        (b"x" * 4097, "unknown"),
     ],
 )
 def test_export_logs_oidc_403_scope_flag_without_leaking_body(

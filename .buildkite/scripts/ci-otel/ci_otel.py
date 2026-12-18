@@ -514,17 +514,21 @@ def _export_error_summary(stage: str, error: Exception) -> str:
     """Summarize an export failure by stage and HTTP status without bodies."""
     if isinstance(error, urllib.error.HTTPError):
         if stage == "oidc" and error.code == 403:
-            body = ""
+            missing = "unknown"
             try:
-                body = error.read(4096).decode("utf-8", errors="ignore")
+                raw = error.read(4097)
+                body = raw[:4096].decode("utf-8", errors="ignore")
+                if "request_oidc_tokens" in body:
+                    missing = "yes"
+                elif len(raw) <= 4096:
+                    missing = "no"
             except Exception:
-                # Best-effort body inspection; fall back to missing=no below.
-                body = ""
+                # Best-effort body inspection; report unknown if unreadable.
+                missing = "unknown"
             finally:
                 with contextlib.suppress(Exception):
                     # Closing an error response is best-effort cleanup.
                     error.close()
-            missing = "yes" if "request_oidc_tokens" in body else "no"
             return f"oidc HTTP 403 (missing_request_oidc_tokens={missing})"
         return f"{stage} HTTP {error.code}"
     return f"{stage}: {error}"
