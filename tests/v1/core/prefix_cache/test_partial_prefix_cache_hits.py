@@ -36,6 +36,7 @@ from vllm.v1.kv_cache_interface import (
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
+from vllm.v1.request import RequestStatus
 
 
 @pytest.fixture(autouse=True)
@@ -85,14 +86,6 @@ def test_capable_connector_uses_divergent_partial_hit_lookup():
 def drain_boundary_state_offloads(manager):
     """Drain exact boundary-state block ids offered to a connector."""
     return manager.take_boundary_state_offloads()
-
-
-def _free_block_ids(manager):
-    """Block ids the pool would hand out to the next allocation."""
-    return {
-        block.block_id
-        for block in manager.block_pool.free_block_queue.get_all_free_blocks()
-    }
 
 
 def make_full_mamba_manager(
@@ -1297,6 +1290,7 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
     )
     request = SimpleNamespace(
         request_id="0",
+        status=RequestStatus.FINISHED_STOPPED,
         num_computed_tokens=12,
         num_in_flight_tokens=0,
         num_prompt_tokens=12,
