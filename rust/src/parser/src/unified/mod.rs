@@ -253,6 +253,8 @@ mod tests {
 /// [`UnifiedParser`] has only the per-stream methods, so parsers assembled
 /// from other parts need not be constructible from a context.
 pub struct UnifiedParserContext<'a> {
+    /// Keep output generated after the model's end-of-turn markers.
+    pub ignore_eos: bool,
     /// The request's tools.
     pub tools: &'a [Tool],
     /// The model's tokenizer.

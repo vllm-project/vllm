@@ -163,6 +163,7 @@ impl ResolvedParsers {
                         &[],
                         tokenizer.clone(),
                         response_template,
+                        false,
                     )
                 })
             } else {
@@ -263,6 +264,7 @@ impl ResolvedParsers {
                 request.callable_tools(),
                 self.tokenizer.clone(),
                 &self.response_template,
+                request.sampling_params.ignore_eos,
             ),
             Parsers::Split { tool, reasoning } => {
                 let tool_parser = self.create_tool_parser(tool, &request.tool_context)?;
