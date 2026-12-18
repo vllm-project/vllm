@@ -714,7 +714,7 @@ class MonoDecodeLayer:
         f = layer.ffn
         e, sh = f.experts.routed_experts, f.shared_experts
         assert sh is not None, "DeepSeek-V4.1 layers have a shared expert"
-        w13, w13_s, w2, w2_s = e.mono942
+        w13, w13_s, w2, w2_s, *bases = e.mono942  # bases: of a folded w13
         sgu, sgu_s = sh.gate_up_proj.mono942
         sw2, sw2_s = sh.down_proj.mono942
         weights = MonoLayerWeights(
@@ -737,6 +737,7 @@ class MonoDecodeLayer:
             sgu_s=sgu_s,
             sw2=sw2,
             sw2_s=sw2_s,
+            w13_bases=bases[0] if bases else None,
         )
         weights.check_942(get_tensor_model_parallel_world_size(), f.n_routed_experts)
         return weights

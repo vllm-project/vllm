@@ -1049,7 +1049,6 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
     )
     from vllm.models.deepseek_v41.amd.mono.weights942 import (
         folded,
-        is_folded,
         linear_copy,
         moe_copies,
     )
@@ -1131,7 +1130,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
     wo_b = attn_copy(HIDDEN, G * O_RANK, gs)
     q_norm, kv_norm = (1 + f32(Q_RANK, s=0.1)).to(bf), (1 + f32(HEAD_DIM, s=0.1)).to(bf)
     sink = f32(H, gen=gs)
-    w13, w13_s, w2, w2_s = e.mono942
+    w13, w13_s, w2, w2_s, *bases = e.mono942  # bases: of a folded w13
     (sgu, sgu_s), (sw2, sw2_s) = sh.gate_up_proj.mono942, sh.down_proj.mono942
     runner = DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device)
 
@@ -1211,13 +1210,13 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
             hc_ffn_base=seams["ffn"]["base"], ffn_norm=seams["ffn"]["norm"],
             gate_w=moe.gate.weight, bias=moe.gate.e_score_correction_bias,
             w13=w13, w13_s=w13_s, w2=w2, w2_s=w2_s, sgu=sgu, sgu_s=sgu_s,
-            sw2=sw2, sw2_s=sw2_s,
+            sw2=sw2, sw2_s=sw2_s, w13_bases=bases[0] if bases else None,
         )  # fmt: skip
         mw.check_942(tp, moe.n_routed_experts)
         # the layer as the FFN launch's: vLLM's attention, the plain w13
         fw = replace(mw, attn=None)
         if ffn_w13 is not None:
-            fw = replace(fw, w13=ffn_w13[0], w13_s=ffn_w13[1])
+            fw = replace(fw, w13=ffn_w13[0], w13_s=ffn_w13[1], w13_bases=None)
         fw.check_942(tp, moe.n_routed_experts)
         # a DSpark draft layer, which takes only the FFN launch on gfx942
         dw = replace(fw, **draft_moe)
@@ -1299,7 +1298,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         # what tells the fast build's pass from main's kernels'
         b = MonoBuild(6, tp, 2)
         report = dict(
-            build=[b.ctas, b.fast, is_folded(w13, w13_s)],
+            build=[b.ctas, b.fast, bool(bases)],
             experts=experts,
             steps=found,
             zero={step: names for step, names in zero.items() if names},

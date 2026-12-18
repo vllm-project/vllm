@@ -157,10 +157,10 @@ class _Case:
         g = torch.Generator(device=dev).manual_seed(seed)
         self.tp, self.rows, self.inter = tp, rows, 2304 // tp
         self.w13, self.w13_s, self.w2, self.w2_s = _plain_weights(self.inter, dev, g)
-        copies = moe_copies(
+        self.copies = moe_copies(
             self.w13.clone(), self.w13_s, self.w2.clone(), self.w2_s, self.inter, fold
         )
-        self.block = LargeStepMoE(_Experts(copies), tp, dev)
+        self.block = LargeStepMoE(_Experts(self.copies), tp, dev)
         self.x = (torch.randn(rows, HID, generator=g, device=dev) * 0.5).to(
             torch.bfloat16
         )
@@ -240,20 +240,19 @@ def test_block_on_the_folded_copy_is_bit_exact(rows: int):
 @needs_gfx942
 def test_block_tells_the_w13_copies_apart():
     """The block takes its stage 1 kernel from the w13 copy it is given
-    (`weights942.is_folded`): a plain copy's code rows are K / 32 bytes, a
-    folded copy's `FOLD_TAIL` more, and codes of another width are refused."""
+    (`weights942.moe_copies`): the fold ug for a copy with fold bases, the
+    plain ug for one without. The fold ug reads the bases past the codes, so
+    bases that are not there are refused."""
     from vllm.models.deepseek_v41.amd.largestep.moe import LargeStepMoE
     from vllm.models.deepseek_v41.amd.largestep.moe_ug import build_moe_ug
-    from vllm.models.deepseek_v41.amd.mono.weights942 import FOLD_TAIL
 
-    plain, folded = (_Case(8, 48, seed=7000, fold=f).block for f in (0, 1))
-    assert plain.w13_s.shape[-1] == HID // 32
-    assert folded.w13_s.shape[-1] == HID // 32 + FOLD_TAIL
-    assert plain.ug is build_moe_ug(8) and folded.ug is build_moe_ug(8, fold=True)
-    assert plain.ug is not folded.ug
-    odd = torch.cat([plain.w13_s, plain.w13_s[..., :1]], dim=-1)
-    with pytest.raises(ValueError, match="w13 codes"):
-        LargeStepMoE(_Experts((plain.w13, odd, plain.w2, plain.w2_s)), 8, "cuda:0")
+    plain, folded = (_Case(8, 48, seed=7000, fold=f) for f in (0, 1))
+    assert plain.block.ug is build_moe_ug(8)
+    assert folded.block.ug is build_moe_ug(8, fold=True)
+    assert plain.block.ug is not folded.block.ug
+    *copies, bases = folded.copies
+    with pytest.raises(ValueError, match="fold bases"):
+        LargeStepMoE(_Experts((*copies, bases.clone())), 8, folded.dev)
 
 
 @needs_gfx942

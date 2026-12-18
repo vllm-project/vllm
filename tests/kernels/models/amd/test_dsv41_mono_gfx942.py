@@ -597,7 +597,7 @@ def test_moe_up_gate_on_the_folded_copy(s):
     grid = experts * (n_rows // 32) // (WAVES // slices)
     w3, code3 = wq.view(experts, n_rows, k // 2), code.view(experts, n_rows, k // 32)
     plain_copy = (fp4_tile_major(wq), codes_tile_rounds(code, M.UG_ROUND_942))
-    fold = fold_copy(w3, code3)
+    fold = fold_copy(w3, code3)[:2]  # the ug reads the bases past the codes
     # expert 0 folds in every row half; expert 1 has row halves that do not
     bases = fold_bases(w3, code3)[1]
     assert bool((bases[0] != FOLD_NONE).all()) and bool((bases[1] == FOLD_NONE).any())

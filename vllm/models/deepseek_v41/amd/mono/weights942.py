@@ -41,7 +41,6 @@ FOLD_RANGE = 11  # the largest code - base a conversion folds in
 FOLD_BASE_MAX = 248
 FOLD_NONE = 255  # the base of a row half the fold cannot take
 FOLD_HALVES = 2  # a w13 row's K halves, each with its own fold base
-FOLD_TAIL = FOLD_HALVES  # a folded w13 row's bytes past its codes: its bases
 
 
 def folded(inter: int) -> bool:
@@ -50,24 +49,6 @@ def folded(inter: int) -> bool:
     reads it that way (`layer.MonoBuild.fast`; the large-step ug reads either
     encoding). A layer of the FFN launch keeps the plain copy."""
     return inter == MOE_INTER // 8 and one_cta_a_cu(8)
-
-
-def fold_tail(inter: int) -> int:
-    """A whole layer's w13 row's bytes of `moe_copies`' codes past its K / 32
-    codes."""
-    return FOLD_TAIL if folded(inter) else 0
-
-
-def is_folded(w13: torch.Tensor, w13_s: torch.Tensor) -> bool:
-    """Whether `moe_copies`' w13 is the folded copy, by its codes' shape: a
-    folded copy's rows carry FOLD_TAIL bytes past their K / 32 codes, a
-    plain copy's none. Refuses codes of any other width."""
-    tail = w13_s.shape[-1] - w13.shape[-1] // 16
-    if tail not in (0, FOLD_TAIL):
-        raise ValueError(
-            f"w13 codes {tuple(w13_s.shape)} for weights {tuple(w13.shape)}"
-        )
-    return tail == FOLD_TAIL
 
 
 def ocp_from_dequant(w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -144,8 +125,8 @@ def moe_copies(w13, w13_s, w2, w2_s, inter: int, fold: bool = False):
     codes alike, no -0 nibbles. The weight bytes are in `fp4_tile_major`
     order. The w13 codes are in `codes_tile_rounds` order, and the w2 codes
     stay row-major because a lane group reads 4 whole rows of them. `fold`:
-    w13 as the folded copy (`fold_copy`), w13_s [E, 2 inter, K / 32 +
-    FOLD_TAIL] bytes. Refuses padding rows that are not zero."""
+    w13 as the folded copy (`fold_copy`), with its fold bases as a fifth
+    tensor. Refuses padding rows that are not zero."""
     e, two_np, kh = w13.shape
     np_ = two_np // 2
     assert inter <= np_ and inter % 32 == 0, (w13.shape, inter)
@@ -169,7 +150,8 @@ def moe_copies(w13, w13_s, w2, w2_s, inter: int, fold: bool = False):
     fp4_drop_negative_zero_(out[0])
     fp4_drop_negative_zero_(out[2])
     if fold:
-        out[0], out[1] = fold_copy(out[0], out[1])
+        out[0], out[1], bases = fold_copy(out[0], out[1])
+        out.append(bases)
     else:
         out[0] = fp4_tile_major(out[0])
         out[1] = codes_tile_rounds(out[1])
@@ -180,15 +162,39 @@ def moe_copies(w13, w13_s, w2, w2_s, inter: int, fold: bool = False):
 def fold_copy(w: torch.Tensor, codes: torch.Tensor):
     """Packed e2m1 rows `w` [E, rows, K / 2] and their E8M0 codes [E, rows,
     K / 32] -> the folded copy the gfx942 fast build's ug reads: the dwords
-    fold-encoded (`fp4_fold_encode`) in `fp4_tile_major` order, and bytes
-    [E, rows, K / 32 + FOLD_TAIL]: every row's codes (`fold_bases`', in
-    `codes_tile_rounds` order), then every tile's fold bases (its 16 rows'
-    bases of K half 0, then of half 1)."""
+    fold-encoded (`fp4_fold_encode`) in `fp4_tile_major` order, the codes
+    [E, rows, K / 32] (`fold_bases`', in `codes_tile_rounds` order) and the
+    fold bases [E, rows / 16, FOLD_HALVES, 16]: a tile's 16 rows' bases of
+    K half 0, then of half 1. The codes and the bases are views of one
+    buffer, the bases right past the codes: the ug is given the codes'
+    address and reads the bases at their size past it
+    (`moe.ug_fold_bases_942`)."""
     e, rows, kc = codes.shape
     codes, bases = fold_bases(w, codes)
-    tiles = bases.reshape(-1, 16, FOLD_HALVES).transpose(1, 2).reshape(-1)
-    ws = torch.cat([codes_tile_rounds(codes).reshape(-1), tiles])
-    return fp4_tile_major(fp4_fold_encode(w)), ws.view(e, rows, kc + FOLD_TAIL)
+    tiles = bases.view(e, rows // 16, 16, FOLD_HALVES).transpose(2, 3)
+    ws = torch.cat([codes_tile_rounds(codes).reshape(-1), tiles.reshape(-1)])
+    n = codes.numel()
+    return (
+        fp4_tile_major(fp4_fold_encode(w)),
+        ws[:n].view(e, rows, kc),
+        ws[n:].view(e, rows // 16, FOLD_HALVES, 16),
+    )
+
+
+def check_fold_bases(codes: torch.Tensor, bases: torch.Tensor) -> None:
+    """Raises unless `bases` are a folded copy's fold bases as `fold_copy`
+    returns them with its `codes`. The ug reads them at the codes' end, by
+    the codes' address and without a bound: anything else there would give
+    wrong results, not an error."""
+    e, rows, _ = codes.shape
+    want = (e, rows // 16, FOLD_HALVES, 16)
+    end = codes.data_ptr() + codes.numel()
+    ok = tuple(bases.shape) == want and bases.dtype == torch.uint8
+    if not (ok and bases.is_contiguous() and bases.data_ptr() == end):
+        raise ValueError(
+            f"w13's fold bases {tuple(bases.shape)} {bases.dtype}: want {want} "
+            "uint8 right past its codes"
+        )
 
 
 def fold_bases(w: torch.Tensor, codes: torch.Tensor):

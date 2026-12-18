@@ -47,7 +47,7 @@ from .layer import (
 )
 from .stages.dims import Dims as MoeDims
 from .stages.moe_shape import EXPERTS, TOPK
-from .weights942 import fold_tail
+from .weights942 import check_fold_bases, folded
 
 __all__ = ["BLOCKS", "MAX_TOKENS", "AttnWeights", "DSV41MonoLayer", "MonoLayerWeights"]
 
@@ -185,6 +185,8 @@ class MonoLayerWeights:
     sgu_s: torch.Tensor  # [2 inter / 32, 160] E8M0
     sw2: torch.Tensor  # shared down [5120, inter] e4m3
     sw2_s: torch.Tensor
+    # gfx942: the fold bases of a folded w13 (`weights942.fold_copy`)
+    w13_bases: torch.Tensor | None = None
 
     def check(self, tp: int, experts: int = EXPERTS) -> None:
         """The MoE's tensors: `experts` routed experts (384; the DSpark draft's
@@ -214,20 +216,19 @@ class MonoLayerWeights:
         """The MoE's tensors on gfx942, at TP4 or TP8, which are the copies that
         `weights942` makes. The routed experts have their real intermediate
         width without the loader's padding, as FP4 bytes in `fp4_tile_major`
-        order and E8M0 codes a row each (a whole layer's folded w13's followed
-        by its fold bases, `weights942.fold_tail` bytes a row). The shared
-        expert is FNUZ bytes from `linear_copy`, with K padded to a multiple
-        of 128. `experts` is 384 for the target layers and 128 for the DSpark
-        draft layers."""
+        order and E8M0 codes a row each. A whole layer's folded w13
+        (`weights942.folded`) has its fold bases right past its codes, where
+        K2 reads them; no other layer has any. The shared expert is FNUZ
+        bytes from `linear_copy`, with K padded to a multiple of 128.
+        `experts` is 384 for the target layers and 128 for the DSpark draft
+        layers."""
         d, u8 = MoeDims(tp), torch.uint8
         inter, kp = d.inter_real, -(-d.sh_inter // 128) * 128
-        # K2 reads the fold encoding; an FFN launch's layer keeps the plain copy
-        tail = fold_tail(inter) if self.attn is not None else 0
         want = {
             "gate_w": ((experts, HIDDEN), torch.bfloat16),
             "bias": ((experts,), torch.float32),
             "w13": ((experts, 2 * inter, HIDDEN // 2), u8),
-            "w13_s": ((experts, 2 * inter, HIDDEN // 32 + tail), u8),
+            "w13_s": ((experts, 2 * inter, HIDDEN // 32), u8),
             "w2": ((experts, HIDDEN, inter // 2), u8),
             "w2_s": ((experts, HIDDEN, inter // 32), u8),
             "sgu": ((2 * d.sh_inter, HIDDEN), u8),
@@ -235,7 +236,14 @@ class MonoLayerWeights:
             "sw2": ((HIDDEN, kp), u8),
             "sw2_s": ((HIDDEN // 32, kp // 32), u8),
         }
+        # K2 reads the fold encoding; an FFN launch's layer keeps the plain copy
+        if self.attn is not None and folded(inter):
+            assert self.w13_bases is not None, "MoE w13: K2 reads the folded copy"
+        else:
+            assert self.w13_bases is None, "MoE w13: a folded copy, want the plain one"
         _check_tensors(self, "MoE", want)
+        if self.w13_bases is not None:
+            check_fold_bases(self.w13_s, self.w13_bases)
 
 
 class DSV41MonoLayer:
