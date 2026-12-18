@@ -24,9 +24,11 @@ use vllm_chat::{ChatContent, ChatContentPart};
 
 use crate::error::{ApiError, bail_invalid_request};
 
+mod activation_scores;
 mod instrument;
 pub(crate) mod json;
 mod npy;
+pub(crate) use activation_scores::activation_scores_json;
 pub(crate) use instrument::InstrumentStreamExt;
 pub(crate) use json::Json;
 pub(crate) use npy::npy_base64;

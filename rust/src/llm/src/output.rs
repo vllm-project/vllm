@@ -86,6 +86,9 @@ pub struct CollectedGenerateOutput {
     /// Listing of the request's auxiliary outputs in the object store, from
     /// the terminal output.
     pub aux_objects: Option<Vec<AuxObject>>,
+    /// Activation monitor scores `[num_tokens, num_outputs]` aligned with
+    /// `token_ids`, when requested.
+    pub activation_scores: Option<WireNdArray>,
 }
 
 /// Prompt-scoped metadata emitted only once on the first [`GenerateOutput`] for
@@ -217,6 +220,9 @@ pub struct GenerateOutput {
     /// Listing of the request's auxiliary outputs in the object store, when
     /// the engine writes them there. Set on the terminal output only.
     pub aux_objects: Option<Vec<AuxObject>>,
+    /// Activation monitor score rows aligned with `token_ids`, when requested.
+    /// Text decoding drops the rows of tokens cut off by a stop string.
+    pub activation_scores: AuxOutputRows,
     /// Snapshot of engine lifecycle timestamps after this output.
     ///
     /// Every output carries a snapshot because text decoding may finish the
@@ -279,6 +285,7 @@ impl GenerateOutput {
         self.weight_versions.append(next.weight_versions);
         self.routed_experts.append(next.routed_experts);
         self.aux_objects = next.aux_objects;
+        self.activation_scores.append(next.activation_scores);
         self.timestamps = next.timestamps;
     }
 }
@@ -312,6 +319,7 @@ impl GenerateOutput {
             weight_versions,
             routed_experts: AuxOutputRows::default(),
             aux_objects: None,
+            activation_scores: AuxOutputRows::default(),
             timestamps: RequestTimestamps::default(),
         }
     }
@@ -326,6 +334,9 @@ impl GenerateOutput {
 pub struct GenerateOutputStream {
     pending_prompt_info: Option<Box<GeneratePromptInfo>>,
     remote_prefill_cached_tokens: Option<usize>,
+    /// Whether the request asked for activation scores, so every output that
+    /// carries tokens must carry their score rows.
+    activation_scores_requested: bool,
     raw_stream: EngineCoreOutputStream,
     request_metrics: RequestMetricsTracker,
     /// Removes this request's external→internal tracking edge on drop. Held for
@@ -339,12 +350,14 @@ impl GenerateOutputStream {
     pub(crate) fn new(
         prompt_token_ids: Arc<[u32]>,
         remote_prefill_cached_tokens: Option<usize>,
+        activation_scores_requested: bool,
         raw_stream: EngineCoreOutputStream,
         request_metrics: RequestMetricsTracker,
         request_guard: RequestGuard,
     ) -> Self {
         Self {
             remote_prefill_cached_tokens,
+            activation_scores_requested,
             pending_prompt_info: Some(Box::new(GeneratePromptInfo {
                 prompt_token_ids,
                 prompt_logprobs: None,
@@ -411,6 +424,23 @@ impl GenerateOutputStream {
                 row_count: mask.rows.len(),
             });
         }
+        // An output without tokens may carry no rows, as when the engine
+        // terminates a request whose scores were malformed.
+        let activation_score_rows = match raw.new_activation_scores.as_deref() {
+            Some(scores) => Some(scores.shape.first().copied().unwrap_or(0)),
+            None => {
+                (self.activation_scores_requested && !raw.new_token_ids.is_empty()).then_some(0)
+            }
+        };
+        if let Some(row_count) = activation_score_rows
+            && row_count != raw.new_token_ids.len()
+        {
+            return Err(crate::Error::ActivationScoreTokenCountMismatch {
+                request_id: raw.request_id,
+                token_count: raw.new_token_ids.len(),
+                row_count,
+            });
+        }
         let prompt_cache_usage = PromptCacheUsage {
             cached_token_count: self
                 .remote_prefill_cached_tokens
@@ -447,6 +477,7 @@ impl GenerateOutputStream {
             weight_versions,
             routed_experts: AuxOutputRows::from_engine(raw.routed_experts),
             aux_objects: raw.aux_objects,
+            activation_scores: AuxOutputRows::from_engine(raw.new_activation_scores),
             timestamps: self.request_metrics.timestamps(),
         };
 
@@ -511,11 +542,13 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
             let mut collected: Option<CollectedGenerateOutput> = None;
             let mut weight_versions = WeightVersions::default();
             let mut routed_experts = AuxOutputRows::default();
+            let mut activation_scores = AuxOutputRows::default();
 
             while let Some(output) = stream.next().await.transpose()? {
                 prompt_cache_usage.merge(output.prompt_cache_usage);
                 weight_versions.append(output.weight_versions);
                 routed_experts.append(output.routed_experts);
+                activation_scores.append(output.activation_scores);
                 let sampling_mask = output.sampling_mask;
                 if let Some(info) = output.prompt_info {
                     if prompt_token_ids.is_none() {
@@ -562,6 +595,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                         weight_versions: None,
                         routed_experts: None,
                         aux_objects: None,
+                        activation_scores: None,
                     });
                 }
 
@@ -579,6 +613,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                     collected.weight_versions = weight_versions.spans();
                     collected.routed_experts = routed_experts.concat()?;
                     collected.aux_objects = output.aux_objects;
+                    collected.activation_scores = activation_scores.concat()?;
                     if let Some(mask) = collected.sampling_mask.as_ref()
                         && mask.rows.len() != collected.token_ids.len()
                     {

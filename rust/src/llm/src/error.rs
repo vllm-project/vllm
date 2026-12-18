@@ -20,6 +20,14 @@ pub enum Error {
         token_count: usize,
         row_count: usize,
     },
+    #[error(
+        "activation scores for request `{request_id}` have {row_count} rows for {token_count} generated tokens"
+    )]
+    ActivationScoreTokenCountMismatch {
+        request_id: String,
+        token_count: usize,
+        row_count: usize,
+    },
     #[error("invalid auxiliary output rows")]
     AuxOutputRows(#[from] vllm_engine_core_client::protocol::tensor::ArrayRowsError),
     /// The request asks for prompt logprobs, which the engine does not compute,
@@ -40,6 +48,13 @@ pub enum Error {
     /// The request's multimodal inputs are malformed.
     #[error("invalid multimodal input: {message}")]
     InvalidMultimodalInput { message: String },
+    /// The request asks for activation scores, but the engine runs no
+    /// activation monitor.
+    #[error(
+        "return_activation_scores requires the server to be started with \
+         --activation-monitor-config"
+    )]
+    ActivationMonitorMissing,
     /// The request uses a field this implementation does not carry out.
     #[error("`{field}` is not supported")]
     Unsupported { field: &'static str },

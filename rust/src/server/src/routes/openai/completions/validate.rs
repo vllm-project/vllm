@@ -29,6 +29,14 @@ pub(super) fn validate_request(request: &CompletionRequest) -> Result<(), ApiErr
         );
     }
 
+    if request.return_activation_scores && request.echo && request.max_tokens == Some(0) {
+        bail_invalid_request!(
+            param = "return_activation_scores",
+            "`return_activation_scores` is not supported when `echo=True` and \
+             `max_tokens=0` because no output tokens are generated."
+        );
+    }
+
     if request.stream && request.prompt_logprobs.is_some_and(|n| n > 0 || n == -1) {
         bail_invalid_request!(
             param = "prompt_logprobs",
@@ -279,6 +287,20 @@ mod tests {
         .expect("parse request");
 
         assert!(validate_request(&request).is_ok());
+    }
+
+    #[test]
+    fn validate_request_rejects_prompt_only_activation_scores() {
+        for (max_tokens, accepted) in [(json!(0), false), (json!(1), true)] {
+            let request: CompletionRequest = serde_json::from_value(json!({
+                "prompt": "hello",
+                "echo": true,
+                "max_tokens": max_tokens,
+                "return_activation_scores": true,
+            }))
+            .expect("parse request");
+            assert_eq!(validate_request(&request).is_ok(), accepted, "{max_tokens}");
+        }
     }
 
     #[test]

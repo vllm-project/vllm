@@ -345,6 +345,12 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
         }
     }
 
+    // Likewise, one activation score row per token.
+    fn score_rows(token_ids: &[u32]) -> WireNdArray {
+        let rows = token_ids.iter().flat_map(|&id| [id as f32, -(id as f32)]).collect();
+        WireNdArray::from_f32(vec![token_ids.len(), 2], rows).unwrap()
+    }
+
     let (shutdown_tx, engine_task) = spawn_mock_engine_task(
         handshake_address.clone(),
         engine_id.clone(),
@@ -380,6 +386,7 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
                         vec![token_ids.len(), 1, 2],
                         rows,
                     )));
+                    output.new_activation_scores = Some(Box::new(score_rows(token_ids)));
                     send_outputs(
                         push,
                         RequestBatchOutputs {
@@ -485,6 +492,18 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
             Some(routed_rows(&[1])),
             Some(routed_rows(&[2, 3, 4, 5])),
             Some(routed_rows(&[6, 7])),
+        ]
+    );
+    let activation_scores: Vec<_> = outputs
+        .iter()
+        .map(|output| output.activation_scores.clone().concat().unwrap())
+        .collect();
+    assert_eq!(
+        activation_scores,
+        [
+            Some(score_rows(&[1])),
+            Some(score_rows(&[2, 3, 4, 5])),
+            Some(score_rows(&[6, 7])),
         ]
     );
     let last_token_timestamps: Vec<_> =
@@ -616,6 +635,7 @@ async fn collect_output_rejects_partial_sampling_mask() {
         weight_versions: WeightVersions::new(None, 2),
         routed_experts: Default::default(),
         aux_objects: None,
+        activation_scores: Default::default(),
         timestamps: Default::default(),
     };
 
