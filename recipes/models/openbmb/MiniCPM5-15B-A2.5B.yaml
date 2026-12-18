@@ -17,9 +17,8 @@ meta:
 model:
   model_id: openbmb/MiniCPM5-15B-A2.5B
   min_vllm_version: "0.36.0"
+  docker_image: vllm/vllm-openai:nightly
   nightly_required: true
-  install:
-    docker: false
   architecture: moe
   parameter_count: "15B"
   active_parameters: "2.5B"

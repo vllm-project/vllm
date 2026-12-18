@@ -413,7 +413,10 @@ def common_broadcastable_dtype(dtypes: Collection[torch.dtype]):
     """
     return max(
         dtypes,
-        key=lambda dtype: sum(is_lossless_cast(dt, dtype) for dt in dtypes),
+        key=lambda dtype: (
+            sum(is_lossless_cast(dt, dtype) for dt in dtypes),
+            dtype == torch.bfloat16,
+        ),
     )
 
 
@@ -563,6 +566,52 @@ def set_random_seed(seed: int | None, data_parallel_index: int = 0) -> None:
 def nvfp4_kv_cache_full_dim(head_size: int) -> int:
     """Packed last dim for NVFP4 KV cache: fp4 data + fp8 block scales."""
     return head_size // 2 + head_size // 16
+
+
+def nvfp4_mla_kv_cache_full_dim(head_size: int, rope_dim: int = 64) -> int:
+    """Packed last dim for NVFP4 MLA KV cache: fp4 NoPE + fp8 RoPE + fp8 scales."""
+    nope_dim = head_size - rope_dim
+    return nope_dim // 2 + rope_dim + nope_dim // 16
+
+
+def nvfp4_mla_kv_cache_split_views(
+    kv_cache: torch.Tensor, rope_dim: int = 64
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split an NVFP4 MLA KV cache into zero-copy NoPE, RoPE and scale views.
+
+    Each token entry has the nvfp4_ds_mla byte layout:
+    `(head_size - rope_dim) // 2` packed-fp4 NoPE bytes (even element in the
+    low nibble), `rope_dim` fp8-e4m3 RoPE bytes, then
+    `(head_size - rope_dim) // 16` fp8-e4m3 NoPE scales, here in plain order.
+    These are the `ckv_cache` / `kpe_cache` / `ckv_sf_cache` operands of
+    FlashInfer's Cake NVFP4 MLA decode.
+
+    Args:
+        kv_cache: uint8 tensor of shape `(num_pages, block_size, full_dim)`,
+            where `full_dim = nvfp4_mla_kv_cache_full_dim(head_size,
+            rope_dim)`.
+        rope_dim: number of RoPE dims stored as fp8 (default 64).
+
+    Returns:
+        `(nope, rope, scale)`: a uint8 `(num_pages, block_size, nope_dim //
+        2)` view and float8_e4m3fn `(num_pages, block_size, rope_dim)` and
+        `(num_pages, block_size, nope_dim // 16)` views.
+
+    """
+    assert kv_cache.dim() == 3, f"MLA NVFP4 KV cache must be 3D, got {kv_cache.dim()}D"
+    assert kv_cache.dtype == torch.uint8
+
+    # full_dim = nope_dim // 2 + rope_dim + nope_dim // 16
+    #          = 9 * nope_dim / 16 + rope_dim
+    full_dim = kv_cache.shape[-1]
+    nope_dim = (full_dim - rope_dim) * 16 // 9
+    data_dim = nope_dim // 2 + rope_dim
+    assert data_dim + nope_dim // 16 == full_dim
+
+    nope = kv_cache[..., : nope_dim // 2]
+    rope = kv_cache[..., nope_dim // 2 : data_dim].view(torch.float8_e4m3fn)
+    scale = kv_cache[..., data_dim:].view(torch.float8_e4m3fn)
+    return nope, rope, scale
 
 
 def nvfp4_split_data_scale(
@@ -901,33 +950,13 @@ def weak_ref_tensors(
     raise ValueError(f"Invalid type for tensors: {type(tensors)}")
 
 
-def get_accelerator_view_from_cpu_tensor(cpu_tensor: torch.Tensor) -> torch.Tensor:
-    """Get an accelerator view of a CPU tensor via Unified Virtual Addressing."""
+def get_accelerator_view_from_cpu_tensor(
+    cpu_tensor: torch.Tensor,
+) -> torch.Tensor:
+    """Get an accelerator view of a CPU tensor via UVA."""
     from vllm.platforms import current_platform
 
-    if current_platform.is_xpu():
-        # Remove once the vllm-xpu-kernels fix for empty and non-pinned inputs
-        # (vllm-project/vllm-xpu-kernels#513) is in a released package.
-        if cpu_tensor.numel() == 0:
-            return torch.empty(cpu_tensor.shape, dtype=cpu_tensor.dtype, device="xpu")
-        if not cpu_tensor.is_pinned():
-            pinned = torch.empty_strided(
-                cpu_tensor.size(),
-                cpu_tensor.stride(),
-                dtype=cpu_tensor.dtype,
-                device="cpu",
-                pin_memory=True,
-            )
-            pinned.copy_(cpu_tensor)
-            return torch.ops._C.get_xpu_view_from_cpu_tensor(pinned)
-        return torch.ops._C.get_xpu_view_from_cpu_tensor(cpu_tensor)
-    elif current_platform.is_cuda_alike():
-        return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)
-    else:
-        raise ValueError(
-            f"`get_accelerator_view_from_cpu_tensor` is currently "
-            f"not supported in: {current_platform.device_name}"
-        )
+    return current_platform.get_accelerator_view_from_cpu_tensor(cpu_tensor)
 
 
 HAS_CUSTOM_CLASS = is_torch_equal_or_newer("2.14.0.dev")

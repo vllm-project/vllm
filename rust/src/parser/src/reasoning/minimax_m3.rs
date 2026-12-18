@@ -6,7 +6,7 @@ use winnow::error::ErrMode;
 
 use super::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
-    Result,
+    ReasoningParserContext, Result,
 };
 use crate::utils::{MarkerLike as _, attributed_with_markers};
 
@@ -56,7 +56,7 @@ impl MiniMaxM3ReasoningParser {
                 Ok(end_len) => {
                     self.at_response_start = false;
                     // The dropped marker span keeps its tokens out of any count.
-                    let _ = buffered.drain_prefix(end_len);
+                    buffered.discard_prefix(end_len);
                     return self.inner.push(buffered);
                 }
                 // The dedicated closer may still be arriving.
@@ -84,14 +84,13 @@ fn append_delta(target: &mut ReasoningDelta, delta: ReasoningDelta) {
     }
 }
 
-impl ReasoningParser for MiniMaxM3ReasoningParser {
-    fn create(tokenizer: DynTokenizer) -> Result<Box<dyn ReasoningParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tokenizer)?))
+impl MiniMaxM3ReasoningParser {
+    pub fn create(ctx: ReasoningParserContext) -> Result<Box<dyn ReasoningParser>> {
+        Ok(Box::new(Self::new(ctx.tokenizer)?))
     }
+}
 
+impl ReasoningParser for MiniMaxM3ReasoningParser {
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)?;
         self.at_response_start = true;
@@ -105,7 +104,7 @@ impl ReasoningParser for MiniMaxM3ReasoningParser {
 
     fn finish(&mut self) -> Result<ReasoningDelta> {
         let mut delta = ReasoningDelta::default();
-        if !self.leading_end_buffer.is_empty() {
+        if !self.leading_end_buffer.is_fully_empty() {
             let pending = self.leading_end_buffer.take();
             self.at_response_start = false;
             append_delta(&mut delta, self.inner.push(pending));

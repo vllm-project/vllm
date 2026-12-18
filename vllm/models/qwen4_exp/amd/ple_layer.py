@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_etp_group, get_tp_group
 from vllm.forward_context import get_forward_context
@@ -33,7 +34,6 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm.utils.math_utils import round_up
-from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
@@ -188,7 +188,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         ple_dense_layer_id: int,
         max_total_tokens: int,
         prefix: str,
-        layer_name: str,
         *,
         data_parallel_rank: int = 0,
         quant_config: QuantizationConfig | None = None,
@@ -198,7 +197,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         super().__init__()
         self.use_sequence_parallel = use_sequence_parallel
         self.embedding_dim = embedding_dim
-        self.layer_name = layer_name
         self.ngram_size = int(config.ngram_size)
         self.heads_per_ngram = int(config.heads_per_ngram)
         self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
@@ -314,38 +312,21 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         ngram_context: torch.Tensor,
     ) -> torch.Tensor:
         """Return full embeddings or a token shard after combining vocabulary owners."""
-        input_ids = input_ids.reshape(-1)
-        ngram_ids = input_ids.new_empty(
-            (input_ids.shape[0], self.ngram_heads), dtype=torch.int64
-        )
-        torch.ops.vllm.qwen4_exp_amd_ple_ngram_ids(
-            input_ids,
-            query_start_loc,
-            ngram_context,
-            ngram_ids,
-            self.layer_name,
+        ngram_ids = ple_ngram_ids(
+            input_ids=input_ids.reshape(-1),
+            query_start_loc=query_start_loc,
+            ngram_context=ngram_context,
+            layer_multipliers=self.layer_multipliers,
+            ngram_heads_vocab_sizes=self.ngram_heads_vocab_sizes,
+            ngram_heads_offsets=self.ngram_heads_offsets,
+            eos_token_id=self.eos_token_id,
+            heads_per_ngram=self.heads_per_ngram,
         )
         embedding = self.ngram_embedding
         if embedding.supports_prefetch:
-            output = ngram_ids.new_empty(
-                (ngram_ids.shape[0], self.embedding_dim),
-                dtype=embedding.weight.dtype,
-            )
-            torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding_pinned(
-                ngram_ids,
-                output,
-                self.layer_name,
-            )
+            output = embedding.sync_lookup(ngram_ids).flatten(-2)
         else:
-            output = ngram_ids.new_empty(
-                (ngram_ids.shape[0], self.embedding_dim),
-                dtype=embedding.params_dtype,
-            )
-            torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding(
-                ngram_ids,
-                output,
-                self.layer_name,
-            )
+            output = embedding(ngram_ids).flatten(-2)
         if not self.use_sequence_parallel:
             return output
         return self._sp_shard_embeddings(output)
@@ -458,7 +439,6 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             self.ple_dense_layer_id,
             vllm_config.scheduler_config.max_num_batched_tokens,
             f"{prefix}.ple_embedding",
-            prefix,
             data_parallel_rank=vllm_config.parallel_config.data_parallel_rank,
             quant_config=quant_config,
             params_dtype=model_config.dtype,
@@ -683,6 +663,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 token_indices=non_spec_token_indices,
             )
 
+    @eager_break_during_capture
     def _short_conv(
         self,
         inputs: torch.Tensor,
@@ -764,7 +745,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         )
         kv, _ = self.kv_proj(embeddings)
         key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
-        gated_output, conv_input = torch.ops.vllm.qwen4_exp_ple_gate(
+        gated_output, conv_input = ple_gate(
             key,
             value,
             hidden_states,
@@ -773,151 +754,20 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             self.norm_conv.weight,
             self.norm_key.eps,
         )
-        # The short-conv op is a piecewise-graph splitting op: state routing
-        # reads runtime request metadata. It accumulates the convolution and
-        # the outer residual into gated_output.
+        # Short conv breaks the captured graph: state routing reads runtime
+        # request metadata. It accumulates the convolution and the outer
+        # residual into gated_output.
         if self.use_sequence_parallel:
             # Only convolution needs full tokens. Add residuals on local shards.
             conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]
             # Metadata may omit padding tokens or all tokens during profiling.
             conv_output = torch.zeros_like(conv_input)
-            torch.ops.vllm.qwen4_exp_ple_short_conv(
-                conv_input, conv_output, None, self.prefix
-            )
+            self._short_conv(conv_input, conv_output, None)
             gated_output.add_(sp_shard(conv_output))
             gated_output.add_(hidden_states)
         else:
-            torch.ops.vllm.qwen4_exp_ple_short_conv(
-                conv_input,
-                gated_output,
-                hidden_states,
-                self.prefix,
-            )
+            self._short_conv(conv_input, gated_output, hidden_states)
         return gated_output
-
-
-def qwen4_exp_amd_ple_ngram_ids(
-    input_ids: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    ngram_context: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    """Hash the current request layout into n-gram embedding indices.
-
-    The launch sizes its request binary search from the request count, which
-    is symbolic under Dynamo, so it runs outside Inductor's FX graph.
-    """
-    layer = get_forward_context().no_compile_layers[layer_name]
-    if not isinstance(layer, Qwen4ExpPLELayer):
-        raise TypeError(f"{layer_name} is not a Qwen4Exp PLE owner")
-    embedding = layer.ple_embedding
-    ple_ngram_ids(
-        input_ids=input_ids,
-        query_start_loc=query_start_loc,
-        ngram_context=ngram_context,
-        layer_multipliers=embedding.layer_multipliers,
-        ngram_heads_vocab_sizes=embedding.ngram_heads_vocab_sizes,
-        ngram_heads_offsets=embedding.ngram_heads_offsets,
-        eos_token_id=embedding.eos_token_id,
-        heads_per_ngram=embedding.heads_per_ngram,
-        output=output,
-    )
-
-
-def qwen4_exp_amd_ple_ngram_embedding(
-    ngram_ids: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    """Run the large PLE embedding lookup outside Inductor's FX graph.
-
-    Keeping the embedding weight in `static_forward_context` prevents AOT
-    compile-time autotuning from materializing a synthetic copy of the weight.
-    """
-    layer = get_forward_context().no_compile_layers[layer_name]
-    if not isinstance(layer, Qwen4ExpPLELayer):
-        raise TypeError(f"{layer_name} is not a Qwen4Exp PLE owner")
-    result = layer.ple_embedding.ngram_embedding(ngram_ids).flatten(-2)
-    output.copy_(result)
-
-
-def qwen4_exp_amd_ple_ngram_embedding_pinned(
-    ngram_ids: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    """Run the pinned PLE UVA lookup outside Inductor's FX graph.
-
-    Same rationale as the device-path escape: keeping the large embedding weight
-    out of the graph prevents AOT compile-time autotuning from materializing a
-    synthetic copy of the weight.
-    """
-    layer = get_forward_context().no_compile_layers[layer_name]
-    if not isinstance(layer, Qwen4ExpPLELayer):
-        raise TypeError(f"{layer_name} is not a Qwen4Exp PLE owner")
-    result = layer.ple_embedding.ngram_embedding.sync_lookup(ngram_ids).flatten(-2)
-    output.copy_(result)
-
-
-def qwen4_exp_ple_short_conv(
-    inputs: torch.Tensor,
-    residual: torch.Tensor,
-    outer_residual: torch.Tensor | None,
-    layer_name: str,
-) -> None:
-    layer = get_forward_context().no_compile_layers[layer_name]
-    layer._short_conv(inputs, residual, outer_residual)
-
-
-def _ple_gate_fake(
-    key: torch.Tensor,
-    value: torch.Tensor,
-    hidden: torch.Tensor,
-    norm_key_w: torch.Tensor,
-    norm_query_w: torch.Tensor,
-    norm_conv_w: torch.Tensor,
-    eps: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the gate output shapes for AMD graph tracing."""
-    return torch.empty_like(hidden), torch.empty_like(hidden)
-
-
-# Keep the AMD gate opaque to Dynamo while reusing the shared Triton kernel.
-direct_register_custom_op(
-    op_name="qwen4_exp_ple_gate",
-    op_func=ple_gate,
-    mutates_args=[],
-    fake_impl=_ple_gate_fake,
-)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_amd_ple_ngram_ids",
-    op_func=qwen4_exp_amd_ple_ngram_ids,
-    mutates_args=["output"],
-)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_amd_ple_ngram_embedding",
-    op_func=qwen4_exp_amd_ple_ngram_embedding,
-    mutates_args=["output"],
-)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_amd_ple_ngram_embedding_pinned",
-    op_func=qwen4_exp_amd_ple_ngram_embedding_pinned,
-    mutates_args=["output"],
-)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_ple_short_conv",
-    op_func=qwen4_exp_ple_short_conv,
-    mutates_args=["residual"],
-)
 
 
 __all__ = [
