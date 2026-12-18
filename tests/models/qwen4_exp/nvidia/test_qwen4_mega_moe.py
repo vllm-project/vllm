@@ -338,6 +338,7 @@ _EXTERNAL_LB = {
     "data_parallel_external_lb": True,
     "data_parallel_rank": 1,
 }
+_EXTERNAL_LAUNCHER = {"distributed_executor_backend": "external_launcher"}
 
 
 @pytest.mark.parametrize(
@@ -375,6 +376,10 @@ _EXTERNAL_LB = {
         (_EXTERNAL_LB, ()),
         ({**_EXTERNAL_LB, "auto": True}, ("external DP load balancing",)),
         ({**_EXTERNAL_LB, "auto": True, "multi_node_nvlink": True}, ()),
+        # So does an external launcher (e.g. torchrun), which places the ranks.
+        (_EXTERNAL_LAUNCHER, ()),
+        ({**_EXTERNAL_LAUNCHER, "auto": True}, ("an external launcher",)),
+        ({**_EXTERNAL_LAUNCHER, "auto": True, "multi_node_nvlink": True}, ()),
         # The routed experts run as the checkpoint's NVFP4 W4A4 only without a
         # quantization_config that requantizes them or overrides their
         # activation.
@@ -425,6 +430,10 @@ def test_deployment_requirements(
     change = dict(change)
     if change.pop("batch_invariant", False):
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    if change.get("distributed_executor_backend") == "external_launcher":
+        # The launcher's rank env; ParallelConfig also sets this one.
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     if change.pop("other_model", False):
         model_config = other_model_config
     else:
