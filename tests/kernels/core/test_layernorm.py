@@ -258,3 +258,48 @@ def test_gemma_rms_norm_mixed_input_weight_dtype(default_vllm_config) -> None:
 
     assert out.dtype == x.dtype
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "dtype,shape",
+    [
+        (torch.half, (7, 64)),
+        (torch.half, (7, 16, 128)),
+        (torch.half, (2, 11, 8, 256)),
+        (torch.bfloat16, (7, 64)),
+        (torch.bfloat16, (7, 16, 128)),
+        (torch.bfloat16, (2, 11, 8, 256)),
+        (torch.float, (7, 32)),
+        (torch.float, (7, 16, 64)),
+        (torch.float, (2, 11, 8, 128)),
+    ],
+)
+@pytest.mark.parametrize("has_weight", [True, False])
+@pytest.mark.parametrize("strided_input", [False, True])
+@torch.inference_mode()
+def test_rms_norm_small_hidden_nd(
+    default_vllm_config,
+    dtype: torch.dtype,
+    shape: tuple[int, ...],
+    has_weight: bool,
+    strided_input: bool,
+) -> None:
+    """Exercise all 18 small-hidden sub-warp RMSNorm specializations."""
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    hidden_size = shape[-1]
+    layer = RMSNorm(hidden_size, has_weight=has_weight).to(dtype=dtype, device=device)
+    if has_weight:
+        layer.weight.data.normal_(mean=1.0, std=0.1)
+    alloc_shape = (*shape[:-1], hidden_size * 2 if strided_input else hidden_size)
+    x = torch.randn(alloc_shape, dtype=dtype, device=device)[..., :hidden_size]
+    ref_out = layer.forward_native(x)
+    out = torch.empty(shape, dtype=dtype, device=device)
+    torch.ops._C.rms_norm(
+        out,
+        x,
+        layer.weight.data if has_weight else None,
+        layer.variance_epsilon,
+    )
+    tol = _rms_norm_tolerance(dtype)
+    torch.testing.assert_close(out, ref_out, **tol)
