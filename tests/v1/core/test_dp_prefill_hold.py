@@ -540,23 +540,27 @@ def test_paused_streaming_and_stale_output_not_work():
     assert hold.local_row().work == 0
 
 
-@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+@pytest.mark.parametrize("policy", ["fcfs", "priority", "sjf"])
 def test_scans_waiting_queues_in_admission_order(policy):
     """Requests in `async_kv_waiting` and `waiting` are scanned in admission order."""
     scheduler, hold = _hold_scheduler(
-        use_kv_connector=MockKVConfig(), scheduling_policy=policy
+        use_kv_connector=MockKVConfig(),
+        scheduling_policy=policy,
+        enable_logging_iteration_details=True,
     )
     scheduler.scheduler_config.max_num_inflight_kv_loads = 8
     scheduler.connector.may_load_async = lambda r: int(r.request_id) % 2 == 0
-    reqs = create_requests(num_requests=6, num_tokens=8)
-    for i, (req, priority) in enumerate(zip(reqs, (2, 0, 1, 0, 2, 1))):
-        req.arrival_time, req.priority = float(i), priority
+    for i, size in enumerate((12, 8, 10, 9, 14, 13)):
+        (req,) = create_requests(1, num_tokens=size, req_ids=[str(i)])
+        req.arrival_time, req.priority = float(i), (2, 0, 1, 0, 2, 1)[i]
         scheduler.add_request(req)
     assert len(scheduler.async_kv_waiting) == len(scheduler.waiting) == 3
 
     scanned = [r.request_id for r in hold._startable_waiting()]
     admitted = [r.req_id for r in scheduler.schedule().scheduled_new_reqs]
     assert scanned == admitted
+    if policy == "sjf":
+        assert admitted == ["1", "3", "2", "0", "5", "4"]
 
 
 def test_sync_that_finds_every_rank_idle_releases():
