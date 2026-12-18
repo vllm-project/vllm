@@ -293,6 +293,43 @@ exposes the same data through `LLM.get_metrics()` when logging is on.
 Looking at lifetime and idle time on one chart makes it easy to spot
 stranded cache or workloads that pin prompts for a long decode.
 
+### EP Wait Metrics
+
+With data parallelism and expert parallelism, every DP rank enters each MoE
+layer's dispatch and combine together, so a rank with less work waits there
+for the slowest rank. With `--enable-logging-iteration-details` the worker
+times dispatch and combine on the GPU and reports these waits:
+
+- `vllm:ep_dispatch_wait_seconds` and `vllm:ep_combine_wait_seconds`, per
+  engine: this rank's time in the collective minus the fastest rank's time in
+  the same iteration.
+- `vllm:ep_dispatch_max_wait_seconds` and `vllm:ep_combine_max_wait_seconds`,
+  recorded by DP rank 0 only: the longest of those waits in the iteration.
+  Summing the per-rank histograms counts a wait twice when two ranks waited
+  for the same slow rank, while this one counts it once.
+
+The subtraction needs every rank's time. Instead of a new collective, each
+rank writes the times of its recently finished iterations into its own column
+of the CPU all-reduce that the DP ranks already run every step
+(`sync_cudagraph_and_dp_padding` in `vllm/v1/worker/gpu/dp_utils.py`). After
+the all-reduce every rank has the full row and computes its own wait, so this
+works with any number of API servers and with hybrid or external load
+balancing. The values arrive one or two steps after the iteration ran.
+
+![EP wait computed from the existing DP all-reduce](../assets/design/metrics/ep-wait.png)
+
+Every histogram has a `layer_type` label taken from the model's
+`layer_types`, such as `linear_attention` and `full_attention` in hybrid
+models, or `all` for models without one. The attention before an MoE layer
+decides how unevenly the ranks reach its dispatch, so one mean over all layers
+would hide the slow type. Every 8th MoE layer of each type is timed and the
+sum is scaled by that type's layer count. `--ep-timing-layers` picks the
+model layer indices to time instead. The waits are a lower bound: the
+per-layer times of a type are summed before the subtraction, so waits in
+different layers can cancel. The exchange covers
+model runner v2. With dual batch overlap each microbatch is timed without the
+other one's work, and the iteration reports their sum.
+
 ### Metrics Publishing - Logging
 
 The `LoggingStatLogger` metrics publisher outputs a log `INFO` message

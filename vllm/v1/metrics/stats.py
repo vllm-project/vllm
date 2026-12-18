@@ -195,6 +195,18 @@ class KVCacheEvictionEvent:
     reuse_gaps_seconds: tuple[float, ...]
 
 
+# The one layer type of a model whose config lists none.
+ALL_LAYERS = "all"
+
+
+def ep_layer_types(hf_text_config: Any) -> tuple[str, ...]:
+    """The layer types EP timing reports apart, in order of first use: the
+    model's `layer_types`, such as linear and full attention, or ALL_LAYERS.
+    """
+    layer_types = getattr(hf_text_config, "layer_types", None)
+    return tuple(dict.fromkeys(layer_types)) if layer_types else (ALL_LAYERS,)
+
+
 @dataclass(slots=True)
 class SchedulerIterationDetails:
     """Scheduler-side details for one engine iteration."""
@@ -206,6 +218,18 @@ class SchedulerIterationDetails:
     num_generation_tokens: int
     # GPU time, measured by the output worker; None where it does not time.
     elapsed_ms: float | None = None
+    # GPU time inside EP dispatch and inside EP combine, each summed over the
+    # MoE layers of a layer type and keyed by it, see ep_layer_types; None
+    # without expert parallelism. See vllm/distributed/ep_collective_timing.py.
+    ep_dispatch_ms: dict[str, float] | None = None
+    ep_combine_ms: dict[str, float] | None = None
+    # The part of each spent waiting for the slowest DP rank; None without
+    # data parallelism. See EPWaitExchange in vllm/v1/worker/iteration_timing.py.
+    ep_dispatch_wait_ms: dict[str, float] | None = None
+    ep_combine_wait_ms: dict[str, float] | None = None
+    # The longest of those waits over all DP ranks; set on DP rank 0 only.
+    ep_dispatch_max_wait_ms: dict[str, float] | None = None
+    ep_combine_max_wait_ms: dict[str, float] | None = None
     num_encoder_inputs: int = 0
     num_encoder_output_tokens: int = 0
     is_dummy: bool = False

@@ -7,6 +7,12 @@ stream: one before `execute_model`, one after `sample_tokens` returns. The
 interval covers the model forward pass, sampling and speculative drafting,
 including host submission gaps.
 
+On expert-parallel workers the iteration also carries the GPU time spent
+inside EP dispatch and, separately, inside EP combine, per layer type, see
+vllm/distributed/ep_collective_timing.py. With data parallelism the ranks share
+those times through the per-step DP all-reduce, so each rank also reports how
+long it waited for the slowest rank, see EPWaitExchange.
+
 The end event is often still pending when the iteration's own output is built,
 so a finished timing leaves the worker as a record with the first reply built
 after its end event has completed: the iteration's own output, a later step's
@@ -33,6 +39,7 @@ from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.ep_collective_timing import EPCollectiveTimer
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import KVConnectorOutput
 
@@ -66,9 +73,31 @@ class _TimedIteration:
     is_dummy: bool
     start: torch.Event
     end: torch.Event
+    # Pinned host copy of the EP timer rows, complete with `end`: per
+    # microbatch and layer type the sampled dispatch and combine times in ns
+    # and the number of sampled layers. Each type's MoE layers per forward
+    # pass scale them.
+    ep_collective_ns: torch.Tensor | None = None
+    ep_layer_types: tuple[str, ...] = ()
+    ep_num_layers: tuple[int, ...] = ()
+    # The DP sync made while the iteration ran, the same on every DP rank.
+    dp_sync: int = 0
 
     def read(self) -> SchedulerIterationDetails:
         """Read the elapsed time. Both events must have completed."""
+        ep_ms: list[dict[str, float] | None] = [None, None]
+        if self.ep_collective_ns is not None:
+            microbatches = self.ep_collective_ns.tolist()
+            ep_ms = [{}, {}]
+            for t, layer_type in enumerate(self.ep_layer_types):
+                # Microbatches add up; one that timed no layer is skipped.
+                rows = [rows[t] for rows in microbatches if rows[t][2]]
+                if rows:
+                    scale = self.ep_num_layers[t] / 1e6
+                    for i, ms in enumerate(ep_ms):
+                        ms[layer_type] = sum(row[i] * scale / row[2] for row in rows)
+            if not ep_ms[0]:
+                ep_ms = [None, None]
         details = self.details
         return SchedulerIterationDetails(
             iteration_index=self.index,
@@ -77,11 +106,143 @@ class _TimedIteration:
             num_generation_requests=details.num_generation_requests,
             num_generation_tokens=details.num_generation_tokens,
             elapsed_ms=self.start.elapsed_time(self.end),
+            ep_dispatch_ms=ep_ms[0],
+            ep_combine_ms=ep_ms[1],
             num_encoder_inputs=details.num_encoder_inputs,
             num_encoder_output_tokens=details.num_encoder_output_tokens,
             is_dummy=self.is_dummy,
             scheduled_workload=details.scheduled_workload,
         )
+
+
+class EPWaitExchange:
+    """Each DP rank's wait for the slowest rank in EP dispatch and combine.
+
+    For the same iteration, a rank's time in a collective above the fastest
+    rank's is time it waited for the others. Every rank shares its finished
+    iterations' times through the DP all-reduce that each step already runs
+    and subtracts the minimum itself, so no extra collective runs and no
+    process needs to see every engine. An iteration is named by the DP sync
+    made while it ran, which is the same on every rank.
+
+    The wait is a lower bound: the times are summed over the sampled layers
+    of a layer type before the subtraction, so waits in different layers can
+    cancel.
+
+    With `records_max_wait`, set on one rank, the rank also records the
+    longest wait of any rank in the iteration (the slowest rank's time minus
+    the fastest's), so a wait that several ranks shared counts once.
+    """
+
+    # Iterations shared per sync. More than the one a step finishes, so a
+    # backlog drains.
+    SLOTS = 2
+    # Sync numbers wrap so they fit the all-reduce's int32 rows.
+    _SYNC_MASK = 2**31 - 1
+    # Iterations kept waiting for the other ranks. Past this the oldest goes
+    # out without a wait.
+    MAX_UNSHARED = 64
+
+    @classmethod
+    def num_rows(cls, num_layer_types: int) -> int:
+        """Rows added to the DP all-reduce: the rank's sync number, then per
+        slot the iteration's sync number and per layer type its dispatch and
+        its combine time in us, each -1 for none."""
+        return 1 + cls.SLOTS * (1 + 2 * num_layer_types)
+
+    def __init__(
+        self, layer_types: tuple[str, ...], records_max_wait: bool = False
+    ) -> None:
+        self.layer_types = layer_types
+        self.records_max_wait = records_max_wait
+        self.num_syncs = 0
+        self._unshared: deque[tuple[int, SchedulerIterationDetails]] = deque()
+        self._finished: list[SchedulerIterationDetails] = []
+
+    def _row(self, layer_type: int, collective: int, slot: int) -> int:
+        return 1 + self.SLOTS * (1 + 2 * layer_type + collective) + slot
+
+    def add(self, dp_sync: int, record: SchedulerIterationDetails) -> None:
+        if record.ep_dispatch_ms is None or record.ep_combine_ms is None:
+            self._finished.append(record)
+            return
+        if len(self._unshared) >= self.MAX_UNSHARED:
+            logger.warning_once(
+                "DP ranks did not share EP times for %d iterations; reporting "
+                "them without an EP wait.",
+                self.MAX_UNSHARED,
+                scope="process",
+            )
+            self._finished.append(self._unshared.popleft()[1])
+        self._unshared.append((dp_sync, record))
+
+    def take_finished(self) -> list[SchedulerIterationDetails]:
+        finished, self._finished = self._finished, []
+        return finished
+
+    @classmethod
+    def share_nothing(cls, column: torch.Tensor) -> None:
+        """Fill the column of a rank that does not share EP times."""
+        column[:] = -1
+
+    def share(self, column: torch.Tensor) -> None:
+        """Fill this rank's column of the rows before the all-reduce."""
+        self.num_syncs = (self.num_syncs + 1) & self._SYNC_MASK
+        column[0] = self.num_syncs
+        column[1:] = -1
+        for slot, (dp_sync, record) in zip(range(self.SLOTS), self._unshared):
+            column[1 + slot] = dp_sync
+            for c, times in enumerate((record.ep_dispatch_ms, record.ep_combine_ms)):
+                assert times is not None
+                for t, layer_type in enumerate(self.layer_types):
+                    if layer_type in times:
+                        column[self._row(t, c, slot)] = round(times[layer_type] * 1000)
+
+    def receive(self, rows: torch.Tensor) -> None:
+        """Set the waits of the iterations every rank shared.
+
+        `rows` holds the reduced rows, one column per live DP rank.
+        """
+        values = rows.tolist()
+        # Ranks that disagree on the sync number (a rank that restarted) adopt
+        # the highest, so their next iterations match again.
+        self.num_syncs = max(values[0])
+        syncs = values[1 : 1 + self.SLOTS]
+        shared = {
+            syncs[slot][0]: slot
+            for slot in range(self.SLOTS)
+            if syncs[slot][0] >= 0 and all(s == syncs[slot][0] for s in syncs[slot])
+        }
+        # An iteration older than another rank's oldest can no longer match:
+        # that rank dropped it, so it goes out without a wait.
+        newest_oldest = max(syncs[0])
+        while self._unshared:
+            dp_sync, record = self._unshared[0]
+            if dp_sync in shared:
+                self._set_waits(record, values, shared[dp_sync])
+            elif dp_sync >= newest_oldest:
+                break
+            self._finished.append(record)
+            self._unshared.popleft()
+
+    def _set_waits(
+        self, record: SchedulerIterationDetails, values: list[list[int]], slot: int
+    ) -> None:
+        waits: list[dict[str, float]] = [{}, {}]
+        max_waits: list[dict[str, float]] = [{}, {}]
+        for c, times in enumerate((record.ep_dispatch_ms, record.ep_combine_ms)):
+            assert times is not None
+            for t, layer_type in enumerate(self.layer_types):
+                # Times in us of every rank; a type some rank did not time
+                # has no wait.
+                ranks = values[self._row(t, c, slot)]
+                if min(ranks) >= 0:
+                    own = round(times[layer_type] * 1000)
+                    waits[c][layer_type] = (own - min(ranks)) / 1000
+                    max_waits[c][layer_type] = (max(ranks) - min(ranks)) / 1000
+        record.ep_dispatch_wait_ms, record.ep_combine_wait_ms = waits
+        if self.records_max_wait:
+            record.ep_dispatch_max_wait_ms, record.ep_combine_max_wait_ms = max_waits
 
 
 class IterationTimer:
@@ -94,35 +255,69 @@ class IterationTimer:
         self._indices = count()
         self._started: tuple[IterationDetails, bool, torch.Event | None] | None = None
         self._pending: deque[_TimedIteration] = deque()
+        # Set by the worker once the EP group exists.
+        self.ep_collective_timer: EPCollectiveTimer | None = None
+        # Set by the worker with expert and data parallelism.
+        self.ep_waits: EPWaitExchange | None = None
 
     def start(self, details: IterationDetails | None, is_dummy: bool = False) -> None:
         """Begin an iteration, dropping any that never finished.
 
         Without a scheduling snapshot the iteration is not timed.
         """
-        self._started = (
-            None if details is None else (details, is_dummy, _record_event())
-        )
+        self._started = None
+        if details is None:
+            return
+        if self.ep_collective_timer is not None:
+            with _drop_on_cuda_error():
+                self.ep_collective_timer.reset()
+        self._started = (details, is_dummy, _record_event())
 
     def finish(self) -> None:
         if self._started is None:
             return
         details, is_dummy, start = self._started
         self._started = None
+        ep_timer, ep_ns = self.ep_collective_timer, None
+        if ep_timer is not None:
+            with _drop_on_cuda_error():
+                ep_ns = ep_timer.snapshot()
         # An iteration whose timing failed keeps its index, so the gap shows.
         index, end = next(self._indices), _record_event()
         if start is not None and end is not None:
-            self._pending.append(_TimedIteration(index, details, is_dummy, start, end))
+            self._pending.append(
+                _TimedIteration(
+                    index,
+                    details,
+                    is_dummy,
+                    start,
+                    end,
+                    ep_ns,
+                    () if ep_timer is None else ep_timer.layer_types,
+                    () if ep_timer is None else tuple(ep_timer.num_layers),
+                    0 if self.ep_waits is None else self.ep_waits.num_syncs,
+                )
+            )
 
     def take_ready(self) -> list[SchedulerIterationDetails]:
-        """Pop the oldest iterations whose GPU work has completed."""
+        """Pop the oldest iterations whose GPU work has completed.
+
+        With an EP wait exchange, an iteration waits there until it has been
+        shared with the other DP ranks.
+        """
         records: list[SchedulerIterationDetails] = []
         while self._pending:
             with _drop_on_cuda_error():
                 if not self._pending[0].end.query():
                     break
-                records.append(self._pending[0].read())
+                record = self._pending[0].read()
+                if self.ep_waits is None:
+                    records.append(record)
+                else:
+                    self.ep_waits.add(self._pending[0].dp_sync, record)
             self._pending.popleft()
+        if self.ep_waits is not None:
+            records = self.ep_waits.take_finished()
         return records
 
 

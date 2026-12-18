@@ -47,6 +47,7 @@ from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
 )
+from vllm.distributed.ep_collective_timing import untimed_ep_collectives
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
@@ -96,6 +97,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.metrics.stats import ep_layer_types
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     DraftTokenIds,
@@ -209,6 +211,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchState,
     maybe_build_ubatch_runner,
 )
+from vllm.v1.worker.iteration_timing import EPWaitExchange
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
@@ -285,6 +288,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Dual batch overlap. Created in initialize_kv_cache(), once everything
         # it runs the microbatched forward with exists.
         self.ubatch_runner: UBatchRunner | None = None
+
+        # Set by the worker where it times iterations with expert and data
+        # parallelism; shares EP times in the DP sync. The sync carries its
+        # rows with expert parallelism whether or not this rank times.
+        self.ep_waits: EPWaitExchange | None = None
+        self.ep_wait_rows = 0
+        if self.parallel_config.enable_expert_parallel:
+            self.ep_wait_rows = EPWaitExchange.num_rows(
+                len(ep_layer_types(self.model_config.hf_text_config))
+            )
 
         # Detect EP all2all peer faults to prevent emitting corrupted output.
         # Only meaningful for MoE + DP with an FT-capable all2all backend.
@@ -659,8 +672,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @contextmanager
     def draft_context(self) -> Generator[None]:
         """Build and run the draft model in its own workspace lane and as the
-        only pipeline stage: it runs whole on the last PP rank."""
-        with use_workspace_lane(self._draft_workspace_lane), single_pp_stage():
+        only pipeline stage: it runs whole on the last PP rank. Its EP
+        collectives are not timed."""
+        with (
+            use_workspace_lane(self._draft_workspace_lane),
+            single_pp_stage(),
+            untimed_ep_collectives(),
+        ):
             yield
 
     def on_target_weights_replaced(self) -> None:
@@ -2043,6 +2061,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            ep_wait_rows=self.ep_wait_rows,
+            ep_waits=self.ep_waits,
         )
 
         if batch_desc.num_tokens == 0:

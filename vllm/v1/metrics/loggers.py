@@ -34,8 +34,9 @@ from vllm.v1.metrics.stats import (
     PromptTokenStats,
     SchedulerIterationDetails,
     SchedulerStats,
+    ep_layer_types,
 )
-from vllm.v1.metrics.utils import create_metric_per_engine
+from vllm.v1.metrics.utils import PromMetric, create_metric_per_engine
 from vllm.v1.spec_decode.metrics import SpecDecodingLogging, SpecDecodingProm
 
 logger = init_logger(__name__)
@@ -204,6 +205,16 @@ class LoggingStatLogger(StatLoggerBase):
         elapsed_msg = ""
         if details.elapsed_ms is not None:
             elapsed_msg = f", iteration elapsed time: {details.elapsed_ms:.2f} ms"
+        for name, times in (
+            ("dispatch time", details.ep_dispatch_ms),
+            ("combine time", details.ep_combine_ms),
+            ("dispatch wait", details.ep_dispatch_wait_ms),
+            ("combine wait", details.ep_combine_wait_ms),
+            ("max dispatch wait", details.ep_dispatch_max_wait_ms),
+            ("max combine wait", details.ep_combine_max_wait_ms),
+        ):
+            for layer_type, ms in (times or {}).items():
+                elapsed_msg += f", EP {name} ({layer_type}): {ms:.2f} ms"
 
         logger.info(
             "%sIteration(%d): %d context requests, %d context tokens, "
@@ -989,6 +1000,62 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             histogram_inter_token_latency, per_engine_labelvalues
         )
 
+        parallel_config = vllm_config.parallel_config
+        self.ep_wait_metrics_enabled = (
+            parallel_config.data_parallel_size > 1
+            and parallel_config.enable_expert_parallel
+            and vllm_config.observability_config.enable_logging_iteration_details
+        )
+        if self.ep_wait_metrics_enabled:
+            ep_wait_buckets = histogram_buckets("ep_wait", overrides=custom_buckets)
+            layer_types = ep_layer_types(vllm_config.model_config.hf_text_config)
+
+            def per_layer_type(
+                name: str, documentation: str, engines: dict[int, list[object]]
+            ) -> dict[int, dict[str, PromMetric]]:
+                histogram = self._histogram_cls(
+                    name=name,
+                    documentation=documentation,
+                    buckets=ep_wait_buckets,
+                    labelnames=labelnames + ["layer_type"],
+                )
+                return {
+                    idx: {t: histogram.labels(*values, t) for t in layer_types}
+                    for idx, values in engines.items()
+                }
+
+            self.histogram_ep_dispatch_wait = per_layer_type(
+                "vllm:ep_dispatch_wait_seconds",
+                "Histogram of the time per iteration this DP rank waited in EP "
+                "dispatch for the slowest rank, per layer type, in seconds.",
+                per_engine_labelvalues,
+            )
+            self.histogram_ep_combine_wait = per_layer_type(
+                "vllm:ep_combine_wait_seconds",
+                "Histogram of the time per iteration this DP rank waited in EP "
+                "combine for the slowest rank, per layer type, in seconds.",
+                per_engine_labelvalues,
+            )
+            # Recorded by DP rank 0 only, so a wait several ranks shared counts once
+            # and only engine 0 gets a series.
+            engine_0_labelvalues = {
+                idx: values
+                for idx, values in per_engine_labelvalues.items()
+                if idx == 0
+            }
+            self.histogram_ep_dispatch_max_wait = per_layer_type(
+                "vllm:ep_dispatch_max_wait_seconds",
+                "Histogram of the longest time per iteration any DP rank waited "
+                "in EP dispatch for the slowest rank, per layer type, in seconds.",
+                engine_0_labelvalues,
+            )
+            self.histogram_ep_combine_max_wait = per_layer_type(
+                "vllm:ep_combine_max_wait_seconds",
+                "Histogram of the longest time per iteration any DP rank waited "
+                "in EP combine for the slowest rank, per layer type, in seconds.",
+                engine_0_labelvalues,
+            )
+
         histogram_request_time_per_output_token = self._histogram_cls(
             name="vllm:request_time_per_output_token_seconds",
             documentation="Histogram of time_per_output_token_seconds per request.",
@@ -1208,6 +1275,23 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     scheduler_stats.num_kv_fetch_reqs_by_stage.get(stage, 0)
                 )
             self.gauge_kv_cache_usage[engine_idx].set(scheduler_stats.kv_cache_usage)
+
+            if self.ep_wait_metrics_enabled:
+                for record in scheduler_stats.iteration_records:
+                    for histograms, waits in (
+                        (self.histogram_ep_dispatch_wait, record.ep_dispatch_wait_ms),
+                        (self.histogram_ep_combine_wait, record.ep_combine_wait_ms),
+                        (
+                            self.histogram_ep_dispatch_max_wait,
+                            record.ep_dispatch_max_wait_ms,
+                        ),
+                        (
+                            self.histogram_ep_combine_max_wait,
+                            record.ep_combine_max_wait_ms,
+                        ),
+                    ):
+                        for layer_type, ms in (waits or {}).items():
+                            histograms[engine_idx][layer_type].observe(ms / 1000)
 
             self.counter_prefix_cache_queries[engine_idx].inc(
                 scheduler_stats.prefix_cache_stats.queries

@@ -114,13 +114,15 @@ Each family key overrides a group of related histograms:
 | `request_num_preemptions` | `vllm:request_num_preemptions` |
 | `request_tokens` | `vllm:request_prompt_tokens`, `vllm:request_generation_tokens`, `vllm:request_max_num_generation_tokens`, `vllm:request_params_max_tokens`, `vllm:request_prefill_kv_computed_tokens` |
 | `kv_cache_residency` | `vllm:kv_block_lifetime_seconds`, `vllm:kv_block_idle_before_evict_seconds`, `vllm:kv_block_reuse_gap_seconds` |
+| `ep_wait` | `vllm:ep_dispatch_wait_seconds`, `vllm:ep_combine_wait_seconds`, `vllm:ep_dispatch_max_wait_seconds`, `vllm:ep_combine_max_wait_seconds` |
 
 Bucket values must be positive, finite, and strictly increasing; unknown
 family keys are rejected at startup. Families you do not list keep their
 default boundaries. The `request_tokens` defaults normally scale with
 `--max-model-len`; an override replaces that computed list. The
 `kv_cache_residency` family only takes effect when `--kv-cache-metrics` is
-enabled.
+enabled, and the `ep_wait` family only with data parallelism,
+`--enable-expert-parallel` and `--enable-logging-iteration-details`.
 
 !!! warning "Bucket cardinality"
     Every bucket boundary creates one extra time series per metric and per

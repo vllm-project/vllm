@@ -16,7 +16,11 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
 )
+from vllm.v1.worker.iteration_timing import EPWaitExchange
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
+
+# Rows of the DP sync tensor before the EP wait exchange rows.
+_NUM_SYNC_ROWS = 7
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,13 +64,22 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    ep_wait_rows: int = 0,
+    ep_waits: EPWaitExchange | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
+
+    The all-reduce carries `ep_wait_rows` EP wait rows, which the caller sets
+    from the model alone, so its shape never depends on whether this rank
+    times iterations. `ep_waits` shares finished iterations' EP times in them.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    if should_skip_dp_coordination():
+        ep_wait_rows = 0
+    num_rows = _NUM_SYNC_ROWS + ep_wait_rows
+    tensor = torch.zeros(num_rows, dp_size, dtype=torch.int32, device="cpu")
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -74,6 +87,11 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
+    if ep_wait_rows:
+        if ep_waits is None:
+            EPWaitExchange.share_nothing(tensor[_NUM_SYNC_ROWS:, dp_rank])
+        else:
+            ep_waits.share(tensor[_NUM_SYNC_ROWS:, dp_rank])
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
@@ -94,6 +112,9 @@ def sync_cudagraph_and_dp_padding(
             # Drop the failed ranks' columns so the min / all(==1) agreements
             # below only see ranks that are still running.
             tensor = tensor[:, [r for r in range(dp_size) if r not in dead_dp_ranks]]
+
+    if ep_wait_rows and ep_waits is not None:
+        ep_waits.receive(tensor[_NUM_SYNC_ROWS:])
 
     # With dead DP ranks (FT), the dead ranks' columns were dropped above:
     # dim 1 (per-rank) of these rows covers live ranks only.
@@ -244,6 +265,8 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    ep_wait_rows: int = 0,
+    ep_waits: EPWaitExchange | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -284,6 +307,9 @@ def dispatch_cg_and_sync_dp(
             same `uniform_token_count`; `num_reqs` may differ, as neither
             depends on it. Passing a sync from a different batch is a caller
             error and trips an assert.
+        ep_wait_rows: EP wait rows in the collective, see
+            `EPWaitExchange.num_rows`.
+        ep_waits: Shares finished iterations' EP times in them.
 
     Returns:
         (batch_desc, sync), where `sync` is this batch's agreement for a later
@@ -366,4 +392,6 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        ep_wait_rows=ep_wait_rows,
+        ep_waits=ep_waits,
     )
