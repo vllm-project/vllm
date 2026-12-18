@@ -58,7 +58,6 @@ class RocmAttentionMetadata:
     max_seq_len: int
     seq_lens: torch.Tensor
     block_table: torch.Tensor
-    slot_mapping: torch.Tensor
 
     # Optional aot scheduling
     scheduler_metadata: torch.Tensor | None = None
@@ -116,7 +115,6 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
         query_start_loc = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens
         block_table_tensor = common_attn_metadata.block_table_tensor
-        slot_mapping = common_attn_metadata.slot_mapping
 
         attn_metadata = RocmAttentionMetadata(
             num_actual_tokens=num_actual_tokens,
@@ -125,7 +123,6 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
             max_seq_len=max_seq_len,
             seq_lens=seq_lens,
             block_table=block_table_tensor,
-            slot_mapping=slot_mapping,
             causal=common_attn_metadata.causal,
         )
         return attn_metadata
@@ -558,6 +555,7 @@ class RocmAttentionImpl(AttentionImpl):
         layer_slot_mapping: torch.Tensor,
         q_out_fp8: torch.Tensor | None = None,
         q_scale: torch.Tensor | None = None,
+        v_norm: bool = False,
     ):
         # kv_cache is logical [num_blocks, 2, block_size, num_kv_heads * head_size]
         # (see forward); the AITER shuffle writer takes one (B, N, H, hs) per side.
@@ -588,6 +586,7 @@ class RocmAttentionImpl(AttentionImpl):
             return_kv=True,
             q_out_fp8=q_out_fp8,
             q_scale=q_scale,
+            v_norm=v_norm,
         )
 
     def fused_rope_kvcache_supported(self):
