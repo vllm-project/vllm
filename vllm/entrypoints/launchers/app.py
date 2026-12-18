@@ -7,6 +7,7 @@ from fastapi import FastAPI
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
+from vllm.entrypoints.serve.middleware.draining import DrainingMiddleware
 from vllm.entrypoints.serve.middleware.register import init_entrypoints_middleware
 from vllm.entrypoints.serve.sagemaker.api_router import sagemaker_standards_bootstrap
 from vllm.plugins.endpoint_plugins.interface import attach_endpoint_plugins
@@ -42,6 +43,10 @@ def build_app(
     app.state.args = args
     app.root_path = args.root_path
 
+    # Added first, so that it runs inside every other middleware: CORS and
+    # authentication still apply, and routers' error middleware, such as the
+    # Cohere error envelope, rewrite its 503.
+    app.add_middleware(DrainingMiddleware)
     register_api_routers(args, app, supported_tasks, model_config)
 
     # Endpoint plugin hooks run after core routers so plugins can inspect them.

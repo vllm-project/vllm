@@ -3,6 +3,7 @@
 from collections.abc import Awaitable
 from http import HTTPStatus
 
+import regex as re
 from starlette._utils import get_route_path
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
@@ -13,14 +14,17 @@ from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse
 _DRAINING_AVAILABLE_PATHS = frozenset(
     {"/health", "/ping", "/metrics", "/load", "/version"}
 )
+# Retrieving or cancelling a stored background response starts no engine work,
+# and the drain is the client's last chance: the store lives in this process.
+_DRAINING_AVAILABLE_PATTERN = re.compile(r"/v1/responses/[^/]+(?:/cancel)?")
 
 
 class DrainingMiddleware:
     """Reject new HTTP requests with 503 once the server starts shutting down.
 
-    Requests already being handled are not affected, and liveness and metrics
-    routes stay available. `Connection: close` makes pooled clients drop the
-    connection, so their retry reaches another replica.
+    Requests already being handled are not affected, and liveness, metrics and
+    stored-response routes stay available. `Connection: close` makes pooled
+    clients drop the connection, so their retry reaches another replica.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -30,7 +34,8 @@ class DrainingMiddleware:
         if (
             scope["type"] != "http"
             or not getattr(scope["app"].state, "draining", False)
-            or get_route_path(scope) in _DRAINING_AVAILABLE_PATHS
+            or (path := get_route_path(scope)) in _DRAINING_AVAILABLE_PATHS
+            or _DRAINING_AVAILABLE_PATTERN.fullmatch(path)
         ):
             return self.app(scope, receive, send)
 

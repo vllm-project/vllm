@@ -679,10 +679,12 @@ async def test_draining_rejects_new_requests_with_503():
                     json={"model": MODEL_NAME, "prompt": "Hello", "max_tokens": 1},
                 )
 
-        # Requests that arrive before the signal is handled are still served.
+        # Requests admitted before the server starts draining are still
+        # handled: served, or a 500 if the renderer shuts down before one is
+        # tokenized. That race is outside this test, so wait for the first 503.
         deadline = time.monotonic() + _SHUTDOWN_DETECTION_TIMEOUT
         response = await new_request()
-        while response.status_code == 200 and time.monotonic() < deadline:
+        while response.status_code != 503 and time.monotonic() < deadline:
             response = await new_request()
 
         assert response.status_code == 503, response.text

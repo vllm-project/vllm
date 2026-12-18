@@ -11,7 +11,6 @@ from vllm import envs
 from vllm.logger import init_logger
 from vllm.tasks import SupportedTask
 
-from .draining import DrainingMiddleware
 from .log_response import log_response
 
 logger = init_logger(__name__)
@@ -22,9 +21,6 @@ def init_entrypoints_middleware(
     app: FastAPI,
     supported_tasks: tuple["SupportedTask", ...],
 ):
-    # Added first so that it runs inside CORS and authentication.
-    app.add_middleware(DrainingMiddleware)
-
     app.add_middleware(
         CORSMiddleware,
         allow_origins=args.allowed_origins,
