@@ -864,7 +864,7 @@ class OnlineRenderer:
         )
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
-        renderer_chat_params = renderer.resolve_chat_params(
+        chat_params = renderer.resolve_chat_params(
             request.build_chat_params(),
             template_kwargs={"tools": tool_dicts},
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
@@ -888,7 +888,7 @@ class OnlineRenderer:
         else:
             (conversation,), (engine_input,) = await renderer.render_chat_async(
                 [messages],
-                renderer_chat_params,
+                chat_params,
                 tok_params,
                 prompt_extras={
                     k: v
@@ -933,7 +933,7 @@ class OnlineRenderer:
                     tokenizer,
                     request.tools,
                     model_config=self.model_config,
-                    chat_template_kwargs=renderer_chat_params.chat_template_kwargs,
+                    chat_template_kwargs=chat_params.chat_template_kwargs,
                 )
                 prompt_token_ids = extract_prompt_components(
                     self.model_config, engine_input
