@@ -1398,6 +1398,20 @@ class Platform:
                 eplb_config.communicator = "pynccl"
             else:
                 eplb_config.communicator = "torch_gloo"
+                if eplb_config.rebalance:
+                    hint = (
+                        "Install NIXL for GPU-to-GPU transfers, or set "
+                        "--eplb-config.communicator=symm_mem if all EP ranks "
+                        "share one NVLink domain."
+                        if cls._enum == PlatformEnum.CUDA
+                        else "Install NIXL for GPU-to-GPU transfers."
+                    )
+                    logger.warning_once(
+                        "EPLB communicator auto-selected 'torch_gloo', which "
+                        "stages expert weights through CPU memory and can slow "
+                        "rearrangement. %s",
+                        hint,
+                    )
 
         if eplb_config.communicator not in get_args(EPLBCommunicatorBackend):
             raise ValueError(f"Unknown EPLB communicator: {eplb_config.communicator}")
@@ -1409,8 +1423,8 @@ class Platform:
             raise ValueError(
                 f"{eplb_config.communicator} communicator is incompatible with "
                 "async EPLB due to NCCL multi-stream conflicts. Use "
-                "'torch_gloo' or 'nixl' instead, or leave communicator "
-                "unset for automatic selection."
+                "'symm_mem', 'nixl', or 'torch_gloo' instead, or leave "
+                "communicator unset for automatic selection."
             )
 
     @classmethod
