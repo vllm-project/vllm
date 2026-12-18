@@ -947,8 +947,8 @@ class EngineCore:
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
-        return self.scheduler.reset_prefix_cache(
-            reset_running_requests, reset_connector
+        return bool(
+            self.scheduler.reset_prefix_cache(reset_running_requests, reset_connector)
         )
 
     def reset_encoder_cache(self) -> None:
@@ -1002,10 +1002,12 @@ class EngineCore:
         # reset_connector=True so external connectors clear alongside
         # local caches, matching the pause_generation(clear_cache=True)
         # contract. No-op when no connector is configured.
-        if not self.reset_prefix_cache(
-            reset_running_requests=reset_running_requests,
-            reset_connector=reset_connector,
-        ):
+        result = self.scheduler.reset_prefix_cache(
+            reset_running_requests, reset_connector
+        )
+        # Unsupported connector resets (None) stay a no-op for internal cache
+        # clearing; public reset_prefix_cache() reports them as failures.
+        if result is False:
             raise RuntimeError("Failed to reset the KV connector cache.")
         if reset_mm_cache:
             self.reset_mm_cache()

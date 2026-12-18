@@ -3807,7 +3807,7 @@ class Scheduler(SchedulerInterface):
 
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
-    ) -> bool:
+    ) -> bool | None:
         """Reset the KV prefix cache.
 
         If reset_running_requests is True, all the running requests will be
@@ -3836,15 +3836,19 @@ class Scheduler(SchedulerInterface):
                 "which is not supported yet."
             )
 
-        if reset_connector:
-            reset_successful = self.reset_connector_cache() and reset_successful
+        connector_successful = self.reset_connector_cache() if reset_connector else True
 
-        if reset_successful and self.aux_output_connector is not None:
+        if not reset_successful or connector_successful is False:
+            return False
+
+        if self.aux_output_connector is not None:
             self.aux_output_connector.reset(clear_dropped=self.connector is None)
 
-        return reset_successful
+        if connector_successful is None:
+            return None
+        return True
 
-    def reset_connector_cache(self) -> bool:
+    def reset_connector_cache(self) -> bool | None:
         if self.connector is None:
             # No connector attached -> nothing to reset, treat as success so
             # callers that unconditionally request a connector reset (e.g. as
@@ -3857,8 +3861,11 @@ class Scheduler(SchedulerInterface):
             )
             return True
 
-        if self.connector.reset_cache() is False:
+        result = self.connector.reset_cache()
+        if result is False:
             return False
+        if result is None:
+            return None
 
         if self.collect_stats:
             assert self.connector_prefix_cache_stats is not None

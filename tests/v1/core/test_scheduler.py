@@ -3343,6 +3343,56 @@ def test_reset_connector_cache_no_connector_is_no_op_success():
     assert scheduler.reset_prefix_cache(reset_connector=True) is True
 
 
+def test_reset_connector_cache_reports_unsupported_connector(
+    tmp_path,
+):
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
+    )
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        enable_prefix_caching=True,
+        use_kv_connector=True,
+    )
+    assert scheduler.connector is not None
+
+    assert scheduler.reset_connector_cache() is None
+    assert scheduler.reset_prefix_cache(reset_connector=False) is True
+    assert scheduler.reset_prefix_cache(reset_connector=True) is None
+
+
+def test_reset_prefix_cache_unsupported_connector_resets_aux_output(tmp_path):
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
+    )
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        enable_prefix_caching=True,
+        use_kv_connector=True,
+    )
+    scheduler.aux_output_connector = Mock()
+
+    assert scheduler.reset_prefix_cache(reset_connector=True) is None
+    scheduler.aux_output_connector.reset.assert_called_once_with(clear_dropped=False)
+
+
+def test_reset_prefix_cache_failed_connector_skips_aux_output(tmp_path):
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
+    )
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        enable_prefix_caching=True,
+        use_kv_connector=True,
+    )
+    assert scheduler.connector is not None
+    scheduler.connector.reset_cache = Mock(return_value=False)  # type: ignore[method-assign]
+    scheduler.aux_output_connector = Mock()
+
+    assert scheduler.reset_prefix_cache(reset_connector=True) is False
+    scheduler.aux_output_connector.reset.assert_not_called()
+
+
 @pytest.mark.parametrize(("method", "max_num_reqs"), [("dflash", 4), ("dspark", 5)])
 def test_block_drafters_cap_requests_instead_of_draft_slots(
     tmp_path, method, max_num_reqs

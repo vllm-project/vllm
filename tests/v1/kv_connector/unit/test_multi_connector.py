@@ -201,6 +201,13 @@ class HandshakeTestConnector(ExampleConnector):
         self.received_handshake_metadata = metadata
 
 
+class ResettableConnector(ExampleConnector):
+    def reset_cache(self) -> bool:
+        return self._kv_transfer_config.get_from_extra_config(
+            "reset_cache_success", False
+        )
+
+
 def _handshake_child(agent: str) -> dict[str, Any]:
     return {
         "kv_connector": "HandshakeTestConnector",
@@ -227,6 +234,9 @@ KVConnectorFactory.register_connector(
     "MockDivergentHMAConnector",
     __name__,
     MockDivergentHMAConnector.__name__,
+)
+KVConnectorFactory.register_connector(
+    "ResettableConnector", __name__, ResettableConnector.__name__
 )
 
 
@@ -332,6 +342,75 @@ def test_multi_connector_rejects_multiple_mem_pool_contexts(mc: MultiConnector):
         match="Multiple connectors provide a KV cache memory pool",
     ):
         mc.get_mem_pool_context()
+
+
+@pytest.mark.parametrize(
+    ("connector_configs", "expected"),
+    [
+        (
+            [
+                ("ResettableConnector", True),
+                ("ResettableConnector", True),
+            ],
+            True,
+        ),
+        (
+            [
+                ("ResettableConnector", True),
+                ("ResettableConnector", False),
+            ],
+            False,
+        ),
+        (
+            [
+                ("ResettableConnector", True),
+                ("ExampleConnector", None),
+            ],
+            None,
+        ),
+        (
+            [
+                ("ResettableConnector", False),
+                ("ExampleConnector", None),
+            ],
+            False,
+        ),
+    ],
+)
+def test_multi_connector_reset_cache_reports_all_connector_results(
+    connector_configs: list[tuple[str, bool | None]],
+    expected: bool | None,
+    tmp_path,
+):
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
+    )
+    connectors = []
+    for name, reset_success in connector_configs:
+        connector = {
+            "kv_connector": name,
+            "kv_role": "kv_both",
+            "kv_connector_module_path": __name__,
+        }
+        if reset_success is not None:
+            connector["kv_connector_extra_config"] = {
+                "reset_cache_success": reset_success
+            }
+        connectors.append(connector)
+    vllm_config = create_vllm_config(
+        model=str(tmp_path),
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": connectors},
+    )
+    mc = MultiConnector(
+        vllm_config=vllm_config,
+        role=KVConnectorRole.SCHEDULER,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
+        ),
+    )
+
+    assert mc.reset_cache() is expected
 
 
 def test_cache_hit_sources_delegate_to_selected_connector(mc: MultiConnector):
@@ -762,7 +841,7 @@ def test_range_lookup_repolls_all_sources_after_step_changes(change):
         request = create_request(request_id=99124, num_tokens=160, common_prefix_len=1)
         connector.on_new_request(request)
     else:
-        assert connector.reset_cache()
+        connector.reset_cache()
     assert connector.get_num_new_matched_tokens(request, local) == (None, False)
     assert connector.get_num_new_matched_tokens(request, local) == (96 - local, True)
     assert [c.lookups for c in connector.sub_connectors] == [
