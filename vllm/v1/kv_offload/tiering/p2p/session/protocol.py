@@ -68,7 +68,7 @@ compatible model configurations (model, dtype, block sizes). Mismatches
 are rejected during the handshake.
 """
 
-from vllm.v1.kv_offload.tiering.p2p import MAX_PEER_BLOCKS
+from vllm.v1.kv_offload.tiering.p2p import get_max_peer_blocks
 
 TYPE_KEY = "type"
 
@@ -153,10 +153,12 @@ class ConnectMsg:
         _require(msg, ConnectMsg.AGENT_METADATA, bytes)
         _require_non_neg_int(msg, ConnectMsg.BASE_ADDR)
         _require_pos_int(msg, ConnectMsg.NUM_BLOCKS)
-        if msg[ConnectMsg.NUM_BLOCKS] > MAX_PEER_BLOCKS:
+        max_blocks = get_max_peer_blocks()
+        if msg[ConnectMsg.NUM_BLOCKS] > max_blocks:
             raise ValueError(
                 f"num_blocks: got {msg[ConnectMsg.NUM_BLOCKS]!r}, "
-                f"maximum is {MAX_PEER_BLOCKS}"
+                f"maximum is {max_blocks} (per-peer NIXL descriptor limit; "
+                "override with VLLM_P2P_MAX_PEER_BLOCKS)"
             )
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
         _require(msg, ConnectMsg.HASH_SEED, str)

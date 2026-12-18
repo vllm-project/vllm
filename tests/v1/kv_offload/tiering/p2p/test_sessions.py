@@ -4412,6 +4412,20 @@ class TestConnectMsgValidation:
         with pytest.raises(ValueError, match="num_blocks"):
             ConnectMsg.validate(msg)
 
+    def test_max_peer_blocks_env_override(self, monkeypatch):
+        monkeypatch.setenv("VLLM_P2P_MAX_PEER_BLOCKS", "4")
+        msg = self._valid_msg()
+        msg[ConnectMsg.NUM_BLOCKS] = 4
+        ConnectMsg.validate(msg)
+        msg[ConnectMsg.NUM_BLOCKS] = 5
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+            ConnectMsg.validate(msg)
+
+        monkeypatch.setenv("VLLM_P2P_MAX_PEER_BLOCKS", "0")
+        msg[ConnectMsg.NUM_BLOCKS] = 1
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+            ConnectMsg.validate(msg)
+
     def test_block_len_zero(self):
         msg = self._valid_msg()
         msg[ConnectMsg.BLOCK_LEN] = 0

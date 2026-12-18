@@ -48,7 +48,7 @@ from vllm.distributed.nixl_utils import NixlWrapper as _NixlAgent
 from vllm.distributed.nixl_utils import nixl_agent_config as _NixlAgentConfig
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.tiering.nixl_params import to_nixl_param
-from vllm.v1.kv_offload.tiering.p2p import MAX_PEER_BLOCKS
+from vllm.v1.kv_offload.tiering.p2p import get_max_peer_blocks
 from vllm.v1.kv_offload.tiering.p2p.data.base import (
     CancelMode,
     ConnectCompatField,
@@ -305,6 +305,15 @@ class NixlTransport(DataTransport):
         return {key: to_nixl_param(value) for key, value in params.items()}
 
     def _init(self, view: memoryview) -> None:
+        max_blocks = get_max_peer_blocks()
+        if type(self._num_blocks) is not int or not 1 <= self._num_blocks <= max_blocks:
+            raise ValueError(
+                f"num_blocks: got {self._num_blocks!r}, "
+                f"expected integer in [1, {max_blocks}] "
+                "(per-peer NIXL descriptor limit; override with "
+                "VLLM_P2P_MAX_PEER_BLOCKS)"
+            )
+
         if _NixlAgent is None:
             return
 
@@ -339,12 +348,6 @@ class NixlTransport(DataTransport):
                 params["num_threads"] = str(self._num_threads)
             params.update(self._ucx_backend_params)
             self._agent.create_backend("UCX", params)
-
-        if self._num_blocks > MAX_PEER_BLOCKS:
-            raise ValueError(
-                f"num_blocks: got {self._num_blocks!r}, "
-                f"maximum is {MAX_PEER_BLOCKS}"
-            )
 
         total_size = self._num_blocks * self._block_len
         reg_descs = [(self._base_addr, total_size, 0, "")]
@@ -388,12 +391,15 @@ class NixlTransport(DataTransport):
         num_blocks: int,
         block_len: int,
     ) -> Future[None]:
-        if type(num_blocks) is not int or not 1 <= num_blocks <= MAX_PEER_BLOCKS:
+        max_blocks = get_max_peer_blocks()
+        if type(num_blocks) is not int or not 1 <= num_blocks <= max_blocks:
             future: Future[None] = Future()
             future.set_exception(
                 ValueError(
                     f"num_blocks: got {num_blocks!r}, "
-                    f"expected integer in [1, {MAX_PEER_BLOCKS}]"
+                    f"expected integer in [1, {max_blocks}] "
+                    "(per-peer NIXL descriptor limit; override with "
+                    "VLLM_P2P_MAX_PEER_BLOCKS)"
                 )
             )
             return future

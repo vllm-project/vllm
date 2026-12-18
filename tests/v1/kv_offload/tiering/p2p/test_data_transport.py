@@ -103,17 +103,66 @@ class TestNixlRegistrationRollback:
         transport.remove_remote_peer("peer:max")
         assert not registered
 
-    def test_local_num_blocks_over_limit_rejected_before_registration(
-        self, monkeypatch
+    @pytest.mark.parametrize("has_agent", [True, False])
+    def test_local_num_blocks_over_limit_rejected_before_agent_init(
+        self, monkeypatch, has_agent
     ):
-        agent = MagicMock()
-        monkeypatch.setattr(nixl_module, "_NixlAgent", lambda *args: agent)
+        agent_cls = MagicMock() if has_agent else None
+        agent_cfg = MagicMock()
+        monkeypatch.setattr(nixl_module, "_NixlAgent", agent_cls)
+        monkeypatch.setattr(nixl_module, "_NixlAgentConfig", agent_cfg)
+        view = np.zeros((MAX_PEER_BLOCKS + 1, 1), dtype=np.uint8)
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+            NixlTransport("test:oversized", memoryview(view))
+        if has_agent:
+            agent_cls.assert_not_called()
+            agent_cfg.assert_not_called()
+
+    def test_local_zero_blocks_rejected_before_agent_init(self, monkeypatch):
+        agent_cls = MagicMock()
+        agent_cfg = MagicMock()
+        monkeypatch.setattr(nixl_module, "_NixlAgent", agent_cls)
+        monkeypatch.setattr(nixl_module, "_NixlAgentConfig", agent_cfg)
+        empty_view = np.zeros((0, 16), dtype=np.uint8)
+        with pytest.raises(ValueError):
+            NixlTransport("test:zero-blocks", memoryview(empty_view))
+        agent_cls.assert_not_called()
+        agent_cfg.assert_not_called()
+
+        transport = NixlTransport(
+            "test:direct-init", memoryview(np.zeros((1, 16), dtype=np.uint8))
+        )
+        try:
+            agent_cls.reset_mock()
+            agent_cfg.reset_mock()
+            transport._num_blocks = 0
+            with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+                transport._init(transport._view)
+            agent_cls.assert_not_called()
+            agent_cfg.assert_not_called()
+        finally:
+            transport.close()
+
+    def test_max_peer_blocks_env_override_and_validation(
+        self, monkeypatch, registration_transport
+    ):
+        monkeypatch.setenv("VLLM_P2P_MAX_PEER_BLOCKS", "4")
+        agent_cls = MagicMock()
+        monkeypatch.setattr(nixl_module, "_NixlAgent", agent_cls)
         monkeypatch.setattr(nixl_module, "_NixlAgentConfig", lambda **kwargs: None)
-        oversized_view = np.zeros((MAX_PEER_BLOCKS + 1, 1), dtype=np.uint8)
-        with pytest.raises(ValueError, match="num_blocks"):
-            NixlTransport("test:oversized", memoryview(oversized_view))
-        agent.register_memory.assert_not_called()
-        agent.get_xfer_descs.assert_not_called()
+        oversized = np.zeros((5, 16), dtype=np.uint8)
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+            NixlTransport("test:env-limit", memoryview(oversized))
+        agent_cls.assert_not_called()
+
+        transport, agent, registered = registration_transport
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+            transport.add_remote_peer("peer:5", b"peer", 0x1000, 5, 1024)
+        agent.add_remote_agent.assert_not_called()
+
+        monkeypatch.setenv("VLLM_P2P_MAX_PEER_BLOCKS", "0")
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+            transport.add_remote_peer("peer:1", b"peer", 0x1000, 1, 1024)
 
     @pytest.mark.parametrize("stage", ["get_xfer_descs", "prep_xfer_dlist"])
     def test_failed_local_initialization_releases_registered_memory(
