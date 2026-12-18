@@ -151,7 +151,8 @@ speculative lookahead pages. Each group uses its own block size and DCP sharding
 including replicated draft groups. Both peers must use this prompt-relative selection;
 mixing it with older tail-relative window clipping is not supported. The extra retained
 tokens depend on the speculative config, so run both instances with the same one: the
-handshake refuses peers whose per-group window reach differs.
+handshake refuses a peer that advertises a different per-group window reach. Peers on
+builds that do not advertise it are not checked.
 
 Without Mamba state, WRITE supports sliding-window groups that hold MLA latents (for
 example DeepSeek-V4.1), including with speculative decoding. Other non-Mamba

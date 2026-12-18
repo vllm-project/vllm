@@ -388,15 +388,18 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
 
 
 @pytest.mark.parametrize(
-    ("mode", "has_mamba", "refused"),
+    ("mode", "has_mamba", "local_reaches", "refused"),
     [
-        (MoRIIOMode.WRITE, False, True),
-        (MoRIIOMode.WRITE, True, True),
-        (MoRIIOMode.READ, True, True),
-        (MoRIIOMode.READ, False, False),
+        (MoRIIOMode.WRITE, False, [0, 7, 0], True),
+        (MoRIIOMode.WRITE, True, [0, 7, 0], True),
+        (MoRIIOMode.READ, True, [0, 7, 0], True),
+        (MoRIIOMode.READ, True, [0, 10, 0], False),
+        (MoRIIOMode.READ, False, [0, 7, 0], False),
     ],
 )
-def test_handshake_window_reach_mismatch(mode, has_mamba, refused, monkeypatch):
+def test_handshake_window_reach_mismatch(
+    mode, has_mamba, local_reaches, refused, monkeypatch
+):
     """Peers that cut sliding-window spans from N - reach must agree on reach."""
     peer = moriio_common.MoRIIOAgentMetadata(
         engine_id="peer",
@@ -424,7 +427,7 @@ def test_handshake_window_reach_mismatch(mode, has_mamba, refused, monkeypatch):
     worker = _FakeWorker(
         mode=mode,
         _has_mamba=has_mamba,
-        sliding_window_reaches=[0, 7, 0],
+        sliding_window_reaches=local_reaches,
         moriio_wrapper=SimpleNamespace(register_remote_engine=register_remote_engine),
         dcp_size=1,
         cp_kv_cache_interleave_size=1,
