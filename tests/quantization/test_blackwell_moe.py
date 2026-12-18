@@ -33,11 +33,10 @@ HF_OVERRIDE_TEXT = {
 HF_OVERRIDE_MM = {
     "text_config": {"num_layers": 4, "num_hidden_layers": 4},
 }
-# NemotronH derives its layer stack from hybrid_override_pattern rather than
-# num_layers/num_hidden_layers; keep one Mamba, one Attention, and one MoE layer.
+# NemotronH derives num_hidden_layers and hybrid_override_pattern from
+# layers_block_type; keep one Mamba, one attention, and one MoE layer ("M*E").
 HF_OVERRIDE_NEMOTRON_H = {
-    "num_hidden_layers": 3,
-    "hybrid_override_pattern": "M*E",
+    "layers_block_type": ["linear_attention", "full_attention", "moe"],
 }
 
 
