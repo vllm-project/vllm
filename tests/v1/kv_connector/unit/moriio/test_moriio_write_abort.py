@@ -241,7 +241,7 @@ def test_possible_submit_failure_releases_source_only(later_layer):
     else:
         h.controls.on_submit = fail
     assert h.writer.schedule_write(task)
-    h.writer._deferred_tasks.append(h.writer._write_task_q.get_nowait())
+    h.writer._deferred_tasks["transfer"] = [h.writer._write_task_q.get_nowait()]
     h.writer._process_deferred_tasks()
     assert h.attempts == ["WRITE"]
     assert not h.writer.abort_before_write(h.task.request_id, h.meta)
