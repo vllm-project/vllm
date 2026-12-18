@@ -581,3 +581,48 @@ def test_fused_post_conv_gating_matches_prep_bitwise(beta_scale: float) -> None:
 
     torch.testing.assert_close(g, g_ref, rtol=0, atol=0)
     torch.testing.assert_close(beta, beta_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA GDN decode")
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_gdn_mtp_batch_invariant(monkeypatch, state_dtype):
+    """Changing the number of CTAs per head must preserve the first request."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    torch.manual_seed(9 if state_dtype == torch.float32 else 3)
+    heads, width = 32, 8
+    with torch.device("cuda"):
+
+        def rand(*shape):
+            return torch.randn(*shape, dtype=torch.bfloat16)
+
+        qkv = rand(width, 2 * heads * 128)
+        a, b = rand(width, heads), rand(width, heads)
+        log_a, bias = torch.randn(heads), torch.randn(heads)
+        gate, weight = rand(width, heads, 128), rand(128)
+        initial = torch.randn(width, heads, 128, 128, dtype=state_dtype)
+
+        def run(n):
+            state = torch.cat([initial[:1], initial.repeat(n, 1, 1, 1)])
+            out = ops.fused_gdn_decode_post_conv_mtp(
+                qkv.repeat(n, 1),
+                a.repeat(n, 1),
+                b.repeat(n, 1),
+                log_a,
+                bias,
+                torch.arange(1, 1 + n * width, dtype=torch.int32).view(n, width),
+                torch.arange(n + 1, dtype=torch.int32) * width,
+                torch.ones(n, dtype=torch.int32),
+                state,
+                gate.repeat(n, 1, 1),
+                weight,
+            )
+            assert torch.count_nonzero(out[:width])
+            return out[:width], state[1 : width + 1]
+
+        expected, expected_state = run(1)
+        for n in (2, 4, 8, 16):
+            actual, state = run(n)
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+            assert torch.equal(
+                state.view(torch.int16), expected_state.view(torch.int16)
+            )
