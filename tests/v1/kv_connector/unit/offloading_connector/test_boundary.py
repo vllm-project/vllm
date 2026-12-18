@@ -259,13 +259,10 @@ def test_decode_state_sources_match_core_decode_resume_idx(
     )
     block_ids = ([], [block.block_id for block in blocks])
     req_status = _req_status(config, request)
+    req_status.update_block_id_groups(block_ids)
     states = collect_finished_decode_states(config, req_status, block_ids)
-    cached_states = resolve_cached_decode_states(
-        config,
-        req_status,
-        block_pool,
-        req_status.num_offloadable_tokens(confirmed_tokens),
-    )
+    limit = req_status.num_offloadable_tokens(confirmed_tokens)
+    cached_states = resolve_cached_decode_states(config, req_status, block_pool, limit)
     assert cached_states == states
 
     if not cached_by_core:
@@ -275,3 +272,6 @@ def test_decode_state_sources_match_core_decode_resume_idx(
     boundary = (core_idx + 1) * mamba_block_size
     assert boundary == round_down(confirmed_tokens, config.scheduler_block_size)
     assert states == [(1, blocks[core_idx].block_id, boundary)]
+
+    del req_status.group_states[1].block_ids[core_idx:]
+    assert resolve_cached_decode_states(config, req_status, block_pool, limit) == []
