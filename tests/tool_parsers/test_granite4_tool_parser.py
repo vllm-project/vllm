@@ -148,12 +148,20 @@ def test_tool_call_parser_complex(min_chunk: int, max_chunk: int, tokenizer):
 
 
 NESTED_END_TAG_ARGUMENTS = {"city": "prefix </tool_call> suffix"}
+# json.dumps writes the inner quotes as \", so the string tracking has to honour
+# the escape: without it the string looks closed and the end tag closes the call.
+NESTED_END_TAG_QUOTED_ARGUMENTS = {"command": 'grep -n "</tool_call>" output.log'}
+
+NESTED_END_TAG_CASES = [
+    pytest.param(NESTED_END_TAG_ARGUMENTS, id="tag-in-string"),
+    pytest.param(NESTED_END_TAG_QUOTED_ARGUMENTS, id="tag-after-escaped-quotes"),
+]
 
 
-def nested_end_tag_input() -> tuple[str, str]:
+def nested_end_tag_input(arguments: dict[str, Any]) -> tuple[str, str]:
     text_before = "Here goes the weather call: \n"
     text_after = " See? I'm a helpful assistant."
-    tool_call = {"name": "get_weather", "arguments": NESTED_END_TAG_ARGUMENTS}
+    tool_call = {"name": "get_weather", "arguments": arguments}
     model_output = (
         text_before
         + "<tool_call> "
@@ -174,9 +182,12 @@ def nested_end_tag_input() -> tuple[str, str]:
         (10_000, 10_000),
     ],
 )
-def test_end_tag_inside_argument_streaming(min_chunk: int, max_chunk: int, tokenizer):
+@pytest.mark.parametrize("arguments", NESTED_END_TAG_CASES)
+def test_end_tag_inside_argument_streaming(
+    min_chunk: int, max_chunk: int, arguments: dict[str, Any], tokenizer
+):
     # A literal end token inside a string argument must not close the tool call.
-    model_output, expected_content = nested_end_tag_input()
+    model_output, expected_content = nested_end_tag_input(arguments)
     request = ChatCompletionRequest(seed=42, model=MODEL, messages=[])
     parser = Granite4ToolParser(tokenizer=tokenizer)
 
@@ -210,13 +221,12 @@ def test_end_tag_inside_argument_streaming(min_chunk: int, max_chunk: int, token
         tool_calls.append({"name": current_name, "arguments": json.loads(current_args)})
 
     assert content == expected_content
-    assert tool_calls == [
-        {"name": "get_weather", "arguments": NESTED_END_TAG_ARGUMENTS}
-    ]
+    assert tool_calls == [{"name": "get_weather", "arguments": arguments}]
 
 
-def test_end_tag_inside_argument_non_streaming(tokenizer):
-    model_output, expected_content = nested_end_tag_input()
+@pytest.mark.parametrize("arguments", NESTED_END_TAG_CASES)
+def test_end_tag_inside_argument_non_streaming(arguments: dict[str, Any], tokenizer):
+    model_output, expected_content = nested_end_tag_input(arguments)
     request = ChatCompletionRequest(seed=42, model=MODEL, messages=[])
     parser = Granite4ToolParser(tokenizer=tokenizer)
 
@@ -225,7 +235,5 @@ def test_end_tag_inside_argument_non_streaming(tokenizer):
     assert result.tools_called
     assert len(result.tool_calls) == 1
     assert result.tool_calls[0].function.name == "get_weather"
-    assert (
-        json.loads(result.tool_calls[0].function.arguments) == NESTED_END_TAG_ARGUMENTS
-    )
+    assert json.loads(result.tool_calls[0].function.arguments) == arguments
     assert result.content == expected_content
