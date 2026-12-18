@@ -80,7 +80,7 @@ def _check_fp8_ag_gemm(
         OnlineQuantizationConfig,
     )
     from vllm.models.common.ops.sequence_parallel import sp_all_gather
-    from vllm.models.common.xpu.ops.ag_gemm import (
+    from vllm.models.common.xpu.fused_gemm_comm.ag_gemm import (
         DeepSymmQuantAgGemm,
         Fp8BlockAgGemm,
         get_ag_gemm,

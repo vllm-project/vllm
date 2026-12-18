@@ -112,7 +112,7 @@ from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
 )
-from vllm.models.common.xpu.ops import get_ag_gemm, get_gemm_rs
+from vllm.models.common.xpu.fused_gemm_comm import get_ag_gemm, get_gemm_rs
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
