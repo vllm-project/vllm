@@ -393,8 +393,31 @@ inline void cutlass_gemm_sm89_fp8_batch_invariant_dispatch(
   STD_TORCH_CHECK(b.scalar_type() ==
                   torch::headeronly::ScalarType::Float8_e4m3fn);
 
-  // keep the CUTLASS config independent of M for batch invariance
-  return sm89_fp8_config_M64::dispatch<InType, OutType, Epilogue>(
+  // Pick the tile by M, but only among configs with 64-deep K tiles on 64-deep
+  // warps and fast accumulation: they sum every output element in the same
+  // order, so a row's result does not depend on M. None of them falls back to
+  // the fallback gemm, which sums in another order: they need at most 81920
+  // bytes of shared memory, and an Ada block can have 101376.
+  using Config = sm89_fp8_config_default;
+  if (a.size(0) <= 16) {
+    using TileShape = typename cutlass::gemm::GemmShape<16, 128, 64>;
+    using WarpShape = typename cutlass::gemm::GemmShape<16, 64, 64>;
+    return vllm::cutlass_gemm_caller<vllm::cutlass_2x_gemm<
+        cutlass::arch::Sm89, enable_sm89_to_sm90, InType, OutType, Epilogue,
+        TileShape, WarpShape, Config::InstructionShape, 5,
+        Config::FP8MathOperator>>(out, a, b,
+                                  std::forward<EpilogueArgs>(args)...);
+  }
+  if (a.size(0) <= 64) {
+    using TileShape = typename cutlass::gemm::GemmShape<64, 128, 64>;
+    using WarpShape = typename cutlass::gemm::GemmShape<32, 64, 64>;
+    return vllm::cutlass_gemm_caller<vllm::cutlass_2x_gemm<
+        cutlass::arch::Sm89, enable_sm89_to_sm90, InType, OutType, Epilogue,
+        TileShape, WarpShape, Config::InstructionShape, 5,
+        Config::FP8MathOperator>>(out, a, b,
+                                  std::forward<EpilogueArgs>(args)...);
+  }
+  return Config::dispatch<InType, OutType, Epilogue>(
       out, a, b, std::forward<EpilogueArgs>(args)...);
 }
 
