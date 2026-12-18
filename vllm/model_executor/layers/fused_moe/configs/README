@@ -10,3 +10,9 @@ and TP4 on A100. Mixtral has intermediate size N = 14336, i.e. for TP2 we have
 N = 7168 and for TP4 we have N = 3584.
 
 See `benchmark/kernels/benchmark_moe.py` on how to generate these config files.
+
+On NVIDIA L40S, the blockwise FP8 configuration for E=128, N=768 and
+block_shape=[128,128] is selected automatically when these settings match.
+It was validated with Qwen/Qwen3-30B-A3B-FP8 at tensor parallel size 1.
+Measured decode-throughput gains come with an increase in time to first
+token for some workloads. Evaluate latency and throughput for the target workload.
