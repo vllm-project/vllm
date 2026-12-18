@@ -621,10 +621,6 @@ class SingleTypeKVCacheManager(ABC):
                 return block.block_hash_num_tokens
         return 0
 
-    def acquire_blocks_for_connector(self, request: Request) -> None:
-        """Reacquire cached blocks missing from the request's block table."""
-        return None
-
     def take_pending_boundary_state_offloads(
         self,
     ) -> list[tuple[str, int, KVCacheBlock, int]]:
@@ -790,6 +786,10 @@ class SingleTypeKVCacheManager(ABC):
     ) -> tuple[int, int]:
         skipped = self.get_num_skipped_tokens(processed_computed_tokens)
         return 0, skipped // self.block_size
+
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Cache blocks retained until the request stops computing."""
+        return None
 
     def cache_blocks_on_free(self, request: Request) -> None:
         """Deprecated. Publish the block cache's retained state on release."""
@@ -2914,14 +2914,7 @@ class MambaManager(SingleTypeKVCacheManager):
         if start_block not in self._mid_block_states.get(request.request_id, ()):
             super().cache_missing_blocks(request, start_block, end_block)
 
-    def acquire_blocks_for_connector(self, request: Request) -> None:
-        if (
-            self.block_pool.use_legacy_cache
-            or not self.prefix_caching
-            or self.retention_interval != 0
-        ):
-            return
-
+    def _acquire_retained_state(self, request: Request) -> None:
         # Decode may have released the last complete snapshot from the table.
         boundary = round_down(
             request.num_computed_tokens - request.num_in_flight_tokens,
@@ -2959,8 +2952,12 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return idx
 
-    def cache_blocks_on_free(self, request: Request) -> None:
-        """Deprecated. Cache the last decode state and deprioritize older ones."""
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Make the latest complete decode state available for transfer."""
+        if not self.block_pool.use_legacy_cache:
+            if self.prefix_caching and self.retention_interval == 0:
+                self._acquire_retained_state(request)
+            return
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(
@@ -2988,6 +2985,11 @@ class MambaManager(SingleTypeKVCacheManager):
                     materialized=True,
                 )
                 self._record_tip(request.request_id, blocks[idx])
+
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Cache the held latest decode-crossed boundary state and deprioritize
+        superseded states."""
+        self.cache_retained_blocks(request)
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 

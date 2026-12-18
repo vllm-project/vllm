@@ -8330,7 +8330,7 @@ def test_finished_decode_state_for_connector(state):
     if state == "evicted":
         pool.evict_blocks({blocks[1].block_id})
 
-    manager.acquire_blocks_for_connector(req)
+    manager.cache_retained_blocks(req)
     ids = manager.get_block_ids_for_computed_tokens(
         req.request_id, req.num_computed_tokens
     )
