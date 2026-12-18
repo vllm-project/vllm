@@ -20,7 +20,7 @@ use crate::managers::{
 
 fn is_sliding_window_block_reachable(
     block_size: usize,
-    window_size: usize,
+    sliding_window_reach: usize,
     alignment_tokens: usize,
     block_index: usize,
     retention_interval: Option<usize>,
@@ -29,7 +29,7 @@ fn is_sliding_window_block_reachable(
     if !alignment_tokens.is_multiple_of(block_size) {
         return true;
     }
-    let need = window_size.saturating_sub(1).div_ceil(block_size);
+    let need = sliding_window_reach.div_ceil(block_size);
     let segment_tokens = match retention_interval {
         None => Some(alignment_tokens),
         Some(0) => None,
@@ -96,6 +96,10 @@ impl SlidingWindowManager {
         })
     }
 
+    fn sliding_window_reach(&self) -> usize {
+        self.window_size.saturating_sub(1) + self.extra_retained_tokens
+    }
+
     fn is_block_reachable(
         &self,
         coord: &CoordConfig,
@@ -105,7 +109,7 @@ impl SlidingWindowManager {
     ) -> bool {
         is_sliding_window_block_reachable(
             self.block_size,
-            self.window_size,
+            self.sliding_window_reach(),
             coord.cache_hit_alignment_tokens,
             block_index,
             retention_interval,
@@ -397,7 +401,7 @@ impl PrefixCacheManager for SlidingWindowManager {
             return Ok((group_ids.iter().map(|_| BlockTable::default()).collect(), 0));
         }
 
-        let required_contiguous = self.window_size.saturating_sub(1).div_ceil(block_size).max(1);
+        let required_contiguous = self.sliding_window_reach().div_ceil(block_size).max(1);
         let mut matched: Vec<Vec<u32>> =
             group_ids.iter().map(|_| Vec::with_capacity(required_contiguous)).collect();
         let mut cached = Vec::with_capacity(group_ids.len());
@@ -485,7 +489,7 @@ impl PrefixCacheManager for SlidingWindowManager {
         if !self.prefix_cacheable {
             return Ok(());
         }
-        let window_size = self.window_size;
+        let sliding_window_reach = self.sliding_window_reach();
         let block_size = self.block_size;
         let group_id = self.group_id;
         let retention_interval = coord.retention_interval;
@@ -506,7 +510,7 @@ impl PrefixCacheManager for SlidingWindowManager {
             |block_index| {
                 is_sliding_window_block_reachable(
                     block_size,
-                    window_size,
+                    sliding_window_reach,
                     alignment_tokens,
                     block_index,
                     retention_interval,

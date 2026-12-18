@@ -25,7 +25,6 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashListWithBlockSize,
 )
-from vllm.v1.core.sched.output import BlockIdGroup
 
 logger = init_logger(__name__)
 
@@ -234,10 +233,10 @@ class RequestTracker:
 
     def update(
         self,
-        new_block_ids: tuple[BlockIdGroup, ...] | BlockIdGroup,
+        new_block_ids: tuple[list[int], ...] | list[int],
     ) -> None:
-        # Backward-compat: accept a single group (broadcast to single group).
-        if not isinstance(new_block_ids, tuple):
+        # Backward-compat: accept a single list (broadcast to single group).
+        if isinstance(new_block_ids, list):
             new_block_ids = (new_block_ids,)
         if len(new_block_ids) != len(self.allocated_block_ids):
             raise ValueError(
@@ -246,8 +245,8 @@ class RequestTracker:
                 f"{len(new_block_ids)}"
             )
         for existing, new in zip(self.allocated_block_ids, new_block_ids, strict=True):
-            if len(new) > 0:
-                existing.extend(new if isinstance(new, list) else new.tolist())
+            if new:
+                existing.extend(new)
 
 
 class BoundaryPut(NamedTuple):

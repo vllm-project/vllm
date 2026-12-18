@@ -272,6 +272,8 @@ When dynamically loading LoRA adapters, you may need to replace an existing adap
 
 When `load_inplace=True`, vLLM will replace the existing adapter with the new one.
 
+`load_inplace` only applies when loading an adapter, not on generation requests. Offline, reload with `llm.llm_engine.add_lora(LoRARequest(..., load_inplace=True))` (or `await engine.add_lora(...)` for `AsyncLLM`), then send requests with the same `lora_int_id` and `load_inplace=False`.
+
 Example request to load or replace a LoRA adapter with the same name:
 
 ```bash

@@ -37,11 +37,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_dcp_kv_block_size,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.sched.output import (
-    KVConnectorBlockState,
-    SchedulerOutput,
-    to_block_id_list,
-)
+from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
@@ -768,7 +764,7 @@ class UMBPStoreConnectorScheduler:
                 )
                 tracked_request = self._requests.get(request.req_id)
                 selected_block_ids = tuple(
-                    to_block_id_list(request.block_ids[group_id])
+                    request.block_ids[group_id]
                     for group_id in (self.kv_cache_config.prefix_cacheable_group_ids)
                 )
                 store_plans = (
@@ -922,7 +918,7 @@ class UMBPStoreConnectorScheduler:
                 or scheduler_output.preempted_req_ids
                 or any(
                     (block_ids := cached_reqs.new_block_ids[index]) is not None
-                    and any(len(group) > 0 for group in block_ids)
+                    and any(block_ids)
                     for index in range(len(cached_reqs.req_ids))
                 )
             ):
@@ -1449,9 +1445,7 @@ class UMBPStoreConnectorScheduler:
         block_groups = (
             block_ids_override
             if block_ids_override is not None
-            else tuple(
-                to_block_id_list(request.block_ids[group_id]) for group_id in group_ids
-            )
+            else tuple(request.block_ids[group_id] for group_id in group_ids)
         )
         candidate_ranges = {
             group_id: range(

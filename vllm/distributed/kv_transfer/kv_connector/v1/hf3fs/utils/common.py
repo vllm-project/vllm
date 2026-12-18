@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
-from vllm.v1.core.sched.output import to_block_id_list
 from vllm.v1.request import Request
 
 
@@ -79,14 +78,12 @@ class RequestSchedulingState:
 
     def _normalize_block_ids(self, block_ids) -> list[int]:
         """Normalize block_ids to list format."""
-        if block_ids is None or len(block_ids) == 0:
+        if not block_ids:
             return []
         if isinstance(block_ids, tuple):
-            return to_block_id_list(block_ids[0])
+            return block_ids[0] if block_ids else []
         if isinstance(block_ids, list):
             return block_ids
-        if hasattr(block_ids, "tolist"):
-            return block_ids.tolist()
         return []
 
 

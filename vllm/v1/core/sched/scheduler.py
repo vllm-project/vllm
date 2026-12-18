@@ -51,7 +51,6 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
-    BlockIdGroup,
     CachedRequestData,
     GrammarOutput,
     IterationDetails,
@@ -959,7 +958,7 @@ class Scheduler(SchedulerInterface):
                 [] if self.is_mm_encoder_only else None
             )
             evictions: list[tuple[str, int]] = []
-            new_encoder_compute_budget = encoder_compute_budget
+            encoder_compute_cost = 0
             new_cache_hits: list[int] | None = None
             if request.has_encoder_inputs:
                 new_cache_hits = []
@@ -978,6 +977,9 @@ class Scheduler(SchedulerInterface):
                     shift_computed_tokens=self.num_prefill_lookahead,
                     publication_inputs=publication_inputs,
                     new_cache_hits=new_cache_hits,
+                )
+                encoder_compute_cost = (
+                    encoder_compute_budget - new_encoder_compute_budget
                 )
 
             num_new_tokens = self._clip_prefill_chunk_end(
@@ -1073,6 +1075,9 @@ class Scheduler(SchedulerInterface):
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            self.kv_cache_manager.evict_uncomputed_blocks(
+                                preempted_req_id, preempted_req.num_computed_tokens
+                            )
                             if preempted_encoder_inputs:
                                 del scheduled_encoder_inputs[preempted_req_id]
                                 # Restore encoder compute budget if the preempted
@@ -1159,7 +1164,7 @@ class Scheduler(SchedulerInterface):
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
-                encoder_compute_budget = new_encoder_compute_budget
+                encoder_compute_budget -= encoder_compute_cost
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 self._allocate_encoder_inputs(
                     request,
@@ -1898,7 +1903,7 @@ class Scheduler(SchedulerInterface):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids_for_worker(),
+                req_to_new_blocks[req.request_id].get_block_ids(packed=True),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
                 # Recomputing a failed KV load can roll a request back below them.
@@ -2241,7 +2246,7 @@ class Scheduler(SchedulerInterface):
     ) -> CachedRequestData:
         req_ids: list[str] = []
         new_token_ids: list[list[int]] = []
-        new_block_ids: list[tuple[BlockIdGroup, ...] | None] = []
+        new_block_ids: list[tuple[list[int], ...] | None] = []
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
 
@@ -2266,7 +2271,7 @@ class Scheduler(SchedulerInterface):
                 ]
                 new_token_ids.append(token_ids)
             new_block_ids.append(
-                req_to_new_blocks[req_id].get_block_ids_for_worker(allow_none=True)
+                req_to_new_blocks[req_id].get_block_ids(allow_none=True)
             )
             num_computed_tokens.append(req.num_computed_tokens)
             num_output_tokens.append(
@@ -3046,9 +3051,11 @@ class Scheduler(SchedulerInterface):
                     )
                 )
 
-        # KV Connector: update state for finished KV Transfers.
-        if kv_connector_output:
-            self._update_from_kv_xfer_finished(kv_connector_output)
+        # Drain scheduler-side KV completions when TP=1 returns None on 0-token steps.
+        if self.connector is not None:
+            self._update_from_kv_xfer_finished(
+                kv_connector_output or KVConnectorOutput()
+            )
 
         # EC Connector: update state from worker-side EC connector output.
         if self.ec_connector is not None and ec_connector_output:

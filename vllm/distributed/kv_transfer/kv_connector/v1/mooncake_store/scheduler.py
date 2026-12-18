@@ -32,7 +32,7 @@ from vllm.v1.core.kv_cache_utils import (
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.sched.output import SchedulerOutput, to_block_id_list
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     get_reusable_prefix_length,
@@ -362,8 +362,7 @@ class MooncakeStoreScheduler:
             )
 
             unfolded_block_ids = tuple(
-                to_block_id_list(request.block_ids[group_id])
-                for group_id in self._store_group_ids
+                request.block_ids[group_id].copy() for group_id in self._store_group_ids
             )
 
             prefill_tokens = request.prefill_token_ids

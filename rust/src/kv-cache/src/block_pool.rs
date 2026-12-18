@@ -322,9 +322,13 @@ impl BlockPool {
     }
 
     pub(crate) fn allocate_into(&mut self, count: usize, out: &mut Vec<u32>) -> Result<()> {
+        let start = out.len();
         out.reserve(count);
         for _ in 0..count {
             out.push(self.allocate()?);
+        }
+        if count > 1 {
+            out[start..].sort_unstable();
         }
         Ok(())
     }

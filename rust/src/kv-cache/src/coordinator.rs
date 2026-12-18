@@ -947,6 +947,28 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
+    pub fn evict_uncomputed_blocks(&mut self, request_id: &str, num_computed_tokens: usize) {
+        let Some(req_id) = self.req_ids.get(request_id) else {
+            return;
+        };
+        let mut to_evict = Vec::new();
+        for mgr in &self.managers {
+            for &block_id in mgr.request_block_slice(req_id) {
+                if block_id != 0
+                    && self.pool.is_block_unmaterialized(block_id)
+                    && self.pool.hash_num_tokens(block_id) > num_computed_tokens
+                {
+                    to_evict.push(block_id);
+                }
+            }
+        }
+        to_evict.sort_unstable();
+        to_evict.dedup();
+        for block_id in to_evict {
+            self.pool.maybe_evict_cached_block(block_id);
+        }
+    }
+
     pub fn reset_prefix_cache(&mut self) -> bool {
         let reset = self.pool.reset_prefix_cache();
         if reset {

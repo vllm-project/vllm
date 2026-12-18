@@ -8,11 +8,11 @@ import importlib.util
 import random
 import sysconfig
 import weakref
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
 import torch
 
@@ -61,7 +61,6 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
-from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 from vllm.v1.structured_output import StructuredOutputManager
 
 
@@ -554,7 +553,7 @@ def test_rust_manager_factory_routes_qwen_style_hybrid_groups():
 
 def test_rust_deepseek_v41_bounded_replay_and_batch_scheduler_parity(monkeypatch):
     """Verify DeepSeek-V4.1-Flash bounded replay, CircularBuffer, batch decode,
-    mid-batch OOM preemption fallback, and Msgpack/NumPy worker handoff."""
+    mid-batch OOM preemption fallback, and packed array('i') worker handoff."""
     pytest.importorskip("vllm._rust_kv_cache")
 
     block_size = 64
@@ -683,13 +682,16 @@ def test_rust_deepseek_v41_bounded_replay_and_batch_scheduler_parity(monkeypatch
                 replay_starts[nr.req_id] = nr.replay_start
                 first_chunk_tokens[nr.req_id] = out.num_scheduled_tokens[nr.req_id]
                 if use_rust:
-                    assert all(isinstance(g, np.ndarray) for g in nr.block_ids)
-                    nr.__setstate__(nr.__dict__.copy())
-                    encoded = MsgpackEncoder().encode(nr.block_ids)
-                    decoded = MsgpackDecoder(tuple[np.ndarray, ...]).decode(encoded)
-                    assert tuple(len(g) for g in decoded) == tuple(
-                        len(g) for g in nr.block_ids
+                    assert all(
+                        isinstance(g, array) and g.typecode == "i"
+                        for g in nr.packed_block_ids
                     )
+                    assert nr.block_ids == tuple(
+                        g.tolist() for g in nr.packed_block_ids
+                    )
+                    assert "_block_id_lists" not in nr.__getstate__()
+                    restored = copy.deepcopy(nr)
+                    assert restored.packed_block_ids == nr.packed_block_ids
             sched.update_from_output(out, step_out(out, reqs))
 
         decode_appends: list[int] = []
@@ -2757,9 +2759,9 @@ def test_rust_kv_cache_manager_env_modes(monkeypatch):
     assert isinstance(sched_forced.kv_cache_manager, RustKVCacheManager)
 
 
-def test_rust_scheduler_output_ndarray_contract_with_connectors(monkeypatch):
-    """Scheduler emits packed int32 NumPy block IDs on a single unified path,
-    and scheduler-side KV connectors + __setstate__ consume them cleanly."""
+def test_rust_scheduler_output_packed_array_contract_with_connectors(monkeypatch):
+    """Scheduler emits packed array('i') block IDs on NewRequestData and lazy
+    list[int] views via .block_ids, consumed cleanly by KV connectors."""
     pytest.importorskip("vllm._rust_kv_cache")
 
     from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
@@ -2775,7 +2777,6 @@ def test_rust_scheduler_output_ndarray_contract_with_connectors(monkeypatch):
     from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
         RequestTracker as UMBPRequestTracker,
     )
-    from vllm.v1.core.sched.output import NewRequestData, to_block_id_list
 
     monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "1")
     sched = create_scheduler(
@@ -2785,19 +2786,27 @@ def test_rust_scheduler_output_ndarray_contract_with_connectors(monkeypatch):
         max_num_seqs=4,
         num_blocks=256,
     )
-    # 1. 40-token prompt (reproduces HF3FS / LMCache native tuple.copy() failure)
-    # 2. 1120-token chunked prefill (> 32 blocks per chunk, reproduces
-    #    MooncakeStore ndarray .extend() and ambiguous truth value failures).
     short_req = make_request("r_short", list(range(40)), 16, sha256)
     sched.add_request(short_req)
     out_short = sched.schedule()
     short_data = out_short.scheduled_new_reqs[0]
-    assert isinstance(short_data.block_ids[0], np.ndarray)
+    assert (
+        isinstance(short_data.packed_block_ids[0], array)
+        and short_data.packed_block_ids[0].typecode == "i"
+    )
+    assert isinstance(short_data.block_ids[0], list)
+    assert short_data.block_ids[0] == short_data.packed_block_ids[0].tolist()
+    assert "_block_id_lists" not in short_data.__getstate__()
 
-    # __setstate__ / untrack_long_lists skips ndarray cleanly.
+    # __getstate__ / __setstate__ and deepcopy preserve packed_block_ids
+    # without carrying cached list views.
+    from vllm.v1.core.sched.output import NewRequestData
+
     restored = NewRequestData.__new__(NewRequestData)
-    restored.__setstate__(short_data.__dict__.copy())
-    assert np.array_equal(restored.block_ids[0], short_data.block_ids[0])
+    restored.__setstate__(short_data.__getstate__())
+    assert restored.packed_block_ids == short_data.packed_block_ids
+    assert restored.block_ids == short_data.block_ids
+    assert copy.deepcopy(short_data).packed_block_ids == short_data.packed_block_ids
 
     long_req = make_request("r_long", list(range(1120)), 16, sha256)
     sched.add_request(long_req)
@@ -2806,9 +2815,13 @@ def test_rust_scheduler_output_ndarray_contract_with_connectors(monkeypatch):
     long_new = out1.scheduled_new_reqs[0]
     long_idx = out2.scheduled_cached_reqs.req_ids.index("r_long")
     long_cached = out2.scheduled_cached_reqs.new_block_ids[long_idx]
-    assert isinstance(long_new.block_ids[0], np.ndarray)
-    assert long_cached is not None and isinstance(long_cached[0], np.ndarray)
-    expected_long = long_new.block_ids[0].tolist() + long_cached[0].tolist()
+    assert (
+        isinstance(long_new.packed_block_ids[0], array)
+        and long_new.packed_block_ids[0].typecode == "i"
+    )
+    assert isinstance(long_new.block_ids[0], list)
+    assert long_cached is not None and isinstance(long_cached[0], list)
+    expected_long = long_new.block_ids[0] + long_cached[0]
 
     # HF3FS: new request init + chunked update.
     hf3fs_sched = HF3FSKVConnector.__new__(HF3FSKVConnector)
@@ -2841,27 +2854,27 @@ def test_rust_scheduler_output_ndarray_contract_with_connectors(monkeypatch):
     mc_tracker = MooncakeRequestTracker(
         req_id="r_long",
         token_len=528,
-        allocated_block_ids=(to_block_id_list(long_new.block_ids[0]),),
+        allocated_block_ids=(long_new.block_ids[0].copy(),),
     )
     mc_tracker.update(long_cached)
     assert mc_tracker.allocated_block_ids[0] == expected_long
     assert all(type(b) is int for b in mc_tracker.allocated_block_ids[0])
 
-    # UMBP: multi-step update_blocks on ndarray.
+    # UMBP: multi-step update_blocks.
     umbp_tracker = UMBPRequestTracker()
     umbp_tracker.update_blocks(long_new.block_ids)
     umbp_tracker.update_blocks(long_cached)
     assert umbp_tracker.block_ids[0] == expected_long
     assert all(type(b) is int for b in umbp_tracker.block_ids[0])
 
-    # yield_req_data normalizes to pure tuple[list[int], ...] for NIXL / offload.
+    # yield_req_data returns pure tuple[list[int], ...] for NIXL / offload.
     yielded = dict(
         (req_id, (groups, full)) for req_id, groups, full in yield_req_data(out1)
     )
     groups, full = yielded["r_long"]
     assert full is True and groups is not None
     assert isinstance(groups[0], list) and all(type(b) is int for b in groups[0])
-    assert groups[0] == long_new.block_ids[0].tolist()
+    assert groups[0] == long_new.block_ids[0]
 
 
 @pytest.mark.parametrize(
@@ -3375,7 +3388,7 @@ def _build_real_fuzz_profile(model_arch: str) -> _FuzzModelProfile:
 def _blocks_to_lists(ids: Any) -> Any:
     if ids is None:
         return None
-    return tuple(g.tolist() if isinstance(g, np.ndarray) else list(g) for g in ids)
+    return tuple(g.tolist() if isinstance(g, array) else list(g) for g in ids)
 
 
 def _assert_kv_blocks_equal(py_b: Any, rs_b: Any) -> None:
@@ -3384,8 +3397,12 @@ def _assert_kv_blocks_equal(py_b: Any, rs_b: Any) -> None:
         return
     assert rs_b.get_block_ids() == py_b.get_block_ids()
     assert rs_b.get_block_ids(allow_none=True) == py_b.get_block_ids(allow_none=True)
-    assert _blocks_to_lists(rs_b.get_block_ids_for_worker()) == _blocks_to_lists(
-        py_b.get_block_ids_for_worker()
+    rs_packed = rs_b.get_block_ids(packed=True)
+    py_packed = py_b.get_block_ids(packed=True)
+    assert all(isinstance(g, array) and g.typecode == "i" for g in rs_packed)
+    assert rs_packed == py_packed
+    assert rs_b.get_block_ids(allow_none=True, packed=True) == py_b.get_block_ids(
+        allow_none=True, packed=True
     )
     assert (
         rs_b.get_unhashed_block_ids_all_groups()
@@ -3842,7 +3859,7 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
             elif action == "mid" and active:
                 rid = rng.choice(list(active))
                 r_py, r_rs, _, _ = active[rid]
-                sub = rng.choice(["skip", "pin", "zero"])
+                sub = rng.choice(["skip", "pin", "zero", "evict_uncomputed"])
                 if sub == "skip":
                     proc = max(0, r_py.num_computed_tokens - r_py.num_in_flight_tokens)
                     py.remove_skipped_blocks(
@@ -3866,6 +3883,10 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                         py.touch_block_ids(sample)
                         rs.touch_block_ids(sample)
                         pinned.append((sample, step_num + rng.randint(1, 2)))
+                elif sub == "evict_uncomputed":
+                    cutoff = rng.randint(0, r_py.num_computed_tokens)
+                    py.evict_uncomputed_blocks(rid, cutoff)
+                    rs.evict_uncomputed_blocks(rid, cutoff)
                 else:
                     sbs = profile.scheduler_block_size
                     max_start = (r_py.num_computed_tokens // sbs) * sbs
@@ -3963,7 +3984,8 @@ def test_rust_differential_fuzz_scheduler_real_models(
                     r.req_id,
                     r.num_computed_tokens,
                     r.replay_start,
-                    _blocks_to_lists(r.block_ids),
+                    r.packed_block_ids,
+                    r.block_ids,
                 )
                 for r in out.scheduled_new_reqs
             ],

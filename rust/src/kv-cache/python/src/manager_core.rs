@@ -960,6 +960,10 @@ impl KVCacheManagerCore {
         Ok(self.coordinator.pool.evict(block_ids)?)
     }
 
+    fn evict_uncomputed_blocks(&mut self, request_id: &str, num_computed_tokens: usize) {
+        self.coordinator.evict_uncomputed_blocks(request_id, num_computed_tokens);
+    }
+
     fn reset_prefix_cache(&mut self) -> bool {
         self.coordinator.reset_prefix_cache()
     }

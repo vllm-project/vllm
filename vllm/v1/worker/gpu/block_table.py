@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 import torch
 
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
-from vllm.v1.core.sched.output import BlockIdGroup
 from vllm.v1.worker.gpu.buffer_utils import (
     FusedStagedWriter,
     StagedWriteTensor,
@@ -33,7 +32,7 @@ def make_slot_mappings(
 
 
 class BlockTables:
-    # Set by the elastic EP warmup so KV writes land in the null block.
+    # Set by warmups so their KV writes land in the null block.
     redirect_writes_to_null_block = False
 
     def __init__(
@@ -139,7 +138,7 @@ class BlockTables:
     def append_block_ids(
         self,
         req_index: int,
-        new_block_ids: tuple[BlockIdGroup, ...],
+        new_block_ids: tuple[Sequence[int], ...],
         overwrite: bool,
     ) -> None:
         for i in range(self.num_kv_cache_groups):

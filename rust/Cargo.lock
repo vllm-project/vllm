@@ -5610,6 +5610,7 @@ dependencies = [
  "tracing",
  "uuid",
  "vllm-engine-core-client",
+ "vllm-metrics",
  "vllm-shm-object-storage",
 ]
 
