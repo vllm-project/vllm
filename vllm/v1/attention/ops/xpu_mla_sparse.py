@@ -127,7 +127,8 @@ def _bf16_mla_sparse_kernel(
 
         # apply scaling
         qk *= sm_scale
-        qk = tl.where((mask_h[:, None]) & (mask_kv[None, :]), qk, -1.0e30)
+        valid_mask = (mask_h[:, None]) & (mask_kv[None, :])
+        qk = tl.where(valid_mask, qk, -1.0e30)
 
         # load v
         mask_v_d = offs_dv < dim_v
@@ -143,7 +144,7 @@ def _bf16_mla_sparse_kernel(
         # online softmax
         n_e_max = tl.maximum(tl.max(qk, 1), e_max)
         re_scale = tl.exp2(e_max - n_e_max)
-        p = tl.exp2(qk - n_e_max[:, None])
+        p = tl.where(valid_mask, tl.exp2(qk - n_e_max[:, None]), 0.0)
         acc *= re_scale[:, None]
 
         # score @ v
@@ -166,8 +167,9 @@ def _bf16_mla_sparse_kernel(
         sink_scale = tl.exp2(e_max - m_final)
         acc *= sink_scale[:, None]
         e_sum = e_sum * sink_scale + tl.exp2(sink2 - m_final)
-        # A row with no valid key and a -inf sink has e_sum == 0; avoid 0/0.
-        e_sum = tl.where(e_sum == 0.0, 1.0, e_sum)
+
+    # A row with no valid key (and no finite sink) has e_sum == 0; avoid 0/0.
+    e_sum = tl.where(e_sum == 0.0, 1.0, e_sum)
 
     # rescaling
     acc /= e_sum[:, None]
