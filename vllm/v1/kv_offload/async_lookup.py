@@ -36,28 +36,24 @@ are retained until their results are drained, allowing new requests to share
 the same probe; a successful store drops such an orphan instead (see
 mark_present()).
 
-Lookup deadline
----------------
-A probe on storage that stops responding (a hung NFS or CephFS mount) can block
-the worker indefinitely, and every later batch queues behind it. With
-`lookup_timeout_s` set, a lookup still in flight past the deadline resolves as a
-miss, and while the worker has been inside one probe for longer than the
-deadline, flush() resolves new lookups as misses instead of queueing them.
-The blocked probe cannot be interrupted; its late result is discarded.
+Hung storage
+------------
+A probe on storage that stops responding blocks the worker, and every later
+batch queues behind it. A tier that passes a HangWatchdog has drain_results()
+report to it; once the watchdog declares the storage stalled, lookup() answers
+every key as a miss without consulting the worker again.
 """
 
 import queue
 import threading
-import time
 from abc import ABC, abstractmethod
-from collections import deque
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import NamedTuple
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
+from vllm.v1.kv_offload.hang_watchdog import HangWatchdog
 
 logger = init_logger(__name__)
 
@@ -81,13 +77,6 @@ class LookupState:
     request_ids: set[str] = field(default_factory=set)  # requests asking for the lookup
 
 
-class SubmittedBatch(NamedTuple):
-    """A flushed batch, kept until its lookup deadline passes."""
-
-    submitted_at: float
-    entries: list[tuple[OffloadKey, ReqContext, int]]
-
-
 class AsyncLookupManager(ABC):
     """Per-tier async lookup manager for secondary tier existence checks.
 
@@ -109,26 +98,18 @@ class AsyncLookupManager(ABC):
     def __init__(
         self,
         tier_type: str,
-        lookup_timeout_s: float | None = None,
+        hang_watchdog: HangWatchdog | None = None,
     ) -> None:
         """Args:
         tier_type: Tier type identifier, used in thread and log names.
-        lookup_timeout_s: Seconds a lookup may stay in flight before it
-            resolves as a miss. None waits for the probe indefinitely.
+        hang_watchdog: Decides whether the storage behind batch_lookup() has
+            stalled. None waits for every probe indefinitely.
 
         """
-        if lookup_timeout_s is not None and not lookup_timeout_s > 0:
-            raise ValueError(
-                f"lookup_timeout_s must be a positive number, got {lookup_timeout_s!r}"
-            )
         self._tier_type = tier_type
-        self._lookup_timeout_s = lookup_timeout_s
-        # Flushed batches in submission order; only kept with a deadline.
-        self._submitted_batches: deque[SubmittedBatch] = deque()
-        # When the worker entered its current batch_lookup() call, or None
-        # while it is idle. Written by the worker, read by the scheduler.
-        self._probe_started_at: float | None = None
-        self._worker_stalled = False
+        self._hang_watchdog = hang_watchdog
+        # Keys posted to the worker whose results are not drained yet.
+        self._num_in_flight = 0
 
         # key → LookupState; scheduler-owned, no lock needed.
         self._lookup_state: dict[OffloadKey, LookupState] = {}
@@ -190,6 +171,9 @@ class AsyncLookupManager(ABC):
             None  — result not yet available; retry next step.
 
         """
+        if self._hang_watchdog is not None and self._hang_watchdog.stalled:
+            # Also answers the retries of keys still in flight.
+            return False
         if self._need_to_drain:
             self.drain_results()
             self._need_to_drain = False
@@ -217,37 +201,30 @@ class AsyncLookupManager(ABC):
         self._need_to_drain = True
         batch = self._lookup_batch
         self._lookup_batch = []
-        # A stalled worker would leave new probes queued behind the blocked one.
-        stalled = self._update_worker_stalled()
         in_flight_batch = []
         for key, req_context, generation in batch:
             state = self._lookup_state.get(key)
             if state is None or state.generation != generation:
                 continue
             assert state.phase is LookupPhase.PENDING
-            if stalled:
-                self._supersede(state, False)
-                continue
             state.phase = LookupPhase.IN_FLIGHT
             in_flight_batch.append((key, req_context, generation))
         if in_flight_batch:
+            self._num_in_flight += len(in_flight_batch)
             self._lookup_queue.put(in_flight_batch)
-            if self._lookup_timeout_s is not None:
-                self._submitted_batches.append(
-                    SubmittedBatch(time.monotonic(), in_flight_batch)
-                )
 
     def drain_results(self) -> None:
-        """Apply pending worker results to _lookup_state, then resolve lookups
-        past their deadline as misses.
+        """Apply pending worker results to _lookup_state.
 
         Called from lookup(), flush(), and shutdown() on the scheduler thread.
         """
+        num_drained = 0
         while True:
             try:
                 entries, hits = self._pending_results.get_nowait()
             except queue.Empty:
                 break
+            num_drained += len(entries)
             # Checked here because an assertion in the worker thread would only
             # kill that thread and leave its lookups in flight forever.
             assert len(hits) == len(entries), (
@@ -272,7 +249,11 @@ class AsyncLookupManager(ABC):
                 )
                 state.result = result
                 state.phase = LookupPhase.RESOLVED
-        self._expire_submitted()
+        self._num_in_flight -= num_drained
+        if self._hang_watchdog is not None:
+            self._hang_watchdog.observe_drain(
+                "lookups", num_drained, self._num_in_flight
+            )
 
     def mark_miss(self, keys: Collection[OffloadKey]) -> None:
         """Force the cached verdict for `keys` to False after a failed load, so
@@ -307,7 +288,12 @@ class AsyncLookupManager(ABC):
             if not state.request_ids:
                 del self._lookup_state[key]
                 continue
-            self._supersede(state, True)
+            # Generations are opaque identity tokens compared for equality
+            # only, so bumping one key cannot affect another key's results.
+            state.generation = self._next_generation
+            self._next_generation += 1
+            state.result = True
+            state.phase = LookupPhase.RESOLVED
 
     def cleanup(self, req_id: str) -> None:
         """Release request references, retaining in-flight lookups.
@@ -324,89 +310,19 @@ class AsyncLookupManager(ABC):
     def shutdown(self) -> None:
         """Stop the worker thread and drain completed lookups.
 
-        With a lookup deadline, waits for the worker at most that long: a probe
-        blocked in a system call cannot be interrupted, so the daemon worker is
-        left behind instead of hanging shutdown.
+        With a HangWatchdog, a worker blocked in a probe is left behind once
+        the watchdog gives up on it.
         """
         self._lookup_queue.put(None)  # unblock _worker from _lookup_queue.get()
-        self._thread.join(timeout=self._lookup_timeout_s)
-        if self._thread.is_alive():
-            logger.warning(
-                "Lookup worker for tier %s is still blocked after %.3gs; "
-                "shutting down without it.",
-                self._tier_type,
-                self._lookup_timeout_s,
-            )
+        if self._hang_watchdog is None:
+            self._thread.join()
+        else:
+            self._hang_watchdog.join([self._thread])
         self.drain_results()
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
-
-    def _supersede(self, state: LookupState, result: bool) -> None:
-        """Resolve `state` to `result`; the generation checks in flush() and
-        drain_results() then discard any probe of it still pending or in
-        flight."""
-        # Generations are opaque identity tokens compared for equality only,
-        # so bumping one key cannot affect another key's results.
-        state.generation = self._next_generation
-        self._next_generation += 1
-        state.result = result
-        state.phase = LookupPhase.RESOLVED
-
-    def _update_worker_stalled(self) -> bool:
-        """Whether the worker has been inside one probe past the deadline."""
-        started = self._probe_started_at
-        stalled = (
-            self._lookup_timeout_s is not None
-            and started is not None
-            and time.monotonic() - started > self._lookup_timeout_s
-        )
-        if stalled != self._worker_stalled:
-            self._worker_stalled = stalled
-            if stalled:
-                logger.warning(
-                    "Lookup worker for tier %s has been blocked for over %.3gs; "
-                    "new lookups resolve as misses until it returns.",
-                    self._tier_type,
-                    self._lookup_timeout_s,
-                )
-            else:
-                logger.info("Lookup worker for tier %s recovered.", self._tier_type)
-        return stalled
-
-    def _expire_submitted(self) -> None:
-        """Resolve lookups still in flight past the deadline as misses."""
-        if not self._submitted_batches:
-            return
-        assert self._lookup_timeout_s is not None
-        deadline = time.monotonic() - self._lookup_timeout_s
-        num_expired = 0
-        while (
-            self._submitted_batches
-            and self._submitted_batches[0].submitted_at <= deadline
-        ):
-            for key, _, generation in self._submitted_batches.popleft().entries:
-                state = self._lookup_state.get(key)
-                if (
-                    state is None
-                    or state.generation != generation
-                    or state.phase is not LookupPhase.IN_FLIGHT
-                ):
-                    continue
-                num_expired += 1
-                if state.request_ids:
-                    self._supersede(state, False)
-                else:
-                    del self._lookup_state[key]
-        if num_expired:
-            logger.debug(
-                "%d lookups on tier %s passed the %.3gs deadline; treating "
-                "them as misses.",
-                num_expired,
-                self._tier_type,
-                self._lookup_timeout_s,
-            )
 
     def _worker(self) -> None:
         while True:
@@ -427,7 +343,6 @@ class AsyncLookupManager(ABC):
 
             for req_context, entries in batches.values():
                 keys = [key for key, _ in entries]
-                self._probe_started_at = time.monotonic()
                 try:
                     hits = list(self.batch_lookup(keys, req_context))
                 except Exception as exc:
@@ -438,7 +353,6 @@ class AsyncLookupManager(ABC):
                         exc,
                     )
                     hits = [False] * len(keys)
-                self._probe_started_at = None
 
                 # Post each completed request group before processing the next
                 # group. The lists are not modified after they are enqueued.

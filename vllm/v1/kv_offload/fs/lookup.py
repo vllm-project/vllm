@@ -15,6 +15,7 @@ except ImportError:
 from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.hang_watchdog import HangWatchdog
 
 
 class FsAsyncLookupManager(AsyncLookupManager):
@@ -25,9 +26,9 @@ class FsAsyncLookupManager(AsyncLookupManager):
         file_mapper: FileMapper,
         tier_type: str,
         all_ranks: bool = False,
-        lookup_timeout_s: float | None = None,
+        hang_watchdog: HangWatchdog | None = None,
     ) -> None:
-        super().__init__(tier_type=tier_type, lookup_timeout_s=lookup_timeout_s)
+        super().__init__(tier_type=tier_type, hang_watchdog=hang_watchdog)
         self._file_mapper = file_mapper
         # Direct FS: each worker reads its own file, so a hit needs all of them.
         self._all_ranks = all_ranks
