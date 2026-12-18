@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDS offloading worker — direct GPU<->NVMe via cuFile sync API."""
 
+from concurrent.futures import Future
 from typing import Any
 
 import torch
 
 from vllm.platforms import current_platform
-from vllm.v1.kv_offload.base import CanonicalKVCaches
+from vllm.v1.kv_offload.base import CanonicalKVCaches, IOCompletion
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
     CUfileBoolConfigParameter,
@@ -21,6 +22,33 @@ from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
     cuFileWrite,
 )
 from vllm.v1.kv_offload.fs.worker import DirectIOFSWorker, FileOp
+
+
+class _GDSIoCompletion:
+    """Future completion that records a CUDA event when the I/O thread finishes."""
+
+    __slots__ = ("_future", "event")
+
+    def __init__(
+        self,
+        future: Future,
+        stream: torch.cuda.Stream,
+        device: torch.device,
+    ):
+        self._future = future
+        self.event = torch.Event()
+
+        def _record(_future: Future) -> None:
+            with torch.accelerator.device_index(device.index):
+                self.event.record(stream)
+
+        future.add_done_callback(_record)
+
+    def done(self) -> bool:
+        return self._future.done()
+
+    def result(self, timeout: float | None = None) -> object:
+        return self._future.result(timeout)
 
 
 class GDSOffloadingWorker(DirectIOFSWorker):
@@ -58,6 +86,32 @@ class GDSOffloadingWorker(DirectIOFSWorker):
             root_dir=root_dir,
             max_io_threads=int(extra_config.get("gds_max_io_threads", 32)),
         )
+        self._device = device
+        self._io_done_stream = torch.cuda.Stream(device=device)
+
+    def submit_io(
+        self,
+        file_ops: list[tuple[str, list[FileOp]]],
+        is_store: bool,
+        ready_event: torch.Event,
+    ) -> list[IOCompletion]:
+        completions: list[IOCompletion] = []
+        for future in super().submit_io(file_ops, is_store, ready_event):
+            assert isinstance(future, Future)
+            completions.append(
+                _GDSIoCompletion(future, self._io_done_stream, self._device)
+            )
+        return completions
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        compute_stream = torch.accelerator.current_stream()
+        for job_id in job_ids:
+            transfer = self._transfers.get(job_id)
+            if transfer is None:
+                continue
+            for completion in transfer.completions:
+                assert isinstance(completion, _GDSIoCompletion)
+                compute_stream.wait_event(completion.event)
 
     def open_driver(self) -> None:
         # Staged parameters only apply at driver load, so this must come
