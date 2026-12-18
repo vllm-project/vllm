@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import io
+import os
 import sys
 import tracemalloc
 from pathlib import Path
@@ -253,6 +254,37 @@ def test_opencv_video_metadata_matches_sampled_frame_timeline(tmp_path):
     assert metadata["duration"] == pytest.approx(2.0)
     assert metadata["frames_indices"] == [0, 3, 6, 9]
     assert metadata["total_num_frames"] == 4
+
+
+def _media_opencv_decode_worker_abort(*args, **kwargs):
+    """Module-level abort so spawn can pickle the worker for VideoMediaIO tests."""
+    os._exit(1)
+
+
+def test_video_media_io_survives_opencv_decode_worker_abort(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """VideoMediaIO rejects a crashed OpenCV child instead of dying itself."""
+    from vllm.multimodal.video_decoders import opencv as opencv_decoders
+
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    opencv_decoders._reset_decode_pool()
+
+    data = _write_opencv_test_video(tmp_path, side=8, num_frames=6)
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(ImageMediaIO(decoded_budget=budget), num_frames=4)
+    with monkeypatch.context() as m:
+        m.setattr(
+            opencv_decoders, "_decode_opencv_worker", _media_opencv_decode_worker_abort
+        )
+        with pytest.raises(ValueError, match="terminated unexpectedly"):
+            video_io.load_bytes(data)
+    assert budget.used == 0
+
+    frames, metadata = video_io.load_bytes(data).media
+    assert frames.shape[0] == 4
+    assert budget.used == frames.nbytes
+    assert metadata["video_backend"] == "opencv"
 
 
 NUM_FRAMES = 10
