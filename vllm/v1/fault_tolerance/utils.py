@@ -21,3 +21,4 @@ class FaultToleranceRequest(msgspec.Struct):
     params: dict[str, Any]
     request_id: str = ""
     ft_orchestrator_epoch: int | None = None
+    ft_request_seq: int | None = None

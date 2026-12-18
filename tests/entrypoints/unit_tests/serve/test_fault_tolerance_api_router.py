@@ -11,6 +11,7 @@ from vllm.entrypoints.serve.fault_tolerance.api_router import router
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 
 ORDER = {"instruction": "retry", "params": {}, "request_id": "round-1"}
+PAIR = {"ft_orchestrator_epoch": 7, "ft_request_seq": 7}
 
 
 @pytest.fixture
@@ -27,33 +28,45 @@ def client(engine_client: AsyncMock) -> TestClient:
 
 
 @pytest.mark.parametrize(
-    ("extra", "epoch"),
+    "extra",
     [
-        ({}, None),
-        ({"ft_orchestrator_epoch": None}, None),
-        ({"ft_orchestrator_epoch": 0}, 0),
-        ({"ft_orchestrator_epoch": 2**63 - 1}, 2**63 - 1),
+        {},
+        {"ft_orchestrator_epoch": None, "ft_request_seq": None},
+        {"ft_orchestrator_epoch": 0, "ft_request_seq": 2**63 - 1},
+        {"ft_orchestrator_epoch": 2**63 - 1, "ft_request_seq": 0},
     ],
 )
-def test_apply_forwards_epoch(
-    client: TestClient, engine_client: AsyncMock, extra: dict, epoch: int | None
+def test_apply_forwards_pair(
+    client: TestClient, engine_client: AsyncMock, extra: dict
 ) -> None:
     response = client.post("/v1/fault_tolerance/apply", json={**ORDER, **extra})
 
     assert response.status_code == 202
     engine_client.handle_fault.assert_awaited_once_with(
-        FaultToleranceRequest(**ORDER, ft_orchestrator_epoch=epoch)
+        FaultToleranceRequest(**ORDER, **extra)
     )
 
 
-@pytest.mark.parametrize("epoch", [-1, 2**63, 1.0, "1", True])
-def test_apply_rejects_invalid_epoch(
-    client: TestClient, engine_client: AsyncMock, epoch: object
+@pytest.mark.parametrize("field", list(PAIR))
+@pytest.mark.parametrize("value", [-1, 2**63, 1.0, "1", True])
+def test_apply_rejects_invalid_pair_value(
+    client: TestClient, engine_client: AsyncMock, field: str, value: object
 ) -> None:
     response = client.post(
-        "/v1/fault_tolerance/apply", json={**ORDER, "ft_orchestrator_epoch": epoch}
+        "/v1/fault_tolerance/apply", json={**ORDER, **PAIR, field: value}
     )
 
     assert response.status_code == 400
-    assert "'ft_orchestrator_epoch'" in response.json()["detail"]
+    assert f"'{field}'" in response.json()["detail"]
+    engine_client.handle_fault.assert_not_awaited()
+
+
+@pytest.mark.parametrize("field", list(PAIR))
+def test_apply_rejects_half_pair(
+    client: TestClient, engine_client: AsyncMock, field: str
+) -> None:
+    response = client.post("/v1/fault_tolerance/apply", json={**ORDER, field: 7})
+
+    assert response.status_code == 400
+    assert all(f"'{name}'" in response.json()["detail"] for name in PAIR)
     engine_client.handle_fault.assert_not_awaited()

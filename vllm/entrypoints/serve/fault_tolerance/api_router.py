@@ -17,7 +17,7 @@ logger = init_logger(__name__)
 router = APIRouter()
 
 
-def _validate_payload(body: dict) -> tuple[str, dict, str, int | None]:
+def _validate_payload(body: dict) -> tuple[str, dict, str, int | None, int | None]:
     if not isinstance(body, dict):
         raise HTTPException(400, "Request body must be a JSON object.")
     instruction = body.get("instruction")
@@ -37,11 +37,15 @@ def _validate_payload(body: dict) -> tuple[str, dict, str, int | None]:
         raise HTTPException(400, "'request_id' must be a non-empty string.")
 
     epoch = body.get("ft_orchestrator_epoch")
-    if epoch is not None and (type(epoch) is not int or not 0 <= epoch < 2**63):
+    seq = body.get("ft_request_seq")
+    for name, value in (("ft_orchestrator_epoch", epoch), ("ft_request_seq", seq)):
+        if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+            raise HTTPException(400, f"'{name}' must be an integer in [0, 2**63).")
+    if (epoch is None) != (seq is None):
         raise HTTPException(
-            400, "'ft_orchestrator_epoch' must be an integer in [0, 2**63)."
+            400, "'ft_orchestrator_epoch' and 'ft_request_seq' must be sent together."
         )
-    return instruction, params, request_id, epoch
+    return instruction, params, request_id, epoch, seq
 
 
 @router.post(
@@ -60,7 +64,7 @@ async def process_fault_tolerance_instruction(
     except json.JSONDecodeError as e:
         raise HTTPException(400, "Invalid JSON format") from e
 
-    instruction, params, request_id, epoch = _validate_payload(body)
+    instruction, params, request_id, epoch, seq = _validate_payload(body)
     # One recovery round shares one request_id, which namespaces that round's
     # coordination keys. The orchestrator must send the same request_id to
     # every engine in a round; the engines verify this during recovery.
@@ -69,6 +73,7 @@ async def process_fault_tolerance_instruction(
         params=params,
         request_id=request_id,
         ft_orchestrator_epoch=epoch,
+        ft_request_seq=seq,
     )
 
     client: EngineClient = raw_request.app.state.engine_client

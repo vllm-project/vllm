@@ -77,8 +77,8 @@ class EngineCoreSentinel:
         self._initial_dp_size = parallel_config.data_parallel_size
         self._dead_dp_ranks: set[int] = set()
         self._recovery_store: TCPStore | None = None
-        # Highest ft_orchestrator_epoch (fencing token) received so far.
-        self._max_ft_orchestrator_epoch: int | None = None
+        # Highest (ft_orchestrator_epoch, ft_request_seq) pair received so far.
+        self._max_ft_pair: tuple[int, int] | None = None
         self._install_executor_failure_callback()
 
     @property
@@ -112,18 +112,19 @@ class EngineCoreSentinel:
     def handle_command(self, client_idx: int, call_id: int, ft_args: dict):
         """Dispatch an FT command by instruction name."""
         ft_request = FaultToleranceRequest(**ft_args)
-        epoch = ft_request.ft_orchestrator_epoch
-        max_epoch = self._max_ft_orchestrator_epoch
-        stale = max_epoch is not None and (epoch is None or epoch < max_epoch)
-        # A passing epoch is recorded even if a later check refuses the order,
-        # so a new leader's first order fences older leaders.
+        epoch, seq = ft_request.ft_orchestrator_epoch, ft_request.ft_request_seq
+        pair = None if epoch is None or seq is None else (epoch, seq)
+        max_pair = self._max_ft_pair
+        stale = max_pair is not None and (pair is None or pair < max_pair)
+        # A passing pair is recorded even if a later check refuses the order,
+        # so that it still fences every lower pair.
         if not stale:
-            self._max_ft_orchestrator_epoch = epoch
+            self._max_ft_pair = pair
         if stale:
             reason = (
                 f"[FT] Rejecting {ft_request.instruction} on engine "
-                f"{self.engine_index}: stale ft_orchestrator_epoch {epoch}, "
-                f"expected ft_orchestrator_epoch >= {max_epoch}"
+                f"{self.engine_index}: stale order (ft_orchestrator_epoch={epoch}, "
+                f"ft_request_seq={seq}), expected at least {max_pair}"
             )
             logger.warning(reason)
             result = FaultToleranceResult(
