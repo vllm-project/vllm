@@ -277,7 +277,7 @@ class GitHubClient:
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "User-Agent": "vllm-ci-command",
-            "X-GitHub-Api-Version": "2022-11-28",
+            "X-GitHub-Api-Version": "2026-03-10",
         }
 
     def _request(
