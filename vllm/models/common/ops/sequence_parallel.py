@@ -89,12 +89,16 @@ def sp_reduce_scatter(
     """
     assert x.ndim == 2
     out_dtype = x.dtype
-    if reduce_dtype is not None:
-        x = x.to(reduce_dtype)
     tp_size = get_tensor_model_parallel_world_size()
     sp_pad = (-x.shape[0]) % tp_size
     if sp_pad > 0:
         x = torch.nn.functional.pad(x, (0, 0, 0, sp_pad))
+    if reduce_dtype == torch.float32:
+        comm = get_tp_group().device_communicator
+        if comm is not None and comm.reduce_scatter_accumulates_fp32(x):
+            return tensor_model_parallel_reduce_scatter(x, 0)
+    if reduce_dtype is not None:
+        x = x.to(reduce_dtype)
     output = _custom_collective("custom_reduce_scatter", x)
     if output is None:
         output = tensor_model_parallel_reduce_scatter(x, 0)

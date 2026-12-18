@@ -128,7 +128,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
-        self.use_aiter_tp_all_gather: bool = False
+        self.use_aiter_tp_ag_rs: bool = False
 
         # cuMem graph buffers cannot be IPC-registered; capture copies them instead.
         config = get_current_vllm_config_or_none()
@@ -209,7 +209,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         elif self.aiter_ar_comm is not None and self.world_size in (2, 4, 8):
             from vllm.platforms.rocm import get_cdna_version
 
-            self.use_aiter_tp_all_gather = get_cdna_version() in (3, 4)
+            self.use_aiter_tp_ag_rs = get_cdna_version() in (3, 4)
 
         if (
             use_custom_allreduce
@@ -585,7 +585,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ) -> torch.Tensor | None:
         aiter_comm = self.aiter_ar_comm
         if (
-            not self.use_aiter_tp_all_gather
+            not self.use_aiter_tp_ag_rs
             or aiter_comm is None
             or input_.dtype not in (torch.bfloat16, torch.float16, torch.float32)
             or input_.numel() == 0
@@ -613,6 +613,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
+        if dim in (0, -input_.dim()) and self.reduce_scatter_accumulates_fp32(input_):
+            assert self.aiter_ar_comm is not None
+            output = input_.new_empty(
+                (input_.shape[0] // world_size, *input_.shape[1:])
+            )
+            self.aiter_ar_comm.custom_reduce_scatter(input_, output, dim=0)
+            return output
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             # Fall back when pynccl is unavailable, e.g. an old NCCL version.
@@ -653,6 +660,20 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         # Reshape before returning
         return output.movedim(0, dim).contiguous()
+
+    def reduce_scatter_accumulates_fp32(self, input_: torch.Tensor) -> bool:
+        """Whether the first-dim reduce-scatter of `input_` runs on AITER's
+        custom reduce-scatter, which reads 16-bit partials and sums them in
+        FP32 in rank order, rounding once."""
+        aiter_comm = self.aiter_ar_comm
+        return (
+            self.use_aiter_tp_ag_rs
+            and aiter_comm is not None
+            and input_.dtype in (torch.bfloat16, torch.float16)
+            and input_.numel() > 0
+            and input_.is_contiguous()
+            and aiter_comm.should_custom_rs(input_, 0)
+        )
 
     def reduce_scatterv(
         self, input_: torch.Tensor, dim: int = -1, sizes: list[int] | None = None

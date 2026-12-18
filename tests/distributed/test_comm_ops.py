@@ -831,7 +831,7 @@ def test_rocm_tp_all_gather_uses_aiter(
     aiter_comm.custom_all_gather.side_effect = gather
     communicator = CudaCommunicator.__new__(CudaCommunicator)
     communicator.world_size = world_size
-    communicator.use_aiter_tp_all_gather = enabled
+    communicator.use_aiter_tp_ag_rs = enabled
     communicator._all_gather_via_symm_mem = False
     communicator.aiter_ar_comm = aiter_comm
     communicator.pynccl_comm = Mock(disabled=False)

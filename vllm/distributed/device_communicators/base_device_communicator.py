@@ -342,6 +342,11 @@ class DeviceCommunicatorBase:
         # Reshape before returning
         return output_tensor.movedim(0, dim).contiguous()
 
+    def reduce_scatter_accumulates_fp32(self, input_: torch.Tensor) -> bool:
+        """Whether `reduce_scatter(input_, 0)` sums 16-bit partials in FP32 and
+        rounds once."""
+        return False
+
     def reduce_scatterv(
         self, input_: torch.Tensor, dim: int = -1, sizes: list[int] | None = None
     ) -> torch.Tensor:
