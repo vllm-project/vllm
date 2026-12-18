@@ -791,6 +791,10 @@ class SingleTypeKVCacheManager(ABC):
         # Free blocks in reverse order so that the tail blocks are freed first.
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Cache blocks retained until the request stops computing."""
+        return None
+
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache blocks that are only retained once the request is freed."""
         return None
@@ -2925,6 +2929,11 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return idx
 
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Cache the held latest decode-crossed boundary state."""
+        if self.keep_decode_resume_state:
+            self._cache_decode_resume_state(request)
+
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state, then, at a
         finish, refresh the states the next request is predicted to resume from
@@ -2945,6 +2954,8 @@ class MambaManager(SingleTypeKVCacheManager):
             # Prompt states are freed early in decode, so they are pre-aged by it.
             own = tip[1] if tip else hit
             d_block = self._cache_decode_resume_state(request)
+            if d_block is not None:
+                self._record_tip(rid, d_block)
             if request.is_finished():
                 params = request.sampling_params
                 policy = (
@@ -3013,7 +3024,6 @@ class MambaManager(SingleTypeKVCacheManager):
                 kv_cache_group_id=self.kv_cache_group_id,
                 materialized=True,
             )
-            self._record_tip(rid, blocks[idx])
         return blocks[idx] if blocks[idx].block_hash is not None else None
 
     def _junction_hash(self, request: Request) -> BlockHash | None:
