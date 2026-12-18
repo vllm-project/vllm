@@ -357,15 +357,20 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             dtype=torch.int32,
             device=device,
         )
+        parallel_config = vllm_config.parallel_config
+        self.pcp_world_size = parallel_config.prefill_context_parallel_size
+        self.use_pcp = self.pcp_world_size > 1
+        # Zigzag PCP splits each prefill request into up to 2 chunks per rank
+        # (matching PCPManager's max_num_local_reqs = 2 * max_num_reqs).
+        max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+        if self.use_pcp:
+            max_num_reqs *= 2
         self._context_lens_cpu = torch.empty(
-            vllm_config.scheduler_config.max_num_seqs,
+            max_num_reqs,
             dtype=torch.int32,
             device="cpu",
             pin_memory=PIN_MEMORY,
         )
-        parallel_config = vllm_config.parallel_config
-        self.pcp_world_size = parallel_config.prefill_context_parallel_size
-        self.use_pcp = self.pcp_world_size > 1
         try:
             self.dcp_world_size = get_dcp_group().world_size
         except AssertionError:
@@ -511,13 +516,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
 
         seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
         assert seq_lens_cpu is not None
-        if num_prefills > self._context_lens_cpu.shape[0]:
-            self._context_lens_cpu = torch.empty(
-                num_prefills,
-                dtype=torch.int32,
-                device="cpu",
-                pin_memory=PIN_MEMORY,
-            )
         context_lens_cpu = self._context_lens_cpu[:num_prefills]
         torch.subtract(
             seq_lens_cpu[num_decodes : num_decodes + num_prefills],

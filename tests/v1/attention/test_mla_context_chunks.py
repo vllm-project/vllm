@@ -15,6 +15,13 @@ import pytest
 import torch
 
 import vllm.utils.gpu_sync_debug as gsd
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
 from vllm.model_executor.layers.attention.mla_attention import (
     accumulate_mla_context_chunk,
     build_mla_chunked_context_metadata,
@@ -27,7 +34,9 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.ops.merge_attn_states import _merge_attn_states_torch
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 BLOCK_SIZE = 16
 
@@ -92,36 +101,98 @@ def test_sparse_context_lengths_do_not_force_gpu_sync(monkeypatch):
     assert metadata.context_lens.tolist() == [2048, 320]
 
 
-def test_sparse_context_lengths_grow_buffer_without_resize_warning():
-    """Virtual PCP batches can exceed max_num_seqs without a PyTorch out= resize."""
-    builder = SimpleNamespace(
-        _context_lens_cpu=torch.empty(2, dtype=torch.int32),
-        chunked_prefill_workspace=torch.empty((512, 1)),
-        chunked_prefill_workspace_size=512,
-        kv_cache_spec=SimpleNamespace(block_size=BLOCK_SIZE),
-        device=torch.device("cpu"),
-        dcp_world_size=1,
-        dcp_local_block_size=1,
-        dcp_virtual_block_size=1,
-        dcp_manager=None,
+@pytest.mark.parametrize("pcp_world_size", [1, 2, 4])
+def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
+    """Zigzag PCP preallocates _context_lens_cpu to 2 * max_num_seqs in __init__."""
+    max_num_seqs = 4
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=BLOCK_SIZE),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            prefill_context_parallel_size=pcp_world_size,
+            distributed_executor_backend="mp",
+        ),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=256,
+            max_model_len=256,
+            is_encoder_decoder=False,
+        ),
     )
-    common_metadata = SimpleNamespace(
-        seq_lens_cpu_upper_bound=torch.tensor([20, 36, 52, 68], dtype=torch.int32),
-        query_start_loc_cpu=torch.tensor([0, 4, 8, 12, 16], dtype=torch.int32),
+    vllm_config.model_config = SimpleNamespace(  # type: ignore[assignment]
+        dtype=torch.bfloat16,
+        max_model_len=256,
+        hf_text_config=SimpleNamespace(
+            index_topk=128,
+            kv_lora_rank=16,
+            qk_nope_head_dim=16,
+            qk_rope_head_dim=8,
+            v_head_dim=16,
+        ),
+        model_arch_config=SimpleNamespace(total_num_attention_heads=4),
     )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        metadata = SparseMLACommonMetadataBuilder._build_chunked_context_fields(
-            builder,
-            common_metadata,
-            num_decodes=0,
-            num_prefills=4,
-            prefill_query_lens_cpu=torch.tensor([4, 4, 4, 4], dtype=torch.int32),
+    vllm_config.compilation_config.static_forward_context["layer"] = SimpleNamespace(  # type: ignore[assignment]
+        prefill_backend=None,
+        impl=SimpleNamespace(masked_mha_available=False),
+        get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "FLASHMLA_SPARSE"),
+        use_shardq=False,
+    )
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=24,
+        dtype=torch.bfloat16,
+    )
+
+    builder: SparseMLACommonMetadataBuilder[SparseMLACommonMetadata] = (
+        SparseMLACommonMetadataBuilder(
+            kv_cache_spec,
+            ["layer"],
+            vllm_config,
+            torch.device("cpu"),
         )
-    assert not [w for w in caught if "resized" in str(w.message)]
-    assert builder._context_lens_cpu.shape[0] == 4
-    assert metadata is not None
-    assert metadata.context_lens.tolist() == [16, 32, 48, 64]
+    )
+
+    expected_capacity = max_num_seqs if pcp_world_size == 1 else 2 * max_num_seqs
+    assert builder._context_lens_cpu.shape == (expected_capacity,)
+
+    if pcp_world_size > 1:
+        num_prefills = 2 * max_num_seqs
+        initial_ptr = builder._context_lens_cpu.data_ptr()
+        expected_context_lens = [BLOCK_SIZE * (i + 1) for i in range(num_prefills)]
+        query_len = 4
+        seq_lens = torch.tensor(
+            [c + query_len for c in expected_context_lens], dtype=torch.int32
+        )
+        query_start_loc = torch.arange(
+            0, (num_prefills + 1) * query_len, query_len, dtype=torch.int32
+        )
+        common_metadata = CommonAttentionMetadata(
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc,
+            seq_lens=seq_lens,
+            seq_lens_cpu_upper_bound=seq_lens,
+            num_reqs=num_prefills,
+            num_actual_tokens=num_prefills * query_len,
+            max_query_len=query_len,
+            max_seq_len=int(seq_lens[-1].item()),
+            block_table_tensor=torch.zeros((num_prefills, 1), dtype=torch.int32),
+            slot_mapping=torch.arange(num_prefills * query_len, dtype=torch.int64),
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            metadata = builder._build_chunked_context_fields(
+                common_metadata,
+                num_decodes=0,
+                num_prefills=num_prefills,
+                prefill_query_lens_cpu=torch.full(
+                    (num_prefills,), query_len, dtype=torch.int32
+                ),
+            )
+        assert not [w for w in caught if "resized" in str(w.message)]
+        assert builder._context_lens_cpu.data_ptr() == initial_ptr
+        assert metadata is not None
+        assert metadata.context_lens.tolist() == expected_context_lens
 
 
 @pytest.mark.parametrize("pcp_partitioned", [False, True])
