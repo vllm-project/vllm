@@ -17,7 +17,9 @@ pub mod test_utils;
 mod tiktoken;
 mod unavailable;
 
-pub use checkpoint_json::{CheckpointJsonError, parse_checkpoint_json};
+pub use checkpoint_json::{
+    CheckpointJsonError, ReadCheckpointJsonError, parse_checkpoint_json, read_checkpoint_json,
+};
 pub use error::{Result, TokenizerError};
 pub use hf::HuggingFaceTokenizer;
 pub use incremental::{DecodedText, IncrementalDecoder, TokenAnchor, TokenAttribution};
