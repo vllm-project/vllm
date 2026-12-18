@@ -114,8 +114,11 @@ DINLINE nv_bfloat16 downcast_s(float val) {
   return __float2bfloat16(val);
 }
 DINLINE nv_bfloat16& assign_add(nv_bfloat16& a, nv_bfloat16 b) {
-  // __hadd falls back to software conversion on devices without native bf16.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   a = __hadd(a, b);
+#else
+  a = downcast_s(upcast_s(a) + upcast_s(b));
+#endif
   return a;
 }
 
