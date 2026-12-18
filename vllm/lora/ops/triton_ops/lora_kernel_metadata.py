@@ -3,9 +3,13 @@
 """LoRA kernels metadata preparation utilities."""
 
 import bisect
+from collections import Counter
 from dataclasses import dataclass, field
+from itertools import accumulate
 
 import torch
+
+from vllm.utils.torch_utils import async_tensor_h2d
 
 
 @dataclass(slots=True)
@@ -104,21 +108,34 @@ class LoRAKernelMeta:
         self.no_lora_flag_cpu.fill_(False)
         self.num_active_loras_cpu.fill_(0)
 
-    def prepare_tensors(self, token_lora_mapping: torch.Tensor) -> None:
+    def prepare_tensors(
+        self, token_lora_mapping: torch.Tensor, *, host_mapping: list[int] | None = None
+    ) -> None:
         """Prepare kernel metadata tensors for the current forward pass.
 
         Args:
             token_lora_mapping (torch.Tensor): Tensor containing lora indices
                 for each input token.
+            host_mapping: The same physical slot indices, in token order, before
+                upload. The caller must derive both mappings from the same data.
 
         """
+        num_tokens = token_lora_mapping.size(0)
+        if host_mapping is not None:
+            assert len(host_mapping) == num_tokens, (
+                f"host_mapping has {len(host_mapping)} entries, expected {num_tokens}"
+            )
+
         self._reset()
 
         # Check and record no-lora case.
-        no_lora = torch.all(token_lora_mapping == -1)
+        slot_counts = Counter(host_mapping) if host_mapping is not None else None
+        no_lora: bool | torch.Tensor
+        if slot_counts is None:
+            no_lora = torch.all(token_lora_mapping == -1)
+        else:
+            no_lora = slot_counts[-1] == num_tokens
         self.no_lora_flag_cpu[0] = no_lora
-
-        num_tokens = token_lora_mapping.size(0)
 
         # copy token lora mapping
         self.token_lora_mapping[:num_tokens].copy_(
@@ -139,9 +156,22 @@ class LoRAKernelMeta:
         )
 
         # active_lora_ids, num_tokens_per_lora
-        lora_ids, num_tokens_per_lora = torch.unique(
-            token_lora_mapping, sorted=True, return_counts=True
-        )
+        if slot_counts is None:
+            lora_ids, num_tokens_per_lora = torch.unique(
+                token_lora_mapping, sorted=True, return_counts=True
+            )
+            lora_token_start_loc = torch.cumsum(num_tokens_per_lora, dim=0)
+        else:
+            # Only the per-slot metadata crosses the bus. Keep the stable token
+            # permutation on the device, where its output shape is already known.
+            slots = sorted(slot_counts)
+            counts = [slot_counts[slot] for slot in slots]
+            groups = async_tensor_h2d(
+                [slots, counts, list(accumulate(counts))],
+                dtype=torch.int32,
+                device=token_lora_mapping.device,
+            )
+            lora_ids, num_tokens_per_lora, lora_token_start_loc = groups.unbind()
         self.active_lora_ids[: lora_ids.size(0)].copy_(lora_ids, non_blocking=True)
         self.num_tokens_per_lora[: num_tokens_per_lora.size(0)].copy_(
             num_tokens_per_lora, non_blocking=True
@@ -159,7 +189,6 @@ class LoRAKernelMeta:
         self.num_active_loras_cpu[0] = num_active_loras
 
         # lora_token_start_loc
-        lora_token_start_loc = torch.cumsum(num_tokens_per_lora, dim=0)
         self.lora_token_start_loc[1 : 1 + lora_token_start_loc.size(0)].copy_(
             lora_token_start_loc, non_blocking=True
         )

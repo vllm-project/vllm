@@ -527,6 +527,71 @@ def test_kernels_hidden_size(
         )
 
 
+@pytest.mark.parametrize("host_mapping", [[0], [0, 0, 0]], ids=["shorter", "longer"])
+def test_prepare_tensors_rejects_mismatched_host_mapping_length(host_mapping):
+    meta = LoRAKernelMeta.make(max_loras=1, max_num_tokens=2, device="cpu")
+    mapping = torch.tensor([0, 0], dtype=torch.int32, device="cpu")
+    with pytest.raises(AssertionError, match="host_mapping has .* entries, expected 2"):
+        meta.prepare_tensors(mapping, host_mapping=host_mapping)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA metadata path")
+@pytest.mark.parametrize("specialize", [False, True])
+def test_update_lora_metadata_without_device_readback(specialize):
+    from types import SimpleNamespace
+
+    from vllm.lora.layers import LoRAMapping
+    from vllm.lora.punica_wrapper.punica_gpu import PunicaWrapperGPU
+
+    device = torch.device("cuda:0")
+    max_loras, max_tokens = 4, 16
+    wrapper = PunicaWrapperGPU(
+        max_tokens,
+        max_tokens,
+        device,
+        lora_config=SimpleNamespace(
+            max_loras=max_loras, specialize_active_lora=specialize
+        ),
+    )
+    slots = [29, None, 11, None]
+    for token_ids, prompt_ids in (
+        ((0, 11, 29, 11, 0, 29), (11, 0)),
+        ((0, 0), (0,)),
+        ((29, 29), (0,)),
+        ((), ()),
+    ):
+        # Exercise the serving entry point. Synchronization for the comparisons
+        # below is fine, but a host scalar read inside update_metadata is not.
+        previous = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            wrapper.update_metadata(
+                LoRAMapping(token_ids, prompt_ids), slots, max_loras + 1, 128
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+
+        for ids, actual in (
+            (token_ids, wrapper.token_mapping_meta),
+            (prompt_ids, wrapper.prompt_mapping_meta),
+        ):
+            physical = [slots.index(i) if i > 0 else -1 for i in ids]
+            expected = LoRAKernelMeta.make(
+                max_loras, max_tokens, "cpu", actual.captured_lora_counts
+            )
+            expected.prepare_tensors(
+                torch.tensor(physical, dtype=torch.long, device="cpu")
+            )
+            want = expected.meta_args(len(ids), specialize)
+            got = actual.meta_args(len(ids), specialize)
+            for field, (result, reference) in enumerate(zip(got, want)):
+                # A base-only batch does not use the stable permutation. Its
+                # token mapping, however, must overwrite the previous batch's.
+                if field == 1 and expected.no_lora_flag_cpu.item():
+                    continue
+                torch.testing.assert_close(result.cpu(), reference)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_add_lora_fused_moe_early_exit(device):
     """Ensures add_lora_fused_moe does not invoke the LoRA kernel or
