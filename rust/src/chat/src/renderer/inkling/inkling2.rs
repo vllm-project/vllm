@@ -9,6 +9,7 @@
 //! special-token matching, effort quantized to integer milli-effort, and its
 //! own canonical JSON spelling for floats.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -39,10 +40,11 @@ impl InklingChatRenderer {
             assistant_prefix = Some(text.as_str());
             messages = rest;
         }
-        // A message that only declares tools writes no block: its tools are
-        // declared up front.
-        let messages: Vec<&ChatMessage> =
-            messages.iter().filter(|message| !message.only_declares_tools()).collect();
+        // Tools are declared up front, so a tool declaration is the message
+        // its text is, and writes no block without text.
+        let messages: Vec<_> =
+            messages.iter().filter_map(ChatMessage::without_declared_tools).collect();
+        let messages: Vec<&ChatMessage> = messages.iter().map(Cow::as_ref).collect();
 
         let mut out = Vec::new();
         let tools = inkling2_declared_tools(request);
@@ -55,7 +57,7 @@ impl InklingChatRenderer {
                 tool_choice_instruction(request.tool_choice(), request.parallel_tool_calls())
         {
             match messages.first() {
-                Some(ChatMessage::System { content } | ChatMessage::Developer { content, .. }) => {
+                Some(ChatMessage::System { content } | ChatMessage::Developer { content }) => {
                     first_system_content = Some(with_appended_text(content, &instruction));
                 }
                 _ => {
@@ -76,7 +78,7 @@ impl InklingChatRenderer {
             }
 
             match message {
-                ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+                ChatMessage::System { content } | ChatMessage::Developer { content } => {
                     let content = match &first_system_content {
                         Some(first) if index == 0 => first,
                         _ => content,
@@ -114,6 +116,9 @@ impl InklingChatRenderer {
                         name,
                         content,
                     )?;
+                }
+                ChatMessage::ToolDeclaration { .. } => {
+                    unreachable!("replaced by its text above")
                 }
                 ChatMessage::Custom { role, .. } => {
                     return Err(Error::UnsupportedChatRole { role: role.clone() });

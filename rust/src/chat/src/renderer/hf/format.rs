@@ -25,7 +25,9 @@ use super::{
     TemplateToolDefinition, TemplateToolFunction, effective_template_kwargs,
 };
 use crate::EffortValue;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatOptions};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatOptions, OperatorRole, OperatorText,
+};
 
 /// Chat template content format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -282,18 +284,32 @@ impl ContentCapabilities {
                 Some(renders_media) => renders_media,
                 None => self.typed_user,
             },
-            ChatMessage::System { content } => {
-                self.typed_system && self.renders_media(content) != Some(false)
-            }
+            ChatMessage::System { content }
+            | ChatMessage::ToolDeclaration {
+                text:
+                    Some(OperatorText {
+                        role: OperatorRole::System,
+                        content,
+                    }),
+                ..
+            } => self.typed_system && self.renders_media(content) != Some(false),
             ChatMessage::Assistant { .. } => self.typed_assistant,
             ChatMessage::ToolResponse { content, .. } => {
                 self.typed_tool && self.renders_media(content) != Some(false)
             }
             // Lowered to another role before this, unless the template names
             // it.
-            ChatMessage::Developer { content, .. } => {
-                self.typed_developer && self.renders_media(content) != Some(false)
-            }
+            ChatMessage::Developer { content }
+            | ChatMessage::ToolDeclaration {
+                text:
+                    Some(OperatorText {
+                        role: OperatorRole::Developer,
+                        content,
+                    }),
+                ..
+            } => self.typed_developer && self.renders_media(content) != Some(false),
+            // A developer message with empty content.
+            ChatMessage::ToolDeclaration { text: None, .. } => self.typed_developer,
             // Not probed: how the template handles this role is unknown.
             ChatMessage::Custom { .. } => false,
         }
@@ -487,6 +503,7 @@ mod tests {
         ProbeContext,
     };
     use crate::renderer::hf::template::CompiledChatTemplate;
+    use crate::renderer::test_utils::tool;
     use crate::request::{ChatContentPart, ChatMessage};
 
     /// Probe `template` with generic special tokens, as a model's tokenizer
@@ -680,15 +697,24 @@ mod tests {
                     ChatMessage::tool_response(vec![image()], "call00000"),
                 ],
             ),
-            (
-                "developer_user",
-                vec![ChatMessage::developer("d", None), user()],
-            ),
+            ("developer_user", vec![ChatMessage::developer("d"), user()]),
             (
                 "developer_image",
                 vec![
-                    ChatMessage::developer("d", None),
+                    ChatMessage::developer("d"),
                     ChatMessage::user(vec![image()]),
+                ],
+            ),
+            (
+                "declaration_user",
+                vec![
+                    ChatMessage::tool_declaration(vec![tool(
+                        "lookup",
+                        "Look up",
+                        serde_json::json!({"type": "object"}),
+                        false,
+                    )]),
+                    user(),
                 ],
             ),
             ("custom_user", vec![ChatMessage::custom("c", "c"), user()]),
@@ -723,6 +749,7 @@ mod tests {
             tool_image         openai      string      string      string      openai      string      string
             developer_user     openai      string      openai      string      openai      string      string
             developer_image    openai      string      string      string      openai      string      string
+            declaration_user   openai      string      openai      string      openai      string      string
             custom_user        string      string      string      string      openai      string      string"#]].assert_eq(&table);
     }
 
@@ -797,7 +824,7 @@ mod tests {
                 "developer_content_printed",
                 "{%- for m in messages %}<{{ m.role }}>{%- if m.role == 'developer' or m.content is string %}{{ m.content }}{%- else %}{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- elif p.type == 'text' %}{{ p.text }}{%- endif %}{%- endfor %}{%- endif %}{%- endfor %}",
                 vec![
-                    ChatMessage::developer("d", None),
+                    ChatMessage::developer("d"),
                     ChatMessage::user(vec![image()]),
                 ],
             ),
