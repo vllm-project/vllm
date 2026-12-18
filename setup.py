@@ -1637,6 +1637,9 @@ package_data = {
         "models/deepseek_v41/nvidia/specialized_decode/attention/*.cu",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # GLM-5.3-Flash KDA ReplaySSM kernel (FlashInfer JIT)
+        "models/glm5next/nvidia/ops/kda_replayssm*.cu",
+        "models/glm5next/nvidia/ops/kda_replayssm*.cuh",
         # ZAYA1 gfx950 kernels, compiled at first use
         "models/zaya/amd/*.hip",
         # Built-in multimodal chat template fallbacks (registry.py)

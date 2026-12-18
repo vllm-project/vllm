@@ -119,6 +119,10 @@ The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt s
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
 
+### GLM-5.3-Flash KDA ReplaySSM
+
+ReplaySSM is off by default. For speculative decoding with 5 or 8 draft tokens, add `--use-replayssm --mamba-backend triton` and keep the default 16-token replay buffer. Use tensor parallel size 4 or 8 on SM90, SM100 or SM103 with a BF16 model, BF16 convolution state and FP32 recurrent state. The first run compiles the kernel and requires the CUDA toolkit.
+
 ## Example workloads
 
 We describe two example workloads, where APC can provide huge performance benefit:
