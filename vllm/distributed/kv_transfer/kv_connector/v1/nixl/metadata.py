@@ -33,6 +33,10 @@ GET_META_MSG = b"get_meta_msg"
 # PUSH_REG_NOTIF_PREFIX + msgpack(registration_data).
 PUSH_REG_NOTIF_PREFIX = b"PUSH_REG:"
 
+# P worker -> D worker: the push of a request failed, so its receive ends.
+# PUSH_FAIL_NOTIF_PREFIX + the usual completion notif ("<D request id>:<tp>").
+PUSH_FAIL_NOTIF_PREFIX = b"PUSH_FAIL:"
+
 # Lease renewal notification, D worker -> P worker: HB_NOTIF_PREFIX + "req1,req2".
 HB_NOTIF_PREFIX = "HB:"
 # Push-mode WRITE completion notif carrying the producer's KV checksums:
@@ -78,8 +82,9 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
+#  21: Add local_block_offsets to push registrations, and chunk-wise push
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)
@@ -304,6 +309,32 @@ class RemoteMeta:
 
 
 @dataclass(slots=True)
+class PushFinishedMeta:
+    """A request's finished block table, as the scheduler hands it to the writer."""
+
+    transfer_id: TransferId
+    block_id: BlockIds
+    checksums: bytes | None
+
+
+@dataclass(slots=True)
+class PushChunkMeta:
+    """One prefill step of a P request pushed chunk by chunk (push mode)."""
+
+    # The router-assigned id pairing this request with its D registration.
+    transfer_id: TransferId
+    # Logical block ids per transfer group added this step, or the whole block
+    # table when `just_scheduled` (the request is in scheduled_new_reqs on
+    # its first step or when resumed after preemption). Every group is filled;
+    # the worker selects which ones to accumulate and WRITE chunk by chunk.
+    new_block_ids: BlockIds | None
+    just_scheduled: bool
+    # Prompt tokens whose KV is computed once this step's forward is done.
+    num_computed_tokens: int
+    num_prompt_tokens: int
+
+
+@dataclass(slots=True)
 class ReqMeta:
     local_block_ids: BlockIds
     # To be used when logical block size does not match the kernel block size
@@ -346,13 +377,15 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (D side): registration data the D worker should send to
         # P workers via NIXL notification on this step.
         self.push_registrations: dict[ReqId, dict[str, Any]] = {}
-        # Push mode (P side): newly finished request blocks (and their
-        # transfer_id) to be matched against pending D registrations on the
-        # P worker.
-        self.push_finished_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
-        # Push mode (P side): KV checksums of push_finished_blocks requests,
-        # sent to D on the WRITE completion notif.
-        self.push_finished_kv_checksums: dict[ReqId, bytes] = {}
+        # Push mode (P side): newly finished requests to be matched against
+        # pending D registrations on the P worker.
+        self.push_finished_blocks: dict[ReqId, PushFinishedMeta] = {}
+        # Push mode (P side): newly cancelled chunk-wise requests; the worker
+        # stops submission and drains any outstanding WRITEs.
+        self.push_cancelled_reqs: set[ReqId] = set()
+        # Chunk-wise push (P side): prefill chunks computed by this step,
+        # WRITTEN to D as soon as the step's forward completes.
+        self.push_chunks: dict[ReqId, PushChunkMeta] = {}
 
     def _add_new_req(
         self,

@@ -485,6 +485,14 @@ class NixlPushConnector(NixlBaseConnector):
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
         self.connector_worker.start_load_kv(self._connector_metadata)
 
+    def wait_for_save(self):
+        """After the step's forwards: hand chunk-wise prefill chunks to the
+        worker so it WRITEs them to D once their KV is computed."""
+        super().wait_for_save()
+        assert self.connector_worker is not None
+        assert isinstance(self._connector_metadata, NixlConnectorMetadata)
+        self.connector_worker.wait_for_save(self._connector_metadata)
+
 
 # Backward compatibility: NixlConnector is the pull-based connector.
 NixlConnector = NixlPullConnector

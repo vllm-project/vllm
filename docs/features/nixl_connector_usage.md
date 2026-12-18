@@ -6,6 +6,8 @@ NixlConnector is a high-performance KV cache transfer connector for vLLM's disag
 
 For feature compatibility details (supported model architectures, TP configurations, and feature interactions), see the [NixlConnector Compatibility Matrix](nixl_connector_compatibility.md).
 
+For push mode, including optional chunk-wise transfer during prefill, see [NIXL push-mode KV transfer](../design/nixl_kv_push_connector.md#chunk-wise-push).
+
 ## Prerequisites
 
 ### Installation
