@@ -472,10 +472,15 @@ def test_gate_linear_uses_ll_fp32w_when_cpp_tier_disabled(
         fake_ll_fp32w_gemm,
     )
     out, _ = gate(x)
-    assert len(calls) == 1
-    assert calls[0][0] is x
-    assert calls[0][1] is gate.weight
-    assert torch.all(out == 2.0)
+    if M <= gate.LL_FP32W_MAX_TOKENS:
+        assert len(calls) == 1
+        assert calls[0][0] is x
+        assert calls[0][1] is gate.weight
+        assert torch.all(out == 2.0)
+    else:
+        assert calls == []
+        assert out.shape == (M, output_size)
+        assert out.dtype == torch.float32
 
 
 @pytest.mark.parametrize("M", [8, 16, 32])
@@ -486,8 +491,41 @@ def test_gate_linear_uses_cpp_fp32_router_for_supported_cpp_shape(monkeypatch, M
         input_size=3072,
         output_size=256,
     )
-    assert gate.allow_fp32_router_gemm
     x = torch.randn(M, 3072, dtype=torch.bfloat16, device="cuda")
+    if not gate.allow_fp32_router_gemm and current_platform.is_device_capability_family(
+        120
+    ):
+        # C++ fp32_router_gemm tier is SM90/SM100-only; SM12x routes through
+        # ll_fp32w up to SM120_LL_FP32W_MAX_TOKENS and falls back above it.
+        assert gate.allow_ll_fp32w_gemm
+        calls = []
+
+        def fake_ll_fp32w_gemm(hidden_states, router_weight):
+            calls.append((hidden_states, router_weight))
+            return torch.full(
+                (hidden_states.shape[0], router_weight.shape[0]),
+                3.0,
+                dtype=torch.float32,
+                device=hidden_states.device,
+            )
+
+        monkeypatch.setattr(
+            "vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w.LL_FP32W_GEMM_KERNEL",
+            fake_ll_fp32w_gemm,
+        )
+        out, _ = gate(x)
+        if M <= gate.LL_FP32W_MAX_TOKENS:
+            assert len(calls) == 1
+            assert calls[0][0] is x
+            assert calls[0][1] is gate.weight
+            assert torch.all(out == 3.0)
+        else:
+            assert calls == []
+            assert out.shape == (M, 256)
+            assert out.dtype == torch.float32
+        return
+
+    assert gate.allow_fp32_router_gemm
 
     def fail_ll_fp32w_gemm(hidden_states, router_weight):
         raise AssertionError(
