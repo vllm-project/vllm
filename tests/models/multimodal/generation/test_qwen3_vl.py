@@ -4,10 +4,14 @@
 import math
 
 import pytest
+import torch
+from PIL import Image
 
 from vllm import SamplingParams
+from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import CompletionOutput
 from vllm.platforms import current_platform
+from vllm.utils.serial_utils import tensor2base64
 
 from .vlm_utils.builders import sample_frames_with_video_metadata
 
@@ -39,6 +43,39 @@ MAX_LOGPROB_GAP = 2.0
 
 def qwen3_vl_chat_template(*query: str) -> str:
     return f"<|im_start|>user\n{''.join(query)}<|im_end|>\n<|im_start|>assistant\n"
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("model_id", [MODEL, "CohereLabs/North-Micro-Vision-Instruct"])
+def test_deepstack_image_with_prompt_embeds(vllm_runner, monkeypatch, model_id):
+    """Replacing text with its embeddings must preserve the DeepStack output."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    with vllm_runner(
+        model_id,
+        enable_prompt_embeds=True,
+        enable_prefix_caching=False,
+        enforce_eager=True,
+    ) as runner:
+        llm = runner.llm
+        text = "What color is the image? Answer with one word."
+        ids = llm.get_tokenizer().encode(text, add_special_tokens=False)
+
+        def embed(model):
+            tokens = torch.tensor(ids, device=next(model.parameters()).device)
+            return model.language_model.embed_input_ids(tokens).cpu()
+
+        (embeds,) = llm.apply_model(embed)
+        url = encode_image_url(Image.new("RGB", (224, 224), "red"))
+        image = {"type": "image_url", "image_url": {"url": url}}
+        params = SamplingParams(temperature=0, max_tokens=8)
+
+        def generate(part):
+            messages = [{"role": "user", "content": [image, part]}]
+            return llm.chat(messages, params, use_tqdm=False)[0].outputs[0].token_ids
+
+        expected = generate({"type": "text", "text": text})
+        actual = generate({"type": "prompt_embeds", "data": tensor2base64(embeds)})
+        assert actual == expected
 
 
 def max_logprob_gap(miss: CompletionOutput, hit: CompletionOutput) -> float:
@@ -122,3 +159,51 @@ def test_qwen3_vl_pruned_video_prefix_cache_hit(
         f"logprob gap {gap:.3f} between cache miss and cache hit\n"
         f"cache_miss:\t{miss.text!r}\ncache_hit:\t{hit.text!r}"
     )
+
+
+@torch.inference_mode()
+def _embed_dummy_video(worker) -> torch.Tensor:
+    from vllm.multimodal import MULTIMODAL_REGISTRY
+    from vllm.multimodal.encoder_budget import MultiModalBudget
+    from vllm.multimodal.utils import group_and_batch_mm_kwargs
+
+    runner = worker.model_runner
+    budget = MultiModalBudget(
+        worker.vllm_config, MULTIMODAL_REGISTRY, enable_cache=False
+    )
+    items = budget.get_dummy_encoder_profile_inputs("video", 1)
+    _, _, mm_kwargs = next(group_and_batch_mm_kwargs(items, device=runner.device))
+    (embedding,) = runner.get_model().embed_multimodal(**mm_kwargs)
+    return embedding.float().cpu()
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        pytest.param(MODEL, id="qwen3-vl"),
+        pytest.param("Qwen/Qwen3.5-0.8B", id="qwen3-5"),
+    ],
+)
+def test_encoder_only_matches_full_model_for_pruned_video(
+    vllm_runner, monkeypatch, model_id
+):
+    """Pruned video outputs include the embeddings of timestamp and vision
+    marker tokens, so an encoder-only instance must still produce them."""
+    # collective_rpc sends a function, which needs the pickle fallback.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    embeddings = []
+    for mm_encoder_only in (False, True):
+        with vllm_runner(
+            model_id,
+            mm_encoder_only=mm_encoder_only,
+            video_pruning_rate=0.5,
+            max_model_len=4096,
+            limit_mm_per_prompt={"image": 0, "video": 1},
+        ) as model:
+            (embedding,) = model.llm.collective_rpc(_embed_dummy_video)
+            embeddings.append(embedding)
+
+    full, encoder_only = embeddings
+    torch.testing.assert_close(encoder_only, full)

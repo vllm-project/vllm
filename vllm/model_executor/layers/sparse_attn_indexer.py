@@ -25,13 +25,15 @@ from vllm.distributed import (
     get_pcp_group,
 )
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask as _apply_candidate_mask,
 )
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     select_candidate_blocks as _select_candidate_blocks,
+)
+from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+    sparse_candidate_topk,
 )
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     fused_mqa_topk_chunk,
@@ -40,11 +42,11 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     deep_select_topk,
     get_indexer_topk,
-    is_deep_select_supported,
 )
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -67,8 +69,8 @@ from vllm.utils.deep_gemm import (
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
-from vllm.utils.import_utils import has_cutedsl
-from vllm.utils.math_utils import round_up
+from vllm.utils.import_utils import has_cutedsl, mayiuse_deepklox
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
@@ -91,8 +93,11 @@ if TYPE_CHECKING:
     from vllm.model_executor.kernels.attention.dsa.dcp_topk_direct import (
         DirectDCPTopKWorkspace,
     )
+    from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
 
-logger = init_logger(__name__)
+if current_platform.is_xpu():
+    from vllm._xpu_ops import xpu_ops
+
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
@@ -541,6 +546,21 @@ def _gather_workspace_shapes(
     )
 
 
+def dcp_decode_logits_width(
+    max_model_len: int, dcp_world_size: int, cp_kv_cache_interleave_size: int
+) -> int:
+    """Logits columns a decode row can use on one rank.
+
+    Under DCP each rank scores only the KV it holds, so its decode context
+    lengths are local (`get_dcp_local_seq_lens`): at most
+    `cdiv(max_model_len, dcp_world_size * interleave) * interleave` tokens.
+    """
+    if dcp_world_size <= 1:
+        return max_model_len
+    interleave = cp_kv_cache_interleave_size
+    return cdiv(max_model_len, dcp_world_size * interleave) * interleave
+
+
 def kv_cache_as_quant_view(
     kv_cache: torch.Tensor,
     head_dim: int,
@@ -559,6 +579,23 @@ def kv_cache_as_quant_view(
             stride=(page_bytes, fp4_bytes, fp4_bytes, 1),
         )
     return kv_cache.unsqueeze(-2)
+
+
+def dcp_shardq_context(
+    forward_context, k_cache_prefix: str
+) -> "tuple[str, DcpShardQContext] | None":
+    """The MLA layer and gathered context of a DCP ShardQ step whose MLA
+    layer this indexer cache follows (`shardq_layer_name`), or None."""
+    k_cache = forward_context.no_compile_layers.get(k_cache_prefix)
+    mla_layer_name = getattr(k_cache, "shardq_layer_name", "")
+    if not mla_layer_name:
+        return None
+    mla_metadata = forward_context.attn_metadata[mla_layer_name]
+    assert isinstance(mla_metadata, MLACommonMetadata)
+    gathered_context = mla_metadata.dcp_gathered_context
+    if gathered_context is None:
+        return None
+    return mla_layer_name, gathered_context
 
 
 def should_skip_indexer_scoring(
@@ -616,6 +653,7 @@ def sparse_attn_indexer(
     forward_context = get_forward_context()
     attn_metadata = forward_context.attn_metadata
     fp8_dtype = current_platform.fp8_dtype()
+    fp4_dtype = torch.uint8 if current_platform.is_xpu() else torch.int8
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
 
     if candidate_blocks is not None:
@@ -625,6 +663,14 @@ def sparse_attn_indexer(
             "v4.1 two-level candidate filtering is not supported with DCP."
         )
         assert candidate_block_size > 0
+
+    xpu_sparse_consumer = (
+        candidate_blocks is not None
+        and not candidate_write
+        and use_fp4_cache
+        and current_platform.is_xpu()
+        and xpu_ops.has_deepklox_sparse_mqa_logits()
+    )
 
     fused_mqa_topk = use_fused_mqa_topk(
         query_shape=q_quant.shape[1:],
@@ -687,8 +733,10 @@ def sparse_attn_indexer(
         # prefill chunk's, or the decode logits, which eager and piecewise
         # steps allocate outside the CUDA graph pools. DeepGEMM emits them in
         # `logits_dtype`, each row holding whole KV splits at a 1024-byte
-        # stride; an FP32 copy of BF16 logits keeps that stride. Prefill always
-        # reads FP32 logits, and the chunk splitter caps them at the budget.
+        # stride; an FP32 copy of BF16 logits keeps that stride. The chunk
+        # splitter caps prefill logits at the budget in FP32. DeepSelect ranks
+        # BF16 logits without the copy, but the bound keeps it for chunks that
+        # DeepSelect does not take (e.g. under DCP).
         split_kv = 384 if current_platform.is_device_capability_family(100) else 256
         row_align = math.lcm(split_kv, 1024 // logits_dtype.itemsize)
         copy_bytes = 0 if logits_dtype == torch.float32 else torch.float32.itemsize
@@ -700,13 +748,19 @@ def sparse_attn_indexer(
                 decode_budget // (logits_dtype.itemsize * max_model_len),
             )
             decode_copy_bytes = 0
+        decode_width = max_model_len
+        if not use_pcp:
+            # Decode rows score only this rank's KV shard, as below.
+            decode_width = dcp_decode_logits_width(
+                max_model_len, dcp_world_size, cp_kv_cache_interleave_size
+            )
         prefill_budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
         max_logits_bytes = max(
             prefill_budget
             // torch.float32.itemsize
             * (logits_dtype.itemsize + copy_bytes),
             max_decode_tokens
-            * round_up(max_model_len, row_align)
+            * round_up(decode_width, row_align)
             * (logits_dtype.itemsize + decode_copy_bytes),
         )
         _ = torch.empty(
@@ -748,6 +802,7 @@ def sparse_attn_indexer(
     # raise ValueError for an empty list.
     has_prefill = prefill_metadata is not None and bool(prefill_metadata.chunks)
     num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
+    pcp_partitioned = attn_metadata_narrowed.pcp_partitioned
 
     # q_scale is required iff the FP4 cache path is enabled; the FP8 path
     # folds the Q scale into `weights` inside fused_indexer_q_rope_quant.
@@ -762,8 +817,8 @@ def sparse_attn_indexer(
     # Keep PCP padding so every rank contributes the same all-gather shape.
     num_tokens = slot_mapping.shape[0]
     if k is not None:
-        # MTP draft decodes are replicated and use an unexpanded slot mapping.
-        if use_pcp and num_tokens > k.shape[0]:
+        # A partitioned slot mapping covers every PCP rank's rows.
+        if pcp_partitioned:
             num_tokens //= get_pcp_group().world_size
         k = k[:num_tokens]
 
@@ -773,7 +828,7 @@ def sparse_attn_indexer(
             k,
             slot_mapping,
             num_decode_tokens,
-            use_pcp,
+            pcp_partitioned,
             pcp_shard_decode_requests=pcp_shard_decode_requests,
         )
         # scale_fmt can be None, but the function expects str
@@ -804,6 +859,27 @@ def sparse_attn_indexer(
     if has_prefill:
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
+        prefill_chunks = prefill_metadata.chunks
+        prefill_kv_cache = kv_cache
+        prefill_dcp_world_size = dcp_world_size
+        indices = prefill_metadata.shardq_gather_indices
+        if dcp_world_size > 1 and (
+            dcp_shardq := dcp_shardq_context(forward_context, k_cache_prefix)
+        ):
+            # A DCP ShardQ step scores its prefill tokens over a gathered copy
+            # of their keys, as a non-DCP ShardQ step does: no top-k merge
+            # across ranks. Its decode tokens keep the DCP decode path.
+            mla_layer_name, gathered_context = dcp_shardq
+            assert num_decode_tokens == gathered_context.num_decode_tokens
+            prefill_kv_cache = gathered_context.gather(
+                forward_context.no_compile_layers[mla_layer_name].kv_cache,
+                attn_metadata[mla_layer_name].block_table,  # type: ignore[attr-defined]
+                kv_cache,
+                attn_metadata_narrowed.block_table,
+            )
+            prefill_chunks = gathered_context.indexer_chunks
+            prefill_dcp_world_size = 1
+            indices = gathered_context.gather_indices
 
         # Get the shared workspace buffers once, sized for this batch's largest
         # chunk rather than the profiled bound (total_seq_lens), so the scratch
@@ -813,7 +889,7 @@ def sparse_attn_indexer(
         # scales) based on use_fp4_cache.
         workspace_manager = current_workspace_manager()
         values_spec, scales_spec = _gather_workspace_shapes(
-            max(c.max_local_total_seq_lens for c in prefill_metadata.chunks),
+            max(c.max_local_total_seq_lens for c in prefill_chunks),
             head_dim,
             fp8_dtype,
             use_fp4_cache,
@@ -822,7 +898,7 @@ def sparse_attn_indexer(
         # and the de-interleaved result.
         pcp_chunks = [
             (c, c.pcp_deinterleave_idx)
-            for c in prefill_metadata.chunks
+            for c in prefill_chunks
             if c.pcp_deinterleave_idx is not None
         ]
         gather_specs: list[tuple[tuple[int, int], torch.dtype]] = []
@@ -843,13 +919,12 @@ def sparse_attn_indexer(
         # Under ShardQ the chunks index the shardq_gather_indices tokens. The
         # caller may have computed the query and weights of just those.
         prefill_q, prefill_q_scale, prefill_weights = q_quant, q_scale, weights
-        indices = prefill_metadata.shardq_gather_indices
         assert indices is None or candidate_blocks is None
         if indices is not None and q_quant.shape[0] != indices.shape[0]:
             prefill_q, prefill_weights = q_quant[indices], weights[indices]
             if q_scale is not None:
                 prefill_q_scale = q_scale[indices]
-        for chunk in prefill_metadata.chunks:
+        for chunk in prefill_chunks:
             cu_seqlen_ks = chunk.cu_seqlen_ks
             cu_seqlen_ke = chunk.cu_seqlen_ke
             assert chunk.local_cu_seq_lens is not None
@@ -857,7 +932,7 @@ def sparse_attn_indexer(
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
             if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
                 ops.cp_gather_indexer_k_quant_cache(
-                    kv_cache,
+                    prefill_kv_cache,
                     k_quant,
                     k_scale,
                     chunk.block_table,
@@ -900,6 +975,39 @@ def sparse_attn_indexer(
             if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
                 logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
                 topk_indices.fill_(-1)
+            elif xpu_sparse_consumer:
+                assert candidate_blocks is not None and q_scale_slice is not None
+                chunk_candidates = candidate_blocks[row_start:row_end]
+                shifted = chunk_candidates + (
+                    cu_seqlen_ks // candidate_block_size
+                ).unsqueeze(1)
+                sparse_metadata = xpu_ops.get_sparse_mqa_logits_metadata(
+                    cu_seqlen_ks,
+                    cu_seqlen_ke,
+                    k_quant.shape[0],
+                    shifted.clamp_min_(0).to(torch.int32),
+                    fp4_dtype,
+                    candidate_block_size,
+                    True,
+                )
+                logits = xpu_ops.fp8_fp4_sparse_mqa_logits(
+                    q_slice.view(fp4_dtype),
+                    q_scale_slice,
+                    k_quant.view(fp4_dtype),
+                    k_scale.view(torch.int32).squeeze(-1),
+                    prefill_weights[row_start:row_end].to(torch.bfloat16),
+                    sparse_metadata,
+                    chunk_candidates.shape[1],
+                    candidate_block_size,
+                    True,
+                )
+                sparse_candidate_topk(
+                    logits,
+                    cu_seqlen_ke - cu_seqlen_ks,
+                    chunk_candidates,
+                    candidate_block_size,
+                    topk_indices,
+                )
             elif fused_mqa_topk and fused_mqa_topk_chunk(
                 chunk.max_seqlen_k,
                 k_quant.shape[0],
@@ -921,8 +1029,8 @@ def sparse_attn_indexer(
                 # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
                 # (kPackedFP4), scales → int32 squeezed to 1-D kv_sf / 2-D q_sf.
                 if use_fp4_cache:
-                    q_slice_cast = q_slice.view(torch.int8)
-                    k_quant_cast = k_quant.view(torch.int8)
+                    q_slice_cast = q_slice.view(fp4_dtype)
+                    k_quant_cast = k_quant.view(fp4_dtype)
                     k_scale_cast = k_scale.view(torch.int32).squeeze(-1)
                 else:
                     q_slice_cast = q_slice
@@ -932,24 +1040,41 @@ def sparse_attn_indexer(
                     ).squeeze(-1)
                 # Chunks planned for fused_mqa_topk are not bounded by the logits
                 # budget: split their rows (budget-planned chunks, the only ones
-                # under DCP, are one window, so the merge below sees all the
-                # rows).
+                # under pure DCP, are one window, so the merge below sees all
+                # the rows).
                 for sub in range(0, q_slice.shape[0], dense_rows):
+                    if sub:
+                        # Startup reserves logits for one window at a time.
+                        del logits
                     rows = slice(sub, min(sub + dense_rows, q_slice.shape[0]))
                     tokens = slice(row_start + rows.start, row_start + rows.stop)
                     if current_platform.is_xpu():
-                        if q_scale_slice is not None:
-                            raise RuntimeError(
-                                "XPU fp8_mqa_logits does not support FP4 Q"
+                        if mayiuse_deepklox():
+                            logits = xpu_ops.fp8_fp4_mqa_logits(
+                                q_slice_cast[rows],
+                                q_scale_slice[rows]
+                                if q_scale_slice is not None
+                                else None,
+                                k_quant_cast,
+                                k_scale_cast,
+                                prefill_weights[tokens],
+                                cu_seqlen_ks[rows],
+                                cu_seqlen_ke[rows],
+                                clean_logits=False,
                             )
-                        logits = torch.ops.vllm.xpu_fp8_mqa_logits(
-                            q_slice_cast[rows],
-                            k_quant_cast,
-                            k_scale_cast,
-                            prefill_weights[tokens],
-                            cu_seqlen_ks[rows],
-                            cu_seqlen_ke[rows],
-                        )
+                        else:
+                            if q_scale_slice is not None:
+                                raise RuntimeError(
+                                    "XPU non-paged MXFP4 logits require deepklox"
+                                )
+                            logits = torch.ops.vllm.xpu_fp8_mqa_logits(
+                                q_slice_cast[rows],
+                                k_quant_cast,
+                                k_scale_cast,
+                                prefill_weights[tokens],
+                                cu_seqlen_ks[rows],
+                                cu_seqlen_ke[rows],
+                            )
                         row_starts = cu_seqlen_ks[rows]
                         row_ends = cu_seqlen_ke[rows]
                     else:
@@ -971,11 +1096,10 @@ def sparse_attn_indexer(
                         )
                         # DeepSelect ranks the bf16 logits in place of their exact
                         # fp32 copy; fp32 logits keep the per-row top-k.
-                        use_deep_select = (
-                            topk_backend == "deep_select"
-                            and logits.dtype == torch.bfloat16
-                            and dcp_world_size == 1
-                            and is_deep_select_supported(logits, topk_tokens)
+                        use_deep_select = get_indexer_topk(
+                            topk_backend
+                        ).prefill_takes_bf16_logits(
+                            logits, topk_tokens, prefill_dcp_world_size
                         )
                         if not use_deep_select:
                             logits = as_fp32_logits(logits, row_ends)
@@ -1008,6 +1132,7 @@ def sparse_attn_indexer(
                             topk_tokens,
                             end=row_ends,
                             output_idx=topk_indices[rows],
+                            mask_out_of_range=True,
                         )
                     else:
                         get_indexer_topk(topk_backend).forward_prefill(
@@ -1026,7 +1151,7 @@ def sparse_attn_indexer(
                     topk_indices,
                     topk_tokens,
                     dcp_rank,
-                    dcp_world_size,
+                    prefill_dcp_world_size,
                     cp_kv_cache_interleave_size,
                     row_starts=row_starts,
                     logits_dtype=logits_dtype,
@@ -1102,7 +1227,7 @@ def sparse_attn_indexer(
         # otherwise. deep_gemm fp8_fp4_paged_mqa_logits requires 2D context_lens;
         # the downstream topk kernels accept both 1D and 2D.
         padded_q_quant_cast = (
-            padded_q_quant_decode_tokens.view(torch.int8)
+            padded_q_quant_decode_tokens.view(fp4_dtype)
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
@@ -1143,21 +1268,72 @@ def sparse_attn_indexer(
                         end,
                     )
                 return topk_indices_buffer
+        # With localized (DCP) seq_lens a row scores only this rank's KV
+        # shard: size its logits by that, not by the whole model length.
+        decode_width = max_model_len
+        if decode_metadata.global_seq_lens is not None:
+            decode_width = dcp_decode_logits_width(
+                max_model_len, dcp_world_size, cp_kv_cache_interleave_size
+            )
         if current_platform.is_xpu():
-            if padded_q_scale is not None:
-                raise RuntimeError("XPU fp8_paged_mqa_logits does not support FP4 Q")
             seq_lens_xpu = (
                 seq_lens[:, -1].contiguous() if seq_lens.ndim == 2 else seq_lens
             )
-            logits = torch.ops.vllm.xpu_fp8_paged_mqa_logits(
-                padded_q_quant_cast,
-                kv_cache,
-                weights[:num_padded_tokens],
-                seq_lens_xpu,
-                decode_metadata.block_table,
-                decode_metadata.schedule_metadata,
-                max_model_len,
-            )
+            if xpu_sparse_consumer and next_n == 1:
+                assert candidate_blocks is not None and padded_q_scale is not None
+                decode_candidates = candidate_blocks[:num_padded_tokens]
+                sparse_metadata = xpu_ops.get_paged_sparse_mqa_logits_metadata(
+                    seq_lens_xpu,
+                    decode_metadata.block_table,
+                    seq_lens_xpu,
+                    kv_cache.shape[1],
+                    decode_candidates,
+                    fp4_dtype,
+                    candidate_block_size,
+                )
+                logits = xpu_ops.fp8_fp4_paged_sparse_mqa_logits(
+                    padded_q_quant_cast,
+                    padded_q_scale,
+                    kv_cache,
+                    weights[:num_padded_tokens].to(torch.bfloat16),
+                    sparse_metadata,
+                    decode_candidates.shape[1],
+                    candidate_block_size,
+                )
+                sparse_candidate_topk(
+                    logits,
+                    seq_lens_xpu,
+                    decode_candidates,
+                    candidate_block_size,
+                    topk_indices_buffer[:num_padded_tokens, :topk_tokens],
+                )
+                return topk_indices_buffer
+            if mayiuse_deepklox():
+                logits = xpu_ops.fp8_fp4_paged_mqa_logits(
+                    padded_q_quant_cast,
+                    padded_q_scale,
+                    kv_cache,
+                    weights[:num_padded_tokens],
+                    seq_lens_xpu,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    decode_width,
+                    clean_logits=False,
+                )
+            else:
+                if padded_q_scale is not None:
+                    raise RuntimeError(
+                        "XPU fp8_paged_mqa_logits requires deepklox for FP4 Q"
+                    )
+                logits = torch.ops.vllm.xpu_fp8_paged_mqa_logits(
+                    padded_q_quant_cast,
+                    kv_cache,
+                    weights[:num_padded_tokens],
+                    seq_lens_xpu,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    decode_width,
+                )
         else:
             padded_q_scale, decode_weights = mqa_logits_mx_inputs(
                 padded_q_quant_cast,
@@ -1172,7 +1348,7 @@ def sparse_attn_indexer(
                 seq_lens,
                 decode_metadata.block_table,
                 decode_metadata.schedule_metadata,
-                max_model_len=max_model_len,
+                max_model_len=decode_width,
                 logits_dtype=logits_dtype,
                 indices=decode_metadata.indices,
             )
@@ -1409,6 +1585,25 @@ class SparseAttnIndexer(CustomOp):
             )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 
+            if current_platform.is_rocm():
+                from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+                    _GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
+                    _max_decode_logits_rows,
+                )
+
+                _GFX942_FLYDSL_DECODE_TOP_K_KERNEL.register_warmup(
+                    topk_tokens=topk_tokens,
+                    compress_ratio=compress_ratio,
+                    width=dcp_decode_logits_width(
+                        max_model_len,
+                        self.dcp_world_size,
+                        parallel_config.cp_kv_cache_interleave_size,
+                    ),
+                    max_rows=_max_decode_logits_rows(
+                        vllm_config.scheduler_config.max_num_batched_tokens
+                    ),
+                )
+
             if self.dcp_world_size > 1 and current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
                     _PACK_DCP_TOPK_CANDIDATES_KERNEL,
@@ -1428,10 +1623,6 @@ class SparseAttnIndexer(CustomOp):
         if current_platform.is_cuda() or current_platform.is_xpu():
             return self.forward_cuda(hidden_states, q_quant, k, weights)
         elif current_platform.is_rocm():
-            if self.use_pcp and self.dcp_world_size > 1:
-                raise NotImplementedError(
-                    "The ROCm sparse-indexer path does not support PCP+DCP."
-                )
             return self.forward_hip(hidden_states, q_quant, k, weights)
         elif current_platform.is_cpu():
             return self.forward_cpu(hidden_states, q_quant, k, weights)
@@ -1557,7 +1748,7 @@ class SparseAttnIndexer(CustomOp):
         """CPU sparse attention indexer: cache write stays eager Python glue
         (own K-cache layout, not shared with the main attention cache
         write). PREFILL and DECODE both call the ported
-        `fp8_paged_mqa_logits_cpu`/`topk_transform_512_cpu` kernels,
+        `paged_mqa_logits_cpu`/`topk_transform_512_cpu` kernels,
         which read the paged K-cache directly via `page_table` -- no
         eager gather step, no per-request Python loop.
 
@@ -1627,7 +1818,7 @@ class SparseAttnIndexer(CustomOp):
             chunk = prefill_metadata.chunks[0]
             # kv_cache is a per-layer view into vLLM's shared multi-layer
             # cache allocation, so its block stride generally exceeds
-            # block_size * page_width; fp8_paged_mqa_logits_cpu reads
+            # block_size * page_width; paged_mqa_logits_cpu reads
             # kv_view.stride(0) explicitly, so no copy is needed here.
             kv_view = kv_cache.view(kv_cache.shape[0], -1)
             block_size = kv_cache.shape[1]
@@ -1658,7 +1849,7 @@ class SparseAttnIndexer(CustomOp):
                 # flat-gather buffer this paged path no longer allocates).
                 max_seq_len = int(local_seq_lens.max().item())
 
-                logits = cpu_ops.fp8_paged_mqa_logits_cpu(
+                logits = cpu_ops.paged_mqa_logits_cpu(
                     q_slice,
                     kv_view,
                     weights[chunk.token_start : chunk.token_end],
@@ -1693,7 +1884,7 @@ class SparseAttnIndexer(CustomOp):
                 # No native MTP on CPU (asserted above) => exactly one
                 # query token per decode request, so the flat slice below
                 # is already the batch-major layout
-                # fp8_paged_mqa_logits_cpu wants.
+                # paged_mqa_logits_cpu wants.
                 assert num_decode_tokens == batch_size, (
                     "CPU sparse indexer decode path expects exactly one query "
                     "token per decode request."
@@ -1709,7 +1900,7 @@ class SparseAttnIndexer(CustomOp):
                 block_size = kv_cache.shape[1]
                 kv_view = kv_cache.view(kv_cache.shape[0], -1)
 
-                logits = cpu_ops.fp8_paged_mqa_logits_cpu(
+                logits = cpu_ops.paged_mqa_logits_cpu(
                     q_quant[:num_decode_tokens],
                     kv_view,
                     weights[:num_decode_tokens],

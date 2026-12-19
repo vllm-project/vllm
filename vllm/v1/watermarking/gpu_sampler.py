@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Callable
 from typing import Literal
 
 import numpy as np
@@ -8,10 +9,10 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.watermarking.watermarker import RandomSampler, Watermarker
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.sample.watermark import repeated_context_mask
 
 logger = init_logger(__name__)
@@ -58,7 +59,6 @@ class GPUWatermarkSampler(Sampler):
         pos: torch.Tensor,
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
-        has_topp_only_rows: bool,
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         enabled = self.watermarking.np[idx_mapping_np] & (
@@ -72,13 +72,10 @@ class GPUWatermarkSampler(Sampler):
                 pos,
                 top_k,
                 top_p,
-                has_topp_only_rows,
                 use_fused_sampler,
             )
 
-        processed_logits = apply_top_k_top_p(
-            processed_logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
-        )
+        processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
         contexts = self._get_contexts(expanded_idx_mapping)
         repeated_contexts = None
         if self.deduplicate_contexts != "none":
@@ -116,6 +113,63 @@ class GPUWatermarkSampler(Sampler):
                 sampled,
             )
         return sampled, output_logits
+
+    def set_watermarked_sample_as_argmax(
+        self,
+        processed_logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos: torch.Tensor,
+        draft_sampled: torch.Tensor,
+        expanded_local_pos: torch.Tensor,
+    ) -> tuple[torch.Tensor, Callable[[], None] | None]:
+        """+inf at the watermarked sample plus temperature 0 makes the greedy
+        rejection path accept only that sample. Call the returned restore after
+        `rejection_sample`: `processed_logits` can be the raw logits, which
+        `_verify_in_chunks` reads later.
+        """
+        temperature = self.sampling_states.temperature.gpu
+        enabled = self.watermarking.np[idx_mapping_np] & (
+            self.sampling_states.temperature.np[idx_mapping_np] != 0
+        )
+        if not np.any(enabled):
+            return temperature, None
+
+        contexts = self._get_contexts(
+            expanded_idx_mapping, expanded_local_pos, draft_sampled
+        )
+        watermarking = self.watermarking.gpu[expanded_idx_mapping] & (
+            temperature[expanded_idx_mapping] != 0
+        )
+        skip_mask = ~watermarking | (contexts < 0).any(dim=-1)
+        if self.deduplicate_contexts != "none":
+            skip_mask |= self._get_repeated_contexts(
+                expanded_idx_mapping, contexts, expanded_local_pos
+            )
+        random_sampler = RandomSampler(
+            expanded_idx_mapping=expanded_idx_mapping,
+            temperatures=temperature,
+            seeds=self.sampling_states.seeds.gpu,
+            positions=pos,
+            use_fp64=self.use_fp64_gumbel,
+        )
+        sampled = self.watermarker.sample(
+            processed_logits,
+            contexts,
+            random_sampler,
+            skip_mask=skip_mask,
+        ).token_ids.unsqueeze(-1)
+        original = processed_logits.gather(1, sampled)
+        processed_logits.scatter_(
+            1, sampled, torch.where(watermarking.unsqueeze(-1), float("inf"), original)
+        )
+
+        def restore() -> None:
+            processed_logits.scatter_(1, sampled, original)
+
+        return torch.where(
+            self.watermarking.gpu & (temperature != 0), 0.0, temperature
+        ), restore
 
     def _get_repeated_contexts(
         self,
