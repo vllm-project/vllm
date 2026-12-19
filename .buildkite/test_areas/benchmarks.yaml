@@ -12,6 +12,7 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - rust/
   - tests/benchmarks/
+  - benchmarks/attention_benchmarks/batch_spec.py
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/benchmarks/

@@ -47,6 +47,8 @@ Format: (<count>?) q<q_len>(k?) (s<seq_len>(k?))?
 Mixed batches: Use _ to combine (e.g., "2q2k_32q1s1k")
 ```
 
+Each segment must have `q_len <= seq_len` after expanding any `k` suffix.
+
 **Note**: Decode, prefill, and spec decode are just different query lengths - no special syntax needed!
 
 ## Pre-configured Benchmarks
