@@ -39,6 +39,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2MoE
 from vllm.model_executor.models.llama4 import Llama4MoE
 from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 DEVICE = current_platform.device_type
@@ -1171,3 +1172,42 @@ def test_eplb_map_num_unpadded_tokens(
 
     exp_load = torch.tensor(expected_load, dtype=torch.int32, device=DEVICE)
     torch.testing.assert_close(load, exp_load)
+
+
+@pytest.mark.parametrize(
+    "experts,top_k,physical",
+    [(256, 6, 256), (384, 6, 384), (256, 8, 256), (384, 8, 384), (256, 8, 512)],
+)
+def test_eplb_cute_map_and_record(experts, top_k, physical):
+    """A single graph must pick up changes to the record flag, map and valid rows."""
+    if not current_platform.is_cuda() or not has_cutedsl():
+        pytest.skip("Requires CUDA and CuTe DSL")
+
+    ids = torch.arange(129 * top_k, dtype=torch.int32, device=DEVICE)
+    ids = ids.view(-1, top_k) % experts
+    ids[:, 0] = 7
+    ids[0, 0], ids[1, 0] = -1, experts
+    l2p = torch.arange(experts, device=DEVICE)[:, None]
+    replicas = torch.ones_like(l2p[:, 0])
+    load = torch.ones(physical, dtype=torch.int32, device=DEVICE)
+    record = torch.tensor(False, device=DEVICE)
+    limit = torch.tensor(0, dtype=torch.int32, device=DEVICE)
+    args = (ids, load, l2p, replicas, record, limit)
+    eplb_map_to_physical_and_record(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = eplb_map_to_physical_and_record(*args)
+
+    # int64 IDs select the single-replica Triton kernel.
+    expected_load = torch.ones_like(load)
+    for enabled, rows in [(True, 117), (False, 129), (True, 0), (True, 129)]:
+        record.fill_(enabled)
+        limit.fill_(rows)
+        l2p.copy_(l2p.roll(1, 0))
+        l2p[1, 0], l2p[2, 0] = -1, physical
+        graph.replay()
+        expected = eplb_map_to_physical_and_record(
+            ids.long(), expected_load, l2p, replicas, record, limit
+        )
+        torch.testing.assert_close(out, expected.int())
+        torch.testing.assert_close(load, expected_load)
