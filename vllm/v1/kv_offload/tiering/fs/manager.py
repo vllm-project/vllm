@@ -19,16 +19,20 @@ import os
 from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from typing_extensions import override
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    OffloadingConnectorStats,
+)
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
     Medium,
     OffloadingEvent,
+    OffloadingMetricMetadata,
     OffloadKey,
     ReqContext,
 )
@@ -44,6 +48,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.fs.checksum import ChecksumFailureCounter, probe_xattr
 from vllm.v1.kv_offload.tiering.fs.io import (
     batch_load_block,
     batch_store_block,
@@ -93,6 +98,15 @@ class FileSystemTierManager(SecondaryTierManager):
     allows_deferred_primary: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
 
+    @classmethod
+    @override
+    def build_metric_definitions(
+        cls, extra_config: dict[str, Any]
+    ) -> dict[str, OffloadingMetricMetadata]:
+        if not extra_config.get("checksum_blocks", False):
+            return {}
+        return ChecksumFailureCounter.metric_definitions()
+
     def __init__(
         self,
         offloading_spec: "OffloadingSpec",
@@ -103,6 +117,7 @@ class FileSystemTierManager(SecondaryTierManager):
         n_write_threads: int = 16,
         enable_kv_events: bool = False,
         locality: str | None = None,
+        checksum_blocks: bool = False,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ):
@@ -119,6 +134,8 @@ class FileSystemTierManager(SecondaryTierManager):
             cache events are enabled globally (kv_events_config).
         locality: Whether this tier's storage is LOCAL or REMOTE relative
             to the publishing vLLM instance.
+        checksum_blocks: Record each block's CRC32C in a user extended
+            attribute on store and verify it on load.
         backpressure_detector: Optional backpressure detector.
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
@@ -187,6 +204,15 @@ class FileSystemTierManager(SecondaryTierManager):
                 tier_type,
             )
 
+        self._checksum_blocks = checksum_blocks
+        self._checksum_failures = ChecksumFailureCounter()
+        if checksum_blocks and not probe_xattr(os.path.dirname(config_path)):
+            raise ValueError(
+                f"checksum_blocks is enabled for the '{tier_type}' KV offload "
+                "tier, but user extended attributes, where block checksums are "
+                f"stored, could not be used on '{root_dir}'."
+            )
+
         self._pool = DualQueueThreadPool(
             n_read_threads,
             n_write_threads,
@@ -220,6 +246,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 offsets,
                 self._block_size,
                 self._use_o_direct,
+                self._checksum_blocks,
             )
 
         self._pool.enqueue_store(job_id, 1, [store_task])
@@ -255,6 +282,7 @@ class FileSystemTierManager(SecondaryTierManager):
                     offsets,
                     self._block_size,
                     self._use_o_direct,
+                    self._checksum_blocks,
                 )
                 record.transferred_blocks = len(paths)
             except OSError as exc:
@@ -263,6 +291,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 # write precedes task_done, so the scheduler reads it safely
                 # under the GIL once the finished queue hands back this job.
                 record.transferred_blocks = getattr(exc, "num_succeeded", 0)
+                self._checksum_failures.observe(exc)
                 # Surfaces errno (e.g. EMFILE "Too many open files") for both
                 # the C and Python load paths.
                 logger.debug(
@@ -346,6 +375,10 @@ class FileSystemTierManager(SecondaryTierManager):
                 )
             )
         return results
+
+    @override
+    def get_stats(self) -> OffloadingConnectorStats | None:
+        return self._checksum_failures.take_stats()
 
     @override
     def take_events(self) -> Iterable[OffloadingEvent]:
