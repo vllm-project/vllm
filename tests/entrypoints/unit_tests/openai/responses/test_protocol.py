@@ -1,13 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import zlib
+
 import jsonschema
+import pybase64 as base64
 import pytest
 from openai.types.responses.response_output_message import ResponseOutputMessage
 from openai_harmony import (
     Message,
+    Role,
 )
 from pydantic import ValidationError
+from transformers.utils.chat_template_utils import render_jinja_template
 
+from tests.utils import VLLM_PATH
+from vllm.entrypoints.openai.responses.compaction import COMPACTION_PROMPT
+from vllm.entrypoints.openai.responses.harmony import (
+    construct_harmony_previous_input_messages,
+)
 from vllm.entrypoints.openai.responses.protocol import (
     ResponsesRequest,
     ResponsesResponse,
@@ -132,6 +142,124 @@ def test_input_item_parsing_typeless_assistant_message() -> None:
     assert isinstance(parsed, ResponseOutputMessage)
     assert parsed.role == "assistant"
     assert parsed.content[0].text == "hi"
+
+
+@pytest.mark.parametrize(
+    "following", [{"type": "compaction_trigger"}, {"role": "user", "content": "more"}]
+)
+def test_compaction_trigger_must_be_last(following) -> None:
+    with pytest.raises(
+        VLLMValidationError, match="compaction_trigger must be the last"
+    ):
+        ResponsesRequest.model_validate(
+            {"input": [{"type": "compaction_trigger"}, following]}
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "foreign",
+        "vllm-compaction-v1:***",
+        "vllm-compaction-v1:"
+        + base64.urlsafe_b64encode(zlib.compress(b"x" * (1024 * 1024 + 1))).decode(),
+    ],
+    ids=["foreign", "malformed", "oversized"],
+)
+def test_invalid_compaction_is_not_treated_as_message_text(payload: str) -> None:
+    with pytest.raises(VLLMValidationError, match="compaction"):
+        ResponsesRequest.model_validate(
+            {"input": [{"type": "compaction", "encrypted_content": payload}]}
+        )
+
+
+def test_compaction_limit_is_shared_across_input_items() -> None:
+    raw = "é".encode() * (256 * 1024)
+    payload = base64.urlsafe_b64encode(zlib.compress(raw)).decode()
+    item = {"type": "compaction", "encrypted_content": "vllm-compaction-v1:" + payload}
+    ResponsesRequest.model_validate({"input": [item, item]})
+    with pytest.raises(VLLMValidationError, match="compaction"):
+        ResponsesRequest.model_validate({"input": [item, item, item]})
+
+
+def test_compaction_trigger_requires_history() -> None:
+    with pytest.raises(VLLMValidationError, match="requires conversation history"):
+        ResponsesRequest.model_validate({"input": [{"type": "compaction_trigger"}]})
+
+
+def test_compaction_ignores_output_constraints_only_for_summary() -> None:
+    user = {"role": "user", "content": "Is Saturn a planet?"}
+    constraints = {
+        "structured_outputs": {"choice": ["yes", "no"]},
+        "stop": ["\n\n"],
+        "stop_token_ids": [42],
+    }
+    request = ResponsesRequest.model_validate(
+        {"input": [user, {"type": "compaction_trigger"}], **constraints}
+    )
+    summary = request.to_sampling_params(128)
+    assert summary.structured_outputs is None
+    assert summary.stop == []
+    assert summary.stop_token_ids == []
+
+    normal = ResponsesRequest.model_validate({"input": [user], **constraints})
+    params = normal.to_sampling_params(128)
+    assert params.structured_outputs is not None
+    assert params.structured_outputs.choice == ["yes", "no"]
+    assert params.stop == ["\n\n"]
+    assert params.stop_token_ids == [42]
+
+
+def test_compaction_preserves_user_content_parts() -> None:
+    parts = [{"type": "input_text", "text": "Remember Saturn."}]
+    request = ResponsesRequest.model_validate(
+        {"input": [{"role": "user", "content": parts}, {"type": "compaction_trigger"}]}
+    )
+    (message,) = construct_input_messages(request_input=request.input)
+    assert message["role"] == "user"
+    assert message["content"] == [
+        *parts,
+        {"type": "input_text", "text": "\n\n" + COMPACTION_PROMPT},
+    ]
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["trigger", "replay"])
+def test_compaction_with_alternating_roles(replay: bool) -> None:
+    history = "The project name is Saturn."
+    if replay:
+        payload = base64.urlsafe_b64encode(zlib.compress(history.encode())).decode()
+        items = [
+            {
+                "type": "compaction",
+                "encrypted_content": "vllm-compaction-v1:" + payload,
+            },
+            {"role": "user", "content": "Continue."},
+        ]
+    else:
+        items = [{"role": "user", "content": history}, {"type": "compaction_trigger"}]
+    request = ResponsesRequest.model_validate({"input": items})
+    messages = construct_input_messages(request_input=request.input)
+    template = VLLM_PATH / "examples/tool_chat_template_mistral.jinja"
+    rendered, _ = render_jinja_template(
+        conversations=[messages],
+        chat_template=template.read_text(),
+        bos_token="<s>",
+        eos_token="</s>",
+    )
+    assert history in rendered[0]
+    assert ("Continue." if replay else COMPACTION_PROMPT) in rendered[0]
+
+
+def test_compaction_accepts_stateless_harmony_history() -> None:
+    history = Message.from_role_and_content(Role.USER, "Remember Saturn.")
+    request = ResponsesRequest.model_validate(
+        {
+            "previous_input_messages": [history],
+            "input": [{"type": "compaction_trigger"}],
+        }
+    )
+    assert construct_harmony_previous_input_messages(request) == [history]
+    assert request.input == [{"role": "user", "content": COMPACTION_PROMPT}]
 
 
 def test_input_item_parsing_leaves_non_assistant_items_alone() -> None:

@@ -11,7 +11,9 @@ from typing import Any, cast
 
 from fastapi import Request
 from openai.types.responses import (
+    ResponseErrorEvent,
     ResponseOutputItem,
+    ResponseOutputItemAddedEvent,
     ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
     ResponseOutputText,
@@ -34,6 +36,7 @@ from vllm.entrypoints.generate.base.serving import (
 from vllm.entrypoints.mcp.tool_server import ToolServer
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
+from vllm.entrypoints.openai.responses.compaction import compact_output
 from vllm.entrypoints.openai.responses.context import (
     ConversationContext,
     HarmonyContext,
@@ -740,7 +743,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         self,
         request: ResponsesRequest,
         sampling_params: SamplingParams,
-        result_generator: AsyncIterator[ConversationContext],
+        result_generator: AsyncIterator[ConversationContext | None] | None,
         context: ConversationContext,
         model_name: str,
         tokenizer: TokenizerLike,
@@ -753,8 +756,9 @@ class OpenAIServingResponses(GenerateBaseServing):
         async with AsyncExitStack() as exit_stack:
             try:
                 await self._initialize_tool_sessions(request, context, exit_stack)
-                async for _ in result_generator:
-                    pass
+                if result_generator is not None:
+                    async for _ in result_generator:
+                        pass
             except asyncio.CancelledError:
                 return self.create_error_response("Client disconnected")
 
@@ -794,13 +798,14 @@ class OpenAIServingResponses(GenerateBaseServing):
                 input_messages = context.messages[: context.num_init_messages]
                 output_messages = context.messages[context.num_init_messages :]
             num_tool_output_tokens = context.num_tool_output_tokens
+            finish_reason = context.finish_reason
             if len(output) > 0:
-                if context.finish_reason == "length":
+                if finish_reason == "length":
                     status = "incomplete"
-                elif context.finish_reason == "abort":
+                elif finish_reason == "abort":
                     status = "cancelled"
                 else:
-                    self._raise_if_error(context.finish_reason, request.request_id)
+                    self._raise_if_error(finish_reason, request.request_id)
             else:
                 status = "incomplete"
         elif isinstance(context, ParsableContext):
@@ -815,7 +820,8 @@ class OpenAIServingResponses(GenerateBaseServing):
             num_tool_output_tokens = 0
 
             # Check finish reason from the parser
-            if context.finish_reason == "length":
+            finish_reason = context.finish_reason
+            if finish_reason == "length":
                 status = "incomplete"
         else:
             assert isinstance(context, SimpleContext)
@@ -824,12 +830,13 @@ class OpenAIServingResponses(GenerateBaseServing):
             assert final_res is not None
             assert len(final_res.outputs) == 1
             final_output = final_res.outputs[0]
+            finish_reason = final_output.finish_reason
 
             # finish_reason='error' indicates retryable internal error
-            self._raise_if_error(final_output.finish_reason, request.request_id)
+            self._raise_if_error(finish_reason, request.request_id)
 
             # Check if generation was stopped due to max_tokens
-            if final_output.finish_reason == "length":
+            if finish_reason == "length":
                 status = "incomplete"
 
             streamed_items = context.streamed_output_items
@@ -904,6 +911,16 @@ class OpenAIServingResponses(GenerateBaseServing):
                     context.first_content_token_ts if request.stream else None
                 ),
             )
+        if request._is_compaction:
+            if finish_reason == "abort":
+                status = "cancelled"
+            if status != "completed":
+                output = []
+            elif finish_reason == "stop":
+                output = [compact_output(output)]
+            else:
+                raise GenerationError("The compaction summary ended unexpectedly.")
+
         response = ResponsesResponse.from_request(
             request,
             sampling_params,
@@ -1431,43 +1448,80 @@ class OpenAIServingResponses(GenerateBaseServing):
             )
 
             try:
-                async for event_data in processor(
+                # Compaction has one opaque output. Only regular responses emit
+                # deltas before finalizing the accumulated conversation.
+                if not request._is_compaction:
+                    async for event_data in processor(
+                        request,
+                        sampling_params,
+                        result_generator,
+                        context,
+                        model_name,
+                        tokenizer,
+                        request_metadata,
+                        created_time,
+                        _increment_sequence_number_and_return,
+                    ):
+                        yield event_data
+
+                final_response = await self.responses_full_generator(
                     request,
                     sampling_params,
-                    result_generator,
+                    result_generator if request._is_compaction else None,
                     context,
                     model_name,
                     tokenizer,
                     request_metadata,
-                    created_time,
-                    _increment_sequence_number_and_return,
-                ):
-                    yield event_data
+                    created_time=created_time,
+                )
             except GenerationError as e:
+                if request._is_compaction:
+                    yield _increment_sequence_number_and_return(
+                        ResponseErrorEvent(
+                            type="error", message=str(e), sequence_number=-1
+                        )
+                    )
+                    return
                 error_json = self._convert_generation_error_to_streaming_response(e)
                 yield _increment_sequence_number_and_return(
                     TypeAdapter(StreamingResponsesResponse).validate_json(error_json)
                 )
                 return
 
-            async def empty_async_generator():
-                # A hack to trick Python to think this is a generator but
-                # in fact it immediately returns.
-                if False:
-                    yield
-
-            final_response = await self.responses_full_generator(
-                request,
-                sampling_params,
-                empty_async_generator(),
-                context,
-                model_name,
-                tokenizer,
-                request_metadata,
-                created_time=created_time,
-            )
+            if (
+                request._is_compaction
+                and isinstance(final_response, ResponsesResponse)
+                and final_response.output
+            ):
+                item = final_response.output[0]
+                yield _increment_sequence_number_and_return(
+                    ResponseOutputItemAddedEvent(
+                        type="response.output_item.added",
+                        item=item,
+                        output_index=0,
+                        sequence_number=-1,
+                    )
+                )
+                yield _increment_sequence_number_and_return(
+                    ResponseOutputItemDoneEvent(
+                        type="response.output_item.done",
+                        item=item,
+                        output_index=0,
+                        sequence_number=-1,
+                    )
+                )
             terminal_event: StreamingResponsesResponse
             if (
+                request._is_compaction
+                and isinstance(final_response, ResponsesResponse)
+                and final_response.status == "cancelled"
+            ):
+                terminal_event = ResponseErrorEvent(
+                    type="error",
+                    message="Compaction was cancelled.",
+                    sequence_number=-1,
+                )
+            elif (
                 isinstance(final_response, ResponsesResponse)
                 and final_response.status == "incomplete"
             ):

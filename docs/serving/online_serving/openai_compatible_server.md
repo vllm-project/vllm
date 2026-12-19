@@ -270,6 +270,30 @@ To get prompt token IDs before generation, use
 a self-contained Responses request without inference and returns the prompt
 token IDs, so a separate `/tokenize` call is not needed.
 
+#### Inline conversation compaction
+
+On the Python frontend, append `{"type": "compaction_trigger"}` as the last
+input item of a foreground `POST /v1/responses` request. The model summarizes
+the preceding conversation without calling tools. The summary ignores
+`text.format`, `structured_outputs`, `stop`, and `stop_token_ids` from the request.
+Harmony clients can supply history through `previous_input_messages` and send
+only the trigger in `input`.
+
+A completed response contains one `compaction` item.
+When streaming, read it from `response.output_item.done`
+and wait for `response.completed` before replacing history. Keep the original
+history if generation fails, is cancelled, or reaches the output token limit.
+
+Send the returned item followed by the next user message in a new request.
+Compaction is stateless and does not require the response store. For example,
+the next request's `input` can be `[item, {"role": "user", "content": "Continue."}]`.
+
+The `encrypted_content` field contains a vLLM-specific, compressed and
+Base64-encoded summary. It provides no encryption. Treat it as sensitive
+conversation text. The combined size of decoded summaries in one request
+is limited to 1 MiB of UTF-8 text. Compaction items from other providers are
+unsupported.
+
 #### Sampling parameters
 
 In addition to the OpenAI request fields, the Responses API forwards vLLM
