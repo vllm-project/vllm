@@ -99,3 +99,20 @@ def test_invalid_field_is_rejected_before_the_engine(client, path, body):
 def test_valid_body_reaches_the_engine(client, path, body, engine_call):
     assert post(client, path, body).status_code == 200
     assert client.app.state.engine_client.calls == [engine_call]
+
+
+@pytest.mark.parametrize(
+    "request_ids",
+    [None, 1, 0, False, "", {"a": 1}, [1], ["ok", 1]],
+)
+def test_bad_request_ids_never_reach_the_engine(client, request_ids):
+    response = post(client, "/abort_requests", {"request_ids": request_ids})
+    assert response.status_code == 400, response.text
+    assert client.app.state.engine_client.calls == []
+
+
+def test_string_request_id_aborts_that_id(client):
+    response = post(client, "/abort_requests", {"request_ids": "abc"})
+    assert response.status_code == 200, response.text
+    assert response.json()["aborted"] == 1
+    assert client.app.state.engine_client.calls == ["abort"]

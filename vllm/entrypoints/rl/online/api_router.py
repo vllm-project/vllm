@@ -16,6 +16,7 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.rl.online.metrics import weight_operation_metrics
 from vllm.logger import init_logger
+from vllm.utils.collection_utils import is_list_of
 from vllm.v1.engine import PauseMode
 
 logger = init_logger(__name__)
@@ -100,7 +101,8 @@ async def resume_generation(raw_request: Request) -> JSONResponse:
 async def abort_requests(raw_request: Request) -> JSONResponse:
     """Abort in-flight requests without pausing the scheduler.
 
-    Empty/missing `request_ids` aborts all in-flight requests.
+    Empty or missing `request_ids` aborts all in-flight requests. A string
+    or a list of strings aborts those ids.
     """
     engine = engine_client(raw_request)
 
@@ -113,7 +115,14 @@ async def abort_requests(raw_request: Request) -> JSONResponse:
             status_code=400, detail="Request body must be a JSON object"
         )
 
-    request_ids = body.get("request_ids")
+    request_ids = body.get("request_ids", [])
+    if isinstance(request_ids, str) and request_ids:
+        request_ids = [request_ids]
+    elif not is_list_of(request_ids, str, check="all"):
+        raise HTTPException(
+            status_code=400,
+            detail="request_ids must be a non-empty string or a list of strings",
+        )
 
     try:
         if request_ids:
