@@ -26,6 +26,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
     build_flashinfer_kda_checkpoint_plan,
+    dense_flashinfer_checkpoint_rows,
     plan_flashinfer_checkpoints,
 )
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
@@ -760,6 +761,20 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
     assert plan.slots.dtype == (torch.int32 if is_kda else torch.int64)
     assert plan.slots.tolist() == [-1, -1, 0, -1, -1, -1, 1]
 
+    # Where the layer would take FlashInfer's CP route, the GDN plan keeps it
+    # open. The KDA plan always passes slots.
+    builder._flashinfer_takes_cp = lambda *args: True
+    plan = builder.build(0, common, **kwargs).flashinfer_checkpoint_plan
+
+    assert plan is not None
+    if is_kda:
+        assert plan.slots is not None
+        return
+    assert plan.slots is None
+    assert plan.num_checkpoints == 7
+    assert plan.cu_starts.tolist() == [0, 3, 7, 7]
+    assert plan.rows.tolist() == ([2, 6, 0] if num_spec else [0, 2, 6, 0])
+
 
 def test_plan_flashinfer_checkpoints_writes_only_used_states():
     """Only the 2 used of 7 emitted states are written, packed in row order.
@@ -774,6 +789,88 @@ def test_plan_flashinfer_checkpoints_writes_only_used_states():
     assert cu_starts == [0, 3, 3, 7]
     assert slots == [-1, 0, -1, -1, -1, 1, -1]
     assert rows == [0, 0, 0, 1]
+
+
+def _cp_builder(monkeypatch, major, num_sms, heads):
+    """A builder on a faked device."""
+    from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.backends import gdn_attn
+
+    monkeypatch.setattr(
+        gdn_attn.current_platform,
+        "num_compute_units",
+        lambda device_id=None: num_sms,
+    )
+    monkeypatch.setattr(
+        gdn_attn.current_platform,
+        "get_device_capability",
+        lambda device_id=None: DeviceCapability(major, 0),
+    )
+    builder = object.__new__(GDNAttentionMetadataBuilder)
+    builder.device = torch.device("cuda", 0)
+    builder._flashinfer_heads_per_rank = heads
+    return builder
+
+
+_RTX_5090 = (12, 170)
+_B300 = (10, 148)
+_A100 = (8, 108)
+
+
+@pytest.mark.parametrize(
+    ("device", "tokens", "prefills", "rows", "heads", "takes_cp"),
+    [
+        # One long prefill at TP4 on RTX 5090: 4 * 16 < 170.
+        (_RTX_5090, 8192, 1, 1, 16, True),
+        # Below the layer's fixed-cost threshold.
+        (_RTX_5090, 8191, 1, 1, 16, False),
+        # The layer allows CP (64 < 170), FlashInfer may not (4 * 64 >= 170).
+        (_RTX_5090, 65536, 1, 1, 64, False),
+        # A zero-length row counts for FlashInfer: 4 * 2 * 16 < 170, but
+        # 4 * 3 * 16 >= 170.
+        (_RTX_5090, 9000, 2, 2, 16, True),
+        (_RTX_5090, 9000, 2, 3, 16, False),
+        # #69401's B300 case: the layer allows 3 x 48 = 144 < 148 tiles, but
+        # FlashInfer needs 4 * 144 < 148, so the slots stay.
+        (_B300, 15680, 3, 3, 48, False),
+        # SM80 also decides CP by sequence length: the slots stay.
+        (_A100, 8192, 1, 1, 4, False),
+    ],
+)
+def test_builder_drops_slots_only_where_cp_runs(
+    monkeypatch, device, tokens, prefills, rows, heads, takes_cp
+):
+    builder = _cp_builder(monkeypatch, *device, heads)
+
+    assert builder._flashinfer_takes_cp(tokens, prefills, rows) is takes_cp
+    builder._flashinfer_heads_per_rank = 0  # unknown head count keeps slots
+    assert not builder._flashinfer_takes_cp(tokens, prefills, rows)
+
+
+def test_builder_keeps_slots_under_batch_invariance(monkeypatch):
+    """The layer skips CP under batch invariance, so dropping slots for it
+    would only cost the dense checkpoint writes."""
+    from vllm.v1.attention.backends import gdn_attn
+
+    builder = _cp_builder(monkeypatch, *_RTX_5090, 16)
+    monkeypatch.setattr(gdn_attn.envs, "VLLM_BATCH_INVARIANT", False)
+    assert builder._flashinfer_takes_cp(8192, 1, 1)
+
+    monkeypatch.setattr(gdn_attn.envs, "VLLM_BATCH_INVARIANT", True)
+    assert not builder._flashinfer_takes_cp(8192, 1, 1)
+
+
+def test_dense_flashinfer_checkpoint_rows_index_every_emitted_state():
+    """With all 7 emitted states written, rows index them directly."""
+    offsets = [0, 128, 0, 192]
+    every_n_tokens, cu_starts, _, slots = plan_flashinfer_checkpoints(
+        offsets=offsets, query_lens=[200, 50, 300]
+    )
+
+    assert (every_n_tokens, cu_starts) == (64, [0, 3, 3, 7])
+    assert slots is not None
+    rows = dense_flashinfer_checkpoint_rows(offsets, every_n_tokens, cu_starts)
+    assert rows == [0, 1, 0, 5]
 
 
 def test_plan_flashinfer_checkpoints_keeps_cp_without_unused_states():

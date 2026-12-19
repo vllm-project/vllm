@@ -119,6 +119,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
     GDNAttentionBackend,
     GDNAttentionMetadata,
+    flashinfer_gdn_prefill_takes_cp,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.replayssm_utils import _cuda_i64_ptrs, _cuda_i64_slot_strides
@@ -279,9 +280,6 @@ MAX_FUSED_GDN_MTP_TOKENS = 16  # kMaxMtpTokens in csrc/gdn/fused_gdn_decode.h
 # stream. On GB300, across Qwen3.5/3.8 shapes, quant formats and TP 1-8, the first
 # regression was at 272 tokens (27B BF16 TP8).
 _BA_PROJ_OVERLAP_MAX_TOKENS = 256
-# FlashInfer's chunk-parallel (CP) route has a fixed ~175 us cost per call.
-# Up to ~4k tokens the regular route is 1.4-5.7x faster per call.
-_FI_GDN_PREFILL_CP_MIN_TOKENS = 8192
 FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # AITER's fused_gdn_decode_qkvz rejects FP16 state.
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
@@ -3045,17 +3043,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # FlashInfer takes contiguous slots, not a block-table column.
         state_indices = attn_metadata.prefill_state_indices.contiguous()
         plan = attn_metadata.flashinfer_checkpoint_plan
-        # The CP route takes no separate write rows, and it pays off only for
-        # a few long sequences: FlashInfer takes it with fewer (sequence, head)
-        # tiles than SMs on every GPU, and never with checkpoint slots. Whether
-        # it runs depends on what shares the step, so batch invariance skips it.
-        use_cp = (
-            not envs.VLLM_BATCH_INVARIANT
-            and attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
-            and attn_metadata.num_prefills * v.shape[-2]
-            < current_platform.num_compute_units(v.device.index)
-            and (plan is None or plan.slots is None)
-        )
+        # The CP route takes no separate write rows, and FlashInfer never
+        # takes it with checkpoint slots. The metadata builder drops slots
+        # only where this predicate holds and FlashInfer would then take CP.
+        use_cp = flashinfer_gdn_prefill_takes_cp(
+            attn_metadata.num_prefill_tokens,
+            attn_metadata.num_prefills,
+            v.shape[-2],
+            v.device,
+        ) and (plan is None or plan.slots is None)
         if use_cp:
             # A fresh sequence reads its own slot: zero it first (the others
             # zero the unused null slot).
