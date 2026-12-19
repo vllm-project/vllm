@@ -62,6 +62,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
+            use_pinned_host_allreduce = False
             use_aiter_allreduce = False
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
@@ -76,6 +77,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
             )
+            use_pinned_host_allreduce = envs.VLLM_ALLREDUCE_USE_PINNED_HOST
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
             use_aiter_allreduce = (
                 use_custom_allreduce
@@ -98,6 +100,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
             FlashInferPcieIpcAllReduce,
+        )
+        from vllm.distributed.device_communicators.pinned_host_all_reduce import (
+            PinnedHostAllReduce,
         )
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
         from vllm.distributed.device_communicators.quick_all_reduce import (
@@ -126,6 +131,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
+        self.pinned_host_ar_comm: PinnedHostAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
@@ -163,6 +169,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
+            )
+
+        # Two ranks; calls must stay ordered on one stream (no DBO ubatching).
+        if (
+            use_pinned_host_allreduce
+            and self.world_size == 2
+            and current_platform.is_cuda()
+            and tcp_store_group is None
+            and (config is None or not config.parallel_config.use_ubatching)
+        ):
+            self.pinned_host_ar_comm = PinnedHostAllReduce(
+                group=self.cpu_group, device=self.device
             )
 
         if self.use_aiter_allreduce and self.world_size > 1:
@@ -351,6 +369,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "QUICK_REDUCE",
             "AITER_CUSTOM",
             "CUSTOM",
+            "PINNED_HOST",
             "SYMM_MEM",
             "PYNCCL",
         ]
@@ -396,6 +415,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("AITER_CUSTOM")
         if self.ca_comm is not None and not self.ca_comm.disabled:
             enabled_ar_backends.append("CUSTOM")
+        if (
+            self.pinned_host_ar_comm is not None
+            and not self.pinned_host_ar_comm.disabled
+        ):
+            enabled_ar_backends.append("PINNED_HOST")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
             enabled_ar_backends.append("SYMM_MEM")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
@@ -468,6 +492,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = ca_comm.custom_all_reduce(input_)
             assert out is not None
             return out
+        pinned_host_ar_comm = self.pinned_host_ar_comm
+        if pinned_host_ar_comm is not None and pinned_host_ar_comm.should_use(input_):
+            return pinned_host_ar_comm.all_reduce(input_)
         if (
             envs.VLLM_BATCH_INVARIANT
             and current_platform.is_rocm()
@@ -946,6 +973,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_pcie_ipc_ar_comm is not None:
             self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None
+        if self.pinned_host_ar_comm is not None:
+            self.pinned_host_ar_comm.close()
+            self.pinned_host_ar_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()
             self.all2all_manager = None  # type: ignore[assignment]
