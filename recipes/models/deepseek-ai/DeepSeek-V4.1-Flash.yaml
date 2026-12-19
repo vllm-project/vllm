@@ -5,7 +5,7 @@ meta:
   provider: "DeepSeek"
   description: "DeepSeek V4.1 Flash vision-language MoE (552B backbone; 8B active per prompt token, 16B per output token) combining sliding-window plus compressed sparse attention with a two-level indexer, engram n-gram memory, hyper-connections, and a DSpark multi-token draft head."
   date_added: 2026-09-09
-  date_updated: 2026-12-16
+  date_updated: 2026-12-17
   tasks:
     - text
     - multimodal
@@ -1470,9 +1470,9 @@ presets:
     variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "TP8 and TP4 at concurrency 1 with resident Engram tables, and TP2 at 4 to 16 with host Engram tables; mono decode on every point, with per-point sequence caps, prefill budgets and graph sizes tuned for AgentX interactivity."
-    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark", revision: 25a9d67ccbf557c5858cf72c33d52e0d58197495 }
-    # One image, the vLLM main nightly a7969e711, for every MI355X AgentX preset.
-    image: &mi355x_dsv41f_image "vllm/vllm-openai-rocm:nightly-a7969e711d0c399ab6e652d833873969d54ad5e4@sha256:7cb6d4cd4e840cb05144e84d9f4fb43b931ed601f0af0105844ca903b3abc4a7"
+    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark", revision: 44a757e43b2e0f7cfe0d4da262b7c60633ddcf1b }
+    # One image, the vLLM main nightly 124544149, for every MI355X AgentX preset.
+    image: &mi355x_dsv41f_image "vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d"
     select:
       frontend: rust
       features: { spec_decoding: true, text_only: true, encoder_parallel: false }
@@ -1527,7 +1527,7 @@ presets:
         concurrency: 16
         args: ["--max-num-seqs", "4", "--max-num-batched-tokens", "8192"]
     runbook: |
-      The MI355X AgentX TP lanes in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`dsv41flash-fp4-mi355x-vllm-agentic-dspark` and, for TP8 at concurrency 1, `dsv41flash-fp4-mi355x-vllm-agentic-dspark-tp8-c1`, [SemiAnalysisAI/InferenceX#5603](https://github.com/SemiAnalysisAI/InferenceX/pull/5603), which takes the single-node configuration of [#5416](https://github.com/SemiAnalysisAI/InferenceX/pull/5416)), one engine per point. They have been measured only on the image digest the preset pins. For concurrency 256 and above, see [AgentX DEP8](#preset-mi355x_agentx_dp).
+      The MI355X AgentX TP lanes in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`dsv41flash-fp4-mi355x-vllm-agentic-dspark` and, for TP8 at concurrency 1, `dsv41flash-fp4-mi355x-vllm-agentic-dspark-tp8-c1`, [SemiAnalysisAI/InferenceX#5603](https://github.com/SemiAnalysisAI/InferenceX/pull/5603), which takes the single-node configuration of [#5416](https://github.com/SemiAnalysisAI/InferenceX/pull/5416)), one engine per point. For concurrency 256 and above, see [AgentX DEP8](#preset-mi355x_agentx_dp).
 
       **Points.** The lanes keep the points on the throughput-interactivity Pareto frontier.
       - **Concurrency 1: TP8 with resident Engram tables.** One sequence at a time with 32768-token prefill chunks, as the TP4 concurrency-1 point. TP8 mono is a concurrency-1 configuration: [vllm-project/vllm#64101](https://github.com/vllm-project/vllm/pull/64101), which enables `--monokernel` at TP8, measured one TP8 server at concurrency 4 with 26% lower throughput than two TP4 replicas. Serve TP4 or TP2 replicas once more than one request is in flight.
@@ -1544,19 +1544,9 @@ presets:
 
       **Precision.** BF16 all-reduce (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE`, overriding the INT4 of the MI355X TP profile) on every point, and the model's default `fp8_ds_mla` KV cache with an MXFP4 indexer cache.
 
-      **Image.** The vLLM main nightly `vllm/vllm-openai-rocm:nightly-a7969e711d0c399ab6e652d833873969d54ad5e4` (main `a7969e711`), the image of every MI355X AgentX preset here. Mono decode at TP8 needs #64101 (merged 2026-10-29).
+      **Image.** The vLLM main nightly `vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f` (main `124544149`), the image of every MI355X AgentX preset here. Mono decode at TP8 needs #64101 (merged 2026-10-29).
 
-      [InferenceX run 49214696844](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/49214696844), the sweep #5603 reuses, ran all five points on this image at `0c45422d8`, whose serving settings match the source revision `25a9d67cc`. Each point is one 3600 s run.
-
-      | Concurrency | Interactivity p50 / p90 (tokens/s/user) | Total tokens/s per GPU | TTFT p50 / p90 (s) |
-      | --- | ---: | ---: | ---: |
-      | 1 (TP8) | 928.7 / 901.3 | 4,126 | 0.11 / 0.17 |
-      | 1 (TP4) | 871.9 / 849.0 | 8,185 | 0.12 / 0.21 |
-      | 4 (TP2) | 687.0 / 666.2 | 20,421 | 0.11 / 2.19 |
-      | 8 (TP2) | 560.5 / 505.2 | 33,322 | 0.11 / 1.32 |
-      | 16 (TP2) | 426.6 / 336.2 | 58,563 | 0.09 / 1.51 |
-
-      At TP2 concurrency 16, with block verification, GSM8K exact match (strict) over 1319 questions was 0.974 and GPQA Diamond 0.909; the run has no TP4 or TP8 accuracy job. Throughput runs use DSpark's synthetic golden acceptance length (3.51); the preset keeps real block rejection for ordinary serving and accuracy evaluation.
+      These points have not been measured on this image yet, so the preset makes no performance claim. Throughput runs use DSpark's synthetic golden acceptance length (3.51); the preset keeps real block rejection for ordinary serving and accuracy evaluation.
 
   mi355x_agentx_dp:
     label: "AgentX DEP8"
@@ -1566,8 +1556,8 @@ presets:
     # checkpoint, and 1017 and 1214 share its format and memory layout.
     variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
-    description: "DEP8 at concurrency 256 to 1024 with MoRI all-to-all, AITER MegaMoE, the amd_kernels routes, the static S49 expert placement and the cross-DP prefill hold. Per-tensor fp8 KV cache, behind a consistent-hash vLLM Router."
-    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-dep8", revision: 25a9d67ccbf557c5858cf72c33d52e0d58197495 }
+    description: "DEP8 at concurrency 256 and 512 with MoRI all-to-all, AITER MegaMoE, the amd_kernels routes, dynamic lpt_2d EPLB and the cross-DP prefill hold. Per-tensor fp8 KV cache, behind a consistent-hash vLLM Router."
+    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-dep8", revision: 44a757e43b2e0f7cfe0d4da262b7c60633ddcf1b }
     image: *mi355x_dsv41f_image
     select:
       frontend: rust
@@ -1599,11 +1589,10 @@ presets:
       # Every amd_kernels route on.
       - "--kernel-config"
       - '{"amd_kernels":{"enabled":true}}'
-      # The static expert placement vLLM ships for this layout
-      # (vllm-project/vllm#72383): 49 slots per rank, no runtime rebalancing.
+      # Dynamic EPLB with the lpt_2d policy (vllm-project/vllm#74254).
       - "--enable-eplb"
       - "--eplb-config"
-      - '{"initial_placement":"expert_plan_S49.npz","rebalance":false,"num_redundant_experts":8}'
+      - '{"policy":"lpt_2d","num_redundant_experts":8,"window_size":1000,"step_interval":1000}'
       - "--enable-prefill-hold"
     env:
       VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: "1"
@@ -1612,6 +1601,8 @@ presets:
       MORI_SHMEM_HEAP_SIZE: "64G"
       VLLM_RPC_TIMEOUT: "600000"
       VLLM_RANDOMIZE_DP_DUMMY_INPUTS: "1"
+      # EPLB moves experts within the node over NIXL; keep UCX off the RDMA NICs.
+      UCX_TLS: "self,sm,rocm_copy,rocm_ipc,tcp"
     # The lane verifies every DSpark block (no adaptive verification).
     json_args:
       "--speculative-config": { enable_adaptive_verification: false }
@@ -1641,39 +1632,27 @@ presets:
         label: "512 (DEP8)"
         concurrency: 512
         args: ["--max-num-seqs", "128", "--prefill-hold-ttft-weight", "0.16", "--prefill-hold-max-wait", "1.0"]
-      c1024_dep8:
-        label: "1024 (DEP8)"
-        concurrency: 1024
-        args: ["--max-num-seqs", "160", "--prefill-hold-ttft-weight", "0.16", "--prefill-hold-max-wait", "3.0"]
     runbook: |
-      The MI355X AgentX DEP8 lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`dsv41flash-fp4-mi355x-vllm-agentic-dspark-dep8`, [SemiAnalysisAI/InferenceX#5603](https://github.com/SemiAnalysisAI/InferenceX/pull/5603), which takes the single-node configuration of [#5416](https://github.com/SemiAnalysisAI/InferenceX/pull/5416)). It has been measured only on the image digest the preset pins. For concurrency 16 and below, see [AgentX TP](#preset-mi355x_agentx).
+      The MI355X AgentX DEP8 lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`dsv41flash-fp4-mi355x-vllm-agentic-dspark-dep8`, [SemiAnalysisAI/InferenceX#5603](https://github.com/SemiAnalysisAI/InferenceX/pull/5603)). For concurrency 16 and below, see [AgentX TP](#preset-mi355x_agentx); above 512, the PD preset's [concurrency 2048](#preset-mi355x_agentx_pd).
 
       **Points.**
-      - **Concurrency 256, 512 and 1024: DEP8.** One server on the node's eight GPUs with expert parallelism, MoRI all-to-all and AITER MegaMoE (`--moe-backend aiter_mega_moe`), and GPU-resident Engram tables shared across the DP ranks. `--max-num-seqs` is 128 (160 at 1024) with 32768-token chunks; `--long-prefill-token-threshold 8192` prefills a cold long prompt in chunks so one rank's prompt does not stall the others' decode.
-      - **Cross-DP prefill hold** (`--enable-prefill-hold`, [vllm-project/vllm#66927](https://github.com/vllm-project/vllm/pull/66927)) at the default `--prefill-schedule-interval` of 1, which it requires. The DP ranks hold prefills briefly and run them in the same steps, so a prefill on one rank does not slow every rank's decodes. `--prefill-hold-ttft-weight` weighs waiting requests' TTFT against the running decodes' stall time (lower holds longer) and `--prefill-hold-max-wait` caps a hold in seconds: 0.15 and 1.5 at concurrency 256, 0.16 and 1.0 at 512, and 0.16 and 3.0 at 1024.
+      - **Concurrency 256 and 512: DEP8.** One server on the node's eight GPUs with expert parallelism, MoRI all-to-all and AITER MegaMoE (`--moe-backend aiter_mega_moe`), and GPU-resident Engram tables shared across the DP ranks. `--max-num-seqs` is 128 with 32768-token chunks; `--long-prefill-token-threshold 8192` prefills a cold long prompt in chunks so one rank's prompt does not stall the others' decode.
+      - **Cross-DP prefill hold** (`--enable-prefill-hold`, [vllm-project/vllm#66927](https://github.com/vllm-project/vllm/pull/66927)) at the default `--prefill-schedule-interval` of 1, which it requires. The DP ranks hold prefills briefly and run them in the same steps, so a prefill on one rank does not slow every rank's decodes. `--prefill-hold-ttft-weight` weighs waiting requests' TTFT against the running decodes' stall time (lower holds longer) and `--prefill-hold-max-wait` caps a hold in seconds: 0.15 and 1.5 at concurrency 256, and 0.16 and 1.0 at 512.
 
       **Serving config.**
       - **amd_kernels.** vLLM turns every amd_kernels route on by default where the package is installed, as in the pinned image; the preset passes `--kernel-config '{"amd_kernels":{"enabled":true}}'` explicitly.
-      - **Static expert placement.** `--enable-eplb --eplb-config '{"initial_placement":"expert_plan_S49.npz","rebalance":false,"num_redundant_experts":8}'` starts from the S49 plan vLLM ships ([vllm-project/vllm#72383](https://github.com/vllm-project/vllm/pull/72383)), 49 expert slots on each of the eight ranks, and never rebalances. The plan's slot count already sets the 8 redundant experts; an explicit `num_redundant_experts` must match it.
-      - **DEP8 environment**, as InferenceX runs it: `MORI_SHMEM_HEAP_SIZE=64G`, `VLLM_RPC_TIMEOUT=600000` and `VLLM_RANDOMIZE_DP_DUMMY_INPUTS=1`, with the Rust frontend (`VLLM_USE_RUST_FRONTEND=1`).
-      - **vLLM Router.** Every point runs behind vLLM Router 0.1.14 (`--policy consistent_hash`, `--intra-node-data-parallel-size 8`), with `--request-timeout-secs 14400` so long agentic requests outlive the 1800 s default and `--disable-retries` so a failed request is not replayed, as on the router tab. InferenceX also exports the router's Prometheus metrics on `127.0.0.1:18000`. vLLM Router 0.1.14 listens with a backlog of 128, which can reset connections in a large burst of new sessions; InferenceX leaves out concurrency 1280, whose AgentX warm-up burst is the largest, for that reason.
+      - **Dynamic EPLB.** `--enable-eplb --eplb-config '{"policy":"lpt_2d","num_redundant_experts":8,"window_size":1000,"step_interval":1000}'` rebalances 8 redundant experts with the `lpt_2d` policy ([vllm-project/vllm#74254](https://github.com/vllm-project/vllm/pull/74254)), which balances the expert load of decode steps and of prefill-carrying steps apart and, once a layer is balanced, moves only a few replicas per rearrangement. Rearrangement is asynchronous (vLLM's default) over the EPLB communicator vLLM selects, NIXL in this image, and the DSpark draft MoE layers take part ([#74531](https://github.com/vllm-project/vllm/pull/74531)).
+      - **DEP8 environment**, as InferenceX runs it: `MORI_SHMEM_HEAP_SIZE=64G`, `VLLM_RPC_TIMEOUT=600000`, `VLLM_RANDOMIZE_DP_DUMMY_INPUTS=1` and `UCX_TLS=self,sm,rocm_copy,rocm_ipc,tcp`, with the Rust frontend (`VLLM_USE_RUST_FRONTEND=1`). Expert moves stay within the node; `UCX_TLS` keeps NIXL's UCX transports off the RDMA NICs, which UCX otherwise opens at startup, so a node with a failed NIC still starts.
+      - **vLLM Router.** Every point runs behind vLLM Router 0.1.14 (`--policy consistent_hash`, `--intra-node-data-parallel-size 8`), with `--request-timeout-secs 14400` so long agentic requests outlive the 1800 s default and `--disable-retries` so a failed request is not replayed, as on the router tab. InferenceX also exports the router's Prometheus metrics on `127.0.0.1:18000`. vLLM Router 0.1.14 listens with a backlog of 128, which can reset connections in a large burst of new sessions.
 
       **Precision.** BF16 all-reduce (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE`) and a per-tensor `fp8_e4m3` KV cache ([vllm-project/vllm#66036](https://github.com/vllm-project/vllm/pull/66036)) instead of the block-scaled `fp8_ds_mla`, shared by the DSpark draft layers, with an MXFP4 indexer cache.
 
-      **Image.** The vLLM main nightly `vllm/vllm-openai-rocm:nightly-a7969e711d0c399ab6e652d833873969d54ad5e4` (main `a7969e711`). It carries the cross-DP prefill hold (#66927), the `amd_kernels` routes for DeepSeek-V4.1-Flash including the fused EP8 MoE ([vllm-project/vllm#69415](https://github.com/vllm-project/vllm/pull/69415)) and the EPLB initial placement with the S49 plan (#72383).
+      **Image.** The vLLM main nightly `vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f` (main `124544149`). It carries the cross-DP prefill hold (#66927), the `amd_kernels` routes for DeepSeek-V4.1-Flash including the fused EP8 MoE ([vllm-project/vllm#69415](https://github.com/vllm-project/vllm/pull/69415), with the amd-kernels fix of [#74481](https://github.com/vllm-project/vllm/pull/74481)) and the `lpt_2d` EPLB policy (#74254, with [#74259](https://github.com/vllm-project/vllm/pull/74259)).
 
-      [InferenceX run 49214696844](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/49214696844), the sweep #5603 reuses, ran all three points on this image at `0c45422d8`, whose serving settings match the source revision `25a9d67cc`. Each point is one 3600 s run; concurrency 1024 failed its first two attempts with no successful requests and passed on the third, which the table reports.
-
-      | Concurrency | Interactivity p50 / p90 (tokens/s/user) | Total tokens/s per GPU | TTFT p50 / p90 (s) |
-      | --- | ---: | ---: | ---: |
-      | 256 (DEP8) | 234.7 / 201.4 | 208,841 | 1.27 / 2.59 |
-      | 512 (DEP8) | 154.2 / 133.3 | 360,728 | 1.47 / 4.14 |
-      | 1024 (DEP8) | 70.4 / 58.1 | 551,884 | 2.07 / 9.44 |
-
-      At concurrency 1024, with block verification, GSM8K exact match (strict) over 1319 questions was 0.975 and GPQA Diamond 0.894. Throughput runs use DSpark's synthetic golden acceptance length (3.51); the preset keeps real block rejection for ordinary serving and accuracy evaluation.
+      These points have not been measured on this image yet, so the preset makes no performance claim. Throughput runs use DSpark's synthetic golden acceptance length (3.51); the preset keeps real block rejection for ordinary serving and accuracy evaluation.
 
   # MI355X: the PD-disaggregated lane of SemiAnalysisAI/InferenceX#5603. Prefill
-  # runs DEP2 workers whose DP ranks are separate vLLM servers; decode is one
+  # runs DEP2 (DEP4 at 2048) workers, one per node, whose DP ranks are separate vLLM servers; decode is one
   # DEP8 server on its own node. KV moves over MooncakeConnector (RDMA) and the
   # lane routes with ATOMesh (see the runbook).
   mi355x_agentx_pd:
@@ -1684,8 +1663,8 @@ presets:
     # checkpoint, and 1017 and 1214 share its format and memory layout.
     variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
-    description: "Two or three DEP2 prefill workers, each DP rank its own server with a host-DRAM KV tier, feed one DEP8 decode server with MoRI all-to-all, AITER MegaMoE and the amd_kernels routes, over Mooncake RDMA with a per-tensor FP8 KV cache, behind the ATOMesh router. Worker counts and the router are in the runbook."
-    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: 25a9d67ccbf557c5858cf72c33d52e0d58197495 }
+    description: "Two or three DEP2 prefill workers (two DEP4 at 2048), one per node, with AITER MegaMoE, each DP rank its own server with a host-DRAM KV tier, feed one DEP8 decode server with MoRI all-to-all, AITER MegaMoE, the amd_kernels routes and dynamic lpt_2d EPLB, over Mooncake RDMA with a per-tensor FP8 KV cache, behind the ATOMesh router. Worker counts and the router are in the runbook."
+    source: { label: "InferenceX #5603", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5603", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: 44a757e43b2e0f7cfe0d4da262b7c60633ddcf1b }
     image: *mi355x_dsv41f_image
     select:
       pd_connector: mooncake
@@ -1742,36 +1721,40 @@ presets:
       prefill:
         nodes: 1
         parallelism: dep
-        # One worker is DEP2 (TP1, DP2, EP2) on two GPUs; a node holds four.
+        # One worker is DEP2 (TP1, DP2, EP2) on two GPUs, one worker per node.
         # The lane runs each DP rank as its own server (see the runbook).
         devices: [0, 1]
         args:
+          # AITER MegaMoE over MoRI (vllm-project/vllm#67584).
+          - "--all2all-backend"
+          - "mori"
           - "--moe-backend"
-          - "aiter"
+          - "aiter_mega_moe"
           - "--kernel-config"
           - '{"amd_kernels":{"enabled":false}}'
           - "--engram-config"
           - '{"cpu_offload":true}'
           # Headroom for allocations after memory profiling.
           - "--gpu-memory-utilization"
-          - "0.85"
+          - "0.80"
           - "--max-num-seqs"
           - "128"
+          # MegaMoE sizes its fused route from this; 16384 keeps the
+          # route-major payload.
           - "--max-num-batched-tokens"
-          - "32768"
+          - "16384"
           - "--long-prefill-token-threshold"
           - "8192"
           - "--renderer-num-workers"
           - "8"
-        env: { MC_MAX_MR_SIZE: "1073741824" }
+        env: { MC_MAX_MR_SIZE: "1073741824", MORI_SHMEM_HEAP_SIZE: "16G" }
         json_args:
           "--kv-transfer-config": { SimpleCPUOffloadConnector: { kv_connector_extra_config: { cpu_bytes_to_use_per_rank: null, cpu_bytes_to_use: 150000000000, lazy_offload: false, cpu_lru_eviction: true, canonical_kv: true } } }
       decode:
         nodes: 1
         parallelism: dep
-        # Every amd_kernels route on, and the static expert placement vLLM
-        # ships for this layout (vllm-project/vllm#72383): 49 slots per rank,
-        # no runtime rebalancing.
+        # Every amd_kernels route on, and dynamic EPLB with the lpt_2d policy
+        # (vllm-project/vllm#74254).
         args:
           - "--all2all-backend"
           - "mori"
@@ -1781,7 +1764,7 @@ presets:
           - '{"amd_kernels":{"enabled":true}}'
           - "--enable-eplb"
           - "--eplb-config"
-          - '{"initial_placement":"expert_plan_S49.npz","rebalance":false}'
+          - '{"policy":"lpt_2d","num_redundant_experts":8,"window_size":1000,"step_interval":1000}'
           - "--engram-config"
           - '{"cpu_offload":false,"embedding_across_dp":true}'
           - "--gpu-memory-utilization"
@@ -1798,12 +1781,14 @@ presets:
           VLLM_RPC_TIMEOUT: "600000"
           # vLLM's default, validated on the decode DEP8 layout over 3600 s runs.
           VLLM_RANDOMIZE_DP_DUMMY_INPUTS: "0"
+          # EPLB moves experts within the node over NIXL; keep UCX off the RDMA NICs.
+          UCX_TLS: "self,sm,rocm_copy,rocm_ipc,tcp"
         # One graph per running-request count: each decode row is 1 + 5 draft
         # tokens. The lane keeps vLLM's default cudagraph mode.
         json_args:
           "--compilation-config": { cudagraph_mode: null, cudagraph_capture_sizes: [6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 78, 84, 90, 96, 102, 108, 114, 120, 126, 132, 138, 144, 150, 156, 162, 168, 174, 180, 186, 192, 198, 204, 210, 216, 222, 228, 234, 240, 246, 252, 258, 264, 270, 276, 282, 288, 294, 300, 306, 312, 318, 324, 330, 336, 342, 348, 354, 360, 366, 372, 378, 384, 390, 396, 402, 408, 414, 420, 426, 432], max_cudagraph_capture_size: 432 }
     # Two prefill workers (12 GPUs) at 512 and 768, three (14 GPUs) at 1024 and
-    # 1280.
+    # 1280; two DEP4 workers (16 GPUs) at 2048; one prefill worker per node.
     points:
       c512:
         label: "512 (2 prefill workers)"
@@ -1818,18 +1803,30 @@ presets:
       c1280:
         label: "1280 (3 prefill workers)"
         concurrency: 1280
+      c2048:
+        label: "2048 (2 DEP4 prefill workers)"
+        concurrency: 2048
+        roles:
+          prefill:
+            # One worker is DEP4 (TP1, DP4, EP4) on four GPUs.
+            devices: [0, 1, 2, 3]
+          decode:
+            args: ["--max-num-seqs", "128"]
+            # Graphs up to 128 requests x (1 + 5 draft tokens).
+            json_args:
+              "--compilation-config": { cudagraph_capture_sizes: [6, 12, 18, 24, 30, 36, 42, 48, 60, 72, 84, 96, 120, 144, 168, 192, 240, 288, 336, 384, 480, 576, 768], max_cudagraph_capture_size: 768 }
     runbook: |
       The MI355X disaggregated AgentX lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/)
       (`dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg`,
       [SemiAnalysisAI/InferenceX#5603](https://github.com/SemiAnalysisAI/InferenceX/pull/5603)),
       on the 0909 launch checkpoint. KV moves from prefill to decode by
       `MooncakeConnector` over RDMA. Throughput runs use DSpark's synthetic golden
-      acceptance length; the commands above keep block verification. The lane's
-      results are not published yet, so this preset makes no performance claim.
+      acceptance length; the commands above keep block verification. The lane has not been
+      measured on this image yet, so this preset makes no performance claim.
 
       **Image.** The vLLM main nightly
-      `vllm/vllm-openai-rocm:nightly-a7969e711d0c399ab6e652d833873969d54ad5e4` (main
-      `a7969e711`). It carries what the preset needs:
+      `vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f` (main
+      `124544149`). It carries what the preset needs:
       [vllm-project/vllm#69415](https://github.com/vllm-project/vllm/pull/69415) (the
       `amd_kernels` routes),
       [#71195](https://github.com/vllm-project/vllm/pull/71195) (Mooncake packed rows on
@@ -1839,9 +1836,13 @@ presets:
       of `MooncakeConnector` and `SimpleCPUOffloadConnector`, which lets the per-tensor
       `fp8_e4m3` KV cache with sparse MLA run behind them),
       [#72215](https://github.com/vllm-project/vllm/pull/72215) (Mooncake's ZMQ socket cap;
-      libzmq's default allows at most 341 concurrent KV pulls per worker) and
-      [#72383](https://github.com/vllm-project/vllm/pull/72383) (the decode's static expert
-      placement, `expert_plan_S49.npz`). Its Mooncake transfer engine is the ROCm build.
+      libzmq's default allows at most 341 concurrent KV pulls per worker, which the 2048
+      warm-up burst exceeds),
+      [#67584](https://github.com/vllm-project/vllm/pull/67584) (MegaMoE routes picked from
+      the DP group's largest batch, for the MegaMoE prefill) and
+      [#74254](https://github.com/vllm-project/vllm/pull/74254) with
+      [#74259](https://github.com/vllm-project/vllm/pull/74259) (the decode's `lpt_2d` EPLB).
+      Its Mooncake transfer engine is the ROCm build.
 
       Not required: [vllm-project/vllm#71878](https://github.com/vllm-project/vllm/pull/71878)
       (opt-in device sync after DP dummy batches). Paired 3600 s runs with and without it
@@ -1853,8 +1854,9 @@ presets:
 
       | Concurrency | Prefill | Decode | GPUs |
       | ---: | --- | --- | ---: |
-      | 512, 768 | 2 DEP2 workers on one node | DEP8 on a second node | 12 |
-      | 1024, 1280 | 3 DEP2 workers on one node (6 of its 8 GPUs) | DEP8 on a second node | 14 |
+      | 512, 768 | 2 DEP2 workers, one per node (2 of its 8 GPUs) | DEP8 on a third node | 12 |
+      | 1024, 1280 | 3 DEP2 workers, one per node | DEP8 on a fourth node | 14 |
+      | 2048 | 2 DEP4 workers, one per node (4 of its 8 GPUs) | DEP8 on a third node | 16 |
 
       - **Prefill: one server per DP rank.** A DEP2 worker is two `vllm serve` processes
         with `--data-parallel-size 2 --data-parallel-rank <0|1> --data-parallel-external-lb`
@@ -1864,19 +1866,23 @@ presets:
         `VLLM_MOONCAKE_BOOTSTRAP_PORT`, so the router lists every prefill rank with its
         bootstrap port. Give each worker only its own two GPUs (for example with
         `ROCR_VISIBLE_DEVICES`) and select the rank's GPU with `--device-ids <rank>`, so
-        rank r runs on the worker's GPU r. Every prefill worker uses the same flags.
+        rank r runs on the worker's GPU r. Every prefill worker uses the same flags. At 2048
+        a worker is DEP4: four such servers with `--data-parallel-size 4` on its four GPUs.
+      - **Each prefill worker must see only its own GPUs**, at every point, because AITER
+        MegaMoE places its buffers on `cuda:<EP rank>`: run each worker on its own node, as
+        the lane does, or give it a per-worker device mask so its GPUs start at 0.
       - **Decode: one DEP8 server** on all eight GPUs of its node, with vLLM's internal DP
         load balancing (one HTTP endpoint).
       - **Host KV tier.** The `SimpleCPUOffloadConnector` budget (`cpu_bytes_to_use`) is per
-        prefill rank and stores eagerly with LRU eviction: 150 GB per rank in every layout, so
-        a worker's ranks stay within its share of the node's host DRAM; size it to yours.
+        prefill rank and stores eagerly with LRU eviction: 150 GB per rank in every layout;
+        size it to your host DRAM.
 
       ### Router
 
-      The lane runs [ATOMesh](https://github.com/ROCm/ATOM) `0.2.0.dev202612080744`
-      (ROCm/ATOM `3fb1f87`) in the vLLM image. The wheel is the router executable alone, with
-      no Python dependencies:
-      `pip install --no-index --find-links https://github.com/ROCm/ATOM/releases/expanded_assets/atomesh-v0.2.0.dev202612080744 atomesh==0.2.0.dev202612080744`.
+      The lane runs [ATOMesh](https://github.com/ROCm/ATOM) `0.2.0` (release
+      `atomesh-v0.2.0`, ROCm/ATOM `14d02e3bf`) in the vLLM image. The wheel is the router
+      executable alone, with no Python dependencies:
+      `pip install --no-index --find-links https://github.com/ROCm/ATOM/releases/expanded_assets/atomesh-v0.2.0 atomesh==0.2.0`.
       Start it after every server answers `/health`, with
       `atomesh launch --backend vllm --pd-disaggregation`, one `--prefill <url> <bootstrap port>`
       per prefill rank, `--decode <url>` for the decode server, and `--model-path` pointing at
@@ -1910,17 +1916,21 @@ presets:
 
       ### Tuning rules
 
-      - **Prefill.** AITER MoE with the stock kernels (`amd_kernels` off), Engram tables in
-        host memory, up to 128 sequences and 32768-token steps, and long prompts prefilled in
-        8192-token chunks.
-      - **Decode.** MoRI all-to-all, AITER MegaMoE, the `amd_kernels` routes, the S49
-        static expert placement (`--enable-eplb` with
-        `{"initial_placement":"expert_plan_S49.npz","rebalance":false}`; the plan sets 8
-        redundant experts) and GPU-resident Engram tables shared across the DP ranks.
-        `--max-num-seqs` is 72 per rank. CUDA graphs cover every running-request count: one
-        graph per multiple of 6 (1 + 5 draft tokens) up to 432.
-      - **Decode environment.** `MORI_SHMEM_HEAP_SIZE=16G`, `VLLM_RPC_TIMEOUT=600000` and
-        vLLM's default `VLLM_RANDOMIZE_DP_DUMMY_INPUTS=0` (the single-node DEP8 preset sets 1).
+      - **Prefill.** AITER MegaMoE (`--moe-backend aiter_mega_moe`) over MoRI all-to-all with
+        `MORI_SHMEM_HEAP_SIZE=16G`, the stock kernels elsewhere (`amd_kernels` off), Engram
+        tables in host memory, up to 128 sequences and 16384-token steps, which keep MegaMoE's
+        route-major payload, `--gpu-memory-utilization 0.80`, and long prompts prefilled in
+        8192-token chunks, on every point (DEP4 at 2048).
+      - **Decode.** MoRI all-to-all, AITER MegaMoE, the `amd_kernels` routes, dynamic EPLB
+        (`--enable-eplb` with `{"policy":"lpt_2d","num_redundant_experts":8,"window_size":1000,"step_interval":1000}`: the `lpt_2d` policy with 8 redundant experts, rearranged
+        asynchronously over NIXL) and GPU-resident Engram tables shared across the DP ranks.
+        `--max-num-seqs` is 72 per rank (128 at 2048). CUDA graphs cover every
+        running-request count: one graph per multiple of 6 (1 + 5 draft tokens) up to 432, and
+        a coarser grid up to 768 at 2048.
+      - **Decode environment.** `MORI_SHMEM_HEAP_SIZE=16G`, `VLLM_RPC_TIMEOUT=600000`,
+        vLLM's default `VLLM_RANDOMIZE_DP_DUMMY_INPUTS=0` (the single-node DEP8 preset sets 1)
+        and `UCX_TLS=self,sm,rocm_copy,rocm_ipc,tcp`: expert moves stay within the node, and UCX would otherwise open every
+        RDMA NIC at startup, so a node with a failed NIC would not start.
       - **Precision.** BF16 all-reduce (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE`) and a
         per-tensor `fp8_e4m3` KV cache, shared by the DSpark draft layers, with an MXFP4
         indexer cache, on both roles.
@@ -2480,14 +2490,14 @@ guide: |
   [AgentX TP](#preset-mi355x_agentx) serves TP8 and TP4 at concurrency 1 with
   resident Engram tables, and TP2 at 4 to 16 with Engram CPU offload.
   [AgentX DEP8](#preset-mi355x_agentx_dp) serves DEP8 with MoRI all-to-all, AITER
-  MegaMoE, the amd_kernels routes, the static S49 expert placement and the cross-DP
-  prefill hold at 256 to 1024. Their points carry the corresponding sequence caps,
+  MegaMoE, the amd_kernels routes, dynamic lpt_2d EPLB and the cross-DP prefill hold at
+  256 and 512. Their points carry the corresponding sequence caps,
   prefill budgets and graph sizes. The lanes served **FP8 (0909)**. These limits are
   workload-specific, not generic defaults.
 
   [AgentX DEP2 prefill / DEP8 decode (Mooncake)](#preset-mi355x_agentx_pd) renders the disaggregated lane of
   [InferenceX #5603](https://github.com/SemiAnalysisAI/InferenceX/pull/5603): two or three
-  DEP2 prefill workers with a host KV tier and one DEP8 decode server,
+  DEP2 prefill workers (two DEP4 at 2048) with a host KV tier and one DEP8 decode server,
   KV over Mooncake RDMA, behind the ATOMesh router. Its runbook covers the image, the
   worker layout and the router settings.
 
