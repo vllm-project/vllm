@@ -290,6 +290,13 @@ def matmul_descriptor_persistent(
     return c
 
 
+def _is_large_tensor(t: torch.Tensor) -> bool:
+    return (
+        t.numel() > 0
+        and sum((s - 1) * st for s, st in zip(t.shape, t.stride())) >= 2**31
+    )
+
+
 @triton.jit
 def matmul_kernel_split_k(
     a_ptr,
@@ -307,6 +314,7 @@ def matmul_kernel_split_k(
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     SPLIT_K: tl.constexpr,
+    A_LARGE: tl.constexpr,
     B_LARGE: tl.constexpr,
 ):
     # Chunk order matches matmul_kernel_persistent with SEGMENTS=SPLIT_K.
@@ -322,13 +330,18 @@ def matmul_kernel_split_k(
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     offs_am = tl.where(offs_m < M, offs_m, 0)
     offs_bn = tl.where(offs_n < N, offs_n, 0)
+    if A_LARGE:
+        offs_am = offs_am.to(tl.int64)
     if B_LARGE:
         offs_bn = offs_bn.to(tl.int64)
     offs_am = tl.max_contiguous(tl.multiple_of(offs_am, BLOCK_SIZE_M), BLOCK_SIZE_M)
     offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
     seg_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     for ki in range(seg * k_tiles, (seg + 1) * k_tiles):
-        offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+        if A_LARGE or B_LARGE:
+            offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
+        else:
+            offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
         a = tl.load(a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
         b = tl.load(b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
         seg_acc = tl.dot(a, b, seg_acc)
@@ -382,7 +395,8 @@ def _matmul_split_k_two_pass(a, b, c, bias, config, split_k):
         b.stride(0),
         b.stride(1),
         SPLIT_K=split_k,
-        B_LARGE=b.numel() > 2**31,
+        A_LARGE=_is_large_tensor(a),
+        B_LARGE=_is_large_tensor(b),
         **config,
     )
     reduce_block_n = 1024
@@ -479,9 +493,9 @@ def matmul_persistent(
         c.stride(1),  #
         bias.stride(0) if bias is not None else 1,
         NUM_SMS=NUM_SMS,  #
-        A_LARGE=a.numel() > 2**31,
-        B_LARGE=b.numel() > 2**31,
-        C_LARGE=c.numel() > 2**31,
+        A_LARGE=_is_large_tensor(a),
+        B_LARGE=_is_large_tensor(b),
+        C_LARGE=_is_large_tensor(c),
         HAS_BIAS=bias is not None,
         SEGMENTS=split_k,
         **config,
@@ -544,6 +558,7 @@ def bmm_kernel(
     mask_n = offs_n < N  # [BLOCK_SIZE_N]
 
     if A_LARGE or B_LARGE or C_LARGE:
+        pid_b = pid_b.to(tl.int64)
         offs_m = offs_m.to(tl.int64)
         offs_n = offs_n.to(tl.int64)
 
@@ -569,6 +584,16 @@ def bmm_kernel(
     offs_k = offs_k_mask.to(tl.int64) if (A_LARGE or B_LARGE) else offs_k_mask
     a_ptrs = a_batch_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
     b_ptrs = b_batch_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
+    a_step_k = (
+        tl.full((), BLOCK_SIZE_K, tl.int64) * stride_ak
+        if A_LARGE
+        else BLOCK_SIZE_K * stride_ak
+    )
+    b_step_k = (
+        tl.full((), BLOCK_SIZE_K, tl.int64) * stride_bk
+        if B_LARGE
+        else BLOCK_SIZE_K * stride_bk
+    )
 
     for ki in range(k_tiles):
         if EVEN_NK:
@@ -579,8 +604,8 @@ def bmm_kernel(
             a = tl.load(a_ptrs, mask=mask_m[:, None] & k_valid[None, :], other=0.0)
             b = tl.load(b_ptrs, mask=k_valid[:, None] & mask_n[None, :], other=0.0)
         accumulator = tl.dot(a, b, accumulator)
-        a_ptrs += BLOCK_SIZE_K * stride_ak
-        b_ptrs += BLOCK_SIZE_K * stride_bk
+        a_ptrs += a_step_k
+        b_ptrs += b_step_k
 
     # c_m / c_n: [BLOCK_SIZE_M] / [BLOCK_SIZE_N], row/col indices for C
     c_m = offs_m
@@ -1058,9 +1083,9 @@ def bmm_batch_invariant(a, b, *, out=None):
         c.stride(1),
         c.stride(2),
         EVEN_NK=(N % cfg["BLOCK_SIZE_N"] == 0) and (K % cfg["BLOCK_SIZE_K"] == 0),
-        A_LARGE=a.numel() > 2**31,
-        B_LARGE=b.numel() > 2**31,
-        C_LARGE=c.numel() > 2**31,
+        A_LARGE=_is_large_tensor(a),
+        B_LARGE=_is_large_tensor(b),
+        C_LARGE=_is_large_tensor(c),
         **cfg,
     )
 

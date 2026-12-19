@@ -401,3 +401,42 @@ def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
     assert table is not None
     monkeypatch.setitem(table, (n, k), table[(n, k)]._replace(split_k=1))
     assert not torch.equal(bi.linear_batch_invariant(x[:16], w, bias), full[:16])
+
+
+@skip_unsupported
+def test_bmm_batch_invariant_int64_large_batch_stride():
+    """Verify bmm_batch_invariant promotes pid_b and strided spans >= 2**31 to int64."""
+    device = torch.device(DEVICE_TYPE)
+    if current_platform.is_cuda():
+        free_bytes, _ = torch.accelerator.get_memory_info()
+        if free_bytes < 6 * 1024**3:
+            pytest.skip("Requires at least 6 GiB free GPU memory")
+
+    torch.manual_seed(0)
+    a_full = torch.zeros((9, 16384, 16384), dtype=torch.bfloat16, device=device)
+    a_full[0, :64, :64] = torch.randn((64, 64), dtype=torch.bfloat16, device=device)
+    a_full[8, :64, :64] = torch.randn((64, 64), dtype=torch.bfloat16, device=device)
+
+    # 1. Contiguous BMM with a_full.numel() > 2**31 (batch 8 starts at 2**31).
+    b_col = torch.randn((9, 16384, 1), dtype=torch.bfloat16, device=device)
+    out_full = bmm_batch_invariant(a_full, b_col)
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(out_full, torch.bmm(a_full, b_col), rtol=1e-2, atol=1e-2)
+
+    # 2. Strided slice with numel() < 2**31 while stride(0) == 2**28 wraps at batch 8.
+    a_slice = a_full[:, :64, :64]
+    b_small = torch.randn((9, 64, 32), dtype=torch.bfloat16, device=device)
+    out_slice = bmm_batch_invariant(a_slice, b_small)
+    torch.testing.assert_close(
+        out_slice, torch.bmm(a_slice, b_small), rtol=1e-2, atol=1e-2
+    )
+    assert torch.equal(out_slice[8:9], bmm_batch_invariant(a_slice[8:9], b_small[8:9]))
+
+    # 3. Strided K with stride(2) == 2**25 wraps BLOCK_SIZE_K * stride_ak at 2**31.
+    a_kstrided = a_full.view(72, 2**25)[:, :16].transpose(0, 1).unsqueeze(0)
+    b_kstrided = torch.randn((1, 72, 16), dtype=torch.bfloat16, device=device)
+    out_kstrided = bmm_batch_invariant(a_kstrided, b_kstrided)
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(
+        out_kstrided, torch.bmm(a_kstrided, b_kstrided), rtol=1e-2, atol=1e-2
+    )
