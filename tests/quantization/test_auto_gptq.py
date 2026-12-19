@@ -10,10 +10,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.models.utils import check_logprobs_close
 from tests.quantization.utils import (
     is_quant_method_supported,
     load_model_without_vllm_runner,
 )
+from vllm import SamplingParams
 from vllm.config import set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention import Attention
@@ -323,7 +325,7 @@ def test_auto_gptq_negative_dynamic_rule_excludes_matching_linears(monkeypatch):
     )
 
 
-def test_auto_gptq_drops_redundant_qzeros_before_kernel_processing(
+def test_auto_gptq_symmetric_qzeros_do_not_affect_output(
     monkeypatch, dist_init, workspace_init
 ):
     """Symmetric GPTQ uses bias 8 regardless of checkpoint zero-point values."""
@@ -350,6 +352,83 @@ def test_auto_gptq_drops_redundant_qzeros_before_kernel_processing(
 
     output, _ = layer(x)
     torch.testing.assert_close(output, output.new_full((1, size_n), 32), rtol=0, atol=0)
+
+
+def test_auto_gptq_checkpoint_reload(vllm_runner, tmp_path, monkeypatch):
+    """Symmetric kernel processing preserves checkpoint parameters for reload."""
+    from safetensors.torch import save_file
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        model = LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=64,
+                hidden_size=128,
+                intermediate_size=256,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                max_position_embeddings=64,
+                architectures=["LlamaForCausalLM"],
+            )
+        ).half()
+        weights = {name: value.clone() for name, value in model.state_dict().items()}
+        for name in list(weights):
+            if ".layers." in name and weights[name].ndim == 2:
+                size_n, size_k = weights.pop(name).shape
+                prefix = name.removesuffix("weight")
+                values = torch.randint(4, 12, (size_k, size_n), dtype=torch.int32)
+                weights[prefix + "qweight"] = gptq_pack(values, 4, size_k, size_n)
+                weights[prefix + "scales"] = torch.full(
+                    (size_k // 128, size_n), 0.02, dtype=torch.float16
+                )
+                weights[prefix + "qzeros"] = torch.zeros(
+                    (size_k // 128, size_n // 8), dtype=torch.int32
+                )
+    model.config.quantization_config = dict(
+        quant_method="gptq", bits=4, group_size=128, desc_act=False, sym=True
+    )
+    model.config.save_pretrained(tmp_path)
+    save_file(weights, tmp_path / "model.safetensors")
+    del model, weights
+    sampling = SamplingParams(
+        temperature=0, max_tokens=2, ignore_eos=True, detokenize=False, logprobs=4
+    )
+    with vllm_runner(
+        str(tmp_path),
+        quantization="auto_gptq",
+        dtype="float16",
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        max_model_len=32,
+        max_num_seqs=1,
+        max_num_batched_tokens=32,
+        kv_cache_memory_bytes=8 << 20,
+        compilation_config={"mode": 0},
+    ) as runner:
+        llm = runner.get_llm()
+
+        def generate():
+            outputs = llm.generate(
+                [{"prompt_token_ids": [1, 2, 3]}], sampling, use_tqdm=False
+            )
+            output = outputs[0].outputs[0]
+            return [(list(output.token_ids), output.text, output.logprobs)]
+
+        before = generate()
+        for _ in range(2):
+            runner.collective_rpc("reload_weights")
+            check_logprobs_close(
+                outputs_0_lst=before,
+                outputs_1_lst=generate(),
+                name_0="cold",
+                name_1="reloaded",
+                always_check_logprobs=True,
+            )
 
 
 def test_auto_gptq_moe_creates_zero_initialized_expert_biases():
