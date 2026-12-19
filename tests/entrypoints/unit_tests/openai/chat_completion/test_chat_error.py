@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic import ValidationError
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -717,3 +718,38 @@ def test_non_integer_logprobs_rejected(field_name, value):
             messages=[{"role": "user", "content": "hello"}],
             **{field_name: value},
         )
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [{"type": "function"}],
+        [{"type": "function", "function": {}}],
+        ["not-a-tool"],
+        [None],
+        [{"type": "function", "function": {"name": None}}],
+        42,
+    ],
+)
+def test_malformed_tools_with_named_tool_choice_rejected(tools):
+    """Malformed tool entries must not leak KeyError/TypeError from the
+    mode='before' check_tool_usage validator (which would surface as HTTP 500).
+    """
+    with pytest.raises((VLLMValidationError, ValidationError)):
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "hello"}],
+            tools=tools,
+            tool_choice={"type": "function", "function": {"name": "foo"}},
+        )
+
+
+def test_valid_named_tool_choice_still_accepted():
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "foo",
+                "parameters": {"type": "object", "properties": {}}}}],
+        tool_choice={"type": "function", "function": {"name": "foo"}},
+    )
+    assert request.tool_choice.function.name == "foo"
