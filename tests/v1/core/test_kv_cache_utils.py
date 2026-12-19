@@ -2617,6 +2617,39 @@ def test_mamba_group_requires_block_zeroing():
     assert config.needs_kv_cache_zeroing
 
 
+@pytest.mark.parametrize("needs_zeroing", [False, True])
+def test_layer_that_reads_unwritten_slots_requires_block_zeroing(needs_zeroing):
+    """A layer on the second PP stage can require zeroing on every worker."""
+    config = VllmConfig(model_config=ModelConfig(max_model_len=128))
+    config.cache_config.kv_cache_layout = "LBNHC"
+    config.parallel_config.pipeline_parallel_size = 2
+    spec = new_kv_cache_spec()
+    scheduler_config, worker_configs = plan_kv_cache(
+        config,
+        [
+            {"layer_0": full_layer(spec)},
+            {"layer_1": full_layer(replace(spec, needs_zeroed_blocks=needs_zeroing))},
+        ],
+        [2**20, 2**20],
+    )
+    assert scheduler_config.needs_kv_cache_zeroing is needs_zeroing
+    assert len(worker_configs) == 2
+    assert all(c.needs_kv_cache_zeroing is needs_zeroing for c in worker_configs)
+
+    manager = KVCacheManager(
+        kv_cache_config=scheduler_config,
+        max_model_len=128,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    request = make_request("request", [7] * 40, block_size=16, hash_fn=sha256)
+    blocks = manager.allocate_slots(request, num_new_tokens=40)
+    assert blocks is not None
+    (block_ids,) = blocks.get_block_ids()
+    assert len(block_ids) == 3
+    assert manager.take_new_block_ids() == (block_ids if needs_zeroing else [])
+
+
 def test_null_head_len():
     null = KVCacheBlock(0, is_null=True)
     real = [KVCacheBlock(i) for i in range(1, 4)]
