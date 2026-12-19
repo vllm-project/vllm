@@ -19,6 +19,7 @@ from vllm.compilation.breakable_cudagraph import (
 )
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cuda_graph_annotations import capture_kwargs
 from vllm.compilation.cudagraph_pool import (
     capture_outside_cumem_pool,
     capture_pool,
@@ -556,7 +557,10 @@ class CudaGraphManager:
                         with (
                             capture_pool(self.pool, self.vllm_config) as pool,
                             torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
+                                graph,
+                                pool,
+                                stream=self._capture_stream(desc),
+                                **capture_kwargs(self.vllm_config),
                             ),
                         ):
                             forward_fn(CUDAGraphMode.FULL)

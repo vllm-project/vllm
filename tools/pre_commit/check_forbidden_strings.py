@@ -58,6 +58,8 @@ CHECK_STRINGS = {
             "vllm/distributed/device_communicators/shm_broadcast.py",
             "vllm/distributed/device_communicators/shm_object_storage.py",
             "vllm/distributed/device_communicators/shm_tensor_arena.py",
+            # Reads the annotations file PyTorch's save_kernel_annotations writes.
+            "tests/compile/fullgraph/test_cuda_graph_annotations.py",
             "vllm/distributed/weight_transfer/ipc_engine.py",
             "vllm/distributed/weight_transfer/clients.py",
             "examples/rl/rlhf_http_ipc_no_vllm.py",

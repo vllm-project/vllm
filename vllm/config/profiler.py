@@ -192,6 +192,14 @@ class ProfilerConfig:
     Defaults to 0 (no wait period).
     """
 
+    cuda_graph_annotations_path: str = ""
+    """If set, record which `nn.Module` launched each kernel of the captured CUDA
+    graphs and save the annotations to this pickle file after capture (one file
+    per rank, `<name>.rank<N>.pkl`, when there are several). It maps graph node
+    ids, as reported by CUPTI-based profilers such as `nsys`, to module FQNs.
+    Requires a PyTorch with CUDA graph kernel annotations and a CUDA driver
+    >= 13.1. Independent of `profiler`."""
+
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
 
