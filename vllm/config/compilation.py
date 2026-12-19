@@ -801,9 +801,9 @@ class CompilationConfig:
     grid up to `max_prefill_cudagraph_capture_tokens`."""
     max_prefill_cudagraph_capture_tokens: int | None = Field(default=None, ge=0)
     """Largest token count of a prefill CUDA graph. None (default): 8192 on SM100
-    GPUs, otherwise the platform's default `max_cudagraph_capture_size`; at most
-    `max_num_batched_tokens`. More and wider graphs take memory from the KV
-    cache and lengthen startup."""
+    GPUs, 2048 on SM90 and SM120, otherwise the platform's default
+    `max_cudagraph_capture_size`; at most `max_num_batched_tokens`. More and
+    wider graphs take memory from the KV cache and lengthen startup."""
     decode_cudagraph_capture_request_sizes: list[int] | None = None
     """Request counts of the FULL CUDA graphs for uniform decode batches, whose
     requests all have the same query length `q`: `1 + num_speculative_tokens`
@@ -824,8 +824,9 @@ class CompilationConfig:
     """Largest request count of a decode CUDA graph; with adaptive verification
     it also bounds the verify graphs' tokens (see
     `decode_cudagraph_capture_request_sizes`). None (default): `max_num_seqs` on
-    SM100 GPUs, otherwise the most requests that the platform's default
-    `max_cudagraph_capture_size` holds at the target model's query lengths.
+    SM90, SM100 and SM120 GPUs, otherwise the most requests that the platform's
+    default `max_cudagraph_capture_size` holds at the target model's query
+    lengths.
     Graphs no wider than the widest prefill graph mostly reuse its memory in the
     shared graph pool. Wider graphs, and FULL graphs of
     models with large per-token buffers (e.g. DeepSeek's indexer at a long
@@ -834,8 +835,9 @@ class CompilationConfig:
     """Token budget of a uniform decode CUDA graph: each runner captures `n`
     requests at query length `q` only while `n * q` fits, and wider decode
     batches take the prefill graphs. It also bounds adaptive verification's
-    token-keyed graphs. None (default): 8192 on SM100 GPUs, otherwise no budget.
-    Wider decode graphs take memory from the KV cache."""
+    token-keyed graphs. None (default): 8192 on SM100 GPUs, 512 on SM90 and
+    SM120, otherwise no budget. Wider decode graphs take memory from the KV
+    cache."""
     cudagraph_copy_inputs: bool = False
     """Deprecated: has no effect and will be removed in v0.37.0. The model runner
     already passes persistent input buffers to CUDA graphs."""
