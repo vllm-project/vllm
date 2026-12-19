@@ -1488,6 +1488,44 @@ class TestFlashInferDistributionMatch:
             label=f"native top-k={topk} top-p={topp}",
         )
 
+    def test_top_k_max_with_mixed_top_k_matches_theoretical(self):
+        """With top_k_max and a vocab of at least 64K, FlashInfer selects the
+        top_k_max largest logits of each row, then masks each row to its own k."""
+        from scipy.stats import chisquare
+
+        from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sample
+
+        torch.set_default_device(DEVICE_TYPE)
+        torch.manual_seed(self.SEED)
+
+        vocab = 64 * 1024
+        ks = torch.tensor([5, 50], dtype=torch.int32)
+        ps = torch.tensor([0.9, 0.95], dtype=torch.float32)
+        logits_one = torch.randn((1, vocab), dtype=torch.float32) * 2.0
+        logits_two = logits_one.expand(2, vocab).clone()
+        masked = apply_top_k_top_p_pytorch(logits_two, ks, ps)
+        expected_probs = masked.softmax(dim=-1).cpu().numpy()
+
+        # Sample in chunks: N_SAMPLES full-vocab rows would not fit in memory.
+        rows = 2_000
+        batch = logits_one.expand(rows, vocab).contiguous()
+        k_batch = ks.repeat(rows // 2)
+        p_batch = ps.repeat(rows // 2)
+        offsets = torch.arange(2) * vocab
+        counts = torch.zeros(2 * vocab, dtype=torch.int64)
+        for _ in range(2 * self.N_SAMPLES // rows):
+            tokens = flashinfer_sample(batch, k_batch, p_batch, top_k_max=50)
+            ids = (tokens.view(-1, 2) + offsets).flatten()
+            counts += torch.bincount(ids, minlength=2 * vocab)
+
+        for row, counts_row in enumerate(counts.view(2, vocab).cpu().numpy()):
+            self._chi2_check(
+                counts_row,
+                expected_probs[row] * self.N_SAMPLES,
+                chisquare,
+                label=f"flashinfer top_k_max=50 top-k={int(ks[row])}",
+            )
+
     def _chi2_check(self, empirical, expected, chisquare_fn, *, label):
         import numpy as np
 
