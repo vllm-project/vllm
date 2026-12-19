@@ -67,7 +67,7 @@ from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.core.kv_integrity import KVLoads
+from vllm.v1.core.kv_integrity import KVToRecord
 from vllm.v1.core.sched.diffusion_scheduler import (
     DiffusionAsyncScheduler,
     DiffusionScheduler,
@@ -11490,10 +11490,12 @@ def test_corrupted_kv_fails_requests_holding_it_and_evicts_it():
 
 
 @pytest.mark.parametrize("is_async", [False, True])
-def test_loaded_kv_blocks_are_sent_to_workers(monkeypatch, is_async: bool):
+def test_kv_to_record_is_sent_to_workers(monkeypatch, is_async: bool):
     """With the KV integrity check, workers are told which blocks a connector
     loads, when the load starts, and when it has finished. They verify the KV of
-    all others, so blocks of a local prefix hit must not be included."""
+    all others, so blocks of a local prefix hit must not be included. They are
+    also told of each cached block once, in a step with a forward, which they
+    check."""
     from tests.v1.kv_connector.unit.utils import create_model_runner_output
 
     monkeypatch.setenv("VLLM_KV_INTEGRITY_CHECK_SAMPLES", "1")
@@ -11502,23 +11504,35 @@ def test_loaded_kv_blocks_are_sent_to_workers(monkeypatch, is_async: bool):
         use_kv_connector=mock_kv(matched_tokens=16, is_async=is_async),
         block_size=16,
     )
+    cached: list[int] = []
+
+    def schedule() -> tuple[SchedulerOutput, KVToRecord]:
+        output = scheduler.schedule()
+        assert (news := output.kv_to_record) is not None
+        if news.cached:
+            assert output.total_num_scheduled_tokens
+            cached.extend(news.cached[0])
+        return output, dataclasses.replace(news, cached=[])
+
     # The first request caches four blocks. The second hits them and loads the next.
     for req_id, num_tokens, num_local_blocks in (("0", 64, 0), ("1", 96, 4)):
         (request,) = create_requests(
             num_requests=1, num_tokens=num_tokens, same_prompt=True, req_ids=[req_id]
         )
         scheduler.add_request(request)
-        output = scheduler.schedule()
+        output, loads = schedule()
         (block_ids,) = scheduler.kv_cache_manager.get_block_ids(req_id)
         load = [[block_ids[num_local_blocks]]]
         if is_async:
-            assert output.kv_loads == KVLoads(started={req_id: load})
+            assert loads == KVToRecord(started={req_id: load})
             scheduler.update_from_output(
                 output, create_model_runner_output([], finished_recving={req_id})
             )
-            output = scheduler.schedule()
-            assert output.kv_loads == KVLoads(finished=[req_id])
+            output, loads = schedule()
+            assert loads == KVToRecord(finished=[req_id])
         else:
-            assert output.kv_loads == KVLoads(sync=[load])
+            assert loads == KVToRecord(sync=[load])
         scheduler.update_from_output(output, create_model_runner_output([request]))
-        assert scheduler.schedule().kv_loads == KVLoads()
+        assert schedule()[1] == KVToRecord()
+    blocks = scheduler.kv_cache_manager.block_pool.blocks
+    assert sorted(cached) == [b.block_id for b in blocks if b.block_hash is not None]

@@ -24,7 +24,21 @@ def _corrupt_kv_cache(worker) -> None:
         cache[1:].view(torch.uint8).add_(1)
 
 
-def check_fails_only_requests_reading_corrupted_kv(monkeypatch, model, **kwargs):
+def _corrupt_mamba_states(worker) -> None:
+    # Only blocks holding Mamba states the check recorded, which no attention
+    # layer reads, so that their check is what fails the request.
+    runner = worker.model_runner
+    for g in runner.kv_integrity.groups:
+        if g.state_block_size:
+            blocks = g.mirror.any(dim=1).nonzero().flatten()
+            group = runner.kv_cache_config.kv_cache_groups[g.group_id]
+            for name in group.layer_names:
+                runner.kv_caches_by_layer[name][blocks] += 1
+
+
+def check_fails_only_requests_reading_corrupted_kv(
+    monkeypatch, model, corrupt=_corrupt_kv_cache, **kwargs
+):
     monkeypatch.setenv("VLLM_KV_INTEGRITY_CHECK_SAMPLES", "4")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     llm = LLM(
@@ -42,7 +56,7 @@ def check_fails_only_requests_reading_corrupted_kv(monkeypatch, model, **kwargs)
     llm.generate(PROMPTS[1:4], params)
     assert not any(llm.llm_engine.collective_rpc(_num_mismatches))
 
-    llm.llm_engine.collective_rpc(_corrupt_kv_cache)
+    llm.llm_engine.collective_rpc(corrupt)
     # Reads the corrupted blocks through a prefix-cache hit.
     (output,) = llm.generate(PROMPTS[4:5], params)
     assert output.outputs[0].finish_reason == "error"
@@ -74,4 +88,10 @@ def check_fails_only_requests_reading_corrupted_kv(monkeypatch, model, **kwargs)
 def test_fails_only_requests_reading_corrupted_kv(monkeypatch, kv_transfer_config):
     check_fails_only_requests_reading_corrupted_kv(
         monkeypatch, "Qwen/Qwen3-0.6B", kv_transfer_config=kv_transfer_config
+    )
+
+
+def test_fails_only_requests_reading_corrupted_mamba_state(monkeypatch):
+    check_fails_only_requests_reading_corrupted_kv(
+        monkeypatch, "Qwen/Qwen3.5-0.8B", corrupt=_corrupt_mamba_states
     )

@@ -16,13 +16,15 @@ block (copy-on-write) is mirrored by copying its mirror rows. The `K` samples of
 the block's slots rotate over the group's layers, so a block with
 `block_size * K >= num_layers` samples every layer.
 
-Covers append-only attention groups (full, sink and sliding-window attention).
-Groups whose state is updated in place (Mamba, ring buffers), HiSparse groups,
-sparse attention indexers and drafter layers are not checked. KV loaded by a KV
-connector is recorded once its load finishes, before any request's reads of it
-are verified. Whether it was loaded intact is for KV checksums to verify
-(`enable_kv_checksum`), which read it right after it is recorded, so that no
-later change is missed by both.
+Covers append-only attention groups (full, sink and sliding-window attention), and
+Mamba states that prefix-cache hits read. A Mamba state block's mirror has a row
+of samples per layer. It is recorded after the forward of the step that cached it,
+which wrote it, and verified when a new request reads it from the prefix cache.
+Ring buffers, HiSparse groups, sparse attention indexers and drafter layers are
+not checked. KV loaded by a KV connector is recorded once its load finishes,
+before any request's reads of it are verified. Whether it was loaded intact is for
+KV checksums to verify (`enable_kv_checksum`), which read it right after it is
+recorded, so that no later change is missed by both.
 
 With context parallelism, each rank checks the KV it holds. Decode context
 parallelism (DCP) stores only some token positions on each rank, packed densely:
@@ -45,14 +47,15 @@ from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d, current_stream
-from vllm.v1.core.kv_integrity import KVLoads
+from vllm.v1.core.kv_integrity import KVToRecord
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
+    MambaManager,
     SinkFullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, SparseCacheRole
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -77,8 +80,10 @@ _NO_MISMATCH = 2**31 - 1
 @dataclass
 class _GroupMirror:
     group_id: int
-    # Tokens per block on this rank.
+    # Slots per block: tokens on this rank, or layers for Mamba state.
     block_size: int
+    # Tokens per block of a Mamba state group, else 0.
+    state_block_size: int
     # (size, rank, interleave) of DCP if it shards the group's tokens, else (1, 0, 1).
     dcp: tuple[int, int, int]
     # [num_blocks, block_size * K] samples.
@@ -101,6 +106,7 @@ class KVIntegrityChecker:
     ):
         self.base = base
         self.groups = groups
+        self.state_groups = [g for g in groups if g.state_block_size]
         self.num_samples = num_samples
         self.report_failures = report_failures
         self.pcp_manager = pcp_manager
@@ -143,7 +149,7 @@ class KVIntegrityChecker:
         torch.accelerator.synchronize()
         self._enabled = True
 
-    def bind_loads(self, loads: KVLoads) -> None:
+    def bind_loads(self, loads: KVToRecord) -> None:
         """Take the step's news of KV loads, before its forward if any."""
         for req_id in loads.finished:
             # This worker's connector did not report it, e.g. as only some do.
@@ -191,7 +197,12 @@ class KVIntegrityChecker:
         self.num_bad.zero_()
         # Per request, or per row of a PCP rank's batch.
         first_bad_pos = self._no_mismatches(input_batch.num_reqs)
+        if (news := scheduler_output.kv_to_record) is not None and news.cached:
+            self._record_blocks(news.cached)
+        self._verify_state_hits(scheduler_output, input_batch, first_bad_pos)
         for g in self.groups:
+            if g.state_block_size:
+                continue
             # Record first: a request's context can include slots another
             # request wrote in this step (blocks are cached when scheduled).
             self._record(g, slot_mappings[g.group_id])
@@ -285,6 +296,58 @@ class KVIntegrityChecker:
             BLOCK=256,
         )
 
+    def _verify_state_hits(
+        self,
+        scheduler_output: SchedulerOutput,
+        input_batch: InputBatch,
+        first_bad_pos: torch.Tensor,
+    ) -> None:
+        """Verify the Mamba states that new requests read from the prefix cache."""
+        groups = self.state_groups
+        hits = [r for r in scheduler_output.scheduled_new_reqs if r.num_computed_tokens]
+        if not groups or not hits:
+            return
+        rows = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
+        cow_sources = {
+            dst: src for src, dst in scheduler_output.kv_cache_block_copies or ()
+        }
+        num_rows = input_batch.num_reqs
+        # The position each hit ends at, then per group the state block it read.
+        hit_info = np.zeros((1 + len(groups), num_rows), dtype=np.int32)
+        hit_info[0] = _NO_MISMATCH
+        for req in hits:
+            # With PCP, only some ranks have rows of a request.
+            if (row := rows.get(req.req_id)) is None:
+                continue
+            end = req.num_computed_tokens
+            hit_info[0, row] = end - 1
+            for i, g in enumerate(groups, 1):
+                block = int(
+                    req.packed_block_ids[g.group_id][(end - 1) // g.state_block_size]
+                )
+                # A hit ending inside a block reads it through a private copy,
+                # which the request goes on writing.
+                if end % g.state_block_size:
+                    block = cow_sources.get(block, 0)
+                hit_info[i, row] = block
+        hit_info_gpu = async_tensor_h2d(hit_info, device=self.base.device)
+        hit_bad_pos = self._no_mismatches(num_rows)
+        no_queries = torch.zeros(
+            num_rows + 1, dtype=torch.int32, device=self.base.device
+        )
+        for i, g in enumerate(groups, 1):
+            # Each request's context is one block: the state it read.
+            num_slots = torch.full_like(no_queries[1:], g.block_size)
+            self._verify(
+                g, hit_info_gpu[i, :, None], num_slots, no_queries, hit_bad_pos
+            )
+        # A changed state makes the request's KV bad from the hit on.
+        torch.minimum(
+            first_bad_pos,
+            torch.where(hit_bad_pos != _NO_MISMATCH, hit_info_gpu[0], _NO_MISMATCH),
+            out=first_bad_pos,
+        )
+
     def _record_blocks(self, block_ids: list[list[int]]) -> None:
         for g in self.groups:
             if ids := block_ids[g.group_id]:
@@ -359,14 +422,22 @@ def maybe_create_kv_integrity_checker(
     skipped: list[int] = []
     rng = np.random.default_rng(0)
     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+        # Prefix-cache hits read Mamba states that earlier steps wrote.
+        states = group.manager_cls is MambaManager and getattr(
+            group.manager_config.params, "enable_prefix_caching", False
+        )
         layers = [
             kv_caches[name]
             for name, spec in group.kv_cache_specs.items()
-            if isinstance(spec, AttentionSpec)
+            if (
+                isinstance(spec, MambaSpec)
+                if states
+                else isinstance(spec, AttentionSpec)
+                and spec.tokens_per_state == 1
+                # Their layouts can interleave the tokens of a block.
+                and spec.cache_role is not SparseCacheRole.INDEXER
+            )
             and spec.has_layer_views
-            and spec.tokens_per_state == 1
-            # Their layouts can interleave the tokens of a block.
-            and spec.cache_role is not SparseCacheRole.INDEXER
             and name in kv_caches
             and name in forward_context
             and name not in shared_layers
@@ -377,16 +448,18 @@ def maybe_create_kv_integrity_checker(
         if (
             not layers
             or group.host_resident
-            or group.manager_cls not in _SUPPORTED_MANAGERS
+            or not (states or group.manager_cls in _SUPPORTED_MANAGERS)
         ):
             skipped.append(group_id)
             continue
         if storage is None:
             storage = layers[0].untyped_storage()
-        num_entries = group.block_size * num_samples
+        # A state block has a slot per layer, each a whole page.
+        block_size = len(layers) if states else group.block_size
+        num_entries = block_size * num_samples
         layout = np.empty((num_entries, 4), dtype=np.int64)
         for i in range(num_entries):
-            view = layers[i % len(layers)]
+            view = layers[i // num_samples if states else i % len(layers)]
             assert view.untyped_storage().data_ptr() == storage.data_ptr()
             assert view.dim() == 4 and view.stride(3) == 1
             es = view.element_size()
@@ -398,13 +471,14 @@ def maybe_create_kv_integrity_checker(
             layout[i] = (
                 off + byte,
                 view.stride(0) * es,
-                view.stride(2) * es,
-                view.shape[2],
+                0 if states else view.stride(2) * es,
+                block_size if states else view.shape[2],
             )
         groups.append(
             _GroupMirror(
                 group_id=group_id,
-                block_size=group.block_size,
+                block_size=block_size,
+                state_block_size=group.block_size if states else 0,
                 dcp=dcp if group.dcp_sharded else (1, 0, 1),
                 mirror=torch.zeros(
                     kv_cache_config.num_blocks,

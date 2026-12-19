@@ -229,8 +229,8 @@ class ActiveKVConnector(KVConnector):
         )
         if self.kv_checksum_worker is not None:
             self.kv_checksum_worker.bind(scheduler_output.kv_checksum_scheduled)
-        if self._kv_integrity is not None and scheduler_output.kv_loads is not None:
-            self._kv_integrity.bind_loads(scheduler_output.kv_loads)
+        if self._kv_integrity is not None and scheduler_output.kv_to_record is not None:
+            self._kv_integrity.bind_loads(scheduler_output.kv_to_record)
 
         self._has_sync_loads = scheduler_output.has_sync_kv_loads
         if self._has_sync_loads or self.kv_checksum_worker is not None:

@@ -47,7 +47,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.kv_integrity import KVLoadTracker, discard_corrupted_kv
+from vllm.v1.core.kv_integrity import KVRecordTracker, discard_corrupted_kv
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -428,7 +428,7 @@ class Scheduler(SchedulerInterface):
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
-        self.kv_loads = KVLoadTracker.create(self.kv_cache_manager)
+        self.kv_to_record = KVRecordTracker.create(self.kv_cache_manager)
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
@@ -1703,8 +1703,8 @@ class Scheduler(SchedulerInterface):
                         self.kv_checksum.add_recv(
                             request, num_computed_tokens, num_external_computed_tokens
                         )
-                    if self.kv_loads is not None and num_external_computed_tokens:
-                        self.kv_loads.add_load(
+                    if self.kv_to_record is not None and num_external_computed_tokens:
+                        self.kv_to_record.add_load(
                             request_id,
                             num_computed_tokens - num_external_computed_tokens,
                             num_computed_tokens,
@@ -2016,8 +2016,10 @@ class Scheduler(SchedulerInterface):
             skip_drafts=not drafts_needed,
         )
 
-        if self.kv_loads is not None:
-            scheduler_output.kv_loads = self.kv_loads.take()
+        if self.kv_to_record is not None:
+            scheduler_output.kv_to_record = self.kv_to_record.take(
+                total_num_scheduled_tokens > 0
+            )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -4255,8 +4257,8 @@ class Scheduler(SchedulerInterface):
             logger.debug("Finished recving KV transfer for request %s", req_id)
             assert req_id in self.requests
             self._kv_transfer_req_ids.discard(req_id)
-            if self.kv_loads is not None:
-                self.kv_loads.load_finished(req_id)
+            if self.kv_to_record is not None:
+                self.kv_to_record.load_finished(req_id)
             req = self.requests[req_id]
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)

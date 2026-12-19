@@ -163,6 +163,10 @@ class BlockPool:
         # current step (via CoW or forward()) and therefore not yet materialized
         # on device before this step's forward pass starts.
         self._unmaterialized_block_ids: set[int] = set()
+        # Called with each newly cached block (VLLM_KV_INTEGRITY_CHECK_SAMPLES).
+        self.on_block_cached: (
+            Callable[[BlockHashWithGroupId, KVCacheBlock], None] | None
+        ) = None
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -679,6 +683,8 @@ class BlockPool:
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        if self.on_block_cached is not None:
+            self.on_block_cached(block_hash_with_group_id, block)
 
     def move_block_hashes(
         self,

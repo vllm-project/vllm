@@ -8,37 +8,54 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_utils import (
+    BlockHashWithGroupId,
+    KVCacheBlock,
+    get_group_id,
+)
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
 
 @dataclass
-class KVLoads:
-    """A step's news of the KV loads of a KV connector. Block IDs are per KV
-    cache group."""
+class KVToRecord:
+    """KV written outside a step's forward, or cached in it, for the workers to
+    record. Block IDs are per KV cache group."""
 
-    # Finished since the last step, on every worker.
+    # Loads of a KV connector finished since the last step, on every worker.
     finished: list[str] = field(default_factory=list)
     # Async loads of requests admitted in this step.
     started: dict[str, list[list[int]]] = field(default_factory=dict)
     # Loads that finish within this step's forward.
     sync: list[list[list[int]]] = field(default_factory=list)
+    # Blocks cached since the last step with a forward, which wrote those its
+    # schedule cached. Mamba states are recorded only then.
+    cached: list[list[int]] = field(default_factory=list)
 
 
-class KVLoadTracker:
-    """Tells the workers which blocks a KV connector loads KV into, for them to
-    record that KV before any request's reads of it are verified."""
+class KVRecordTracker:
+    """Tells the workers which blocks a KV connector loads KV into, and which
+    blocks were cached, for them to record that KV before any request's reads of
+    it are verified."""
 
     def __init__(self, kv_cache_manager: KVCacheManager):
         self._kv_cache_manager = kv_cache_manager
-        self._loads = KVLoads()
+        self._news = KVToRecord()
+        num_groups = len(kv_cache_manager.kv_cache_config.kv_cache_groups)
+        self._cached: list[list[int]] = [[] for _ in range(num_groups)]
+        kv_cache_manager.block_pool.on_block_cached = self._block_cached
 
     @classmethod
-    def create(cls, kv_cache_manager: KVCacheManager) -> "KVLoadTracker | None":
+    def create(cls, kv_cache_manager: KVCacheManager) -> "KVRecordTracker | None":
         if envs.VLLM_KV_INTEGRITY_CHECK_SAMPLES <= 0:
             return None
         return cls(kv_cache_manager)
+
+    def _block_cached(
+        self, block_hash: BlockHashWithGroupId, block: KVCacheBlock
+    ) -> None:
+        self._cached[get_group_id(block_hash)].append(block.block_id)
 
     def add_load(
         self, request_id: str, start_token: int, end_token: int, is_async: bool
@@ -53,16 +70,19 @@ class KVLoadTracker:
             )
         ]
         if is_async:
-            self._loads.started[request_id] = load
+            self._news.started[request_id] = load
         else:
-            self._loads.sync.append(load)
+            self._news.sync.append(load)
 
     def load_finished(self, request_id: str) -> None:
-        self._loads.finished.append(request_id)
+        self._news.finished.append(request_id)
 
-    def take(self) -> KVLoads:
-        loads, self._loads = self._loads, KVLoads()
-        return loads
+    def take(self, has_forward: bool) -> KVToRecord:
+        news, self._news = self._news, KVToRecord()
+        # Only steps with a forward are checked.
+        if has_forward and any(self._cached):
+            news.cached, self._cached = self._cached, [[] for _ in self._cached]
+        return news
 
 
 def discard_corrupted_kv(
