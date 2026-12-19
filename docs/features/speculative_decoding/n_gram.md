@@ -25,3 +25,12 @@ for output in outputs:
     generated_text = output.outputs[0].text
     print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
 ```
+
+With one active request, you can set `"ngram_abstain_on_miss": true` in
+`speculative_config` and start the engine with `--no-async-scheduling`,
+`--max-num-seqs 1`, a single GPU, and a fixed draft width.
+On a lookup miss the scheduler requests one target token. On a hit it keeps
+the usual draft verification. This adds a CPU index of distinct token
+windows per request and a single-token decode graph when graph capture is on.
+The default proposer fills unmatched slots with the last sampled token. If the
+target repeats that token, it can accept those guesses even on a lookup miss.
