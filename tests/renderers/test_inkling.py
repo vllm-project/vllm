@@ -25,6 +25,7 @@ from vllm.renderers.inkling_encoding import (
     render_inkling_messages,
 )
 from vllm.renderers.params import ChatParams
+from vllm.renderers.types import ChatTemplateConfig
 
 
 @pytest.fixture()
@@ -891,8 +892,12 @@ class TestInkling2Rendering:
         request = ChatCompletionRequest(
             model=INKLING2_TOKENIZER, messages=messages, tools=tools, **request_fields
         )
-        params = request.build_chat_params().with_defaults({"tools": tools})
         renderer = InklingRenderer.__new__(InklingRenderer)
+        params = renderer.resolve_chat_params(
+            request.build_chat_params(),
+            template_config=ChatTemplateConfig(),
+            template_kwargs={"tools": tools},
+        )
         renderer._inkling_tokenizer = _HfBackedTmlTokenizer(
             FakeInkling2HfTokenizer(), split_special_tokens=True
         )
