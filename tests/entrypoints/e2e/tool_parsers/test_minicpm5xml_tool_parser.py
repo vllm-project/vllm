@@ -8,7 +8,7 @@ from tests.utils import RemoteOpenAIServer
 
 
 @pytest.mark.skip_rust_frontend("The Rust frontend has no MiniCPM5 XML parser")
-def test_numeric_cursor_stays_a_string_when_only_zero_is_an_integer():
+def test_numeric_arguments_respect_const_and_enum():
     model = "vllm/tiny-random-LlamaForCausalLM"
     args = [
         "--enforce-eager",
@@ -18,12 +18,18 @@ def test_numeric_cursor_stays_a_string_when_only_zero_is_an_integer():
         "--max-model-len",
         "1024",
     ]
-    cursor = {"anyOf": [{"type": "string"}, {"type": "integer", "const": 0}]}
+    properties = {
+        "cursor": {"anyOf": [{"type": "string"}, {"type": "integer", "const": 0}]},
+        "timeout": {"enum": [1, 1.5, "auto"]},
+    }
     function = {
         "name": "list_files",
-        "parameters": {"type": "object", "properties": {"cursor": cursor}},
+        "parameters": {"type": "object", "properties": properties},
     }
-    output = '<function name="list_files"><param name="cursor">12345</param></function>'
+    output = (
+        '<function name="list_files"><param name="cursor">12345</param>'
+        '<param name="timeout">1.0</param></function>'
+    )
     with RemoteOpenAIServer(model, args) as server, server.get_client() as client:
         response = client.chat.completions.create(
             model=model,
@@ -35,4 +41,4 @@ def test_numeric_cursor_stays_a_string_when_only_zero_is_an_integer():
             extra_body={"structured_outputs": {"choice": [output]}},
         )
     (call,) = response.choices[0].message.tool_calls
-    assert json.loads(call.function.arguments) == {"cursor": "12345"}
+    assert json.loads(call.function.arguments) == {"cursor": "12345", "timeout": 1.0}
