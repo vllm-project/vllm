@@ -1693,38 +1693,42 @@ def get_default_config(
             config = {"BLOCK_SIZE_M": 64, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
     else:
         # General defaults for bf16/fp16 and fp8 per-tensor.
-        # Tile sizes scale with batch: small batches are memory-bound
-        # (favor tall-K tiles), large batches are compute-bound (favor
-        # large M/N tiles with more warps).
-        if M <= 32:
+        # Each expert processes roughly tokens_per_expert tokens, so tile sizes
+        # and warp count scale with per-expert load rather than raw batch M.
+        # Thresholds leave ~25% headroom for routing variance so experts do not
+        # spill into a second M-block and re-read weights.
+        tokens_per_expert = (M * topk) / max(E, 1)
+        if tokens_per_expert <= 10:
             block_m = 16
-        elif M <= 96:
+        elif tokens_per_expert <= 24:
             block_m = 32
-        elif M <= 512:
+        elif tokens_per_expert <= 48:
             block_m = 64
         else:
             block_m = 128
 
-        block_n = 64 if M <= 64 else 128
+        # Memory-bound per-expert tiles (block_m <= 32) favor longer K
+        # reductions with BN=64 (keeping BF16 SMEM <= 60 KiB, safe on SM75/T4)
+        # and 4 warps; compute-bound regimes promote to BN=128, BK=64, 8 warps.
+        block_n = 64 if block_m <= 32 else 128
+        block_k = 128 if dtype == "fp8_w8a8" or block_m <= 32 else 64
+        num_warps = 4 if block_m <= 32 else 8
 
-        # Small batches benefit from longer reduction (larger K tile),
-        # while large batches prefer more output parallelism.
-        # FP8 elements are half-width so larger K tiles are always cheap.
-        block_k = 128 if dtype == "fp8_w8a8" or M <= 64 else 64
-
-        # Grouping adjacent M-blocks lets them share weight tiles in L2.
-        # Only helps when there are enough M-blocks per expert to group;
-        # with many experts each one sees few tokens so grouping is useless.
-        tokens_per_expert = M // max(E, 1)
-        group_m = 16 if tokens_per_expert > 128 else 1
-
-        # Large batches have enough blocks to saturate the GPU, so we
-        # use more warps per block to increase arithmetic intensity.
-        num_warps = 4 if M <= 128 else 8
+        # Group adjacent M-blocks for L2 weight reuse once experts span
+        # multiple M-blocks. Fine-grained MoEs (E > 32) have smaller per-expert
+        # weights and span unrelated experts under moderate group sizes, so
+        # only enable grouping there once each expert spans >= 8 M-blocks.
+        m_blocks_per_expert = tokens_per_expert / block_m
+        if m_blocks_per_expert >= (4 if E <= 32 else 8):
+            group_m = 16
+        elif E <= 32 and m_blocks_per_expert >= 2:
+            group_m = 8
+        else:
+            group_m = 1
 
         if current_platform.is_rocm():
             num_stages = num_stages_rocm
-        elif M <= 32:
+        elif M <= 32 and block_m == 16:
             num_stages = 4
         else:
             num_stages = 3
