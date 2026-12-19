@@ -393,9 +393,23 @@ inline void cutlass_gemm_sm89_fp8_batch_invariant_dispatch(
   STD_TORCH_CHECK(b.scalar_type() ==
                   torch::headeronly::ScalarType::Float8_e4m3fn);
 
-  // keep the CUTLASS config independent of M for batch invariance
-  return sm89_fp8_config_M64::dispatch<InType, OutType, Epilogue>(
-      out, a, b, std::forward<EpilogueArgs>(args)...);
+  // Pick the tile by M, but only among configs with 64-deep K tiles on 64-deep
+  // warps and fast accumulation: they sum every output element in the same
+  // order, so a row's result does not depend on M.
+  if (a.size(0) > 64) {
+    return sm89_fp8_config_default::dispatch<InType, OutType, Epilogue>(
+        out, a, b, std::forward<EpilogueArgs>(args)...);
+  }
+  using Config = sm89_fp8_config_M16;
+  using FallbackGemm =
+      typename sm89_fp8_fallback_gemm<InType, OutType, Epilogue>::Cutlass2xGemm;
+  return vllm::fallback_cutlass_gemm_caller<
+      vllm::cutlass_2x_gemm<cutlass::arch::Sm89, enable_sm89_to_sm90, InType,
+                            OutType, Epilogue,
+                            cutlass::gemm::GemmShape<16, 128, 64>,
+                            Config::WarpShape, Config::InstructionShape,
+                            Config::MainLoopStages, Config::FP8MathOperator>,
+      FallbackGemm>(out, a, b, std::forward<EpilogueArgs>(args)...);
 }
 
 template <template <typename, typename> typename Epilogue,
