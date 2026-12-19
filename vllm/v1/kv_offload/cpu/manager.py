@@ -750,6 +750,7 @@ class CPUOffloadingManager(OffloadingManager):
             if chunk is None or chunk.is_ready:
                 continue
             self._policy.remove(key)
+            self._retention.on_chunk_evicted(key)
             self._num_write_pending_chunks -= 1
             self._quarantined_chunk_ids.add(chunk.chunk_id)
             held.append(key)
@@ -802,12 +803,13 @@ class CPUOffloadingManager(OffloadingManager):
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats, self._chunk_stats = self._chunk_stats, OffloadingConnectorStats()
 
-        # Compute cache usage.
-        num_used = (
+        resident = (
             self._num_allocated_chunks
             - len(self._free_list)
-            - self._num_evictable_cache_chunks
+            - len(self._quarantined_chunk_ids)
         )
+        # Compute cache usage.
+        num_used = resident - self._num_evictable_cache_chunks
         usage = num_used / self._num_chunks if self._num_chunks > 0 else 0.0
         stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC, usage)
 
@@ -832,7 +834,6 @@ class CPUOffloadingManager(OffloadingManager):
         # reports the resident set and the part of it under a lease. The
         # resident set also covers write-pending chunks -- a lease outliving an
         # eviction can retain one before its write completes.
-        resident = self._num_allocated_chunks - len(self._free_list)
         retained = self._retention.resident_retained
         assert retained <= resident
         retained_perc = retained / self._num_chunks if self._num_chunks > 0 else 0.0
