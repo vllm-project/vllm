@@ -121,7 +121,15 @@ With `--prefix-match-unit`, a request can resume inside a Mamba block, so Replay
 
 ## Snapshot mode
 
-`--prefix-caching-mode snapshot` (default `block`) indexes the prefix cache by snapshot instead of by block. A snapshot is a prefix the engine can resume from: the KV of every token before position `m` and, for hybrid models, the recurrent state saved at `m`. It is not related to [initialized snapshots](initialized_snapshots.md).
+With prefix caching enabled, the engine uses snapshot matching and eviction by default on supported layouts. A snapshot records what the model needs to resume at one position, including the attention KV and any required recurrent state or window. It is unrelated to [initialized snapshots](initialized_snapshots.md).
+
+Choose the mode with `--prefix-caching-mode`.
+
+- `auto` (default) selects snapshots for [supported setups](#supported-setups). Other setups keep block mode. A single cacheable full-attention group uses the block path because each full block already defines a recovery point.
+- `block` opts out of snapshot matching and eviction while keeping prefix caching enabled.
+- `snapshot` checks support at startup and reports an error for unsupported configurations. The single full-attention group optimization still applies.
+
+The mode does not enable prefix caching for a model that disables it. Use `--no-enable-prefix-caching` to turn off both implementations.
 
 Snapshots sit where block mode already keeps resumable state: at every scheduler block for full attention, and at every saved Mamba state for hybrid models. Snapshot mode changes only how the cache is matched and evicted:
 
@@ -142,7 +150,7 @@ KV cache events report a block hash removed only when its last cached copy goes,
 - Under memory pressure, the two modes evict different blocks, so a hit can be shorter or longer than in block mode, by up to the whole prompt.
 - A hit of the same length can use a different copy of a block, computed in a different step (for example decode instead of prefill), so greedy outputs can differ in rare tokens, as they can in block mode after an eviction.
 
-Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemptions` and `vllm:kv_cache_usage_perc` against block mode on your workload before switching.
+Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemptions` and `vllm:kv_cache_usage_perc` against an explicit `--prefix-caching-mode block` run on the same workload.
 
 ### Supported setups
 
@@ -165,9 +173,7 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 | Decode context parallelism | yes, except with sliding-window or chunked local attention, including DFlash and DSpark drafters |
 | Prefill context parallelism | no |
 
-Unsupported setups fail at startup with a `ValueError` that names the setting. When prefix caching is disabled, by `--no-enable-prefix-caching` or by vLLM for a model that does not support it, `--prefix-caching-mode` has no effect.
-
-For disaggregated prefill, run the prefill instance in snapshot mode with `NixlConnector` as `kv_producer`, alone or in a `MultiConnector` with `MooncakeStoreConnector`, and run decode instances in block mode (the default): snapshot mode does not support receiving KV from a prefill instance yet, so a decode instance started with it fails at startup. On the prefill instance, blocks are not evicted while they are being sent. KV that `MooncakeStoreConnector` loads asynchronously, colocated or on a prefill instance, becomes a prefix-cache hit once the load finishes, and a failed load is handled as in block mode.
+For disaggregated prefill with NIXL pull, `auto` can use snapshots on the prefill instance and block mode on the decode instance. The prefill instance keeps blocks in use until the send completes. With `MooncakeStoreConnector`, asynchronously loaded KV becomes eligible for a local hit only after the load succeeds. The existing load failure policy applies in both modes.
 
 ## Example workloads
 

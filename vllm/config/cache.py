@@ -191,7 +191,7 @@ MambaSSMDType = Literal["auto", "float32", "float16", "bfloat16", "int8", "fp8"]
 QUANTIZED_MAMBA_SSM_DTYPES: tuple[str, ...] = ("int8", "fp8")
 """SSM state dtypes stored with an FP32 scale per state row."""
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
-PrefixCachingMode = Literal["block", "snapshot"]
+PrefixCachingMode = Literal["auto", "block", "snapshot"]
 KVOffloadingBackend = Literal["native", "lmcache"]
 
 
@@ -307,12 +307,14 @@ class CacheConfig:
       security risk tolerance against the performance benefits before turning this on.
     - "xxhash_cbor" combines canonical CBOR serialization with xxHash for
       reproducible hashing. Requires the optional `xxhash` package."""
-    prefix_caching_mode: PrefixCachingMode = "block"
+    prefix_caching_mode: PrefixCachingMode = "auto"
     """How the prefix cache is indexed and evicted:
 
-    - "block": every cached block is an entry; blocks are evicted in LRU order.
-    - "snapshot": the cache is indexed by snapshot, a prefix the engine can
-      resume from (for hybrid models, a prefix with a saved recurrent state).
+    - "auto" (default): use snapshots on supported layouts and connectors.
+      Keep block mode for other setups and single full-attention groups.
+    - "block": opt out of snapshots. Evict cached blocks in LRU order.
+    - "snapshot": require a supported setup. Index each prefix the engine can
+      resume from (for hybrid models, this requires a saved state).
       Hits are the deepest snapshot on the request's path, and the least
       recently used snapshots are evicted first. See the "Snapshot mode"
       section of `docs/features/automatic_prefix_caching.md` for the

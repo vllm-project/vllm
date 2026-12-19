@@ -218,7 +218,7 @@ INDEX_LAYOUTS = [layout for layout in LAYOUTS if layout != "fa"]
 def _scheduler(
     groups: list[KVCacheGroup],
     num_blocks: int,
-    mode: str = "snapshot",
+    mode: str | None = "snapshot",
     max_num_batched_tokens: int = 8192,
     kv_transfer_config: KVTransferConfig | None = None,
     dcp: int = 1,
@@ -239,7 +239,8 @@ def _scheduler(
         **kwargs,
     )
     vllm_config = base.vllm_config
-    vllm_config.cache_config.prefix_caching_mode = mode  # type: ignore[assignment]
+    if mode is not None:
+        vllm_config.cache_config.prefix_caching_mode = mode  # type: ignore[assignment]
     vllm_config.cache_config.prefix_match_unit = prefix_match_unit
     vllm_config.cache_config.enable_mamba_shared_prefix_checkpoint = (
         mamba_shared_prefix_checkpoint
@@ -2068,6 +2069,25 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
 
 
 @pytest.mark.parametrize(
+    ("layout", "uses_snapshots"),
+    [("mamba", True), ("swa", True), ("fa2", True), ("fa", False)],
+)
+def test_default_and_block_opt_out(layout: str, uses_snapshots: bool):
+    for mode in (None, "block"):
+        scheduler = _scheduler(LAYOUTS[layout](), num_blocks=64, mode=mode)
+        cache = scheduler.kv_cache_manager.snapshot_cache
+        assert (cache is not None) == (mode is None and uses_snapshots)
+        tokens = list(range(49))
+        _run(scheduler, _request(tokens))
+        assert _hit(scheduler, tokens) == 48
+
+
+def test_default_falls_back_without_a_full_attention_group():
+    scheduler = _scheduler([_mamba_group()], num_blocks=64, mode=None)
+    assert scheduler.kv_cache_manager.snapshot_cache is None
+
+
+@pytest.mark.parametrize(
     ("groups", "dcp", "match"),
     [
         (lambda: [_mamba_group()], 1, "without full-attention"),
@@ -2205,6 +2225,11 @@ def test_connectors(connectors: list[tuple], rejected: str | None):
     vllm_config = pd_utils.create_vllm_config(
         kv_connector=name, kv_role=role, kv_connector_extra_config=extra
     )
+    vllm_config.cache_config.prefix_caching_mode = "auto"
+    vllm_config._verify_prefix_caching_mode()
+    assert vllm_config.cache_config.prefix_caching_mode == (
+        "auto" if rejected is None else "block"
+    )
     vllm_config.cache_config.prefix_caching_mode = "snapshot"
     if rejected is None:
         vllm_config._verify_prefix_caching_mode()
@@ -2240,6 +2265,10 @@ def test_prefill_context_parallel_is_rejected_and_disabled_caching_is_not():
     vllm_config.parallel_config.decode_context_parallel_size = 2
     vllm_config._verify_prefix_caching_mode()
     vllm_config.parallel_config.prefill_context_parallel_size = 2
+    vllm_config.cache_config.prefix_caching_mode = "auto"
+    vllm_config._verify_prefix_caching_mode()
+    assert vllm_config.cache_config.prefix_caching_mode == "block"
+    vllm_config.cache_config.prefix_caching_mode = "snapshot"
     with pytest.raises(ValueError, match="prefill context parallelism"):
         vllm_config._verify_prefix_caching_mode()
     vllm_config.cache_config.enable_prefix_caching = False

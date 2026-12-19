@@ -97,9 +97,11 @@ async def _wait_for_counters(
 @pytest.fixture(scope="module")
 def server(request):
     mtp, prefix_caching_mode = request.param
-    args = ["--enable-prompt-tokens-details"]
-    if prefix_caching_mode != "block":
-        args += ["--prefix-caching-mode", prefix_caching_mode]
+    args = [
+        "--enable-prompt-tokens-details",
+        "--prefix-caching-mode",
+        prefix_caching_mode,
+    ]
     if mtp:
         args += [
             "--speculative-config",

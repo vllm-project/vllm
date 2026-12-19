@@ -932,18 +932,27 @@ def get_kv_cache_coordinator(
     allow_partial_hash_hits: bool = True,
     prefix_caching_mode: PrefixCachingMode = "block",
 ) -> KVCacheCoordinator:
-    if enable_caching and prefix_caching_mode == "snapshot":
+    if enable_caching and prefix_caching_mode != "block":
         from vllm.v1.core.snapshot_prefix_cache import (
             SnapshotKVCacheCoordinator,
-            prefix_context,
+            snapshot_layout_error,
+            snapshot_storage,
         )
 
-        kinds = [
-            prefix_context(group)
-            for group in kv_cache_config.kv_cache_groups
-            if group.prefix_cacheable
-        ]
-        if kinds != ["prefix"]:
+        groups = kv_cache_config.kv_cache_groups
+        cached = [g for g in groups if g.prefix_cacheable]
+        if len(cached) == 1 and snapshot_storage(cached[0]) == "prefix":
+            # Every full block is already a recovery point.
+            logger.info_once("Using block prefix caching for one full-attention group.")
+        elif reason := snapshot_layout_error(groups, dcp_world_size):
+            if prefix_caching_mode == "snapshot":
+                raise ValueError(
+                    f"--prefix-caching-mode snapshot does not support {reason}. "
+                    "Use --prefix-caching-mode block."
+                )
+            logger.info_once("Using block prefix caching for %s.", reason)
+        else:
+            logger.info_once("Using snapshot prefix caching.")
             return SnapshotKVCacheCoordinator(
                 kv_cache_config,
                 max_model_len,
@@ -956,12 +965,6 @@ def get_kv_cache_coordinator(
                 num_hash_lookahead_tokens=num_hash_lookahead_tokens,
                 allow_partial_hash_hits=allow_partial_hash_hits,
             )
-        # Every cached block of a single cacheable full-attention group is a
-        # snapshot, and block mode already frees a request's tail blocks first.
-        logger.info_once(
-            "--prefix-caching-mode snapshot with one cacheable full-attention "
-            "KV cache group uses block mode"
-        )
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
             kv_cache_config,

@@ -1558,17 +1558,9 @@ class VllmConfig:
         )
 
     def _verify_prefix_caching_mode(self) -> None:
-        """Reject what `--prefix-caching-mode snapshot` does not support yet.
-
-        The KV cache layout is checked when the scheduler builds the index.
-        """
-        if self.cache_config.prefix_caching_mode != "snapshot":
-            return
-        if not self.cache_config.enable_prefix_caching:
-            logger.info(
-                "Prefix caching is disabled; --prefix-caching-mode snapshot "
-                "has no effect."
-            )
+        """Resolve connector and parallelism support before the layout is known."""
+        mode = self.cache_config.prefix_caching_mode
+        if mode == "block" or not self.cache_config.enable_prefix_caching:
             return
         unsupported = None
         kv_transfer_config = self.kv_transfer_config
@@ -1602,6 +1594,10 @@ class VllmConfig:
                             )
                             break
         if unsupported is not None:
+            if mode == "auto":
+                logger.info_once("Using block prefix caching for %s.", unsupported)
+                self.cache_config.prefix_caching_mode = "block"
+                return
             raise ValueError(
                 f"--prefix-caching-mode snapshot does not support {unsupported}; "
                 "use --prefix-caching-mode block. Supported setups: "

@@ -126,7 +126,8 @@ def test_snapshot_mode_matches_block_mode(vllm_runner, monkeypatch):
     with vllm_runner(
         MODEL,
         enable_prefix_caching=True,
-        prefix_caching_mode="snapshot",
+        # Exercise the default under pressure. _check_no_dead_kv verifies
+        # that the engine really selected the snapshot coordinator.
         num_gpu_blocks_override=num_cached_blocks * 3 // 4,
         **common,
     ) as runner:

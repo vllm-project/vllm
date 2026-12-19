@@ -70,7 +70,7 @@ def supersede_tip(
     return None
 
 
-PrefixContext = Literal["prefix", "window", "checkpoint", "tail"]
+SnapshotStorage = Literal["prefix", "window", "checkpoint", "tail"]
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -84,8 +84,9 @@ class SingleTypeKVCacheManager(ABC):
         this empty set. Subclasses must stay frozen dataclasses so configs
         hash and compare by value."""
 
-    # What the group reads when resuming. Subclasses must opt in explicitly.
-    prefix_context: ClassVar[PrefixContext | None] = None
+    # How the cache stores this group's data. The actual range to restore
+    # comes from get_num_required_context_tokens(). Subclasses opt in explicitly.
+    snapshot_storage: ClassVar[SnapshotStorage | None] = None
     on_checkpoint: Callable[[str, int, int, KVCacheBlock], None] | None = None
 
     # Whether the worker computes a per-token slot mapping for the group. Groups
@@ -931,7 +932,7 @@ class SingleTypeKVCacheManager(ABC):
 
 
 class FullAttentionManager(SingleTypeKVCacheManager):
-    prefix_context = "prefix"
+    snapshot_storage = "prefix"
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
@@ -1126,7 +1127,7 @@ class RSWAManager(FullAttentionManager):
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
-    prefix_context = "window"
+    snapshot_storage = "window"
 
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
@@ -1732,7 +1733,7 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     token, and everything from `h` on is recomputed.
     """
 
-    prefix_context = "tail"
+    snapshot_storage = "tail"
 
     @classmethod
     def get_num_required_context_tokens(
@@ -1966,7 +1967,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
 
 
 class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
-    prefix_context = "window"
+    snapshot_storage = "window"
 
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
@@ -2154,7 +2155,7 @@ class MambaManager(SingleTypeKVCacheManager):
         `req_to_blocks` so `req_to_blocks[i]` never aliases another block's state.
     """
 
-    prefix_context = "checkpoint"
+    snapshot_storage = "checkpoint"
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
