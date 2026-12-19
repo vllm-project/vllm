@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo's amd_kernels routes on gfx950 with `amd_kernels`: the weights
 `shared_ffn` computes on, the packed `wo` the projection route computes on,
-and the activations the routed experts run on."""
+the activations the routed experts run on, and the steps the boundary routes
+serve on PCIe."""
 
 import json
 
@@ -256,3 +257,13 @@ def test_routed_experts_follow_the_moe_activation(
             rows,
             err,
         )
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_boundary_routes_hold_to_pcie_max_rows(shared):
+    from vllm.models.ergo.amd import akr_glue
+
+    cap = akr_glue.PCIE_MAX_ROWS
+    rows = (1, 4, cap, cap + 1, 112, 4096)
+    served = [m for m in rows if akr_glue.step_rows(m, shared, cap)]
+    assert served == ([1, 4, cap] if shared else [4, cap])

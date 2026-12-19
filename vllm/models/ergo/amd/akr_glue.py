@@ -55,11 +55,29 @@ MAX_ROWS = 16384
 # than `allreduce_residual_norm_blocker`'s table (4-144, 2048-16384 rows).
 BRANCH_ONLY_ROWS = ((4, 112), (4096, MAX_ROWS))
 
+# The largest step the boundary routes serve on gfx950 GPUs without xGMI
+# (MI350P): over PCIe the fused kernel's remote stores lose to the stock
+# all-reduces above a few rows.
+PCIE_MAX_ROWS = 8
 
-def step_rows(m: int, shared: bool = True) -> bool:
+
+def step_rows(m: int, shared: bool = True, max_rows: int = MAX_ROWS) -> bool:
     if not shared:
-        return any(lo <= m <= hi for lo, hi in BRANCH_ONLY_ROWS)
-    return 0 < m <= MAX_ROWS
+        return any(lo <= m <= min(hi, max_rows) for lo, hi in BRANCH_ONLY_ROWS)
+    return 0 < m <= max_rows
+
+
+def boundary_max_rows(tp: Any) -> int:
+    """The largest step the boundary routes serve on the GPUs of TP group `tp`:
+    `PCIE_MAX_ROWS` on gfx950 without xGMI (`pcie_only_gfx950`), `MAX_ROWS`
+    elsewhere. Collective over `tp.cpu_group` on gfx950."""
+    if not pcie_only_gfx950(tp):
+        return MAX_ROWS
+    logger.info_once(
+        "amd_kernels ergo_boundary: up to %d rows (gfx950 without xGMI)",
+        PCIE_MAX_ROWS,
+    )
+    return PCIE_MAX_ROWS
 
 
 def prepared(route: str, handle: Any) -> Any:
@@ -79,6 +97,25 @@ def replicated_vocab_table_enabled() -> bool:
     cfg = get_current_vllm_config_or_none()
     akr = None if cfg is None else cfg.kernel_config.amd_kernels
     return akr is not None and akr.ergo_replicated_vocab_table
+
+
+def pcie_only_gfx950(tp: Any) -> bool:
+    """Whether the GPUs of TP group `tp` are gfx950 without xGMI links between
+    them (MI350P: PCIe only). Collective over `tp.cpu_group` on gfx950."""
+    import torch
+    import torch.distributed as dist
+
+    from vllm.platforms import current_platform
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        return False
+    physical_id = current_platform.visible_device_id_to_physical_device_id(
+        torch.accelerator.current_device_index()
+    )
+    physical_ids = [None] * tp.world_size
+    dist.all_gather_object(physical_ids, physical_id, group=tp.cpu_group)
+    return not current_platform.is_fully_connected(physical_ids)
 
 
 # The `amd_kernels` entries each Ergo route calls, to tell an `amd_kernels` that

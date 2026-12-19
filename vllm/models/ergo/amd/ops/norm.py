@@ -11,7 +11,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
-from ..akr_glue import step_rows
+from ..akr_glue import MAX_ROWS, step_rows
 
 
 @triton.jit
@@ -155,11 +155,13 @@ class AllReduceBoundary:
     """A sublayer boundary whose branch (and shared expert output) arrive as
     TP partials: the `amd_kernels` fused all-reduce + boundary (route `route`,
     `comm.allreduce_residual_norm`) where it serves the step, else the stock
-    all-reduces and `residual_norm`. One communicator per DBO micro-batch."""
+    all-reduces and `residual_norm`. One communicator per DBO micro-batch; the
+    route serves steps of up to `max_rows` rows (`akr_glue.boundary_max_rows`)."""
 
     def __init__(self, route: str) -> None:
         self.route = route
         self.comms: list | None = None
+        self.max_rows = MAX_ROWS
 
     def __call__(
         self,
@@ -176,7 +178,7 @@ class AllReduceBoundary:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         args = (branch, residual, post_weight, branch_coef, residual_coef)
         args += (next_weight, eps, shared, shared_scale)
-        if self.comms and step_rows(branch.shape[0], shared is not None):
+        if self.comms and step_rows(branch.shape[0], shared is not None, self.max_rows):
             from amd_kernels.norm import allreduce_residual_norm_blocker
 
             comm = self.comms[dbo_current_ubatch_id()]
