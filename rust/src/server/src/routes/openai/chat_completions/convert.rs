@@ -83,7 +83,7 @@ pub(super) fn prepare_chat_request(
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
 ) -> Result<PreparedRequest, ApiError> {
-    lora_resolution.model_names.check(request.model.as_deref())?;
+    lora_resolution.check_model(request.model.as_deref())?;
     validate::validate_request(&request)?;
     let n = resolve_n(request.n)?;
     let beam_search = resolve_beam_search(request.use_beam_search, n, request.length_penalty);

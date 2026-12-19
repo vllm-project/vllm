@@ -89,7 +89,7 @@ pub async fn chat_completions(
         resolve_request_context(&headers, "chatcmpl-", body.request_id.as_deref())?;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state
-        .resolve_model_with_default_mm_loras(requested_model, body.media_modalities())
+        .resolve_model_for_generation(requested_model, body.media_modalities())
         .await;
 
     let prepared = prepare_chat_request(body, &lora_resolution, request_context)?;

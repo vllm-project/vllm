@@ -88,7 +88,7 @@ pub async fn completions(
     let stream = body.stream;
     let request_context = resolve_request_context(&headers, "cmpl-", body.request_id.as_deref())?;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
-    let lora_resolution = state.resolve_model_with_loras(requested_model).await;
+    let lora_resolution = state.resolve_model_for_generation(requested_model, []).await;
 
     // Each prompt of a batch becomes its own engine request, so the bound sits
     // here, where they fan out; render leaves it to this route, like `n`.
