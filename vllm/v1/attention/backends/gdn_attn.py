@@ -699,6 +699,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     if convolve_decodes_separately
                     else non_spec_query_start_loc_cpu,
                     device=query_start_loc.device,
+                    block_sizes=(8, 64),
                 )
             )
             if current_platform.is_rocm():  # AITER FlyDSL prefill convolution
