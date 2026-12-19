@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group
+from vllm import SamplingParams
 from vllm.config import ModelConfig, VllmConfig
 from vllm.device_allocator.alloc_conf import expandable_segments_enabled
 from vllm.platforms import current_platform
@@ -1083,6 +1084,32 @@ def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
     assert committed["kernel warmup"] > 1
     assert committed["sizing warmup"] == committed["after sizing warmup"] == 1
     assert null_block_has_kv == [True, False]
+
+
+@requires_vmm_device
+def test_sampler_buffers_stay_cached_after_sizing(vmm, vllm_runner, monkeypatch):
+    """Sizing empties torch's cache. The sampler's max-batch buffers must be
+    cached after that, or every new largest batch reserves bigger blocks."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    max_num_seqs = 128
+    # Not greedy: greedy requests skip the fp32 logits copy.
+    params = SamplingParams(temperature=1.0, top_p=0.9, seed=0, max_tokens=1)
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=256,
+        max_num_seqs=max_num_seqs,
+        enable_extensible_kv_cache=True,
+        # Leaves torch room to grow, so that growth is not hidden by its cap.
+        gpu_memory_utilization=0.5,
+        enforce_eager=True,
+    ) as runner:
+        model_config = runner.llm.llm_engine.vllm_config.model_config
+        reserved = torch.accelerator.memory_reserved()
+        for num_reqs in range(32, max_num_seqs + 1, 32):
+            runner.llm.generate(["Hello"] * num_reqs, params, use_tqdm=False)
+        grown = torch.accelerator.memory_reserved() - reserved
+    fp32_logits_bytes = max_num_seqs * model_config.get_vocab_size() * 4
+    assert grown < fp32_logits_bytes
 
 
 @requires_vmm_device
