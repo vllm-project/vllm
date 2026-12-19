@@ -48,11 +48,13 @@ def _inputs(seed, m=1):
     return x, tw.float(), ids
 
 
-def _moe(w1, s1, w2, s2):
+def _moe(w1, s1, w2, s2, loaded=True):
     qc = int4_w4a16_moe_quant_config(w1_scale=s1, w2_scale=s2, block_shape=[0, G])
     fn = modular_triton_fused_moe(
         make_dummy_moe_config(), qc, experts_cls=TritonWNA16Experts
     )
+    if loaded:
+        fn.fused_experts.process_weights_after_loading(torch.nn.Module())
 
     def run(x, tw, ids):
         return fn.apply(
@@ -67,6 +69,7 @@ def _moe(w1, s1, w2, s2):
             apply_router_weight_on_input=False,
         )
 
+    run.fused_experts = fn.fused_experts
     return run
 
 
@@ -140,3 +143,24 @@ def test_falls_back(monkeypatch, used, workspace_init):
         assert used == []
         _run(monkeypatch, False, fn, *_inputs(3))
         assert used == [False]
+        fresh = _moe(w1, s1.clone(), w2, s2.clone(), loaded=False)
+        _run(monkeypatch, True, fresh, *_inputs(3))
+        assert used == [False, False]
+
+
+def test_reload_in_place(monkeypatch, used, workspace_init):
+    w1, s1, w2, s2 = _weights(0)
+    fn = _moe(w1, s1, w2, s2)
+    x, tw, _ = _inputs(5)
+    ids = torch.tensor([[0, 7, 14, 21, 28, 35, 1, 2]], dtype=torch.int32, device=DEV)
+    with set_current_vllm_config(VllmConfig()):
+        _run(monkeypatch, True, fn, x, tw, ids)
+        assert getattr(s1, m1._VARIANT) == m1._FAST
+        for k, b in enumerate([0x75B5, -2621, 0x7635, -2399, 0x7835, 0x7F35]):
+            s1.view(torch.int16)[k * 7 % E, 3 * k + 1, 10 + k] = b
+        fn.fused_experts.process_weights_after_loading(torch.nn.Module())
+        assert getattr(s1, m1._VARIANT) == m1._WIDE
+        ref = _run(monkeypatch, False, fn, x, tw, ids)
+        out = _run(monkeypatch, True, fn, x, tw, ids)
+    assert used[-1] is True
+    assert _bits(out, ref) == 0

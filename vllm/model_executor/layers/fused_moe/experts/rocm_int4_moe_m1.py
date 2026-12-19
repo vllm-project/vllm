@@ -16,7 +16,7 @@ CODE_OBJECT = os.path.join(
 )
 _FAST, _WIDE = "kimi_moe1_v12f", "kimi_moe1_v10"
 _SLOTS = 8200 + 16 * 256 + 16
-_pick: dict[tuple[int, int], str] = {}
+_VARIANT = "rocm_int4_moe_m1_variant"
 
 
 @functools.cache
@@ -64,14 +64,16 @@ def _on_gfx942() -> bool:
     return on_gfx942()
 
 
-def _variant(w1_scale: torch.Tensor) -> str | None:
-    key = (w1_scale.data_ptr(), w1_scale.numel())
-    if key not in _pick:
-        if torch.cuda.is_current_stream_capturing():
-            return None
+def pick_variant(w1_scale: torch.Tensor) -> None:
+    """Pick the kernel for these w1 scales; run again after every weight load."""
+    variant = None
+    if (
+        w1_scale.shape == (E, 2 * INTER, H // GROUP)
+        and w1_scale.dtype == torch.bfloat16
+    ):
         bits = w1_scale.view(torch.int16).to(torch.int32)
-        _pick[key] = _FAST if int(((bits >> 7) & 0xFF).max()) <= 235 else _WIDE
-    return _pick[key]
+        variant = _FAST if int(((bits >> 7) & 0xFF).max()) <= 235 else _WIDE
+    setattr(w1_scale, _VARIANT, variant)
 
 
 def _fits(x, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids, output) -> bool:
@@ -118,7 +120,7 @@ def try_apply(
         and _on_gfx942()
     ):
         return False
-    variant = _variant(w1_scale)
+    variant = getattr(w1_scale, _VARIANT, None)
     if variant is None:
         return False
     k = _kernel(x.device.index)
