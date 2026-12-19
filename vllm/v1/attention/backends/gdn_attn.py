@@ -157,6 +157,9 @@ class GDNAttentionMetadata:
     num_spec_decodes: int
     num_spec_decode_tokens: int
     num_actual_tokens: int
+    # Kept so update_block_table can align the block table itself when the
+    # runner has not precomputed the indices.
+    seq_lens: torch.Tensor | None = None  # shape: [batch,]
 
     checkpoint: MambaPrefillCheckpointMetadata | None = None
     flashinfer_checkpoint_plan: GDNFlashInferCheckpointPlan | None = None
@@ -858,6 +861,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             num_spec_decodes=num_spec_decodes,
             num_spec_decode_tokens=num_spec_decode_tokens,
             num_actual_tokens=m.num_actual_tokens,
+            seq_lens=m.seq_lens,
             checkpoint=checkpoint,
             flashinfer_checkpoint_plan=flashinfer_checkpoint_plan,
             aiter_checkpoint_chunk_indices=aiter_checkpoint_chunk_indices,
@@ -928,8 +932,20 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         m = metadata
         assert m.checkpoint is None
         if self.vllm_config.cache_config.enable_prefix_caching:
-            assert self.mamba_aligned_state_indices is not None
-            blk_table = self.mamba_aligned_state_indices
+            aligned_state_indices = getattr(self, "mamba_aligned_state_indices", None)
+            if aligned_state_indices is not None:
+                blk_table = aligned_state_indices
+            else:
+                # The runner precomputes these only for its own builders. A
+                # draft model's derive them from the batch, as build() does.
+                assert m.seq_lens is not None
+                blk_table = mamba_get_block_table_tensor(
+                    blk_table,
+                    m.seq_lens,
+                    self.kv_cache_spec,
+                    True,
+                    self.num_speculative_blocks,
+                )
         masks = m.spec_sequence_masks_cpu
         spec_indices = non_spec_indices = prefill_indices = None
         if masks is None:
