@@ -70,6 +70,7 @@ from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     gdp_spec_first_split,
     metadata_cached,
 )
+from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -88,12 +89,16 @@ def gdp_state_dtype(
     mamba_cache_dtype: MambaDType,
     mamba_ssm_cache_dtype: MambaSSMDType = "auto",
 ) -> tuple[torch.dtype, torch.dtype]:
-    """The GDP kernels read and write the recurrent state in float32."""
+    """Resolve the convolution and recurrent cache dtypes independently."""
     conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
+    if mamba_ssm_cache_dtype == "float16":
+        if not current_platform.is_device_capability(90):
+            raise ValueError("FP16 GDP recurrent state requires Hopper CAKE.")
+        return (conv_state_dtype, torch.float16)
     if mamba_ssm_cache_dtype not in ("auto", "float32"):
         raise ValueError(
-            "Gated DeltaProduct recurrent state supports only auto and "
-            f"float32; got {mamba_ssm_cache_dtype}"
+            "GDP recurrent state supports auto, float32 and float16 on Hopper; "
+            f"got {mamba_ssm_cache_dtype}"
         )
     return (conv_state_dtype, torch.float32)
 
@@ -178,31 +183,64 @@ def gdp_prefill(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    decay: torch.Tensor,
-    beta: torch.Tensor,
+    decay: torch.Tensor | None,
+    beta: torch.Tensor | None,
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
     out: torch.Tensor | None = None,
     gates: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    cu_seqlens_cpu: torch.Tensor | None = None,
+    state_indices: torch.Tensor | None = None,
+    output_state_indices: torch.Tensor | None = None,
+    rand_seed: torch.Tensor | None = None,
+    philox_rounds: int = 10,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked GDP prefill over packed sequences: the outputs and each
     sequence's final state. `key`, `value` and `beta` hold each token's
     Householder steps on dim 1 ([tokens, steps, heads, ...]); q/k are already
     L2-normalized; `decay` is the log-space decay. `gates`, if given, are the
-    kernel's (g, beta) already computed (mixed_fast.gdp_gates); `decay` and
-    `beta` are then unused."""
-    # FlashInfer takes a token's steps as consecutive sub-token rows and the
-    # decay in linear space, whose neutral value is 1.
-    return gdp_prefill_fast.gdp_prefill(
-        query,
-        key.flatten(0, 1),
-        value.flatten(0, 1),
-        decay.exp() if gates is None else gates[0],
-        beta.flatten(0, 1).float() if gates is None else gates[1].flatten(0, 1),
-        key.size(1),
-        initial_state,
-        cu_seqlens,
-        out,
+    kernel's (g, beta) already computed (mixed_fast.gdp_gates)."""
+    k = key.flatten(0, 1)
+    v = value.flatten(0, 1)
+    if gates is None:
+        assert decay is not None and beta is not None
+        g, beta = decay.exp(), beta.flatten(0, 1).float()
+    else:
+        g, beta = gates[0], gates[1].flatten(0, 1)
+    if not current_platform.is_device_capability(90):
+        return gdp_prefill_fast.gdp_prefill(
+            query, k, v, g, beta, key.size(1), initial_state, cu_seqlens, out
+        )
+
+    from flashinfer.gdp_prefill import chunk_gated_delta_product
+
+    pool_kwargs = (
+        dict(
+            output_state=initial_state,
+            state_indices=state_indices,
+            output_state_indices=output_state_indices,
+            rand_seed=rand_seed,
+            philox_rounds=philox_rounds,
+        )
+        if state_indices is not None
+        else {}
+    )
+    return chunk_gated_delta_product(
+        q=query,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        num_householder=key.size(1),
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        use_qk_l2norm_in_kernel=False,
+        output=out,
+        backend="cake",
+        **pool_kwargs,
     )
 
 
@@ -389,9 +427,29 @@ class GdpCheckpointSplit:
     tokens: torch.Tensor | None = None
 
 
+@dataclass
+class GdpPooledCheckpointSplit:
+    """CAKE runs the first pass in input order, with discarded tail segments."""
+
+    cu_seqlens_1: torch.Tensor
+    cu_seqlens_2: torch.Tensor
+    cu_seqlens_1_cpu: torch.Tensor
+    cu_seqlens_2_cpu: torch.Tensor
+    segment_rows: torch.Tensor
+    heads: torch.Tensor
+    discarded_tails: torch.Tensor
+    rows_2: torch.Tensor
+    tokens_2: torch.Tensor | None
+    tail_start: int
+
+
 def plan_gdp_checkpoint_split(
-    offsets: list[int], query_lens: list[int], device: torch.device
-) -> GdpCheckpointSplit | None:
+    offsets: list[int],
+    query_lens: list[int],
+    device: torch.device,
+    *,
+    pooled: bool = False,
+) -> GdpCheckpointSplit | GdpPooledCheckpointSplit | None:
     """Lay out the two GDP phases from the per-row checkpoint offsets.
 
     Args:
@@ -399,6 +457,7 @@ def plan_gdp_checkpoint_split(
             none (`MambaPrefillCheckpointMetadata.offsets`).
         query_lens: Each non-spec row's query length.
         device: Device of the returned index tensors.
+        pooled: Keep the full token layout in phase 1 for the CAKE state pool.
 
     """
     assert len(offsets) == len(query_lens)
@@ -411,13 +470,53 @@ def plan_gdp_checkpoint_split(
     lens_1 = [o if o > 0 else q for o, q in zip(offsets, query_lens)]
     lens_2 = [query_lens[i] - offsets[i] for i in rows_2]
     assert all(n > 0 for n in lens_2), "a checkpoint must lie inside its query"
-    cu_1, cu_2 = [0], [0]
-    for n in lens_1:
-        cu_1.append(cu_1[-1] + n)
+    cu_2 = [0]
     for n in lens_2:
         cu_2.append(cu_2[-1] + n)
     last = rows_2[0]
     contiguous = len(rows_2) == 1 and starts[last + 1] == starts[-1]
+    if pooled:
+        cu_1 = [0]
+        segment_rows = []
+        heads, discarded_tails = [], []
+        for row, offset in enumerate(offsets):
+            segment_rows.append(row)
+            heads.append(offset > 0)
+            discarded_tails.append(False)
+            if offset > 0:
+                cu_1.append(starts[row] + offset)
+                segment_rows.append(row)
+                heads.append(False)
+                discarded_tails.append(True)
+            cu_1.append(starts[row + 1])
+        tails = []
+        if not contiguous:
+            for row in rows_2:
+                tails.extend(range(starts[row] + offsets[row], starts[row + 1]))
+        cu = async_tensor_h2d(cu_1 + cu_2, device=device, dtype=torch.int32)
+        rows = async_tensor_h2d(
+            segment_rows + rows_2 + tails, device=device, dtype=torch.int64
+        )
+        flags = async_tensor_h2d(
+            heads + discarded_tails, device=device, dtype=torch.bool
+        )
+        n_segments = len(segment_rows)
+        n_rows_2 = len(rows_2)
+        return GdpPooledCheckpointSplit(
+            cu_seqlens_1=cu[: len(cu_1)],
+            cu_seqlens_2=cu[len(cu_1) :],
+            cu_seqlens_1_cpu=torch.tensor(cu_1, dtype=torch.int32, device="cpu"),
+            cu_seqlens_2_cpu=torch.tensor(cu_2, dtype=torch.int32, device="cpu"),
+            segment_rows=rows[:n_segments],
+            heads=flags[:n_segments],
+            discarded_tails=flags[n_segments:],
+            rows_2=rows[n_segments : n_segments + n_rows_2],
+            tokens_2=None if contiguous else rows[n_segments + n_rows_2 :],
+            tail_start=starts[last] + offsets[last],
+        )
+    cu_1 = [0]
+    for n in lens_1:
+        cu_1.append(cu_1[-1] + n)
     tokens: list[int] = []
     if not contiguous:
         for i, n in enumerate(lens_1):
@@ -464,14 +563,23 @@ _GDP_SPLIT_CACHE: list = [None, None]
 
 
 def _gdp_checkpoint_split(
-    checkpoint: MambaPrefillCheckpointMetadata, device: torch.device
-) -> GdpCheckpointSplit | None:
+    checkpoint: MambaPrefillCheckpointMetadata,
+    device: torch.device,
+    *,
+    pooled: bool,
+) -> GdpCheckpointSplit | GdpPooledCheckpointSplit | None:
     assert checkpoint.offsets is not None and checkpoint.query_lens is not None
-    if _GDP_SPLIT_CACHE[0] is not checkpoint.offsets:
+    key = _GDP_SPLIT_CACHE[0]
+    if (
+        key is None
+        or key[0] is not checkpoint.offsets
+        or key[1] != device
+        or key[2] != pooled
+    ):
         _GDP_SPLIT_CACHE[1] = plan_gdp_checkpoint_split(
-            checkpoint.offsets, checkpoint.query_lens, device
+            checkpoint.offsets, checkpoint.query_lens, device, pooled=pooled
         )
-        _GDP_SPLIT_CACHE[0] = checkpoint.offsets
+        _GDP_SPLIT_CACHE[0] = (checkpoint.offsets, device, pooled)
     return _GDP_SPLIT_CACHE[1]
 
 
@@ -603,12 +711,22 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         compilation_config.static_forward_context[prefix] = self
         self.kv_cache = (torch.tensor([]), torch.tensor([]))
         self.num_spec = vllm_config.num_speculative_tokens
+        mamba_config = vllm_config.mamba_config
+        self.stochastic_rounding = mamba_config.enable_stochastic_rounding
+        self.philox_rounds = mamba_config.stochastic_rounding_philox_rounds or 10
+        if self.stochastic_rounding and not 5 <= self.philox_rounds <= 16:
+            raise ValueError("GDP stochastic rounding requires 5 to 16 Philox rounds.")
+
         self.vllm_config = vllm_config
         # The MTP verify's kernel: the CUDA recurrence where it serves this
         # layer's shapes (gdp_recur.supported), else FlashInfer's. The verify
         # stores a state per window token.
-        self._recurrence = self.num_spec > 0 and gdp_recur.supported(
-            self.num_householder, self.key_head_dim, self.head_dim
+        self._recurrence = (
+            self.num_spec > 0
+            and vllm_config.cache_config.mamba_ssm_cache_dtype != "float16"
+            and gdp_recur.supported(
+                self.num_householder, self.key_head_dim, self.head_dim
+            )
         )
         if self._recurrence:
             # NVRTC builds the kernels now: module loading is not allowed during
@@ -619,7 +737,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # the chunk that reaches it by running the recurrence in two calls cut
         # there (GdpCheckpointSplit), so the scheduler need not stop the
         # prefill at the block boundary.
-        self._single_pass = vllm_config.cache_config.enable_prefix_caching
+        self._pooled_prefill = current_platform.is_device_capability(90)
+        self._single_pass = vllm_config.cache_config.enable_prefix_caching and (
+            not self._pooled_prefill
+            or vllm_config.cache_config.mamba_ssm_cache_dtype == "float16"
+        )
         if self._single_pass:
             # Checkpoint offsets on the prefix-cache grid: whole blocks.
             self.requires_grid_checkpoint_alignment = True
@@ -650,6 +772,12 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             self._single_pass
             and get_mamba_prefill_checkpoint_alignment(self.vllm_config) is not None
         )
+
+    def _state_write_seed(self, state: torch.Tensor) -> torch.Tensor | None:
+        if self.stochastic_rounding and state.dtype == torch.float16:
+            # Generate on-device per launch so CUDA graph replays draw fresh seeds.
+            return torch.randint(0, 2**63 - 1, (1,), device=state.device)
+        return None
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
@@ -926,10 +1054,18 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         for idx, part in zip((spec_idx, non_idx), (r[1] for r in results)):
             core_out.index_copy_(0, idx, part)
 
-    def _gdp_decode_kernel(self):
+    def _gdp_decode_kernel(self, state: torch.Tensor):
         """FlashInfer's decode / verify kernel, launched with a prebuilt
         argument list (mixed_fast.CakeMtpLauncher; calls outside its rules take
         FlashInfer's call)."""
+        if state.dtype == torch.float16:
+            from flashinfer.cake_gdp import cake_gated_delta_product_mtp
+
+            return functools.partial(
+                cake_gated_delta_product_mtp,
+                rand_seed=self._state_write_seed(state),
+                philox_rounds=self.philox_rounds,
+            )
         if _CAKE_LAUNCHER[0] is None:
             _CAKE_LAUNCHER[0] = CakeMtpLauncher()
         return _CAKE_LAUNCHER[0]
@@ -1052,7 +1188,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
             gated_delta_product_mtp = gdp_recur.gdp_recur_mtp_cuda
         else:
-            gated_delta_product_mtp = self._gdp_decode_kernel()
+            gated_delta_product_mtp = self._gdp_decode_kernel(ssm_state)
             # FlashInfer's kernel takes dense, aligned gate rows.
             b, a = (_fresh_aligned(t.contiguous()) for t in (b, a))
         core_out, _ = gated_delta_product_mtp(
@@ -1299,6 +1435,58 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 ).sigmoid()
             has_initial_state = attn_metadata.has_initial_state
             assert has_initial_state is not None
+            cu_seqlens_cpu = attn_metadata.non_spec_query_start_loc_cpu
+            checkpoint = attn_metadata.checkpoint if self._exports_checkpoints else None
+            split = (
+                _gdp_checkpoint_split(
+                    checkpoint, query.device, pooled=self._pooled_prefill
+                )
+                if checkpoint is not None
+                else None
+            )
+            if isinstance(split, GdpPooledCheckpointSplit):
+                assert checkpoint is not None
+                if gates is None:
+                    assert decay is not None and beta is not None
+                    gates = decay.exp(), beta.float()
+                self._checkpoint_exporter.export(
+                    checkpoint,
+                    raw_qkv=raw_vkq,
+                    conv_state=conv_state,
+                    cu_seqlens=query_start_loc,
+                )
+                return self._split_pooled_prefill(
+                    split,
+                    attn_metadata,
+                    (query, key, value, *gates),
+                    ssm_state,
+                    state_indices,
+                    has_initial_state,
+                    checkpoint.state_indices,
+                    out,
+                )
+            if ssm_state.dtype == torch.float16:
+                write_slots = state_indices.masked_fill(
+                    state_indices == NULL_BLOCK_ID, -1
+                )
+                read_slots = write_slots.masked_fill(~has_initial_state, -1)
+                core_out, _ = gdp_prefill(
+                    query,
+                    key,
+                    value,
+                    decay,
+                    beta,
+                    ssm_state,
+                    query_start_loc,
+                    out,
+                    gates=gates,
+                    cu_seqlens_cpu=cu_seqlens_cpu,
+                    state_indices=read_slots,
+                    output_state_indices=write_slots,
+                    rand_seed=self._state_write_seed(ssm_state),
+                    philox_rounds=self.philox_rounds,
+                )
+                return core_out
             # The gather and the zero fill in one PDL launch.
             initial_state = (
                 gdp_pdl.gather_rows(ssm_state, state_indices, has_initial_state)
@@ -1318,13 +1506,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     ),
                 )
                 initial_state.masked_fill_(fill_mask, 0)
-            checkpoint = attn_metadata.checkpoint if self._exports_checkpoints else None
-            split = (
-                _gdp_checkpoint_split(checkpoint, query.device)
-                if checkpoint is not None
-                else None
-            )
-            if split is not None:
+            if isinstance(split, GdpCheckpointSplit):
                 assert checkpoint is not None
                 if gates is None:
                     assert decay is not None and beta is not None
@@ -1353,12 +1535,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 query,
                 key,
                 value,
-                decay,  # type: ignore[arg-type]
-                beta,  # type: ignore[arg-type]
+                decay,
+                beta,
                 initial_state,
                 query_start_loc,
                 out,
                 gates=gates,
+                cu_seqlens_cpu=cu_seqlens_cpu,
             )
             # The final-state scatter in one PDL launch, else index_put_.
             if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_state)):
@@ -1371,7 +1554,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # FlashInfer's kernel takes dense, aligned gate rows.
         b, a = (_fresh_aligned(t.contiguous()) for t in (b, a))
         decode_indices = state_indices[:num_decodes].to(torch.int32)
-        core_out, _ = self._gdp_decode_kernel()(
+        core_out, _ = self._gdp_decode_kernel(ssm_state)(
             q=query.reshape(num_decodes, 1, self.num_groups, self.key_head_dim),
             k=key.reshape(
                 num_decodes, 1, self.num_householder, self.num_groups, self.key_head_dim
@@ -1393,6 +1576,93 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             else out.view(num_decodes, 1, self.num_heads, self.head_dim),
         )
         return core_out.reshape(num_tokens, self.num_heads, self.head_dim)
+
+    def _split_pooled_prefill(
+        self,
+        split: GdpPooledCheckpointSplit,
+        attn_metadata: GDNAttentionMetadata,
+        tensors: tuple[torch.Tensor, ...],
+        state: torch.Tensor,
+        state_indices: torch.Tensor,
+        has_initial_state: torch.Tensor,
+        checkpoint_slots: torch.Tensor,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        def make_slots() -> tuple[torch.Tensor, ...]:
+            write_slots = state_indices.masked_fill(state_indices == NULL_BLOCK_ID, -1)
+            read_slots = write_slots.masked_fill(~has_initial_state, -1)
+            checkpoints = checkpoint_slots.masked_fill(
+                checkpoint_slots == NULL_BLOCK_ID, -1
+            )
+            rows = split.segment_rows
+            read_1 = read_slots[rows].masked_fill(split.discarded_tails, -1)
+            write_1 = torch.where(
+                split.heads, checkpoints[rows], write_slots[rows]
+            ).masked_fill(split.discarded_tails, -1)
+            return (
+                read_1,
+                write_1,
+                checkpoints[split.rows_2],
+                write_slots[split.rows_2],
+            )
+
+        read_1, write_1, read_2, write_2 = metadata_cached(
+            attn_metadata, "_gdp_pooled_split_slots", split, make_slots
+        )
+
+        def run(
+            parts: tuple[torch.Tensor, ...],
+            offsets: torch.Tensor,
+            offsets_cpu: torch.Tensor,
+            reads: torch.Tensor,
+            writes: torch.Tensor,
+            output: torch.Tensor | None,
+        ) -> torch.Tensor:
+            q, k, v, g, beta = parts
+            result, _ = gdp_prefill(
+                q,
+                k,
+                v,
+                None,
+                None,
+                state,
+                offsets,
+                output,
+                gates=(g, beta),
+                cu_seqlens_cpu=offsets_cpu,
+                state_indices=reads,
+                output_state_indices=writes,
+                rand_seed=self._state_write_seed(state),
+                philox_rounds=self.philox_rounds,
+            )
+            return result
+
+        result = run(
+            tensors, split.cu_seqlens_1, split.cu_seqlens_1_cpu, read_1, write_1, out
+        )
+        if split.tokens_2 is None:
+            tail = result[split.tail_start :]
+            output = run(
+                tuple(_fresh_aligned(t[split.tail_start :]) for t in tensors),
+                split.cu_seqlens_2,
+                split.cu_seqlens_2_cpu,
+                read_2,
+                write_2,
+                tail if tail.data_ptr() % _GDP_IN_ALIGN == 0 else None,
+            )
+            if output.data_ptr() != tail.data_ptr():
+                tail.copy_(output)
+        else:
+            output = run(
+                tuple(t.index_select(0, split.tokens_2) for t in tensors),
+                split.cu_seqlens_2,
+                split.cu_seqlens_2_cpu,
+                read_2,
+                write_2,
+                None,
+            )
+            result.index_copy_(0, split.tokens_2, output)
+        return result
 
     def _export_checkpoints(
         self,
