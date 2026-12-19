@@ -1142,21 +1142,24 @@ class CompilationConfig:
             # MRoPE is not an IR op yet; its fusion still matches the custom op.
             self.custom_ops.append("+rotary_embedding")
 
+        from torch._inductor import config as inductor_config
+
+        # Dynamo can reset Inductor's deterministic flag when restoring
+        # torch.use_deterministic_algorithms after tracing.
+        if getattr(inductor_config, "deterministic", False):
+            self.inductor_compile_config.setdefault("deterministic", True)
+
         if (
             "combo_kernels" not in self.inductor_compile_config
             and "benchmark_combo_kernel" not in self.inductor_compile_config
             # (fixme @boyuan) combo kernel does not support cpu yet.
             and not current_platform.is_cpu()
         ):
-            from torch._inductor import config as inductor_config
-
             # use horizontal fusion, which is useful for fusing qk-norm and
             # qk-rope when query and key have different shapes.
             self.inductor_compile_config["combo_kernels"] = True
 
-            deterministic = self.inductor_compile_config.get(
-                "deterministic", getattr(inductor_config, "deterministic", False)
-            )
+            deterministic = self.inductor_compile_config.get("deterministic", False)
             self.inductor_compile_config["benchmark_combo_kernel"] = not deterministic
 
         for op in self.custom_ops:
