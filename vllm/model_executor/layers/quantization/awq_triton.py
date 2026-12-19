@@ -246,6 +246,8 @@ def awq_dequantize_triton(
     assert zeros.shape[0] == K // group_size and zeros.shape[1] == M // 8
     assert group_size <= K
     assert group_size in AWQ_TRITON_SUPPORTED_GROUP_SIZES or group_size == K
+    # Each tile loads a single row of scales and zeros.
+    assert group_size % block_size_y == 0 or group_size == K
 
     # Result tensor:
     # number of rows = same as input tensor
@@ -264,10 +266,11 @@ def awq_dequantize_triton(
         triton.cdiv(X, META["BLOCK_SIZE_X"]),
         triton.cdiv(Y, META["BLOCK_SIZE_Y"]),
     )
+    # The kernel addresses its inputs as dense row-major buffers.
     awq_dequantize_kernel[grid](
-        qweight,
-        scales,
-        zeros,
+        qweight.contiguous(),
+        scales.contiguous(),
+        zeros.contiguous(),
         group_size,
         result,
         X,
@@ -306,6 +309,8 @@ def awq_gemm_triton(
     assert split_k_iters <= 32
     assert group_size <= K
     assert group_size in AWQ_TRITON_SUPPORTED_GROUP_SIZES or group_size == K
+    # Each K tile loads a single row of scales and zeros.
+    assert group_size % block_size_k == 0 or group_size == K
 
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
@@ -316,12 +321,13 @@ def awq_gemm_triton(
 
     # A = input, B = qweight, C = result
     # A = M x K, B = K x N, C = M x N
+    # The kernel addresses its inputs as dense row-major buffers.
     awq_gemm_kernel[grid](
-        input,
-        qweight,
+        input.contiguous(),
+        qweight.contiguous(),
         result,
-        qzeros,
-        scales,
+        qzeros.contiguous(),
+        scales.contiguous(),
         M,
         N,
         K,
