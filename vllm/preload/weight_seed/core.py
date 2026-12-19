@@ -23,9 +23,10 @@ if TYPE_CHECKING:
 
 SYNC_STORAGE_MAX_BYTES = 64 << 10
 
-SeedBackend = Literal["peer_ipc", "mooncake"]
+SeedBackend = Literal["peer_ipc", "fabric_ipc", "mooncake"]
 
 PEER_IPC_BACKEND: SeedBackend = "peer_ipc"
+FABRIC_IPC_BACKEND: SeedBackend = "fabric_ipc"
 MOONCAKE_BACKEND: SeedBackend = "mooncake"
 
 logger = init_logger(__name__)
@@ -33,7 +34,7 @@ logger = init_logger(__name__)
 
 def parse_seed_backend(value: Any) -> SeedBackend:
     """Narrow a wire or config value to a known seed backend, or raise."""
-    if value in (PEER_IPC_BACKEND, MOONCAKE_BACKEND):
+    if value in (PEER_IPC_BACKEND, FABRIC_IPC_BACKEND, MOONCAKE_BACKEND):
         return value
     raise ValueError(f"Unknown weight-cache seed backend {value!r}")
 
@@ -196,6 +197,10 @@ def get_mover(
         from vllm.preload.weight_seed.peer_ipc import PeerIpcMover
 
         return PeerIpcMover(device_index, ipc_backend)
+    if name == FABRIC_IPC_BACKEND:
+        from vllm.preload.weight_seed.fabric_ipc import FabricIpcMover
+
+        return FabricIpcMover(device_index)
     if name == MOONCAKE_BACKEND:
         from vllm.preload.weight_seed.mooncake import MooncakeMover
 

@@ -90,6 +90,9 @@ def _export_vmm_test_model(connection):
                 "aliases": state.aliases,
             },
         )
+        # Keep producer alive until consumer imports handles (FABRIC handles
+        # require producer liveness during cuMemImportFromShareableHandle).
+        connection.recv(1)
 
 
 @create_new_process_for_each_test()
@@ -97,7 +100,7 @@ def _export_vmm_test_model(connection):
     not current_platform.is_cuda_alike(), reason="VMM backend requires CUDA or ROCm"
 )
 def test_vmm_weights_survive_producer_exit_and_preserve_views():
-    """Packed FD imports share one owner while logical tensor views stay independent."""
+    """Packed VMM imports share one owner and survive producer exit."""
     from vllm.preload.ipc_backends import serial_utils
     from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
     from vllm.preload.protocol import WeightCacheState
@@ -113,17 +116,24 @@ def test_vmm_weights_survive_producer_exit_and_preserve_views():
         with client:
             client.settimeout(180)
             payload = serial_utils.recv_msg(client)
+            entries = payload["storages"]
+            records = rebuild_entries(entries, 0)
+            client.sendall(b"1")
         process.join(timeout=60)
         assert process.exitcode == 0
-        entries = payload["storages"]
-        records = rebuild_entries(entries, 0)
         state = WeightCacheState(payload["manifest"], records, payload["aliases"], {})
         weight_index = state.manifest["tensors"]["weight"]["storage"]
         other_index = state.manifest["tensors"]["other"]["storage"]
         weight_record = records[weight_index]
         other_record = records[other_index]
         assert weight_record.owner is other_record.owner
-        assert entries[weight_index].fd is entries[other_index].fd
+        if entries[weight_index].fabric_handle is not None:
+            assert (
+                entries[weight_index].fabric_handle
+                == entries[other_index].fabric_handle
+            )
+        else:
+            assert entries[weight_index].fd is entries[other_index].fd
         assert other_record.byte_offset == 512
         assert exported_weight_bytes(records) == weight_record.storage.nbytes()
         buffers = [
@@ -3027,3 +3037,549 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         target = CompileArtifactWarmupCache(store_names=["mooncake"])
         target.install(None, target.validate_payload(payload))
         assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
+
+
+_FABRIC_KEY_A = ("19a29df0d4d644829ec601ccabfd08c3", 1)
+_FABRIC_KEY_B = ("19a29df0d4d644829ec601ccabfd08c3", 2)
+
+
+def _require_two_fabric_gpus() -> None:
+    from vllm.preload.weight_seed.fabric_ipc import local_fabric_key
+
+    if not current_platform.is_cuda() or torch.accelerator.device_count() < 2:
+        pytest.skip("Requires >=2 CUDA GPUs in one NVLink Fabric clique")
+    k0, k1 = local_fabric_key(0), local_fabric_key(1)
+    if k0 is None or k0 != k1:
+        pytest.skip("Requires >=2 GPUs in one NVLink Fabric clique")
+
+
+def _fabric_cache_key():
+    from vllm.preload.protocol import WeightCacheKey
+
+    return WeightCacheKey(
+        "ckpt",
+        "LlamaForCausalLM",
+        1,
+        0,
+        "torch.bfloat16",
+        None,
+        "0" * 64,
+        "1" * 64,
+        "auto",
+        (),
+        None,
+        "0.0.0",
+    )
+
+
+def _fake_cuda_storage(nbytes: int = 16, ptr: int = 0x1000):
+    from unittest.mock import MagicMock
+
+    st = MagicMock(is_cuda=True, device=torch.device("cuda", 0))
+    st.nbytes.return_value = nbytes
+    st.data_ptr.return_value = ptr
+    return st
+
+
+def _make_fabric_seed(
+    storages: list,
+    source: str | tuple[str, int] | None = None,
+):
+    from vllm.preload.ipc_backends.vmm_ipc import VmmIPCBackend
+    from vllm.preload.protocol import WeightCacheState
+    from vllm.preload.transport import SeedConfig, SeedTransport
+    from vllm.preload.weight_seed.seed import WeightShardSeed
+
+    manifest = {
+        "storages": [
+            {
+                "nbytes": r.storage.nbytes(),
+                "device": "cuda" if r.storage.is_cuda else "cpu",
+            }
+            for r in storages
+        ],
+        "tensors": {},
+    }
+    seed = WeightShardSeed(
+        cache_key=_fabric_cache_key(),
+        model_name="test-model",
+        device_index=0,
+        ipc_backend=VmmIPCBackend(),
+    )
+    seed.state = WeightCacheState(manifest, storages, {}, {})
+    if source is not None:
+        token = "tok" if not isinstance(source, str) else None
+        seed.transport = SeedTransport([seed], SeedConfig(source=source, token=token))
+    return seed
+
+
+# Needs only one GPU; the marker selects it in the Distributed Preload step.
+@pytest.mark.distributed(num_gpus=1)
+def test_fabric_remote_validation_and_negotiation(monkeypatch):
+    from vllm.preload.weight_seed.core import (
+        FABRIC_IPC_BACKEND,
+        MOONCAKE_BACKEND,
+        PEER_IPC_BACKEND,
+        get_mover,
+        parse_seed_backend,
+    )
+    from vllm.preload.weight_seed.fabric_ipc import FabricIpcMover, parse_fabric_key
+
+    assert parse_fabric_key(["abcd", 7]) == ("abcd", 7)
+    assert parse_fabric_key(["abcd", True]) is None
+    assert parse_fabric_key(["", 1]) is None
+    assert parse_seed_backend("fabric_ipc") == FABRIC_IPC_BACKEND
+    mover = get_mover(FABRIC_IPC_BACKEND, device_index=0)
+    assert isinstance(mover, FabricIpcMover) and not mover.supports_async
+
+    unix_seed = _make_fabric_seed([], source="/tmp/a.sock")
+    unix_seed.validate_remote(
+        {"seed_backend": FABRIC_IPC_BACKEND, "fallback_backend": MOONCAKE_BACKEND}
+    )
+    unix_seed.validate_remote({"acknowledge": True})
+    for bad in (
+        {"seed_backend": PEER_IPC_BACKEND},
+        {"seed_backend": FABRIC_IPC_BACKEND, "fallback_backend": PEER_IPC_BACKEND},
+    ):
+        with pytest.raises(ValueError, match="node-local"):
+            unix_seed.validate_remote(bad)
+    assert unix_seed.request_params(None) == {"seed_backend": PEER_IPC_BACKEND}
+
+    tcp_seed = _make_fabric_seed([], source=("10.0.0.1", 29700))
+    monkeypatch.setattr(
+        "vllm.preload.weight_seed.seed.local_fabric_key",
+        lambda idx=None: _FABRIC_KEY_A,
+    )
+    assert tcp_seed.request_params(None) == {
+        "seed_backend": FABRIC_IPC_BACKEND,
+        "fabric_key": list(_FABRIC_KEY_A),
+        "fallback_backend": MOONCAKE_BACKEND,
+    }
+    assert tcp_seed.request_params(MOONCAKE_BACKEND) == {
+        "seed_backend": MOONCAKE_BACKEND
+    }
+    monkeypatch.setattr(
+        "vllm.preload.weight_seed.seed.local_fabric_key", lambda idx=None: None
+    )
+    assert tcp_seed.request_params(None) == {"seed_backend": MOONCAKE_BACKEND}
+
+
+@pytest.mark.distributed(num_gpus=1)
+def test_fabric_resolve_vmm_cumem_and_fallbacks(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import pybase64 as base64
+
+    from vllm.preload.ipc_backends.base import StorageRecord
+    from vllm.preload.ipc_backends.memfd_storage import MemfdStorageEntry
+    from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
+    from vllm.preload.ipc_backends.vmm_ipc import VmmAllocation
+    from vllm.preload.weight_seed.core import FABRIC_IPC_BACKEND, MOONCAKE_BACKEND
+    from vllm.preload.weight_seed.fabric_ipc import _MAX_INLINE_CPU_BYTES
+    from vllm.utils.vmm_driver import FABRIC_HANDLE_SIZE
+
+    handle = bytes(range(FABRIC_HANDLE_SIZE))
+    alloc = MagicMock(spec=VmmAllocation, fabric_handle=handle, size=2 << 20, ptr=0x200)
+    cpu_t = torch.tensor([1, 2, 3, 4], dtype=torch.uint8)
+    storages = [
+        StorageRecord(owner=alloc, storage=_fake_cuda_storage(16), byte_offset=0),
+        StorageRecord(owner=alloc, storage=_fake_cuda_storage(32), byte_offset=512),
+        StorageRecord(owner=cpu_t, storage=cpu_t.untyped_storage()),
+    ]
+    fake_mc = MagicMock()
+    fake_mc.prepare_seed.return_value = {"backend": MOONCAKE_BACKEND, "regions": []}
+    for mod in ("fabric_ipc", "seed"):
+        monkeypatch.setattr(
+            f"vllm.preload.weight_seed.{mod}.local_fabric_key",
+            lambda idx=None: _FABRIC_KEY_A,
+        )
+
+    def _seed_for(recs: list[StorageRecord]):
+        s = _make_fabric_seed(recs)
+        s._movers[MOONCAKE_BACKEND] = fake_mc
+        return s
+
+    seedable = _seed_for(storages)
+    wire = json.loads(
+        json.dumps(
+            seedable.resolve(
+                {
+                    "seed_backend": FABRIC_IPC_BACKEND,
+                    "fabric_key": list(_FABRIC_KEY_A),
+                    "fallback_backend": MOONCAKE_BACKEND,
+                }
+            )
+        )
+    )
+    assert wire["seed"]["backend"] == FABRIC_IPC_BACKEND
+    assert len(wire["seed"]["slabs"]) == 1
+    assert wire["seed"]["entries"] == [[0, 0], [0, 512], None]
+    assert base64.b64decode(wire["seed"]["cpu_data"]["2"]) == b"\x01\x02\x03\x04"
+    seedable.resolve({"acknowledge": True})
+
+    with pytest.raises(ValueError, match="clique mismatch"):
+        seedable.resolve(
+            {"seed_backend": FABRIC_IPC_BACKEND, "fabric_key": list(_FABRIC_KEY_B)}
+        )
+    with pytest.raises(ValueError, match="Malformed fabric_key"):
+        seedable.resolve({"seed_backend": FABRIC_IPC_BACKEND, "fabric_key": ["bad"]})
+
+    # Driver VMM introspection (e.g. CuMemAllocator) deduplicates and releases handles.
+    released: list[int] = []
+    fake_driver = SimpleNamespace(
+        ensure_context=lambda idx: None,
+        address_range=lambda ptr: (0x400000, 2 << 20),
+        retain_allocation_handle=lambda base: 77,
+        export_fabric=lambda h: handle,
+        release=released.append,
+    )
+    monkeypatch.setattr(
+        "vllm.preload.weight_seed.fabric_ipc.get_vmm_driver", lambda: fake_driver
+    )
+    s1, s2 = _fake_cuda_storage(64, 0x400000), _fake_cuda_storage(64, 0x400100)
+    cumem_seed = _seed_for([StorageRecord(s1, s1), StorageRecord(s2, s2)])
+    cumem_wire = cumem_seed.resolve(
+        {"seed_backend": FABRIC_IPC_BACKEND, "fabric_key": list(_FABRIC_KEY_A)}
+    )
+    assert isinstance(cumem_wire, dict) and isinstance(cumem_wire["seed"], dict)
+    assert cumem_wire["seed"]["entries"] == [[0, 0], [0, 0x100]]
+    assert len(cumem_wire["seed"]["slabs"]) == 1 and released == [77]
+    cumem_seed.resolve({"acknowledge": True})
+
+    # Clique mismatch, non-VMM GPU storage, Memfd CPU, and oversized CPU fall back.
+    non_vmm_driver = SimpleNamespace(
+        ensure_context=lambda idx: None,
+        address_range=lambda ptr: (0x1000, 2 << 20),
+        retain_allocation_handle=lambda base: (_ for _ in ()).throw(
+            RuntimeError("not VMM")
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm.preload.weight_seed.fabric_ipc.get_vmm_driver", lambda: non_vmm_driver
+    )
+    non_vmm = _fake_cuda_storage(16)
+    big_cpu = MagicMock(is_cuda=False)
+    big_cpu.nbytes.return_value = _MAX_INLINE_CPU_BYTES + 1
+    memfd_rec = StorageRecord(
+        owner=MemfdStorageEntry(SharedFileDescriptor(-1), 4096),
+        storage=torch.UntypedStorage(0),
+    )
+    for s, key in (
+        (seedable, list(_FABRIC_KEY_B)),
+        (_seed_for([StorageRecord(non_vmm, non_vmm)]), list(_FABRIC_KEY_A)),
+        (_seed_for([memfd_rec]), list(_FABRIC_KEY_A)),
+        (_seed_for([StorageRecord(big_cpu, big_cpu)]), list(_FABRIC_KEY_A)),
+    ):
+        res = s.resolve(
+            {
+                "seed_backend": FABRIC_IPC_BACKEND,
+                "fabric_key": key,
+                "fallback_backend": MOONCAKE_BACKEND,
+            }
+        )
+        assert isinstance(res["seed"], dict) and res["seed"]["backend"] == "mooncake"
+        s.resolve({"acknowledge": True})
+
+
+@pytest.mark.distributed(num_gpus=1)
+def test_fabric_copy_into_validation_and_cleanup(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import pybase64 as base64
+
+    from vllm.preload.weight_seed.fabric_ipc import FabricIpcMover
+    from vllm.utils.vmm_driver import FABRIC_HANDLE_SIZE
+
+    mover = FabricIpcMover()
+    monkeypatch.setattr(
+        "vllm.preload.weight_seed.fabric_ipc.local_fabric_key",
+        lambda idx=None: _FABRIC_KEY_A,
+    )
+    valid_h = base64.b64encode(b"\x11" * FABRIC_HANDLE_SIZE).decode()
+    buf = torch.empty(16, dtype=torch.uint8)
+    cuda_buf = MagicMock(is_cuda=True, nbytes=64, device=torch.device("cuda", 0))
+
+    bad_cases = [
+        (
+            "clique mismatch",
+            [{"nbytes": 16, "device": "cpu"}],
+            {"fabric_key": list(_FABRIC_KEY_B), "slabs": [], "entries": [None]},
+            [buf],
+        ),
+        (
+            "size mismatch",
+            [{"nbytes": 16, "device": "cpu"}],
+            {
+                "fabric_key": list(_FABRIC_KEY_A),
+                "slabs": [{"handle": base64.b64encode(b"bad").decode(), "size": 64}],
+                "entries": [None],
+            },
+            [buf],
+        ),
+        (
+            "Malformed Fabric slab",
+            [{"nbytes": 64, "device": "cuda"}],
+            {
+                "fabric_key": list(_FABRIC_KEY_A),
+                "slabs": [{"handle": valid_h, "size": 0}],
+                "entries": [[0, 0]],
+            },
+            [cuda_buf],
+        ),
+        (
+            "Invalid Fabric entry",
+            [{"nbytes": 64, "device": "cuda"}],
+            {
+                "fabric_key": list(_FABRIC_KEY_A),
+                "slabs": [{"handle": valid_h, "size": 64}],
+                "entries": [[0, 32]],
+            },
+            [cuda_buf],
+        ),
+        (
+            "Invalid Fabric entry",
+            [{"nbytes": 64, "device": "cuda"}],
+            {
+                "fabric_key": list(_FABRIC_KEY_A),
+                "slabs": [{"handle": valid_h, "size": 128}],
+                "entries": [[0, -1]],
+            },
+            [cuda_buf],
+        ),
+        (
+            "Invalid Fabric entry",
+            [{"nbytes": 64, "device": "cuda"}],
+            {
+                "fabric_key": list(_FABRIC_KEY_A),
+                "slabs": [{"handle": valid_h, "size": 128}],
+                "entries": [[False, 0]],
+            },
+            [cuda_buf],
+        ),
+        (
+            "Buffer count",
+            [{"nbytes": 16, "device": "cpu"}],
+            {"fabric_key": list(_FABRIC_KEY_A), "slabs": [], "entries": [None]},
+            [],
+        ),
+    ]
+    for pattern, st_meta, seed, bufs in bad_cases:
+        with pytest.raises(RuntimeError, match=pattern):
+            mover.copy_into(st_meta, seed, bufs)  # type: ignore[arg-type]
+
+    cpu_buf = torch.zeros(4, dtype=torch.uint8)
+    mover.copy_into(
+        [{"nbytes": 0, "device": "cpu"}, {"nbytes": 4, "device": "cpu"}],
+        {
+            "fabric_key": list(_FABRIC_KEY_A),
+            "slabs": [],
+            "entries": [None, None],
+            "cpu_data": {"1": base64.b64encode(b"\x01\x02\x03\x04").decode()},
+        },
+        [torch.empty(0, dtype=torch.uint8), cpu_buf],
+    )
+    assert cpu_buf.tolist() == [1, 2, 3, 4]
+
+    created: list[MagicMock] = []
+    fail_second = [True]
+    sync_err: list[Exception] = []
+
+    def fake_alloc(size, dev, shared_fd=None, *, fabric_handle=None):
+        if fail_second[0] and len(created) == 1:
+            raise RuntimeError("import failed")
+        alloc = MagicMock(ptr=0x50000, size=size)
+        alloc.tensor.return_value = torch.zeros(size, dtype=torch.uint8)
+        created.append(alloc)
+        return alloc
+
+    ctx = MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: None)
+    monkeypatch.setattr("vllm.preload.weight_seed.fabric_ipc.VmmAllocation", fake_alloc)
+    monkeypatch.setattr(
+        "vllm.preload.weight_seed.fabric_ipc.torch.accelerator.device_index",
+        lambda idx: ctx,
+    )
+    monkeypatch.setattr(
+        "vllm.preload.weight_seed.fabric_ipc.torch.accelerator.synchronize",
+        lambda idx=None: (_ for _ in ()).throw(sync_err[0]) if sync_err else None,
+    )
+
+    cuda_bufs = [
+        MagicMock(is_cuda=True, nbytes=64, device=torch.device("cuda", 0))
+        for _ in range(2)
+    ]
+    seed = {
+        "fabric_key": list(_FABRIC_KEY_A),
+        "slabs": [{"handle": valid_h, "size": 128}] * 2,
+        "entries": [[0, 0], [1, 0]],
+        "cpu_data": {},
+    }
+    with pytest.raises(RuntimeError, match="import failed"):
+        mover.copy_into([{"nbytes": 64, "device": "cuda"}] * 2, seed, cuda_bufs)  # type: ignore[arg-type]
+    assert len(created) == 1 and created[0].close.call_count == 1
+
+    created.clear()
+    fail_second[0] = False
+    sync_err.append(RuntimeError("async CUDA error"))
+    with pytest.raises(RuntimeError, match="async CUDA error"):
+        mover.copy_into([{"nbytes": 64, "device": "cuda"}] * 2, seed, cuda_bufs)  # type: ignore[arg-type]
+    assert len(created) == 2 and all(a.close.call_count == 1 for a in created)
+
+
+@pytest.mark.distributed(num_gpus=1)
+def test_model_share_load_falls_back_from_failed_fabric_to_mooncake(monkeypatch):
+    """Receiver-side Fabric import failure acks the lease and retries Mooncake once."""
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vllm.preload.model_share import ModelShareEngine
+    from vllm.preload.weight_seed.core import FABRIC_IPC_BACKEND, MOONCAKE_BACKEND
+
+    engine = ModelShareEngine.__new__(ModelShareEngine)
+    engine.vllm_config = SimpleNamespace(speculative_config=None, load_config=None)
+    engine.model_config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False)
+    engine.is_draft = False
+    engine.seed = _make_fabric_seed([], source=("10.0.0.1", 29700))
+
+    fetch_ctxs: list[object] = []
+    acks: list[bool] = []
+    base_payload = {
+        "cache_config": asdict(_fabric_cache_key()),
+        "model": "test-model",
+        "manifest": {"storages": [], "tensors": {}},
+        "aliases": {},
+        "attrs": {},
+    }
+
+    def fake_fetch(seedable, ctx):
+        fetch_ctxs.append(ctx)
+        backend = FABRIC_IPC_BACKEND if ctx is None else ctx
+        return {**base_payload, "seed": {"backend": backend}}
+
+    engine.transport = SimpleNamespace(
+        source=("10.0.0.1", 29700),
+        fetch=fake_fetch,
+    )
+    fabric_mover = MagicMock(supports_async=False)
+    fabric_mover.fill.side_effect = RuntimeError("cuMemImport failed across domains")
+    mc_mover = MagicMock(supports_async=False)
+    mc_mover.fill.return_value = {"w": torch.zeros(1)}
+    movers = {FABRIC_IPC_BACKEND: fabric_mover, MOONCAKE_BACKEND: mc_mover}
+
+    monkeypatch.setattr(
+        "vllm.preload.model_share.check_weight_cache_loader_support",
+        lambda *a, **kw: None,
+    )
+    monkeypatch.setattr("vllm.preload.model_share.get_mover", lambda name: movers[name])
+    monkeypatch.setattr(
+        "vllm.preload.model_share.acknowledge_lease", lambda t: acks.append(True)
+    )
+    monkeypatch.setattr(
+        "vllm.preload.model_share.torch.accelerator.current_device_index", lambda: 0
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.build_model_from_processed_weights",
+        lambda *a, **kw: torch.nn.Linear(1, 1),
+    )
+
+    model = engine.load_model()
+    assert isinstance(model, torch.nn.Module)
+    assert fetch_ctxs == [None, MOONCAKE_BACKEND]
+    assert len(acks) == 2
+
+    # A peer that ignores the Mooncake fallback must fail instead of looping.
+    fetch_ctxs.clear()
+    acks.clear()
+    engine.transport = SimpleNamespace(
+        source=("10.0.0.1", 29700),
+        fetch=lambda s, ctx: (
+            fetch_ctxs.append(ctx)
+            or {**base_payload, "seed": {"backend": FABRIC_IPC_BACKEND}}
+        ),
+    )
+    with pytest.raises(RuntimeError, match="cuMemImport failed"):
+        engine.load_model()
+    assert fetch_ctxs == [None, MOONCAKE_BACKEND]
+    assert len(acks) == 2
+
+
+@pytest.mark.distributed(num_gpus=2)
+def test_live_fabric_mover_gpu0_to_gpu1_json_roundtrip():
+    _require_two_fabric_gpus()
+    from vllm.preload.ipc_backends.vmm_ipc import VmmIPCBackend
+    from vllm.preload.utils import collect_tensors
+    from vllm.preload.weight_seed.core import FABRIC_IPC_BACKEND, get_mover
+    from vllm.preload.weight_seed.fabric_ipc import FabricIpcMover
+    from vllm.preload.weight_seed.utils import build_manifest
+
+    model = torch.nn.Module()
+    w0 = torch.arange(4096, dtype=torch.bfloat16, device="cuda:0").reshape(64, 64)
+    w1 = torch.randn(128, 32, dtype=torch.float32, device="cuda:0")
+    model.register_buffer("w0", w0)
+    model.register_buffer("w0_view", w0[8:40, ::2])
+    model.register_buffer("w1", w1)
+    model.register_buffer("empty", torch.empty(0, dtype=torch.float16, device="cuda:0"))
+    model.register_buffer("small_cpu", torch.tensor([7, 11, 13, 17], dtype=torch.int32))
+
+    tensors, kinds, _ = collect_tensors(model)
+    manifest, storages = build_manifest(tensors, kinds)
+    records = VmmIPCBackend().materialize(storages)
+    wire_seed = json.loads(json.dumps(FabricIpcMover(0).prepare_seed(records)))
+    assert wire_seed["backend"] == FABRIC_IPC_BACKEND and len(wire_seed["slabs"]) == 1
+
+    with torch.accelerator.device_index(1):
+        copied = get_mover(FABRIC_IPC_BACKEND).fill(
+            manifest, wire_seed, torch.device("cuda", 1)
+        )
+        assert torch.accelerator.current_device_index() == 1
+        assert torch.equal(copied["w0"].cpu(), w0.cpu())
+        assert torch.equal(copied["w0_view"].cpu(), model.w0_view.cpu())
+        assert torch.equal(copied["w1"].cpu(), w1.cpu())
+        assert copied["empty"].numel() == 0
+        assert torch.equal(copied["small_cpu"], model.small_cpu)
+        assert (
+            copied["w0"].untyped_storage().data_ptr()
+            == copied["w0_view"].untyped_storage().data_ptr()
+        )
+    del records
+    gc.collect()
+
+
+@pytest.mark.distributed(num_gpus=2)
+def test_live_fabric_mover_cumem_pool_gpu0_to_gpu1():
+    """FabricIpcMover exports CuMemAllocator weights zero-copy without VmmIPCBackend."""
+    _require_two_fabric_gpus()
+    from vllm.device_allocator.cumem import CuMemAllocator, cumem_available
+    from vllm.preload.ipc_backends.base import StorageRecord
+    from vllm.preload.utils import collect_tensors
+    from vllm.preload.weight_seed.core import FABRIC_IPC_BACKEND, get_mover
+    from vllm.preload.weight_seed.fabric_ipc import FabricIpcMover
+    from vllm.preload.weight_seed.utils import build_manifest
+
+    if not cumem_available:
+        pytest.skip("CuMemAllocator extension not built")
+
+    allocator = CuMemAllocator.get_instance()
+    with torch.accelerator.device_index(0), allocator.use_memory_pool("weights"):
+        model = torch.nn.Module()
+        w = torch.arange(2048, dtype=torch.float32, device="cuda:0").reshape(32, 64)
+        model.register_buffer("w", w)
+        model.register_buffer("w_view", w[4:20, ::2])
+
+    tensors, kinds, _ = collect_tensors(model)
+    manifest, storages = build_manifest(tensors, kinds)
+    records = [StorageRecord(s, s) for s in storages]
+    wire_seed = json.loads(json.dumps(FabricIpcMover(0).prepare_seed(records)))
+    assert wire_seed["backend"] == FABRIC_IPC_BACKEND and len(wire_seed["slabs"]) == 1
+
+    with torch.accelerator.device_index(1):
+        copied = get_mover(FABRIC_IPC_BACKEND).fill(
+            manifest, wire_seed, torch.device("cuda", 1)
+        )
+        assert torch.equal(copied["w"].cpu(), w.cpu())
+        assert torch.equal(copied["w_view"].cpu(), model.w_view.cpu())
+        assert (
+            copied["w"].untyped_storage().data_ptr()
+            == copied["w_view"].untyped_storage().data_ptr()
+        )

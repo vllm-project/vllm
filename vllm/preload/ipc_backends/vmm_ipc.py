@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CUDA/ROCm VMM storage shared by POSIX descriptors, with owned mappings."""
+"""CUDA/ROCm VMM storage shared by FABRIC handles or POSIX descriptors."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from vllm.preload.ipc_backends.memfd_storage import materialize_pinned_cpu_stora
 from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
 from vllm.preload.ipc_backends.torch_ipc import export_tensor
 from vllm.utils.vmm_driver import (
+    MEM_HANDLE_TYPE_FABRIC,
     MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
     VmmDriver,
     get_vmm_driver,
@@ -36,36 +37,75 @@ class VmmAllocation:
         size: int,
         device_index: int,
         shared_fd: SharedFileDescriptor | None = None,
+        *,
+        fabric_handle: bytes | None = None,
     ):
+        if shared_fd is not None and fabric_handle is not None:
+            raise ValueError("Cannot specify both shared_fd and fabric_handle")
         self.device_index = device_index
         self.ptr = 0
         self.handle = 0
+        self.size = 0
         self.mapped = False
         self.fd: SharedFileDescriptor | None = None
+        self.fabric_handle: bytes | None = None
         self.driver: VmmDriver = get_vmm_driver()
         self.driver.ensure_context(device_index)
-        granularity = self.driver.granularity(
-            device_index, MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
-        )
-        self.size = (size + granularity - 1) // granularity * granularity
         try:
-            self.ptr = self.driver.reserve(self.size)
-            self.handle = (
-                self.driver.create(
-                    self.size, device_index, MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+            use_fabric = False
+            if fabric_handle is not None:
+                granularity = self.driver.granularity(
+                    device_index, MEM_HANDLE_TYPE_FABRIC
                 )
-                if shared_fd is None
-                else self.driver.import_fd(shared_fd.fileno())
-            )
+                if size <= 0 or size % granularity != 0:
+                    raise ValueError(
+                        f"FABRIC slab size {size} must be a positive multiple "
+                        f"of granularity {granularity}"
+                    )
+                self.size = size
+                self.handle = self.driver.import_fabric(fabric_handle)
+            elif shared_fd is not None:
+                self.size = self._align_size(
+                    size, device_index, MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+                )
+                self.handle = self.driver.import_fd(shared_fd.fileno())
+            else:
+                use_fabric = self.driver.supports_fabric(device_index)
+                if use_fabric:
+                    self.size = self._align_size(
+                        size, device_index, MEM_HANDLE_TYPE_FABRIC
+                    )
+                    self.handle = self.driver.create(
+                        self.size, device_index, MEM_HANDLE_TYPE_FABRIC
+                    )
+                    if not self.driver.supports_fabric(device_index):
+                        self.driver.release(self.handle)
+                        self.handle = 0
+                        use_fabric = False
+                if not use_fabric:
+                    self.size = self._align_size(
+                        size, device_index, MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+                    )
+                    self.handle = self.driver.create(
+                        self.size, device_index, MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+                    )
+            self.ptr = self.driver.reserve(self.size)
             self.driver.map(self.ptr, self.size, self.handle)
             self.mapped = True
             self.driver.set_access(self.ptr, self.size, device_index)
-            if shared_fd is None:
-                self.fd = SharedFileDescriptor(self.driver.export_fd(self.handle))
+            if shared_fd is None and fabric_handle is None:
+                if use_fabric:
+                    self.fabric_handle = self.driver.export_fabric(self.handle)
+                else:
+                    self.fd = SharedFileDescriptor(self.driver.export_fd(self.handle))
         except BaseException:
             with suppress(BaseException):
                 self.close()
             raise
+
+    def _align_size(self, size: int, device_index: int, handle_type: int) -> int:
+        granularity = self.driver.granularity(device_index, handle_type)
+        return (size + granularity - 1) // granularity * granularity
 
     @property
     def __cuda_array_interface__(self) -> dict:
@@ -114,6 +154,7 @@ class VmmAllocation:
     def _finish_close(self) -> None:
         if not self.mapped and not self.handle and not self.ptr:
             self.fd = None
+            self.fabric_handle = None
 
     def __del__(self, _is_finalizing=sys.is_finalizing):
         if not _is_finalizing():
@@ -125,19 +166,30 @@ class VmmAllocation:
 class VmmStorage:
     """A logical storage in an allocation imported on demand for a local device."""
 
-    fd: SharedFileDescriptor
+    fd: SharedFileDescriptor | None
     size: int
     byte_offset: int = 0
+    fabric_handle: bytes | None = None
+
+    def __post_init__(self) -> None:
+        if (self.fd is None) == (self.fabric_handle is None):
+            raise ValueError("VmmStorage requires exactly one of fd or fabric_handle")
 
     def rebuild(self, device_index: int, cache: dict | None = None) -> StorageRecord:
-        base = cache.get(self.fd) if cache is not None else None
+        key: object = self.fabric_handle if self.fabric_handle is not None else self.fd
+        base = cache.get(key) if cache is not None else None
         if base is None:
             with torch.accelerator.device_index(device_index):
-                allocation = VmmAllocation(self.size, device_index, self.fd)
+                allocation = VmmAllocation(
+                    self.size,
+                    device_index,
+                    self.fd,
+                    fabric_handle=self.fabric_handle,
+                )
                 storage = allocation.tensor().untyped_storage()
             base = StorageRecord(owner=allocation, storage=storage)
             if cache is not None:
-                cache[self.fd] = base
+                cache[key] = base
         return StorageRecord(
             owner=base.owner,
             storage=base.storage,
@@ -231,5 +283,9 @@ class VmmIPCBackend(IPCBackendBase):
             return export_tensor(record)
 
         owner = cast(VmmAllocation, record.owner)
-        assert owner.fd is not None
-        return VmmStorage(owner.fd, owner.size, record.byte_offset)
+        return VmmStorage(
+            owner.fd if owner.fabric_handle is None else None,
+            owner.size,
+            record.byte_offset,
+            fabric_handle=owner.fabric_handle,
+        )
