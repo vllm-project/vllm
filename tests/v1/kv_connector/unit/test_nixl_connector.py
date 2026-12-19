@@ -2140,10 +2140,8 @@ def test_kv_connector_stats_failure_grouping():
     assert reduced["Num declined expired reads"] == 1
 
 
-def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
-    """vllm:nixl_num_failed_transfers counts handshake and notification
-    failures too, while vllm:nixl_num_kv_expired_reqs stays a separate
-    counter."""
+@pytest.fixture
+def nixl_prom_metrics():
     from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
@@ -2176,7 +2174,31 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
         labelnames=["engine"],
         per_engine_labelvalues={0: ["engine-0"]},
     )
+    return prom, registry
 
+
+@pytest.mark.cpu_test
+def test_nixl_prom_metrics_separate_host_staging(nixl_prom_metrics):
+    prom, registry = nixl_prom_metrics
+    stats = NixlKVConnectorStats()
+    stats.record_host_copy("d2h", 0.25)
+    batch = stats.clone_and_reset()
+    stats.record_host_copy("h2d", 0.125)
+    batch.aggregate(stats)
+    summary = batch.reduce()
+    assert summary["Avg D2H time (ms)"] == 250
+    assert summary["Avg H2D time (ms)"] == 125
+    prom.observe(batch.data)
+
+    labels = {"engine": "engine-0"}
+    assert registry.get_sample_value("vllm:nixl_d2h_time_seconds_sum", labels) == 0.25
+    assert registry.get_sample_value("vllm:nixl_h2d_time_seconds_sum", labels) == 0.125
+    assert registry.get_sample_value("vllm:nixl_xfer_time_seconds_count", labels) == 0
+
+
+def test_nixl_prom_metrics_group_handshake_with_transfer_failures(nixl_prom_metrics):
+    """Handshake and notification failures count as failures, expiry is separate."""
+    prom, registry = nixl_prom_metrics
     stats = NixlKVConnectorStats()
     stats.record_failed_transfer()
     stats.record_failed_handshake()

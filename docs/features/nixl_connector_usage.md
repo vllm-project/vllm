@@ -493,15 +493,20 @@ Avg MB per transfer=2.25, Throughput (MB/s)=1629.549, Avg number of descriptors=
 Num failed transfers=0, Num KV expired reqs=0
 ```
 
-The table below describes each field. All timing values cover only the
-successful transfers recorded in the current interval; failures are reported
-as interval counts in the same line and via Prometheus (see
-[Prometheus metrics](#prometheus-metrics) below).
+Transfer and post times cover successful NIXL transfers in the current interval.
+With `kv_buffer_device="cpu"`, local staging is timed separately on each worker.
+Each sample covers one request's nonempty save or load in a step, across all
+cache groups. A chunked prefill can contribute several saves. In pull mode the
+producer can report staging time even when only the decoder initiates transfers.
+These wall times include any waits in the copy path. They do not add a device
+synchronization.
 
 | Metric | Unit | Description |
 | -------- | ------ | ------------- |
 | `Num successful transfers` | count | Number of NIXL KV-block transfers that completed without error during the interval. A transfer corresponds to one prefill request's worth of KV cache being moved from the prefiller to the decoder (or vice versa in bidirectional mode). |
 | `Avg xfer time (ms)` | ms | Mean end-to-end transfer duration (`xferDuration` in NIXL telemetry, converted from µs). Measured from when the request is posted to when the backend reports completion, so it includes both the posting step and the actual data movement. |
+| `Avg D2H time (ms)` | ms | Mean time staging KV from device to host, shown when saves occurred. |
+| `Avg H2D time (ms)` | ms | Mean time staging KV from host to device, shown when loads occurred. |
 | `P90 xfer time (ms)` | ms | 90th-percentile transfer duration. Use this to identify tail latency: a large gap between average and P90 suggests occasional stragglers (e.g., network congestion or large KV blocks). |
 | `Avg post time (ms)` | ms | Mean time to submit the transfer request to the RDMA backend (`postDuration` in NIXL telemetry). This is the synchronous cost of posting work to the NIC queue (descriptor setup, etc.) before the async data movement begins. |
 | `P90 post time (ms)` | ms | 90th-percentile request-posting duration. Elevated P90 here (with low xfer P90) points to overhead in submitting requests rather than in the data transfer itself. |
@@ -518,7 +523,9 @@ exported when NixlConnector is active:
 
 | Metric name | Type | Description |
 | ------------- | ------ | ------------- |
-| `vllm:nixl_xfer_time_seconds` | Histogram | Per-transfer RDMA copy duration (seconds). |
+| `vllm:nixl_xfer_time_seconds` | Histogram | NIXL transfer duration, excluding local host staging. |
+| `vllm:nixl_d2h_time_seconds` | Histogram | Worker wall time for a device to host save. |
+| `vllm:nixl_h2d_time_seconds` | Histogram | Worker wall time for a host to device load. |
 | `vllm:nixl_post_time_seconds` | Histogram | Time to submit the transfer request to the RDMA backend (seconds). |
 | `vllm:nixl_bytes_transferred` | Histogram | Bytes moved per transfer. |
 | `vllm:nixl_num_descriptors` | Histogram | Descriptor count per transfer. |

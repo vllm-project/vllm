@@ -33,6 +33,11 @@ pub struct NixlStats {
     /// Declined expired-read counter increments collected since the previous update.
     #[serde(default)]
     pub num_declined_expired_reads: Vec<u64>,
+    /// Worker wall time for nonempty host-buffer saves and loads.
+    #[serde(default)]
+    pub d2h_duration: Vec<f64>,
+    #[serde(default)]
+    pub h2d_duration: Vec<f64>,
 }
 
 // Buckets copied verbatim from the Python `NixlPromMetrics` class so
@@ -84,6 +89,8 @@ pub(super) fn num_descriptors_histogram() -> Histogram {
 pub(super) struct NixlMetrics {
     xfer_time_seconds: HistogramFamily,
     post_time_seconds: HistogramFamily,
+    d2h_time_seconds: HistogramFamily,
+    h2d_time_seconds: HistogramFamily,
     bytes_transferred: HistogramFamily,
     num_descriptors: HistogramFamily,
     num_failed_transfers: Family<EngineLabels, U64Counter>,
@@ -109,6 +116,21 @@ impl NixlMetrics {
             "vllm:nixl_post_time_seconds",
             "Histogram of transfer post time for NIXL KV Cache transfers.",
             post_time_seconds.clone(),
+        );
+
+        let d2h_time_seconds =
+            Family::new_with_constructor(post_time_histogram as fn() -> Histogram);
+        registry.register(
+            "vllm:nixl_d2h_time_seconds",
+            "Worker wall time staging KV D2H through the NIXL host buffer per request per step.",
+            d2h_time_seconds.clone(),
+        );
+        let h2d_time_seconds =
+            Family::new_with_constructor(post_time_histogram as fn() -> Histogram);
+        registry.register(
+            "vllm:nixl_h2d_time_seconds",
+            "Worker wall time staging KV H2D through the NIXL host buffer per request per step.",
+            h2d_time_seconds.clone(),
         );
 
         let bytes_transferred =
@@ -174,6 +196,8 @@ impl NixlMetrics {
         Self {
             xfer_time_seconds,
             post_time_seconds,
+            d2h_time_seconds,
+            h2d_time_seconds,
             bytes_transferred,
             num_descriptors,
             num_failed_transfers,
@@ -192,6 +216,14 @@ impl NixlMetrics {
         let post_time_seconds = self.post_time_seconds.get_or_create(labels);
         for value in &stats.post_duration {
             post_time_seconds.observe(*value);
+        }
+        let d2h_time_seconds = self.d2h_time_seconds.get_or_create(labels);
+        for value in &stats.d2h_duration {
+            d2h_time_seconds.observe(*value);
+        }
+        let h2d_time_seconds = self.h2d_time_seconds.get_or_create(labels);
+        for value in &stats.h2d_duration {
+            h2d_time_seconds.observe(*value);
         }
         let bytes_transferred = self.bytes_transferred.get_or_create(labels);
         for value in &stats.bytes_transferred {

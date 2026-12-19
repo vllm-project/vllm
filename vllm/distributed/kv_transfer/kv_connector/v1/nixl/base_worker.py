@@ -2260,6 +2260,7 @@ class NixlBaseConnectorWorker:
 
         local_block_ids = meta.local_physical_block_ids
         # The h2d block copies below are intentionally synchronous.
+        start = time.perf_counter()
         with gpu_sync_allowed():
             # NIXL fills each layer's host buffer only at its own group's
             # blocks, and layers of different groups share device tensors.
@@ -2273,6 +2274,8 @@ class NixlBaseConnectorWorker:
                     block_ids,
                     "h2d",
                 )
+        if any(local_block_ids):
+            self.xfer_stats.record_host_copy("h2d", time.perf_counter() - start)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "synced recved kv of request[%s] to device kv buffer,"
@@ -2299,12 +2302,12 @@ class NixlBaseConnectorWorker:
                         req_id,
                         ",".join(map(str, meta.local_physical_block_ids)),
                     )
-                # blocking
                 block_ids = [
                     block_id
                     for group in meta.local_physical_block_ids
                     for block_id in group
                 ]
+                start = time.perf_counter()
                 self.copy_blocks(
                     self.device_kv_caches,
                     self.host_xfer_buffers,
@@ -2312,6 +2315,8 @@ class NixlBaseConnectorWorker:
                     block_ids,
                     "d2h",
                 )
+                if block_ids:
+                    self.xfer_stats.record_host_copy("d2h", time.perf_counter() - start)
 
     def post_process_device_kv_on_receive(
         self,

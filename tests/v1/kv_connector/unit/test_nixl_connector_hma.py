@@ -21,6 +21,7 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig, set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlKVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import _LocalDescs
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
@@ -1845,6 +1846,7 @@ def _make_host_buffer_worker(copy_op):
 
     worker = object.__new__(NixlConnectorWorker)
     worker.use_host_buffer = True
+    worker.xfer_stats = NixlKVConnectorStats()
     worker.copy_blocks = copy_op
     return worker
 
@@ -1888,6 +1890,35 @@ def test_sync_recved_kv_copies_each_group_own_layers(group_block_ids):
     assert calls == [
         ([name], [name], ids, ids, "h2d") for name, ids in zip(names, group_block_ids)
     ]
+    # A receive spanning multiple groups is still one staging operation.
+    assert len(worker.xfer_stats.data["h2d_duration"]) == 1
+
+
+@pytest.mark.cpu_test
+def test_host_save_reports_staging_without_a_network_transfer():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    def copy_blocks(src, dst, src_ids, dst_ids, direction):
+        dst["layer"][dst_ids] = src["layer"][src_ids]
+
+    worker = _make_host_buffer_worker(copy_blocks)
+    worker._physical_blocks_per_group = [1]
+    worker.device_kv_caches = {"layer": torch.arange(4)}
+    worker.host_xfer_buffers = {"layer": torch.zeros(4, dtype=torch.long)}
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_save("hit", [[]], {})
+    metadata.add_new_req_to_save("save", [[1, 2]], {})
+    worker.save_kv_to_host(metadata)
+
+    assert worker.host_xfer_buffers["layer"].tolist() == [0, 1, 2, 0]
+    stats = worker.get_kv_connector_stats()
+    assert isinstance(stats, NixlKVConnectorStats)
+    assert len(stats.data["d2h_duration"]) == 1
+    assert stats.data["h2d_duration"] == []
+    assert stats.num_successful_transfers == 0
+    assert worker.get_kv_connector_stats() is None
 
 
 @pytest.mark.cpu_test
