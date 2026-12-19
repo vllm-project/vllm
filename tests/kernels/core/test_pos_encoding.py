@@ -245,3 +245,25 @@ def test_rotary_embedding_fp32_cache_with_bf16_query(cache_dtype, default_vllm_c
     if cache_dtype == torch.float32:
         _assert_gptj_fp64_rotation(out_query, query, saved_table, positions)
         _assert_gptj_fp64_rotation(out_key, key, saved_table, positions)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize("out_of_place", [False, True])
+def test_rotary_embedding_empty_batch(out_of_place):
+    """A 0-token batch is a no-op, not a host-side 0/0 that kills the process."""
+    q_buf = torch.randn(4, 8 * 64, dtype=torch.bfloat16, device="cuda")
+    k_buf = torch.randn(4, 2 * 64, dtype=torch.bfloat16, device="cuda")
+    saved_q, saved_k = q_buf.clone(), k_buf.clone()
+    # Empty slices of persistent buffers, as a 0-token step passes them.
+    query, key = q_buf[:0], k_buf[:0]
+    positions = torch.empty(0, dtype=torch.long, device="cuda")
+    cache = torch.randn(16, 64, device="cuda")
+    if out_of_place:
+        ops.rotary_embedding_out(
+            positions, query.clone(), key.clone(), query, key, 64, cache, True
+        )
+    else:
+        ops.rotary_embedding(positions, query, key, 64, cache, True)
+    torch.accelerator.synchronize()
+    # torch.equal launches kernels, so a pending launch error would raise here.
+    assert torch.equal(q_buf, saved_q) and torch.equal(k_buf, saved_k)
