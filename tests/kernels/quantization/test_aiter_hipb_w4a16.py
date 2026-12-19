@@ -72,9 +72,10 @@ def _config(K, N, group_size, has_zp, dtype=torch.float16) -> MPLinearLayerConfi
     )
 
 
-def _build_layer(K, N, group_size, has_zp, dtype):
+def _build_layer(K, N, group_size, has_zp, dtype, layout="ct"):
     """A checkpoint-layout layer and the values it holds: [N, K] weights,
-    [N, K/G] scales and zero-points (None when symmetric)."""
+    [N, K/G] scales and zero-points (None when symmetric). GPTQ checkpoints
+    are the compressed-tensors tensors transposed."""
     num_groups = K // group_size
     w_int4_kn = torch.randint(0, 16, (K, N), device=device, dtype=torch.int32)
     scales_nkg = (
@@ -86,9 +87,10 @@ def _build_layer(K, N, group_size, has_zp, dtype):
         zp_gn = torch.randint(0, 16, (num_groups, N), device=device, dtype=torch.int32)
         zp_nkg = zp_gn.t().contiguous()
         zeros_ckpt = _pack_int4_along_n_for_zp(zp_gn).t().contiguous()
-    layer = _build_dummy_layer(
-        _pack_int4_along_k_to_ckpt(w_int4_kn), scales_nkg.clone(), zeros_ckpt
-    )
+    ckpt = [_pack_int4_along_k_to_ckpt(w_int4_kn), scales_nkg.clone(), zeros_ckpt]
+    if layout == "gptq":
+        ckpt = [t if t is None else t.t().contiguous() for t in ckpt]
+    layer = _build_dummy_layer(*ckpt, layout)
     return layer, w_int4_kn.t().contiguous(), scales_nkg, zp_nkg
 
 
@@ -105,18 +107,23 @@ def _kernel(config: MPLinearLayerConfig) -> AiterHipbW4A16LinearKernel:
 @pytest.mark.parametrize("group_size", AiterHipbW4A16LinearKernel.SUPPORTED_GROUP_SIZES)
 @pytest.mark.parametrize("has_zp", [False, True])
 @pytest.mark.parametrize("M", [1, 5, 300], ids=["M=1", "M=5", "M=300"])
+@pytest.mark.parametrize("layout", ["ct", "gptq"])
 def test_aiter_hipb_w4a16_matches_reference(
-    dtype, group_size, has_zp, M, aiter_hipb_w4a16_enabled, dist_init
+    dtype, group_size, has_zp, M, layout, aiter_hipb_w4a16_enabled, dist_init
 ):
     """The kernel reproduces (nibble - zp) * scale + bias from checkpoint
-    weights, for decode and prefill batches."""
+    weights, for decode and prefill batches. Per-channel (-1) scales are one
+    group spanning K."""
     set_random_seed(0)
     K, N = 1024, 256
     config = _config(K, N, group_size, has_zp, dtype)
     ok, why = AiterHipbW4A16LinearKernel.can_implement(config)
     if not ok:
         pytest.skip(why)
-    layer, w_int4_nk, scales_nkg, zp_nkg = _build_layer(K, N, group_size, has_zp, dtype)
+    group_size = K if group_size == -1 else group_size
+    layer, w_int4_nk, scales_nkg, zp_nkg = _build_layer(
+        K, N, group_size, has_zp, dtype, layout
+    )
     kernel = _kernel(config)
     kernel.process_weights_after_loading(layer)
 
@@ -262,6 +269,18 @@ def test_can_implement_declines(
         rocm_aiter_ops.refresh_env_variables()
     assert not ok
     assert reason is not None and why in reason
+
+
+def test_can_implement_declines_asymmetric_per_channel(
+    aiter_hipb_w4a16_enabled, monkeypatch
+):
+    """Per-channel runs as replicated groups, which covers the scales only."""
+    import vllm.model_executor.kernels.linear.mixed_precision.aiter_hipb_w4a16 as mod
+
+    monkeypatch.setattr(mod, "_on_gfx115x", lambda: True)
+    ok, reason = AiterHipbW4A16LinearKernel.can_implement(_config(1024, 256, -1, True))
+    assert not ok
+    assert reason is not None and "symmetric" in reason
 
 
 def test_can_implement_declines_when_aiter_raises(
