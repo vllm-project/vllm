@@ -24,9 +24,11 @@
 """Inference-only Erine VL model compatible with HuggingFace weights."""
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from itertools import islice
 from typing import Any
 
+import numpy as np
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
@@ -61,6 +63,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import set_default_rope_theta
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.platform_utils import is_pin_memory_available
 
 from .ernie45_moe import Ernie4_5_MoeMLP
 from .interfaces import SupportsPP
@@ -187,23 +190,75 @@ class Ernie4_5_VLMoeAttention(nn.Module):
         return output
 
 
-def _split_tokens_by_modality(
-    visual_token_mask: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Text and vision token indices, or None without vision tokens."""
-    if visual_token_mask is None:
+@dataclass
+class ModalityTokenIndices:
+    """Token indices for routing between text and vision experts."""
+
+    # Every token that is not an image/video patch, including padding.
+    text: torch.Tensor
+    # Patch tokens followed by the tokens next to each run of patches.
+    vision: torch.Tensor
+    num_patches: int
+    # Tokens next to a run of patches and whether each one is a delimiter.
+    boundary: torch.Tensor
+    boundary_is_vision: torch.Tensor
+
+
+def split_tokens_by_modality(
+    is_patch: torch.Tensor,
+    input_ids: torch.Tensor,
+    num_tokens: int,
+    delimiter_ids: torch.Tensor,
+    query_start_loc: torch.Tensor | None = None,
+) -> ModalityTokenIndices | None:
+    """Build the routing indices without reading device memory on the host.
+
+    `is_patch` marks the patch tokens and is expected on the CPU, so the
+    per-modality batch sizes are known on the host. Image and video
+    delimiters sit right before and after a run of patches, or at the first
+    or last token of a request when the scheduler splits it next to its
+    patches; only those positions are checked on the device. `query_start_loc`
+    holds the request boundaries on the CPU.
+    """
+    if is_patch.device.type != "cpu":
+        with gpu_sync_allowed():
+            is_patch = is_patch.cpu()
+    mask = is_patch.view(-1).numpy()
+    patch_idx = np.flatnonzero(mask)
+    num_patches = patch_idx.size
+    if num_patches == 0:
         return None
-    mask = visual_token_mask.view(-1)
-    # Needed on the host to size the per-modality batches; read once per step.
-    with gpu_sync_allowed():
-        num_vision_tokens = int(mask.sum())
-    if num_vision_tokens == 0:
-        return None
-    vision_indices = torch.nonzero_static(mask, size=num_vision_tokens).view(-1)
-    text_indices = torch.nonzero_static(
-        ~mask, size=mask.numel() - num_vision_tokens
-    ).view(-1)
-    return text_indices, vision_indices
+
+    num_unpadded = mask.size
+    edges = np.diff(mask.view(np.int8), prepend=0, append=0)
+    boundary = np.union1d(np.flatnonzero(edges == 1) - 1, np.flatnonzero(edges == -1))
+    if query_start_loc is not None:
+        starts = query_start_loc.numpy()
+        boundary = np.union1d(boundary, np.concatenate([starts[:-1], starts[1:] - 1]))
+    boundary = boundary[(boundary >= 0) & (boundary < num_unpadded)]
+    boundary = boundary[~mask[boundary]]
+
+    # Padding tokens go to the text experts.
+    text_idx = np.concatenate(
+        [np.flatnonzero(~mask), np.arange(num_unpadded, num_tokens)]
+    )
+    num_text = text_idx.size
+
+    indices = torch.from_numpy(np.concatenate([text_idx, patch_idx, boundary]))
+    if is_pin_memory_available():
+        indices = indices.pin_memory()
+    indices = indices.to(input_ids.device, non_blocking=True)
+    vision = indices[num_text:]
+    boundary = vision[num_patches:]
+    boundary_ids = input_ids.index_select(0, boundary).unsqueeze(-1)
+    boundary_is_vision = (boundary_ids == delimiter_ids).any(-1, keepdim=True)
+    return ModalityTokenIndices(
+        text=indices[:num_text],
+        vision=vision,
+        num_patches=num_patches,
+        boundary=boundary,
+        boundary_is_vision=boundary_is_vision,
+    )
 
 
 class Ernie4_5_VLMoeMoE(nn.Module):
@@ -341,14 +396,14 @@ class Ernie4_5_VLMoeMoE(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        token_indices: tuple[torch.Tensor, torch.Tensor] | None,
+        token_indices: ModalityTokenIndices | None,
         **kwargs: object,
     ) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_dim = hidden_states.shape[-1]
         hidden_states = hidden_states.view(-1, hidden_dim)
 
-        if token_indices is not None and token_indices[0].numel() == 0:
+        if token_indices is not None and token_indices.text.numel() == 0:
             # only vision modal input
             router_logits, _ = self.vision_experts_gate(
                 hidden_states.to(dtype=torch.float32)
@@ -358,26 +413,36 @@ class Ernie4_5_VLMoeMoE(nn.Module):
             )
         elif token_indices is not None:
             # text and vision modals input
-            text_indices, vision_indices = token_indices
             final_hidden_states = torch.empty_like(hidden_states)
 
-            text_hidden_states = hidden_states.index_select(0, text_indices)
+            text_hidden_states = hidden_states.index_select(0, token_indices.text)
             text_router_logits, _ = self.text_experts_gate(
                 text_hidden_states.to(dtype=torch.float32)
             )
             text_output = self.text_experts(
                 hidden_states=text_hidden_states, router_logits=text_router_logits
             )
-            final_hidden_states.index_copy_(0, text_indices, text_output)
+            final_hidden_states.index_copy_(0, token_indices.text, text_output)
 
-            vision_hidden_states = hidden_states.index_select(0, vision_indices)
+            vision_hidden_states = hidden_states.index_select(0, token_indices.vision)
             vision_router_logits, _ = self.vision_experts_gate(
                 vision_hidden_states.to(dtype=torch.float32)
             )
             vision_output = self.vision_experts(
                 hidden_states=vision_hidden_states, router_logits=vision_router_logits
             )
-            final_hidden_states.index_copy_(0, vision_indices, vision_output)
+            num_patches = token_indices.num_patches
+            final_hidden_states.index_copy_(
+                0, token_indices.vision[:num_patches], vision_output[:num_patches]
+            )
+            # Boundary tokens went through both expert sets; keep the vision
+            # output only for the image/video delimiters.
+            boundary_output = torch.where(
+                token_indices.boundary_is_vision,
+                vision_output[num_patches:],
+                final_hidden_states.index_select(0, token_indices.boundary),
+            )
+            final_hidden_states.index_copy_(0, token_indices.boundary, boundary_output)
         else:
             # only text modal input
             text_router_logits, _ = self.text_experts_gate(
@@ -559,7 +624,7 @@ class Ernie4_5_VLMoeModel(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-        visual_token_mask: torch.Tensor | None = None,
+        token_indices: ModalityTokenIndices | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
         if get_pp_group().is_first_rank:
@@ -574,7 +639,6 @@ class Ernie4_5_VLMoeModel(nn.Module):
             residual = intermediate_tensors["residual"]
             visual_token_mask = intermediate_tensors["visual_token_mask"].bool()
 
-        token_indices = _split_tokens_by_modality(visual_token_mask)
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             hidden_states, residual = layer(
                 positions, hidden_states, residual, token_indices, **kwargs
