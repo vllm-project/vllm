@@ -1547,6 +1547,10 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
 
+    def on_new_request_rejected(self, request: "Request") -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_new_request_rejected(request)
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
@@ -1920,6 +1924,10 @@ class MooncakeConnectorScheduler:
                 params["remote_bootstrap_addr"],
                 params["transfer_id"],
             )
+
+    def on_new_request_rejected(self, request: "Request") -> None:
+        if request.request_id in self._lease_reqs:
+            self.request_finished(request, ())
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         # Failed pulls are reported here too.

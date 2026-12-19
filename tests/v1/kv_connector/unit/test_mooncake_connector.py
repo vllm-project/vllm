@@ -2480,6 +2480,23 @@ def _remote_prefill_request(request_id: int, block_size: int):
     return request
 
 
+def test_decode_lease_rejection_stops_renewal_and_releases_remote_blocks():
+    scheduler, block_size = _lease_decode_scheduler(30)
+    connector = scheduler.get_kv_connector()
+    assert connector is not None
+    rejected = _remote_prefill_request(1, block_size)
+    scheduler.add_request(_remote_prefill_request(2, block_size))
+
+    connector.on_new_request(rejected)
+    connector.on_new_request_rejected(rejected)
+
+    meta = scheduler.schedule().kv_connector_metadata
+    assert meta.lease_heartbeats["my-engine-id"].transfer_ids == ["xfer-2"]
+    release = meta.reqs_to_recv["my-engine-id"][rejected.request_id]
+    assert release.transfer_id == "xfer-1"
+    assert release.local_block_ids == []
+
+
 @pytest.mark.parametrize("kv_lease_duration", [None, 30])
 def test_decode_lease_renewal_is_opt_in_and_throttled(kv_lease_duration):
     scheduler, block_size = _lease_decode_scheduler(kv_lease_duration)

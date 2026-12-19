@@ -593,6 +593,19 @@ Field semantics:
 - `remote_host` (str): IP/hostname of the remote peer's control socket to query. Must be the peer's routable node IP (see [Environment Variables](#environment-variables)).
 - `remote_port` (int): the peer's bound control-socket port, i.e. `base + data_parallel_index` for the selected DP rank.
 
+For `remote_prefiller` and `remote_kv_source`, each engine allows only one
+live consumer per `(peer, kv_request_id)`. A request that cannot open a session
+falls back to local prefill without reserving the ID. Otherwise, reuse the ID
+only after the owner finishes or is aborted.
+
+The OpenAI server shares the nested `kv_request_id` across prompts in
+`/v1/completions`, conversations in `/v1/chat/completions/batch`, and samples
+when `n > 1` in completions or chat completions. If these children overlap on
+the same engine, the conflict now fails the whole API request instead of
+falling back to local prefill for a child. Submit each prompt or conversation
+separately with `n=1` and a distinct ID. For P/D, use that same ID on the
+matching producer and consumer.
+
 Allowed and forbidden combinations:
 
 - **`remote_decoder` + `remote_kv_source`** is the only legal multi-key combination: a prefill producer may *also* act as a P2P consumer for the same request — skipping prefix prefill by pulling cached blocks from a source while still keeping its own computed blocks available for a downstream decoder.

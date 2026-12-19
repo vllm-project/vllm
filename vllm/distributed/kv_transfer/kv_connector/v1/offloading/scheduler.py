@@ -51,6 +51,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
     collect_finished_decode_states,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -134,6 +135,7 @@ def _create_req_context(req: Request) -> ReqContext:
         kv_hints=req.kv_hints,
         session_id=req.session_id,
         load_tier_filter=parse_load_tier_filter(params),
+        abort_immediately=req.abort_immediately,
         num_computed_tokens=req.num_computed_tokens,
         num_in_flight_tokens=req.num_in_flight_tokens,
         num_prompt_tokens=req.num_prompt_tokens,
@@ -1043,6 +1045,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
             del self._req_status[request.request_id]
             raise
         self._events_tracker.on_new_request(request, self.config.kv_group_configs)
+
+    def on_new_request_rejected(self, request: Request) -> None:
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None:
+            return
+        try:
+            with self._manager_locked():
+                self.manager.on_request_finished(req_status.make_req_context())
+        finally:
+            self._remove_request(request.request_id)
 
     def refresh_request(self, req_id: str) -> None:
         """Refresh one deferred lookup at the manager's safe point.
@@ -2231,7 +2243,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 # Untracked request (offloading never started): no in-flight
                 # jobs, nothing was deferred, so finalize immediately.
                 req_context = _create_req_context(request)
-                self.manager.on_new_request(req_context)
+                try:
+                    self.manager.on_new_request(req_context)
+                except VLLMValidationError:
+                    # Rejected admission leaves no manager state to finalize.
+                    return False, None
                 self.manager.on_request_finished(req_context)
                 return False, None
 

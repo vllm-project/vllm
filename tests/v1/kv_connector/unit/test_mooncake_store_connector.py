@@ -66,6 +66,7 @@ from vllm.v1.request import Request, RequestStatus
 
 from .utils import (
     as_single_stage,
+    create_request,
     create_scheduler,
     create_vllm_config,
     set_mtp_config,
@@ -896,14 +897,14 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         connector.shutdown()
 
 
-@pytest.mark.parametrize("all_groups", [False, True])
-def test_finished_request_cancels_queued_lookup_before_next_step(all_groups):
-    """An aborted request's lookup queued behind a slow RPC must never run,
+@pytest.mark.parametrize("cleanup", ["finish", "finish_all_groups", "reject"])
+def test_request_cleanup_cancels_queued_lookup_before_next_step(cleanup):
+    """An aborted or rejected request's lookup queued behind a slow RPC must never run,
     even if the executor frees up before the next build_connector_meta."""
     vllm_config = create_vllm_config(
         kv_connector="MooncakeStoreConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"lookup_async": True},
+        kv_connector_extra_config={"lookup_async": True, "lookup_prefetch_limit": 1},
     )
     with (
         set_current_vllm_config(vllm_config),
@@ -919,17 +920,20 @@ def test_finished_request_cancels_queued_lookup_before_next_step(all_groups):
     gate, started = threading.Event(), threading.Event()
     sock.send_multipart.side_effect = lambda *args, **kwargs: started.set()
     sock.recv.side_effect = _gated_recv(gate, 32)
-    request = SimpleNamespace(request_id="dead")
+    request = create_request(num_tokens=48)
     try:
         assert client.lookup("busy", 48, [], non_block=True) is None
         assert started.wait(5)
-        assert client.lookup(request.request_id, 48, [], non_block=True) is None
+        connector.on_new_request(request)
+        assert request.request_id in client._lookups
 
-        if all_groups:
+        if cleanup == "reject":
+            connector.on_new_request_rejected(request)
+        elif cleanup == "finish_all_groups":
             finished = connector.request_finished_all_groups(request, ([],))
+            assert finished == (False, None)
         else:
-            finished = connector.request_finished(request, [])
-        assert finished == (False, None)
+            assert connector.request_finished(request, []) == (False, None)
 
         gate.set()
         result = client.lookup("busy", 48, [])

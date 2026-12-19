@@ -26,10 +26,14 @@ class RequestError:
     code: str
     message: str
     retryable: bool = False
+    parameter: str | None = None
 
     def to_exception(self) -> GenerationError | VLLMValidationError:
         if self.code == "validation_error":
-            return VLLMValidationError(self.message)
+            return VLLMValidationError(
+                self.message,
+                parameter=self.parameter,
+            )
         if self.retryable:
             return RetryableRequestError(self.message)
         return GenerationError(self.message)

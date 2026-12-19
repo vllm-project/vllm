@@ -806,6 +806,15 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def on_new_request_rejected(self, request: "Request") -> None:
+        """Undo bookkeeping performed by `on_new_request`.
+
+        MultiConnector calls this when a later connector rejects admission.
+        The default is a no-op. Connectors that retain state in `on_new_request`
+        must override this hook to participate in rollback.
+        """
+        return
+
     def may_load_async(self, request: "Request") -> bool:
         """Whether `get_num_new_matched_tokens` may return
         `load_kv_async=True` for this request. With --max-num-inflight-kv-loads,
