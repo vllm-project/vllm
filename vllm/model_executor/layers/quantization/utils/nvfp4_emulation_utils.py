@@ -387,12 +387,16 @@ def _nvfp4_quant_dequant_kernel(
     input_ptr,
     output_ptr,
     global_scale_ptr,
+    input_stride_m,
+    input_stride_k,
     k: tl.constexpr,
     num_blocks: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     FP4_MAX_RECIPROCAL: tl.constexpr,
     TILE_BLOCKS: tl.constexpr,
     PER_TOKEN: tl.constexpr,
+    CONTIGUOUS: tl.constexpr,
+    CONTIGUOUS_K: tl.constexpr,
 ):
     """Fused NVFP4 quantize-dequantize kernel.
 
@@ -404,20 +408,25 @@ def _nvfp4_quant_dequant_kernel(
     tile_idx = tl.program_id(1)
     global_scale = tl.load(global_scale_ptr + (row_idx if PER_TOKEN else 0))
     global_scale = global_scale.to(tl.float32)
-    row_offset = row_idx * k
 
     start_block = tile_idx * TILE_BLOCKS
     block_offsets = tl.arange(0, TILE_BLOCKS)
     block_mask = (start_block + block_offsets) < num_blocks
 
-    # Load [TILE_BLOCKS, BLOCK_SIZE] elements
-    indices = (
-        row_offset
-        + (start_block + block_offsets[:, None]) * BLOCK_SIZE
+    # Load [TILE_BLOCKS, BLOCK_SIZE] elements using input strides; store contiguously
+    col_offsets = (
+        (start_block + block_offsets[:, None]) * BLOCK_SIZE
         + tl.arange(0, BLOCK_SIZE)[None, :]
     )
+    out_indices = row_idx * k + col_offsets
+    if CONTIGUOUS:
+        in_indices = out_indices
+    else:
+        in_indices = row_idx.to(tl.int64) * input_stride_m + (
+            col_offsets if CONTIGUOUS_K else col_offsets * input_stride_k
+        )
     mask_2d = block_mask[:, None]
-    x = tl.load(input_ptr + indices, mask=mask_2d, other=0.0).to(tl.float32)
+    x = tl.load(input_ptr + in_indices, mask=mask_2d, other=0.0).to(tl.float32)
 
     # Per-group scale: [TILE_BLOCKS]
     vec_max = tl.max(tl.abs(x), axis=1)
@@ -436,7 +445,7 @@ def _nvfp4_quant_dequant_kernel(
     dequant_scale = (scale / global_scale)[:, None]
     result = fp4_val * dequant_scale
 
-    tl.store(output_ptr + indices, result, mask=mask_2d)
+    tl.store(output_ptr + out_indices, result, mask=mask_2d)
 
 
 def _triton_nvfp4_quant_dequant(
@@ -452,6 +461,9 @@ def _triton_nvfp4_quant_dequant(
             f"Weight shape K={x_k} is not divisible by block_size={block_size}"
         )
 
+    if global_scale.ndim == 1 and not global_scale.is_contiguous():
+        global_scale = global_scale.contiguous()
+
     output_dtype = x.dtype
     num_blocks = x_k // block_size
 
@@ -464,12 +476,16 @@ def _triton_nvfp4_quant_dequant(
         x,
         output,
         global_scale,
+        x.stride(0),
+        x.stride(1),
         x_k,
         num_blocks,
         block_size,
         FLOAT4_E2M1_MAX_RECIPROCAL,
         tile_blocks,
         PER_TOKEN=global_scale.ndim == 1,
+        CONTIGUOUS=x.is_contiguous(),
+        CONTIGUOUS_K=x.stride(1) == 1,
     )
 
     return output
