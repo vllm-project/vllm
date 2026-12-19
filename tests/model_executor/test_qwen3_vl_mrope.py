@@ -4,6 +4,7 @@ import dataclasses
 import random
 from dataclasses import dataclass
 
+import numpy as np
 import pytest
 import torch
 
@@ -15,16 +16,16 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.multimodal.video_prune import evs, vidcom2
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
 
 @pytest.fixture(autouse=True, scope="module")
 def _force_cpu_default_device():
     # _get_mrope_input_positions returns CPU tensors (via torch.from_numpy).
     # Ensure the default device is CPU so the rest of the test tensors match.
-    original = torch.get_default_device()
-    torch.set_default_device("cpu")
-    yield
-    torch.set_default_device(original)
+    with torch.device("cpu"):
+        yield
 
 
 IMAGE_TOKEN_ID = 999
@@ -446,3 +447,67 @@ def test_pruned_video_prefix_cache_hit_matches_recompute(
         positions[:, video_end:], recomputed[:, video_end:], rtol=0, atol=0
     )
     assert delta == recomputed_delta
+
+
+@pytest.mark.parametrize("split", [1, 4, -3], ids=["timestamp", "video", "last-frame"])
+def test_pruned_video_chunked_prefill(split: int):
+    """The positions consumed by each chunk must match the retained rows."""
+    grid = (4, 2, 2)
+    tokens, features, _, next_pos = _build_prompt(["video"], grid, 1, 8)
+    raw, _, original, _ = _build_prompt(["video"], grid, 1, None)
+    ids = torch.tensor(raw)
+    # The prompt puts all eight tokens in frame zero. The encoder keeps
+    # [4, 2, 0, 2], interleaved with timestamps and vision markers.
+    keep = ids != VIDEO_TOKEN_ID
+    rows = (~keep).nonzero().flatten()
+    keep[rows[:6]] = True
+    keep[rows[-2:]] = True
+    expected = original[:, keep]
+    placeholder = features[0].mm_position
+    start, end = placeholder.offset, placeholder.offset + placeholder.length
+    media = ids[keep][start:end]
+    channels = torch.vstack(
+        (
+            expected[:, start:end] - expected[0, start],
+            media == VISION_START_TOKEN_ID,
+            media == VIDEO_TOKEN_ID,
+        )
+    )
+    cache = EncoderCache()
+    cache.mm_features["req"] = features
+    cache.encoder_outputs[features[0].identifier] = torch.cat(
+        [torch.zeros(placeholder.length, 1), channels.T], dim=1
+    )
+    runner = EncoderRunner(
+        model=None,  # Only gathering from the cache.
+        max_num_tokens=len(tokens),
+        hidden_size=1,
+        encoder_cache=cache,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    model = Qwen3VLForConditionalGeneration
+    positions, _ = model._get_mrope_input_positions(tokens, features, DummyConfig())
+    boundary = start + split if split > 0 else end + split
+    for lo, hi in [(0, boundary), (boundary, len(tokens))]:
+        embeds, _ = runner.gather_mm_embeddings(
+            req_ids=["req"],
+            total_num_scheduled_tokens=hi - lo,
+            num_scheduled_tokens=np.array([hi - lo]),
+            query_start_loc=np.array([0]),
+            prefill_lens=np.array([len(tokens)]),
+            num_computed_tokens=np.array([lo]),
+        )
+        _, positions, delta = model._recompute_mrope_positions(
+            tokens,
+            embeds,
+            positions,
+            lo,
+            VISION_START_TOKEN_ID,
+            IMAGE_TOKEN_ID,
+            VIDEO_TOKEN_ID,
+        )
+        torch.testing.assert_close(
+            positions[:, lo:hi], expected[:, lo:hi], rtol=0, atol=0
+        )
+    assert len(tokens) + delta == next_pos

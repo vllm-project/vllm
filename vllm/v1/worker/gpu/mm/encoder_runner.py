@@ -326,6 +326,7 @@ class EncoderRunner:
                     mm_embeds_item,
                     mm_feature.modality,
                     (req_start_pos + start_idx, req_start_pos + end_idx, is_embed),
+                    placeholder_offset=start_pos,
                 )
                 is_mm_embed[req_start_pos + start_idx : req_start_pos + end_idx] |= (
                     True if is_embed is None else is_embed

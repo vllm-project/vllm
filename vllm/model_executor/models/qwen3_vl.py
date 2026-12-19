@@ -2628,6 +2628,7 @@ class Qwen3VLForConditionalGeneration(
 
         mm_embeddings_out = []
         mm_embeddings_pos = []
+        offsets: list[int] = []
         # Strip position information from embeddings (last 5 channels)
         # For Qwen3 VL, handle potentially empty frames (from unpacking)
         for mm in multimodal_embeddings:
@@ -2635,6 +2636,8 @@ class Qwen3VLForConditionalGeneration(
                 # Passthrough text has no appended visual position channels.
                 mm_embeddings_out.append(mm)
                 continue
+            if (offset := getattr(mm, "mm_placeholder_offset", None)) is not None:
+                offsets.append(offset)
             if mm.shape[0] > 0:  # Only process non-empty frames
                 mm_embeddings_out.append(mm[:, :-5])
                 mm_embeddings_pos.append(mm[:, -5:].permute(1, 0).long())
@@ -2655,6 +2658,10 @@ class Qwen3VLForConditionalGeneration(
                 vision_start_token_id,
                 image_token_id,
                 video_token_id,
+                # Direct callers may supply embeddings without runner metadata.
+                multimodal_offsets=(
+                    offsets if len(offsets) == len(mm_embeddings_pos) else None
+                ),
             )
 
         return mm_embeddings_out, positions, mrope_positions_delta

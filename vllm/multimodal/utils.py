@@ -410,6 +410,8 @@ def set_mm_embedding_modality(
     embed: "torch.Tensor",
     modality: str,
     placement: tuple[int, int, "torch.Tensor | None"] | None = None,
+    *,
+    placeholder_offset: int | None = None,
 ) -> "torch.Tensor":
     """Attach modality metadata to a gathered multimodal embedding tensor.
 
@@ -421,10 +423,15 @@ def set_mm_embedding_modality(
     positions `[start, end)` selected by the CPU mask `is_embed` (all of them
     if `None`). It lets models build per-modality position masks without
     reading `input_ids` on the host.
+
+    `placeholder_offset` is the start of the full placeholder in the request.
+    It stays the same when prefill splits an item across batches.
     """
     embed.modality = modality  # type: ignore[attr-defined]
     if placement is not None:
         embed.mm_placement = placement  # type: ignore[attr-defined]
+    if placeholder_offset is not None:
+        embed.mm_placeholder_offset = placeholder_offset  # type: ignore[attr-defined]
     return embed
 
 
