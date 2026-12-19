@@ -1779,6 +1779,17 @@ def get_pcp_group() -> GroupCoordinator:
     return _PCP
 
 
+@contextmanager
+def pcp_as_tp() -> Generator[None]:
+    """Use the PCP group for layer construction during worker startup."""
+    global _TP
+    tp_group, _TP = _TP, get_pcp_group()
+    try:
+        yield
+    finally:
+        _TP = tp_group
+
+
 def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
     comm = getattr(group.device_communicator, "aiter_ar_comm", None)
     return comm is not None and comm.registers_graph_buffers

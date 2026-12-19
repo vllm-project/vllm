@@ -26,7 +26,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
-from typing import ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 from torch import nn
@@ -133,6 +133,9 @@ from .ops.fused_norm_quant import (
     gemma_add_rms_norm,
     gemma_add_rms_norm_quant,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
 
 
 def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
@@ -333,8 +336,19 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             self.use_attn_reduce_scatter_for_moe or self.use_fused_allreduce_norm
         )
 
+        gdn_cls = QwenGatedDeltaNetAttention
+        attn_backend = None
+        if parallel_config.prefill_context_parallel_size > 1:
+            from .pcp import (
+                Qwen35PCPFlashAttentionBackend,
+                Qwen35PCPGatedDeltaNetAttention,
+            )
+
+            gdn_cls = Qwen35PCPGatedDeltaNetAttention
+            attn_backend = Qwen35PCPFlashAttentionBackend
+
         if self.layer_type == "linear_attention":
-            self.linear_attn = QwenGatedDeltaNetAttention(
+            self.linear_attn = gdn_cls(
                 config=config,
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
@@ -355,6 +369,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 prefix=f"{prefix}.self_attn",
                 reduce_results=reduce_results,
                 mrope_positions_factor=mrope_positions_factor(vllm_config),
+                attn_backend=attn_backend,
             )
             self.self_attn.use_fused_output_gate = True
         else:
@@ -676,6 +691,15 @@ class Qwen3_5ForCausalLMBase(
     SupportsPP,
     SupportsReplaySSM,
 ):
+    def get_model_state_cls(self) -> type["ModelState"]:
+        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            from .pcp import Qwen35PCPModelState
+
+            return Qwen35PCPModelState
+        from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+        return MambaHybridModelState
+
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
@@ -771,7 +795,16 @@ class Qwen3_5ForCausalLMBase(
     ) -> MambaStateShapes:
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
+        num_key_heads = hf_config.linear_num_key_heads
+        num_value_heads = hf_config.linear_num_value_heads
         tp_size = parallel_config.tensor_parallel_size
+        if parallel_config.prefill_context_parallel_size > 1:
+            tp_size = parallel_config.prefill_context_parallel_size
+            if num_key_heads % tp_size or num_value_heads % tp_size:
+                raise ValueError(
+                    "Qwen3.5 GDN key and value head counts must both be divisible "
+                    f"by the PCP size ({tp_size})."
+                )
         num_spec = (
             vllm_config.speculative_config.num_speculative_tokens
             if vllm_config.speculative_config
@@ -780,8 +813,8 @@ class Qwen3_5ForCausalLMBase(
         cache_config = vllm_config.cache_config
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             tp_size,
-            hf_config.linear_num_key_heads,
-            hf_config.linear_num_value_heads,
+            num_key_heads,
+            num_value_heads,
             hf_config.linear_key_head_dim,
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
@@ -845,6 +878,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
 class Qwen3_5ForConditionalGeneration(
     Qwen3VLForConditionalGeneration, IsHybrid, SupportsReplaySSM
 ):
+    def get_model_state_cls(self) -> type["ModelState"]:
+        return self.language_model.get_model_state_cls()
+
     supports_multimodal_pruning = True
 
     hf_to_vllm_mapper = (
@@ -976,25 +1012,7 @@ class Qwen3_5ForConditionalGeneration(
     def get_mamba_state_shape_from_config(
         cls, vllm_config: "VllmConfig"
     ) -> MambaStateShapes:
-        parallel_config = vllm_config.parallel_config
-        hf_config = vllm_config.model_config.hf_text_config
-        tp_size = parallel_config.tensor_parallel_size
-        num_spec = (
-            vllm_config.speculative_config.num_speculative_tokens
-            if vllm_config.speculative_config
-            else 0
-        )
-        cache_config = vllm_config.cache_config
-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
-            tp_size,
-            hf_config.linear_num_key_heads,
-            hf_config.linear_num_value_heads,
-            hf_config.linear_key_head_dim,
-            hf_config.linear_value_head_dim,
-            hf_config.linear_conv_kernel_dim,
-            num_spec,
-            cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
-        )
+        return Qwen3_5ForCausalLM.get_mamba_state_shape_from_config(vllm_config)
 
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
