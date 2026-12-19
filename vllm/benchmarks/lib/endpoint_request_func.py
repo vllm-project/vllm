@@ -760,7 +760,9 @@ async def async_request_openai_audio(
             add_field_kwargs["content_type"] = content_type
         form.add_field("file", audio_file, **add_field_kwargs)
         for key, value in payload.items():
-            form.add_field(key, str(value))
+            form.add_field(
+                key, json.dumps(value) if isinstance(value, dict) else str(value)
+            )
 
         output = RequestFuncOutput()
         output.prompt_len = request_func_input.prompt_len
