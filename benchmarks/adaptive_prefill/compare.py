@@ -47,12 +47,13 @@ def compare(baseline, adaptive):
     metrics = (
         "decode_token_gap_p99_ms",
         "decode_stream_event_gap_p99_ms",
+        "long_stream_event_gap_p99_ms",
         "short_ttft_p95_ms",
         "long_ttft_p95_ms",
         "output_tokens_per_s",
     )
-    baseline_metrics = {key: baseline[key] for key in metrics} | baseline_completion
-    adaptive_metrics = {key: adaptive[key] for key in metrics} | adaptive_completion
+    baseline_metrics = {key: baseline.get(key) for key in metrics} | baseline_completion
+    adaptive_metrics = {key: adaptive.get(key) for key in metrics} | adaptive_completion
     result = {}
     for metric, x in baseline_metrics.items():
         y = adaptive_metrics[metric]
@@ -61,11 +62,38 @@ def compare(baseline, adaptive):
             "adaptive": y,
             "change_percent": (y / x - 1) * 100 if x and y is not None else None,
         }
+    result["token_id_mismatch"] = token_id_mismatch(baseline, adaptive)
     result["note"] = (
         "Request matching checks output token counts and finish reasons. "
+        "Token ID differences are diagnostic only. "
         "Hardware, server commit/config and idle load must also match; verify manually."
     )
     return result
+
+
+def token_id_mismatch(baseline, adaptive):
+    baseline_rows = {row["request"]: row for row in baseline["requests"]}
+    counts = {
+        kind: {"compared_tokens": 0, "mismatched_tokens": 0, "compared_requests": 0,
+               "mismatched_requests": 0, "unavailable_requests": 0}
+        for kind in ("short", "long")
+    }
+    for row in adaptive["requests"]:
+        stats = counts[row["kind"]]
+        left = baseline_rows[row["request"]].get("output_token_ids")
+        right = row.get("output_token_ids")
+        if left is None or right is None or len(left) != row["output_tokens"] or len(right) != len(left):
+            stats["unavailable_requests"] += 1
+            continue
+        mismatches = sum(a != b for a, b in zip(left, right))
+        stats["compared_tokens"] += len(left)
+        stats["mismatched_tokens"] += mismatches
+        stats["compared_requests"] += 1
+        stats["mismatched_requests"] += int(mismatches > 0)
+    for stats in counts.values():
+        total = stats["compared_tokens"]
+        stats["mismatch_rate"] = stats["mismatched_tokens"] / total if total else None
+    return counts
 
 
 if __name__ == "__main__":

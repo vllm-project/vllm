@@ -37,6 +37,7 @@ async def request(client, args, index, kind, delay, *, deadline=None):
         "max_tokens": args.long_output if kind == "long" else args.short_output,
         "ignore_eos": True,
         "stream": True,
+        "return_token_ids": True,
         "logprobs": 0,
         "stream_options": {"include_usage": True},
     }
@@ -44,6 +45,7 @@ async def request(client, args, index, kind, delay, *, deadline=None):
     arrivals = []
     all_single_token = True
     output_tokens = None
+    output_token_ids = []
     error = None
     finish_reason = None
     done = False
@@ -70,10 +72,12 @@ async def request(client, args, index, kind, delay, *, deadline=None):
                         output_tokens = usage.get("completion_tokens")
                     for choice in event.get("choices", []):
                         finish_reason = choice.get("finish_reason") or finish_reason
+                        token_ids = choice.get("token_ids") or []
+                        output_token_ids.extend(token_ids)
                         tokens = (choice.get("logprobs") or {}).get("tokens", [])
-                        if tokens or choice.get("text"):
+                        if token_ids or tokens or choice.get("text"):
                             arrivals.append(time.perf_counter())
-                            all_single_token &= len(tokens) == 1
+                            all_single_token &= len(token_ids or tokens) == 1
             if not done or finish_reason is None:
                 raise RuntimeError("Stream ended without completion")
             if not arrivals or output_tokens != payload["max_tokens"]:
@@ -94,6 +98,9 @@ async def request(client, args, index, kind, delay, *, deadline=None):
         "stream_gap_ms": gaps,
         "token_gap_ms": gaps if all_single_token and arrivals else None,
         "output_tokens": output_tokens,
+        "output_token_ids": (
+            output_token_ids if len(output_token_ids) == output_tokens else None
+        ),
         "finish_reason": finish_reason,
     }
 
@@ -136,6 +143,10 @@ async def run(args):
     )
     token_gaps = [g for r in short for g in (r["token_gap_ms"] or [])]
     stream_gaps = [g for r in short for g in r["stream_gap_ms"]]
+    long_stream_gaps = [
+        gap for row in rows if row["kind"] == "long" and not row["error"]
+        for gap in row["stream_gap_ms"]
+    ]
     completed = sum(r["error"] is None for r in rows)
     counts_available = completed == len(rows) and all(
         r["output_tokens"] is not None for r in rows
@@ -150,6 +161,7 @@ async def run(args):
         if token_gaps_available
         else None,
         "decode_stream_event_gap_p99_ms": percentile(stream_gaps, 0.99),
+        "long_stream_event_gap_p99_ms": percentile(long_stream_gaps, 0.99),
         "short_ttft_p95_ms": percentile(
             [r["ttft_ms"] for r in short if r["ttft_ms"] is not None], 0.95
         ),
