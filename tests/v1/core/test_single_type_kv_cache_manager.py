@@ -1468,7 +1468,7 @@ def test_admission_cap_bounds_first_prefix_hit(shared):
     manager.allocate_external_computed_blocks("producer", 0, prefix)
     hits = list(manager.req_to_blocks["producer"])
     if not shared:
-        manager.free("producer")
+        block_pool.free_blocks(reversed(manager.pop_blocks_for_free("producer")))
 
     predicted = manager.get_num_blocks_to_allocate(
         "consumer",
