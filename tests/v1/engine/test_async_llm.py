@@ -30,7 +30,7 @@ from vllm.exceptions import (
     VLLMValidationError,
 )
 from vllm.inputs import PromptType
-from vllm.outputs import RequestOutput
+from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.platforms import current_platform
 from vllm.profiler.wrapper import (
     _DEFAULT_TORCH_PROFILER_ACTIVITIES,
@@ -38,7 +38,12 @@ from vllm.profiler.wrapper import (
 )
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.torch_utils import set_default_torch_num_threads
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.output_processor import (
+    OutputProcessorOutput,
+    RequestOutputCollector,
+)
 from vllm.v1.metrics.loggers import (
     AggregatedLoggingStatLogger,
     LoggingStatLogger,
@@ -168,6 +173,123 @@ def test_retryable_request_error_reaches_caller(
 
     with pytest.raises(RetryableRequestError):
         asyncio.run(run())
+
+
+def test_output_handler_yields_between_queued_engine_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A backlog of engine outputs must yield once the yield interval has
+    elapsed so other tasks on the event loop are not starved, without yielding
+    on earlier steps within the interval."""
+    monkeypatch.setenv("VLLM_V1_OUTPUT_PROC_YIELD_INTERVAL_S", "10")
+    if hasattr(async_llm_module.envs.__getattr__, "cache_clear"):
+        async_llm_module.envs.__getattr__.cache_clear()
+    real_monotonic = time.monotonic
+    elapsed = 0.0
+    monkeypatch.setattr(
+        async_llm_module.time, "monotonic", lambda: real_monotonic() + elapsed
+    )
+    vllm_config = _mock_vllm_config()
+    vllm_config.profiler_config.should_profile_frontend = False
+    engine_core = _mock_async_llm_dependencies(monkeypatch)
+
+    def process_outputs(*args, **kwargs):
+        nonlocal elapsed
+        elapsed += 6.0
+        return OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])
+
+    async def run() -> int:
+        backlog: asyncio.Queue[EngineCoreOutputs] = asyncio.Queue()
+        for _ in range(3):
+            backlog.put_nowait(
+                EngineCoreOutputs(
+                    outputs=[EngineCoreOutput(request_id="r", new_token_ids=[0])]
+                )
+            )
+        engine_core.get_output_async = backlog.get
+        engine_core.outputs_queue = backlog
+
+        async def queued_when_another_task_runs() -> int:
+            return backlog.qsize()
+
+        # Created inside the event loop, so the output handler starts here.
+        engine = AsyncLLM(vllm_config, MagicMock(), log_stats=False)
+        output_processor = cast(MagicMock, engine.output_processor)
+        output_processor.process_outputs.side_effect = process_outputs
+        other_task = asyncio.create_task(queued_when_another_task_runs())
+        try:
+            return await asyncio.wait_for(other_task, timeout=60)
+        finally:
+            engine.shutdown()
+
+    # Stays on the loop after step 1 (6 s < 10 s), yields after step 2 (12 s >= 10 s).
+    assert asyncio.run(run()) == 1
+
+
+def test_output_handler_backlog_merges_stream_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """While engine outputs are queued, steps processed within one yield
+    interval merge their streaming deltas before the handler yields."""
+    monkeypatch.setenv("VLLM_V1_OUTPUT_PROC_YIELD_INTERVAL_S", "10")
+    if hasattr(async_llm_module.envs.__getattr__, "cache_clear"):
+        async_llm_module.envs.__getattr__.cache_clear()
+    real_monotonic = time.monotonic
+    elapsed = 0.0
+    monkeypatch.setattr(
+        async_llm_module.time, "monotonic", lambda: real_monotonic() + elapsed
+    )
+    vllm_config = _mock_vllm_config()
+    vllm_config.profiler_config.should_profile_frontend = False
+    engine_core = _mock_async_llm_dependencies(monkeypatch)
+    collector = RequestOutputCollector(RequestOutputKind.DELTA, "r")
+
+    def process_outputs(outputs: list[EngineCoreOutput], *args, **kwargs):
+        nonlocal elapsed
+        elapsed += 6.0
+        for output in outputs:
+            completion = CompletionOutput(
+                index=0,
+                text="",
+                token_ids=output.new_token_ids,
+                cumulative_logprob=None,
+                logprobs=None,
+            )
+            collector.put(
+                RequestOutput(
+                    request_id="r",
+                    prompt=None,
+                    prompt_token_ids=None,
+                    prompt_logprobs=None,
+                    outputs=[completion],
+                    finished=output.finish_reason is not None,
+                )
+            )
+        return OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])
+
+    async def run() -> list[list[int]]:
+        backlog: asyncio.Queue[EngineCoreOutputs] = asyncio.Queue()
+        for token_id, finish_reason in enumerate([None, None, FinishReason.LENGTH]):
+            output = EngineCoreOutput(
+                request_id="r", new_token_ids=[token_id], finish_reason=finish_reason
+            )
+            backlog.put_nowait(EngineCoreOutputs(outputs=[output]))
+        engine_core.get_output_async = backlog.get
+        engine_core.outputs_queue = backlog
+
+        engine = AsyncLLM(vllm_config, MagicMock(), log_stats=False)
+        output_processor = cast(MagicMock, engine.output_processor)
+        output_processor.process_outputs.side_effect = process_outputs
+        monkeypatch.setattr(engine, "add_request", AsyncMock(return_value=collector))
+        try:
+            return [
+                list(out.outputs[0].token_ids)
+                async for out in engine.generate(TEXT_PROMPT, SamplingParams(), "r")
+            ]
+        finally:
+            engine.shutdown()
+
+    assert asyncio.run(run()) == [[0, 1], [2]]
 
 
 def test_cuda_profiler_requests_reach_engine_core(monkeypatch: pytest.MonkeyPatch):

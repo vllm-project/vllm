@@ -191,6 +191,7 @@ if TYPE_CHECKING:
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
+    VLLM_V1_OUTPUT_PROC_YIELD_INTERVAL_S: float = 0.25
     VLLM_MLA_DISABLE: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
     VLLM_RAY_BUNDLE_INDICES: str = ""
@@ -1672,6 +1673,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_V1_OUTPUT_PROC_CHUNK_SIZE": lambda: int(
         os.getenv("VLLM_V1_OUTPUT_PROC_CHUNK_SIZE", "128")
     ),
+    # Maximum time in seconds that the V1 AsyncLLM output handler processes
+    # queued engine outputs before yielding to the asyncio event loop.
+    # Defaults to 0.25 (250 ms); set to 0 to yield after every engine step.
+    "VLLM_V1_OUTPUT_PROC_YIELD_INTERVAL_S": lambda: float(
+        os.getenv("VLLM_V1_OUTPUT_PROC_YIELD_INTERVAL_S", "0.25")
+    ),
     # If set, vLLM will disable the MLA attention optimizations.
     "VLLM_MLA_DISABLE": lambda: bool(int(os.getenv("VLLM_MLA_DISABLE", "0"))),
     # Number of GPUs per worker in Ray, if it is set to be a fraction,
@@ -2739,6 +2746,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_WORKER_MULTIPROC_METHOD",
         "VLLM_ENABLE_V1_MULTIPROCESSING",
         "VLLM_V1_OUTPUT_PROC_CHUNK_SIZE",
+        "VLLM_V1_OUTPUT_PROC_YIELD_INTERVAL_S",
         "VLLM_CPU_KVCACHE_SPACE",
         "VLLM_ZENTORCH_WEIGHT_PREPACK",
         "VLLM_TEST_FORCE_LOAD_FORMAT",
