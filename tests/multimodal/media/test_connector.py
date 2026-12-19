@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import mimetypes
 import os
 import shutil
@@ -24,6 +25,7 @@ from urllib3.response import HTTPResponse
 
 import vllm.envs as envs
 from vllm.assets.base import VLLM_S3_BUCKET_URL
+from vllm.config.multimodal import MediaFetchTimeoutConfig
 from vllm.connections import (
     HTTPConnection,
     HTTPResponseSizeExceededError,
@@ -47,6 +49,52 @@ TEST_VIDEO_URLS = [
     f"{VLLM_S3_BUCKET_URL}/multimodal_asset/slow_traffic_small.mp4",
     f"{VLLM_S3_BUCKET_URL}/multimodal_asset/vtest.avi",
 ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modality", ["image", "audio", "video"])
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_configured_media_fetch_timeout(monkeypatch, modality, is_async):
+    """Each sync/async fetch must use its configured timeout, not the env."""
+    for kind in ("IMAGE", "AUDIO", "VIDEO"):
+        monkeypatch.setenv(f"VLLM_{kind}_FETCH_TIMEOUT", "60")
+    monkeypatch.setenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "1")
+    monkeypatch.setenv("VLLM_MEDIA_CACHE", "")
+    connector = MediaConnector(
+        connection=HTTPConnection(),
+        media_fetch_timeout=MediaFetchTimeoutConfig(**{modality: 1}),
+    )
+    release = threading.Event()
+    received = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            received.set()
+            release.wait(timeout=5)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    method = getattr(connector, f"fetch_{modality}" + ("_async" if is_async else ""))
+    url = f"http://127.0.0.1:{server.server_port}/media"
+    try:
+        with pytest.raises(VLLMUnprocessableEntityError):
+            if is_async:
+                await method(url)
+            else:
+                await asyncio.to_thread(method, url)
+        assert received.is_set()
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+        if is_async:
+            await (await connector.connection.get_async_client()).close()
+        else:
+            connector.connection.get_sync_client().close()
 
 
 @pytest.fixture(scope="module")

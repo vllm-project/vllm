@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import threading
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 
 import httpx
@@ -26,6 +29,85 @@ MAXIMUM_IMAGES = 2
 IMAGE_BUDGET_TEST_SIDE = 128
 # Each image is charged four bytes per pixel. Either image fits on its own.
 IMAGE_BUDGET_TEST_LIMIT = 6 * IMAGE_BUDGET_TEST_SIDE**2
+
+
+@pytest.mark.skip_rust_frontend("media-fetch-timeout is not implemented")
+def test_media_fetch_timeout_cli():
+    """CLI policy overrides the env, and a timed-out image does not poison serving."""
+    model = "Qwen/Qwen2-VL-2B-Instruct"
+    image = BytesIO()
+    Image.new("RGB", (56, 56), "blue").save(image, "PNG")
+    data = image.getvalue()
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if self.path == "/slow.png" and not release.wait(timeout=15):
+                return
+            with suppress(BrokenPipeError):
+                self.wfile.write(data)
+
+    http_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=http_server.serve_forever)
+    args = [
+        "--media-fetch-timeout",
+        '{"image": 1}',
+        "--max-model-len",
+        "1024",
+        "--max-num-seqs",
+        "1",
+        "--limit-mm-per-prompt",
+        '{"image": 1, "video": 0}',
+        "--enforce-eager",
+    ]
+    thread.start()
+    try:
+        with (
+            RemoteOpenAIServer(
+                model,
+                args,
+                env_dict={
+                    "VLLM_IMAGE_FETCH_TIMEOUT": "60",
+                    "VLLM_MEDIA_FETCH_MAX_RETRIES": "1",
+                },
+            ) as server,
+            server.get_client() as client,
+        ):
+
+            def complete(path):
+                return client.chat.completions.create(
+                    model=model,
+                    temperature=0,
+                    max_tokens=1,
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "Describe this image."},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": f"http://127.0.0.1:{http_server.server_port}/{path}"
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                )
+
+            with pytest.raises(openai.UnprocessableEntityError):
+                complete("slow.png")
+            release.set()
+            assert complete("fast.png").choices[0].message.content
+    finally:
+        release.set()
+        http_server.shutdown()
+        http_server.server_close()
+        thread.join()
 
 
 def test_processor_only_cache_eviction_preserves_chat_logprobs():

@@ -22,6 +22,41 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
 @pytest.mark.parametrize(
+    ("overrides", "legacy", "expected"),
+    [
+        ({}, None, (5, 10, 30)),
+        ({}, "7", (7, 7, 7)),
+        ({"image": 11}, "7", (11, 7, 7)),
+        ({"image": 11, "audio": 12, "video": 13}, "invalid", (11, 12, 13)),
+    ],
+)
+def test_media_fetch_timeout_precedence(monkeypatch, overrides, legacy, expected):
+    for modality in ("IMAGE", "AUDIO", "VIDEO"):
+        name = f"VLLM_{modality}_FETCH_TIMEOUT"
+        if legacy is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, legacy)
+
+    config = MultiModalConfig(media_fetch_timeout=overrides)
+    timeout = config.media_fetch_timeout
+    assert (timeout.image, timeout.audio, timeout.video) == expected
+
+    monkeypatch.setenv("VLLM_IMAGE_FETCH_TIMEOUT", "99")
+    other = MultiModalConfig(
+        media_fetch_timeout={"image": 20, "audio": 21, "video": 22}
+    )
+    assert other.media_fetch_timeout.image == 20
+    assert timeout.image == expected[0]
+    assert hash_config(other) == hash_config(config)
+
+
+def test_media_fetch_timeout_rejects_unknown_modality():
+    with pytest.raises(ValueError, match="unexpected"):
+        MultiModalConfig(media_fetch_timeout={"imag": 10})
+
+
+@pytest.mark.parametrize(
     "model_id,limit_mm_per_prompt,expected",
     [
         ("Qwen/Qwen2-0.5B-Instruct", {}, False),

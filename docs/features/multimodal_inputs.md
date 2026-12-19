@@ -812,17 +812,28 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
 
 !!! note
     By default, the timeout for fetching images through HTTP URL is `5` seconds.
-    You can override this by setting the environment variable:
+    Configure per-engine HTTP timeouts with `--media-fetch-timeout`:
 
     ```bash
-    export VLLM_IMAGE_FETCH_TIMEOUT=<timeout>
+    vllm serve Qwen/Qwen2-VL-2B-Instruct \
+        --media-fetch-timeout '{"image": 10, "audio": 20, "video": 60}'
     ```
+
+    The defaults for images, audio and video are 5, 10 and 30 seconds.
+    In Python, pass `media_fetch_timeout={"image": 10}` to `LLM`.
+    Omitted modalities retain their defaults or legacy environment values.
+    Explicit configuration takes precedence over `VLLM_IMAGE_FETCH_TIMEOUT`,
+    `VLLM_AUDIO_FETCH_TIMEOUT` and `VLLM_VIDEO_FETCH_TIMEOUT`. These environment
+    variables remain supported as deprecated fallbacks until v0.39.0.
+    Timeouts are server-side settings and cannot be changed through a request's
+    `media_io_kwargs`. The Rust frontend does not yet support this flag and
+    rejects it at startup.
 
     For synchronous media fetching, the Python frontend limits response-body streaming and
     retries to twice the configured per-read timeout. This prevents a server
     that continuously sends a few response-body bytes from occupying a
     renderer worker indefinitely. The same limit applies to audio and video
-    URLs using `VLLM_AUDIO_FETCH_TIMEOUT` and `VLLM_VIDEO_FETCH_TIMEOUT`.
+    URLs using the corresponding `audio` and `video` settings.
     When a fetch exceeds this limit, the API returns HTTP 422 with `error.param`
     set to the request field that supplied the URL.
 
@@ -896,10 +907,10 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
 
 !!! note
     By default, the timeout for fetching videos through HTTP URL is `30` seconds.
-    You can override this by setting the environment variable:
+    You can override this per engine:
 
     ```bash
-    export VLLM_VIDEO_FETCH_TIMEOUT=<timeout>
+    vllm serve Qwen/Qwen2-VL-2B-Instruct --media-fetch-timeout '{"video": 60}'
     ```
 
 #### Video Decoding Backend
@@ -1321,10 +1332,10 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
 
 !!! note
     By default, the timeout for fetching audios through HTTP URL is `10` seconds.
-    You can override this by setting the environment variable:
+    You can override this using `--media-fetch-timeout`:
 
-    ```bash
-    export VLLM_AUDIO_FETCH_TIMEOUT=<timeout>
+    ```text
+    --media-fetch-timeout '{"audio": 20}'
     ```
 
 #### Audio Decoding Backend

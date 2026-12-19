@@ -193,6 +193,7 @@ class ReadStrategy(ABC):
             media_io_kwargs=self._media_io_kwargs(),
             allowed_local_media_path=model_config.allowed_local_media_path,
             allowed_media_domains=model_config.allowed_media_domains,
+            media_fetch_timeout=model_config.get_multimodal_config().media_fetch_timeout,
         )
 
     @abstractmethod
@@ -1013,7 +1014,9 @@ class JointSchemaStrategy(ReadStrategy):
                     *map(connector.fetch_audio_async, media.get("audio", ()))
                 ),
                 self._fetch(
-                    media.get("video", ()), video_io, envs.VLLM_VIDEO_FETCH_TIMEOUT
+                    media.get("video", ()),
+                    video_io,
+                    connector.media_fetch_timeout.video,
                 ),
                 asyncio.gather(*map(self._soundtrack, media.get("video", ()))),
             )
@@ -1239,7 +1242,9 @@ class ClefFlashStrategy(JointSchemaStrategy):
                     *map(connector.fetch_image_async, media.get("image", ()))
                 ),
                 self._fetch(
-                    media.get("video", ()), video_io, envs.VLLM_VIDEO_FETCH_TIMEOUT
+                    media.get("video", ()),
+                    video_io,
+                    connector.media_fetch_timeout.video,
                 ),
             )
         except ValueError as e:
@@ -1404,7 +1409,9 @@ class D3Strategy(ReadStrategy):
                 asyncio.gather(
                     *(
                         connector.load_from_url_async(
-                            url, video_io, fetch_timeout=envs.VLLM_VIDEO_FETCH_TIMEOUT
+                            url,
+                            video_io,
+                            fetch_timeout=connector.media_fetch_timeout.video,
                         )
                         for url in media.get("video", ())
                     )

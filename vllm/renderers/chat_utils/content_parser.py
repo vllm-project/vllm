@@ -169,6 +169,11 @@ class MultiModalContentParser(BaseMultiModalContentParser):
             allowed_media_domains=self._tracker.allowed_media_domains,
             decoded_budget=self._tracker.decoded_budget,
             download_budget=self._tracker.download_budget,
+            media_fetch_timeout=(
+                mm_config.media_fetch_timeout
+                if (mm_config := self.model_config.multimodal_config) is not None
+                else None
+            ),
         )
 
     @property
@@ -374,6 +379,11 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
             allowed_media_domains=self._tracker.allowed_media_domains,
             decoded_budget=self._tracker.decoded_budget,
             download_budget=self._tracker.download_budget,
+            media_fetch_timeout=(
+                mm_config.media_fetch_timeout
+                if (mm_config := self.model_config.multimodal_config) is not None
+                else None
+            ),
         )
 
     @property

@@ -23,6 +23,7 @@ from PIL import Image, UnidentifiedImageError
 from urllib3.util import Url, parse_url
 
 import vllm.envs as envs
+from vllm.config.multimodal import MediaFetchTimeoutConfig
 from vllm.connections import (
     HTTPConnection,
     MediaDownloadSizeExceededError,
@@ -211,6 +212,7 @@ class MediaConnector:
         allowed_media_domains: list[str] | None = None,
         decoded_budget: MediaDecodedBudget | None = None,
         download_budget: MediaRequestDownloadBudget | None = None,
+        media_fetch_timeout: MediaFetchTimeoutConfig | None = None,
     ) -> None:
         """Args:
         media_io_kwargs: Additional args passed to process media
@@ -229,6 +231,7 @@ class MediaConnector:
             media_io_kwargs if media_io_kwargs else {}
         )
         self.connection = connection
+        self.media_fetch_timeout = media_fetch_timeout or MediaFetchTimeoutConfig()
 
         if allowed_local_media_path:
             allowed_local_media_path_ = Path(allowed_local_media_path).resolve()
@@ -564,7 +567,7 @@ class MediaConnector:
         return self.load_from_url(
             audio_url,
             audio_io,
-            fetch_timeout=envs.VLLM_AUDIO_FETCH_TIMEOUT,
+            fetch_timeout=self.media_fetch_timeout.audio,
         )
 
     async def fetch_audio_async(
@@ -579,7 +582,7 @@ class MediaConnector:
         return await self.load_from_url_async(
             audio_url,
             audio_io,
-            fetch_timeout=envs.VLLM_AUDIO_FETCH_TIMEOUT,
+            fetch_timeout=self.media_fetch_timeout.audio,
         )
 
     def fetch_image(
@@ -600,7 +603,7 @@ class MediaConnector:
             return self.load_from_url(
                 image_url,
                 image_io,
-                fetch_timeout=envs.VLLM_IMAGE_FETCH_TIMEOUT,
+                fetch_timeout=self.media_fetch_timeout.image,
             )
         except UnidentifiedImageError as e:
             # convert to ValueError to be properly caught upstream
@@ -624,7 +627,7 @@ class MediaConnector:
             return await self.load_from_url_async(
                 image_url,
                 image_io,
-                fetch_timeout=envs.VLLM_IMAGE_FETCH_TIMEOUT,
+                fetch_timeout=self.media_fetch_timeout.image,
             )
         except UnidentifiedImageError as e:
             # convert to ValueError to be properly caught upstream
@@ -653,7 +656,7 @@ class MediaConnector:
         return self.load_from_url(
             video_url,
             video_io,
-            fetch_timeout=envs.VLLM_VIDEO_FETCH_TIMEOUT,
+            fetch_timeout=self.media_fetch_timeout.video,
         )
 
     async def fetch_video_async(
@@ -684,7 +687,7 @@ class MediaConnector:
         return await self.load_from_url_async(
             video_url,
             video_io,
-            fetch_timeout=envs.VLLM_VIDEO_FETCH_TIMEOUT,
+            fetch_timeout=self.media_fetch_timeout.video,
         )
 
     def fetch_image_embedding(

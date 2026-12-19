@@ -21,6 +21,7 @@ from vllm.config import (
 from vllm.config.utils import is_runtime_default
 from vllm.engine.arg_utils import (
     EngineArgs,
+    _compute_kwargs,
     _expand_json_human_readable_numbers,
     contains_type,
     get_kwargs,
@@ -53,6 +54,33 @@ def test_optional_type():
     optional_type_func = optional_type(int)
     assert optional_type_func("None") is None
     assert optional_type_func("42") == 42
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--media-fetch-timeout", '{"image": 11, "audio": 12, "video": 13}'],
+        [
+            "--media-fetch-timeout.image",
+            "11",
+            "--media-fetch-timeout.audio",
+            "12",
+            "--media-fetch-timeout.video",
+            "13",
+        ],
+    ],
+)
+def test_media_fetch_timeout_cli_precedence(monkeypatch, flags):
+    for modality in ("IMAGE", "AUDIO", "VIDEO"):
+        monkeypatch.setenv(f"VLLM_{modality}_FETCH_TIMEOUT", "invalid")
+    _compute_kwargs.cache_clear()
+    try:
+        parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+        args = EngineArgs.from_cli_args(parser.parse_args(flags))
+        timeout = args.media_fetch_timeout
+        assert (timeout.image, timeout.audio, timeout.video) == (11, 12, 13)
+    finally:
+        _compute_kwargs.cache_clear()
 
 
 def test_watermark_config_cli():

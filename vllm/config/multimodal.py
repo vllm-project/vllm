@@ -23,9 +23,11 @@ import vllm.envs as envs
 from vllm.config.ec_transfer import ECTransferConfig
 from vllm.config.utils import (
     CompileFactors,
+    RuntimeDefault,
     config,
     get_compile_factors,
     get_from_deprecated_env_if_set,
+    is_runtime_default,
 )
 from vllm.logger import init_logger
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -323,6 +325,31 @@ MMProcessorDevice: TypeAlias = str
 `"xpu"` on XPU). Validated against that set by the CLI."""
 
 
+def _default_media_fetch_timeout(modality: str, default: int) -> int:
+    value = get_from_deprecated_env_if_set(
+        f"VLLM_{modality.upper()}_FETCH_TIMEOUT",
+        "v0.39.0",
+        f"--media-fetch-timeout.{modality}",
+    )
+    return int(value) if value is not None else default
+
+
+@config
+class MediaFetchTimeoutConfig:
+    """Per-modality HTTP fetch timeouts in seconds."""
+
+    image: int = Field(default_factory=lambda: _default_media_fetch_timeout("image", 5))
+    """Timeout for fetching images. Defaults to 5 seconds."""
+    audio: int = Field(
+        default_factory=lambda: _default_media_fetch_timeout("audio", 10)
+    )
+    """Timeout for fetching audio. Defaults to 10 seconds."""
+    video: int = Field(
+        default_factory=lambda: _default_media_fetch_timeout("video", 30)
+    )
+    """Timeout for fetching video. Defaults to 30 seconds."""
+
+
 @config
 class MultiModalConfig:
     """Controls the behavior of multimodal models."""
@@ -371,6 +398,12 @@ class MultiModalConfig:
     """Additional args passed to process media inputs, keyed by modalities.
     For example, to set num_frames for video, set
     `--media-io-kwargs '{"video": {"num_frames": 40} }'`"""
+    media_fetch_timeout: MediaFetchTimeoutConfig = RuntimeDefault()
+    """HTTP fetch timeouts in seconds, keyed by image, audio and video.
+    Explicit values override the deprecated VLLM_IMAGE_FETCH_TIMEOUT,
+    VLLM_AUDIO_FETCH_TIMEOUT and VLLM_VIDEO_FETCH_TIMEOUT environment variables.
+    Defaults to 5, 10 and 30 seconds respectively. This is a server-side policy,
+    not a per-request media_io_kwargs override."""
     mm_processor_kwargs: dict[str, object] | None = None
     """Arguments to be forwarded to the model's processor for multi-modal data,
     e.g., image processor. Overrides for the multi-modal processor obtained
@@ -549,6 +582,8 @@ class MultiModalConfig:
 
     @model_validator(mode="after")
     def _validate_multimodal_config(self):
+        if is_runtime_default(self.media_fetch_timeout):
+            self.media_fetch_timeout = MediaFetchTimeoutConfig()
         if self.mm_processor_cache_type != "shm" and (
             self.mm_shm_cache_max_object_size_mb
             != MultiModalConfig.mm_shm_cache_max_object_size_mb
@@ -722,6 +757,7 @@ class MultiModalConfig:
             "limit_per_prompt",
             "enable_mm_embeds",
             "media_io_kwargs",
+            "media_fetch_timeout",
             "mm_processor_kwargs",
             "mm_processor_cache_gb",
             "mm_processor_cache_type",
