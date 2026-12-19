@@ -70,6 +70,7 @@ from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MAX,
     PRIORITY_MIN,
+    BadWordsParam,
     MMPayload,
     PerRequestMetrics,
     StopParam,
@@ -88,6 +89,7 @@ from vllm.renderers import (
 )
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.sampling_params import (
+    RepetitionDetectionParams,
     RequestOutputKind,
     SamplingParams,
     StructuredOutputsParams,
@@ -701,6 +703,13 @@ class ResponsesRequest(OpenAIBaseModel):
     stop_token_ids: list[int] | None = []
     ignore_eos: bool = False
     min_tokens: int = 0
+    allowed_token_ids: list[int] | None = None
+    bad_words: BadWordsParam = Field(default_factory=list)
+    repetition_detection: RepetitionDetectionParams | None = Field(
+        default=None,
+        description="Parameters for detecting repetitive N-gram patterns "
+        "in output tokens; generation ends early when one is detected.",
+    )
     thinking_token_budget: ThinkingTokenBudget = None
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
@@ -890,6 +899,9 @@ class ResponsesRequest(OpenAIBaseModel):
             min_p=min_p,
             max_tokens=max_tokens,
             min_tokens=self.min_tokens,
+            bad_words=self.bad_words,
+            allowed_token_ids=self.allowed_token_ids,
+            repetition_detection=self.repetition_detection,
             logprobs=self.top_logprobs if self.is_include_output_logprobs() else None,
             stop=stop,
             stop_token_ids=self.stop_token_ids,
