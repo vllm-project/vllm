@@ -48,7 +48,7 @@ from .akr_glue import (
 )
 from .akr_spec import ROUTES as spec_routes
 from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
-from .attention import ErgoAttention
+from .attention import ULYSSES_MIN_TOKENS, ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.moe import ROUTES as moe_routes
@@ -119,10 +119,10 @@ class ErgoShardingPlan:
     features serve them.
 
     A step shards when a feature serves it (fused-EP MoE from `fused_ep_min`
-    tokens) or, when none does, from `sp_alone_min` tokens: 1024, and above the
-    rows the fused all-reduce boundaries serve. A set
-    `VLLM_RESIDUAL_SP_MIN_TOKENS` replaces `sp_alone_min` and floors the
-    feature minimums; 0 never shards.
+    tokens, Ulysses attention from `ulysses_min`) or, when none does, from
+    `sp_alone_min` tokens: 1024, and above the rows the fused all-reduce
+    boundaries serve. A set `VLLM_RESIDUAL_SP_MIN_TOKENS` replaces
+    `sp_alone_min` and floors the feature minimums; 0 never shards.
     """
 
     def __init__(self, vllm_config: VllmConfig) -> None:
@@ -134,6 +134,9 @@ class ErgoShardingPlan:
             else None
         )
         self.fused_ep_min = self._fused_ep_min(vllm_config)
+        self.ulysses_min = (
+            ULYSSES_MIN_TOKENS if ulysses_prefill_enabled(vllm_config) else None
+        )
         self.sp_alone_min = SP_ALONE_MIN_TOKENS
 
     def _fused_ep_min(self, vllm_config: VllmConfig) -> int | None:
@@ -164,7 +167,7 @@ class ErgoShardingPlan:
         if self.supported:
             logger.warning("Ergo sequence parallelism disabled: %s.", reason)
         self.supported = False
-        self.fused_ep_min = None
+        self.fused_ep_min = self.ulysses_min = None
 
     def for_step(self, num_tokens: int) -> StepSharding:
         if not self.supported:
@@ -176,7 +179,7 @@ class ErgoShardingPlan:
 
         fused_ep = runs(self.fused_ep_min)
         alone = self.sp_alone_min if self.floor is None else self.floor
-        return StepSharding(fused_ep or runs(alone), fused_ep)
+        return StepSharding(fused_ep or runs(self.ulysses_min) or runs(alone), fused_ep)
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -341,7 +344,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         if multi_rank and (attn or ffn or sp):
             for layer in self.layers:
                 layer.defer_reductions(attn or sp, ffn or sp)
-        self.ulysses_prefill = ulysses_prefill_enabled(vllm_config)
+        self.ulysses_prefill = self.plan.ulysses_min is not None
         for layer in self.layers:
             layer.attention.ulysses = self.ulysses_prefill
         self.vocab_table = None

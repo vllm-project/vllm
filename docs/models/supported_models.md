@@ -532,12 +532,15 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `--kernel-config '{"amd_kernels": {"ergo_fused_ep_prefill": true}}'` runs the MoE of
     steps of 1024 tokens or more as `amd_kernels` fused expert parallelism (BF16
     combine) with the shared expert replicated on every rank, so the MoE block needs no
-    TP collective. Steps that no sharded feature serves are sharded from 1024 tokens,
-    and only above the rows the `ergo_boundary_*` routes serve at the TP size when
-    they are on (16384 at TP8). A set `VLLM_RESIDUAL_SP_MIN_TOKENS` shards every step
-    of at least that many tokens instead (0 never shards) and fused expert parallelism
-    then runs from the larger of 1024 and that value, so an explicit 1024 differs from
-    unset. Per-GPU memory at TP8: about 0.5 GiB for the fused-EP pool,
+    TP collective. `--additional-config '{"ulysses_prefill": "full"}'` runs the
+    attention of steps of 4096 tokens or more as Ulysses attention (BF16 attention
+    weights, kept whole on every rank). Steps that no sharded feature serves are
+    sharded from 1024 tokens, and only above the rows the `ergo_boundary_*` routes
+    serve at the TP size when they are on (16384 at TP8). A set
+    `VLLM_RESIDUAL_SP_MIN_TOKENS` shards every step of at least that many tokens
+    instead (0 never shards) and the sharded features then run from the larger of
+    their minimum and that value, so an explicit 1024 differs from unset. Per-GPU
+    memory at TP8: about 0.5 GiB for the fused-EP pool,
     plus about 15.8 GiB for the BF16 shared-expert copy, or about 8.1 GiB as MXFP8
     (CDNA4+ only): with `"ergo_fused_ep_shared_mxfp8": true`, or always when the shared
     expert is quantized to MXFP8 online (`--quantization-config` targets
