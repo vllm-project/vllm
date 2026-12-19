@@ -562,44 +562,48 @@ def test_remaining_prefill_orders_requests_and_preserves_greedy_outputs(
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     envs.disable_envs_cache()
-    warm = "The quick brown fox jumps over the lazy dog. " * 12
-    prompts = ["Explain the solar system. " * 40, "What is 2 + 2?", warm]
-    results = []
-    for scheduler_cls, expected_order in (
-        ("vllm.v1.core.sched.async_scheduler.AsyncScheduler", ["long", "short"]),
-        (
-            "vllm.v1.core.sched.remaining_prefill.RemainingPrefillAsyncScheduler",
-            ["short", "long"],
-        ),
-    ):
-        with vllm_runner(
-            MODEL,
-            scheduler_cls=scheduler_cls,
-            async_scheduling=True,
-            enable_prefix_caching=True,
-            enable_chunked_prefill=True,
-            max_num_seqs=1,
-            max_num_batched_tokens=64,
-            max_model_len=512,
-            dtype="float32",
-            enforce_eager=True,
-            attention_config={"backend": "FLEX_ATTENTION"},
-        ) as model:
-            engine = model.llm.llm_engine
-            assert isinstance(engine.engine_core, InprocClient)
-            params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
-            engine.add_request("long", {"prompt_token_ids": [42] * 128}, params)
-            engine.add_request("short", {"prompt_token_ids": [43] * 16}, params)
-            assert engine.get_num_unfinished_requests() == 2
-            completed = []
-            while engine.has_unfinished_requests():
-                completed.extend(o.request_id for o in engine.step() if o.finished)
-            assert completed == expected_order
+    try:
+        warm = "The quick brown fox jumps over the lazy dog. " * 12
+        prompts = ["Explain the solar system. " * 40, "What is 2 + 2?", warm]
+        results = []
+        for scheduler_cls, expected_order in (
+            ("vllm.v1.core.sched.async_scheduler.AsyncScheduler", ["long", "short"]),
+            (
+                "vllm.v1.core.sched.remaining_prefill.RemainingPrefillAsyncScheduler",
+                ["short", "long"],
+            ),
+        ):
+            with vllm_runner(
+                MODEL,
+                scheduler_cls=scheduler_cls,
+                async_scheduling=True,
+                enable_prefix_caching=True,
+                enable_chunked_prefill=True,
+                max_num_seqs=1,
+                max_num_batched_tokens=64,
+                max_model_len=512,
+                dtype="float32",
+                enforce_eager=True,
+                attention_config={"backend": "FLEX_ATTENTION"},
+            ) as model:
+                engine = model.llm.llm_engine
+                assert isinstance(engine.engine_core, InprocClient)
+                params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+                engine.add_request("long", {"prompt_token_ids": [42] * 128}, params)
+                engine.add_request("short", {"prompt_token_ids": [43] * 16}, params)
+                assert engine.get_num_unfinished_requests() == 2
+                completed = []
+                while engine.has_unfinished_requests():
+                    completed.extend(o.request_id for o in engine.step() if o.finished)
+                assert completed == expected_order
 
-            model.generate_greedy([warm], max_tokens=1)
-            outputs = model.llm.generate(
-                prompts, SamplingParams(temperature=0, max_tokens=8)
-            )
-            assert outputs[2].num_cached_tokens > 0
-            results.append([list(r.outputs[0].token_ids) for r in outputs])
-    assert results[0] == results[1]
+                model.generate_greedy([warm], max_tokens=1)
+                outputs = model.llm.generate(
+                    prompts, SamplingParams(temperature=0, max_tokens=8)
+                )
+                assert outputs[2].num_cached_tokens > 0
+                results.append([list(r.outputs[0].token_ids) for r in outputs])
+        assert results[0] == results[1]
+    finally:
+        # Engine startup re-enables the cache; don't leak it to later tests.
+        envs.disable_envs_cache()

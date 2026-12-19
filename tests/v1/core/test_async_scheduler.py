@@ -7,7 +7,6 @@ from unittest.mock import Mock
 import pytest
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.remaining_prefill import RemainingPrefillAsyncScheduler
@@ -1070,8 +1069,7 @@ def test_remaining_prefill_preserves_ineligible_slots_and_workload_tally():
     for request in (blocked, started):
         scheduler.queued_workload_tally.refresh(request)
     before = scheduler.queued_workload_tally.summary()
-    scheduler.set_pause_state(PauseState.PAUSED_ALL)
-    assert not scheduler.schedule(throttle_prefills=True).num_scheduled_tokens
+    scheduler._reorder_waiting()
     assert list(scheduler.waiting) == [short, blocked, started, long]
     assert scheduler.queued_workload_tally.summary() == before
 
@@ -1091,7 +1089,11 @@ def test_remaining_prefill_breaks_ties_by_arrival_then_queue_position():
 
 
 @pytest.mark.parametrize(
-    "kwargs", [{"scheduling_policy": "priority"}, {"cache_aware_admission_window": 4}]
+    "kwargs",
+    [
+        {"scheduling_policy": "priority"},
+        {"enable_prefix_caching": True, "cache_aware_admission_window": 4},
+    ],
 )
 def test_remaining_prefill_rejects_conflicting_scheduling(kwargs):
     with pytest.raises(ValueError, match="Remaining-prefill"):
