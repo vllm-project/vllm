@@ -805,7 +805,7 @@ def test_b12x_backend_selects_w4a16(monkeypatch) -> None:
         classmethod(lambda cls, compute_capability=None: (True, None)),
     )
 
-    kernel = init_nvfp4_linear_kernel(use_a16=True)
+    kernel = init_nvfp4_linear_kernel(activation_quant_key=None)
 
     assert isinstance(kernel, B12xNvFp4W4A16LinearKernel)
 
@@ -841,7 +841,7 @@ def test_nvfp4_w4a16_auto_selection_follows_act_dtype(
             classmethod(lambda cls, compute_capability=None: (True, None)),
         )
 
-    kernel = init_nvfp4_linear_kernel(use_a16=True, act_dtype=act_dtype)
+    kernel = init_nvfp4_linear_kernel(activation_quant_key=None, act_dtype=act_dtype)
 
     assert type(kernel) is expected
 
@@ -865,7 +865,7 @@ def test_nvfp4_w4a16_forced_bf16_only_backend_rejects_fp16(monkeypatch) -> None:
     )
 
     with pytest.raises(ValueError, match="requires BF16 activations"):
-        init_nvfp4_linear_kernel(use_a16=True, act_dtype=torch.float16)
+        init_nvfp4_linear_kernel(activation_quant_key=None, act_dtype=torch.float16)
 
 
 def test_b12x_nvfp4_apply_calls_native_blockscaled_gemm(monkeypatch) -> None:

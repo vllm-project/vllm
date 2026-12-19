@@ -7,7 +7,7 @@ subpackages; add new kernels and selectors here too.
 """
 
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import torch
 
@@ -293,6 +293,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Dynamic,
+    kNvfp4Static,
 )
 from vllm.platforms import PlatformEnum, current_platform
 
@@ -725,10 +726,22 @@ def _check_activation_fallback(
     )
 
 
+class _SchemeGatedKernel(Protocol):
+    """A kernel class that declares which weight x activation schemes it runs."""
+
+    @classmethod
+    def _supports_quant_scheme(
+        cls, weight_key: QuantKey | None, activation_key: QuantKey | None
+    ) -> bool: ...
+
+
+_SchemeGatedKernelT = TypeVar("_SchemeGatedKernelT", bound=_SchemeGatedKernel)
+
+
 def _quant_scheme_check(
     weight_key: QuantKey, activation_key: QuantKey | None
-) -> Callable[[type[MxFp4LinearKernel | Mxfp8LinearKernel]], str | None]:
-    def check(kernel_cls: type[MxFp4LinearKernel | Mxfp8LinearKernel]) -> str | None:
+) -> Callable[[type[_SchemeGatedKernelT]], str | None]:
+    def check(kernel_cls: type[_SchemeGatedKernelT]) -> str | None:
         if kernel_cls._supports_quant_scheme(weight_key, activation_key):
             return None
         return f"quantization scheme {weight_key}x{activation_key} not supported"
@@ -1365,13 +1378,16 @@ def init_wfp8_a16_linear_kernel(
 
 
 def init_nvfp4_linear_kernel(
-    use_a16: bool = False, act_dtype: torch.dtype | None = None
+    activation_quant_key: QuantKey | None = kNvfp4Dynamic,
+    act_dtype: torch.dtype | None = None,
 ) -> NvFp4LinearKernel:
     """Select and instantiate the best NVFP4 linear kernel for the
     current platform.
 
     Args:
-        use_a16: Weight-only (W4A16) instead of W4A4.
+        activation_quant_key: Activation quantization format. `kNvfp4Dynamic`
+            (the default) selects W4A4; `None` selects weight-only (W4A16).
+            `--quantization-config.linear.activation` overrides it.
         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
             kernels are skipped for FP16 models. None if unknown.
 
@@ -1383,6 +1399,11 @@ def init_nvfp4_linear_kernel(
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
+
+    activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
+    # NVFP4 kernels either quantize activations to FP4 (W4A4) or run them
+    # unquantized (W4A16); the weight-only path is keyed by `None`.
+    use_a16 = activation_quant_key is None
 
     config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
     a16_kernels = (
@@ -1465,7 +1486,10 @@ def init_nvfp4_linear_kernel(
     )
 
     kernel_cls, failure_reasons = _first_usable_kernel(
-        possible, config, None if use_a16 else kNvfp4Dynamic
+        possible,
+        config,
+        activation_quant_key,
+        _quant_scheme_check(kNvfp4Static, activation_quant_key),
     )
     if kernel_cls is not None:
         if kernel_cls is EmulationNvFp4LinearKernel and failure_reasons:
