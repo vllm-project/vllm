@@ -44,7 +44,7 @@ from vllm.models.ergo.amd.mono.ops import (
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
 from vllm.models.ergo.amd.mono.stages import experts as X
 from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
-from vllm.models.ergo.amd.mono.stages.route import pick_weight
+from vllm.models.ergo.amd.mono.stages.route import pick_index, pick_weight
 
 H, I, E, TOPK = L.HIDDEN, L.INTER, L.EXPERTS, L.TOPK  # noqa: E741
 ROWS, TILE_M = L.ROWS, L.TILE_M
@@ -187,7 +187,7 @@ def ug_task(c, task, ops, half, close):
     pair = fp8x2(v, xshfl(v, 1), code)
     # sign bits clear even for a NaN, so a written word never reads as pending
     word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
-    k = fx.ptr_load(rt["kof"] + (fx.min(u, slots_max(s) - 1) * sp + fx.min(ti, s - 1)))
+    k = pick_index(rt, fx.min(u, slots_max(s) - 1) * sp + fx.min(ti, s - 1))
     tinter, tinters = _treg(c, "tinter"), _treg(c, "tinters")
     if (ti < s) & (k >= 0):
         pick = ti * TOPK + k
@@ -327,7 +327,7 @@ def run_down(c, nu, w0, fin):
         jl, tt = jj // sp, jj % sp
         u = sg + tp * jl
         if (jj < n) & (u < nu) & (tt < s):
-            k = fx.ptr_load(rt["kof"] + (u * sp + tt))
+            k = pick_index(rt, u * sp + tt)
             if k >= 0:
                 v = fx.ptr_load(c["ssq_lds"] + (jl * sp + tt))
                 for p in range_constexpr(tp):

@@ -70,6 +70,7 @@ from .ops.moe import (
     pack_routes,
     rocm_aiter_relu2_mxfp4_routes,
 )
+from .tp_experts import CeGathers, ErgoRoutedExperts, HsplitExperts
 
 logger = init_logger(__name__)
 
@@ -163,7 +164,10 @@ class ErgoMLP(nn.Module):
 
 class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
     """AITER MXFP4 experts handing one unweighted GEMM2 row per route to the
-    post-GEMM2 hook."""
+    post-GEMM2 hook, or, on an output-sharded w2 (`hsplit_experts`), writing
+    the finalized routed rows."""
+
+    hsplit_experts: HsplitExperts | None = None
 
     def apply(
         self,
@@ -183,6 +187,9 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
+        if self.hsplit_experts is not None:
+            self.hsplit_experts(output, hidden_states, topk_weights, topk_ids)
+            return
         num_tokens, top_k = topk_ids.shape
         if not self._uses_post_gemm2_hook(num_tokens):
             return super().apply(
@@ -364,6 +371,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             qat_activation_key=kMxfp8Dynamic if is_prequant_experts else None,
             # Pre-quantized experts are stored `[E, out, in]`, others `[E, in, out]`.
             is_fused_checkpoint_transposed=not is_prequant_experts,
+            # without EP the routed experts are TP-sharded (`ErgoRoutedExperts`)
+            routed_experts_cls=(
+                None if parallel_config.enable_expert_parallel else ErgoRoutedExperts
+            ),
         )
         routed_experts = self.experts.routed_experts
         # The amd_kernels MoE routes run MXFP8 activations.
@@ -377,9 +388,16 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if getattr(quant_method, "experts_cls", None) is AiterMxfp4Experts:
             quant_method.experts_cls = ErgoAiterMxfp4Experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
-        # Without EP the experts are TP-sharded and their rows partial: the
-        # hook all-reduces them with the shared expert's before the norm.
+        # Without EP the experts are TP-sharded and the shared expert's output
+        # partial. With a row-parallel w2 the routes' rows are partial too:
+        # the hook all-reduces them with the shared row before the norm. With
+        # an output-sharded w2 (`hsplit`) the experts write whole rows, and
+        # their chain all-reduces the shared row beside them.
         self.tp_experts = moe_parallel.tp_size > 1
+        self.hsplit = (
+            isinstance(routed_experts, ErgoRoutedExperts)
+            and routed_experts.w2_output_sharded
+        )
         if self.tp_experts:
             if moe_parallel.dp_size > 1 or self.is_sequence_parallel:
                 raise NotImplementedError(
@@ -388,6 +406,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 )
             routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
+        self.hsplit_experts: HsplitExperts | None = None
+        # the H-split experts' copy-engine all-gathers, owned by the model
+        self.ce_gathers: CeGathers | None = None
+        self.max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
         physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
@@ -489,21 +511,32 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         if isinstance(experts, ErgoAiterMxfp4Experts):
-            if self.tp_experts:
+            if self.tp_experts and not self.hsplit:
                 raise NotImplementedError(
-                    "Ergo's AITER MXFP4 experts must use expert parallelism "
-                    "when serving on multiple ranks."
+                    "Ergo's AITER MXFP4 experts on several ranks need expert "
+                    "parallelism or an output-sharded down projection (unpadded, "
+                    "without biases)."
                 )
             if not experts.quant_config.use_mxfp4_w4a16:
                 raise NotImplementedError(
                     "Ergo's AITER MXFP4 experts only run on BF16 activations."
                 )
-        experts.post_gemm2_hook = self._finalize_routes
+        if self.hsplit:
+            assert isinstance(experts, ErgoAiterMxfp4Experts)
+            logger.info_once(
+                "Ergo routed experts: TP-sharded, down projection sharded by output"
+            )
+            self.hsplit_experts = experts.hsplit_experts = HsplitExperts(
+                self, experts, self.mxfp8_activations
+            )
+        else:
+            experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
 
     def _prepare_amd_kernels(self, experts) -> None:
-        if self.tp_experts or self.is_sequence_parallel:
+        if self.is_sequence_parallel:
             return
+        # the shared expert's TP shard, whether the routed experts are EP or TP
         if self.akr_shared_weights:
             self.akr_shared = AkrRelu2Mlp.prepare(
                 "shared_ffn", self.shared_up_proj, self.shared_down_proj
@@ -513,7 +546,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if not (run_experts or run_fused_ep):
             return
         moe_parallel = self.experts.routed_experts.moe_config.moe_parallel_config
-        if not isinstance(experts, ErgoAiterMxfp4Experts):
+        if self.tp_experts:
+            reason = "TP-sharded experts (no expert parallelism)"
+        elif not isinstance(experts, ErgoAiterMxfp4Experts):
             reason = f"{type(experts).__name__} experts, not AITER MXFP4"
         elif not self.mxfp8_activations:
             reason = "the routed activations resolve to BF16, not MXFP8"
@@ -711,8 +746,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
         shared = self._shared_expert(x)
-        # The hook swaps the partial shared row for the reduced one.
+        # The hook, or the output-sharded experts' chain, swaps the partial
+        # shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None
+        if self.hsplit_experts is not None:
+            self.hsplit_experts.fork_shared_all_reduce(shared)
         num_tokens = x.shape[0]
         routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
         router_logits, _ = self.gate(routed_input)

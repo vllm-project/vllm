@@ -45,7 +45,7 @@ from vllm.models.ergo.amd.mono.ops import (
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
 from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
-from vllm.models.ergo.amd.mono.stages.route import pick_weight
+from vllm.models.ergo.amd.mono.stages.route import pick_index, pick_weight
 
 H, I, TOPK = L.HIDDEN, L.INTER, L.TOPK  # noqa: E741
 ROWS, TILE_M = L.ROWS, L.TILE_M
@@ -243,9 +243,7 @@ def ug_task(c, task, ops, half, close):
         # sign bits clear even for a NaN (`inter_ready`)
         word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
         tg = tm * TILE_M + ti
-        k = fx.ptr_load(
-            rt["kof"] + (fx.min(u, c["local"] - 1) * sp + fx.min(tg, s - 1))
-        )
+        k = pick_index(rt, fx.min(u, c["local"] - 1) * sp + fx.min(tg, s - 1))
         if (ti < t_cnt) & (k >= 0):
             pick = tg * TOPK + k
             if col % 4 == 0:
@@ -307,7 +305,7 @@ def _load_inter_tile(c, u, tm, live_u=None):
     ti = lane % 16
     tg = fx.min(tm * TILE_M + ti, s - 1)
     slots = c["slots"]
-    k = fx.ptr_load(rt["kof"] + (fx.min(fx.max(u, 0), slots - 1) * sp + tg))
+    k = pick_index(rt, fx.min(fx.max(u, 0), slots - 1) * sp + tg)
     live = (k >= 0) & (tm * TILE_M + ti < s)
     if const_expr(live_u is not None):
         live = live & live_u
@@ -621,7 +619,7 @@ def run_down(c, nu, w0, fin):
         jj = tid + THREADS * q
         u, tt = jj // sp, jj % sp
         if (u < nu) & (tt < s):
-            k = fx.ptr_load(rt["kof"] + (u * sp + tt))
+            k = pick_index(rt, u * sp + tt)
             if k >= 0:
                 v = fx.ptr_load(c["ssq_lds"] + (u * sp + tt))
                 c["put"](c["ssqe"], (tt * TOPK + k) * BLOCKS + bid, v)
