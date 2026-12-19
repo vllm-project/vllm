@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import _get_protocol_attrs  # type: ignore
@@ -12,6 +13,7 @@ from transformers import (
     TokenizersBackend,
     tokenization_utils_base,
 )
+from transformers.models.qwen2.tokenization_qwen2 import Qwen2Tokenizer
 
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.tokenizers.hf import HfTokenizer
@@ -309,3 +311,54 @@ def test_special_tokens(tokenizer_name: str, n_tokens: int):
     prompts = "[UNK]" * n_tokens
     prompt_token_ids = tokenizer.encode(prompts)
     assert len(prompt_token_ids) == n_tokens + 2
+
+
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_bge_code_v1_eos_token(trust_remote_code: bool):
+    """BAAI/bge-code-v1 sets add_eos_token=True in tokenizer_config.json and
+    uses a legacy custom tokenizer incompatible with Transformers v5."""
+    tokenizer = get_tokenizer("BAAI/bge-code-v1", trust_remote_code=trust_remote_code)
+    prompt = "def hello(): pass"
+    text_ids = tokenizer.encode(prompt, add_special_tokens=False)
+    assert tokenizer.encode(prompt) == text_ids + [tokenizer.eos_token_id]
+
+    override_tok = get_tokenizer(
+        "BAAI/bge-code-v1",
+        trust_remote_code=trust_remote_code,
+        add_eos_token=False,
+    )
+    assert override_tok.encode(prompt) == text_ids
+
+
+def test_add_eos_token_restore_keeps_existing_template_tokens():
+    """A post-processor that already adds BOS and EOS must be left alone."""
+    tokenizer = get_tokenizer("BAAI/bge-multilingual-gemma2")
+    ids = tokenizer.encode("Hello")
+    assert ids[0] == tokenizer.bos_token_id
+    assert ids[-1] == tokenizer.eos_token_id
+
+
+@pytest.mark.parametrize(
+    "root_add_eos_token, subfolder_add_eos_token", [(False, True), (True, False)]
+)
+def test_add_eos_token_restore_follows_subfolder(
+    tmp_path: Path, root_add_eos_token: bool, subfolder_add_eos_token: bool
+):
+    """`add_eos_token` is read from the selected subfolder's config."""
+    vocab = {c: i for i, c in enumerate("abcdefghijklmnopqrstuvwxyz")}
+    vocab["<|endoftext|>"] = len(vocab)
+    base = Qwen2Tokenizer(vocab=vocab, merges=[])
+    for directory, add_eos_token in (
+        (tmp_path, root_add_eos_token),
+        (tmp_path / "encoder", subfolder_add_eos_token),
+    ):
+        base.save_pretrained(directory)
+        config_path = directory / "tokenizer_config.json"
+        config = json.loads(config_path.read_text())
+        config["add_eos_token"] = add_eos_token
+        config_path.write_text(json.dumps(config))
+
+    tokenizer = get_tokenizer(str(tmp_path), subfolder="encoder")
+
+    ends_with_eos = tokenizer.encode("hi")[-1] == tokenizer.eos_token_id
+    assert ends_with_eos == subfolder_add_eos_token
