@@ -169,6 +169,7 @@ def _select(
     candidate_block_size: int,
     candidate_write: bool,
     topk_backend: str,
+    mask_beyond_end: bool = True,
 ) -> None:
     """Two-level selection (V4.1): the candidate source indexer publishes its
     rows' best key blocks; the later indexers mask their scores to them."""
@@ -188,7 +189,12 @@ def _select(
         )
     else:
         apply_candidate_mask(
-            logits, None, row_ends, candidate_blocks, candidate_block_size
+            logits,
+            None,
+            row_ends,
+            candidate_blocks,
+            candidate_block_size,
+            mask_beyond_end=mask_beyond_end,
         )
 
 
@@ -507,6 +513,7 @@ def _decode_rows_topk(
             candidate_block_size,
             candidate_write,
             topk_backend,
+            mask_beyond_end=False,
         )
         get_indexer_topk(topk_backend)(
             logits, lens, 1, topk_out, topk_tokens, max_seq_len
