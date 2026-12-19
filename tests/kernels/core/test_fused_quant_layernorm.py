@@ -424,3 +424,54 @@ def test_rms_norm(
                 True,  # is_scale_transposed
             ),
         )
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("quant_dtype", QUANT_DTYPES)
+@pytest.mark.parametrize("add_residual", ADD_RESIDUAL)
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_rms_norm_quant_empty_batch(
+    dtype: torch.dtype,
+    quant_dtype: torch.dtype,
+    add_residual: bool,
+    device: str,
+) -> None:
+    """Empty (0-token) batches must not launch zero-sized grids or poison CUDA."""
+    torch.accelerator.set_device_index(device)
+    hidden_size = 128
+    x = torch.empty((0, hidden_size), dtype=dtype, device=device)
+    weight = torch.ones((hidden_size,), dtype=dtype, device=device)
+    residual = torch.empty_like(x) if add_residual else None
+    scale_ub = (
+        torch.tensor([1.0], dtype=torch.float32, device=device)
+        if quant_dtype == current_platform.fp8_dtype()
+        else None
+    )
+
+    out, scales = ops.rms_norm_dynamic_per_token_quant(
+        x, weight, EPS, quant_dtype, scale_ub, residual
+    )
+    assert out.shape == (0, hidden_size)
+    assert out.dtype == quant_dtype
+    assert scales.shape == (0, 1)
+
+    for is_transposed, tma_align in ((False, 0), (True, 0), (True, 4)):
+        out_b, scales_b = ops.rms_norm_per_block_quant(
+            x,
+            weight,
+            EPS,
+            quant_dtype,
+            [1, 64],
+            None,
+            residual,
+            is_transposed,
+            tma_align,
+        )
+        assert out_b.shape == (0, hidden_size)
+        assert out_b.dtype == quant_dtype
+        assert scales_b.shape == (0, hidden_size // 64)
+
+    # Verify the CUDA stream is not poisoned by a zero-grid launch.
+    torch.randn((4, 4), device=device)
+    torch.accelerator.synchronize()

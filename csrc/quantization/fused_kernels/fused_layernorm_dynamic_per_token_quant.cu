@@ -1,5 +1,6 @@
 
 #include "../../torch_utils.h"
+#include <torch/csrc/stable/macros.h>
 
 #include "../../dispatch_utils.h"
 #include "core/utils.hpp"
@@ -169,6 +170,7 @@ void rms_norm_dynamic_per_token_quant_dispatch(
                                : nullptr);
         });
   });
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void rms_norm_dynamic_per_token_quant(
@@ -196,6 +198,10 @@ void rms_norm_dynamic_per_token_quant(
   if (residual) {
     STD_TORCH_CHECK(residual->scalar_type() == input.scalar_type());
     STD_TORCH_CHECK(residual->is_contiguous());
+  }
+
+  if (input.numel() == 0) {
+    return;
   }
 
   VLLM_STABLE_DISPATCH_FLOATING_TYPES(
@@ -270,6 +276,7 @@ void rms_norm_per_block_quant_dispatch(
           });
         });
       });
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void rms_norm_per_block_quant(torch::stable::Tensor& out,
@@ -316,6 +323,10 @@ void rms_norm_per_block_quant(torch::stable::Tensor& out,
   STD_TORCH_CHECK(scales.numel() >= num_tokens * num_groups,
                   "scales buffer too small: need ", num_tokens * num_groups,
                   " elements, got ", scales.numel());
+
+  if (num_tokens == 0) {
+    return;
+  }
 
   rms_norm_per_block_quant_dispatch(out, input, weight, scales, group_size,
                                     var_epsilon, scale_ub, residual,
