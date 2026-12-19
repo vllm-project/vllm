@@ -556,7 +556,8 @@ def test_mega_moe_routing_matches_reference(
 
     captured = {}
 
-    def experts(x, topk_weights, topk_ids):
+    def experts(x, topk_weights, topk_ids, placed):
+        assert not placed
         captured["weights"], captured["ids"] = topk_weights, topk_ids
         return 2 * x
 
