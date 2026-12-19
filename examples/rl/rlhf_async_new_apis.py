@@ -40,6 +40,7 @@ causes unexpected behavior.
 
 import asyncio
 import uuid
+from functools import partial
 
 import ray
 import torch
@@ -133,8 +134,13 @@ class TrainModel:
             source=ModuleSource(self.model),
         )
 
-    def broadcast_weights(self):
+    def broadcast_weights(self, weight_version: str):
         """Push weights to the inference engine (drives start/update/finish)."""
+        client = self.engine.client
+        # Commit the label with the weights before generation resumes.
+        client.finish_weight_update = partial(
+            type(client).finish_weight_update, client, weight_version=weight_version
+        )
         self.engine.send_weights()
 
     @torch.inference_mode()
@@ -183,6 +189,7 @@ llm_kwargs = dict(
     max_model_len=8192,
     distributed_executor_backend="ray",
     attention_backend=ATTN_BACKEND,
+    # Leave headroom for the weight transfer's buffers, which vLLM doesn't reserve.
     gpu_memory_utilization=0.75,
     weight_transfer_config=WeightTransferConfig(backend="nccl"),
 )
@@ -244,12 +251,10 @@ gen_futures = [
 ]
 
 ray.get(llm.pause_after_n_tokens.remote())
-
-ray.get(train_model.broadcast_weights.remote())
-# Label the new weights before resuming generation.
-ray.get(llm.update_weight_version.remote(WEIGHT_VERSION_V2))
-
+ray.get(train_model.broadcast_weights.remote(WEIGHT_VERSION_V2))
+# send_weights preserves a pause requested by the caller.
 ray.get(llm.resume_generation.remote())
+
 results = []
 for output in ray.get(gen_futures):
     completion = output.outputs[0]
@@ -295,6 +300,7 @@ llm_v2_kwargs = dict(
     model=MODEL_NAME_V2,
     enforce_eager=True,
     max_model_len=8192,
+    # Leave headroom for the weight transfer's buffers, which vLLM doesn't reserve.
     gpu_memory_utilization=0.75,
     distributed_executor_backend="ray",
     attention_backend=ATTN_BACKEND,

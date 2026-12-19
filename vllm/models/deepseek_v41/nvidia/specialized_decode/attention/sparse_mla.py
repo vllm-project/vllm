@@ -2,20 +2,32 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The FlashInfer sparse-MLA decode of a specialized decode step.
 
-It is the decode branch of ``DeepseekV4FlashInferMLAAttention.forward_mqa``
+It is the decode branch of `DeepseekV4FlashInferMLAAttention.forward_mqa`
 with two changes, neither of which issues a collective:
 
-- Shared sparse-index tables (``SparseIndexTables``). Compressed layers that
+- Shared sparse-index tables (`SparseIndexTables`). Compressed layers that
   share an index source build equal tables in a step, so the first of them
   builds the table and the others reuse it; the first layer of such a run also
   builds, on a side stream, the tables its later layers look up in other SWA
   KV-cache groups.
 - Persistent multi-CTA KV counters. Without a caller-owned counter buffer,
-  ``trtllm_batch_decode_sparse_mla_dsv4`` allocates and zeroes a fresh one
+  `trtllm_batch_decode_sparse_mla_dsv4` allocates and zeroes a fresh one
   before every call, a small fill kernel ahead of each decode launch. The
   kernel returns every counter to zero when it finishes, so a buffer zeroed
   once stays valid for launches that do not overlap, as in the FlashInfer MLA
   backend.
+
+Batches whose clusters fit the GPU at once (at width 640, up to 8 requests with
+DSpark on a GB300) run the CuTe DSL kernel of `sparse_mla_cute` instead of
+TRTLLM-gen: it spreads a token's columns over one CTA per 128 instead of at most
+3.
+
+Where that kernel runs, a compressed run's first layer, which would build the
+run's table on the current stream, attends on the table's inputs
+(`sparse_mla_cute.LocalIndices`); every table the run's later layers look up
+is built on the side stream, and those layers wait for the build's event. A
+layer whose table an earlier layer built prefetches the table's KV rows into L2
+on a side stream at its start (`SparseMlaPrefetch`).
 """
 
 import inspect
@@ -31,7 +43,19 @@ from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
 
 from ...flashinfer_sparse import (
     DeepseekV4FlashInferMLAAttention,
-    _get_flashinfer_dsv4_workspace,
+    get_flashinfer_dsv4_workspace,
+    packed_block_span,
+)
+from .sparse_mla_cute import (
+    SWA_COLUMNS,
+    LocalIndices,
+    QRope,
+    sparse_mla_decode,
+    sparse_mla_decode_local,
+    sparse_mla_prefetch,
+    supports_local_indices,
+    supports_sparse_mla_cute,
+    supports_sparse_mla_prefetch,
 )
 
 logger = init_logger(__name__)
@@ -48,7 +72,7 @@ _kv_counters_by_device: dict[torch.device, torch.Tensor] = {}
 @cache
 def _takes_kv_counters() -> bool:
     """Whether the installed FlashInfer's sparse-MLA decode takes caller-owned
-    KV counters (``multi_ctas_kv_counter_buffer``, since 0.7.1); logs once when
+    KV counters (`multi_ctas_kv_counter_buffer`, since 0.7.1); logs once when
     it does not."""
     try:
         import flashinfer.utils
@@ -70,7 +94,7 @@ def _takes_kv_counters() -> bool:
 
 def kv_counter_buffer(max_rows: int) -> torch.Tensor | None:
     """Zeroed multi-CTA KV counters on the current device for decode launches
-    of up to ``max_rows`` rows (requests x heads), or None when FlashInfer's
+    of up to `max_rows` rows (requests x heads), or None when FlashInfer's
     decode takes no counter buffer.
 
     Allocated when the executor is built, outside any CUDA graph capture. Every
@@ -113,8 +137,8 @@ def trtllm_decode_sparse_mla_dsv4(
     max_q_len: int,
     kv_counters: torch.Tensor | None,
 ) -> None:
-    """``trtllm_batch_decode_sparse_mla_dsv4`` for ``sparse_indices`` that are
-    KV storage offsets, on ``kv_counters`` (from ``kv_counter_buffer``) when
+    """`trtllm_batch_decode_sparse_mla_dsv4` for `sparse_indices` that are
+    KV storage offsets, on `kv_counters` (from `kv_counter_buffer`) when
     they are large enough for the launch."""
     counter_kwargs: dict[str, torch.Tensor] = {}
     if kv_counters is not None:
@@ -167,12 +191,12 @@ class SparseIndexTables:
     group's SWA indices and block table and, for compressed layers, the index
     source's top-k indices; not on any layer's KV write. So the first layer of
     a run builds its own group's table through the stock
-    ``_build_sparse_index_metadata`` and then forks, onto ``stream``, the
+    `_build_sparse_index_metadata` and then forks, onto `stream`, the
     builds that later layers of the run look up in other groups:
 
-    * ``lookup`` returns a layer's table, building and forking on a miss and
-      making the current stream wait for a table built on ``stream``.
-    * ``join`` makes the current stream wait for everything ``stream`` ran.
+    * `lookup` returns a layer's table, building and forking on a miss and
+      making the current stream wait for a table built on `stream`.
+    * `join` makes the current stream wait for everything `stream` ran.
       Index sources call it before their indexer overwrites the top-k indices,
       and the executor at the end of its step, so a CUDA graph capture ends
       joined.
@@ -218,7 +242,7 @@ class SparseIndexTables:
         attn_metadata: DeepseekV4FlashMLAMetadata | None,
         swa_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``attn._build_sparse_index_metadata``, on the step's shared tables."""
+        """`attn._build_sparse_index_metadata`, on the step's shared tables."""
         key = self.keys[attn]
         table = self._tables.get((id(swa_metadata), key))
         if table is None:
@@ -238,6 +262,40 @@ class SparseIndexTables:
         compressed_kv_cache = swa_k_cache if swa_only else kv_cache
         assert compressed_kv_cache is not None
         return compressed_kv_cache, swa_metadata.seq_lens[:num_reqs], *table
+
+    def fork_all(
+        self,
+        attn: DeepseekV4FlashInferMLAAttention,
+        kv_cache: torch.Tensor,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        attn_metadata: DeepseekV4FlashMLAMetadata,
+    ) -> None:
+        """The builds of `lookup`'s fork for a layer that builds no table of
+        its own (`SparseMlaDecode` on local indices): its own group's too,
+        when a later layer of the run looks it up."""
+        self._fork(
+            attn,
+            self.keys[attn],
+            kv_cache,
+            swa_metadata,
+            attn_metadata,
+            False,
+            with_own_group=True,
+        )
+
+    def peek(
+        self,
+        attn: DeepseekV4FlashInferMLAAttention,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+    ) -> tuple[SparseIndexTable, torch.cuda.Event | None] | None:
+        """`attn`'s table of this step when an earlier lookup (or
+        `fork_all`) built or forked it, with the event of a side-stream build
+        not joined yet; None when `lookup` would build it."""
+        key = (id(swa_metadata), self.keys[attn])
+        table = self._tables.get(key)
+        if table is None:
+            return None
+        return table, self._pending.get(key)
 
     def join(self) -> None:
         """Make the current stream wait for every build since the last join."""
@@ -269,17 +327,19 @@ class SparseIndexTables:
         swa_metadata: "DeepseekSparseSWAMetadata",
         attn_metadata: DeepseekV4FlashMLAMetadata | None,
         swa_only: bool,
+        with_own_group: bool = False,
     ) -> None:
-        """Build, on ``stream``, the tables of the other KV-cache groups whose
-        later layers of the run look ``key`` up: for each group, the build its
-        first such layer would run on a miss. The key fixes the compressed
-        cache and its metadata, so these are ``attn``'s."""
+        """Build, on `stream`, the tables of the other KV-cache groups (and
+        `with_own_group`, of `attn`'s too) whose later layers of the run
+        look `key` up: for each group, the build its first such layer would
+        run on a miss. The key fixes the compressed cache and its metadata, so
+        these are `attn`'s."""
         by_layer = get_forward_context().attn_metadata
         assert isinstance(by_layer, dict)
         builds: list[
             tuple[DeepseekV4FlashInferMLAAttention, DeepseekSparseSWAMetadata]
         ] = []
-        seen = {id(swa_metadata)}
+        seen: set[int] = set() if with_own_group else {id(swa_metadata)}
         for follower in self.followers[attn]:
             metadata = cast(
                 "DeepseekSparseSWAMetadata | None",
@@ -316,8 +376,71 @@ class SparseIndexTables:
             raise
 
 
+class SparseMlaPrefetch:
+    """Prefetches into L2, on a side stream at a layer's start, what the
+    layer's CuTe sparse-MLA kernel reads first (`sparse_mla_prefetch`), for
+    layers whose sparse-index table an earlier layer of the step built. An MoE
+    layer's expert weights have streamed through L2 since those rows were last
+    read, so the attention's index loads and KV gather would otherwise miss.
+
+    The kernel writes nothing; `join` joins the stream at the end of the step.
+    """
+
+    def __init__(self, tables: SparseIndexTables) -> None:
+        self.tables = tables
+        self.stream = torch.cuda.Stream()
+        self._forked = False
+
+    def issue(
+        self, attn: DeepseekV4FlashInferMLAAttention, q_scale: torch.Tensor | None
+    ) -> None:
+        """Prefetch `attn`'s rows of this step if its table is built and the
+        CuTe kernel would take it; `q_scale`: the `QRope.scale_inv` the
+        attention reads, or None."""
+        by_layer = get_forward_context().attn_metadata
+        assert isinstance(by_layer, dict)
+        swa_metadata = cast(
+            "DeepseekSparseSWAMetadata", by_layer[attn.swa_cache_layer.prefix]
+        )
+        if (
+            swa_metadata.num_decode_tokens == 0
+            or attn.window_size != SWA_COLUMNS
+            or swa_metadata.decode_swa_width != SWA_COLUMNS
+        ):
+            return
+        found = self.tables.peek(attn, swa_metadata)
+        if found is None:
+            return
+        (indices, lens), event = found
+        tokens = swa_metadata.num_decode_tokens
+        indices, lens = indices[:tokens], lens[:tokens]
+        swa_k_cache = attn.swa_cache_layer.kv_cache
+        compressed = (
+            swa_k_cache if attn.compress_ratio == 0 else attn._compressed_kv_cache()
+        )
+        if not supports_sparse_mla_prefetch(swa_k_cache, compressed, indices, lens):
+            return
+        self.stream.wait_stream(torch.cuda.current_stream())
+        if event is not None:
+            self.stream.wait_event(event)
+        self._forked = True
+        with torch.cuda.stream(self.stream):
+            sparse_mla_prefetch(
+                swa_k_cache, compressed, indices, lens, attn.attn_sink, q_scale
+            )
+        indices.record_stream(self.stream)
+        lens.record_stream(self.stream)
+
+    def join(self) -> None:
+        """Make the current stream wait for the prefetches since the last
+        join."""
+        if self._forked:
+            torch.cuda.current_stream().wait_stream(self.stream)
+            self._forked = False
+
+
 class SparseMlaDecode:
-    """``forward_mqa`` of a pure-decode step on the shared tables and the
+    """`forward_mqa` of a pure-decode step on the shared tables and the
     persistent KV counters."""
 
     def __init__(self, tables: SparseIndexTables, max_rows: int) -> None:
@@ -325,9 +448,16 @@ class SparseMlaDecode:
         self.kv_counters = kv_counter_buffer(max_rows)
 
     def run(
-        self, attn: DeepseekV4FlashInferMLAAttention, q: torch.Tensor, out: torch.Tensor
-    ) -> None:
-        """Write ``attn``'s sparse MLA of ``q`` into ``out``."""
+        self,
+        attn: DeepseekV4FlashInferMLAAttention,
+        q: torch.Tensor,
+        out: torch.Tensor,
+        q_rope: QRope | None = None,
+    ) -> bool:
+        """Write `attn`'s sparse MLA of `q` into `out`. With `q_rope`,
+        `q` is `wq_b`'s BF16 output, which only the CuTe kernel takes (it
+        ropes and quantizes the query as it loads it): returns False, without
+        launching the attention, where that kernel does not run."""
         assert attn.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn)
         by_layer = get_forward_context().attn_metadata
         assert isinstance(by_layer, dict)
@@ -344,8 +474,14 @@ class SparseMlaDecode:
         num_decodes = swa_metadata.num_decodes
         num_tokens = swa_metadata.num_decode_tokens
         if num_tokens == 0:
-            return
+            return True
         swa_only = attn.compress_ratio == 0
+        if (
+            not swa_only
+            and attn_metadata is not None
+            and self._run_local(attn, q, out, q_rope, swa_metadata, attn_metadata)
+        ):
+            return True
         swa_k_cache = attn.swa_cache_layer.kv_cache
         compressed_kv_cache, seq_lens, sparse_indices, sparse_topk_lens = (
             self.tables.lookup(
@@ -364,11 +500,13 @@ class SparseMlaDecode:
         bmm1_scale: float | torch.Tensor = attn.scale
         bmm2_scale: float | torch.Tensor = 1.0
         if attn.kv_cache_torch_dtype == torch.float8_e4m3fn:
-            assert query.dtype == torch.float8_e4m3fn
+            assert query.dtype == (
+                torch.float8_e4m3fn if q_rope is None else torch.bfloat16
+            )
             bmm1_scale = attn._flashinfer_fp8_bmm1_scale
             bmm2_scale = attn._flashinfer_fp8_bmm2_scale
         else:
-            assert query.dtype == torch.bfloat16
+            assert q_rope is None and query.dtype == torch.bfloat16
             query = query.contiguous()
         # TRTLLM-gen requires h_q in {64, 128}: zero-pad the query heads.
         padded_heads = output.shape[1]
@@ -396,12 +534,45 @@ class SparseMlaDecode:
             output = output.unsqueeze(1)
             decode_cu = None
             max_decode_query_len = 1
+        decode_indices = sparse_indices[:num_tokens]
+        # The CuTe kernel reads the first SWA_COLUMNS columns from the SWA pool.
+        if (
+            attn.window_size == SWA_COLUMNS
+            and swa_metadata.decode_swa_width == SWA_COLUMNS
+            and supports_sparse_mla_cute(
+                query,
+                swa_k_cache,
+                compressed_kv_cache,
+                decode_indices,
+                decode_topk_lens,
+                output,
+                bmm1_scale,
+                bmm2_scale,
+                attn.attn_sink,
+                q_rope,
+            )
+        ):
+            sparse_mla_decode(
+                query,
+                swa_k_cache,
+                compressed_kv_cache,
+                decode_indices,
+                decode_topk_lens,
+                output,
+                cast(float, bmm1_scale),
+                cast(float, bmm2_scale),
+                attn.attn_sink,
+                q_rope,
+            )
+            return True
+        if q_rope is not None:
+            return False
         trtllm_decode_sparse_mla_dsv4(
             query=query,
             swa_kv_cache=swa_k_cache,
             compressed_kv_cache=compressed_kv_cache,
-            workspace_buffer=_get_flashinfer_dsv4_workspace(q.device),
-            sparse_indices=sparse_indices[:num_tokens],
+            workspace_buffer=get_flashinfer_dsv4_workspace(q.device),
+            sparse_indices=decode_indices,
             sparse_topk_lens=decode_topk_lens,
             seq_lens=decode_seq_lens,
             out=output,
@@ -412,3 +583,77 @@ class SparseMlaDecode:
             max_q_len=max_decode_query_len,
             kv_counters=self.kv_counters,
         )
+        return True
+
+    def _run_local(
+        self,
+        attn: DeepseekV4FlashInferMLAAttention,
+        q: torch.Tensor,
+        out: torch.Tensor,
+        q_rope: QRope | None,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        attn_metadata: DeepseekV4FlashMLAMetadata,
+    ) -> bool:
+        """Where `lookup` would build `attn`'s table on the current stream,
+        attend on the table's inputs (the indexer's request-local top-k and the
+        SWA slot ids) without it, and fork the builds of the run's later
+        layers. False, having issued nothing, where the CuTe kernel does not
+        take the step."""
+        if self.tables.peek(attn, swa_metadata) is not None:
+            return False
+        num_tokens = swa_metadata.num_decode_tokens
+        topk = attn.topk_indices_buffer
+        if (
+            attn.kv_cache_torch_dtype != torch.float8_e4m3fn
+            or attn.window_size != SWA_COLUMNS
+            or swa_metadata.decode_swa_width != SWA_COLUMNS
+            or topk is None
+            or swa_metadata.decode_swa_indices is None
+            or swa_metadata.token_to_req_indices is None
+            or swa_metadata.is_valid_token is None
+        ):
+            return False
+        kv_cache = attn._compressed_kv_cache()
+        swa_k_cache = attn.swa_cache_layer.kv_cache
+        num_reqs = swa_metadata.num_decodes + swa_metadata.num_prefills
+        # The inputs _build_sparse_index_metadata gives the table build.
+        local = LocalIndices(
+            topk[:num_tokens],
+            swa_metadata.decode_swa_indices.reshape(num_tokens, SWA_COLUMNS),
+            swa_metadata.block_size,
+            packed_block_span(swa_k_cache),
+            swa_metadata.token_to_req_indices,
+            swa_metadata.is_valid_token,
+            attn_metadata.block_table[:num_reqs],
+            attn_metadata.block_size // attn.compress_ratio,
+            packed_block_span(kv_cache),
+        )
+        query = q[:num_tokens]
+        output = out[:num_tokens]
+        bmm1_scale = attn._flashinfer_fp8_bmm1_scale
+        bmm2_scale = attn._flashinfer_fp8_bmm2_scale
+        if not supports_local_indices(
+            query,
+            swa_k_cache,
+            kv_cache,
+            local,
+            output,
+            bmm1_scale,
+            bmm2_scale,
+            attn.attn_sink,
+            q_rope,
+        ):
+            return False
+        self.tables.fork_all(attn, kv_cache, swa_metadata, attn_metadata)
+        sparse_mla_decode_local(
+            query,
+            swa_k_cache,
+            kv_cache,
+            local,
+            output,
+            cast(float, bmm1_scale),
+            cast(float, bmm2_scale),
+            attn.attn_sink,
+            q_rope,
+        )
+        return True
