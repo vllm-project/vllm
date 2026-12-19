@@ -167,10 +167,10 @@ class EngramConfig:
             from vllm.platforms import current_platform
 
             if field != "ple_layer_ids" or not (
-                current_platform.is_cuda() or current_platform.is_xpu()
+                current_platform.is_cuda_alike() or current_platform.is_xpu()
             ):
                 raise ValueError(
-                    "disk_offload requires a Qwen4Exp model on CUDA or XPU"
+                    "disk_offload requires a Qwen4Exp model on CUDA, ROCm, or XPU"
                 )
         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
             raise ValueError(
