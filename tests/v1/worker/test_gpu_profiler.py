@@ -142,6 +142,38 @@ def test_torch_profiler_records_each_profile_round(tmp_path):
         } == {f"run_{run}"}
 
 
+@pytest.mark.parametrize("delay_iterations", [0, 1, 2])
+def test_torch_profiler_skips_requested_worker_iterations(tmp_path, delay_iterations):
+    wrapper = TorchProfilerWrapper(
+        ProfilerConfig(
+            profiler="torch",
+            torch_profiler_dir=str(tmp_path),
+            torch_profiler_use_gzip=False,
+            torch_profiler_with_stack=False,
+        ),
+        worker_name="worker",
+        local_rank=1,
+        activities=["CPU"],
+    )
+    wrapper.start(delay_iterations=delay_iterations, max_iterations=2)
+    try:
+        for step in range(delay_iterations + 3):
+            wrapper.step()
+            with torch.profiler.record_function(f"worker_step_{step}"):
+                pass
+    finally:
+        wrapper.stop()
+
+    (trace,) = tmp_path.glob("*.pt.trace.json")
+    with trace.open(encoding="utf-8", errors="replace") as f:
+        events = json.load(f)["traceEvents"]
+    assert {
+        event["name"]
+        for event in events
+        if event.get("name", "").startswith("worker_step_")
+    } == {f"worker_step_{delay_iterations}", f"worker_step_{delay_iterations + 1}"}
+
+
 @pytest.mark.parametrize(
     "activities", [["CPU", "CUDA"], ["CUDA"], ["CPU", "XPU"], ["XPU"]]
 )
@@ -446,25 +478,18 @@ def test_stop_waits_for_inflight_start(default_profiler_config):
 
 
 def test_delayed_start(default_profiler_config):
-    """Test that profiler waits for N steps before actually starting."""
     default_profiler_config.delay_iterations = 2
     profiler = ConcreteWorkerProfiler(default_profiler_config)
-
-    # User requests start
     profiler.start()
+    assert not profiler.is_running
 
-    # Should be active (request accepted) but not running (waiting for delay)
-    assert profiler._active is True
-    assert profiler._running is False
+    for _ in range(2):
+        profiler.step()
+        assert not profiler.is_running
     assert profiler.start_call_count == 0
 
-    # Step 1
     profiler.step()
-    assert profiler._running is False
-
-    # Step 2 (Threshold reached)
-    profiler.step()
-    assert profiler._running is True
+    assert profiler.is_running
     assert profiler.start_call_count == 1
 
 
@@ -521,33 +546,19 @@ def test_restart_after_max_iterations(default_profiler_config):
 
 
 def test_delayed_start_and_max_iters(default_profiler_config):
-    """Test combined delayed start and max iterations."""
     default_profiler_config.delay_iterations = 2
     default_profiler_config.max_iterations = 2
     profiler = ConcreteWorkerProfiler(default_profiler_config)
     profiler.start()
 
-    # Step 1
+    for _ in range(2):
+        profiler.step()
+        assert not profiler.is_running
+    for _ in range(2):
+        profiler.step()
+        assert profiler.is_running
     profiler.step()
-    assert profiler._running is False
-    assert profiler._active is True
-
-    # Step 2 (Starts now)
-    profiler.step()
-    assert profiler._profiling_for_iters == 1
-    assert profiler._running is True
-    assert profiler._active is True
-
-    # Next iteration
-    profiler.step()
-    assert profiler._profiling_for_iters == 2
-    assert profiler._running is True
-
-    # Iteration 2 (exceeds max)
-    profiler.step()
-
-    # Should have stopped now
-    assert profiler._running is False
+    assert not profiler.is_running
     assert profiler.stop_call_count == 1
 
 
@@ -1109,14 +1120,14 @@ class TestProtonProfilerWrapper:
         wrapper.start()
         wrapper.set_output_name("duplicate")
         wrapper.start()
-        for _ in range(delay):
+        for _ in range(delay + 1):
             wrapper.step()
         wrapper.stop()
         assert len(list(tmp_path.glob("proton_first_*.hatchet"))) == 1
         assert not list(tmp_path.glob("proton_duplicate_*"))
         wrapper.set_output_name("second")
         wrapper.start()
-        for _ in range(delay):
+        for _ in range(delay + 1):
             wrapper.step()
         wrapper.stop()
         assert len(list(tmp_path.glob("proton_second_*.hatchet"))) == 1
