@@ -6,7 +6,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.v1.attention.utils import create_vllm_config
+from tests.v1.attention.utils import (
+    BatchSpec,
+    create_common_attn_metadata,
+    create_vllm_config,
+)
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import SpeculativeConfig
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -562,6 +566,7 @@ def test_zero_token_pcp_rank_participates_in_compressed_mapping_gather(monkeypat
     builder.cp_kv_cache_interleave_size = 1
     builder.kv_cache_spec = SimpleNamespace(block_size=64, num_states=64)
     builder.compressed_slot_mapping_buffer = torch.zeros(8, dtype=torch.int64)
+    builder.pcp_compressed_slot_mapping_buffer = torch.empty(32, dtype=torch.int64)
 
     def fake_get_compressed_slot_mapping(
         num_tokens,
@@ -584,23 +589,35 @@ def test_zero_token_pcp_rank_participates_in_compressed_mapping_gather(monkeypat
 
     gathered_slot_mapping = torch.tensor([123, -1, -1, -1], dtype=torch.int64)
 
-    class FakePCPGroup:
-        def __init__(self):
-            self.calls = 0
+    fake_device_group = object()
+    gather_calls = 0
 
-        def all_gather(self, tensor, dim=0):
-            self.calls += 1
-            assert dim == 0
-            torch.testing.assert_close(tensor, torch.tensor([-1]))
-            return gathered_slot_mapping
+    def fake_all_gather_into_tensor(output_tensor, input_tensor, group=None):
+        nonlocal gather_calls
+        gather_calls += 1
+        assert group is fake_device_group
+        assert (
+            output_tensor.data_ptr()
+            == builder.pcp_compressed_slot_mapping_buffer.data_ptr()
+        )
+        torch.testing.assert_close(input_tensor, torch.tensor([-1]))
+        output_tensor.copy_(gathered_slot_mapping)
 
-    fake_pcp_group = FakePCPGroup()
     monkeypatch.setattr(
         indexer_module,
         "get_compressed_slot_mapping",
         fake_get_compressed_slot_mapping,
     )
-    monkeypatch.setattr(indexer_module, "get_pcp_group", lambda: fake_pcp_group)
+    monkeypatch.setattr(
+        indexer_module,
+        "get_pcp_group",
+        lambda: SimpleNamespace(device_group=fake_device_group),
+    )
+    monkeypatch.setattr(
+        indexer_module.dist,
+        "all_gather_into_tensor",
+        fake_all_gather_into_tensor,
+    )
 
     query_start_loc = torch.tensor([0, 0], dtype=torch.int32)
     seq_lens = torch.tensor([16], dtype=torch.int32)
@@ -621,11 +638,15 @@ def test_zero_token_pcp_rank_participates_in_compressed_mapping_gather(monkeypat
 
     metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
 
-    assert fake_pcp_group.calls == 1
+    assert gather_calls == 1
     assert metadata.num_decodes == 0
     assert metadata.num_decode_tokens == 0
     assert metadata.num_prefills == 0
     assert metadata.num_prefill_tokens == 0
+    assert (
+        metadata.slot_mapping.data_ptr()
+        == builder.pcp_compressed_slot_mapping_buffer.data_ptr()
+    )
     torch.testing.assert_close(metadata.slot_mapping, gathered_slot_mapping)
 
 
@@ -816,3 +837,43 @@ def test_indexer_expanded_block_table_sized_by_decode_tokens():
     )
 
     assert builder.expanded_block_table_buffer.shape == (8, block_table_width)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_indexer_pcp_replay_capture_fits_local_request_segments(dist_init):
+    """PCP replay capture can present two short segments per scheduled request."""
+    device = torch.device("cuda")
+    config = create_vllm_config(
+        max_model_len=1024, max_num_seqs=8, max_num_batched_tokens=8192
+    )
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=5
+    )
+    # Uncompressed metadata does not communicate, so one real process group
+    # suffices to exercise the rank-local capture allocation and build.
+    spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[104] * 16, query_lens=[4] * 16),
+        block_size=64,
+        device=device,
+        arange_block_indices=True,
+    )
+    common.is_prefilling = torch.zeros(16, dtype=torch.bool)
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=spec,
+        layer_names=["dummy"],
+        vllm_config=config,
+        device=device,
+        block_table_width=common.block_table_tensor.shape[1],
+    )
+
+    metadata = builder.build(0, common)
+
+    assert metadata.num_decodes == 16
+    assert metadata.num_decode_tokens == 64
+    assert metadata.num_prefills == 0
+    assert metadata.decode is not None
+    assert builder.expanded_block_table_buffer.shape == (96, 2)

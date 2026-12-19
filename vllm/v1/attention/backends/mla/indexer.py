@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
@@ -1153,10 +1154,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.dcp_rank_tensor = torch.tensor(
             self.dcp_rank, dtype=torch.int32, device=self.device
         )
-        # Only decode tokens are expanded: at most next_n per request. Allocated
-        # after the memory profile, so it must not scale with the token budget.
+        # PCP replay capture can use both local segments of each request as
+        # short decode rows. Keep this bounded by request count, not token budget.
+        max_local_reqs = scheduler_config.max_num_seqs * (2 if self.use_pcp else 1)
         max_decode_tokens = min(
-            scheduler_config.max_num_seqs * next_n,
+            max_local_reqs * next_n,
             scheduler_config.max_num_batched_tokens,
         )
         self.expanded_block_table_buffer = torch.zeros(
@@ -1208,6 +1210,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 dtype=torch.int64,
                 device=self.device,
             )
+            if self.use_pcp:
+                self.pcp_compressed_slot_mapping_buffer = torch.empty(
+                    scheduler_config.max_num_batched_tokens * self.pcp_world_size,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
             # Buffer for compressed seq_lens in decode path
             self.expanded_seq_lens_buffer = torch.zeros(
                 (scheduler_config.max_num_batched_tokens,),
@@ -1571,9 +1579,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 cp_interleave=self.cp_kv_cache_interleave_size,
             )
             if common_attn_metadata.pcp_partitioned:
-                compressed_slot_mapping = get_pcp_group().all_gather(
+                compressed_slot_mapping = self.pcp_compressed_slot_mapping_buffer[
+                    : padded_num_tokens * self.pcp_world_size
+                ]
+                dist.all_gather_into_tensor(
+                    compressed_slot_mapping,
                     self.compressed_slot_mapping_buffer[:padded_num_tokens],
-                    dim=0,
+                    group=get_pcp_group().device_group,
                 )
 
         # PCP decode sharding keeps a zero-token placeholder on ranks that own
