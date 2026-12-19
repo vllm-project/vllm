@@ -7,6 +7,7 @@ from http import HTTPStatus
 
 import httpx
 import numpy as np
+import pybase64
 import pytest
 import pytest_asyncio
 from PIL import Image
@@ -14,6 +15,7 @@ from PIL import Image
 from tests.entrypoints.unit_tests.scale_out.render.test_render import (
     MODEL_NAME,
 )
+from tests.multimodal.utils import create_webm_video
 from tests.utils import RemoteLaunchRenderServer
 from vllm.multimodal.utils import encode_image_url, encode_video_url
 from vllm.tokenizers import get_tokenizer
@@ -940,6 +942,30 @@ LLAVA_OV_MODEL = "llava-hf/llava-onevision-qwen2-7b-ov-hf"
 def qwen2_vl_server():
     with RemoteLaunchRenderServer(QWEN2_VL_MODEL, []) as remote_server:
         yield remote_server
+
+
+def test_chat_render_samples_variable_fps_webm(qwen2_vl_server):
+    video_tokens = []
+    for variable_fps in (False, True):
+        data = create_webm_video(num_frames=150, fps=25, variable_fps=variable_fps)
+        url = "data:video/webm;base64," + pybase64.b64encode_as_string(data)
+        response = httpx.post(
+            qwen2_vl_server.url_for("v1/chat/completions/render"),
+            json={
+                "model": QWEN2_VL_MODEL,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "video_url", "video_url": {"url": url}}],
+                    }
+                ],
+            },
+            timeout=120,
+        )
+        assert response.status_code == HTTPStatus.OK, response.text
+        placeholders = response.json()["features"]["mm_placeholders"]
+        video_tokens.append(placeholders["video"][0]["length"])
+    assert video_tokens[0] == video_tokens[1]
 
 
 @pytest.fixture(scope="module")

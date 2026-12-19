@@ -55,10 +55,10 @@ from vllm.transformers_utils.processor import get_video_processor_cls_name_from_
 
 from .utils import (
     create_edit_list_trimmed_video,
-    create_live_webm_video,
     create_long_gop_video,
     create_raw_h264_video,
     create_video_from_image,
+    create_webm_video,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -1634,7 +1634,7 @@ def test_video_backend_handles_broken_frames(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize(
     "make_video",
-    [create_long_gop_video, create_live_webm_video, create_raw_h264_video],
+    [create_long_gop_video, create_webm_video, create_raw_h264_video],
 )
 @pytest.mark.parametrize("loader,fps", [(VideoBackend, -1), (Qwen2VLVideoBackend, 2)])
 def test_opencv_reuses_capture_for_metadata(make_video, loader, fps, monkeypatch):
@@ -1727,7 +1727,7 @@ def test_opencv_demux_counts_frames_when_video_header_lacks_metadata(
         m.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
         loader = VIDEO_LOADER_REGISTRY.load("opencv")
 
-        webm_data = create_live_webm_video(num_frames=20, fps=10)
+        webm_data = create_webm_video(num_frames=20, fps=10)
         frames, metadata = loader.load_bytes(webm_data, backend="opencv")
         assert frames.shape[0] == 20
         assert metadata["total_num_frames"] == 20
@@ -1743,6 +1743,32 @@ def test_opencv_demux_counts_frames_when_video_header_lacks_metadata(
         qwen_frames, qwen_metadata = Qwen2VLVideoBackend.load_bytes(webm_data)
         assert qwen_metadata["total_num_frames"] == 20
         assert qwen_frames.shape[0] >= 4
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_opencv_samples_variable_fps_webm(live):
+    data = create_webm_video(num_frames=150, fps=25, live=live, variable_fps=True)
+
+    frames, metadata = Qwen3VLVideoBackend.load_bytes(data)
+
+    assert frames.shape[0] == 12
+    assert metadata["total_num_frames"] == 150
+    assert metadata["fps"] == pytest.approx(24.94, abs=0.01)
+    assert metadata["duration"] == pytest.approx(6.014, abs=0.001)
+    assert metadata["frames_indices"][-1] == 149
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_opencv_reads_variable_fps_av1_webm_metadata(live):
+    data = create_webm_video(
+        num_frames=150, fps=25, live=live, variable_fps=True, codec="libsvtav1"
+    )
+
+    metadata = OpenCVVideoBackendMixin.get_video_metadata(data)
+
+    assert metadata.total_frames_num == 150
+    assert metadata.original_fps == pytest.approx(24.94, abs=0.01)
+    assert metadata.duration == pytest.approx(6.014, abs=0.001)
 
 
 # ============================================================================
