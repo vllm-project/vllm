@@ -119,15 +119,21 @@ def _decode_swa_meta_kernel(
     tl.store(lens_ptr + rows, swa_len, mask=in_batch)
 
     p = start[:, None] + cols[None, :]
+    # In-window positions are nonnegative and block_size is positive.
+    p_unsigned = p.to(tl.uint32)
+    page_size = tl.cast(block_size, tl.uint32)
+    page_idx = (p_unsigned // page_size).to(tl.int32)
+    page_offset = (p_unsigned % page_size).to(tl.int32)
+
     inside = (cols[None, :] < swa_len[:, None]) & (cols[None, :] < WIDTH)
     # inside is false in every row that is not valid, so the request index of
     # a padded token is never used for an address.
     block = tl.load(
-        block_table_ptr + req[:, None] * block_table_stride + p // block_size,
+        block_table_ptr + req[:, None] * block_table_stride + page_idx,
         mask=inside,
         other=0,
     )
-    slots = tl.where(inside, block * block_size + p % block_size, -1)
+    slots = tl.where(inside, block * block_size + page_offset, -1)
     tl.store(
         indices_ptr + rows[:, None] * indices_stride + cols[None, :],
         slots,
