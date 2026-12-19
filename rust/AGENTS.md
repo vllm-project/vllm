@@ -20,7 +20,7 @@ Model-specific behavior lives in that model's renderer, parser, or processor mod
 | `vllm-engine-core-client` | ZMQ transport and the MessagePack protocol to the engine core |
 | `vllm-cmd` (`vllm-rs`) | CLI entry points and process wiring |
 
-The remaining crates are tooling and infrastructure (`vllm-metrics`, `vllm-tracing`, `vllm-build-info`, `vllm-managed-engine`, `vllm-mock-engine`, `vllm-bench`). Check `Cargo.toml` for the current dependency graph before adding a cross-crate dependency.
+The remaining crates are tooling and infrastructure (`vllm-metrics`, `vllm-tracing`, `vllm-build-info`, `vllm-managed-engine`, `vllm-mock-engine`, `vllm-bench`, `vllm-mm-cache`, `vllm-remote-llm`, `vllm-shm-object-storage`). Check `Cargo.toml` for the current dependency graph before adding a cross-crate dependency.
 
 ## Design principles
 
