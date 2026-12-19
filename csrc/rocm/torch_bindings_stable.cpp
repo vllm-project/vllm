@@ -117,6 +117,25 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "Tensor w2_scale, Tensor? w2_zp) -> ()");
 #endif
 
+#ifdef VLLM_ROCM_GFX942
+  // W4A16 group-32 MoE GEMM for CDNA3 (gfx942) on the w4_cdna_pack layout.
+  rocm_ops.def(
+      "moe_w4_gemm_cdna(Tensor a, Tensor! c, Tensor wd, Tensor sz, "
+      "Tensor topk_weights, Tensor sorted_token_ids, Tensor expert_ids, "
+      "Tensor num_tokens_post_padded, int a_div, int output_topk, "
+      "int block_size_m, bool act) -> ()");
+  // MoE decode tail (top-k, gated shared expert) for CDNA3 (gfx942).
+  rocm_ops.def(
+      "moe_decode_tail_cdna(Tensor logits, Tensor gate_up, Tensor w_down, "
+      "Tensor! out, Tensor! topk_w, Tensor! topk_ids, bool renormalize) -> ()");
+  // Gated DeltaNet speculative decode update for CDNA3 (gfx942).
+  rocm_ops.def(
+      "gdn_mtp_decode_cdna(Tensor mixed_qkv, Tensor a, Tensor b, Tensor A_log, "
+      "Tensor dt_bias, Tensor state_indices, Tensor cu_seqlens, "
+      "Tensor num_accepted, Tensor! state, Tensor! out, Tensor! sum_sq, "
+      "int num_splits, float scale) -> ()");
+#endif
+
 #ifdef VLLM_ROCM_RDNA_ATTN
   // RDNA decode attention (gfx1150..gfx1153, RDNA4).
   rocm_ops.def("rdna_decode_configs() -> int[]");
@@ -168,6 +187,11 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
 #endif
 #ifdef VLLM_ROCM_GFX11
   rocm_ops.impl("moe_w4a8_decode_rdna3", TORCH_BOX(&moe_w4a8_decode_rdna3));
+#endif
+#ifdef VLLM_ROCM_GFX942
+  rocm_ops.impl("moe_w4_gemm_cdna", TORCH_BOX(&moe_w4_gemm_cdna));
+  rocm_ops.impl("moe_decode_tail_cdna", TORCH_BOX(&moe_decode_tail_cdna));
+  rocm_ops.impl("gdn_mtp_decode_cdna", TORCH_BOX(&gdn_mtp_decode_cdna));
 #endif
 #ifdef VLLM_ROCM_RDNA_ATTN
   rocm_ops.impl("rdna_decode_attn", TORCH_BOX(&rdna_decode_attn));

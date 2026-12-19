@@ -11,6 +11,9 @@ import torch
 import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    _gdn_mtp_decode_cdna,
+)
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     fused_sigmoid_gating_delta_rule_update,
@@ -371,7 +374,7 @@ def test_fused_post_conv_int64_token_offset():
     ],
 )
 @pytest.mark.parametrize("output_gate_activation", ["silu", "sigmoid"])
-@pytest.mark.parametrize("impl", ["cuda", "triton"])
+@pytest.mark.parametrize("impl", ["cuda", "triton", "cdna"])
 @torch.inference_mode()
 def test_fused_gdn_decode_post_conv_mtp_head_ratios(
     head_ratio: int,
@@ -386,11 +389,13 @@ def test_fused_gdn_decode_post_conv_mtp_head_ratios(
         pytest.skip("fused GDN decode MTP requires compute capability 8.0+")
     if impl == "cuda" and not hasattr(torch.ops._C, "fused_gdn_decode_post_conv_mtp"):
         pytest.skip("fused GDN decode MTP op is not built")
-    fused_mtp_decode = (
-        ops.fused_gdn_decode_post_conv_mtp
-        if impl == "cuda"
-        else fused_gdn_decode_post_conv_mtp_triton
-    )
+    if impl == "cdna" and not hasattr(torch.ops._rocm_C, "gdn_mtp_decode_cdna"):
+        pytest.skip("CDNA3 GDN MTP op is not built")
+    fused_mtp_decode = {
+        "cuda": ops.fused_gdn_decode_post_conv_mtp,
+        "triton": fused_gdn_decode_post_conv_mtp_triton,
+        "cdna": _gdn_mtp_decode_cdna,
+    }[impl]
 
     torch.manual_seed(0)
     device = "cuda"
