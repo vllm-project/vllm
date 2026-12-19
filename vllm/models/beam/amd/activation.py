@@ -19,6 +19,7 @@ def _silu_mul_kernel(X, Y, size, width: tl.constexpr, BLOCK: tl.constexpr):
 
 def beam_silu_mul(x: torch.Tensor) -> torch.Tensor:
     """Compute SiLU and multiplication in FP32, rounding only the product."""
+    x = x.contiguous()
     width = x.shape[-1] // 2
     output = torch.empty((*x.shape[:-1], width), dtype=x.dtype, device=x.device)
     if output.numel():
