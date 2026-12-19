@@ -81,6 +81,25 @@ steps:
   commands:
     - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
 
+- label: ":nvidia: (B200) FlashInfer TP backend selection"
+  key: flashinfer-tp-backend-b200
+  device: b200-k8s
+  num_devices: 2
+  timeout_in_minutes: 15
+  source_file_dependencies:
+    - vllm/config/attention.py
+    - vllm/distributed/parallel_state.py
+    - vllm/utils/flashinfer.py
+    - vllm/v1/attention
+    - vllm/v1/worker/gpu_worker.py
+    - tests/v1/attention/test_trtllm_attention_integration.py
+    - tests/v1/attention/trtllm_tp_helpers.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - >-
+      pytest -v -s tests/v1/attention/test_trtllm_attention_integration.py
+      -k tp_artifactory_mismatch
+
 - label: ":nvidia: (B200) V1 Attention"
   key: v1-attention-b200
   automatic_shard: true
