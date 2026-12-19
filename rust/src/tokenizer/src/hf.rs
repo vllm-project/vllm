@@ -103,6 +103,7 @@ pub struct HuggingFaceTokenizer {
     special_token_ids: Arc<[u32]>,
     added_vocab: Box<[(String, u32)]>,
     vocab_size: usize,
+    max_token_len: usize,
 }
 
 impl HuggingFaceTokenizer {
@@ -129,6 +130,7 @@ impl HuggingFaceTokenizer {
         };
         // HF materializes the merged vocabulary to count it, so cache the result.
         let vocab_size = tokenizer.get_vocab_size(true);
+        let max_token_len = tokenizer.get_vocab(true).keys().map(|s| s.len()).max().unwrap_or(0);
         // Clone rather than rebuild with `add_tokens`, which would reassign IDs.
         let mut non_special_added_vocabulary = tokenizer.get_added_vocabulary().clone();
         non_special_added_vocabulary.set_encode_special_tokens(true);
@@ -140,6 +142,7 @@ impl HuggingFaceTokenizer {
             special_token_ids,
             added_vocab,
             vocab_size,
+            max_token_len,
         }
     }
 
@@ -174,6 +177,15 @@ impl HuggingFaceTokenizer {
                 .iter()
                 .filter(|(token, _)| tokenizer.model().token_to_id(token).is_none())
                 .count();
+        let model = tokenizer.model();
+        let max_model_token_len = (0..model.vocab_size() as u32)
+            .filter_map(|id| model.id_to_token(id))
+            .map(|s| s.len())
+            .max()
+            .unwrap_or(0);
+        let max_added_token_len =
+            added_vocab.iter().map(|(token, _)| token.len()).max().unwrap_or(0);
+        let max_token_len = max_model_token_len.max(max_added_token_len);
         let backend = if byte_level {
             // fastokens rejects non-contiguous model vocabularies, so this covers
             // every defined ID; decoding looks up any ID past it in the vocabulary.
@@ -192,6 +204,7 @@ impl HuggingFaceTokenizer {
             special_token_ids,
             added_vocab,
             vocab_size,
+            max_token_len,
         }
     }
 
@@ -343,6 +356,10 @@ impl Tokenizer for HuggingFaceTokenizer {
 
     fn is_special_id(&self, token_id: u32) -> bool {
         self.special_token_ids.binary_search(&token_id).is_ok()
+    }
+
+    fn estimate_min_token(&self, text: &str) -> usize {
+        text.len().checked_div(self.max_token_len).unwrap_or(0)
     }
 
     fn create_decode_stream(
@@ -819,6 +836,12 @@ mod tests {
         let fast = HuggingFaceTokenizer::new_fastokens(&path).unwrap();
         assert_eq!(fast.vocab_size(), hf.vocab_size());
         assert_eq!(fast.vocab_size(), 10);
+        assert_eq!(fast.estimate_min_token(""), 0);
+        assert_eq!(hf.estimate_min_token(""), 0);
+        assert_eq!(fast.max_token_len, hf.max_token_len);
+        let text = "a".repeat(fast.max_token_len * 4 + 2);
+        assert_eq!(fast.estimate_min_token(&text), 4);
+        assert_eq!(hf.estimate_min_token(&text), 4);
         assert_eq!(
             fast.encode("hello<|im_end|>", false).unwrap(),
             hf.encode("hello<|im_end|>", false).unwrap()
