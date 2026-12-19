@@ -1120,10 +1120,14 @@ class Step5DSAAttentionBackend(Step5SplitKVFlashAttentionBackend):
             and config.kernel_config.step5_attention_backend == "prims_ts"
         ):
             return capability in _PRIMS_TS_CAPABILITIES
-        return capability in (
-            DeviceCapability(9, 0),
-            DeviceCapability(10, 0),
-            DeviceCapability(10, 3),
+        return (
+            capability
+            in (
+                DeviceCapability(9, 0),
+                DeviceCapability(10, 0),
+                DeviceCapability(10, 3),
+            )
+            or capability.major == 12
         )
 
     @staticmethod
