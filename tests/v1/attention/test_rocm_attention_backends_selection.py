@@ -445,7 +445,7 @@ def test_aiter_unified_attention_capture_preserves_query_start_locations(
         (
             {"VLLM_ROCM_USE_AITER": "1"},
             None,
-            AttentionBackendEnum.ROCM_ATTN.get_path(),
+            AttentionBackendEnum.ROCM_AITER_FA.get_path(),
         ),
         # Test Case 7: VLLM_ROCM_USE_AITER=1 + explicit TRITON_ATTN
         (
@@ -496,6 +496,11 @@ def test_standard_attention_backend_selection(
     import vllm.envs as envs
 
     importlib.reload(envs)
+    # rocm_aiter_ops caches its env flags at import time.
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", envs.VLLM_ROCM_USE_AITER)
+    monkeypatch.setattr(rocm_aiter_ops, "_MHA_ENABLED", envs.VLLM_ROCM_USE_AITER_MHA)
 
     # Convert string backend to enum if provided
     backend_enum = None
@@ -586,6 +591,61 @@ def test_rdna_prefers_triton_attn(
     config = AttentionSelectorConfig(**{**_AUTO_KV, **selector_kwargs})
     backend_path = rocm.RocmPlatform.get_attn_backend_cls(
         selected_backend=selected_backend, attn_selector_config=config
+    )
+    assert backend_path == expected_backend.get_path()
+
+
+def test_aiter_fa_rejected_head_size_falls_back_to_rocm_attn(
+    mock_vllm_config,
+    mock_get_cdna_version,
+    cleared_attention_selector_cache,
+    monkeypatch,
+):
+    """With AITER MHA on, a head size AITER FA rejects still gets ROCM_ATTN."""
+    import vllm.platforms.rocm as rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: False)
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    monkeypatch.setattr(rocm_aiter_ops, "_MHA_ENABLED", True)
+    config = AttentionSelectorConfig(**{**_AUTO_KV, "head_size": 96})
+    backend_path = rocm.RocmPlatform.get_attn_backend_cls(
+        selected_backend=None, attn_selector_config=config
+    )
+    assert backend_path == AttentionBackendEnum.ROCM_ATTN.get_path()
+
+
+@pytest.mark.parametrize(
+    "cdna_version, has_sink, expected_backend",
+    [
+        (3, False, AttentionBackendEnum.ROCM_AITER_FA),
+        (4, False, AttentionBackendEnum.ROCM_AITER_FA),
+        # gfx1250 is unmeasured, so it keeps main's order: ROCM_ATTN first, and
+        # AITER FA next for layers ROCM_ATTN rejects, such as attention sinks.
+        (5, False, AttentionBackendEnum.ROCM_ATTN),
+        (5, True, AttentionBackendEnum.ROCM_AITER_FA),
+    ],
+)
+def test_aiter_fa_priority_by_cdna_version(
+    cdna_version,
+    has_sink,
+    expected_backend,
+    mock_vllm_config,
+    cleared_attention_selector_cache,
+    monkeypatch,
+):
+    import vllm.platforms.rocm as rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm, "get_cdna_version", lambda: cdna_version)
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: False)
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    monkeypatch.setattr(rocm_aiter_ops, "_MHA_ENABLED", True)
+    config = AttentionSelectorConfig(**{**_AUTO_KV, "has_sink": has_sink})
+    backend_path = rocm.RocmPlatform.get_attn_backend_cls(
+        selected_backend=None, attn_selector_config=config
     )
     assert backend_path == expected_backend.get_path()
 
