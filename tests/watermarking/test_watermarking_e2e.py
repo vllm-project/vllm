@@ -6,7 +6,11 @@ import pytest
 from vllm import SamplingParams
 from vllm.platforms import current_platform
 from vllm.v1.metrics.reader import Counter
-from vllm.v1.watermarking import DualKeyGumbelWatermarkDetector, GumbelWatermarkDetector
+from vllm.v1.watermarking import (
+    DualKeyGumbelWatermarkDetector,
+    GumbelWatermarkDetector,
+    SBWWatermarkDetector,
+)
 
 
 @pytest.mark.parametrize("enforce", [False, True])
@@ -196,8 +200,6 @@ def test_sbw_greedy_decoding_is_watermarked(vllm_runner):
     signal is embedded even without sampling randomness. Gumbel requires
     temperature > 0 because its noise needs the randomness from sampling.
     """
-    from vllm.v1.watermarking import SBWWatermarkDetector
-
     watermark_config = {"key": 42, "algorithm": "sbw", "context_width": 4}
     detector = SBWWatermarkDetector(
         key=watermark_config["key"], context_width=watermark_config["context_width"]
@@ -210,6 +212,7 @@ def test_sbw_greedy_decoding_is_watermarked(vllm_runner):
         enforce_eager=True,
         max_model_len=512,
         gpu_memory_utilization=0.2,
+        disable_log_stats=False,
     )
     request = "Tell me a story about an explorer who discovers a mysterious island."
     # temperature=0 is greedy decoding
@@ -221,6 +224,19 @@ def test_sbw_greedy_decoding_is_watermarked(vllm_runner):
     with runner:
         output_greedy_wm = runner.llm.generate(request, params_greedy_wm)
         output_greedy_no_wm = runner.llm.generate(request, params_greedy_no_wm)
+        metrics = runner.llm.get_metrics()
+
+    # Greedy rows count as watermarked: SBW biases the argmax, so the
+    # resolved capability, not the temperature, decides the counter.
+    counters = [m for m in metrics if isinstance(m, Counter)]
+    status = {
+        m.labels["status"]: m.value
+        for m in counters
+        if m.name == "vllm:watermark_requests" and m.value
+    }
+    assert status == {"watermarked": 1, "not_watermarked": 1}
+    num_success = sum(m.value for m in counters if m.name == "vllm:request_success")
+    assert sum(status.values()) == num_success
 
     result_greedy_wm = detector.detect(list(output_greedy_wm[0].outputs[0].token_ids))
     result_greedy_no_wm = detector.detect(
@@ -246,7 +262,6 @@ def test_sbw_beam_search_is_watermarked(vllm_runner):
     default the request runs unwatermarked with a warning.
     """
     from vllm.sampling_params import BeamSearchParams
-    from vllm.v1.watermarking import SBWWatermarkDetector
 
     watermark_config = {"key": 42, "algorithm": "sbw", "context_width": 4}
     detector = SBWWatermarkDetector(key=42, context_width=4)
