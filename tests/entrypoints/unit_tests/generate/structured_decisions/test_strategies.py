@@ -144,8 +144,14 @@ def test_strategy_selection():
         "Gemma4UnifiedForConditionalGeneration",
     ):
         assert select_read_strategy(model(gemma4), generate) is NextTokenStrategy
-    with pytest.raises(ValueError, match="does not support LlamaForCausalLM"):
-        select_read_strategy(model("LlamaForCausalLM"), generate)
+    llama = "LlamaForCausalLM"
+    assert select_read_strategy(model(llama), generate) is NextTokenStrategy
+    assert (
+        select_read_strategy(model(llama, "processed_logprobs"), generate)
+        is NextTokenStrategy
+    )
+    with pytest.raises(ValueError, match="does not support UnknownForCausalLM"):
+        select_read_strategy(model("UnknownForCausalLM"), generate)
     with pytest.raises(ValueError, match="not raw_logits"):
         select_read_strategy(model(qwen, "raw_logits"), generate)
     # A generative architecture served as a pooling model has no read strategy.
@@ -1997,8 +2003,8 @@ def test_knowline_invalid_marker(knowline_context, reason):
 @pytest.mark.parametrize(
     "knowline_context,template,level,reason",
     [
-        (None, None, logging.DEBUG, "does not support Llama"),
-        ({}, None, logging.WARNING, "not Llama"),
+        (None, None, logging.DEBUG, "does not support UnknownForCausalLM"),
+        ({}, None, logging.WARNING, "not UnknownForCausalLM"),
         ({}, "{{ messages[0].role }}", logging.WARNING, "dropped or duplicated"),
     ],
     indirect=["knowline_context"],
@@ -2010,9 +2016,9 @@ def test_knowline_disabled_endpoints(
     monkeypatch.setattr(logging.getLogger(logger), "propagate", True)
     engine = knowline_context.engine_client
     if template is None:
-        llama = model("LlamaForCausalLM")
-        llama.hf_config = engine.model_config.hf_config
-        engine.model_config = llama
+        unsupported = model("UnknownForCausalLM")
+        unsupported.hf_config = engine.model_config.hf_config
+        engine.model_config = unsupported
     state = State()
     state.online_renderer = knowline_context.online_renderer
     if template is not None:

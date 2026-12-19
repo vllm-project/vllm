@@ -3117,6 +3117,7 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Gemma4UnifiedForConditionalGeneration": NextTokenStrategy,
     "KananaVDecideModel": KananaVDecideStrategy,
     "Lfm2VlForConditionalGeneration": LiquidStrategy,
+    "LlamaForCausalLM": NextTokenStrategy,
     "Qwen3ForCausalLM": NextTokenStrategy,
     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
     "Qwen3_5ForSlotDecision": SlotLMStrategy,
