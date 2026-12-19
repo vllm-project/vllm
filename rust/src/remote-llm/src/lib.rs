@@ -330,7 +330,7 @@ async fn generate_outputs_from_proto(
                 terminal.and_then(|f| f.ec_transfer_params_json.as_deref()),
             )?,
             sampling_mask: None,
-            spec_decode_metrics: None,
+            spec_decode_chunks: Default::default(),
             routed_experts: Default::default(),
             aux_objects: None,
             timestamps: Default::default(),

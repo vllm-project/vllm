@@ -203,3 +203,30 @@ def test_ngram_verification_applies_logit_bias_and_min_p(
         unfiltered, _ = generate(prompts, SamplingParams(**stochastic))
         num_unfiltered_below = num_below_min_p(unfiltered)
         assert num_unfiltered_below > 0
+
+
+@single_gpu_only
+def test_ngram_metrics_survive_frontend_stop(vllm_runner):
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=64,
+        enforce_eager=True,
+        speculative_config={
+            "method": "ngram",
+            "prompt_lookup_min": 1,
+            "prompt_lookup_max": 3,
+            "num_speculative_tokens": 3,
+        },
+        per_request_spec_decode_metrics="detailed",
+    ) as runner:
+        [x] = runner.llm.get_tokenizer().encode("x", add_special_tokens=False)
+        # Force the target to accept each n-gram. Only the frontend recognizes
+        # the text stop after prefill and two verification outputs (1+4+4).
+        params = SamplingParams(
+            temperature=0, stop="x" * 9, allowed_token_ids=[x], max_tokens=16
+        )
+        [result] = runner.llm.generate({"prompt_token_ids": [x] * 12}, params)
+        [output] = result.outputs
+        assert output.stop_reason == "x" * 9
+        assert output.spec_decode_metrics is not None
+        assert output.spec_decode_metrics.per_step_accepted == [3, 3]

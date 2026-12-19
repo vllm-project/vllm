@@ -32,7 +32,11 @@ from vllm.tracing import (
 )
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.gc_utils import gc_untrack
-from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.engine import (
+    EngineCoreOutput,
+    EngineCoreRequest,
+    FinishReason,
+)
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
@@ -233,8 +237,7 @@ class RequestState:
         self.num_cached_tokens = 0
         self.num_cache_creation_tokens = 0
         self.remote_prefill_cached_tokens = remote_prefill_cached_tokens
-        # Per-sequence spec-decode accumulator; arrives once (on finish) via
-        # EngineCoreOutput, then attached to this sequence's CompletionOutput.
+        # Accumulate verification steps until this sequence finishes.
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 
         self.stats = (
@@ -835,8 +838,16 @@ class OutputProcessor:
                 req_state.observe_prefill(engine_core_output)
                 req_state.is_prefilling = False
 
-            if engine_core_output.spec_decode_metrics is not None:
-                req_state.spec_decode_metrics = engine_core_output.spec_decode_metrics
+            stats = engine_core_output.spec_decode_stats
+            if stats is not None:
+                if req_state.spec_decode_metrics is None:
+                    req_state.spec_decode_metrics = RequestSpecDecodeMetrics.new(
+                        stats.num_spec_tokens
+                    )
+                for drafted, accepted, verified in stats.steps:
+                    req_state.spec_decode_metrics.observe(
+                        drafted, accepted, verified, detailed=stats.detailed
+                    )
 
             request_error = None
             if (

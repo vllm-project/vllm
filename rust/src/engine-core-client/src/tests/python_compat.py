@@ -135,7 +135,7 @@ class EngineCoreOutput(
     num_nans_in_logits: int = 0
     mm_cache_miss_hashes: list[str] | None = None
     new_sampling_mask: object | None = None
-    spec_decode_metrics: object | None = None
+    spec_decode_stats: tuple[int, bool, list[tuple[int, int, int]]] | None = None
     prompt_token_id_logprobs: object | None = None
     error: RequestError | None = None
     watermarking: bool | None = None
@@ -299,6 +299,7 @@ outputs = EngineCoreOutputs(
             new_token_ids=[7, 8],
             finish_reason=FinishReason.ERROR,
             error=RequestError("engine_paused", "Generation is paused.", True),
+            spec_decode_stats=(3, True, [(3, 1, 2)]),
             watermarking=True,
             aux_objects=[("job/@none/ab", 0, 16)],
             routed_experts=[

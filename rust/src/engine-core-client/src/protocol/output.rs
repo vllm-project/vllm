@@ -139,10 +139,9 @@ pub struct EngineCoreOutput {
     pub mm_cache_miss_hashes: Option<Vec<String>>,
     #[serde(default)]
     pub new_sampling_mask: Option<MaybeWireSamplingMask>,
-    /// Per-request speculative-decoding acceptance metrics, set on the final
-    /// output when `--per-request-spec-decode-metrics` is enabled.
+    /// Verification steps for this request since its previous output.
     #[serde(default)]
-    pub spec_decode_metrics: Option<Box<RequestSpecDecodeMetrics>>,
+    pub spec_decode_stats: Option<Box<SpecDecodeOutputStats>>,
     /// Log probabilities of `SamplingParams.prompt_logprob_token_ids`, set on
     /// the first output of a request that asked for them.
     #[serde(default)]
@@ -200,6 +199,22 @@ impl RequestError {
     pub fn is_validation_error(&self) -> bool {
         self.code == Self::VALIDATION_ERROR
     }
+}
+
+/// One verification step, serialized in the engine's (drafted, accepted, verified) order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize_tuple, Deserialize_tuple)]
+pub struct SpecDecodeStep {
+    pub drafted: u64,
+    pub accepted: u32,
+    pub verified: u64,
+}
+
+/// Compact engine wire format for speculative decoding statistics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize_tuple, Deserialize_tuple)]
+pub struct SpecDecodeOutputStats {
+    pub num_spec_tokens: u32,
+    pub detailed: bool,
+    pub steps: Vec<SpecDecodeStep>,
 }
 
 /// Raw per-sequence speculative-decoding accumulator.
@@ -568,6 +583,36 @@ mod tests {
     use crate::protocol::{decode_msgpack, encode_msgpack};
 
     #[test]
+    fn invalid_acceptance_count_does_not_break_batch_decode() {
+        let outputs = WireEngineCoreOutputs {
+            outputs: vec![
+                EngineCoreOutput {
+                    request_id: "bad".into(),
+                    spec_decode_stats: Some(Box::new(SpecDecodeOutputStats {
+                        num_spec_tokens: 1,
+                        detailed: false,
+                        steps: vec![SpecDecodeStep {
+                            drafted: 2,
+                            accepted: 2,
+                            verified: 2,
+                        }],
+                    })),
+                    ..Default::default()
+                },
+                EngineCoreOutput {
+                    request_id: "healthy".into(),
+                    new_token_ids: vec![42],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let decoded: WireEngineCoreOutputs =
+            decode_msgpack(&encode_msgpack(&outputs).unwrap()).unwrap();
+        assert_eq!(decoded.outputs, outputs.outputs);
+    }
+
+    #[test]
     fn engine_core_outputs_roundtrip_finished_fields() {
         let outputs = WireEngineCoreOutputs {
             outputs: vec![EngineCoreOutput {
@@ -710,7 +755,7 @@ mod tests {
                             num_nans_in_logits: 0,
                             mm_cache_miss_hashes: None,
                             new_sampling_mask: None,
-                            spec_decode_metrics: None,
+                            spec_decode_stats: None,
                             prompt_token_id_logprobs: None,
                             error: None,
                             watermarking: None,

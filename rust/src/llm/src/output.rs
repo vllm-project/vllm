@@ -12,7 +12,8 @@ use futures::{Stream, StreamExt as _, pin_mut};
 use serde::{Deserialize, Serialize};
 use vllm_engine_core_client::protocol::logprobs::Logprobs;
 use vllm_engine_core_client::protocol::output::{
-    AuxObject, EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, StopReason,
+    AuxObject, EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics,
+    SpecDecodeOutputStats, SpecDecodeStep, StopReason,
 };
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
@@ -177,6 +178,85 @@ pub(crate) fn finish_reason_from_engine(
     })
 }
 
+/// Per-output verify steps, folded only after the consumer trims stop tokens.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpecDecodeChunks(Vec<(usize, Box<SpecDecodeOutputStats>)>);
+
+impl SpecDecodeChunks {
+    pub fn new(num_tokens: usize, stats: Option<Box<SpecDecodeOutputStats>>) -> Self {
+        Self(stats.map(|stats| (num_tokens, stats)).into_iter().collect())
+    }
+
+    fn append(&mut self, later: Self, num_tokens: usize) {
+        if later.0.is_empty() {
+            // Untracked tokens after a step must be trimmed before that step.
+            if let Some((count, _)) = self.0.last_mut() {
+                *count += num_tokens;
+            }
+        } else {
+            self.0.extend(later.0);
+        }
+    }
+
+    /// A stop within a step keeps the entire step's statistics.
+    pub fn drop_trailing(&mut self, mut num_tokens: usize) {
+        while num_tokens > 0
+            && let Some((count, _)) = self.0.last_mut()
+        {
+            if num_tokens < *count {
+                *count -= num_tokens;
+                break;
+            }
+            num_tokens -= *count;
+            self.0.pop();
+        }
+    }
+
+    /// Validate counts here so an invalid step fails only its own request.
+    pub fn fold_into(
+        self,
+        request_id: &str,
+        totals: &mut Option<RequestSpecDecodeMetrics>,
+    ) -> Result<()> {
+        for (_, stats) in self.0 {
+            let width = stats.num_spec_tokens;
+            let metrics = totals.get_or_insert_with(|| RequestSpecDecodeMetrics {
+                num_spec_tokens: u64::from(width),
+                histogram: vec![0; width as usize + 1],
+                ..Default::default()
+            });
+            if metrics.num_spec_tokens != u64::from(width) {
+                return Err(crate::Error::SpecDecodeWidthChanged {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            for SpecDecodeStep {
+                drafted,
+                accepted,
+                verified,
+            } in stats.steps
+            {
+                let bin = metrics.histogram.get_mut(accepted as usize).ok_or_else(|| {
+                    crate::Error::InvalidSpecDecodeCount {
+                        request_id: request_id.to_owned(),
+                        accepted,
+                        width,
+                    }
+                })?;
+                *bin += 1;
+                metrics.num_draft_tokens += drafted;
+                metrics.num_verified_tokens += verified;
+                if stats.detailed {
+                    metrics.per_step_drafted.push(drafted);
+                    metrics.per_step_accepted.push(u64::from(accepted));
+                    metrics.per_step_verified.push(verified);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Token and logprob output item returned by [`GenerateOutputStream`].
 ///
 /// Original Python output reference:
@@ -203,8 +283,8 @@ pub struct GenerateOutput {
     pub ec_transfer_params: Option<Box<serde_json::Value>>,
     /// Sampling support sets aligned one-to-one with `token_ids`.
     pub sampling_mask: Option<SamplingMask>,
-    /// Per-request speculative-decoding metrics, present on terminal outputs.
-    pub spec_decode_metrics: Option<Box<RequestSpecDecodeMetrics>>,
+    /// Verify steps aligned with the raw outputs in this delivery.
+    pub spec_decode_chunks: SpecDecodeChunks,
     /// Weight-version labels of `token_ids`. Consumers append the labels of
     /// every output they keep and build the spans when the request finishes,
     /// so text decoding can drop the labels of tokens cut off by a stop string.
@@ -258,6 +338,7 @@ impl GenerateOutput {
             next.prompt_info.is_none(),
             "only the first output carries prompt info"
         );
+        self.spec_decode_chunks.append(next.spec_decode_chunks, next.token_ids.len());
         self.token_ids.extend(next.token_ids);
         if let Some(next_logprobs) = next.logprobs {
             match &mut self.logprobs {
@@ -275,7 +356,6 @@ impl GenerateOutput {
         self.finish_reason = next.finish_reason;
         self.kv_transfer_params = next.kv_transfer_params;
         self.ec_transfer_params = next.ec_transfer_params;
-        self.spec_decode_metrics = next.spec_decode_metrics;
         self.weight_versions.append(next.weight_versions);
         self.routed_experts.append(next.routed_experts);
         self.aux_objects = next.aux_objects;
@@ -308,7 +388,7 @@ impl GenerateOutput {
             kv_transfer_params: None,
             ec_transfer_params: None,
             sampling_mask: None,
-            spec_decode_metrics: None,
+            spec_decode_chunks: Default::default(),
             weight_versions,
             routed_experts: AuxOutputRows::default(),
             aux_objects: None,
@@ -367,16 +447,18 @@ impl GenerateOutputStream {
     fn merge_delivery(&mut self, delivery: EngineCoreStreamDelivery) -> Result<GenerateOutput> {
         // Match rather than iterate, so the common single output is converted
         // without first being moved into an iterator.
-        let mut outputs = match delivery {
-            EngineCoreStreamDelivery::One(output) => return self.convert_output(output),
-            EngineCoreStreamDelivery::Many(outputs) => outputs.into_iter(),
-        };
-        let first = outputs.next().expect("deliveries are never empty");
-        let mut merged = self.convert_output(first)?;
-        for raw in outputs {
-            merged.merge(self.convert_output(raw)?);
+        match delivery {
+            EngineCoreStreamDelivery::One(output) => self.convert_output(output),
+            EngineCoreStreamDelivery::Many(outputs) => {
+                let mut outputs = outputs.into_iter();
+                let first = outputs.next().expect("deliveries are never empty");
+                let mut merged = self.convert_output(first)?;
+                for raw in outputs {
+                    merged.merge(self.convert_output(raw)?);
+                }
+                Ok(merged)
+            }
         }
-        Ok(merged)
     }
 
     /// Convert one raw engine-core output.
@@ -433,7 +515,11 @@ impl GenerateOutputStream {
         {
             self.request_metrics.record_finished(received_at, finish_reason.clone());
         }
-        let output = GenerateOutput {
+        Ok(GenerateOutput {
+            spec_decode_chunks: SpecDecodeChunks::new(
+                raw.new_token_ids.len(),
+                raw.spec_decode_stats,
+            ),
             request_id: raw.request_id,
             prompt_info: self.pending_prompt_info.take(),
             token_ids: raw.new_token_ids,
@@ -443,14 +529,11 @@ impl GenerateOutputStream {
             kv_transfer_params: raw.kv_transfer_params,
             ec_transfer_params: raw.ec_transfer_params,
             sampling_mask,
-            spec_decode_metrics: raw.spec_decode_metrics,
             weight_versions,
             routed_experts: AuxOutputRows::from_engine(raw.routed_experts),
             aux_objects: raw.aux_objects,
             timestamps: self.request_metrics.timestamps(),
-        };
-
-        Ok(output)
+        })
     }
 }
 
@@ -509,11 +592,15 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
             let mut prompt_token_id_logprobs = None;
             let mut prompt_cache_usage = PromptCacheUsage::default();
             let mut collected: Option<CollectedGenerateOutput> = None;
+            let mut spec_decode_metrics = None;
             let mut weight_versions = WeightVersions::default();
             let mut routed_experts = AuxOutputRows::default();
 
             while let Some(output) = stream.next().await.transpose()? {
                 prompt_cache_usage.merge(output.prompt_cache_usage);
+                output
+                    .spec_decode_chunks
+                    .fold_into(&output.request_id, &mut spec_decode_metrics)?;
                 weight_versions.append(output.weight_versions);
                 routed_experts.append(output.routed_experts);
                 let sampling_mask = output.sampling_mask;
@@ -575,7 +662,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                     };
                     collected.kv_transfer_params = output.kv_transfer_params.map(|value| *value);
                     collected.ec_transfer_params = output.ec_transfer_params.map(|value| *value);
-                    collected.spec_decode_metrics = output.spec_decode_metrics.map(|value| *value);
+                    collected.spec_decode_metrics = spec_decode_metrics;
                     collected.weight_versions = weight_versions.spans();
                     collected.routed_experts = routed_experts.concat()?;
                     collected.aux_objects = output.aux_objects;

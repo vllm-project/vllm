@@ -698,7 +698,9 @@ mod tests {
     use futures::{TryStreamExt as _, stream};
     use vllm_engine_core_client::protocol::dtype::TensorDtype;
     use vllm_engine_core_client::protocol::multimodal::{MmModality, PlaceholderRange};
-    use vllm_engine_core_client::protocol::output::{RequestSpecDecodeMetrics, StopReason};
+    use vllm_engine_core_client::protocol::output::{
+        RequestSpecDecodeMetrics, SpecDecodeOutputStats, SpecDecodeStep, StopReason,
+    };
     use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
     use vllm_engine_core_client::protocol::tensor::{WireNdArray, WireTensor};
     use vllm_llm::{
@@ -905,7 +907,7 @@ mod tests {
             kv_transfer_params: None,
             ec_transfer_params: None,
             sampling_mask: None,
-            spec_decode_metrics: None,
+            spec_decode_chunks: Default::default(),
             weight_versions,
             routed_experts: Default::default(),
             aux_objects: None,
@@ -1113,7 +1115,25 @@ mod tests {
             ..Default::default()
         };
         let mut output = stream_output(Some(&[11]), Vec::new(), Some(FinishReason::stop_eos()));
-        output.spec_decode_metrics = Some(Box::new(metrics.clone()));
+        output.spec_decode_chunks = vllm_llm::SpecDecodeChunks::new(
+            0,
+            Some(Box::new(SpecDecodeOutputStats {
+                num_spec_tokens: 3,
+                detailed: false,
+                steps: vec![
+                    SpecDecodeStep {
+                        drafted: 3,
+                        accepted: 1,
+                        verified: 2,
+                    },
+                    SpecDecodeStep {
+                        drafted: 3,
+                        accepted: 2,
+                        verified: 3,
+                    },
+                ],
+            })),
+        );
 
         for include_usage in [false, true] {
             let chunks: Vec<_> = generate_chunk_stream(

@@ -21,7 +21,7 @@ use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::output::{
     EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
-    EngineCoreOutputs, RequestBatchOutputs,
+    EngineCoreOutputs, RequestBatchOutputs, SpecDecodeOutputStats, SpecDecodeStep,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
@@ -373,6 +373,15 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
                         Some(token_logprobs(token_ids)),
                         None,
                     );
+                    output.spec_decode_stats = Some(Box::new(SpecDecodeOutputStats {
+                        num_spec_tokens: 3,
+                        detailed: true,
+                        steps: vec![SpecDecodeStep {
+                            drafted: 3,
+                            accepted: step as u32 % 3,
+                            verified: 2,
+                        }],
+                    }));
                     // One [layer, top_k] = [1, 2] routing row per token.
                     let rows: Vec<u8> = token_ids.iter().flat_map(|&id| [id as u8, 0]).collect();
                     output.routed_experts = Some(Box::new(WireNdArray::from_raw(
@@ -441,6 +450,30 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
         start,
         end,
     };
+    let collect_steps = |end: usize, trim: usize| {
+        let mut totals = None;
+        for (i, output) in outputs[..=end].iter().enumerate() {
+            let mut chunks = output.spec_decode_chunks.clone();
+            if i == end {
+                chunks.drop_trailing(trim);
+            }
+            chunks.fold_into(&output.request_id, &mut totals).unwrap();
+        }
+        totals.unwrap()
+    };
+    let all = collect_steps(2, 0);
+    assert_eq!(all.histogram, [2, 2, 2, 0]);
+    assert_eq!(all.per_step_accepted, [0, 1, 2, 0, 1, 2]);
+    // Stop on token 2 of [2, 3, 4, 5], excluding later verify steps.
+    let stopped = collect_steps(1, 3);
+    assert_eq!(stopped.histogram, [1, 1, 0, 0]);
+    assert_eq!(stopped.per_step_accepted, [0, 1]);
+    assert_eq!(
+        (stopped.num_draft_tokens, stopped.num_verified_tokens),
+        (6, 4)
+    );
+    // Token 4 shares its step with token 5. Keep the whole step.
+    assert_eq!(collect_steps(1, 1).per_step_accepted, [0, 1, 2, 0]);
     // Each output carries the labels of its own tokens, merged like the tokens.
     let labels = |runs: &[(&str, usize)]| {
         let mut labels = WeightVersions::default();
@@ -612,7 +645,7 @@ async fn collect_output_rejects_partial_sampling_mask() {
         sampling_mask: Some(SamplingMask {
             rows: vec![vec![1, 33, 99]],
         }),
-        spec_decode_metrics: None,
+        spec_decode_chunks: Default::default(),
         weight_versions: WeightVersions::new(None, 2),
         routed_experts: Default::default(),
         aux_objects: None,
