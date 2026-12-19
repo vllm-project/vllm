@@ -3203,7 +3203,15 @@ def select_linear_kernel(
         # W4A16 (activation is None) → use_a16=True, auto prefers FlashInfer
         # CuTe-DSL backend on SM100/103 when available and Marlin otherwise,
         # and honors --linear-backend (#50273); W4A4 → use_a16=False.
-        return init_nvfp4_linear_kernel(use_a16=spec.activation is None)
+        use_a16 = spec.activation is None
+        return init_nvfp4_linear_kernel(
+            use_a16=use_a16,
+            act_dtype=rt.input_dtype if use_a16 else None,
+            partition_weight_shape=(
+                layer.input_size_per_partition,
+                layer.output_size_per_partition,
+            ),
+        )
     if w.scale.dtype == MXFP8_SCALE_DTYPE:
         return init_mxfp8_linear_kernel(
             weight_shape=weight_shape or layer.weight.shape,
@@ -3366,7 +3374,7 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.fmt = format_scheme or FormatScheme()
         self.wkey = SCHEME_FOR[spec.weight]
         self.akey = None if spec.activation is None else SCHEME_FOR[spec.activation]
-        # Only the fp8/mxfp8 kernels read input_dtype; nvfp4 ignores it. During
+        # The fp8/mxfp8 kernels and NVFP4 W4A16 read input_dtype. During
         # real serving model_config is always set; fall back defensively when
         # there is no config context (bare unit-test dispatch).
         model_config = getattr(get_current_vllm_config_or_none(), "model_config", None)

@@ -868,6 +868,153 @@ def test_nvfp4_w4a16_forced_bf16_only_backend_rejects_fp16(monkeypatch) -> None:
         init_nvfp4_linear_kernel(use_a16=True, act_dtype=torch.float16)
 
 
+@pytest.mark.parametrize(
+    ("shape", "ok"),
+    [((4096, 1152), True), ((4304, 1152), False), ((4096, 1150), False)],
+)
+def test_b12x_nvfp4_w4a16_can_implement_checks_alignment(shape, ok) -> None:
+    from vllm.model_executor.kernels.linear.nvfp4.base import (
+        NvFp4LinearLayerConfig,
+    )
+
+    config = NvFp4LinearLayerConfig(
+        act_dtype=torch.bfloat16, partition_weight_shape=shape
+    )
+    can_implement, reason = B12xNvFp4W4A16LinearKernel.can_implement(config)
+
+    assert can_implement is ok
+    assert (reason is None) is ok
+
+
+def _force_b12x_w4a16(monkeypatch) -> None:
+    import vllm.model_executor.kernels.linear as linear_mod
+    from vllm.platforms.interface import DeviceCapability
+
+    monkeypatch.setattr(linear_mod.current_platform, "_enum", PlatformEnum.CUDA)
+    # SM120, where b12x runs and auto W4A16 selection prefers Marlin. On
+    # SM100/103 auto would pick CuTe-DSL before consulting the registry.
+    monkeypatch.setattr(
+        linear_mod.current_platform,
+        "get_device_capability",
+        lambda device_id=0: DeviceCapability(12, 0),
+    )
+    monkeypatch.setattr(linear_mod, "prefers_humming", lambda cc=None: False)
+    monkeypatch.setattr(
+        linear_mod, "_get_linear_backend", lambda *, quantization: "b12x"
+    )
+    monkeypatch.setitem(
+        linear_mod._POSSIBLE_NVFP4_KERNELS,
+        PlatformEnum.CUDA,
+        [B12xNvFp4LinearKernel, B12xNvFp4W4A16LinearKernel, MarlinNvFp4LinearKernel],
+    )
+    for kernel_cls in (B12xNvFp4W4A16LinearKernel, MarlinNvFp4LinearKernel):
+        monkeypatch.setattr(
+            kernel_cls,
+            "is_supported",
+            classmethod(lambda cls, compute_capability=None: (True, None)),
+        )
+
+
+def test_forced_b12x_w4a16_falls_back_for_unaligned_layer(monkeypatch) -> None:
+    """A vision MLP with in_features 4304 (not a multiple of 32) must not take
+    b12x when --linear-backend=b12x is set for the rest of the model."""
+    _force_b12x_w4a16(monkeypatch)
+
+    aligned = init_nvfp4_linear_kernel(
+        use_a16=True, partition_weight_shape=(4096, 1152)
+    )
+    unaligned = init_nvfp4_linear_kernel(
+        use_a16=True, partition_weight_shape=(4304, 1152)
+    )
+
+    assert isinstance(aligned, B12xNvFp4W4A16LinearKernel)
+    assert isinstance(unaligned, MarlinNvFp4LinearKernel)
+
+
+@pytest.mark.parametrize(
+    ("capability", "expected"),
+    [
+        (120, MarlinNvFp4LinearKernel),
+        (100, FlashInferCuteDslNvFp4W4A16LinearKernel),
+    ],
+)
+def test_forced_b12x_w4a16_fallback_matches_auto_policy(
+    monkeypatch, capability, expected
+) -> None:
+    """The fallback selects as --linear-backend auto would, not the first
+    usable registry entry: on SM120 that is Marlin even though CuTe-DSL is
+    registered first and could run the layer."""
+    import vllm.model_executor.kernels.linear as linear_mod
+    from vllm.platforms.interface import DeviceCapability
+
+    _force_b12x_w4a16(monkeypatch)
+    monkeypatch.setitem(
+        linear_mod._POSSIBLE_NVFP4_KERNELS,
+        PlatformEnum.CUDA,
+        [
+            B12xNvFp4LinearKernel,
+            B12xNvFp4W4A16LinearKernel,
+            FlashInferCuteDslNvFp4W4A16LinearKernel,
+            MarlinNvFp4LinearKernel,
+        ],
+    )
+    for name in ("is_supported", "can_implement"):
+        monkeypatch.setattr(
+            FlashInferCuteDslNvFp4W4A16LinearKernel,
+            name,
+            classmethod(lambda cls, *args, **kwargs: (True, None)),
+        )
+    monkeypatch.setattr(
+        linear_mod.current_platform,
+        "get_device_capability",
+        lambda device_id=0: DeviceCapability(capability // 10, capability % 10),
+    )
+
+    kernel = init_nvfp4_linear_kernel(use_a16=True, partition_weight_shape=(4304, 1152))
+
+    assert type(kernel) is expected
+
+
+def test_modelopt_nvfp4_passes_shape_and_activation_dtype(monkeypatch) -> None:
+    """ModelOpt passes the shard shape and, for W4A16, the activation dtype,
+    so a forced BF16-only backend is rejected at selection for FP16 models."""
+    from vllm.model_executor.layers.quantization import modelopt
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Static,
+    )
+
+    seen: dict = {}
+    monkeypatch.setattr(
+        modelopt, "init_nvfp4_linear_kernel", lambda **kwargs: seen.update(kwargs)
+    )
+    spec = types.SimpleNamespace(weight=kNvfp4Static, activation=None)
+    layer = types.SimpleNamespace(
+        input_size_per_partition=4304, output_size_per_partition=1152
+    )
+
+    modelopt.select_linear_kernel(
+        spec, layer, modelopt.RuntimeDtypes(torch.float16, torch.float16)
+    )
+
+    assert seen == {
+        "use_a16": True,
+        "act_dtype": torch.float16,
+        "partition_weight_shape": (4304, 1152),
+    }
+
+
+def test_forced_b12x_w4a16_still_rejects_fp16_with_shape(monkeypatch) -> None:
+    """The shape fallback must not hide a dtype mismatch on the forced backend."""
+    _force_b12x_w4a16(monkeypatch)
+
+    with pytest.raises(ValueError, match="requires BF16 activations"):
+        init_nvfp4_linear_kernel(
+            use_a16=True,
+            act_dtype=torch.float16,
+            partition_weight_shape=(4096, 1152),
+        )
+
+
 def test_b12x_nvfp4_apply_calls_native_blockscaled_gemm(monkeypatch) -> None:
     import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
 
