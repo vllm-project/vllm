@@ -266,6 +266,12 @@ class EngineCoreRequest(
 
     reasoning_ended: bool | None = None
     reasoning_parser_kwargs: dict[str, Any] | None = None
+    # End-of-reasoning marker that the model writes verbatim in its output
+    # text (only models that keep their think-channel markers visible). When
+    # stop strings are set, the detokenizer matches them only in the text
+    # after this marker, so a stop string written while reasoning does not
+    # finish the request before the answer.
+    reasoning_end_str: str | None = None
 
     # If True, the request should be added to the scheduler's waiting queue
     # and immediately aborted, so connector-side cleanup runs via the standard

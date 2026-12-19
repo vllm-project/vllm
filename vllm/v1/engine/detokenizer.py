@@ -128,6 +128,17 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         self.min_tokens = params.min_tokens
         self.include_stop_str_in_output = params.include_stop_str_in_output
 
+        # When set, stop strings only match in the text after this marker,
+        # which the model writes verbatim to end its reasoning channel.
+        # Requests without a visible reasoning marker match everywhere.
+        reasoning_end_str = request.reasoning_end_str
+        self._stop_after: str | None = (
+            reasoning_end_str if self.stop and reasoning_end_str else None
+        )
+        # Output text offset where stop matching may start; until the marker
+        # is first seen (with a marker), no stop string may match.
+        self._stop_from = 0 if self._stop_after is None else -1
+
         # Number of chars to hold back when stop strings are to be excluded
         # from streamed output.
         if self.stop and not self.include_stop_str_in_output:
@@ -177,17 +188,35 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
 
         # 2) Evaluate stop strings.
         stop_string = None
-        if token_offsets is not None and self.num_output_tokens() > self.min_tokens:
+        if self._stop_from < 0 and token_offsets is not None:
+            # Look for the reasoning end marker in the new text (and the few
+            # chars before it, in case the marker spans steps).
+            assert self._stop_after is not None
+            search_from = max(0, token_offsets[0] - len(self._stop_after) + 1)
+            marker_at = self.output_text.find(self._stop_after, search_from)
+            if marker_at != -1:
+                self._stop_from = marker_at + len(self._stop_after)
+        if (
+            token_offsets is not None
+            and self.num_output_tokens() > self.min_tokens
+            and self._stop_from >= 0
+        ):
             # Support min_tokens, see https://github.com/vllm-project/vllm/pull/22014
-            stop_check_offset = token_offsets[max(self.min_tokens - num_prev_tokens, 0)]
+            stop_check_offset = max(
+                token_offsets[max(self.min_tokens - num_prev_tokens, 0)],
+                self._stop_from,
+            )
+            stop_base = self._stop_from
             stop = check_stop_strings(
-                output_text=self.output_text,
-                new_char_count=len(self.output_text) - stop_check_offset,
+                output_text=self.output_text[stop_base:],
+                new_char_count=stop_check_offset - stop_base,
                 stop=self.stop,
                 include_in_output=self.include_stop_str_in_output,
             )
             if stop is not None:
                 stop_string, truncate_to = stop
+                if truncate_to != -1:
+                    truncate_to += stop_base
                 stop_end = len(self.output_text) if truncate_to == -1 else truncate_to
                 if not self.include_stop_str_in_output:
                     stop_end += len(stop_string)
@@ -209,6 +238,16 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         this method is returned"""
         # We return the full output text if the sequence is finished.
         buffer_length = 0 if finished else self.stop_buffer_length
+        if self._stop_after is not None and buffer_length:
+            # Never hold back reasoning text: no stop string can match
+            # there, and text held back across the marker would be reported
+            # as answer content.
+            if self._stop_from < 0:
+                buffer_length = 0
+            else:
+                buffer_length = min(
+                    buffer_length, len(self.output_text) - self._stop_from
+                )
         if not delta:
             if not buffer_length:
                 return self.output_text
