@@ -119,7 +119,7 @@ def _fp8_quant_and_cache_write(
     tl.store(kv_cache_scale_ptr + scale_byte_off // 4, scale)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["q_num_tokens"])
 def _fused_norm_rope_kernel(
     pos_ptr,
     # Q RMS norm
