@@ -70,6 +70,13 @@ class _SlotMappingStaging:
     device_group_index: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingMirror:
+    staging: _SlotMappingStaging
+    layers: tuple[int, ...]
+    ready_event: torch.Event | None
+
+
 def _allocate_dma_descriptors(size: int) -> _DMADescriptors:
     src, dst, sizes = (torch.empty(size, dtype=torch.int64) for _ in range(3))
     return _DMADescriptors(
@@ -230,6 +237,11 @@ class HiSparseConnectorWorker:
 
     _in_step = False
     kv_sharing_handles: tuple[HiSparseCacheHandle, ...] = ()
+    shared_host_region: SharedOffloadRegion | None = None
+    _slot_mapping_stagings: tuple[_SlotMappingStaging, ...] = ()
+    _next_slot_mapping_staging: int = 0
+    _slot_mapping_staging: _SlotMappingStaging | None = None
+    _pending_mirror: _PendingMirror | None = None
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
         self.backend = get_hisparse_backend()
@@ -325,21 +337,28 @@ class HiSparseConnectorWorker:
         self.shared_host_region = shared_host_region
         self.is_host_writer = is_host_writer
         self.dma_stream = torch.Stream(device=device) if self.is_host_writer else None
+        self._slot_mapping_stagings = ()
+        self._next_slot_mapping_staging = 0
         self._slot_mapping_staging = None
         if self.is_host_writer:
             max_mirror_rows = (
                 self.vllm_config.scheduler_config.max_num_batched_tokens
                 + max_num_reqs * (self.vllm_config.num_lookahead_tokens + 1)
             )
-            self._slot_mapping_staging = _SlotMappingStaging(
-                stream=torch.Stream(device=device),
-                event=torch.Event(),
-                slots=torch.empty(
-                    max_mirror_rows,
-                    dtype=torch.int64,
-                    pin_memory=True,
-                ),
+            staging_stream = torch.Stream(device=device)
+            self._slot_mapping_stagings = tuple(
+                _SlotMappingStaging(
+                    stream=staging_stream,
+                    event=torch.Event(),
+                    slots=torch.empty(
+                        max_mirror_rows,
+                        dtype=torch.int64,
+                        pin_memory=True,
+                    ),
+                )
+                for _ in range(2)
             )
+            self._slot_mapping_staging = self._slot_mapping_stagings[0]
         self._dma_free_descriptors: list[_DMADescriptors] = []
         self._pending_dma_descriptors: deque[tuple[torch.Event, _DMADescriptors]] = (
             deque()
@@ -354,6 +373,7 @@ class HiSparseConnectorWorker:
             index for index, cache in enumerate(cache_handles) if cache.draft_layer
         )
         self._draft_mirror_pending = False
+        self._pending_mirror = None
         self._set_row_mirrors(())
         self._group_leaders = tuple(
             (layer_name, cache)
@@ -456,6 +476,15 @@ class HiSparseConnectorWorker:
         request_ids: list[str] | None = None,
         num_tokens: int = 0,
     ) -> None:
+        if self._slot_mapping_stagings:
+            staging = self._slot_mapping_stagings[self._next_slot_mapping_staging]
+            assert (
+                self._pending_mirror is None
+                or staging is not self._pending_mirror.staging
+            )
+            self._next_slot_mapping_staging ^= 1
+            staging.num_tokens = 0
+            self._slot_mapping_staging = staging
         self._stage_row_mirror_mapping(num_tokens)
         self._finish_previous_step()
         previous_host_write_event = self.host_write_event
@@ -967,7 +996,33 @@ class HiSparseConnectorWorker:
             pending_layers = tuple(
                 sorted(expected_layers - self._submitted_mirror_layers)
             )
-            if pending_layers:
+            state = self._slot_mapping_staging
+            if state is not None and state.num_tokens:
+                if pending_layers or self._draft_mirror_pending:
+                    # Defer only for private host pools when staging is still in
+                    # flight:
+                    # - With a shared TP host pool, reader ranks wait on the IPC
+                    #   host_write_event at the start of the next step before
+                    #   the writer's _finish_previous_step may run.
+                    # - When state.event.query() is already True, resolving and
+                    #   enqueuing here has zero host stall and keeps CPU
+                    #   resolve/enqueue work off start_step(N+1)'s critical path.
+                    if self.shared_host_region is None and not state.event.query():
+                        self._pending_mirror = _PendingMirror(
+                            staging=state,
+                            layers=pending_layers,
+                            ready_event=ready_event,
+                        )
+                    else:
+                        if self.shared_host_region is not None:
+                            state.event.synchronize()
+                        self._resolve_row_mirrors(state)
+                        if pending_layers:
+                            self._enqueue_row_dma(
+                                pending_layers, ready_event=ready_event
+                            )
+                            self._submitted_mirror_layers.update(pending_layers)
+            elif pending_layers:
                 self._enqueue_row_dma(pending_layers, ready_event=ready_event)
                 self._submitted_mirror_layers.update(pending_layers)
         assert forward.req_id_per_token is not None
@@ -978,13 +1033,18 @@ class HiSparseConnectorWorker:
         )
 
     def _finish_mirror_phase(self, ready_event: torch.Event | None = None) -> None:
+        self._enqueue_host_mirror(ready_event)
         state = self._slot_mapping_staging
         if state is not None and state.num_tokens:
-            # Measured free: blocking here costs no throughput (26.7 vs 27.6
-            # gen tok/s) and lets every step mirror exactly the written rows.
-            state.event.synchronize()
-            self._resolve_row_mirrors(state)
-        self._enqueue_host_mirror(ready_event)
+            # Order subsequent compute-stream writes to the persistent GPU
+            # slot_mapping buffer (e.g. next step's compute_slot_mappings) after
+            # the async D2H staging copy finishes reading it.
+            torch.accelerator.current_stream().wait_event(state.event)
+            if (
+                self._pending_mirror is None
+                or state is not self._pending_mirror.staging
+            ):
+                state.num_tokens = 0
         self._clear_forward_mirror_state()
         self._in_step = False
 
@@ -1002,16 +1062,29 @@ class HiSparseConnectorWorker:
         self._release_completed_dma_descriptors()
 
     def _finish_previous_step(self) -> None:
-        """Mirror the previous step's draft-layer rows, then hand its pages over.
+        """Resolve deferred mirrors, mirror draft layers, then hand pages over.
 
-        Runs before this step's work, so after the previous step's drafter.
-        Post-forward transfers are ordered behind the draft mirror, so a page is
-        never reported host-synced, and its device block never released, before
-        its draft-layer rows reach the host. Both land in the previous step's
-        host write event, which this step waits on before its forward and its
-        host copies, since the pool may already have evicted the
+        Runs before this step's work, so after the previous step's drafter and
+        after the previous step's pre-forward slot-mapping staging has already
+        completed. Deferred target-layer mirrors wait on the previous step's
+        forward-ready event; draft-layer mirrors wait on the compute stream
+        after the drafter. Post-forward transfers are ordered behind both, so a
+        page is never reported host-synced, and its device block never released,
+        before all of its rows reach the host. All of them land in the previous
+        step's host write event, which this step waits on before its forward
+        and its host copies, since the pool may already have evicted the
         finished requests' blocks they read and write.
         """
+        pending = self._pending_mirror
+        self._pending_mirror = None
+        if pending is not None:
+            if pending.staging.num_tokens:
+                pending.staging.event.synchronize()
+                self._resolve_row_mirrors(pending.staging)
+            if pending.layers:
+                self._enqueue_row_dma(
+                    pending.layers, ready_event=pending.ready_event
+                )
         if self._draft_mirror_pending:
             self._draft_mirror_pending = False
             self._enqueue_row_dma(self._draft_layers)
@@ -1040,6 +1113,7 @@ class HiSparseConnectorWorker:
     def shutdown(self) -> None:
         if not self._initialized:
             return
+        self._pending_mirror = None
         if self._slot_mapping_staging is not None:
             self._slot_mapping_staging.stream.synchronize()
         if self.dma_stream is not None:

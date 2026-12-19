@@ -644,3 +644,515 @@ def test_residency_updates_persist_by_state_row():
 
     assert table[0, [0, 2]].tolist() == [[4, 5, 0, 0], [1, 0, 3, 6]]
     assert table[1, [0, 2]].tolist() == [[14, 15, 0, 0], [11, 0, 13, 16]]
+
+
+def _make_cpu_hisparse_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    eager_host_mirror: bool = True,
+    shared_host_region: object | None = None,
+    staging_ready: bool = False,
+    block_size: int = 4,
+    width: int = 8,
+    num_blocks: int = 4,
+):
+    """Build a CPU-runnable HiSparseConnectorWorker with tracked events/DMA."""
+    sync_events: list[object] = []
+    dma_log: list[tuple[int, int, int]] = []
+
+    class _TrackedEvent:
+        def __init__(self, *args, **kwargs) -> None:
+            self.recorded_on: list[object] = []
+            self.ready = True
+            self.ready_on_record = True
+
+        def record(self, stream=None) -> None:
+            self.recorded_on.append(stream)
+            self.ready = self.ready_on_record
+
+        def query(self) -> bool:
+            return self.ready
+
+        def synchronize(self) -> None:
+            self.ready = True
+            sync_events.append(self)
+
+    def swap_blocks_batch(src, dst, sizes):
+        for src_ptr, dst_ptr, size in zip(src.tolist(), dst.tolist(), sizes.tolist()):
+            ctypes.memmove(dst_ptr, src_ptr, size)
+            dma_log.append((src_ptr, dst_ptr, size))
+
+    backend = SimpleNamespace(
+        swap_blocks_batch=swap_blocks_batch,
+        is_current_stream_capturing=lambda: False,
+        create_ipc_event=_TrackedEvent,
+        export_event=lambda event: event,
+        import_event=lambda _device, handle: handle,
+    )
+    monkeypatch.setattr(worker_module, "get_hisparse_backend", lambda: backend)
+    monkeypatch.setattr(torch, "Event", _TrackedEvent)
+    monkeypatch.setattr(torch, "Stream", lambda *args, **kwargs: MagicMock())
+    compute_stream = MagicMock()
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute_stream)
+    if shared_host_region is not None:
+        tp_group = SimpleNamespace(
+            world_size=2,
+            cpu_group=None,
+            barrier=MagicMock(),
+        )
+        monkeypatch.setattr(worker_module, "get_tp_group", lambda: tp_group)
+
+        def fake_all_gather(out, obj, group=None):
+            out[0] = obj
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather)
+
+    # On CPU-only hosts (or macOS), pin_memory=True may fail without CUDA.
+    orig_empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+
+    slot_mapping = torch.zeros(16, dtype=torch.int64)
+    request_state_indices = torch.full((1,), -1, dtype=torch.int32)
+    runtime = SimpleNamespace(
+        is_group_leader=True,
+        eager_host_mirror=eager_host_mirror,
+        device_group_index=0,
+        host_cache=torch.zeros(num_blocks * block_size, width),
+        request_state_indices=request_state_indices,
+        max_swap_rows=16,
+        begin_forward=MagicMock(),
+    )
+    handle = HiSparseCacheHandle(runtime)
+    handle.view = SimpleNamespace(
+        block_size=block_size,
+        cache=torch.zeros(num_blocks, block_size, width),
+    )
+    handle.slot_mapping = slot_mapping
+    handle.mirror_slot_mapping = slot_mapping
+
+    worker = HiSparseConnectorWorker(
+        SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+            num_lookahead_tokens=3,
+        ),
+        MagicMock(),
+    )
+    worker.initialize(
+        [handle],
+        ["layer0"],
+        max_num_reqs=1,
+        host_num_blocks=num_blocks,
+        device=torch.device("cpu"),
+        pinned_host_pools=[],
+        shared_host_region=shared_host_region,
+    )
+    worker._invalidate_written_slots = MagicMock()
+    for staging in worker._slot_mapping_stagings:
+        staging.event.ready_on_record = staging_ready
+        staging.event.ready = staging_ready
+    return worker, handle, compute_stream, sync_events, dma_log
+
+
+def test_finish_mirror_phase_defers_sync_and_dma_to_next_step(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Decode finish_forward must not block on staging event.synchronize();
+    resolution and DMA are deferred to the next step's _finish_previous_step
+    using double-buffered slot-mapping staging."""
+    block_size, width = 4, 8
+    worker, handle, compute_stream, sync_events, dma_log = _make_cpu_hisparse_worker(
+        monkeypatch, eager_host_mirror=True, block_size=block_size, width=width
+    )
+    assert len(worker._slot_mapping_stagings) == 2
+
+    def make_decode_attn(num_tokens: int = 1):
+        return {
+            "layer0": SimpleNamespace(
+                num_actual_tokens=num_tokens,
+                num_decode_tokens=num_tokens,
+                num_reqs=1,
+                max_query_len=num_tokens,
+                req_id_per_token=torch.zeros(num_tokens, dtype=torch.int32),
+            )
+        }
+
+    # Step 0: writes device slot 4 (block 1, offset 0) -> host slot 4.
+    handle.slot_mapping[0] = 4
+    meta0 = HiSparseConnectorMetadata(
+        None,
+        (),
+        (),
+        {
+            "req": (
+                HiSparseRowMirror(
+                    source_starts=(4,),
+                    destination_start=4,
+                    num_rows=block_size,
+                ),
+            )
+        },
+        True,
+        {},
+    )
+    worker.start_step(meta0, None, ["req"], num_tokens=1)
+    staging0 = worker._slot_mapping_staging
+    assert staging0 is not None
+    worker.prepare_forward(make_decode_attn(1))
+    handle.view.cache[1, 0] = 1.5
+    compute_stream.wait_event.reset_mock()
+    worker.finish_forward()
+
+    # Hot decode finish_forward must perform ZERO host syncs and defer DMA,
+    # while ordering the compute stream after the staging event so the next
+    # step cannot overwrite the persistent GPU slot_mapping before D2H finishes.
+    assert sync_events == []
+    assert dma_log == []
+    assert worker._pending_mirror is not None
+    assert worker._pending_mirror.staging is staging0
+    compute_stream.wait_event.assert_called_once_with(staging0.event)
+    worker._invalidate_written_slots.assert_called_once()
+
+    # Step 1: writes device slot 5 (block 1, offset 1) -> host slot 5.
+    handle.slot_mapping[0] = 5
+    meta1 = HiSparseConnectorMetadata(
+        None,
+        (),
+        (),
+        {
+            "req": (
+                HiSparseRowMirror(
+                    source_starts=(4,),
+                    destination_start=4,
+                    num_rows=block_size,
+                ),
+            )
+        },
+        True,
+        {},
+    )
+    compute_stream.wait_event.reset_mock()
+    worker.start_step(meta1, None, ["req"], num_tokens=1)
+    staging1 = worker._slot_mapping_staging
+    assert staging1 is not None and staging1 is not staging0
+
+    # Step 1's start_step synced step 0's staging event and mirrored row 4.
+    assert sync_events == [staging0.event]
+    assert len(dma_log) == 1
+    torch.testing.assert_close(
+        handle.runtime.host_cache[4], torch.full((width,), 1.5)
+    )
+    torch.testing.assert_close(handle.runtime.host_cache[5], torch.zeros(width))
+    # Compute stream waited on step 0's host_write_event before step 1 forward.
+    compute_stream.wait_event.assert_called_once()
+
+    worker.prepare_forward(make_decode_attn(1))
+    handle.view.cache[1, 1] = 2.5
+    worker.finish_forward()
+    # Still no sync in finish_forward for step 1.
+    assert sync_events == [staging0.event]
+    assert len(dma_log) == 1
+
+    # Zero-token step flushes step 1's deferred mirror.
+    empty_meta = HiSparseConnectorMetadata(None, (), (), {}, True, {})
+    worker.start_step(empty_meta, None, [], num_tokens=0)
+    assert sync_events == [staging0.event, staging1.event]
+    assert len(dma_log) == 2
+    torch.testing.assert_close(
+        handle.runtime.host_cache[5], torch.full((width,), 2.5)
+    )
+
+
+def test_finish_mirror_phase_skips_sync_when_host_mirror_not_required(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """When eager_host_mirror=False on a decode batch, no staging sync runs
+    in finish_forward or in the following start_step."""
+    worker, handle, _, sync_events, dma_log = _make_cpu_hisparse_worker(
+        monkeypatch, eager_host_mirror=False
+    )
+    handle.slot_mapping[0] = 4
+    meta = HiSparseConnectorMetadata(
+        None,
+        (),
+        (),
+        {"req": (HiSparseRowMirror(source_starts=(4,), destination_start=4, num_rows=4),)},
+        True,
+        {},
+    )
+    worker.start_step(meta, None, ["req"], num_tokens=1)
+    worker.prepare_forward(
+        {
+            "layer0": SimpleNamespace(
+                num_actual_tokens=1,
+                num_decode_tokens=1,
+                num_reqs=1,
+                max_query_len=1,
+                req_id_per_token=torch.zeros(1, dtype=torch.int32),
+            )
+        }
+    )
+    worker.finish_forward()
+    worker.start_step(
+        HiSparseConnectorMetadata(None, (), (), {}, True, {}),
+        None,
+        [],
+        num_tokens=0,
+    )
+
+    assert sync_events == []
+    assert dma_log == []
+
+
+def test_deferred_mirror_with_mtp_rejected_slot_overwrite_safety(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """When MTP rejects a draft token and the next step rewrites that slot,
+    compute_stream waits on the staging event before reusing the persistent GPU
+    slot_mapping (even with a delayed D2H copy), step N's deferred mirror
+    completes before step N+1's forward overwrites the KV rows, and step N+1's
+    deferred mirror updates the host slot with the new KV."""
+    block_size, width = 4, 8
+    worker, handle, compute_stream, sync_events, dma_log = _make_cpu_hisparse_worker(
+        monkeypatch, eager_host_mirror=True, block_size=block_size, width=width
+    )
+
+    # Simulate a delayed D2H copy on the staging stream: the copy from the
+    # persistent GPU slot_mapping only executes when either compute_stream
+    # waits on the staging event or the host synchronizes that event.
+    delayed_copies: dict[object, list[tuple[torch.Tensor, int, int, torch.Tensor]]] = {}
+
+    def flush_event(event: object) -> None:
+        for dst, start, end, src in delayed_copies.pop(event, ()):
+            dst[start:end].copy_(src)
+
+    def delayed_stage(num_tokens: int) -> None:
+        state = worker._slot_mapping_staging
+        if state is None or not num_tokens:
+            return
+        start = state.num_tokens
+        end = start + num_tokens
+        # Keep a live view of handle.slot_mapping[:num_tokens] (not a copy) so
+        # overwriting handle.slot_mapping before wait_event/synchronize would
+        # corrupt the staged slots (e.g. [6, 7, 6] instead of [4, 5, 6]).
+        delayed_copies.setdefault(state.event, []).append(
+            (state.slots, start, end, handle.slot_mapping[:num_tokens])
+        )
+        state.event.record(state.stream)
+        state.num_tokens = end
+        state.device_group_index = handle.runtime.device_group_index
+
+    monkeypatch.setattr(worker, "_stage_row_mirror_mapping", delayed_stage)
+    compute_stream.wait_event.side_effect = flush_event
+    for staging in worker._slot_mapping_stagings:
+        orig_sync = staging.event.synchronize
+
+        def _sync(ev=staging.event, fn=orig_sync) -> None:
+            flush_event(ev)
+            fn()
+
+        staging.event.synchronize = _sync
+
+    mirror_meta = HiSparseConnectorMetadata(
+        None,
+        (),
+        (),
+        {
+            "req": (
+                HiSparseRowMirror(
+                    source_starts=(4,),
+                    destination_start=4,
+                    num_rows=block_size,
+                ),
+            )
+        },
+        True,
+        {},
+    )
+    verify_attn = {
+        "layer0": SimpleNamespace(
+            num_actual_tokens=3,
+            num_decode_tokens=3,
+            num_reqs=1,
+            max_query_len=3,
+            req_id_per_token=torch.zeros(3, dtype=torch.int32),
+        )
+    }
+
+    # Step 0 (MTP verify, 3 tokens): writes slots 4, 5, 6 with 1.0.
+    handle.slot_mapping[:3] = torch.tensor([4, 5, 6], dtype=torch.int64)
+    worker.start_step(mirror_meta, None, ["req"], num_tokens=3)
+    worker.prepare_forward(verify_attn)
+    handle.view.cache[1, 0:3] = 1.0
+    worker.finish_forward()
+    assert sync_events == []
+
+    # Simulate compute_slot_mappings() overwriting the persistent GPU
+    # slot_mapping buffer on compute_stream BEFORE step 1's start_step().
+    handle.slot_mapping[:2] = torch.tensor([6, 7], dtype=torch.int64)
+    worker.start_step(mirror_meta, None, ["req"], num_tokens=2)
+    # Step 0's mirror must have seen [4, 5, 6] (not [6, 7, 6]) and copied all 3.
+    torch.testing.assert_close(
+        handle.runtime.host_cache[4:7], torch.ones(3, width)
+    )
+    worker.prepare_forward(
+        {
+            "layer0": SimpleNamespace(
+                num_actual_tokens=2,
+                num_decode_tokens=2,
+                num_reqs=1,
+                max_query_len=2,
+                req_id_per_token=torch.zeros(2, dtype=torch.int32),
+            )
+        }
+    )
+    handle.view.cache[1, 2:4] = 2.0
+    worker.finish_forward()
+
+    # Step 2 flushes step 1's mirror: slots 4,5 stay 1.0 and slots 6,7 become 2.0.
+    worker.start_step(
+        HiSparseConnectorMetadata(None, (), (), {}, True, {}),
+        None,
+        [],
+        num_tokens=0,
+    )
+    torch.testing.assert_close(handle.runtime.host_cache[4:6], torch.ones(2, width))
+    torch.testing.assert_close(
+        handle.runtime.host_cache[6:8], torch.full((2, width), 2.0)
+    )
+    assert len(dma_log) == 2
+
+
+def test_shared_host_pool_submits_mirror_before_finish_forward_returns(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """With a shared TP host pool, the writer must submit the mirror DMA and
+    record host_write_event before finish_forward() returns so a reader rank
+    reaching start_step() first waits on the DMA rather than an earlier record."""
+    block_size, width = 4, 8
+    worker, handle, compute_stream, sync_events, dma_log = _make_cpu_hisparse_worker(
+        monkeypatch,
+        eager_host_mirror=True,
+        shared_host_region=MagicMock(),
+        block_size=block_size,
+        width=width,
+    )
+    handle.slot_mapping[0] = 4
+    meta = HiSparseConnectorMetadata(
+        None,
+        (),
+        (),
+        {
+            "req": (
+                HiSparseRowMirror(
+                    source_starts=(4,),
+                    destination_start=4,
+                    num_rows=block_size,
+                ),
+            )
+        },
+        True,
+        {},
+    )
+    worker.start_step(meta, None, ["req"], num_tokens=1)
+    staging0 = worker._slot_mapping_staging
+    assert staging0 is not None
+    step_host_write_event = worker.host_write_event
+    worker.prepare_forward(
+        {
+            "layer0": SimpleNamespace(
+                num_actual_tokens=1,
+                num_decode_tokens=1,
+                num_reqs=1,
+                max_query_len=1,
+                req_id_per_token=torch.zeros(1, dtype=torch.int32),
+            )
+        }
+    )
+    handle.view.cache[1, 0] = 1.5
+    compute_stream.wait_event.reset_mock()
+    worker.finish_forward()
+
+    # Mirror was NOT deferred: staging was synced, DMA submitted, and
+    # host_write_event recorded on dma_stream before finish_forward returned.
+    assert worker._pending_mirror is None
+    assert sync_events == [staging0.event]
+    assert len(dma_log) == 1
+    assert step_host_write_event.recorded_on[-1] is worker.dma_stream
+    compute_stream.wait_event.assert_called_once_with(step_host_write_event)
+    torch.testing.assert_close(
+        handle.runtime.host_cache[4], torch.full((width,), 1.5)
+    )
+
+
+def test_finish_mirror_phase_submits_immediately_when_staging_ready(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """On a private host pool, when state.event.query() is already True at
+    finish_forward(), resolve and submit DMA immediately with zero host sync
+    so CPU resolve/enqueue work stays off start_step(N+1)'s critical path."""
+    block_size, width = 4, 8
+    worker, handle, compute_stream, sync_events, dma_log = _make_cpu_hisparse_worker(
+        monkeypatch,
+        eager_host_mirror=True,
+        staging_ready=True,
+        block_size=block_size,
+        width=width,
+    )
+    handle.slot_mapping[0] = 4
+    meta = HiSparseConnectorMetadata(
+        None,
+        (),
+        (),
+        {
+            "req": (
+                HiSparseRowMirror(
+                    source_starts=(4,),
+                    destination_start=4,
+                    num_rows=block_size,
+                ),
+            )
+        },
+        True,
+        {},
+    )
+    worker.start_step(meta, None, ["req"], num_tokens=1)
+    step_host_write_event = worker.host_write_event
+    worker.prepare_forward(
+        {
+            "layer0": SimpleNamespace(
+                num_actual_tokens=1,
+                num_decode_tokens=1,
+                num_reqs=1,
+                max_query_len=1,
+                req_id_per_token=torch.zeros(1, dtype=torch.int32),
+            )
+        }
+    )
+    handle.view.cache[1, 0] = 1.5
+    compute_stream.wait_event.reset_mock()
+    worker.finish_forward()
+
+    # Staging was already complete: resolved & submitted immediately without
+    # synchronize(), no _pending_mirror left, and no redundant staging wait.
+    assert worker._pending_mirror is None
+    assert sync_events == []
+    assert len(dma_log) == 1
+    compute_stream.wait_event.assert_called_once_with(step_host_write_event)
+    torch.testing.assert_close(
+        handle.runtime.host_cache[4], torch.full((width,), 1.5)
+    )
+
+    # Next start_step has zero deferred mirror work.
+    worker.start_step(
+        HiSparseConnectorMetadata(None, (), (), {}, True, {}),
+        None,
+        [],
+        num_tokens=0,
+    )
+    assert sync_events == []
+    assert len(dma_log) == 1
