@@ -106,6 +106,7 @@ def test_chunked_scores_match_full_batch(
         cu_num_logits,
         idx_mapping,
         *_mappings,
+        **_kwargs,
     ):
         num_sampled = torch.diff(cu_num_logits).to(torch.int32)
         sampled = (
@@ -187,7 +188,7 @@ def test_logprob_token_ids_without_topk_logprobs(logprobs_mode: str):
     )
 
     def fake_verify(
-        self, logits, _draft_logits, _draft_sampled, _pos, cu_num_logits, *_
+        self, logits, _draft_logits, _draft_sampled, _pos, cu_num_logits, *_, **__
     ):
         num_sampled = torch.diff(cu_num_logits).to(torch.int32)
         sampled = (
@@ -261,7 +262,7 @@ def _make_sampler_with_token_ids(
 
 def _fake_verify(device: torch.device, vocab_size: int):
     def fake_verify(
-        self, logits, _draft_logits, _draft_sampled, _pos, cu_num_logits, *_
+        self, logits, _draft_logits, _draft_sampled, _pos, cu_num_logits, *_, **__
     ):
         num_sampled = torch.diff(cu_num_logits).to(torch.int32)
         sampled = (
@@ -428,7 +429,7 @@ def test_replay_on_off_preserves_rejection_sampling_and_rng(monkeypatch):
         logprob_token_ids_state=None,
         sampling_states=sampling_states,
         use_fp64_gumbel=False,
-        apply_sampling_params=lambda logits, *_: logits,
+        apply_sampling_params=lambda logits, *_, **__: logits,
         trace_replay_state=None,
         may_mask_logits=np.zeros(num_reqs, dtype=bool),
     )

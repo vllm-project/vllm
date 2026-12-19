@@ -7,7 +7,10 @@ import torch
 
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
+from vllm.v1.worker.gpu.spec_decode.utils import (
+    DraftTokensHandler,
+    get_num_drafted_and_verified,
+)
 
 
 def _input_batch(req_ids: list[str], structured: bool) -> InputBatch:
@@ -94,3 +97,38 @@ def test_draft_tokens_follow_request_lifecycle() -> None:
     handler.discard("b")
     handler.discard("plain")
     assert _get_draft_toks(handler) == {}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("num_spec", [1, 3, 6, 7])
+@pytest.mark.parametrize("num_reqs", [0, 1, 5, 64])
+@pytest.mark.parametrize("capped", [False, True])
+def test_num_drafted_and_verified_matches_torch(
+    num_spec: int, num_reqs: int, capped: bool
+):
+    gen = torch.Generator().manual_seed(num_spec * 100 + num_reqs)
+    draft_tokens = torch.randint(-1, 1000, (80, num_spec), generator=gen)
+    draft_tokens[torch.rand(draft_tokens.shape, generator=gen) < 0.3] = -1
+    idx_mapping = torch.randperm(80, generator=gen)[:num_reqs].to(torch.int32)
+    if num_reqs > 1:
+        idx_mapping[1] = -1  # tensor indexing wraps negative slots
+    rows = torch.randint(1, num_spec + 2, (num_reqs,), generator=gen)
+    cu_num_logits = torch.zeros(num_reqs + 1, dtype=torch.int32)
+    cu_num_logits[1:] = rows.cumsum(0)
+    max_drafted = torch.randint(
+        0, num_spec + 1, (80,), generator=gen, dtype=torch.int32
+    )
+    draft_tokens, idx_mapping, cu_num_logits, max_drafted = (
+        t.cuda() for t in (draft_tokens, idx_mapping, cu_num_logits, max_drafted)
+    )
+
+    num_drafted = (draft_tokens[idx_mapping] != -1).sum(dim=-1)
+    if capped:
+        num_drafted = torch.minimum(num_drafted, max_drafted[idx_mapping])
+    num_verified = torch.minimum(cu_num_logits.diff() - 1, num_drafted)
+    got = get_num_drafted_and_verified(
+        draft_tokens, idx_mapping, cu_num_logits, 1, max_drafted if capped else None
+    )
+    for want, g in zip((num_drafted, num_verified), got):
+        assert g.dtype == want.dtype
+        torch.testing.assert_close(g, want, rtol=0, atol=0)

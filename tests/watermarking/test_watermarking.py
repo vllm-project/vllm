@@ -1332,7 +1332,7 @@ def test_set_watermarked_sample_as_argmax_keeps_dual_key_routing(monkeypatch):
 
 def test_verify_restores_pinned_logits_when_rejection_sampling_raises(monkeypatch):
     sampler = _pin_sampler(watermarking=[True], temperatures=[1.0], contexts=[[3], [4]])
-    sampler.apply_sampling_params = lambda logits, *args: logits
+    sampler.apply_sampling_params = lambda logits, *args, **kwargs: logits
     sampler.may_mask_logits = np.zeros(1, dtype=bool)
     monkeypatch.setattr(
         "vllm.v1.watermarking.watermarker.gumbel_sample",

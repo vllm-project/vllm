@@ -199,3 +199,41 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+@pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
+def test_in_place_processing_matches_copy(input_dtype: torch.dtype):
+    """In place, FP32 logits get the same processed values as the copy path,
+    and other dtypes are still copied."""
+    sampler = _make_sampler()
+    params = [
+        SamplingParams(temperature=0.7, top_p=0.9),
+        SamplingParams(temperature=1.3, min_p=0.05, logit_bias={3: 2.5, 7: -1.0}),
+        SamplingParams(temperature=1.0, presence_penalty=0.5),
+    ]
+    for i, p in enumerate(params):
+        sampler.add_request(i, p)
+    sampler.apply_staged_writes()
+    num_reqs = len(params)
+    idx_mapping_np = np.arange(num_reqs, dtype=np.int32)
+    idx_mapping = torch.from_numpy(idx_mapping_np).to(DEVICE)
+    args = (
+        idx_mapping,
+        idx_mapping,
+        idx_mapping_np,
+        torch.zeros(num_reqs, dtype=torch.int64, device=DEVICE),
+        torch.zeros(num_reqs, dtype=torch.int32, device=DEVICE),
+        torch.zeros(num_reqs, dtype=torch.int32, device=DEVICE),
+        np.ones(num_reqs, dtype=np.int32),
+    )
+    logits = torch.randn(num_reqs, VOCAB_SIZE, device=DEVICE).to(input_dtype)
+
+    copied_input = logits.clone()
+    want = sampler.apply_sampling_params(copied_input, *args)
+    torch.testing.assert_close(copied_input, logits, rtol=0, atol=0)
+    in_place_input = logits.clone()
+    got = sampler.apply_sampling_params(in_place_input, *args, in_place=True)
+    torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
+    assert (got.data_ptr() == in_place_input.data_ptr()) == (
+        input_dtype == torch.float32
+    )
