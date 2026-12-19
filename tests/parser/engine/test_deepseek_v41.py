@@ -298,3 +298,64 @@ def test_long_string_argument_streams_before_close():
     ]
     assert len(arg_chunks) > len(body) // 64
     assert json.loads("".join(arg_chunks)) == {"text": body}
+
+
+@pytest.mark.parametrize(
+    "opener", ["<｜DSML｜ call>", "<｜DSML｜ tool_call>", "<｜DSML｜tool_call>"]
+)
+@pytest.mark.parametrize("streaming", [False, True], ids=["nonstream", "stream"])
+def test_singular_opener_before_invoke_preserves_preamble(opener, streaming):
+    preamble = "Let me check. "
+    text = preamble + opener + "\n" + CALLS.split("<｜DSML｜ calls>\n", 1)[1]
+    tokenizer, tokens = tokenizer_for(text, special_calls=True)
+    parser = parser_for(tokenizer, {"thinking": False})
+
+    if streaming:
+        output = collect_output(
+            replay_streaming(
+                parser,
+                tokens,
+                chunk_size=1,
+                finished_on_last=True,
+                tools=DUMMY_TOOLS,
+                prompt_token_ids=[51],
+            )
+        )
+        content = output.content
+        calls = [call["name"] for call in output.tool_calls]
+        arguments = [json.loads(call["arguments"]) for call in output.tool_calls]
+    else:
+        result = parser.extract_tool_calls(text, _test_request(tools=DUMMY_TOOLS))
+        content = result.content
+        calls = [call.function.name for call in result.tool_calls]
+        arguments = [json.loads(call.function.arguments) for call in result.tool_calls]
+
+    assert calls == ["get_weather", "add"]
+    assert arguments == [{"city": "杭州", "count": 42}, {"x": 1.5, "y": 2.25}]
+    assert content == preamble
+
+
+@pytest.mark.parametrize(
+    "opener", ["<｜DSML｜ call>", "<｜DSML｜ tool_call>", "<｜DSML｜tool_call>"]
+)
+def test_singular_opener_alone_is_ordinary_content(opener):
+    text = f"The literal marker is {opener}. Keep this sentence."
+    tokenizer, tokens = tokenizer_for(text, special_calls=True)
+    result = parser_for(tokenizer, {"thinking": False}).extract_tool_calls(
+        text, _test_request(tools=DUMMY_TOOLS)
+    )
+    assert not result.tools_called
+    assert result.content == text
+
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": False}),
+            tokens,
+            chunk_size=1,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[51],
+        )
+    )
+    assert output.content == text
+    assert not output.tool_calls

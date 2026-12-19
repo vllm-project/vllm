@@ -222,6 +222,18 @@ def _unwrap_wrapper_args(
     return args_json
 
 
+def _invoke_prefixes(invoke_prefix: str, *malformed_openers: str) -> tuple[str, ...]:
+    """Consume a malformed opener only when followed by the invoke prefix."""
+    return (
+        invoke_prefix,
+        *(
+            f"{opener}{gap}{invoke_prefix}"
+            for opener in malformed_openers
+            for gap in ("", "\n", "\r\n", " ")
+        ),
+    )
+
+
 @functools.cache
 def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
     return ParserEngineConfig(
@@ -233,7 +245,9 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
             "THINK_END": DSML_THINK_END,
             "TOOL_START": (DSML_TOOL_START, *DSML_TOOL_START_VARIANTS),
             "TOOL_END": DSML_TOOL_END,
-            "INVOKE_PREFIX": DSML_INVOKE_PREFIX,
+            "INVOKE_PREFIX": _invoke_prefixes(
+                DSML_INVOKE_PREFIX, f"<{_DSML}tool_call>"
+            ),
             "INVOKE_NAME_END": DSML_INVOKE_NAME_END,
             "INVOKE_END": DSML_INVOKE_END,
             "PARAM_START": DSML_PARAM_START,
