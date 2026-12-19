@@ -94,6 +94,7 @@ def _merge_widths(draft: bool) -> tuple[int, ...]:
 MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
     (tp, draft): _merge_widths(draft) for tp in (4, 8) for draft in (False, True)
 }
+MERGE_WIDTHS[(2, False)] = (6, 12, 18, 24)
 
 _runner = None
 _draft_runner = None
@@ -229,28 +230,31 @@ def _max_rows() -> int:
     return MAX_ROWS_GFX942 if _on_gfx942() else MAX_ROWS
 
 
-def _capture_plain_experts(experts) -> None:
+def _capture_plain_experts(experts, ffn_only: bool = False) -> None:
     """gfx942: vLLM converts the routed experts to its Triton kernels' format
     when the weights are loaded and frees the plain scales. Wrap that step so
     the gfx942 copies (`weights942.moe_copies`) are made from the
-    plain tensors first."""
+    plain tensors first. A whole layer's w13 is the copy its K2 reads (the
+    folded one where K2 takes the fast build, `weights942.folded`), an
+    `ffn_only` layer's the plain one."""
     qm = experts.quant_method
     original = qm.process_weights_after_loading
 
     def process_weights_after_loading(layer):
         if layer is experts:
+            from vllm.models.deepseek_v41.amd.mono.common.plan import one_cta_a_cu
             from vllm.models.deepseek_v41.amd.mono.weights942 import moe_copies
 
-            _keep_copies(
-                layer,
-                moe_copies(
-                    layer.w13_weight.data,
-                    _scale_bytes(layer.w13_weight_scale.data),
-                    layer.w2_weight.data,
-                    _scale_bytes(layer.w2_weight_scale.data),
-                    _routed_inter_942(),
-                ),
+            plain = (
+                layer.w13_weight.data,
+                _scale_bytes(layer.w13_weight_scale.data),
+                layer.w2_weight.data,
+                _scale_bytes(layer.w2_weight_scale.data),
+                _routed_inter_942(),
             )
+            fold = not ffn_only and one_cta_a_cu(get_tensor_model_parallel_world_size())
+            copies = moe_copies(*plain, fold=True) if fold else moe_copies(*plain)
+            _keep_copies(layer, copies)
         return original(layer)
 
     qm.process_weights_after_loading = process_weights_after_loading
@@ -315,7 +319,7 @@ def _copy_942_at_load(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> None:
     with that profile off or with `enforce_eager` they would not count. A
     layer that takes only the FFN launch needs no attention copies."""
     ffn = layer.ffn
-    _capture_plain_experts(ffn.experts.routed_experts)
+    _capture_plain_experts(ffn.experts.routed_experts, ffn_only)
     sh = ffn.shared_experts
     # _create refuses layers without a shared expert.
     assert sh is not None
@@ -710,7 +714,7 @@ class MonoDecodeLayer:
         f = layer.ffn
         e, sh = f.experts.routed_experts, f.shared_experts
         assert sh is not None, "DeepSeek-V4.1 layers have a shared expert"
-        w13, w13_s, w2, w2_s = e.mono942
+        w13, w13_s, w2, w2_s, *bases = e.mono942  # bases: of a folded w13
         sgu, sgu_s = sh.gate_up_proj.mono942
         sw2, sw2_s = sh.down_proj.mono942
         weights = MonoLayerWeights(
@@ -733,6 +737,7 @@ class MonoDecodeLayer:
             sgu_s=sgu_s,
             sw2=sw2,
             sw2_s=sw2_s,
+            w13_bases=bases[0] if bases else None,
         )
         weights.check_942(get_tensor_model_parallel_world_size(), f.n_routed_experts)
         return weights
