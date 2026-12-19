@@ -146,7 +146,7 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
 mod tests {
     use std::sync::Arc;
 
-    use futures::{StreamExt as _, stream};
+    use futures::{StreamExt as _, TryStreamExt as _, stream};
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
     use vllm_parser::output_grammar::BuiltOutputGrammar;
@@ -433,6 +433,133 @@ mod tests {
             run(&none, &none, qwen3_coder_text, ChatToolChoice::None).await,
             (qwen3_coder_text.to_string(), vec![])
         );
+    }
+
+    #[tokio::test]
+    async fn ignore_eos_preserves_streamed_content_after_turn_end() {
+        use vllm_tokenizer::Tokenizer as _;
+        use vllm_tokenizer::test_utils::decode_ids;
+
+        for ignore_eos in [false, true] {
+            for (name, prefix, end) in [
+                ("ergo", "", "<ctrl100>"),
+                ("ergo", "", "<eos>"),
+                ("muse", " to=user<|message|>", "<|eot|>"),
+                (
+                    "kimi_k3",
+                    "<|open|>response<|sep|>",
+                    "<|close|>message<|sep|>",
+                ),
+                ("kimi_k3", "<|open|>response<|sep|>", "<|end_of_msg|>"),
+            ] {
+                let tokenizer = Arc::new(
+                    [
+                        "<ctrl0>",
+                        "<ctrl1>",
+                        "<ctrl2>",
+                        "<ctrl3>",
+                        "<ctrl4>",
+                        "<ctrl100>",
+                        "<eos>",
+                        "<|start|>",
+                        "<|message|>",
+                        "<|eom|>",
+                        "<|eot|>",
+                        "<|open|>",
+                        "<|close|>",
+                        "<|sep|>",
+                        "<|end_of_msg|>",
+                    ]
+                    .into_iter()
+                    .zip(256..)
+                    .fold(TestTokenizer::new(), |t, (token, id)| {
+                        t.with_special_token(token, id)
+                    }),
+                );
+                let first = format!("{prefix}before");
+                let pieces = [first.as_str(), end, "after", end, "again"];
+                let token_count = pieces
+                    .iter()
+                    .map(|text| tokenizer.encode(text, false).unwrap().len())
+                    .sum::<usize>();
+                let mut request = ChatRequest::for_test();
+                request.sampling_params.ignore_eos = ignore_eos;
+                request.sampling_params.max_tokens = Some(token_count as u32);
+                let parser = ParserSelection::Explicit(name.to_string());
+                let mut processor = new_processor(
+                    &mut request,
+                    "other-model",
+                    tokenizer.clone(),
+                    &parser,
+                    &parser,
+                    None,
+                )
+                .unwrap();
+                processor.initialize(&[]).unwrap();
+                let last = pieces.len() - 1;
+                let decoded = stream::iter(
+                    pieces
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, text)| {
+                            let ids = tokenizer.encode(text, false).unwrap();
+                            Ok(DecodedTextEvent::TextDelta {
+                                decoded: decode_ids(tokenizer.as_ref(), &ids),
+                                sampled: SampledDelta {
+                                    token_ids: ids,
+                                    ..Default::default()
+                                },
+                                finished: (i == last).then(|| {
+                                    Box::new(Finished {
+                                        usage: vllm_llm::TokenUsage {
+                                            output_token_count: token_count,
+                                            ..Default::default()
+                                        },
+                                        finish_reason: crate::FinishReason::Length,
+                                        kv_transfer_params: None,
+                                        ec_transfer_params: None,
+                                        spec_decode_metrics: None,
+                                        weight_versions: None,
+                                        routed_experts: None,
+                                        aux_objects: None,
+                                        timestamps: Default::default(),
+                                    })
+                                }),
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let events = Box::new(processor)
+                    .process(decoded.boxed())
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                let streamed: String = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        ChatEvent::BlockDelta { delta, .. } => Some(delta.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let expected = if ignore_eos {
+                    "beforeafteragain"
+                } else {
+                    "before"
+                };
+                assert_eq!(streamed, expected, "{name} {ignore_eos}: {end}");
+                let Some(ChatEvent::Done {
+                    message,
+                    finish_reason,
+                    ..
+                }) = events.last()
+                else {
+                    panic!("expected engine completion");
+                };
+                assert_eq!(message.text(), expected);
+                assert_eq!(*finish_reason, crate::FinishReason::Length);
+            }
+        }
     }
 
     #[test]

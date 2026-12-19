@@ -110,6 +110,7 @@ impl UnifiedParserRegistry {
             tools,
             tokenizer,
             response_template,
+            false,
         )
     }
 }
@@ -121,8 +122,10 @@ pub(crate) fn create(
     tools: &[ChatTool],
     tokenizer: DynTokenizer,
     response_template: &std::result::Result<Arc<ResponseTemplate>, HfTemplateError>,
+    ignore_eos: bool,
 ) -> crate::Result<Box<dyn UnifiedParser>> {
     creator.as_ref()(UnifiedParserContext {
+        ignore_eos,
         tools,
         tokenizer,
         response_template,

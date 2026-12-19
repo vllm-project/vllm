@@ -207,6 +207,7 @@ impl Default for MuseMode {
 
 /// Unified parser for Muse recipient routing and ATEM tool calls.
 pub struct MuseUnifiedParser {
+    ignore_eos: bool,
     buffer: DecodedText,
     mode: MuseMode,
     /// Names of the tools registered on the request.
@@ -225,6 +226,7 @@ impl MuseUnifiedParser {
         token_id(tokenizer.as_ref(), EOT)?;
 
         Ok(Self {
+            ignore_eos: false,
             buffer: DecodedText::default(),
             mode: MuseMode::default(),
             tool_names: tools.iter().map(|tool| tool.name.clone()).collect(),
@@ -261,7 +263,13 @@ impl MuseUnifiedParser {
                     scan: MarkerScanState::default(),
                 };
             }
-            MuseEvent::TurnEnd => self.mode = MuseMode::Done,
+            MuseEvent::TurnEnd => {
+                self.mode = if self.ignore_eos {
+                    MuseMode::Text
+                } else {
+                    MuseMode::Done
+                };
+            }
             MuseEvent::BlockOpen => *self.mode.block_mut()? = AtemBlock::Invokes { any: false },
             MuseEvent::InvokeOpen { name } => {
                 let name = normalize_tool_name(name, &self.tool_names);
@@ -337,7 +345,9 @@ impl MuseUnifiedParser {
     }
 
     pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
-        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+        let mut parser = Self::new(ctx.tools, ctx.tokenizer)?;
+        parser.ignore_eos = ctx.ignore_eos;
+        Ok(Box::new(parser))
     }
 }
 
