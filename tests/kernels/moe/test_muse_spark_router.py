@@ -381,3 +381,34 @@ def test_precomputed_routes_are_returned_once():
     got_w, got_ids = router._compute_routing(HIDDEN, LOGITS, None)
     torch.testing.assert_close(got_w, expected_w)
     assert torch.equal(got_ids, expected_ids.to(got_ids.dtype))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("norm_mode", ["sigmoid", "softmax"])
+def test_fused_muse_spark_routing_low_precision_logits(dtype, norm_mode):
+    """Triton fallback must upcast BF16/FP16 gating logits to FP32 before
+    `tl.sigmoid` / `tl.exp` instead of failing Triton compilation."""
+    torch.manual_seed(0)
+    num_tokens, num_experts, topk = 16, 64, 8
+    logits = torch.randn(num_tokens, num_experts, dtype=dtype, device="cuda")
+    bias = torch.randn(num_experts, dtype=torch.float32, device="cuda")
+
+    got_w, got_ids = fused_muse_spark_routing(
+        logits,
+        bias,
+        topk,
+        route_scale=1.5,
+        router_score_normalization=norm_mode,
+        router_score_division_eps=1e-15,
+    )
+    ref_w, ref_ids = fused_muse_spark_routing(
+        logits.float(),
+        bias,
+        topk,
+        route_scale=1.5,
+        router_score_normalization=norm_mode,
+        router_score_division_eps=1e-15,
+    )
+    assert torch.equal(got_ids, ref_ids)
+    torch.testing.assert_close(got_w, ref_w, rtol=0, atol=0)
