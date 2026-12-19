@@ -1151,7 +1151,7 @@ class RunCiCommandTest(unittest.TestCase):
         self.assertIn("`/ci retry` retries failed jobs", comment)
         self.assertIn("`/ci cancel` cancels scheduled or running", comment)
         self.assertIn("`/amd-ci run` starts AMD CI only", comment)
-        self.assertIn("`/amd-ci retry` retries failed jobs in AMD CI", comment)
+        self.assertIn("`/amd-ci retry` does the same for AMD CI", comment)
         self.assertIn("`/amd-ci cancel` does the same for AMD CI only", comment)
         self.assertIn("`/intel-ci run` starts Intel CI only", comment)
         self.assertIn("`/intel-ci retry` retries failed jobs in Intel CI", comment)
@@ -1367,21 +1367,57 @@ class RunCiCommandTest(unittest.TestCase):
         self.assertEqual(github.lag_queries, [])
         self.assertIn("Buildkite AMD CI #321", github.comments[0])
 
-    def test_amd_ci_retry_requires_a_build_for_the_current_head(self) -> None:
-        github = FakeGitHub(
-            permission="read",
-            pr=make_pr(labels=[{"name": "ready"}]),
+    def test_amd_ci_retry_creates_filtered_build_for_new_head(self) -> None:
+        github = FakeRocmGitHub(files=STACK_PR_FILES, pr=make_pr())
+        github.file_texts[(ROCM_CACHE_YAML, "0123456789abcdef")] = (
+            "steps:\n  - label: ROCm image cache\n    key: rocm-image-cache-check\n"
         )
-        buildkite = FakeBuildkite([[]])
+        source_build = {
+            "commit": "old-commit",
+            "finished_at": "2",
+            "number": 122,
+            "pull_request": {"id": 42},
+            "state": "failed",
+            "web_url": "https://buildkite.example/amd-ci/builds/122",
+        }
+        failed = [
+            {"state": "failed", "step_key": "mi355_1-moe", "type": "script"},
+            {"state": "failed", "step_key": "mi355_1-moe", "type": "script"},
+            {"state": "timed_out", "step_key": "mi300_1-v1-e2e", "type": "script"},
+        ]
+        buildkite = FakeBuildkite([[], [source_build]], [failed])
+
+        run(make_event(COMMAND_RETRY_AMD_FAILED), github, buildkite)
+
+        self.assertEqual(buildkite.list_calls[0], ("0123456789abcdef", None))
+        (payload,) = buildkite.created_builds
+        self.assertEqual(payload["message"], "PR #42 /amd-ci retry by @reviewer")
+        # amd-ci has no ROCm cache gate step, so it is never added.
+        self.assertEqual(
+            json.loads(payload["env"]["VLLM_CI_ONLY_STEP_KEYS"]),
+            ["mi300_1-v1-e2e", "mi355_1-moe"],
+        )
+        self.assertIn("running 2 failed step", github.comments[0])
+        self.assertIn("Buildkite AMD CI #122", github.comments[0])
+
+    def test_amd_ci_retry_new_head_requires_stable_step_keys(self) -> None:
+        source_build = {
+            "commit": "old-commit",
+            "finished_at": "2",
+            "number": 122,
+            "pull_request": {"id": 42},
+            "state": "failed",
+            "web_url": "https://buildkite.example/amd-ci/builds/122",
+        }
+        buildkite = FakeBuildkite(
+            [[], [source_build]], [[{"state": "failed", "type": "script"}]]
+        )
+        github = FakeGitHub(permission="read", pr=make_pr(labels=[{"name": "ready"}]))
 
         run(make_event(COMMAND_RETRY_AMD_FAILED, "author"), github, buildkite)
 
-        self.assertEqual(buildkite.list_calls, [("0123456789abcdef", None)])
-        self.assertEqual(buildkite.retry_calls, [])
         self.assertEqual(buildkite.created_builds, [])
-        self.assertIn(
-            "No AMD CI build exists for the current PR head", github.comments[0]
-        )
+        self.assertIn("without stable step keys", github.comments[0])
         self.assertIn("Use `/amd-ci run`", github.comments[0])
 
     def test_amd_ci_retry_ignores_webhook_build_for_the_current_head(self) -> None:
@@ -1398,14 +1434,13 @@ class RunCiCommandTest(unittest.TestCase):
             "state": "passed",
             "web_url": "https://buildkite.example/amd-ci/builds/122",
         }
-        buildkite = FakeBuildkite([[webhook_build]])
+        buildkite = FakeBuildkite([[webhook_build], []])
 
         run(make_event(COMMAND_RETRY_AMD_FAILED, "author"), github, buildkite)
 
         self.assertEqual(buildkite.retry_calls, [])
-        self.assertIn(
-            "No AMD CI build exists for the current PR head", github.comments[0]
-        )
+        self.assertEqual(buildkite.created_builds, [])
+        self.assertIn("No earlier AMD CI build exists", github.comments[0])
 
     def test_ci_retry_creates_filtered_build_for_new_head(self) -> None:
         github = FakeGitHub(
