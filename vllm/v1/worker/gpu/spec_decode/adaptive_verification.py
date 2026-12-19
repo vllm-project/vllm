@@ -451,10 +451,10 @@ class AdaptiveVerificationManager:
         # and request counts — unlike token counts — collide across execution
         # modes, so only graph-replay samples may price the draft curve.
         draft_curve = median_curve(
-            (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
+            (s.num_reqs, s.device_drafter_ms) for s in samples if s.full_cudagraph
         )
         verify_curve = median_curve(
-            (s.num_target_tokens, s.forward_ms) for s in samples
+            (s.num_target_tokens, s.device_forward_ms) for s in samples
         )
         self.set_cost_curves(draft_curve, verify_curve)
 

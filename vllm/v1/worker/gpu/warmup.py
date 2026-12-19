@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from __future__ import annotations
+
 import gc
 import sys
 from array import array
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 
 from vllm import PoolingParams, SamplingParams
 from vllm.config import VllmConfig
+from vllm.distributed import get_world_group
+from vllm.distributed.utils import all_reduce_int
 from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.math_utils import cdiv
@@ -33,7 +37,9 @@ from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
     num_committable_kv_blocks,
 )
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
 
@@ -172,7 +178,9 @@ class _WarmupBlockIds:
     null block. IDs wrap within the blocks warmup may address, so a request
     too large for a pool shares blocks rather than leaving it."""
 
-    def __init__(self, model_runner: GPUModelRunner) -> None:
+    def __init__(
+        self, model_runner: GPUModelRunner, *, max_blocks: int | None = None
+    ) -> None:
         kv_cache_config = model_runner.kv_cache_config
         self._pool_ids = kv_cache_config.block_pool_ids
         num_pools = max(self._pool_ids, default=0) + 1
@@ -180,6 +188,8 @@ class _WarmupBlockIds:
         self._capacities = [num_committable_kv_blocks(model_runner)] + [
             kv_cache_config.pool_num_blocks(pool_id) for pool_id in range(1, num_pools)
         ]
+        if max_blocks is not None:
+            self._capacities[0] = min(self._capacities[0], max_blocks)
         self._num_allocated = [0] * num_pools
         self.writes_to_null_block = (
             model_runner.block_tables.redirect_writes_to_null_block
@@ -212,7 +222,7 @@ class _WarmupBlockIds:
         num_blocks = 1 + num_reqs * self._blocks_per_pool(block_counts)[0]
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
 
-    def alloc(self, block_counts: Sequence[int]) -> "tuple[array[int], ...]":
+    def alloc(self, block_counts: Sequence[int]) -> tuple[array[int], ...]:
         block_ids = []
         for pool_id, num_blocks in zip(self._pool_ids, block_counts):
             num_usable = self._capacities[pool_id] - 1
@@ -260,6 +270,120 @@ def _pack_prefill_lens(num_tokens: int, num_prompts: int, max_len: int) -> list[
         1 + min(max_len - 1, max(num_extra - i * (max_len - 1), 0))
         for i in range(num_prompts)
     ]
+
+
+def _warmup_request(
+    req_id: str,
+    tokens: list[int],
+    blocks: tuple[array[int], ...],
+    sampling_params: SamplingParams,
+) -> NewRequestData:
+    return NewRequestData(
+        req_id=req_id,
+        prompt_token_ids=tokens,
+        mm_features=[],
+        sampling_params=sampling_params,
+        pooling_params=None,
+        packed_block_ids=blocks,
+        num_computed_tokens=0,
+        lora_request=None,
+        prefill_token_ids=tokens,
+    )
+
+
+@contextmanager
+def warmup_batches(
+    runner: GPUModelRunner, widths: Sequence[int], *, steps_per_size: int
+) -> Generator[list[list[SchedulerOutput]]]:
+    """Advance decode requests alongside a fresh prompt at every step."""
+    groups = runner.kv_cache_config.kv_cache_groups
+    kv = runner.extensible_kv_cache
+    blocks = _WarmupBlockIds(
+        runner, max_blocks=kv.committable_blocks() if kv is not None else None
+    )
+    history = 2
+    num_steps = steps_per_size * len(widths)
+    count = _warmup_block_counter(runner)
+    decode = [count(history + num_steps, group) for group in groups]
+    max_width = max(widths)
+
+    def required(n: int) -> list[int]:
+        return [n * d + count(max_width - n, g) for d, g in zip(decode, groups)]
+
+    num_decode = min(31, runner.max_num_reqs - 1) if groups else 0
+    while num_decode and blocks.num_reqs_fitting(required(num_decode)) < 1:
+        num_decode -= 1
+    num_decode = all_reduce_int(get_world_group().cpu_group, num_decode)
+    if not num_decode:
+        yield []
+        return
+    blocks.ensure(1, required(num_decode))
+    rows = [blocks.alloc(decode) for _ in range(num_decode)]
+    pages = blocks.alloc([count(max_width - num_decode, g) for g in groups])
+    params = SamplingParams(
+        max_tokens=num_steps + 1, temperature=0.0, watermarking=False
+    )
+    ids = [f"_warmup_decode_{i}" for i in range(num_decode)]
+    prompt_id = "_warmup_prompt"
+    tokens = _warmup_token_ids(runner, max_width)
+    cleanup = SchedulerOutput.make_empty()
+    cleanup.finished_req_ids = {*ids, prompt_id}
+    free_indices = runner.req_states.free_indices.copy()
+
+    def zero_new_blocks(step: SchedulerOutput) -> None:
+        if runner.kv_block_zeroer is not None:
+            step.new_block_ids_to_zero = [
+                block
+                for req in step.scheduled_new_reqs
+                for group, row in zip(groups, req.packed_block_ids)
+                if group.manager_cls.zeroes_new_blocks
+                for block in row
+            ]
+
+    runner.kv_connector.set_disabled(True)
+    try:
+        step = SchedulerOutput.make_empty()
+        step.scheduled_new_reqs = [
+            _warmup_request(req_id, tokens[i : i + history], rows[i], params)
+            for i, req_id in enumerate(ids)
+        ]
+        step.num_scheduled_tokens = dict.fromkeys(ids, history)
+        step.total_num_scheduled_tokens = history * num_decode
+        zero_new_blocks(step)
+        _run_step(runner.execute_model, runner.sample_tokens, step)
+
+        batches = []
+        tick = 0
+        for width in widths:
+            length = width - num_decode
+            prompt = tokens[:length]
+            row = tuple(
+                page[: count(length, group)] for page, group in zip(pages, groups)
+            )
+            steps = []
+            for _ in range(steps_per_size):
+                step = SchedulerOutput.make_empty()
+                step.scheduled_new_reqs = [
+                    _warmup_request(prompt_id, prompt, row, params)
+                ]
+                zero_new_blocks(step)
+                cached = step.scheduled_cached_reqs
+                cached.req_ids = ids.copy()
+                cached.num_computed_tokens = [history + tick] * num_decode
+                cached.num_output_tokens = [1 + tick] * num_decode
+                cached.new_block_ids = [None] * num_decode
+                step.num_scheduled_tokens = dict.fromkeys(ids, 1)
+                step.num_scheduled_tokens[prompt_id] = length
+                step.total_num_scheduled_tokens = width
+                steps.append(step)
+                tick += 1
+            batches.append(steps)
+        yield batches
+    finally:
+        runner.kv_connector.set_disabled(False)
+        runner.finish_requests(cleanup)
+        runner.req_states.free_indices[:] = free_indices
+        runner.execute_model_state = None
 
 
 def run_mixed_prefill_decode_warmup(
@@ -404,16 +528,11 @@ def run_mixed_prefill_decode_warmup(
         model_runner.vllm_config.num_scheduled_spec_tokens
     )
     decode_prefill_output.scheduled_new_reqs = [
-        NewRequestData(
-            req_id=decode_req_id,
-            prompt_token_ids=decode_token_ids,
-            mm_features=[],
-            sampling_params=sampling_params,
-            pooling_params=None,
-            packed_block_ids=blocks.alloc(decode_prefill_block_counts),
-            num_computed_tokens=0,
-            lora_request=None,
-            prefill_token_ids=decode_token_ids,
+        _warmup_request(
+            decode_req_id,
+            decode_token_ids,
+            blocks.alloc(decode_prefill_block_counts),
+            sampling_params,
         ),
     ]
     decode_prefill_output.num_scheduled_tokens = {
@@ -455,16 +574,11 @@ def run_mixed_prefill_decode_warmup(
     ):
         prefill_token_ids = _warmup_token_ids(model_runner, prefill_len)
         mixed_output.scheduled_new_reqs.append(
-            NewRequestData(
-                req_id=req_id,
-                prompt_token_ids=prefill_token_ids,
-                mm_features=[],
-                sampling_params=prefill_sampling_params,
-                pooling_params=None,
-                packed_block_ids=blocks.alloc(block_counts),
-                num_computed_tokens=0,
-                lora_request=None,
-                prefill_token_ids=prefill_token_ids,
+            _warmup_request(
+                req_id,
+                prefill_token_ids,
+                blocks.alloc(block_counts),
+                prefill_sampling_params,
             )
         )
         mixed_output.num_scheduled_tokens[req_id] = prefill_len
