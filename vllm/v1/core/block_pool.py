@@ -894,18 +894,26 @@ class BlockPool:
             block = self.blocks[block_id]
             self._maybe_evict_cached_block(block)
 
-    def reset_prefix_cache(self) -> bool:
+    def can_reset_prefix_cache(self) -> bool:
+        """Return whether all non-null blocks are free for a prefix-cache reset."""
+        return self.num_gpu_blocks - self.get_num_free_blocks() == 1
+
+    def reset_prefix_cache(self, *, emit_event: bool = True) -> bool:
         """Reset prefix cache. This function may be used in RLHF
         flows to invalidate prefix caching after the weights are updated,
         or used for resetting prefix caching status for benchmarking.
+
+        Args:
+            emit_event: Whether to append `AllBlocksCleared` when KV cache
+                events are enabled.
 
         Returns:
             bool: True if the prefix cache is successfully reset,
             False otherwise.
 
         """
-        num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
-        if num_used_blocks != 1:  # The null block is always marked as used
+        if not self.can_reset_prefix_cache():
+            num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
             logger.warning(
                 "Failed to reset prefix cache because some "
                 "blocks (%d) are not freed yet",
@@ -933,7 +941,7 @@ class BlockPool:
 
         logger.info("Successfully reset prefix cache")
 
-        if self.enable_kv_cache_events:
+        if self.enable_kv_cache_events and emit_event:
             self.kv_event_queue.append(AllBlocksCleared())
 
         return True
