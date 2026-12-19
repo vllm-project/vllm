@@ -2,14 +2,26 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use thiserror::Error;
+use vllm_engine_core_client::protocol::output::RequestError;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Public error type for the Rust `llm` facade.
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("generate request `{request_id}` has an empty prompt_token_ids")]
+    #[error("request `{request_id}` has an empty prompt_token_ids")]
     EmptyPromptTokenIds { request_id: String },
+    /// Engine-core finished the request with an error. The engine's error,
+    /// when it sent one, is the source, so a report of this error carries it.
+    #[error("request `{request_id}` failed in engine-core")]
+    EngineRequestFailed {
+        request_id: String,
+        #[source]
+        error: Option<Box<RequestError>>,
+    },
+    /// Engine-core finished a pooling request without one valid pooling output.
+    #[error("invalid pooling output for request `{request_id}`: {message}")]
+    InvalidPoolingOutput { request_id: String, message: String },
     #[error("engine-core error")]
     EngineCoreClient(#[from] vllm_engine_core_client::Error),
     #[error(
@@ -46,6 +58,18 @@ pub enum Error {
     /// The request cannot be taken now; retrying later may succeed.
     #[error("unavailable: {message}")]
     Unavailable { message: String },
+    /// Admitting the request would exceed `--max-num-queued-reqs`.
+    #[error(
+        "The engine is currently busy and cannot accept new requests. Please try again later \
+         or on a different instance."
+    )]
+    QueueFull,
+    /// The prefill backlog has reached `--max-num-queued-tokens`.
+    #[error(
+        "The engine has reached its prefill token backlog limit. Please try again later or on \
+         a different instance."
+    )]
+    PrefillBacklogFull,
     /// A remote implementation rejected the request as invalid.
     #[error("{message}")]
     RemoteInvalidRequest { message: String },

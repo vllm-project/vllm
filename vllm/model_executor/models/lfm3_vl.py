@@ -6,6 +6,7 @@ from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import regex as re
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -14,6 +15,10 @@ from vllm.config import VllmConfig
 from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    IdentityInputNorm,
+    build_mm_input_norm,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -43,10 +48,17 @@ from .interfaces import (
     IsHybrid,
     MultiModalEmbeddings,
     SupportsEncoderCudaGraph,
+    SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
 )
-from .lfm3 import Lfm3MLP, _short_conv_state_dtype, _short_conv_state_shape
+from .lfm3 import (
+    Lfm3ForCausalLM,
+    Lfm3MLP,
+    _short_conv_state_dtype,
+    _short_conv_state_shape,
+)
+from .module_mapping import MultiModelKeys
 from .qwen3_vl import (
     Qwen3VLDummyInputsBuilder,
     Qwen3VLMultiModalProcessor,
@@ -453,9 +465,11 @@ class Lfm3VlVisionModel(nn.Module):
         self,
         config: Lfm3VlVisionConfig,
         quant_config: QuantizationConfig | None = None,
+        input_norm: nn.Module | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         self.hidden_size = config.hidden_size
         self.spatial_merge_size = config.spatial_merge_size
         self.conv_kernel_size = config.conv_kernel_size
@@ -728,7 +742,9 @@ class Lfm3VlVisionModel(nn.Module):
         *,
         encoder_metadata: Mapping[str, torch.Tensor | None] | None = None,
     ) -> torch.Tensor:
-        hidden_states, _ = self.patchifier(pixel_values.to(self.device, self.dtype))
+        hidden_states, _ = self.patchifier(
+            self.input_norm(pixel_values.to(self.device), self.dtype)
+        )
         hidden_states = self.embedding_norm(hidden_states)
         if encoder_metadata is not None:
             cos = encoder_metadata["rotary_pos_emb_cos"]
@@ -826,8 +842,16 @@ class Lfm3VlDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
         return image * mm_counts.get("image", 0) + video * mm_counts.get("video", 0)
 
 
+class Lfm3VlMultiModalProcessor(Qwen3VLMultiModalProcessor):
+    # The HF processor keeps the chat template's outer
+    # `<|vision_start|>`/`<|vision_end|>` on every Transformers version.
+    # TODO: keep LFM3-VL's bare video token target when Transformers 5.25 is the
+    # minimum supported version and Qwen3-VL's version check is removed.
+    _expands_only_video_token = True
+
+
 @MULTIMODAL_REGISTRY.register_processor(
-    Qwen3VLMultiModalProcessor,
+    Lfm3VlMultiModalProcessor,
     info=Lfm3VlProcessingInfo,
     dummy_inputs=Lfm3VlDummyInputsBuilder,
 )
@@ -835,17 +859,29 @@ class Lfm3VlForConditionalGeneration(
     nn.Module,
     HasInnerState,
     IsHybrid,
+    SupportsLoRA,
     SupportsMultiModal,
     SupportsEncoderCudaGraph,
     SupportsPP,
 ):
+    packed_modules_mapping = Lfm3ForCausalLM.packed_modules_mapping
+    embedding_modules = Lfm3ForCausalLM.embedding_modules
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
+        # Only language projections use short_conv in vLLM.
+        orig_to_new_regex={
+            re.compile(
+                r"^((?:model\.language_model|lfm\.model)\.layers\.\d+)\.conv\."
+                r"(?=(?:in|out)_proj\.)"
+            ): r"\g<1>.short_conv.",
+        },
         orig_to_new_prefix={
             "model.language_model.": "language_model.model.",
             "model.vision_tower.": "vision_tower.",
             "model.multi_modal_projector.": "multi_modal_projector.",
             "lm_head.": "language_model.lm_head.",
-        }
+        },
     )
 
     @classmethod
@@ -884,6 +920,7 @@ class Lfm3VlForConditionalGeneration(
             self.vision_tower = Lfm3VlVisionModel(
                 config.vision_config,
                 quant_config=vllm_config.quant_config,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
             self.multi_modal_projector = Lfm3VlMultiModalProjector(
@@ -1082,7 +1119,7 @@ class Lfm3VlForConditionalGeneration(
             num_patches,
             self.vision_tower.patchifier.input_size,
             device=device,
-            dtype=dtype,
+            dtype=self.vision_tower.input_norm.input_dtype or dtype,
         )
         metadata = self.vision_tower.prepare_capture_metadata(
             num_patches=num_patches,
@@ -1183,3 +1220,6 @@ class Lfm3VlForConditionalGeneration(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+    def get_mm_mapping(self) -> MultiModelKeys:
+        return MultiModelKeys.from_string_field(language_model="language_model")

@@ -33,6 +33,7 @@ from typing import (
     get_origin,
 )
 
+import regex as re
 import torch
 from torch import nn
 from transformers import AutoModel
@@ -117,6 +118,14 @@ Style = Literal[
     "colwise_gather_output",
     "rowwise_split_input",
 ]
+
+
+def get_tp_style(tp_plan: dict[str, Style], name: str) -> Style:
+    """The tensor parallel style of the linear `name` in `tp_plan`.
+
+    Linears the plan doesn't cover are replicated: some weight loaders expect all
+    linear layers to inherit `LinearBase`, so they are not left as `nn.Linear`."""
+    return next((s for p, s in tp_plan.items() if re.match(p, name)), "replicate")
 
 
 def replace_linear_class(
@@ -405,22 +414,24 @@ def _is_tensor_type(annotation: object) -> bool:
     )
 
 
-def infer_dynamic_arg_dims(cls: type[nn.Module]) -> "DynamicArgDims":
+def infer_dynamic_arg_dims(cls: type[nn.Module], dim: int = 0) -> "DynamicArgDims":
     """Infer `dynamic_arg_dims` from the signature of `cls.forward`.
 
-    The 0-th dimension is dynamic for every argument which is either unannotated
-    or annotated with a tensor type, optionally in a union with other types.
-    String annotations are not resolved.
+    `dim` is dynamic for every argument which is either unannotated or annotated
+    with a tensor type, optionally in a union with other types, and which has no
+    default other than `None`. String annotations are not resolved.
     """
     dims: DynamicArgDims = {}
     for name, param in inspect.signature(cls.forward).parameters.items():
         if name == "self" or param.kind in {param.VAR_POSITIONAL, param.VAR_KEYWORD}:
             continue
+        if param.default not in (None, param.empty):
+            continue
         annotation = param.annotation
         is_union = get_origin(annotation) in {Union, UnionType}
         members = get_args(annotation) if is_union else (annotation,)
         if annotation is param.empty or any(map(_is_tensor_type, members)):
-            dims[name] = 0
+            dims[name] = dim
     return dims
 
 

@@ -19,19 +19,10 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm.v1.sample.ops.topk_topp_sampler import (
+from vllm.v1.worker.cpu.topk_topp_sampler import (
     apply_top_k_top_p_cpu,
     apply_top_k_top_p_pytorch,
 )
-
-
-def _pytorch_reference(
-    logits: torch.Tensor,
-    k: torch.Tensor | None,
-    p: torch.Tensor | None,
-) -> torch.Tensor:
-    """Wrapper that enables CPU sync (required outside GPU context)."""
-    return apply_top_k_top_p_pytorch(logits, k, p, allow_cpu_sync=True)
 
 
 @dataclass
@@ -275,7 +266,7 @@ def run_benchmark(
 
         # Benchmark PyTorch
         pytorch_time = benchmark_function(
-            _pytorch_reference,
+            apply_top_k_top_p_pytorch,
             logits,
             config.k_values,
             config.p_values,
