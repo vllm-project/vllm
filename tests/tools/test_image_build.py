@@ -151,5 +151,9 @@ def test_kernel_map_skipped_for_arm64_image(tmp_path, cached):
         VLLM_KERNEL_SYMBOL_MAP="1",
     )
     assert status == 0
+    bakes = [call for call in calls if call.startswith("bake")]
+    # Uncached: one image bake and no map target. Cached: nothing to bake.
+    assert len(bakes) == (0 if cached else 1)
+    assert all("test-ci-arm64" in bake.split() for bake in bakes)
     assert not any("kernel-symbol-map" in call for call in calls)
     assert not any(call.startswith("upload") for call in calls)
