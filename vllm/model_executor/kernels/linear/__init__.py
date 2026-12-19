@@ -198,6 +198,9 @@ from vllm.model_executor.kernels.linear.mxfp6.emulation import (
     EmulationMxfp6LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp6.humming import HummingMxFp6LinearKernel
+from vllm.model_executor.kernels.linear.mxfp6.rocm import (
+    RocmMxfp6LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp8 import (
     Mxfp8LinearKernel,
     Mxfp8LinearLayerConfig,
@@ -681,6 +684,7 @@ _POSSIBLE_MXFP6_KERNELS: dict[PlatformEnum, list[type[MxFp6LinearKernel]]] = {
         EmulationMxfp6LinearKernel,
     ],
     PlatformEnum.ROCM: [
+        RocmMxfp6LinearKernel,
         EmulationMxfp6LinearKernel,
     ],
 }
@@ -1602,6 +1606,7 @@ __all__ = [
     "init_mxfp6_linear_kernel",
     "EmulationMxfp6LinearKernel",
     "HummingMxFp6LinearKernel",
+    "RocmMxfp6LinearKernel",
     "AiterMxfp4LinearKernel",
     "EmulationMxfp4LinearKernel",
     "FlashInferMxFp4LinearKernel",
