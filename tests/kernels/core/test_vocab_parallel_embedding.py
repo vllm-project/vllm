@@ -9,19 +9,22 @@ each rank, and summing the per-rank outputs (what the all-reduce does)
 reconstructs a full-table lookup.
 """
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
-
-from vllm import _custom_ops as ops
 from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
     VocabParallelEmbedding,
     get_masked_input_and_mask,
     pad_vocab_size,
 )
+from vllm.model_executor.model_loader.reload.meta import capture_layer_to_meta
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
+
+from vllm import _custom_ops as ops
 
 requires_cuda = pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
@@ -126,6 +129,76 @@ def test_rank_sum_is_full_lookup(tp_size):
         total += _fused(ids, _shard(full_table, si, rows, dtype), si)
 
     torch.testing.assert_close(total, full_table[ids.long()], atol=0.0, rtol=0.0)
+
+
+@pytest.mark.parametrize("vocab_size,org_vocab_size", [(128, 128), (144, 120)])
+def test_get_masked_input_and_mask_tensor_bounds(vocab_size, org_vocab_size):
+    """0-d tensor shard bounds match Python int bounds across all TP ranks."""
+    tp_size = 4
+    ids = torch.arange(vocab_size, dtype=torch.int64)
+
+    for tp_rank in range(tp_size):
+        si = _shard_indices(vocab_size, org_vocab_size, tp_rank, tp_size, pad=16)
+        int_masked, int_mask = get_masked_input_and_mask(
+            ids,
+            si.org_vocab_start_index,
+            si.org_vocab_end_index,
+            si.num_org_vocab_padding,
+            si.added_vocab_start_index,
+            si.added_vocab_end_index,
+        )
+        tensor_masked, tensor_mask = get_masked_input_and_mask(
+            ids,
+            torch.tensor(si.org_vocab_start_index, dtype=torch.int64),
+            torch.tensor(si.org_vocab_end_index, dtype=torch.int64),
+            torch.tensor(si.num_org_vocab_padding, dtype=torch.int64),
+            torch.tensor(si.added_vocab_start_index, dtype=torch.int64),
+            torch.tensor(si.added_vocab_end_index, dtype=torch.int64),
+        )
+        assert torch.equal(tensor_masked, int_masked)
+        assert torch.equal(tensor_mask, int_mask)
+
+
+def test_shard_index_buffers_registration_and_reload_meta(monkeypatch):
+    """Shard index buffers are non-persistent, skipped by meta reload, and
+    omitted on ParallelLMHead and TP=1 embeddings."""
+    import vllm.model_executor.layers.vocab_parallel_embedding as vpe
+
+    buffer_names = (
+        "org_vocab_start_index",
+        "org_vocab_end_index",
+        "num_org_vocab_padding",
+        "added_vocab_start_index",
+        "added_vocab_end_index",
+    )
+    tp2_group = SimpleNamespace(rank_in_group=1, world_size=2)
+
+    emb_tp1 = VocabParallelEmbedding(128, 16, disable_tp=True)
+    for name in buffer_names:
+        assert not hasattr(emb_tp1, name)
+
+    monkeypatch.setattr(vpe, "get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(vpe, "get_tensor_model_parallel_world_size", lambda: 2)
+    lm_head = ParallelLMHead(128, 16)
+    for name in buffer_names:
+        assert not hasattr(lm_head, name)
+
+    emb_tp2 = VocabParallelEmbedding(
+        144, 16, org_num_embeddings=120, parallel_group=tp2_group
+    )
+    if emb_tp2.use_fused_embedding:
+        for name in buffer_names:
+            assert not hasattr(emb_tp2, name)
+    else:
+        state_keys = set(emb_tp2.state_dict().keys())
+        _, meta_buffers = capture_layer_to_meta(emb_tp2)
+        for name in buffer_names:
+            buf = getattr(emb_tp2, name)
+            assert isinstance(buf, torch.Tensor)
+            assert buf.dtype == torch.int64
+            assert buf.item() == getattr(emb_tp2.shard_indices, name)
+            assert name not in state_keys
+            assert name not in meta_buffers
 
 
 @requires_cuda
