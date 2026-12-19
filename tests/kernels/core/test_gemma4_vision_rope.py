@@ -13,7 +13,7 @@ import pytest
 import torch
 from transformers.models.gemma4.modeling_gemma4 import apply_multidimensional_rope
 
-from vllm.model_executor.models.gemma4_mm import fused_vision_2d_rope
+from vllm.model_executor.models.gemma4_vision import fused_vision_2d_rope
 from vllm.triton_utils import HAS_TRITON
 
 # Gemma 4 shapes:
@@ -25,6 +25,8 @@ SHAPES = [
     (1, 64, 16, 72),  # 26B/31B single-image short
     (2, 256, 16, 72),  # 26B/31B batched 256 tokens
     (1, 900, 16, 72),  # 26B/31B full-patch resolution
+    # Packed images: more patches than CUDA allows on grid axes 1 and 2 (65535).
+    (1, 70000, 2, 8),
 ]
 
 
