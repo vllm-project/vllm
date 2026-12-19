@@ -181,7 +181,7 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
 from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_processors
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
-from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.sampler import Sampler, register_sampler_warmups
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
@@ -546,16 +546,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config, self.req_states, self.is_pooling_model, config_processors
         )
         if self.is_last_pp_rank and not self.is_pooling_model:
-            # Speculative verification and seeded sampling use native top-k/top-p
-            # masking even when target-only sampling uses FlashInfer's fused sampler.
-            if current_platform.is_rocm() or current_platform.is_cuda():
-                from vllm.v1.sample.ops.topk_topp_sampler import (
-                    register_top_k_top_p_warmups,
-                )
-
-                with self.jit_warmup_registry.activate():
-                    register_top_k_top_p_warmups()
-
             sampler_kwargs: dict[str, Any] = {
                 "vllm_config": self.vllm_config,
                 "max_num_reqs": self.max_num_reqs,
@@ -603,6 +593,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.vllm_config.watermark_config
                     ),
                 )
+            with self.jit_warmup_registry.activate():
+                register_sampler_warmups(self.sampler)
             self.prompt_logprobs_worker = PromptLogprobsWorker(
                 self.max_num_reqs,
                 self.device,

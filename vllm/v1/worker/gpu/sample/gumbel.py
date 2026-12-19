@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 
@@ -286,6 +290,46 @@ def gumbel_block_argmax(
     )
 
 
+_GUMBEL_BLOCK_SIZE = 1024
+
+
+def _target_gumbel_warmup_inputs(
+    *, vocab_size: int, use_fp64: bool
+) -> dict[str, object]:
+    # Ordinary target sampling consumes contiguous, temperature-scaled FP32 logits.
+    num_blocks = triton.cdiv(vocab_size, _GUMBEL_BLOCK_SIZE)
+    return dict(
+        grid=(1, num_blocks),
+        local_argmax_ptr=TritonWarmupTensor(torch.int64),
+        local_argmax_stride=num_blocks,
+        local_max_ptr=TritonWarmupTensor(torch.float64 if use_fp64 else torch.float32),
+        local_max_stride=num_blocks,
+        logits_cache_ptr=None,
+        logits_cache_stride_0=0,
+        logits_cache_stride_1=0,
+        logits_cache_col_ptr=None,
+        logits_cache_source_ptr=None,
+        logits_cache_source_stride=0,
+        logits_cache_row_mapping_ptr=None,
+        logits_ptr=TritonWarmupTensor(torch.float32),
+        logits_stride=vocab_size,
+        bias_ptr=None,
+        bias_stride=0,
+        expanded_idx_mapping_ptr=TritonWarmupTensor(torch.int64),
+        seeds_ptr=TritonWarmupTensor(torch.int64),
+        pos_ptr=TritonWarmupTensor(torch.int64),
+        temp_ptr=TritonWarmupTensor(torch.float32),
+        vocab_size=vocab_size,
+        BLOCK_SIZE=_GUMBEL_BLOCK_SIZE,
+        IS_DRAFTING=False,
+        APPLY_TEMPERATURE=False,
+        USE_FP64=use_fp64,
+        PER_TOKEN_COL=False,
+        HAS_BIAS=False,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(warmup_inputs=_target_gumbel_warmup_inputs)
 @triton.jit
 def _gumbel_sample_kernel(
     local_argmax_ptr,
@@ -438,8 +482,7 @@ def gumbel_sample(
         raise ValueError("logits_cache_source requires logits_cache")
     if logits_cache_source is not None and logits_cache_source.stride(-1) != 1:
         logits_cache_source = logits_cache_source.contiguous()
-    BLOCK_SIZE = 1024
-    num_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
+    num_blocks = triton.cdiv(vocab_size, _GUMBEL_BLOCK_SIZE)
     local_argmax = logits.new_empty(num_tokens, num_blocks, dtype=torch.int64)
     local_max_dtype = torch.float64 if use_fp64 else torch.float32
     local_max = logits.new_empty(num_tokens, num_blocks, dtype=local_max_dtype)
@@ -469,7 +512,7 @@ def gumbel_sample(
         pos,
         temperature,
         vocab_size,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_SIZE=_GUMBEL_BLOCK_SIZE,
         IS_DRAFTING=is_drafting,
         APPLY_TEMPERATURE=apply_temperature,
         USE_FP64=use_fp64,

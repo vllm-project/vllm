@@ -9,18 +9,20 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import (
     apply_top_k_top_p,
     flashinfer_sample,
     flashinfer_sampler_supported,
+    register_top_k_top_p_warmups,
     xpu_sample,
     xpu_sampler_supported,
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
-from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.sample.gumbel import _gumbel_sample_kernel, gumbel_sample
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from vllm.v1.worker.gpu.sample.logits_processor.interface import (
     LogitsContext,
@@ -357,3 +359,17 @@ class Sampler:
                 use_fp64=self.use_fp64_gumbel,
             )
         return sampled, processed_logits
+
+
+def register_sampler_warmups(sampler: object) -> None:
+    # Speculative verification and seeded sampling use native top-k/top-p
+    # masking even when target-only sampling uses FlashInfer's fused sampler.
+    register_top_k_top_p_warmups()
+    if isinstance(sampler, Sampler) and not current_platform.is_cpu():
+        # The default dummy pass uses model-dtype logits, and the FP32 top-k/top-p
+        # pass can use a fused sampler. Unfiltered random sampling with temperature
+        # scaling calls the native Gumbel kernel with FP32 logits.
+        _gumbel_sample_kernel.register_warmup(
+            vocab_size=sampler.sampling_states.vocab_size,
+            use_fp64=sampler.use_fp64_gumbel,
+        )
