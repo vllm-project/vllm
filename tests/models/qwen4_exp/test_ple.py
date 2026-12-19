@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib
 import logging
 import os
 from dataclasses import dataclass
@@ -3116,3 +3117,15 @@ def test_amd_ngram_embedding_matches_reference(
     )
     expected = loaded_weight[ngram_ids.cpu()].flatten(-2).to(device)
     torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["nvidia", "amd", "xpu"])
+def test_ple_layer_reserves_no_speculative_state_blocks(backend: str) -> None:
+    # Every backend's spec-decode conv keeps the draft rows in the widened
+    # window of the running block, so no layer variant may reserve draft blocks.
+    from vllm.model_executor.layers.mamba.abstract import MambaBase
+
+    module = importlib.import_module(f"vllm.models.qwen4_exp.{backend}.ple_layer")
+    assert issubclass(module.Qwen4ExpPLELayer, MambaBase)
+    assert MambaBase.uses_speculative_state_blocks
+    assert not module.Qwen4ExpPLELayer.uses_speculative_state_blocks
