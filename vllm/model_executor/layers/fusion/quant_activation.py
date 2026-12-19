@@ -64,7 +64,8 @@ class QuantizedActivation:
 
 
 def expose_input_quant_key(layer: torch.nn.Module, kernel) -> None:
-    """Store the kernel's pre-quantized input key on the layer, if any.
+    """Store the kernel's pre-quantized input key on the layer, if any, and the
+    kernel itself (RowParallelLinear reads its FP16 partial-sum support).
 
     This is the bridge from a kernel's input_quant_key() to the layer capability
     that fusion call sites read through get_input_quant_key. The raw key is left
@@ -74,6 +75,7 @@ def expose_input_quant_key(layer: torch.nn.Module, kernel) -> None:
     static input scale, global scale). Expose those here as well so producers
     do not reach into kernel-specific layer attributes.
     """
+    layer._linear_kernel = kernel
     key = kernel.input_quant_key()
     if key is not None:
         layer._input_quant_key = key
