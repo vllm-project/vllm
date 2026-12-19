@@ -225,10 +225,26 @@ class _Unpacker:
         return self._partial is not None
 
     def unpack(
-        self, buf: torch.Tensor, pieces: list[Piece]
-    ) -> list[tuple[str, torch.Tensor]]:
-        """Unpack a chunk of `layout` from `buf`; returns the tensors it ends."""
-        out, dsts, srcs = [], [], []
+        self,
+        buf: torch.Tensor,
+        pieces: list[Piece],
+        deliver: Callable[[list[tuple[str, torch.Tensor]]], None],
+    ) -> None:
+        """Unpack a chunk of `layout` from `buf`, passing the tensors it ends to
+        `deliver` before a split tensor it starts is allocated."""
+        out: list[tuple[str, torch.Tensor]] = []
+        dsts: list[torch.Tensor] = []
+        srcs: list[torch.Tensor] = []
+        t: torch.Tensor | None = None
+
+        def flush() -> None:
+            nonlocal out, dsts, srcs
+            if dsts:
+                torch._foreach_copy_(dsts, srcs)
+            if out:
+                deliver(out)
+            out, dsts, srcs = [], [], []
+
         for p in pieces:
             shape, dtype = self.specs[p.position]
             nbytes = _nbytes(shape, dtype)
@@ -236,6 +252,10 @@ class _Unpacker:
             if self._views and p.start == 0 and p.end == nbytes > 0:
                 out.append((self.names[p.position], raw.view(dtype).view(shape)))
                 continue
+            if p.start == 0 < p.end < nbytes:
+                # Release a split tensor this chunk ends before the one it starts.
+                flush()
+                t = None
             if p.start == 0:  # the layout ends a tensor before the next
                 self._partial = torch.empty(shape, dtype=dtype, device=buf.device)
             t = self._partial
@@ -246,9 +266,7 @@ class _Unpacker:
             if p.end == nbytes:
                 out.append((self.names[p.position], t))
                 self._partial = None
-        if dsts:
-            torch._foreach_copy_(dsts, srcs)
-        return out
+        flush()
 
 
 # ── NCCL packed broadcast ──────────────────────────────────────────────
@@ -365,14 +383,11 @@ def packed_nccl_broadcast_consumer(
     unpack_stream.wait_stream(caller_stream)
     unpacked: list[torch.Event | None] = [None] * num_buffers  # per slot
 
-    def load(packed: torch.Tensor, pieces: list[Piece]) -> None:
-        # A function: the chunk's tensors are released before the next one's.
-        out = unpacker.unpack(packed, pieces)
+    def load(out: list[tuple[str, torch.Tensor]]) -> None:
         for _, t in out:
             if t._base is None:  # joined from a split, allocated here
                 t.record_stream(caller_stream)
-        if out:
-            post_unpack_func(out)
+        post_unpack_func(out)
 
     for k, chunk in enumerate(unpacker.layout):
         slot = k % num_buffers
@@ -392,7 +407,7 @@ def packed_nccl_broadcast_consumer(
         packed.record_stream(caller_stream)
         with torch.cuda.stream(unpack_stream):
             unpack_stream.wait_event(received)
-            load(packed, chunk.pieces)
+            unpacker.unpack(packed, chunk.pieces, load)
             event = torch.Event()
             event.record()
             unpacked[slot] = event
@@ -531,10 +546,11 @@ class PackedIpcConsumer:
         dtype_names: list[str],
         chunk_capacity: int | None,
         last: bool,
-    ) -> list[tuple[str, torch.Tensor]]:
-        """Unpack the next chunk; returns the tensors it completes, copied out
-        on the current stream. The caller must synchronize it before the
-        producer refills the buffer.
+        post_unpack_func: Callable[[list[tuple[str, torch.Tensor]]], None],
+    ) -> None:
+        """Unpack the next chunk, passing the tensors it completes, copied out
+        on the current stream, to `post_unpack_func`. The caller must
+        synchronize the stream before the producer refills the buffer.
 
         Args:
             ipc_handle: GPU UUID to `rebuild_cuda_tensor` args; set on the
@@ -544,6 +560,7 @@ class PackedIpcConsumer:
             dtype_names: Their dtype names (e.g. "float16")
             chunk_capacity: The chunk size in bytes; set on the first chunk.
             last: Whether this chunk ends the transfer.
+            post_unpack_func: Called with each list of completed tensors.
 
         """
         if self._unpacker is None:  # the first chunk of a transfer
@@ -568,12 +585,11 @@ class PackedIpcConsumer:
             ],
         )
         chunk = unpacker.next_chunk()
-        out = unpacker.unpack(self._buf, chunk.pieces)
+        unpacker.unpack(self._buf, chunk.pieces, post_unpack_func)
         if last:
             if unpacker.incomplete or next(unpacker.layout, None) is not None:
                 raise RuntimeError("packed IPC transfer ended inside its layout")
             self._unpacker = None
-        return out
 
     def close(self) -> None:
         """Release the buffer; raises if a transfer did not reach its last
