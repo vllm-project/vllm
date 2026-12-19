@@ -539,16 +539,10 @@ def marlin_permute_bias(s: torch.Tensor) -> torch.Tensor:
 def marlin_moe_permute_scales(
     s: torch.Tensor, size_k: int, size_n: int, group_size: int
 ):
-    num_experts = s.shape[0]
-    output = torch.empty(
-        (num_experts, s.shape[1], s.shape[2]),
-        device=s.device,
-        dtype=s.dtype,
-    )
-
-    for e in range(num_experts):
-        output[e] = marlin_permute_scales(s[e], size_k, size_n, group_size)
-    return output
+    # The permutation acts on fixed size blocks, so all experts go in one call.
+    scale_perm, scale_perm_single = get_scale_perms()
+    perm = scale_perm if group_size < size_k and group_size != -1 else scale_perm_single
+    return s.reshape((-1, len(perm)))[:, perm].reshape(s.shape).contiguous()
 
 
 def marlin_zero_points(
@@ -607,15 +601,12 @@ def moe_awq_to_marlin_zero_points(
     size_n: int,
     num_bits: int,
 ):
-    num_experts = q_zp_packed.shape[0]
-    output = torch.empty(
-        (num_experts, q_zp_packed.shape[1], q_zp_packed.shape[2]),
-        device=q_zp_packed.device,
-        dtype=q_zp_packed.dtype,
+    # Experts stacked along the rows give the same result as one call each.
+    e = q_zp_packed.shape[0]
+    out = awq_to_marlin_zero_points(
+        q_zp_packed.reshape(e * size_k, -1), e * size_k, size_n, num_bits
     )
-    for e in range(num_experts):
-        output[e] = awq_to_marlin_zero_points(q_zp_packed[e], size_k, size_n, num_bits)
-    return output
+    return out.reshape(q_zp_packed.shape)
 
 
 def maybe_warn_marlin_atomic_add(device, dtype):
@@ -641,16 +632,12 @@ def moe_packed_to_marlin_zero_points(
     Unlike AWQ, compressed-tensors uses standard bit packing without
     interleaving, so we just unpack and apply Marlin permutation directly.
     """
-    num_experts = q_zp_packed.shape[0]
-    output = torch.empty(
-        (num_experts, q_zp_packed.shape[1], q_zp_packed.shape[2]),
-        device=q_zp_packed.device,
-        dtype=q_zp_packed.dtype,
+    e = q_zp_packed.shape[0]
+    q_zp = unpack_cols(
+        q_zp_packed.reshape(e * size_k, -1), num_bits, e * size_k, size_n
     )
-    for e in range(num_experts):
-        q_zp = unpack_cols(q_zp_packed[e], num_bits, size_k, size_n)
-        output[e] = marlin_zero_points(q_zp, size_k, size_n, num_bits)
-    return output
+    out = marlin_zero_points(q_zp, e * size_k, size_n, num_bits)
+    return out.reshape(q_zp_packed.shape)
 
 
 def maybe_warn_marlin_atomic_add_env():

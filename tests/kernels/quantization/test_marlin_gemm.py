@@ -14,10 +14,16 @@ from tests.kernels.utils import opcheck
 from tests.quantization.utils import is_quant_method_supported
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+    awq_to_marlin_zero_points,
     get_marlin_workspace,
     marlin_make_empty,
     marlin_make_workspace_new,
+    marlin_moe_permute_scales,
     marlin_permute_bias,
+    marlin_permute_scales,
+    marlin_zero_points,
+    moe_awq_to_marlin_zero_points,
+    moe_packed_to_marlin_zero_points,
     query_marlin_supported_quant_types,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
@@ -37,7 +43,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     awq_pack,
     gptq_pack,
     gptq_quantize_weights,
+    pack_cols,
     quantize_weights,
+    unpack_cols,
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
@@ -198,6 +206,48 @@ def test_awq_marlin_repack(k_chunk, n_chunk, quant_type, nk_factors):
     torch.accelerator.synchronize()
 
     torch.testing.assert_close(marlin_q_w_1, marlin_q_w_2)
+
+
+@pytest.mark.parametrize("num_bits", [4, 8])
+@pytest.mark.parametrize("group_size", [-1, 32, 128])
+def test_marlin_moe_postprocess_matches_per_expert(num_bits, group_size):
+    num_experts, size_n = 3, 192
+    num_groups = 16 if group_size > 0 else 1
+    size_k = num_groups * group_size if group_size > 0 else 2048
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    scales = torch.randn(num_experts, num_groups, size_n, device=device).half()
+    ref = [marlin_permute_scales(s, size_k, size_n, group_size) for s in scales]
+    out = marlin_moe_permute_scales(scales, size_k, size_n, group_size)
+    assert torch.equal(out, torch.stack(ref))
+
+    if group_size < 0:
+        return
+
+    # Random words cover every bit pattern, including a set sign bit.
+    pack_factor = 32 // num_bits
+    qzeros = torch.randint(
+        -(2**31),
+        2**31 - 1,
+        (num_experts, num_groups, size_n // pack_factor),
+        device=device,
+        dtype=torch.int32,
+    )
+    q_zp = unpack_cols(qzeros[0], num_bits, num_groups, size_n)
+    assert torch.equal(pack_cols(q_zp, num_bits, num_groups, size_n), qzeros[0])
+
+    ref = [awq_to_marlin_zero_points(z, num_groups, size_n, num_bits) for z in qzeros]
+    out = moe_awq_to_marlin_zero_points(qzeros, num_groups, size_n, num_bits)
+    assert torch.equal(out, torch.stack(ref))
+
+    ref = [
+        marlin_zero_points(
+            unpack_cols(z, num_bits, num_groups, size_n), num_groups, size_n, num_bits
+        )
+        for z in qzeros
+    ]
+    out = moe_packed_to_marlin_zero_points(qzeros, num_groups, size_n, num_bits)
+    assert torch.equal(out, torch.stack(ref))
 
 
 def marlin_generate_valid_test_cases():
