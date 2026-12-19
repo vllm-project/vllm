@@ -1100,28 +1100,33 @@ def test_mm_prompt_tokens_details():
 
 
 @pytest.mark.asyncio
-async def test_streaming_first_chunk_reports_prompt_tokens_details():
-    """The first chunk's prompt split matches the final usage chunk.
-
-    The Anthropic Messages stream builds `message_start` usage from the first
-    chunk, so a missing split there reads as the whole prompt being uncached.
+@pytest.mark.parametrize("splits", [[(2, 1)], [(2, 1), (0, 3)]])
+async def test_streaming_first_chunk_reports_prompt_tokens_details(splits):
+    """Keep initial counts for Anthropic message_start, but let parallel
+    sampling refine the final usage when a later choice has fewer cache hits.
     """
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
     serving.model_config = None
     serving.enable_prompt_tokens_details = True
-    output = _make_metrics_request_output(None)
-    output.num_cached_tokens = 2
-    output.num_cache_creation_tokens = 1
+    outputs = []
+    for index, (cached, created) in enumerate(splits):
+        output = _make_metrics_request_output(None)
+        output.finished = index == len(splits) - 1
+        output.outputs[0].index = index
+        output.num_cached_tokens = cached
+        output.num_cache_creation_tokens = created
+        outputs.append(output)
     request = ChatCompletionRequest(
         model="test-model",
         messages=[{"role": "user", "content": "Test prompt"}],
+        n=len(splits),
         stream=True,
         stream_options={"include_usage": True, "continuous_usage_stats": True},
     )
     usages = []
     async for line in serving.chat_completion_stream_generator(
         request,
-        _single_request_output(output),
+        _stream_request_outputs(*outputs),
         "chatcmpl-details",
         "test-model",
         conversation=[{"role": "user", "content": "Test"}],
@@ -1136,8 +1141,8 @@ async def test_streaming_first_chunk_reports_prompt_tokens_details():
         usages[0]["prompt_tokens_details"],
         usages[-1]["prompt_tokens_details"],
     )
-    assert (first["cached_tokens"], first["created_cache_tokens"]) == (2, 1)
-    assert (last["cached_tokens"], last["created_cache_tokens"]) == (2, 1)
+    assert (first["cached_tokens"], first["created_cache_tokens"]) == splits[0]
+    assert (last["cached_tokens"], last["created_cache_tokens"]) == splits[-1]
 
 
 def test_completion_tokens_details():

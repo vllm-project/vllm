@@ -631,8 +631,7 @@ class OpenAIServingChat(GenerateBaseServing):
                                     if self._include_reasoning_tokens_details
                                     else None
                                 ),
-                                # Known from the first output, so the first
-                                # chunk's prompt split matches the final one.
+                                # Report the split known at stream start.
                                 prompt_tokens_details=_make_prompt_tokens_details(
                                     self.enable_prompt_tokens_details,
                                     num_cached_tokens,
@@ -885,6 +884,15 @@ class OpenAIServingChat(GenerateBaseServing):
                     if self._include_reasoning_tokens_details
                     else None,
                 )
+                # Parallel samples can refine the parent cache split after
+                # the first chunk. Report the pair from the final snapshot.
+                if (
+                    num_choices > 1
+                    and last_res is not None
+                    and last_res.num_cached_tokens is not None
+                ):
+                    num_cached_tokens = last_res.num_cached_tokens
+                    num_cache_creation_tokens = last_res.num_cache_creation_tokens
                 final_usage.prompt_tokens_details = _make_prompt_tokens_details(
                     self.enable_prompt_tokens_details,
                     num_cached_tokens,
