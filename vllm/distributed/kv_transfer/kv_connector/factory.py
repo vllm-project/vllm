@@ -161,13 +161,6 @@ class KVConnectorFactory:
         return access
 
     @classmethod
-    def supports_snapshot_prefix_cache(cls, config: KVTransferConfig) -> bool:
-        """A connector built against an older interface has not opted in."""
-        connector = cls.get_connector_class(config)
-        supports = getattr(connector, "supports_snapshot_prefix_cache", None)
-        return supports is not None and supports(config)
-
-    @classmethod
     def supports_hma_config(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Return whether this KV transfer config supports HMA.
 

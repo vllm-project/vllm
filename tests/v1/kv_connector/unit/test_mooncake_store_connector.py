@@ -33,6 +33,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     scheduler,
     worker,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
+    ExternalCachedBlockPool,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
@@ -1734,10 +1737,10 @@ def test_store_uses_multi_connectors_final_hash_protocol(all_supported):
     # An unsupported sibling only warns; the lookahead stays.
     assert coord.num_hash_lookahead_tokens == num_lookahead
     hashes = [bytes([i]) for i in range(4)]
-    cached = {(0, h) for h in hashes}
-    hit, _ = coord.match(hashes, 64, cached)
-    assert hit.hit_length == 64
-    assert coord.load_mask(hit.hit_length) == ([True] * 4,)
+    cached = ExternalCachedBlockPool(16, {(0, h) for h in hashes})
+    _, hit = coord.find_longest_cache_hit(hashes, 64, cached)
+    assert hit == 64
+    assert coord.load_mask(hashes, hit) == ([True] * 4,)
 
 
 @pytest.mark.cpu_test

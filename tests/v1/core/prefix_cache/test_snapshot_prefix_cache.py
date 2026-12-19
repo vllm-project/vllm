@@ -2201,74 +2201,33 @@ def test_partial_tail_key_left_in_a_lost_hit_block():
 
 
 @pytest.mark.parametrize(
-    ("connectors", "rejected"),
+    ("name", "role"),
     [
-        ([("NixlConnector", "kv_producer")], None),
-        ([("NixlPullConnector", "kv_producer")], None),
-        ([("MooncakeStoreConnector", "kv_both")], None),
-        ([("MooncakeStoreConnector", "kv_producer")], None),
-        (
-            [("NixlConnector", "kv_producer"), ("MooncakeStoreConnector", "kv_both")],
-            None,
-        ),
-        (
-            [("NixlConnector", "kv_consumer")],
-            "NixlPullConnector with kv_role=kv_consumer",
-        ),
-        ([("NixlConnector", "kv_both")], "NixlPullConnector with kv_role=kv_both"),
-        (
-            [("NixlConnector", "kv_producer", {"transfer_mode": "push"})],
-            "NixlPushConnector with kv_role=kv_producer",
-        ),
-        (
-            [("MooncakeStoreConnector", "kv_consumer")],
-            "MooncakeStoreConnector with kv_role=kv_consumer",
-        ),
-        (
-            [("NixlConnector", "kv_producer"), ("ExampleConnector", "kv_both")],
-            "ExampleConnector with kv_role=kv_both in MultiConnector",
-        ),
-        ([("OffloadingConnector", "kv_both")], "OffloadingConnector with kv_role"),
+        ("NixlConnector", "kv_producer"),
+        ("MooncakeStoreConnector", "kv_both"),
+        ("OffloadingConnector", "kv_both"),
     ],
 )
-def test_connectors(connectors: list[tuple], rejected: str | None):
-    """Prefill side of P/D (NIXL pull mode) and MooncakeStore are supported;
-    KV received from a prefill instance is not yet. The error names the
-    connector class that does not support snapshot mode."""
-    if len(connectors) == 1:
-        name, role, *rest = connectors[0]
-        extra = rest[0] if rest else {}
-    else:
-        name, role = "MultiConnector", "kv_both"
-        extra = {
-            "connectors": [{"kv_connector": n, "kv_role": r} for n, r in connectors]
-        }
-    vllm_config = pd_utils.create_vllm_config(
-        kv_connector=name, kv_role=role, kv_connector_extra_config=extra
-    )
+def test_connectors_run_block_mode(name: str, role: str):
+    """KV connectors keep block prefix caching: `auto` falls back to it and
+    an explicit snapshot request is rejected."""
+    vllm_config = pd_utils.create_vllm_config(kv_connector=name, kv_role=role)
     vllm_config.cache_config.prefix_caching_mode = "auto"
     vllm_config._verify_prefix_caching_mode()
-    assert vllm_config.cache_config.prefix_caching_mode == (
-        "auto" if rejected is None else "block"
-    )
+    assert vllm_config.cache_config.prefix_caching_mode == "block"
     vllm_config.cache_config.prefix_caching_mode = "snapshot"
-    if rejected is None:
+    with pytest.raises(ValueError, match=f"KV connectors \\({name}\\).*#supported"):
         vllm_config._verify_prefix_caching_mode()
-    else:
-        with pytest.raises(
-            ValueError, match=f"does not support {rejected}.*#supported"
-        ):
-            vllm_config._verify_prefix_caching_mode()
 
 
 def test_connector_check_holds_where_snapshot_mode_runs_block_mode():
     """The connector check runs with the config, before the KV cache groups
-    exist, so snapshot mode rejects a connector it does not support also for
-    a model with one full-attention group, which would run block mode: the
-    flag's contract does not depend on the model."""
+    exist, so snapshot mode rejects a KV connector also for a model with one
+    full-attention group, which would run block mode: the flag's contract
+    does not depend on the model."""
     vllm_config = pd_utils.create_vllm_config(kv_role="kv_consumer")
     vllm_config.cache_config.prefix_caching_mode = "snapshot"
-    with pytest.raises(ValueError, match="kv_role=kv_consumer"):
+    with pytest.raises(ValueError, match="KV connectors"):
         vllm_config._verify_prefix_caching_mode()
     scheduler = _scheduler([_fa_group()], num_blocks=8)
     assert not isinstance(
@@ -2296,83 +2255,9 @@ def test_prefill_context_parallel_is_rejected_and_disabled_caching_is_not():
     vllm_config._verify_prefix_caching_mode()
 
 
-# Prefill side of disaggregated prefill.
-
-
-def test_prefill_instance_keeps_blocks_being_sent():
-    """On a NIXL prefill instance a finished request's blocks stay referenced
-    until the decode instance has read them. Making room never reclaims them,
-    and after the send they are ordinary snapshots that the next request
-    hits."""
-    vllm_config = pd_utils.create_vllm_config(kv_role="kv_producer")
-    vllm_config.cache_config.prefix_caching_mode = "snapshot"
-    vllm_config._verify_prefix_caching_mode()
-    scheduler = pd_utils.create_scheduler(
-        vllm_config,
-        num_blocks=23,
-        kv_cache_config=KVCacheConfig(
-            num_blocks=23, kv_cache_tensors=[], kv_cache_groups=LAYOUTS["fa2"]()
-        ),
-    )
-    pool = scheduler.kv_cache_manager.block_pool
-    cache = _cache(scheduler)
-
-    first = pd_utils.create_request(
-        num_tokens=40, common_prefix_len=40, do_remote_decode=True
-    )
-    scheduler.add_request(first)
-    output = scheduler.schedule()
-    outputs = scheduler.update_from_output(
-        output, pd_utils.create_model_runner_output(reqs=[first])
-    )
-    assert first.is_finished()
-    params = outputs[0].outputs[0].kv_transfer_params
-    assert params is not None and params["remote_block_ids"]
-    sent = scheduler.kv_cache_manager.get_blocks(first.request_id).blocks[0]
-    assert all(b.ref_cnt == 1 for b in sent)
-    nodes = dict(cache.nodes)
-    assert sorted(n.position for n in nodes.values()) == [16, 32]
-    check_cache(cache)
-
-    held = pool.get_new_blocks(pool.get_num_free_blocks())
-    check_cache(cache)
-    assert cache.nodes == nodes
-    assert all(b.block_hash is not None for b in sent[:2])
-    pool.free_blocks(held)
-
-    # The decode instance has read the blocks.
-    scheduler.update_from_output(
-        scheduler.schedule(),
-        pd_utils.create_model_runner_output(
-            reqs=[], finished_sending={first.request_id}
-        ),
-    )
-    check_cache(cache, quiescent=True)
-    assert cache.nodes == nodes
-
-    second = pd_utils.create_request(
-        num_tokens=40, common_prefix_len=40, do_remote_decode=True
-    )
-    scheduler.add_request(second)
-    output = scheduler.schedule()
-    assert output.scheduled_new_reqs[0].num_computed_tokens == 32
-    scheduler.update_from_output(
-        output, pd_utils.create_model_runner_output(reqs=[second])
-    )
-    scheduler.update_from_output(
-        scheduler.schedule(),
-        pd_utils.create_model_runner_output(
-            reqs=[], finished_sending={second.request_id}
-        ),
-    )
-    pd_utils.assert_scheduler_empty(scheduler)
-    check_cache(cache, quiescent=True)
-
-
-# Connector loads. MooncakeStoreConnector loads asynchronously, colocated
-# (`kv_both`) and as a child of the prefill side's MultiConnector: the request
-# waits with its local hit allocated and caches the loaded blocks only when
-# the load lands (`delay_cache_blocks`).
+# Connector loads. A request with an asynchronous load waits with its local
+# hit allocated and caches the loaded blocks only when the load lands
+# (`delay_cache_blocks`).
 
 
 class _HybridMockKVConnector(pd_utils.MockKVConnector, SupportsHMA):
@@ -2410,38 +2295,6 @@ def _start_load(scheduler: Scheduler, request: Request, num_tokens: int) -> None
     _step(scheduler)
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     connector.config = pd_utils.MockKVConfig()
-
-
-@pytest.mark.parametrize("indexed", [False, True])
-def test_remote_window_becomes_local_only_after_load(indexed: bool):
-    """The same transfer rebuilds the local tree from either lookup format."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
-        MooncakeStoreCoordinator,
-    )
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
-        TailKeyBoundary,
-    )
-
-    groups = LAYOUTS["swa"]()
-    scheduler = _load_scheduler(True, "snapshot", groups=groups)
-    coord = MooncakeStoreCoordinator(groups, BS, BS)
-    tokens = list(range(69))
-    request = _request(tokens)
-    hashes = request.block_hashes
-    keys = {(0, h) for h in hashes} | {(1, h) for h in hashes[1:]}
-    snapshots = {hashes[3]: (TailKeyBoundary(0, 64), TailKeyBoundary(1, 64))}
-    hit, masks = coord.match(hashes, 68, snapshots if indexed else keys)
-    assert masks == ([True] * 4, [False, True, True, True])
-    _start_load(scheduler, request, hit.hit_length)
-    assert not _cache(scheduler).nodes
-    _step(scheduler, finished_recving={request.request_id})
-    while scheduler.requests:
-        _step(scheduler)
-    # The store can now evict everything. This fork reads only local blocks.
-    snapshots.clear()
-    keys.clear()
-    assert _hit(scheduler, tokens[:64] + [777]) == 64
-    check_cache(_cache(scheduler), quiescent=True)
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
