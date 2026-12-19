@@ -16,6 +16,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.model_executor.layers.fused_moe.utils import fi_moe_max_num_tokens
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE,
     activation_to_flashinfer_int,
@@ -30,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_cute_dsl_fused_moe_nvfp4,
+    flashinfer_uncapped_moe_call,
     has_flashinfer_cutedsl_moe_nvfp4,
 )
 
@@ -282,7 +284,10 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
         per_token_kwargs = (
             {"per_token_scale": per_token_scale} if self.per_token_activation else {}
         )
-        flashinfer_cute_dsl_fused_moe_nvfp4(
+        flashinfer_uncapped_moe_call(
+            flashinfer_cute_dsl_fused_moe_nvfp4,
+            fi_moe_max_num_tokens(self.moe_config),
+            hidden_states.shape[0],
             x=hidden_states,
             x_sf=x_sf,
             token_selected_experts=topk_ids.to(torch.int32),
