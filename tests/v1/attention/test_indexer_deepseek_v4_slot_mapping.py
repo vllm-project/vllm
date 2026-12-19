@@ -8,7 +8,7 @@ import torch
 
 from tests.v1.attention.utils import create_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import SpeculativeConfig
+from vllm.config import KernelConfig, SpeculativeConfig
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
@@ -744,13 +744,17 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
     group = new_kv_cache_group(["layer"], kv_cache_spec)
     max_num_blocks = group.max_num_blocks_per_req(vllm_config, max_model_len)
     block_table_width = get_block_table_width(max_num_blocks, kv_cache_spec.block_size)
-    builder = DeepseekV32IndexerMetadataBuilder(
-        kv_cache_spec=kv_cache_spec,
-        layer_names=["dummy"],
-        vllm_config=vllm_config,
-        device=torch.device("cpu"),
-        block_table_width=block_table_width,
-    )
+
+    def make_builder() -> DeepseekV32IndexerMetadataBuilder:
+        return DeepseekV32IndexerMetadataBuilder(
+            kv_cache_spec=kv_cache_spec,
+            layer_names=["dummy"],
+            vllm_config=vllm_config,
+            device=torch.device("cpu"),
+            block_table_width=block_table_width,
+        )
+
+    builder = make_builder()
 
     workspace_rows = get_max_prefill_buffer_size(vllm_config) // compress_ratio
     assert builder.max_prefill_buffer_size == workspace_rows
@@ -774,6 +778,7 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
         topk=2048,
         fp4_cache=False,
         full_context=pcp > 1 or dcp == 1,
+        topk_backend="auto",
     )
     assert builder.fused_mqa_topk_eligible is eligible
     if pcp > 1 and dcp > 1:
@@ -789,6 +794,11 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
         )
         lengths = [64] if eligible else [8] * 8
         assert [q.stop - q.start for _, q in chunks] == lengths
+
+    vllm_config.kernel_config = KernelConfig(
+        sparse_indexer_topk_backend="flashinfer_deterministic"
+    )
+    assert make_builder().fused_mqa_topk_eligible is False
 
 
 def test_indexer_expanded_block_table_sized_by_decode_tokens():
