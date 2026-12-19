@@ -11444,3 +11444,126 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+def test_failed_async_kv_load_releases_shared_tail_blocks_without_zeroing_live_block():
+    """When concurrent async loads share an invalid block with a failed sync
+    load, recovering requests must release their unwritten tail blocks beyond
+    the valid prefix instead of retaining shared blocks and zeroing a live
+    block while another running request is decoding from it.
+    """
+    init_none_hash(sha256)
+    block_size = 16
+    scheduler = create_scheduler(
+        num_blocks=32,
+        block_size=block_size,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=64,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    assert scheduler.connector is not None
+    scheduler.recompute_kv_load_failures = True
+    scheduler.needs_kv_cache_zeroing = True
+    for mgr in scheduler.kv_cache_manager.coordinator.single_type_managers:
+        mgr._record_new_block_ids = True
+
+    plan: dict[str, tuple[int, bool]] = {}
+    scheduler.connector.may_load_async = (  # type: ignore[method-assign]
+        lambda req: plan.get(req.request_id, (0, False))[1]
+    )
+    scheduler.connector.get_num_new_matched_tokens = (  # type: ignore[method-assign]
+        lambda req, num_local: plan.get(req.request_id, (0, False))
+    )
+
+    block_hasher = get_request_block_hasher(block_size, sha256)
+
+    # Warm block 0 (tokens 1..16).
+    r0 = Request(
+        request_id="r0",
+        prompt_token_ids=list(range(1, 18)),
+        sampling_params=SamplingParams(max_tokens=1, ignore_eos=True),
+        pooling_params=None,
+        block_hasher=block_hasher,
+    )
+    scheduler.add_request(r0)
+    so0 = scheduler.schedule()
+    scheduler.update_from_output(
+        so0, ModelRunnerOutput(req_ids=["r0"], sampled_token_ids=[[99]])
+    )
+
+    # r1 sync-loads block 1; r2 and r3 hit block 1 locally in the same step
+    # and start async loads for block 2.
+    p_base = list(range(1, 33))
+    r1 = Request(
+        request_id="r1",
+        prompt_token_ids=p_base + [50, 51],
+        sampling_params=SamplingParams(max_tokens=5, ignore_eos=True),
+        pooling_params=None,
+        block_hasher=block_hasher,
+    )
+    r2 = Request(
+        request_id="r2",
+        prompt_token_ids=p_base + list(range(100, 120)),
+        sampling_params=SamplingParams(max_tokens=5, ignore_eos=True),
+        pooling_params=None,
+        block_hasher=block_hasher,
+    )
+    r3 = Request(
+        request_id="r3",
+        prompt_token_ids=p_base + list(range(200, 220)),
+        sampling_params=SamplingParams(max_tokens=5, ignore_eos=True),
+        pooling_params=None,
+        block_hasher=block_hasher,
+    )
+    plan.update({"r1": (16, False), "r2": (16, True), "r3": (16, True)})
+    for req in (r1, r2, r3):
+        scheduler.add_request(req)
+
+    so1 = scheduler.schedule()
+    shared_blk = scheduler.kv_cache_manager.get_block_ids("r1")[0][1]
+    assert scheduler.kv_cache_manager.get_block_ids("r2")[0][1] == shared_blk
+    assert scheduler.kv_cache_manager.get_block_ids("r3")[0][1] == shared_blk
+
+    # Report shared_blk invalid while r2 completes async recv first.
+    scheduler.update_from_output(
+        so1,
+        ModelRunnerOutput(
+            req_ids=["r1"],
+            sampled_token_ids=[[77]],
+            kv_connector_output=KVConnectorOutput(
+                finished_recving={"r2"}, invalid_block_ids={shared_blk}
+            ),
+        ),
+    )
+
+    # Step 2: r2 releases its shared tail and allocates exclusive blocks (which
+    # are zeroed on allocation) to recompute and enter RUNNING decode.
+    so2 = scheduler.schedule()
+    r2_blocks = scheduler.kv_cache_manager.get_block_ids("r2")[0]
+    assert r2_blocks[1] != shared_blk
+    assert set(r2_blocks[1:]) <= set(so2.new_block_ids_to_zero or ())
+
+    scheduler.update_from_output(
+        so2,
+        ModelRunnerOutput(
+            req_ids=list(so2.num_scheduled_tokens),
+            sampled_token_ids=[[88] for _ in so2.num_scheduled_tokens],
+            kv_connector_output=KVConnectorOutput(finished_recving={"r3"}),
+        ),
+    )
+
+    # Step 3: Under tight token budget, r2 decodes from its live blocks while
+    # r3 promotes. None of r2's live blocks may appear in new_block_ids_to_zero.
+    scheduler.max_num_scheduled_tokens = 3
+    scheduler.scheduler_config.max_num_batched_tokens = 3
+    so3 = scheduler.schedule()
+    assert "r2" in so3.num_scheduled_tokens
+    r2_live_blocks = set(scheduler.kv_cache_manager.get_block_ids("r2")[0])
+    zeroed_step3 = set(so3.new_block_ids_to_zero or ())
+    assert not (r2_live_blocks & zeroed_step3)
+    # r3's newly allocated recompute block is zeroed cleanly and disjoint
+    # from r2's live tail.
+    r3_blocks = scheduler.kv_cache_manager.get_block_ids("r3")[0]
+    assert len(r3_blocks) >= 2
+    assert r3_blocks[1] in zeroed_step3
+    assert r3_blocks[1] not in r2_live_blocks

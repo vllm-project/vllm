@@ -4134,15 +4134,17 @@ class Scheduler(SchedulerInterface):
             # Request had KV load failures; num_computed_tokens was already
             # updated in _update_requests_with_invalid_blocks
             if request.num_computed_tokens:
-                # Cache any valid computed tokens.
+                # Cache any valid computed tokens, then release the unwritten
+                # tail blocks beyond the valid prefix. Those tail blocks may
+                # still be shared with another request that hit the same
+                # invalid block locally, so retaining or zeroing them in place
+                # can corrupt a live block read by another running request.
+                # Freed blocks are allocated exclusively (and recorded for
+                # zeroing if needed) when recomputed locally.
                 self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
-                if self.needs_kv_cache_zeroing:
-                    # The failed load left the blocks beyond the valid
-                    # prefix unwritten and their zeroing was skipped; zero
-                    # them before they are recomputed locally.
-                    self.kv_cache_manager.record_blocks_for_zeroing(
-                        request.request_id, request.num_computed_tokens
-                    )
+                self.kv_cache_manager.free_blocks_from(
+                    request.request_id, request.num_computed_tokens
+                )
             else:
                 # No valid computed tokens, release allocated blocks.
                 # There may be a local cache hit on retry.
