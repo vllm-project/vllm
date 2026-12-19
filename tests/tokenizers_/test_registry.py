@@ -263,7 +263,9 @@ def test_config_tokenizer_without_code_revision(
 @pytest.mark.parametrize(
     "loader", (tokenizer_args_from_config, cached_tokenizer_from_config)
 )
-@pytest.mark.parametrize("mode", ["hf", "cohere", "kimi_k3", "inkling", "deepseek_v4"])
+@pytest.mark.parametrize(
+    "mode", ["hf", "harmony", "cohere", "kimi_k3", "inkling", "deepseek_v4"]
+)
 @pytest.mark.parametrize(
     "overrides, expected",
     [

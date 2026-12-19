@@ -113,6 +113,7 @@ ConvertOption = Literal["auto", ConvertType]
 TokenizerMode = Literal[
     "auto",
     "hf",
+    "harmony",
     "glm5_next",
     "alpamayo2_super",
     "hy_v4",
@@ -860,6 +861,8 @@ class ModelConfig:
                 "Inkling2LoopForConditionalGeneration",
             ):
                 self.tokenizer_mode = "inkling"
+            elif getattr(self.hf_config, "model_type", None) == "gpt_oss":
+                self.tokenizer_mode = "harmony"
 
             if self.tokenizer_mode != "auto":
                 logger.info(

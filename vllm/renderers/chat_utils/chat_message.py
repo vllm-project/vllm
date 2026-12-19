@@ -660,7 +660,21 @@ def parse_chat_message_content(
             # It's needed only if downstream code doesn't strictly
             # follow the OpenAI spec.
             if "tool_calls" in parsed_msg and parsed_msg["tool_calls"] is not None:
-                result_msg["tool_calls"] = list(parsed_msg["tool_calls"])
+                result_msg["tool_calls"] = [
+                    (
+                        {
+                            **tc,
+                            **(
+                                {"function": dict(tc["function"])}
+                                if isinstance(tc.get("function"), dict)
+                                else {}
+                            ),
+                        }
+                        if isinstance(tc, dict)
+                        else tc
+                    )
+                    for tc in parsed_msg["tool_calls"]
+                ]
             # Include reasoning if present for interleaved thinking.
             if reasoning is not None:
                 result_msg["reasoning"] = cast(str, reasoning)

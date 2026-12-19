@@ -21,11 +21,11 @@ from vllm.entrypoints.openai.completion.protocol import (
 )
 from vllm.entrypoints.openai.parser.harmony_utils import (
     BUILTIN_TOOL_TO_MCP_SERVER_LABEL,
+    build_harmony_chat_messages,
     build_harmony_preamble,
     extract_instructions_from_messages,
     get_user_message,
     has_custom_tools,
-    parse_chat_inputs_to_harmony_messages,
     render_for_completion,
 )
 from vllm.entrypoints.openai.responses.harmony import (
@@ -627,17 +627,11 @@ class OnlineRenderer:
             engine_input = tokens_input(reuse_ids, cache_salt=request.cache_salt)
             return [], [engine_input]
 
-        messages: list[OpenAIMessage] = []
-
         # because of issues with pydantic we need to potentially
         # re-serialize the tool_calls field of the request
         # for more info: see comment in `maybe_serialize_tool_calls`
         _mt.maybe_serialize_tool_calls(request)  # type: ignore[arg-type]
 
-        chat_messages = list(request.messages)
-        instructions, chat_messages = extract_instructions_from_messages(chat_messages)
-
-        # Add system message.
         # NOTE: In Chat Completion API, browsing is enabled by default
         # if the model supports it. TODO: Support browsing.
         assert not self.supports_browsing
@@ -645,23 +639,13 @@ class OnlineRenderer:
         reasoning_effort = self.chat_template_config.resolve_reasoning_effort(
             request.reasoning_effort
         )
-        if reasoning_effort == "none":
-            raise VLLMValidationError(
-                f"Harmony does not support {reasoning_effort=}",
-                parameter="reasoning_effort",
-            )
         tools = request.tools if should_include_tools else None
-        messages.extend(
-            build_harmony_preamble(
-                instructions=instructions,
-                tools=tools,  # type: ignore[arg-type]
-                reasoning_effort=reasoning_effort,
-                with_custom_tools=should_include_tools,
-            )
+        messages = build_harmony_chat_messages(
+            request.messages,
+            tools=tools,
+            reasoning_effort=reasoning_effort,
+            with_custom_tools=should_include_tools,
         )
-
-        # Add remaining conversation messages.
-        messages.extend(parse_chat_inputs_to_harmony_messages(chat_messages))
 
         # Render prompt token ids.
 
