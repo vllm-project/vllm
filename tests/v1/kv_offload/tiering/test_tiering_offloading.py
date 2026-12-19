@@ -2173,9 +2173,78 @@ class TestTieringOffloadingManager:
         self.manager.prepare_load([chunk], _CTX)
         self.manager.complete_load([chunk], _CTX)
 
+    def _write_primary(self, keys: list[OffloadKey], ctx: ReqContext = _CTX) -> None:
+        """Make `keys` resident in the primary tier only, with no copies."""
+        assert self.primary_tier.prepare_write(keys, ctx) is not None
+        self.primary_tier.complete_write(keys, ctx, success=True)
+
+    def test_promotion_does_not_evict_its_own_residents(self, manager_setup):
+        """A promotion pins its plan's residents before it claims a slot, so
+        the claim evicts another chunk instead."""
+        residents = to_keys(range(80, 84))
+        other, secondary = to_keys([84, 85])
+        self._start_request()
+        self._write_primary(residents)
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        self._write_primary([other], writer)
+        # The five chunks fill the primary, so the claim must evict one.
+        self.secondary_tier1.chunks[secondary] = True
+
+        assert self.manager.commit_hits([*residents, secondary], _CTX) is not None
+        assert self.manager._req_state[_CTX.req_id].commit_pins == set()
+        self._simulate_on_schedule_end()
+
+        assert self.manager._req_state[_CTX.req_id].commit_pins == set(residents)
+        for key in residents:
+            assert self.primary_tier.lookup(key, _CTX) is LookupResult.HIT
+        assert self.primary_tier.lookup(other, _CTX) is LookupResult.MISS
+
+    def test_failed_promotion_claim_releases_resident_pins(self, manager_setup):
+        """A request's residents and its promotion slots are held together: a
+        promotion that cannot claim a slot leaves its residents unpinned."""
+        residents = to_keys(range(86, 90))
+        secondary = to_keys([90])[0]
+        self._start_request()
+        self._write_primary(residents)
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        self.secondary_tier1.chunks[secondary] = True
+
+        assert self.manager.commit_hits([*residents, secondary], _CTX) is not None
+        # A write after admission takes the free slot; only the residents
+        # could make room.
+        assert self.primary_tier.prepare_write(to_keys([91]), writer) is not None
+        self._simulate_on_schedule_end()
+        assert self.manager._req_state[_CTX.req_id].commit_pins == set()
+        for key in residents:
+            chunk = self.primary_tier._policy.get(key)
+            assert chunk is not None and chunk.ref_cnt == 0
+
+        # The next step reads the failed claim back.
+        self._simulate_on_schedule_end()
+        assert _CTX.req_id in self.manager._promotion_failed_requests
+
+    def test_commit_counts_the_residents_its_promotion_pins(self, manager_setup):
+        """A promoting commit needs room for its evictable residents too, since
+        its slot claim pins them before it allocates."""
+        residents = to_keys(range(86, 90))
+        secondary = to_keys([90])[0]
+        self._start_request()
+        self._write_primary(residents)
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        assert self.primary_tier.prepare_write(to_keys([91]), writer) is not None
+        self.secondary_tier1.chunks[secondary] = True
+
+        assert self.manager.commit_hits([*residents, secondary], _CTX) is None
+        assert not self.manager._pending_load_submissions
+        assert self.manager._req_state[_CTX.req_id].commit_pins == set()
+
     def test_unscheduled_plan_keeps_pins_while_promoting(self, manager_setup):
-        """A plan waiting on its own promotion keeps its resident pins, so the
-        promotion's neighbours are not evicted and re-promoted every step."""
+        """A plan's promotion pins its residents as it claims its slot, and the
+        unscheduled plan keeps them while the promotion is in flight, so they
+        are not evicted and re-promoted every step."""
         resident, secondary = to_keys([42, 43])
         self._start_request()
         assert self.primary_tier.prepare_write([resident], _CTX) is not None
@@ -2186,7 +2255,7 @@ class TestTieringOffloadingManager:
         assert self.manager.lookup(secondary, _CTX) is LookupResult.HIT_PENDING
         assert self.manager.commit_hits([resident, secondary], _CTX) is not None
         state = self.manager._req_state[_CTX.req_id]
-        assert state.commit_pins == {resident}
+        assert state.commit_pins == set()
 
         self.manager.on_schedule_end(
             ScheduleEndContext(
