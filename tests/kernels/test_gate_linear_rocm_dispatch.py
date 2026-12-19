@@ -204,9 +204,9 @@ def test_rocm_gfx1250_bf16_weight_routes_to_router_gemm(monkeypatch) -> None:
     assert gate.allow_cublas_router_gemm
 
 
-def test_rocm_gfx1250_does_not_take_fp32_weight_tier(monkeypatch) -> None:
-    # The gfx1250 router GEMM needs BF16 weights, so FP32-weight routers skip
-    # the FP32 tier there and keep the F.linear path.
+def test_rocm_gfx1250_takes_fp32_weight_tier(monkeypatch) -> None:
+    # FP32-weight routers take the FP32 tier on gfx1250 (the native Triton
+    # kernel) instead of the F.linear path.
     gate = _make_gate(
         monkeypatch,
         is_rocm=True,
@@ -215,7 +215,30 @@ def test_rocm_gfx1250_does_not_take_fp32_weight_tier(monkeypatch) -> None:
         output_size=128,
         on_gfx1250=True,
     )
-    assert not gate.allow_fp32_router_gemm
+    assert gate.allow_fp32_router_gemm
+
+
+@pytest.mark.parametrize("tuned", [True, False])
+def test_rocm_gfx1250_fp32_weight_bf16x3_tier_follows_aiter_configs(
+    monkeypatch, tuned: bool
+) -> None:
+    # gfx1250 takes AITER's gemm_a16w32 only for router shapes with tuned
+    # gfx1250 configs; other shapes keep the native FP32 tier.
+    from vllm.model_executor.layers.fused_moe.router import (
+        bf16x3_router_gemm_rocm as rocm_bf16x3,
+    )
+
+    monkeypatch.setattr(rocm_bf16x3, "shape_supported", lambda n, k: tuned)
+    gate = _make_gate(
+        monkeypatch,
+        is_rocm=True,
+        params_dtype=torch.float32,
+        input_size=6144,
+        output_size=128,
+        on_gfx1250=True,
+    )
+    assert gate.allow_rocm_bf16x3_router_gemm == tuned
+    assert gate.allow_fp32_router_gemm
 
 
 def test_rocm_gfx1250_router_gemm_without_aiter_falls_back(monkeypatch) -> None:
@@ -277,7 +300,8 @@ def test_rocm_bf16x3_disabled_for_non_fp32_out_dtype(monkeypatch):
 
 
 def test_rocm_bf16x3_disabled_on_unsupported_arch(monkeypatch):
-    # Only gfx950 is benchmarked; gfx942 has a different fp32:bf16 MFMA ratio.
+    # Only gfx950 and gfx1250 are benchmarked; gfx942 has a different
+    # fp32:bf16 MFMA ratio.
     gate = _make_bf16x3_gate(monkeypatch, supported=False)
     assert not gate.allow_rocm_bf16x3_router_gemm
     assert not gate._rocm_bf16x3_weight_eligible
@@ -351,6 +375,10 @@ def test_rocm_bf16x3_dispatch_uses_aiter_below_min_tokens(
     )
 
     monkeypatch.setattr(rocm_aiter_ops, "is_enabled", lambda: aiter_enabled)
+    # The torch.mm path at MIN_TOKENS and above is gfx950 only.
+    import vllm.platforms.rocm as rocm_platform
+
+    monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: True)
 
     calls: list[str] = []
 
@@ -370,3 +398,33 @@ def test_rocm_bf16x3_dispatch_uses_aiter_below_min_tokens(
     out = gate_linear_mod.rocm_bf16x3_router_gemm_dispatch_impl(x, w, split)
     assert out.shape == (m, 128) and out.dtype == torch.float32
     assert calls == ([] if path == "linear" else [path])
+
+
+def test_rocm_bf16x3_dispatch_gfx1250_uses_aiter_at_every_m(monkeypatch) -> None:
+    """gfx1250 has no measured torch.mm path: AITER's gemm_a16w32 serves
+    MIN_TOKENS and above too."""
+    import vllm.platforms.rocm as rocm_platform
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.router import (
+        bf16x3_router_gemm_rocm as rocm_bf16x3,
+    )
+
+    monkeypatch.setattr(rocm_aiter_ops, "is_enabled", lambda: True)
+    monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: False)
+    calls: list[str] = []
+
+    def fake(name):
+        def run(x, *args):
+            calls.append(name)
+            return torch.zeros(x.shape[0], 128, dtype=torch.float32)
+
+        return run
+
+    monkeypatch.setattr(gate_linear_mod, "_aiter_gemm_a16w32", lambda: fake("aiter"))
+    monkeypatch.setattr(rocm_bf16x3, "bf16x3_router_gemm", fake("bf16x3"))
+    w = torch.randn(128, 256, dtype=torch.float32)
+    split = torch.zeros(3, 128, 256, dtype=torch.bfloat16)
+    for m in (1, rocm_bf16x3.MIN_TOKENS, 4096):
+        x = torch.randn(m, 256, dtype=torch.bfloat16)
+        gate_linear_mod.rocm_bf16x3_router_gemm_dispatch_impl(x, w, split)
+    assert calls == ["aiter"] * 3
