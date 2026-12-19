@@ -1534,3 +1534,60 @@ def test_mimo_preserves_verbatim_parameter_values(
     )
     assert collect_function_name(results) == "run"
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
+
+
+@pytest.mark.parametrize("properties", [[1], "x", None])
+def test_non_dict_tool_properties_does_not_crash(mock_tokenizer, properties):
+    from vllm.entrypoints.openai.chat_completion.protocol import (
+        ChatCompletionRequest,
+        ChatCompletionToolsParam,
+        FunctionDefinition,
+    )
+
+    tools = [
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="get_weather",
+                parameters={"type": "object", "properties": properties},
+            )
+        )
+    ]
+    request = ChatCompletionRequest(
+        model="qwen3",
+        messages=[{"role": "user", "content": "weather?"}],
+        tools=tools,
+    )
+    text = (
+        "<tool_call>\n"
+        "<function=get_weather>\n"
+        "<parameter=city>Paris</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+
+    parser = ParserEngine(
+        mock_tokenizer,
+        tools=tools,
+        parser_engine_config=qwen3_config(thinking=False),
+    )
+    result = parser.extract_tool_calls(text, request)
+    assert result.tools_called is True
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].function.name == "get_weather"
+    assert json.loads(result.tool_calls[0].function.arguments) == {"city": "Paris"}
+
+    stream_parser = ParserEngine(
+        mock_tokenizer,
+        tools=tools,
+        parser_engine_config=qwen3_config(thinking=False),
+    )
+    chunks = [
+        "<tool_call>\n",
+        "<function=get_weather>\n",
+        "<parameter=city>Paris</parameter>\n",
+        "</function>\n",
+        "</tool_call>",
+    ]
+    results = simulate_tool_streaming(stream_parser, request, chunks)
+    assert collect_function_name(results) == "get_weather"
+    assert json.loads(collect_tool_arguments(results)) == {"city": "Paris"}
