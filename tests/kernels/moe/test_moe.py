@@ -15,7 +15,9 @@ import torch
 from torch.nn import Parameter
 from torch.nn import functional as F
 
+import vllm._custom_ops as ops
 import vllm.model_executor.layers.fused_moe  # noqa
+import vllm.model_executor.layers.fused_moe.experts.marlin_moe as marlin_moe_module
 import vllm.model_executor.layers.fused_moe.fused_moe as fused_moe_module
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import (
@@ -60,8 +62,12 @@ from vllm.model_executor.layers.fused_moe.utils import (
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_permute_bias,
+    marlin_permute_scales,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+    mxfp4_marlin_process_scales,
+    nvfp4_marlin_process_global_scale,
+    nvfp4_marlin_process_scales,
     rand_marlin_weight_mxfp4_like,
     rand_marlin_weight_nvfp4_like,
 )
@@ -1508,6 +1514,112 @@ class MarlinMoEWeightData:
         )
 
 
+def _stack_marlin_moe_weight_data(
+    weights: list[MarlinMoEWeightData],
+) -> MarlinMoEWeightData:
+    def maybe_stack(values: list[torch.Tensor | None]) -> torch.Tensor | None:
+        if values[0] is None:
+            return None
+        return stack_and_dev([v for v in values if v is not None])
+
+    return MarlinMoEWeightData(
+        w_ref=stack_and_dev([w.w_ref for w in weights]),
+        qweight=stack_and_dev([w.qweight for w in weights]).contiguous(),
+        scales=stack_and_dev([w.scales for w in weights]),
+        global_scale=maybe_stack([w.global_scale for w in weights]),
+        zeros=maybe_stack([w.zeros for w in weights]),
+        marlin_bias=maybe_stack([w.marlin_bias for w in weights]),
+    )
+
+
+def _make_constant_nvfp4_marlin_weight(
+    size_n: int,
+    size_k: int,
+    global_scale: float,
+    dtype: torch.dtype,
+    bias: torch.Tensor | None = None,
+) -> MarlinMoEWeightData:
+    """Build deterministic all-+1 FP4 weights with uniform NVFP4 scales."""
+    assert size_k % 16 == 0
+    # E2M1 nibble 0x2 is +1.0; FP8 E4M3 scale 448 gives scale_factor == 1.
+    fp4_weight = torch.full(
+        (size_n, size_k // 2), 0x22, dtype=torch.uint8, device="cuda"
+    )
+    qweight = ops.gptq_marlin_repack(
+        b_q_weight=fp4_weight.view(torch.int32).T.contiguous(),
+        size_k=size_k,
+        size_n=size_n,
+        num_bits=4,
+    )
+    fp8_scales = torch.full(
+        (size_n, size_k // 16), 448.0, dtype=torch.float32, device="cuda"
+    ).to(torch.float8_e4m3fn)
+    marlin_scales = marlin_permute_scales(
+        s=fp8_scales.T.to(dtype),
+        size_k=size_k,
+        size_n=size_n,
+        group_size=16,
+    )
+    marlin_scales, scale_factor = nvfp4_marlin_process_scales(marlin_scales)
+    global_scale_tensor = torch.tensor(global_scale, dtype=dtype, device="cuda")
+    processed_global_scale = (
+        nvfp4_marlin_process_global_scale(global_scale_tensor).to(torch.float32)
+        / scale_factor
+    )
+    w_ref = torch.full(
+        (size_n, size_k), 448.0 * global_scale, dtype=dtype, device="cuda"
+    )
+    return MarlinMoEWeightData(
+        w_ref=w_ref,
+        qweight=qweight,
+        scales=marlin_scales,
+        global_scale=processed_global_scale,
+        zeros=None,
+        marlin_bias=marlin_permute_bias(bias) if bias is not None else None,
+    )
+
+
+def _make_constant_mxfp4_marlin_weight(
+    size_n: int,
+    size_k: int,
+    dtype: torch.dtype,
+    scale_exp: int = 122,
+    bias: torch.Tensor | None = None,
+) -> MarlinMoEWeightData:
+    """Build deterministic all-+1 FP4 weights with uniform MXFP4 scales."""
+    assert size_k % 32 == 0
+    fp4_weight = torch.full(
+        (size_n, size_k // 2), 0x22, dtype=torch.uint8, device="cuda"
+    )
+    qweight = ops.gptq_marlin_repack(
+        b_q_weight=fp4_weight.view(torch.int32).T.contiguous(),
+        size_k=size_k,
+        size_n=size_n,
+        num_bits=4,
+    )
+    scale_u8 = torch.full(
+        (size_n, size_k // 32), scale_exp, dtype=torch.uint8, device="cuda"
+    )
+    e8m0_scales = scale_u8.view(torch.float8_e8m0fnu)
+    marlin_scales = marlin_permute_scales(
+        s=e8m0_scales.T.to(dtype),
+        size_k=size_k,
+        size_n=size_n,
+        group_size=32,
+    )
+    marlin_scales = mxfp4_marlin_process_scales(marlin_scales).to(torch.float8_e8m0fnu)
+    weight_scale = 2.0 ** (scale_exp - 127)
+    w_ref = torch.full((size_n, size_k), weight_scale, dtype=dtype, device="cuda")
+    return MarlinMoEWeightData(
+        w_ref=w_ref,
+        qweight=qweight,
+        scales=marlin_scales,
+        global_scale=None,
+        zeros=None,
+        marlin_bias=marlin_permute_bias(bias) if bias is not None else None,
+    )
+
+
 @pytest.mark.flaky(reruns=2)
 @pytest.mark.parametrize(
     ("a_type, b_type, c_type, group_blocks,m, n, k, e, topk, ep_size"),
@@ -1618,6 +1730,916 @@ def test_fused_marlin_moe(
     )
 
     torch.testing.assert_close(marlin_output, torch_output, atol=4e-2, rtol=0)
+
+
+def _marlin_skip_if_unsupported_dtype(dtype: torch.dtype) -> None:
+    if dtype == torch.bfloat16 and not current_platform.has_device_capability(80):
+        pytest.skip("bfloat16 Marlin requires native bfloat16 tensor-core support")
+
+
+@pytest.mark.skipif(current_platform.is_rocm(), reason="Skip for rocm")
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(("m", "e", "topk"), [(1, 1, 1), (20, 2, 2)])
+def test_fused_marlin_moe_nvfp4_topk_scale_no_overflow(
+    dtype: torch.dtype,
+    m: int,
+    e: int,
+    topk: int,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """NVFP4 Marlin must apply global_scale and topk weights in FP32.
+
+    With deterministic all-+1 FP4 weights the raw GEMM2 accumulator before the
+    processed NVFP4 global scale is well above the float16 range, while the
+    scaled and weighted final output fits comfortably. Casting the raw
+    accumulator to the output dtype before applying global_scale and the
+    router weight would overflow to inf/NaN. The multi-expert case also
+    exercises a non-m8 block size.
+    """
+    _marlin_skip_if_unsupported_dtype(dtype)
+    k, n = 256, 128
+    global_scale = 2.0**-10
+    topk_weight = 0.01
+
+    seen_block_sizes: list[int] = []
+    orig_align = marlin_moe_module.moe_align_block_size
+
+    def record_block_size(*args: Any, **kwargs: Any):
+        seen_block_sizes.append(args[1] if len(args) > 1 else kwargs["block_size"])
+        return orig_align(*args, **kwargs)
+
+    monkeypatch.setattr(marlin_moe_module, "moe_align_block_size", record_block_size)
+
+    a = torch.ones((m, k), device="cuda", dtype=dtype)
+    w1_data = _stack_marlin_moe_weight_data(
+        [
+            _make_constant_nvfp4_marlin_weight(2 * n, k, global_scale, dtype)
+            for _ in range(e)
+        ]
+    )
+    w2_data = _stack_marlin_moe_weight_data(
+        [
+            _make_constant_nvfp4_marlin_weight(k, n, global_scale, dtype)
+            for _ in range(e)
+        ]
+    )
+    topk_weights = torch.full(
+        (m, topk), topk_weight, device="cuda", dtype=torch.float32
+    )
+    topk_ids = (
+        torch.arange(m, device="cuda", dtype=torch.int32).view(m, 1)
+        + torch.arange(topk, device="cuda", dtype=torch.int32).view(1, topk)
+    ) % e
+
+    output = fused_marlin_moe(
+        a,
+        w1_data.qweight,
+        w2_data.qweight,
+        None,
+        None,
+        w1_data.scales,
+        w2_data.scales,
+        topk_weights,
+        topk_ids,
+        global_num_experts=e,
+        global_scale1=w1_data.global_scale,
+        global_scale2=w2_data.global_scale,
+        quant_type_id=scalar_types.float4_e2m1f.id,
+        activation=MoEActivation.SILU,
+    )
+
+    hidden = F.linear(a.float(), w1_data.w_ref[0].float())
+    gate = hidden[..., :n]
+    unweighted = F.linear(F.silu(gate) * hidden[..., n:], w2_data.w_ref[0].float())
+    assert w2_data.global_scale is not None
+    if dtype == torch.float16:
+        raw_accumulator = unweighted / w2_data.global_scale[0]
+        assert raw_accumulator.abs().max() > torch.finfo(torch.float16).max
+    if m >= 20:
+        assert seen_block_sizes
+        assert max(seen_block_sizes) >= 32
+    ref = unweighted * topk_weight * topk
+    rtol = 1e-3 if dtype == torch.float16 else 5e-3
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(output.float(), ref, atol=0.0, rtol=rtol)
+
+
+@pytest.mark.skipif(current_platform.is_rocm(), reason="Skip for rocm")
+@pytest.mark.usefixtures("default_vllm_config")
+def test_moe_wna16_marlin_gemm_fp16_forces_fp32_reduce():
+    dtype = torch.float16
+    size_m, size_n, size_k = 1, 128, 256
+    global_scale = 2.0**-10
+    w = _stack_marlin_moe_weight_data(
+        [_make_constant_nvfp4_marlin_weight(size_n, size_k, global_scale, dtype)]
+    )
+    a = torch.full((size_m, size_k), 256.0, device="cuda", dtype=dtype)
+    topk_ids = torch.zeros((size_m, 1), device="cuda", dtype=torch.int32)
+    sorted_ids, expert_ids, num_tokens_post_padded = (
+        marlin_moe_module.moe_align_block_size(
+            topk_ids, 8, 1, None, ignore_invalid_experts=True
+        )
+    )
+    assert w.global_scale is not None
+    out = torch.full((size_m, size_n), float("nan"), device="cuda", dtype=dtype)
+    ops.moe_wna16_marlin_gemm(
+        a,
+        out,
+        w.qweight,
+        None,
+        w.scales,
+        w.global_scale,
+        None,
+        torch.zeros(1024, device="cuda", dtype=torch.int32),
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        torch.ones((size_m,), device="cuda", dtype=torch.float32),
+        8,
+        1,
+        False,
+        scalar_types.float4_e2m1f,
+        size_m,
+        size_n,
+        size_k,
+        False,
+        False,
+        False,
+    )
+    torch.accelerator.synchronize()
+    assert out.dtype == dtype
+    assert torch.isfinite(out).all()
+    expected = a.float() @ w.w_ref[0].float().T
+    assert (expected / w.global_scale[0]).abs().max() > torch.finfo(dtype).max
+    torch.testing.assert_close(out.float(), expected, atol=0, rtol=1e-3)
+
+
+@pytest.mark.skipif(current_platform.is_rocm(), reason="Skip for rocm")
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("m", "topk", "e", "mul_topk_weights_in_gemm2"),
+    [
+        (1, 1, 1, True),
+        (2, 2, 2, True),
+        (20, 2, 2, True),
+        (2, 2, 2, False),
+    ],
+)
+def test_fused_marlin_moe_nvfp4_epilogue_fp32(
+    dtype: torch.dtype,
+    m: int,
+    topk: int,
+    e: int,
+    mul_topk_weights_in_gemm2: bool,
+):
+    """NVFP4 epilogue applies scale, bias and router weight in FP32."""
+    _marlin_skip_if_unsupported_dtype(dtype)
+    n, k = 128, 256
+    global_scales = [2.0**-10, 2.0**-11][:e]
+    bias1 = torch.stack(
+        [
+            torch.linspace(-0.5, 0.5, 2 * n, dtype=dtype, device="cuda") * (i + 1)
+            for i in range(e)
+        ]
+    )
+    bias2 = torch.stack(
+        [
+            torch.linspace(0.25, -0.25, k, dtype=dtype, device="cuda") * (i + 1)
+            for i in range(e)
+        ]
+    )
+    w1_data = _stack_marlin_moe_weight_data(
+        [
+            _make_constant_nvfp4_marlin_weight(2 * n, k, g, dtype, bias=bias1[i])
+            for i, g in enumerate(global_scales)
+        ]
+    )
+    w2_data = _stack_marlin_moe_weight_data(
+        [
+            _make_constant_nvfp4_marlin_weight(k, n, g, dtype, bias=bias2[i])
+            for i, g in enumerate(global_scales)
+        ]
+    )
+    a = (
+        torch.linspace(0.015625, 0.03125, m, dtype=dtype, device="cuda")
+        .view(m, 1)
+        .expand(m, k)
+        .contiguous()
+    )
+    topk_weights = torch.arange(
+        1, m * topk + 1, dtype=torch.float32, device="cuda"
+    ).view(m, topk) / (m * topk + 1)
+    row_offsets = torch.arange(m, dtype=torch.int32, device="cuda").view(m, 1)
+    col_ids = torch.arange(topk, dtype=torch.int32, device="cuda").view(1, topk)
+    topk_ids = (row_offsets + col_ids) % e
+
+    ref_topk_weights = (
+        topk_weights if mul_topk_weights_in_gemm2 else torch.ones_like(topk_weights)
+    )
+    with set_current_vllm_config(vllm_config):
+        ref = torch_experts(
+            a,
+            w1_data.w_ref,
+            w2_data.w_ref,
+            topk_weight=ref_topk_weights,
+            topk_ids=topk_ids,
+            global_num_experts=e,
+            b_bias1=bias1,
+            b_bias2=bias2,
+        )
+
+    output = fused_marlin_moe(
+        a,
+        w1_data.qweight,
+        w2_data.qweight,
+        w1_data.marlin_bias,
+        w2_data.marlin_bias,
+        w1_data.scales,
+        w2_data.scales,
+        topk_weights,
+        topk_ids,
+        global_num_experts=e,
+        global_scale1=w1_data.global_scale,
+        global_scale2=w2_data.global_scale,
+        quant_type_id=scalar_types.float4_e2m1f.id,
+        activation=MoEActivation.SILU,
+        mul_topk_weights_in_gemm2=mul_topk_weights_in_gemm2,
+    )
+
+    atol = 5e-2 if dtype == torch.float16 else 1e-1
+    rtol = 1e-2 if dtype == torch.float16 else 2e-2
+    torch.testing.assert_close(output, ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(current_platform.is_rocm(), reason="Skip for rocm")
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize("m", [2, 8])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_marlin_moe_nvfp4_apply_router_weight_on_input(
+    dtype: torch.dtype, m: int
+):
+    """Input-side router weighting scales activations before GEMM1."""
+    _marlin_skip_if_unsupported_dtype(dtype)
+    topk, n, k = 1, 128, 256
+    global_scale = 2.0**-10
+    bias1 = torch.linspace(-0.5, 0.5, 2 * n, dtype=dtype, device="cuda")
+    bias2 = torch.linspace(0.25, -0.25, k, dtype=dtype, device="cuda")
+    w1_data = _stack_marlin_moe_weight_data(
+        [_make_constant_nvfp4_marlin_weight(2 * n, k, global_scale, dtype, bias=bias1)]
+    )
+    w2_data = _stack_marlin_moe_weight_data(
+        [_make_constant_nvfp4_marlin_weight(k, n, global_scale, dtype, bias=bias2)]
+    )
+    a = (
+        torch.linspace(0.125, 0.25, m, dtype=dtype, device="cuda")
+        .view(m, 1)
+        .expand(m, k)
+        .contiguous()
+    )
+    topk_weights = (
+        torch.linspace(0.5, 0.25, m, dtype=torch.float32, device="cuda")
+        .view(m, 1)
+        .contiguous()
+    )
+    topk_ids = torch.zeros((m, topk), dtype=torch.int32, device="cuda")
+
+    output = fused_marlin_moe(
+        a,
+        w1_data.qweight,
+        w2_data.qweight,
+        w1_data.marlin_bias,
+        w2_data.marlin_bias,
+        w1_data.scales,
+        w2_data.scales,
+        topk_weights,
+        topk_ids,
+        global_num_experts=1,
+        global_scale1=w1_data.global_scale,
+        global_scale2=w2_data.global_scale,
+        quant_type_id=scalar_types.float4_e2m1f.id,
+        apply_router_weight_on_input=True,
+        activation=MoEActivation.SILU,
+    )
+
+    weighted = (a * topk_weights.to(dtype)).float()
+    hidden = F.linear(weighted, w1_data.w_ref[0].float()) + bias1.float()
+    hidden = hidden.to(dtype).float()
+    act = (F.silu(hidden[..., :n]) * hidden[..., n:]).to(dtype).float()
+    ref = F.linear(act, w2_data.w_ref[0].float()) + bias2.float()
+    atol = 5e-2 if dtype == torch.float16 else 1e-1
+    rtol = 1e-2 if dtype == torch.float16 else 2e-2
+    torch.testing.assert_close(output.float(), ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(current_platform.is_rocm(), reason="Skip for rocm")
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize("m", [2, 8])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_marlin_moe_nvfp4_apply_router_weight_on_input_no_overflow(
+    dtype: torch.dtype, m: int
+):
+    """GEMM1 raw accumulator can exceed FP16 max before global_scale1."""
+    _marlin_skip_if_unsupported_dtype(dtype)
+    topk, n, k = 1, 128, 256
+    global_scale1 = 2.0**-20
+    global_scale2 = 2.0**-10
+    topk_weight = 0.75
+    bias1 = torch.linspace(-0.5, 0.5, 2 * n, dtype=dtype, device="cuda")
+    w1_data = _stack_marlin_moe_weight_data(
+        [_make_constant_nvfp4_marlin_weight(2 * n, k, global_scale1, dtype, bias=bias1)]
+    )
+    w2_data = _stack_marlin_moe_weight_data(
+        [_make_constant_nvfp4_marlin_weight(k, n, global_scale2, dtype)]
+    )
+    a = torch.full((m, k), 128.0, device="cuda", dtype=dtype)
+    topk_weights = torch.full(
+        (m, topk), topk_weight, device="cuda", dtype=torch.float32
+    )
+    topk_ids = torch.zeros((m, topk), dtype=torch.int32, device="cuda")
+
+    output = fused_marlin_moe(
+        a,
+        w1_data.qweight,
+        w2_data.qweight,
+        w1_data.marlin_bias,
+        None,
+        w1_data.scales,
+        w2_data.scales,
+        topk_weights,
+        topk_ids,
+        global_num_experts=1,
+        global_scale1=w1_data.global_scale,
+        global_scale2=w2_data.global_scale,
+        quant_type_id=scalar_types.float4_e2m1f.id,
+        apply_router_weight_on_input=True,
+        activation=MoEActivation.SILU,
+    )
+
+    weighted = (a * topk_weights.to(dtype)).float()
+    linear_hidden = F.linear(weighted, w1_data.w_ref[0].float())
+    assert w1_data.global_scale is not None
+    if dtype == torch.float16:
+        raw_accumulator = linear_hidden / w1_data.global_scale[0]
+        assert raw_accumulator.abs().max() > torch.finfo(torch.float16).max
+    hidden = (linear_hidden + bias1.float()).to(dtype).float()
+    act = (F.silu(hidden[..., :n]) * hidden[..., n:]).to(dtype).float()
+    ref = F.linear(act, w2_data.w_ref[0].float())
+    atol = 5e-2 if dtype == torch.float16 else 1e-1
+    rtol = 1e-2 if dtype == torch.float16 else 2e-2
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(output.float(), ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(
+    current_platform.is_rocm() or not current_platform.has_device_capability(80),
+    reason="MXFP4 bfloat16 Marlin requires native bfloat16 tensor-core support",
+)
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize("m", [2, 8])
+def test_fused_marlin_moe_mxfp4_epilogue(m: int):
+    """MXFP4 epilogue applies bias and router weights in FP32."""
+    n, k, e = 128, 256, 2
+    dtype = torch.bfloat16
+    scale_exp = 124  # E8M0 exponent byte for 2**-3
+    bias1 = torch.stack(
+        [
+            torch.linspace(-0.25, 0.25, 2 * n, dtype=dtype, device="cuda") * (i + 1)
+            for i in range(e)
+        ]
+    )
+    bias2 = torch.stack(
+        [
+            torch.linspace(0.125, -0.125, k, dtype=dtype, device="cuda") * (i + 1)
+            for i in range(e)
+        ]
+    )
+    w1_data = _stack_marlin_moe_weight_data(
+        [
+            _make_constant_mxfp4_marlin_weight(
+                2 * n, k, dtype, scale_exp=scale_exp, bias=bias1[i]
+            )
+            for i in range(e)
+        ]
+    )
+    w2_data = _stack_marlin_moe_weight_data(
+        [
+            _make_constant_mxfp4_marlin_weight(
+                k, n, dtype, scale_exp=scale_exp, bias=bias2[i]
+            )
+            for i in range(e)
+        ]
+    )
+    a = (
+        torch.linspace(0.015625, 0.03125, m, dtype=dtype, device="cuda")
+        .view(m, 1)
+        .expand(m, k)
+        .contiguous()
+    )
+    topk_weights = (
+        torch.linspace(0.25, 0.75, m * 2, dtype=torch.float32, device="cuda")
+        .view(m, 2)
+        .contiguous()
+    )
+    topk_ids = (
+        torch.tensor([0, 1], dtype=torch.int32, device="cuda").repeat(m, 1).contiguous()
+    )
+    topk_ids[1::2] = topk_ids[1::2].flip(1)
+
+    with set_current_vllm_config(vllm_config):
+        ref = torch_experts(
+            a,
+            w1_data.w_ref,
+            w2_data.w_ref,
+            topk_weight=topk_weights,
+            topk_ids=topk_ids,
+            global_num_experts=e,
+            b_bias1=bias1,
+            b_bias2=bias2,
+        )
+    output = fused_marlin_moe(
+        a,
+        w1_data.qweight,
+        w2_data.qweight,
+        w1_data.marlin_bias,
+        w2_data.marlin_bias,
+        w1_data.scales,
+        w2_data.scales,
+        topk_weights,
+        topk_ids,
+        global_num_experts=e,
+        quant_type_id=scalar_types.float4_e2m1f.id,
+        activation=MoEActivation.SILU,
+    )
+    torch.testing.assert_close(output, ref, atol=1e-1, rtol=2e-2)
+
+
+@pytest.mark.skipif(current_platform.is_rocm(), reason="Skip for rocm")
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize("m", [2, 8])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("quant_type", "group_size"),
+    [
+        (scalar_types.uint4, 128),
+        (scalar_types.uint4, -1),
+        (scalar_types.uint4b8, 128),
+        (scalar_types.uint4b8, -1),
+        (scalar_types.uint8b128, 128),
+        (scalar_types.float8_e4m3fn, 128),
+    ],
+)
+def test_fused_marlin_moe_epilogue_bias_and_topk(
+    quant_type: ScalarType, group_size: int, dtype: torch.dtype, m: int
+):
+    """Generic Marlin epilogue matches reference with bias and top-k weights."""
+    _marlin_skip_if_unsupported_dtype(dtype)
+    n, k, e = 256, 256, 2
+    a = torch.linspace(-0.1, 0.1, m * k, dtype=dtype, device="cuda").view(m, k)
+    w1 = (
+        torch.linspace(-0.3, 0.3, e * 2 * n * k, dtype=torch.float32, device="cuda")
+        .to(dtype)
+        .view(e, 2 * n, k)
+        .contiguous()
+    )
+    w2 = (
+        torch.linspace(-0.3, 0.3, e * k * n, dtype=torch.float32, device="cuda")
+        .to(dtype)
+        .view(e, k, n)
+        .contiguous()
+    )
+    bias1 = torch.stack(
+        [
+            torch.linspace(-0.25, 0.25, 2 * n, dtype=dtype, device="cuda") * (i + 1)
+            for i in range(e)
+        ]
+    )
+    bias2 = torch.stack(
+        [
+            torch.linspace(0.125, -0.125, k, dtype=dtype, device="cuda") * (i + 1)
+            for i in range(e)
+        ]
+    )
+    w1_data = MarlinMoEWeightData.make(w1, quant_type, group_size, bias=bias1)
+    w2_data = MarlinMoEWeightData.make(w2, quant_type, group_size, bias=bias2)
+    topk_weights = (
+        torch.linspace(0.25, 0.75, m * 2, dtype=torch.float32, device="cuda")
+        .view(m, 2)
+        .contiguous()
+    )
+    topk_ids = (
+        torch.tensor([0, 1], dtype=torch.int32, device="cuda").repeat(m, 1).contiguous()
+    )
+    topk_ids[1::2] = topk_ids[1::2].flip(1)
+
+    with set_current_vllm_config(vllm_config):
+        ref = torch_experts(
+            a,
+            w1_data.w_ref,
+            w2_data.w_ref,
+            topk_weight=topk_weights,
+            topk_ids=topk_ids,
+            global_num_experts=e,
+            b_bias1=bias1,
+            b_bias2=bias2,
+        )
+    output = fused_marlin_moe(
+        a,
+        w1_data.qweight,
+        w2_data.qweight,
+        w1_data.marlin_bias,
+        w2_data.marlin_bias,
+        w1_data.scales,
+        w2_data.scales,
+        topk_weights,
+        topk_ids,
+        global_num_experts=e,
+        w1_zeros=w1_data.zeros,
+        w2_zeros=w2_data.zeros,
+        quant_type_id=quant_type.id,
+        activation=MoEActivation.SILU,
+    )
+    atol = 1e-1 if dtype == torch.float16 else 2e-1
+    rtol = 1e-2 if dtype == torch.float16 else 2e-2
+    torch.testing.assert_close(output, ref, atol=atol, rtol=rtol)
+
+
+def _make_fake_marlin_gemm(
+    calls: list[dict[str, Any]],
+    *,
+    gemm1_value: float,
+    gemm2_value: float | None = None,
+):
+    def fake_moe_wna16_marlin_gemm(
+        input: torch.Tensor,
+        output: torch.Tensor | None,
+        b_qweight: torch.Tensor,
+        b_bias: torch.Tensor | None,
+        b_scales: torch.Tensor,
+        global_scale: torch.Tensor | None,
+        b_qzeros: torch.Tensor | None,
+        workspace: torch.Tensor,
+        sorted_token_ids: torch.Tensor,
+        expert_ids: torch.Tensor,
+        num_tokens_past_padded: torch.Tensor,
+        topk_weights: torch.Tensor,
+        moe_block_size: int,
+        top_k: int,
+        mul_topk_weights: bool,
+        b_q_type: ScalarType,
+        size_m: int,
+        size_n: int,
+        size_k: int,
+        use_atomic_add: bool,
+        use_fp32_reduce: bool,
+        is_zp_float: bool,
+        thread_k: int = -1,
+        thread_n: int = -1,
+        blocks_per_sm: int = -1,
+    ) -> torch.Tensor:
+        assert output is not None
+        calls.append(
+            {
+                "input": input,
+                "global_scale": global_scale,
+                "mul_topk_weights": mul_topk_weights,
+                "b_q_type": b_q_type,
+            }
+        )
+        if len(calls) == 1:
+            output.fill_(gemm1_value)
+        elif gemm2_value is not None:
+            output.fill_(gemm2_value)
+        else:
+            output.copy_(input)
+        if mul_topk_weights:
+            weights = topk_weights.reshape(-1, 1).to(output.dtype)
+            output.mul_(weights)
+        return output
+
+    return fake_moe_wna16_marlin_gemm
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_marlin_moe_nvfp4_post_topk_weight_preserves_dtype(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+):
+    """GEMM2 applies top-k weights in the kernel for float16 and bfloat16."""
+    m, num_topk, k = 2, 2, 32
+    hidden_states = torch.ones((m, k), device="cuda", dtype=dtype)
+    topk_weights = torch.tensor(
+        [[0.25, 0.5], [0.75, 0.125]], device="cuda", dtype=torch.float32
+    )
+    w1 = torch.empty((1, 2, 2), device="cuda", dtype=dtype)
+    w2 = torch.empty((1, 2, k), device="cuda", dtype=dtype)
+    scale = torch.ones(1, device="cuda")
+    workspace = torch.empty(1, device="cuda", dtype=torch.int32)
+    scale1 = torch.tensor([1.0], device="cuda")
+    scale2 = torch.tensor([2.0], device="cuda")
+    calls: list[dict[str, Any]] = []
+
+    def fake_apply_moe_activation(
+        activation: MoEActivation,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        **kwargs: Any,
+    ) -> None:
+        output.fill_(2.0)
+
+    monkeypatch.setattr(
+        marlin_moe_module.ops,
+        "moe_wna16_marlin_gemm",
+        _make_fake_marlin_gemm(calls, gemm1_value=1.0, gemm2_value=8.0),
+    )
+    monkeypatch.setattr(
+        marlin_moe_module, "apply_moe_activation", fake_apply_moe_activation
+    )
+
+    output = marlin_moe_module._fused_marlin_moe(
+        hidden_states=hidden_states,
+        w1=w1,
+        w2=w2,
+        bias1=None,
+        bias2=None,
+        w1_scale=scale,
+        w2_scale=scale,
+        topk_weights=topk_weights,
+        num_topk=num_topk,
+        quant_type=scalar_types.float4_e2m1f,
+        apply_router_weight_on_input=False,
+        expert_map=None,
+        block_size_m=16,
+        sorted_token_ids=torch.empty(0, device="cuda", dtype=torch.int32),
+        expert_ids=torch.empty(0, device="cuda", dtype=torch.int32),
+        num_tokens_post_padded=torch.empty(0, device="cuda", dtype=torch.int32),
+        activation=MoEActivation.SILU,
+        global_scale1=scale1,
+        global_scale2=scale2,
+        workspace=workspace,
+    )
+
+    assert len(calls) == 2
+    assert calls[0]["global_scale"] is scale1
+    assert calls[0]["mul_topk_weights"] is False
+    assert calls[1]["global_scale"] is scale2
+    assert calls[1]["mul_topk_weights"] is True
+    assert calls[1]["b_q_type"] == scalar_types.float4_e2m1f
+    assert output.dtype == dtype
+    expected = (8.0 * topk_weights).to(dtype).unsqueeze(-1).expand(m, num_topk, k)
+    torch.testing.assert_close(
+        output.view(m, num_topk, k),
+        expected,
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_marlin_moe_nvfp4_apply_router_weight_on_input_preserves_dtype(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+):
+    """Input-side router weighting scales activations in their dtype."""
+    m, num_topk, k = 2, 1, 32
+    hidden_states = torch.ones((m, k), device="cuda", dtype=dtype)
+    topk_weights = torch.tensor([[0.5], [0.25]], device="cuda", dtype=torch.float32)
+    w1 = torch.empty((1, 2, 2), device="cuda", dtype=dtype)
+    w2 = torch.empty((1, 2, k), device="cuda", dtype=dtype)
+    scale = torch.ones(1, device="cuda")
+    workspace = torch.empty(1, device="cuda", dtype=torch.int32)
+    scale1 = torch.tensor([1.0], device="cuda")
+    scale2 = torch.tensor([2.0], device="cuda")
+    calls: list[dict[str, Any]] = []
+
+    def fake_apply_moe_activation(
+        activation: MoEActivation,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        **kwargs: Any,
+    ) -> None:
+        output.copy_(input[:, : output.shape[1]])
+
+    monkeypatch.setattr(
+        marlin_moe_module.ops,
+        "moe_wna16_marlin_gemm",
+        _make_fake_marlin_gemm(calls, gemm1_value=8.0),
+    )
+    monkeypatch.setattr(
+        marlin_moe_module, "apply_moe_activation", fake_apply_moe_activation
+    )
+
+    output = marlin_moe_module._fused_marlin_moe(
+        hidden_states=hidden_states,
+        w1=w1,
+        w2=w2,
+        bias1=None,
+        bias2=None,
+        w1_scale=scale,
+        w2_scale=scale,
+        topk_weights=topk_weights,
+        num_topk=num_topk,
+        quant_type=scalar_types.float4_e2m1f,
+        apply_router_weight_on_input=True,
+        expert_map=None,
+        block_size_m=16,
+        sorted_token_ids=torch.empty(0, device="cuda", dtype=torch.int32),
+        expert_ids=torch.empty(0, device="cuda", dtype=torch.int32),
+        num_tokens_post_padded=torch.empty(0, device="cuda", dtype=torch.int32),
+        activation=MoEActivation.SILU,
+        global_scale1=scale1,
+        global_scale2=scale2,
+        workspace=workspace,
+    )
+
+    assert len(calls) == 2
+    expected_input = hidden_states * topk_weights.to(dtype)
+    torch.testing.assert_close(calls[0]["input"], expected_input, atol=0, rtol=0)
+    assert calls[0]["global_scale"] is scale1
+    assert calls[0]["mul_topk_weights"] is False
+    assert calls[1]["global_scale"] is scale2
+    assert calls[1]["mul_topk_weights"] is False
+    assert output.dtype == dtype
+    expected = torch.full((m, num_topk, k), 8.0, dtype=dtype, device="cuda")
+    torch.testing.assert_close(
+        output.view(m, num_topk, k),
+        expected,
+        atol=0,
+        rtol=0,
+    )
+
+    with pytest.raises(AssertionError, match="only implemented for topk=1"):
+        marlin_moe_module._fused_marlin_moe(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            bias1=None,
+            bias2=None,
+            w1_scale=scale,
+            w2_scale=scale,
+            topk_weights=torch.ones((m, 2), device="cuda", dtype=torch.float32),
+            num_topk=2,
+            quant_type=scalar_types.float4_e2m1f,
+            apply_router_weight_on_input=True,
+            expert_map=None,
+            block_size_m=16,
+            sorted_token_ids=torch.empty(0, device="cuda", dtype=torch.int32),
+            expert_ids=torch.empty(0, device="cuda", dtype=torch.int32),
+            num_tokens_post_padded=torch.empty(0, device="cuda", dtype=torch.int32),
+            activation=MoEActivation.SILU,
+            global_scale1=scale1,
+            global_scale2=scale2,
+            workspace=workspace,
+        )
+
+
+def test_marlin_experts_router_weight_application():
+    experts = object.__new__(marlin_moe_module.MarlinExperts)
+    assert experts.router_weight_application() == mk.RouterWeightApplication.GEMM1
+    # Batched Marlin passes all-ones topk weights to the kernel and relies on
+    # prepare to apply the real router weights.
+    batched_experts = object.__new__(marlin_moe_module.BatchedMarlinExperts)
+    assert (
+        batched_experts.router_weight_application()
+        == mk.RouterWeightApplication.PREPARE
+    )
+
+
+def test_batched_fused_marlin_moe_skips_pre_applied_router_weight(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Batched wrapper expects inputs already weighted by prepare."""
+    b, max_tokens, k, e = 2, 3, 16, 2
+    hidden_states = torch.ones((b, max_tokens, k), dtype=torch.float16)
+    expert_num_tokens = torch.tensor([1, 2], dtype=torch.int32)
+    w1 = torch.empty((e, k // 16, 2), dtype=torch.int64)
+    w2 = torch.empty((e, 2, 2 * k), dtype=torch.int64)
+    captured: dict[str, Any] = {}
+
+    def fake_batched_moe_align_block_size(**kwargs: Any):
+        return tuple(torch.empty(0, dtype=torch.int32) for _ in range(3))
+
+    def fake_fused_marlin_moe(**kwargs: Any):
+        captured.update(kwargs)
+        return torch.zeros_like(kwargs["hidden_states"])
+
+    monkeypatch.setattr(
+        marlin_moe_module,
+        "batched_moe_align_block_size",
+        fake_batched_moe_align_block_size,
+    )
+    monkeypatch.setattr(marlin_moe_module, "_fused_marlin_moe", fake_fused_marlin_moe)
+
+    output = batched_fused_marlin_moe(
+        hidden_states=hidden_states,
+        expert_num_tokens=expert_num_tokens,
+        w1=w1,
+        w2=w2,
+        bias1=None,
+        bias2=None,
+        w1_scale=torch.ones(e),
+        w2_scale=torch.ones(e),
+        quant_type_id=scalar_types.float4_e2m1f.id,
+        global_num_experts=e,
+        activation=MoEActivation.SILU,
+    )
+
+    assert output.shape == hidden_states.shape
+    assert captured["apply_router_weight_on_input"] is False
+    assert captured["mul_topk_weights_in_gemm2"] is False
+    assert captured["num_topk"] == 1
+    assert captured["hidden_states"].data_ptr() == hidden_states.data_ptr()
+    torch.testing.assert_close(
+        captured["topk_weights"],
+        torch.ones((b * max_tokens, 1), dtype=torch.float32),
+    )
+
+
+def test_batched_fused_marlin_moe_rejects_input_router_weight():
+    """Input router weights must be applied by the PREPARE stage."""
+    b, max_tokens, k, e = 2, 3, 16, 2
+    with pytest.raises(AssertionError, match="applied during PREPARE"):
+        batched_fused_marlin_moe(
+            hidden_states=torch.ones((b, max_tokens, k), dtype=torch.float16),
+            expert_num_tokens=torch.tensor([1, 2], dtype=torch.int32),
+            w1=torch.empty((e, k // 16, 2), dtype=torch.int64),
+            w2=torch.empty((e, 2, 2 * k), dtype=torch.int64),
+            bias1=None,
+            bias2=None,
+            w1_scale=torch.ones(e),
+            w2_scale=torch.ones(e),
+            quant_type_id=scalar_types.float4_e2m1f.id,
+            apply_router_weight_on_input=True,
+            global_num_experts=e,
+            activation=MoEActivation.SILU,
+        )
+
+
+def test_batched_marlin_experts_rejects_multi_topk_input_router_weight():
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        ExpertTokensMetadata,
+    )
+
+    experts = SimpleNamespace()
+    topk_ids = torch.zeros((2, 2), dtype=torch.int64)
+    with pytest.raises(AssertionError, match="only implemented for topk=1"):
+        marlin_moe_module.BatchedMarlinExperts.apply(
+            experts,
+            output=torch.empty((2, 4)),
+            hidden_states=torch.empty((2, 4)),
+            w1=torch.empty(0),
+            w2=torch.empty(0),
+            topk_weights=torch.ones((2, 2)),
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=2,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(0),
+            workspace2=torch.empty(0),
+            expert_tokens_meta=ExpertTokensMetadata(
+                torch.tensor([1, 1], dtype=torch.int32), None
+            ),
+            apply_router_weight_on_input=True,
+        )
+
+
+def test_marlin_experts_rejects_lora_with_input_router_weight():
+    from types import SimpleNamespace
+
+    experts = SimpleNamespace(
+        w1_scale=torch.empty(0),
+        w2_scale=torch.empty(0),
+        _maybe_emulate_act_quant=lambda x: x,
+        _uses_post_gemm2_hook=lambda m: False,
+        _lora_context=object(),
+    )
+    with pytest.raises(
+        NotImplementedError,
+        match="Marlin MoE LoRA requires routing weights on the output",
+    ):
+        marlin_moe_module.MarlinExperts.apply(
+            experts,
+            output=torch.empty((1, 1)),
+            hidden_states=torch.empty((1, 1)),
+            w1=torch.empty(0),
+            w2=torch.empty(0),
+            topk_weights=torch.empty(0),
+            topk_ids=torch.empty(0),
+            activation=MoEActivation.SILU,
+            global_num_experts=1,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(0),
+            workspace2=torch.empty(0),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=True,
+        )
 
 
 @pytest.mark.flaky(reruns=2)
@@ -2090,8 +3112,9 @@ def test_humming_grouped_apply_forwards_valid_prefix(
     torch.testing.assert_close(call_kwargs["num_valid_tokens"], expert_offsets[-1:])
 
 
+@pytest.mark.parametrize("apply_router_weight_on_input", [False, True])
 def test_batched_marlin_activation_uses_expert_token_counts(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, apply_router_weight_on_input: bool
 ):
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -2105,12 +3128,16 @@ def test_batched_marlin_activation_uses_expert_token_counts(
     )
 
     activation_func = Mock()
+    g1_alphas = torch.tensor([0.5], dtype=torch.float32)
+    g2_alphas = torch.tensor([0.25], dtype=torch.float32)
     experts = SimpleNamespace(
         activation=activation_func,
         w1_bias=None,
         w2_bias=None,
         w1_scale=None,
         w2_scale=None,
+        g1_alphas=g1_alphas,
+        g2_alphas=g2_alphas,
         quant_type_id=0,
         w1_zp=None,
         w2_zp=None,
@@ -2121,10 +3148,13 @@ def test_batched_marlin_activation_uses_expert_token_counts(
     )
     hidden_states = torch.empty(2, 3, 4)
     expert_num_tokens = torch.tensor([1, 2], dtype=torch.int32)
-    topk_ids = torch.zeros((2, 3), dtype=torch.int64)
+    topk = 1 if apply_router_weight_on_input else 3
+    topk_ids = torch.zeros((2, topk), dtype=torch.int64)
     expert_map = torch.arange(2, dtype=torch.int32)
+    captured: dict[str, Any] = {}
 
     def fake_batched_fused_marlin_moe(**kwargs):
+        captured.update(kwargs)
         kwargs["activation_func"](
             kwargs["activation"],
             torch.empty(6, 4),
@@ -2145,7 +3175,9 @@ def test_batched_marlin_activation_uses_expert_token_counts(
         hidden_states=hidden_states,
         w1=torch.empty(0),
         w2=torch.empty(0),
-        topk_weights=torch.ones_like(topk_ids, dtype=torch.float32),
+        topk_weights=torch.full(
+            (2, topk), 0.5, dtype=torch.float32, device=topk_ids.device
+        ),
         topk_ids=topk_ids,
         activation=MoEActivation.SWIGLUOAI_UNINTERLEAVE,
         global_num_experts=2,
@@ -2155,7 +3187,7 @@ def test_batched_marlin_activation_uses_expert_token_counts(
         workspace13=torch.empty(0),
         workspace2=torch.empty(0),
         expert_tokens_meta=ExpertTokensMetadata(expert_num_tokens, None),
-        apply_router_weight_on_input=False,
+        apply_router_weight_on_input=apply_router_weight_on_input,
     )
 
     activation_func.assert_called_once()
@@ -2164,6 +3196,10 @@ def test_batched_marlin_activation_uses_expert_token_counts(
     assert call.args[1].shape == (2, 3, 4)
     assert call.args[2].shape == (2, 3, 8)
     torch.testing.assert_close(call.kwargs["valid_token_counts"], expert_num_tokens)
+    assert captured["global_scale1"] is g1_alphas
+    assert captured["global_scale2"] is g2_alphas
+    assert "apply_router_weight_on_input" not in captured
+    assert captured["hidden_states"].data_ptr() == hidden_states.data_ptr()
 
 
 @pytest.mark.parametrize(

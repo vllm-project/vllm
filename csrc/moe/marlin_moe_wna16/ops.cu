@@ -397,6 +397,8 @@ torch::stable::Tensor moe_wna16_marlin_gemm(
   if (a.scalar_type() == torch::headeronly::ScalarType::Half) {
     a_type_id = vllm::kFloat16.id();
     c_type_id = vllm::kFloat16.id();
+    // FP16 partial reductions can overflow before scaling; reduce in FP32.
+    use_fp32_reduce = true;
   } else if (a.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
     a_type_id = vllm::kBFloat16.id();
     c_type_id = vllm::kBFloat16.id();
