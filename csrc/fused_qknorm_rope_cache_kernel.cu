@@ -25,6 +25,73 @@ namespace {
 constexpr int kWarpSize = 32;
 constexpr int kThreadsPerBlock = 128;
 
+template <typename T, int N>
+__device__ __forceinline__ bool is_vec_aligned(const void* ptr) {
+  constexpr size_t kAlign =
+      (sizeof(T) * N >= 16) ? 16 : (sizeof(T) * N >= 8 ? 8 : 4);
+  return (reinterpret_cast<uintptr_t>(ptr) & (kAlign - 1)) == 0;
+}
+
+template <typename T, int N>
+__device__ __forceinline__ void load_vec(const T* __restrict__ ptr, T (&out)[N],
+                                         bool aligned) {
+  constexpr size_t kBytes = sizeof(T) * N;
+  if constexpr (kBytes == 16) {
+    if (aligned) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(ptr);
+      *reinterpret_cast<uint4*>(out) = raw;
+      return;
+    }
+  } else if constexpr (kBytes == 8) {
+    if (aligned) {
+      const uint2 raw = *reinterpret_cast<const uint2*>(ptr);
+      *reinterpret_cast<uint2*>(out) = raw;
+      return;
+    }
+  } else if constexpr (kBytes == 32) {
+    if (aligned) {
+      const uint4 r0 = *reinterpret_cast<const uint4*>(ptr);
+      const uint4 r1 = *reinterpret_cast<const uint4*>(
+          reinterpret_cast<const uint8_t*>(ptr) + 16);
+      auto* dst = reinterpret_cast<uint4*>(out);
+      dst[0] = r0;
+      dst[1] = r1;
+      return;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < N; ++i) {
+    out[i] = ptr[i];
+  }
+}
+
+template <typename T, int N>
+__device__ __forceinline__ void store_vec(T* __restrict__ ptr,
+                                          const T (&in)[N], bool aligned) {
+  constexpr size_t kBytes = sizeof(T) * N;
+  if constexpr (kBytes == 16) {
+    if (aligned) {
+      *reinterpret_cast<uint4*>(ptr) = *reinterpret_cast<const uint4*>(in);
+      return;
+    }
+  } else if constexpr (kBytes == 8) {
+    if (aligned) {
+      *reinterpret_cast<uint2*>(ptr) = *reinterpret_cast<const uint2*>(in);
+      return;
+    }
+  } else if constexpr (kBytes == 4) {
+    if (aligned) {
+      *reinterpret_cast<uint32_t*>(ptr) =
+          *reinterpret_cast<const uint32_t*>(in);
+      return;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < N; ++i) {
+    ptr[i] = in[i];
+  }
+}
+
 template <typename scalar_t, typename weight_t, typename rope_t, int HEAD_DIM,
           bool WIDE_192_ROTARY = false, bool FP8_CACHE = false,
           bool FP8_QUERY = false>
@@ -64,6 +131,7 @@ __global__ void qknorm_rope_cache_kernel(
                         : (HEAD_DIM <= 64 ? 8 : (HEAD_DIM <= 192 ? 16 : 32));
     constexpr int kValuesPerVector =
         WIDE_192_ROTARY ? 8 : (HEAD_DIM == 192 ? 4 : 8);
+    static_assert(HEAD_DIM % kValuesPerVector == 0);
     constexpr int kValuesPerTile = kThreadsPerHead * kValuesPerVector;
     constexpr int kNumVectors =
         (HEAD_DIM + kValuesPerTile - 1) / kValuesPerTile;
@@ -148,27 +216,45 @@ __global__ void qknorm_rope_cache_kernel(
       }
     }
 
+    const bool qkv_aligned =
+        is_vec_aligned<Scalar, kValuesPerVector>(qkv + input_offset);
+
     if (!is_q && !is_k) {
+      const bool out_aligned =
+          is_vec_aligned<Scalar, kValuesPerVector>(output + output_offset);
+      const bool cache_aligned =
+          write_cache &&
+          (FP8_CACHE
+               ? is_vec_aligned<uint8_t, kValuesPerVector>(
+                     reinterpret_cast<uint8_t*>(v_cache_void) + cache_offset)
+               : is_vec_aligned<Scalar, kValuesPerVector>(v_cache +
+                                                          cache_offset));
+      const float v_sc = (FP8_CACHE && write_cache) ? *v_scale : 1.0f;
 #pragma unroll
       for (int block = 0; block < kNumVectors; ++block) {
+        const int dim0 =
+            block * kThreadsPerHead * kValuesPerVector + lane * kValuesPerVector;
+        if constexpr (kTileSize > HEAD_DIM) {
+          if (dim0 >= HEAD_DIM) continue;
+        }
+        Scalar raw[kValuesPerVector];
+        load_vec(qkv + input_offset + dim0, raw, qkv_aligned);
+        store_vec(output + output_offset + dim0, raw, out_aligned);
+        if (write_cache) {
+          if constexpr (FP8_CACHE) {
+            uint8_t fp8_vals[kValuesPerVector];
 #pragma unroll
-        for (int element = 0; element < kValuesPerVector; ++element) {
-          const int dim = block * kThreadsPerHead * kValuesPerVector +
-                          lane * kValuesPerVector + element;
-          if constexpr (kTileSize > HEAD_DIM) {
-            if (dim >= HEAD_DIM) continue;
-          }
-          const Scalar value = qkv[input_offset + dim];
-          output[output_offset + dim] = value;
-          if (write_cache) {
-            if constexpr (FP8_CACHE) {
-              reinterpret_cast<uint8_t*>(v_cache_void)[cache_offset + dim] =
+            for (int element = 0; element < kValuesPerVector; ++element) {
+              fp8_vals[element] =
                   fp8::scaled_convert<uint8_t, float,
                                       Fp8KVCacheDataType::kFp8E4M3>(
-                      ScalarConverter::convert(value), *v_scale);
-            } else {
-              v_cache[cache_offset + dim] = value;
+                      ScalarConverter::convert(raw[element]), v_sc);
             }
+            store_vec(reinterpret_cast<uint8_t*>(v_cache_void) + cache_offset +
+                          dim0,
+                      fp8_vals, cache_aligned);
+          } else {
+            store_vec(v_cache + cache_offset + dim0, raw, cache_aligned);
           }
         }
       }
@@ -179,20 +265,24 @@ __global__ void qknorm_rope_cache_kernel(
     float sum_squares = 0.0f;
 #pragma unroll
     for (int block = 0; block < kNumVectors; ++block) {
+      const int dim0 =
+          block * kThreadsPerHead * kValuesPerVector + lane * kValuesPerVector;
+      if constexpr (kTileSize > HEAD_DIM) {
+        if (dim0 >= HEAD_DIM) {
+#pragma unroll
+          for (int element = 0; element < kValuesPerVector; ++element) {
+            values[block * kValuesPerVector + element] = 0.0f;
+            sum_squares = __fmaf_rn(0.0f, 0.0f, sum_squares);
+          }
+          continue;
+        }
+      }
+      Scalar raw[kValuesPerVector];
+      load_vec(qkv + input_offset + dim0, raw, qkv_aligned);
 #pragma unroll
       for (int element = 0; element < kValuesPerVector; ++element) {
-        const int value_index = block * kValuesPerVector + element;
-        const int dim = block * kThreadsPerHead * kValuesPerVector +
-                        lane * kValuesPerVector + element;
-        float value = 0.0f;
-        if constexpr (kTileSize > HEAD_DIM) {
-          if (dim < HEAD_DIM) {
-            value = ScalarConverter::convert(qkv[input_offset + dim]);
-          }
-        } else {
-          value = ScalarConverter::convert(qkv[input_offset + dim]);
-        }
-        values[value_index] = value;
+        const float value = ScalarConverter::convert(raw[element]);
+        values[block * kValuesPerVector + element] = value;
         // CuTeDSL lowers its fragment reduction to a sequential fma.rn
         // chain. Keep this explicit: changing it changes RMSNorm bits.
         sum_squares = __fmaf_rn(value, value, sum_squares);
@@ -215,47 +305,65 @@ __global__ void qknorm_rope_cache_kernel(
         __fdiv_rn(sum_squares, static_cast<float>(HEAD_DIM));
     const float inverse_rms = rsqrtf(mean_square + epsilon);
     const Weight* weight = is_q ? q_weight : k_weight;
+    const bool weight_aligned =
+        is_vec_aligned<Weight, kValuesPerVector>(weight);
 
     // CuTeDSL writes RMSNorm results to activation-typed shared memory and
     // reloads them for RoPE. This intermediate FP16/BF16 rounding boundary
     // is intentional and is necessary for bitwise output parity.
-    __shared__ Scalar normalized[kHeadsPerBlock * HEAD_DIM];
+    // Align to 16B and access via vectorized uint4/uint2 loads and stores so
+    // shared-memory accesses avoid 4-way 16-bit bank conflicts.
+    __shared__ __align__(16) Scalar normalized[kHeadsPerBlock * HEAD_DIM];
     Scalar* normalized_head = normalized + head_in_block * HEAD_DIM;
 #pragma unroll
     for (int block = 0; block < kNumVectors; ++block) {
+      const int dim0 =
+          block * kThreadsPerHead * kValuesPerVector + lane * kValuesPerVector;
+      if constexpr (kTileSize > HEAD_DIM) {
+        if (dim0 >= HEAD_DIM) continue;
+      }
+      Weight w_raw[kValuesPerVector];
+      load_vec(weight + dim0, w_raw, weight_aligned);
+      Scalar norm_raw[kValuesPerVector];
 #pragma unroll
       for (int element = 0; element < kValuesPerVector; ++element) {
         const int value_index = block * kValuesPerVector + element;
-        const int dim = block * kThreadsPerHead * kValuesPerVector +
-                        lane * kValuesPerVector + element;
-        if constexpr (kTileSize > HEAD_DIM) {
-          if (dim >= HEAD_DIM) continue;
-        }
         const float x_hat = values[value_index] * inverse_rms;
         const float norm_weight =
-            WeightConverter::convert(weight[dim]) + norm_weight_bias;
-        normalized_head[dim] = ScalarConverter::convert(x_hat * norm_weight);
+            WeightConverter::convert(w_raw[element]) + norm_weight_bias;
+        norm_raw[element] = ScalarConverter::convert(x_hat * norm_weight);
       }
+      store_vec(normalized_head + dim0, norm_raw, true);
     }
 
     __syncwarp(subwarp_mask);
 
     // Apply NeoX-style RoPE. CuTeDSL assigns four rotary pairs to each
     // participating lane and reloads activation-typed normalized values.
+    // rotary_pairs % 4 == 0 and sizeof(Scalar) == 2 guarantee 8B alignment for
+    // both shared-memory halves.
     constexpr int kRotaryPairsPerThread = 4;
     if (lane < rotary_pairs / kRotaryPairsPerThread) {
       const int64_t position = positions[token];
       const Rope* token_cos = cos + position * cos_token_stride;
       const Rope* token_sin = sin + position * sin_token_stride;
+      const int pair0 = lane * kRotaryPairsPerThread;
+      Scalar raw0[kRotaryPairsPerThread];
+      Scalar raw1[kRotaryPairsPerThread];
+      Rope cos_raw[kRotaryPairsPerThread];
+      Rope sin_raw[kRotaryPairsPerThread];
+      load_vec(normalized_head + pair0, raw0, true);
+      load_vec(normalized_head + pair0 + rotary_pairs, raw1, true);
+      load_vec(token_cos + pair0, cos_raw,
+               is_vec_aligned<Rope, kRotaryPairsPerThread>(token_cos + pair0));
+      load_vec(token_sin + pair0, sin_raw,
+               is_vec_aligned<Rope, kRotaryPairsPerThread>(token_sin + pair0));
 #pragma unroll
       for (int element = 0; element < kRotaryPairsPerThread; ++element) {
-        const int pair = lane * kRotaryPairsPerThread + element;
-        const int dim0 = pair;
-        const int dim1 = pair + rotary_pairs;
-        const float value0 = ScalarConverter::convert(normalized_head[dim0]);
-        const float value1 = ScalarConverter::convert(normalized_head[dim1]);
-        const float cos_value = RopeConverter::convert(token_cos[pair]);
-        const float sin_value = RopeConverter::convert(token_sin[pair]);
+        const float value0 = ScalarConverter::convert(raw0[element]);
+        const float value1 = ScalarConverter::convert(raw1[element]);
+        const float cos_value = RopeConverter::convert(cos_raw[element]);
+        const float sin_value = RopeConverter::convert(sin_raw[element]);
 
         // Match CuTeDSL PTX exactly. The first half is mul + mul + sub; the
         // second is one mul followed by one fused multiply-add.
@@ -263,45 +371,73 @@ __global__ void qknorm_rope_cache_kernel(
                                          __fmul_rn(value1, sin_value));
         const float rotated1 =
             __fmaf_rn(value0, sin_value, __fmul_rn(value1, cos_value));
-        normalized_head[dim0] = ScalarConverter::convert(rotated0);
-        normalized_head[dim1] = ScalarConverter::convert(rotated1);
+        raw0[element] = ScalarConverter::convert(rotated0);
+        raw1[element] = ScalarConverter::convert(rotated1);
       }
+      store_vec(normalized_head + pair0, raw0, true);
+      store_vec(normalized_head + pair0 + rotary_pairs, raw1, true);
     }
 
     __syncwarp(subwarp_mask);
 
+    const bool out_aligned =
+        (FP8_QUERY && is_q)
+            ? is_vec_aligned<uint8_t, kValuesPerVector>(
+                  reinterpret_cast<uint8_t*>(q_out_void) + output_offset)
+            : is_vec_aligned<Scalar, kValuesPerVector>(output + output_offset);
+    const bool cache_aligned =
+        write_cache &&
+        (FP8_CACHE
+             ? is_vec_aligned<uint8_t, kValuesPerVector>(
+                   reinterpret_cast<uint8_t*>(k_cache_void) + cache_offset)
+             : is_vec_aligned<Scalar, kValuesPerVector>(k_cache +
+                                                        cache_offset));
+    const float k_sc = (FP8_CACHE && write_cache) ? *k_scale : 1.0f;
+
 #pragma unroll
     for (int block = 0; block < kNumVectors; ++block) {
+      const int dim0 =
+          block * kThreadsPerHead * kValuesPerVector + lane * kValuesPerVector;
+      if constexpr (kTileSize > HEAD_DIM) {
+        if (dim0 >= HEAD_DIM) continue;
+      }
+      Scalar raw[kValuesPerVector];
+      load_vec(normalized_head + dim0, raw, true);
+      if constexpr (FP8_QUERY) {
+        if (is_q) {
+          uint8_t fp8_q[kValuesPerVector];
 #pragma unroll
-      for (int element = 0; element < kValuesPerVector; ++element) {
-        const int dim = block * kThreadsPerHead * kValuesPerVector +
-                        lane * kValuesPerVector + element;
-        if constexpr (kTileSize > HEAD_DIM) {
-          if (dim >= HEAD_DIM) continue;
-        }
-        const Scalar value = normalized_head[dim];
-        if constexpr (FP8_QUERY) {
-          if (is_q) {
+          for (int element = 0; element < kValuesPerVector; ++element) {
             const float scaled =
-                __fdiv_rn(ScalarConverter::convert(value), q_scale);
-            reinterpret_cast<uint8_t*>(q_out_void)[output_offset + dim] =
-                __nv_cvt_float_to_fp8(fminf(fmaxf(scaled, -448.0f), 448.0f),
-                                      __NV_SATFINITE, __NV_E4M3);
-          } else {
-            output[output_offset + dim] = value;
+                __fdiv_rn(ScalarConverter::convert(raw[element]), q_scale);
+            fp8_q[element] = __nv_cvt_float_to_fp8(
+                fminf(fmaxf(scaled, -448.0f), 448.0f), __NV_SATFINITE,
+                __NV_E4M3);
           }
+          store_vec(reinterpret_cast<uint8_t*>(q_out_void) + output_offset +
+                        dim0,
+                    fp8_q, out_aligned);
         } else {
-          output[output_offset + dim] = value;
+          store_vec(output + output_offset + dim0, raw, out_aligned);
         }
-        if (write_cache) {
-          if constexpr (FP8_CACHE) {
-            reinterpret_cast<uint8_t*>(k_cache_void)[cache_offset + dim] =
+      } else {
+        store_vec(output + output_offset + dim0, raw, out_aligned);
+      }
+      if (write_cache) {
+        if constexpr (FP8_CACHE) {
+          uint8_t fp8_k[kValuesPerVector];
+#pragma unroll
+          for (int element = 0; element < kValuesPerVector; ++element) {
+            fp8_k[element] =
                 fp8::scaled_convert<uint8_t, float,
                                     Fp8KVCacheDataType::kFp8E4M3>(
-                    ScalarConverter::convert(value), *k_scale);
-          } else {
-            k_cache[cache_offset + dim] = value;
+                    ScalarConverter::convert(raw[element]), k_sc);
           }
+          store_vec(reinterpret_cast<uint8_t*>(k_cache_void) + cache_offset +
+                        dim0,
+                    fp8_k, cache_aligned);
+        } else {
+          store_vec(k_cache + cache_offset + dim0, raw, cache_aligned);
         }
       }
     }
