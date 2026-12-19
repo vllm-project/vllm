@@ -514,14 +514,19 @@ class Qwen4ExpMTP(
         )
         return self.logits_processor(self.lm_head, hidden_states)
 
+    @classmethod
+    def is_unused_checkpoint_weight(cls, name: str) -> bool:
+        # lm_head and embed_tokens are shared from the target model.
+        remapped_name = _remap_mtp_weight_name(name)
+        return remapped_name is None or remapped_name.startswith(
+            ("lm_head.", "model.embed_tokens.")
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names():
             for name, weight in weights:
-                remapped_name = _remap_mtp_weight_name(name)
-                if remapped_name is not None and not remapped_name.startswith(
-                    ("lm_head.", "model.embed_tokens.")
-                ):
-                    yield remapped_name, weight
+                if not self.is_unused_checkpoint_weight(name):
+                    yield _remap_mtp_weight_name(name), weight
 
         mapper = WeightsMapper(
             orig_to_new_substr={"hyper_connection_mixer.block_inject_weight": None}

@@ -17,6 +17,7 @@ All public methods are thread-safe.
 
 import threading
 from collections import OrderedDict
+from collections.abc import Set
 
 from vllm.distributed.ec_transfer.ec_events import (
     ECCacheEvent,
@@ -154,9 +155,16 @@ class EmbeddingCache:
         with self._lock:
             return len(self._entries) != len(self._entries_free_list)
 
-    def has_unready_entries(self) -> bool:
+    def has_unready_entries(self, *, excluding: Set[str] | None = None) -> bool:
+        """Report unready entries outside the supplied set."""
         with self._lock:
-            return self._num_unready > 0
+            if not excluding:
+                return self._num_unready > 0
+            excluded_unready = sum(
+                (entry := self._entries.get(key)) is not None and entry._pin_count == -1
+                for key in excluding
+            )
+            return self._num_unready > excluded_unready
 
     def alloc(
         self, key: str, n_blocks: int, shape: tuple[int, int] | None = None
