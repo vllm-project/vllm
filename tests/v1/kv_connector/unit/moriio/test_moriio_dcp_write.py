@@ -47,6 +47,8 @@ from ..utils import make_moriio_writer
 pytestmark = pytest.mark.cpu_test
 
 BLOCK_SIZE = 64
+# A peer that shards every DCP-sharded layer of ours.
+PEER = SimpleNamespace(dcp_replicated_layers=[])
 NUM_BLOCKS = 24
 NOTIFY_PORT = 20000
 
@@ -211,8 +213,8 @@ def test_only_known_token_layouts_are_written_in_runs(specs, whole_block_layer):
     GLM-5, needs whole blocks, i.e. an interleave equal to the block size."""
     worker = _worker(0, 1, specs)
     for interleave in (1, 16):
-        assert worker._whole_block_dcp_layer(interleave) == whole_block_layer
-    assert worker._whole_block_dcp_layer(BLOCK_SIZE) is None
+        assert worker._whole_block_dcp_layer(interleave, PEER) == whole_block_layer
+    assert worker._whole_block_dcp_layer(BLOCK_SIZE, PEER) is None
 
 
 KDA = MambaSpec(
@@ -274,8 +276,8 @@ def test_handshake_accepts_each_model_at_its_interleaves(
     worker.layer_to_spec["not_transferred"] = GQA
     for interleave in (1, BLOCK_SIZE):
         kwargs = {
-            "non_mla_layer": worker._non_mla_dcp_layer(),
-            "whole_block_layer": worker._whole_block_dcp_layer(interleave),
+            "non_mla_layer": worker._non_mla_dcp_layer(PEER),
+            "whole_block_layer": worker._whole_block_dcp_layer(interleave, PEER),
         }
         if interleave in refused:
             with pytest.raises(ValueError, match=refused[interleave]):

@@ -2298,6 +2298,10 @@ class MoRIIOConnectorScheduler:
 class MoRIIOConnectorWorker:
     """Implementation of Worker side methods."""
 
+    # A pipeline stage under a block-outermost layout: its block stride is
+    # shorter than the peer's.
+    _block_stride_differs_from_peer = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -2364,18 +2368,12 @@ class MoRIIOConnectorWorker:
         self.dp_rank = self.moriio_config.dp_rank
         self.pp_rank = self.moriio_config.pp_rank
         self.pp_size = self.moriio_config.pp_size
+        # Peers address each other's blocks by the advertised per-layer stride.
         cache_config = vllm_config.cache_config
-        if (
+        self._block_stride_differs_from_peer = (
             self.pp_size > 1
             and cache_config.get_resolved_kv_cache_layout().is_block_outermost
-        ):
-            # A block-outermost block packs every layer this worker holds, so
-            # its stride differs from the decode's when a stage holds a subset.
-            raise NotImplementedError(
-                "MoRIIOConnector with pipeline_parallel_size > 1 requires a "
-                "layer-outermost KV cache layout, got "
-                f"{cache_config.kv_cache_layout}"
-            )
+        )
 
         self.local_ip = self.moriio_config.local_ip
         self.local_kv_port = self.moriio_config.local_kv_port
@@ -2848,9 +2846,9 @@ class MoRIIOConnectorWorker:
                     metadata.cp_kv_cache_interleave_size,
                     writes_into_peer=self.is_producer and self.mode == MoRIIOMode.WRITE,
                     block_size=self.block_size,
-                    non_mla_layer=self._non_mla_dcp_layer(),
+                    non_mla_layer=self._non_mla_dcp_layer(metadata),
                     whole_block_layer=self._whole_block_dcp_layer(
-                        metadata.cp_kv_cache_interleave_size
+                        metadata.cp_kv_cache_interleave_size, metadata
                     ),
                     tp_size=self.world_size,
                     peer_tp_size=metadata.tp_size,
@@ -3430,6 +3428,13 @@ class MoRIIOConnectorWorker:
                 for name, layout in self.mamba_state_layouts.items()
             },
             attention_block_sizes=self.attention_block_sizes,
+            attention_block_strides=self.attention_block_strides,
+            dcp_replicated_layers=[
+                name
+                for name in self.kv_caches
+                if isinstance(spec := self.layer_to_spec.get(name), AttentionSpec)
+                and not spec.dcp_sharded
+            ],
             layer_base_addr_index=self.layer_base_addr_index,
             dcp_size=self.dcp_size,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
@@ -3464,10 +3469,13 @@ class MoRIIOConnectorWorker:
         self.kv_head_layouts: dict[str, HeadLayout] = {}
         self.mamba_state_layouts: dict[str, MambaStateLayout] = {}
         self.attention_block_sizes: dict[str, int] = {}
+        self.attention_block_strides: dict[str, int] = {}
         for layer_name, kv_cache in kv_caches.items():
             if not self._is_mamba_layer(layer_name):
-                self.attention_block_sizes[layer_name] = (
-                    self._get_layer_transfer_geometry(layer_name).block_size
+                geometry = self._get_layer_transfer_geometry(layer_name)
+                self.attention_block_sizes[layer_name] = geometry.block_size
+                self.attention_block_strides[layer_name] = (
+                    geometry.block_stride * kv_cache.element_size()
                 )
             if self._is_mamba_layer(layer_name):
                 assert self._conv_decomp is not None
@@ -4459,10 +4467,27 @@ class MoRIIOConnectorWorker:
             merge_fn=lambda local, remote, sizes: self.merge_contiguous_blocks(
                 local, remote, sizes, assume_sorted=False
             ),
+            remote_block_stride_bytes=self._peer_block_stride(
+                layer_name, remote_moriio_meta
+            ),
         )
         return self._apply_layer_mr_offsets(
             layer_name, (local, remote, sizes), remote_moriio_meta, remote_engine_id
         )
+
+    def _peer_block_stride(
+        self, layer_name: str, remote_moriio_meta: MoRIIOAgentMetadata
+    ) -> int | None:
+        """The peer's block stride of `layer_name` in bytes, None if it is
+        not advertised (an older peer, whose stride must then equal ours)."""
+        stride = remote_moriio_meta.attention_block_strides.get(layer_name)
+        if stride is None and self._block_stride_differs_from_peer:
+            raise MoRIIOError(
+                "MoRIIOConnector with pipeline_parallel_size > 1 and a "
+                "block-outermost KV cache layout needs the peer's block stride "
+                f"of layer {layer_name}; the peer runs an older vLLM"
+            )
+        return stride
 
     def _compute_dcp_run_offsets(
         self,
@@ -4485,12 +4510,30 @@ class MoRIIOConnectorWorker:
             merge_fn=lambda local, remote, sizes: self.merge_contiguous_blocks(
                 local, remote, sizes, assume_sorted=False
             ),
+            remote_block_stride_bytes=self._peer_block_stride(
+                layer_name, remote_moriio_meta
+            ),
         )
         return self._apply_layer_mr_offsets(
             layer_name, offsets, remote_moriio_meta, remote_engine_id
         )
 
-    def _whole_block_dcp_layer(self, interleave_size: int | None) -> str | None:
+    def _peer_shards_layer(
+        self, layer_name: str, remote_moriio_meta: MoRIIOAgentMetadata
+    ) -> bool:
+        """Whether the peer shards `layer_name` over DCP. A DCP=1 worker
+        cannot tell from its own spec: a decode draft that runs without DCP
+        under a DCP target keeps its cache replicated."""
+        return (
+            self.layer_to_spec[layer_name].dcp_sharded
+            and layer_name not in remote_moriio_meta.dcp_replicated_layers
+        )
+
+    def _whole_block_dcp_layer(
+        self,
+        interleave_size: int | None,
+        remote_moriio_meta: MoRIIOAgentMetadata,
+    ) -> str | None:
         """A DCP-sharded layer that cannot be written in runs of
         `interleave_size` tokens, only in whole blocks."""
         if (
@@ -4503,7 +4546,7 @@ class MoRIIOConnectorWorker:
             (
                 layer_name
                 for layer_name, kv_cache in self.kv_caches.items()
-                if self.layer_to_spec[layer_name].dcp_sharded
+                if self._peer_shards_layer(layer_name, remote_moriio_meta)
                 and get_token_run_table(
                     layer_name,
                     kv_cache,
@@ -4516,14 +4559,14 @@ class MoRIIOConnectorWorker:
             None,
         )
 
-    def _non_mla_dcp_layer(self) -> str | None:
-        """A DCP-sharded layer that is not MLA, e.g. of a draft model that the
-        decode instance may run without DCP and so keep unsharded."""
+    def _non_mla_dcp_layer(self, remote_moriio_meta: MoRIIOAgentMetadata) -> str | None:
+        """A DCP-sharded layer that is not MLA. A draft model that the decode
+        instance runs without DCP is unsharded there, so it is not one."""
         return next(
             (
                 layer_name
                 for layer_name in self.kv_caches
-                if self.layer_to_spec[layer_name].dcp_sharded
+                if self._peer_shards_layer(layer_name, remote_moriio_meta)
                 and not self._is_mla_cache_layer(layer_name)
             ),
             None,
@@ -4752,6 +4795,14 @@ class MoRIIOConnectorWorker:
         Entries [:n_conv] address the conv region/session; entries [n_conv:]
         address the ssm region/session.
         """
+        if self._block_stride_differs_from_peer:
+            # The template addresses the peer's slots with this worker's
+            # strides; only the slice path reads the peer's state layout.
+            raise NotImplementedError(
+                "MoRIIOConnector with pipeline_parallel_size > 1 and a "
+                "block-outermost KV cache layout moves KDA state only between "
+                "different prefill and decode TP sizes"
+            )
         assert self._conv_decomp is not None, "KDA decomposition not derived"
         conv, ssm = kda_conv_ssm(
             self.kv_caches[layer_name],
