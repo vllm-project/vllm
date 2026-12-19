@@ -1327,18 +1327,21 @@ def runai_safetensors_weights_iterator(
 
 
 @contextmanager
-def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None]:
+def _temporary_world_process_group(
+    world_size: int,
+    group_desc: str,
+) -> Generator[Any, None, None]:
     # Single-rank loading needs no collectives. Other pipeline stages do not
     # load a model built as a single stage, so collectives including their ranks
     # would hang.
-    if world_size == 1 or in_single_pp_stage():
-        yield SingleGroup()
+    if world_size <= 1 or in_single_pp_stage():
+        yield None
         return
 
     pg = torch.distributed.new_group(
         ranks=list(range(world_size)),
         timeout=get_distributed_timeout_or_none(),
-        group_desc="fastsafetensors_load",
+        group_desc=group_desc,
     )
     try:
         yield pg
@@ -1388,7 +1391,9 @@ def fastsafetensors_weights_iterator(
     # CU_FILE_HANDLE_NOT_REGISTERED on a filesystem without GDS support).
     # Catch both and fall back to nogds, but only before yielding any
     # tensor -- restarting mid-stream would reload earlier shards.
-    with _fastsafetensors_process_group(world_size) as pg:
+    with _temporary_world_process_group(world_size, "fastsafetensors_load") as pg:
+        if pg is None:
+            pg = SingleGroup()
         pl = None
         yielded = False
         try:
@@ -1441,17 +1446,6 @@ def instanttensor_weights_iterator(
     if not current_platform.is_cuda():
         raise ValueError("InstantTensor requires NVIDIA GPUs")
 
-    try:
-        world_group = get_world_group()
-    except AssertionError:
-        # Entering here only in unit tests where the world group is not initialized.
-        process_group = None
-    else:
-        # Other pipeline stages do not load a model built as a single stage, so
-        # collectives that include their ranks would hang.
-        distributed = world_group.world_size > 1 and not in_single_pp_stage()
-        process_group = world_group.device_group if distributed else None
-
     gpu_weight_names: list[str] = []
     cpu_weights: dict[str, list[str]] = {}
     for path in hf_weights_files:
@@ -1471,7 +1465,6 @@ def instanttensor_weights_iterator(
     )
     tensor_filter: list[str] | None = None
     if cpu_weights or filter_experts:
-        process_group = None
         tensor_filter = [
             name
             for name in gpu_weight_names
@@ -1479,8 +1472,16 @@ def instanttensor_weights_iterator(
         ]
 
     if gpu_weight_names:
+        world_size = (
+            torch.distributed.get_world_size()
+            if tensor_filter is None and torch.distributed.is_initialized()
+            else 1
+        )
         # copy=True keeps tensors valid after InstantTensor reuses its buffer.
         with (
+            _temporary_world_process_group(
+                world_size, "instanttensor_load"
+            ) as process_group,
             instanttensor.safe_open(
                 hf_weights_files,
                 framework="pt",
