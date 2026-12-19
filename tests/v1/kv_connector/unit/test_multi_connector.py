@@ -23,6 +23,9 @@ from tests.v1.kv_connector.unit.utils import (
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    SupportsStorePlanner,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -348,7 +351,7 @@ def test_cache_hit_sources_delegate_to_selected_connector(mc: MultiConnector):
     )
 
 
-class RangeTransport(KVConnectorBase_V1, SupportsHMA):
+class RangeTransport(KVConnectorBase_V1, SupportsHMA, SupportsStorePlanner):
     """Deterministic external transport; MultiConnector itself is real."""
 
     def __init__(self, config, role, kv_cache_config):
@@ -365,6 +368,14 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     @property
     def load_range_alignment(self):
         return self.options.get("alignment")
+
+    @property
+    def store_load_backend(self):
+        return None
+
+    @property
+    def loads_planned_by_core(self):
+        return self.options.get("core_planned", False)
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         self.lookups.append(num_computed_tokens)
@@ -1114,6 +1125,28 @@ def test_range_failure_before_completion_is_sticky(abort, failed_source):
     for child in children:
         child.completions = KVConnectorTransferResults()
     assert worker.get_transfer_results({"req"}) == KVConnectorTransferResults()
+
+
+@pytest.mark.cpu_test
+def test_range_passes_on_results_of_loads_core_planned():
+    """A store's results reach the scheduler even after a P/D load of the same
+    request, e.g. a reload from the store after preemption."""
+    worker = _range_connector([{}, {"core_planned": True}], role=KVConnectorRole.WORKER)
+    worker.bind_connector_metadata(
+        MultiKVConnectorMetadata(
+            metadata=(KVConnectorMetadata(), KVConnectorMetadata()),
+            pending_async_loads={"req": (0,)},
+        )
+    )
+    pd, store = worker.sub_connectors
+    for child, results in [
+        (pd, KVConnectorTransferResults(finished_recving={"req"})),
+        (store, KVConnectorTransferResults(failed_recving={"req"})),
+        (store, KVConnectorTransferResults(finished_recving={"req"})),
+    ]:
+        child.completions = results
+        assert worker.get_transfer_results(set()) == results
+        child.completions = KVConnectorTransferResults()
 
 
 @pytest.mark.parametrize("load_policy", [None, "range_aware"])

@@ -14,11 +14,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator imp
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BoundaryPut,
-    LoadSpec,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     RequestTracker,
+    store_group_index,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -26,7 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     is_mamba_group,
     is_mamba_prefix_caching_group,
@@ -123,9 +123,6 @@ class MooncakeStoreScheduler:
         assert vllm_config.kv_transfer_config is not None
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         kvc_extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        self.load_async = kvc_extra_config.get("load_async", True)
-        self.lookup_async = kvc_extra_config.get("lookup_async", False)
-        # Skips lookup CPU cost on instances that never load KV from the store.
         self.enable_lookup = kvc_extra_config.get("enable_lookup", True)
         self.save_decode_cache = kvc_extra_config.get("save_decode_cache", False)
         kv_event_config = vllm_config.kv_events_config
@@ -136,11 +133,8 @@ class MooncakeStoreScheduler:
         self.kv_cache_config = kv_cache_config
         self._store_group_ids = kv_cache_config.prefix_cacheable_group_ids
         # Map scheduler group IDs to store group indices. Groups outside the
-        # store projection, such as the QSA ring, map to None and are skipped.
-        self._store_group_id_by_kv_cache_group_id = {
-            group_id: store_group_id
-            for store_group_id, group_id in enumerate(self._store_group_ids)
-        }
+        # store projection, such as the QSA ring, are absent and skipped.
+        self._store_group_id_by_kv_cache_group_id = store_group_index(kv_cache_config)
         store_groups = kv_cache_config.prefix_cacheable_groups
 
         # Align with the engine's own scheduler_block_size and hash_block_size.
@@ -185,138 +179,18 @@ class MooncakeStoreScheduler:
         self._pinned_saves: dict[int, tuple[list[int], int]] = {}
 
         # Per-request state
-        self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
         # Save progress starts when a request is scheduled for compute.
         self._request_trackers: dict[str, RequestTracker] = {}
-        self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
-        self._unfinished_request_ids: set[str] = set()
-        # Requests whose store load failed. The lookup may keep reporting the
-        # hit while the GET keeps failing, so they skip the store from then on
-        # and recompute locally instead of reloading in a loop.
-        self._load_failed_req_ids: set[str] = set()
+        self._unfinished_requests: dict[str, Request] = {}
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         self._kv_cache_manager = kv_cache_manager
 
-    def _lookup_align(self) -> int:
-        # Fine-grained hits may land on a hash boundary inside a block; without
-        # partial hits, prefixes shorter than one physical block are skipped.
-        return (
-            self._hash_block_size if self.enable_partial_hash_hits else self._block_size
-        )
-
-    def start_lookup_prefetch(self, request: Request) -> None:
-        """Start an async lookup as soon as the request is added, so it can
-        complete while the request waits to be scheduled."""
-        if (
-            not self.enable_lookup
-            or not self.lookup_async
-            or request.skip_reading_external_kv
-            or request.num_tokens < self._lookup_align()
-            or not request.block_hashes
-        ):
-            return
-        self.client.prefetch(
-            request.request_id, request.num_tokens, request.block_hashes
-        )
-
-    def get_num_new_matched_tokens(
-        self,
-        request: Request,
-        num_computed_tokens: int,
-    ) -> tuple[int | None, bool]:
-        """Check for external KV cache hit.
-
-        Returns `(None, False)` when an async lookup is still in flight,
-        signaling the scheduler to retry this request on a later step.
-        """
-        if (
-            not self.enable_lookup
-            or request.skip_reading_external_kv
-            or request.request_id in self._load_failed_req_ids
-        ):
-            return 0, False
-
-        if request.num_tokens < self._lookup_align():
-            return 0, False
-
-        lookup_result = self.client.lookup(
-            request.request_id,
-            request.num_tokens,
-            request.block_hashes,
-            non_block=self.lookup_async,
-        )
-        if lookup_result is None:
-            # Lookup not ready yet; scheduler will retry on a later step.
-            return None, False
-        num_external_hit_tokens = lookup_result.hit_length
-
-        if num_external_hit_tokens < num_computed_tokens:
-            need_to_allocate = 0
-        else:
-            need_to_allocate = num_external_hit_tokens - num_computed_tokens
-
-        logger.debug(
-            "Reqid: %s, Total tokens %d, kvpool hit tokens: %d, need to load: %d",
-            request.request_id,
-            request.num_tokens,
-            num_external_hit_tokens,
-            need_to_allocate,
-        )
-
-        if need_to_allocate <= 0:
-            return 0, False
-
-        self.load_specs[request.request_id] = LoadSpec(
-            vllm_cached_tokens=num_computed_tokens,
-            kvpool_cached_tokens=num_external_hit_tokens,
-            can_load=False,
-            tail_key_boundaries=lookup_result.tail_key_boundaries,
-        )
-
-        return need_to_allocate, self.load_async
-
-    def update_state_after_alloc(
-        self,
-        request: Request,
-        blocks: KVCacheBlocks,
-        num_external_tokens: int,
-    ):
-        """Update state after block allocation."""
-        # The lookup is consumed; a reschedule (e.g. after a failed load) must
-        # not reuse its hit.
-        self.client.discard(request.request_id)
-        local_block_ids: tuple[list[int], ...] = ()
-        if num_external_tokens > 0:
-            local_block_ids = blocks.get_block_ids(
-                group_ids=self._store_group_ids,
-            )
-
-        self._unfinished_requests[request.request_id] = (request, local_block_ids)
-        self._unfinished_request_ids.add(request.request_id)
-
-        if request.request_id not in self.load_specs:
-            return
-
-        if num_external_tokens == 0:
-            self.load_specs[request.request_id].can_load = False
-            return
-
-        assert (
-            num_external_tokens > 0
-            and num_external_tokens
-            == self.load_specs[request.request_id].kvpool_cached_tokens
-            - self.load_specs[request.request_id].vllm_cached_tokens
-        ), (
-            f"Mismatch in number of tokens: {num_external_tokens} vs "
-            f"{self.load_specs[request.request_id].kvpool_cached_tokens} - "
-            f"{self.load_specs[request.request_id].vllm_cached_tokens}"
-            f" for request {request.request_id}"
-        )
-
-        self.load_specs[request.request_id].can_load = True
+    def update_state_after_alloc(self, request: Request) -> None:
+        """Track a request whose blocks were allocated, for its saves."""
+        self._unfinished_requests[request.request_id] = request
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -326,33 +200,22 @@ class MooncakeStoreScheduler:
         can_process_cached = not is_consumer or self.save_decode_cache
 
         for finished_req_id in scheduler_output.finished_req_ids:
-            self.load_specs.pop(finished_req_id, None)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
-            self._unfinished_request_ids.discard(finished_req_id)
-            self._load_failed_req_ids.discard(finished_req_id)
 
         preempted_ids = scheduler_output.preempted_req_ids or set()
         for req_id in preempted_ids:
             entry = self._unfinished_requests.get(req_id)
-            if entry is not None and entry[0].status != RequestStatus.PREEMPTED:
+            if entry is not None and entry.status != RequestStatus.PREEMPTED:
                 continue  # Already re-admitted; the state is the new attempt's.
-            self.client.discard(req_id)
-            self.load_specs.pop(req_id, None)
             self._request_trackers.pop(req_id, None)
             self._unfinished_requests.pop(req_id, None)
 
-        meta = MooncakeStoreConnectorMetadata(
-            self._unfinished_request_ids,
-            preempted_ids,
-        )
+        meta = MooncakeStoreConnectorMetadata(preempted_ids)
 
         # Handle new requests
         for request in scheduler_output.scheduled_new_reqs:
-            load_spec = self.load_specs.pop(request.req_id, None)
-            assert request.req_id in self._unfinished_requests
-            request_tuple = self._unfinished_requests.get(request.req_id)
-            request_real = request_tuple[0]  # type: ignore[index]
+            request_real = self._unfinished_requests[request.req_id]
             # Scheduled spec-decode drafts are not tokens yet; count only real
             # tokens, as the cached branch does by slicing all_token_ids.
             num_tokens_to_compute = min(
@@ -382,15 +245,15 @@ class MooncakeStoreScheduler:
                 ),
             )
             self._request_trackers[request.req_id] = request_tracker
+            if is_consumer:
+                # A consumer may write decode KV without becoming a prefill
+                # producer.
+                continue
 
             req_meta = ReqMeta.from_request_tracker(
                 request_tracker,
                 self._block_size,
                 self._hash_block_size,
-                load_spec=load_spec,
-                # A consumer may write decode KV without becoming a prefill
-                # producer. Loads are still carried by the same metadata.
-                skip_save=is_consumer,
                 block_hashes=request_real.block_hashes,
                 num_prompt_tokens=request_real.num_prompt_tokens,
                 save_partial_tail=self.enable_partial_hash_hits,
@@ -419,9 +282,8 @@ class MooncakeStoreScheduler:
                     continue
 
                 num_new_tokens = scheduler_output.num_scheduled_tokens[req_id]
-                req_tuple = self._unfinished_requests.get(req_id)
-                if req_tuple:
-                    unfinished_req = req_tuple[0]
+                unfinished_req = self._unfinished_requests.get(req_id)
+                if unfinished_req is not None:
                     num_current_tokens = request_tracker.token_len
                     new_token_ids = unfinished_req.all_token_ids[
                         num_current_tokens : num_current_tokens + num_new_tokens
@@ -443,47 +305,11 @@ class MooncakeStoreScheduler:
                     request_tracker,
                     self._block_size,
                     self._hash_block_size,
-                    load_spec=None,
-                    skip_save=False,
                     block_hashes=unfinished_req.block_hashes,
                     num_prompt_tokens=unfinished_req.num_prompt_tokens,
                     save_partial_tail=self.enable_partial_hash_hits,
                 )
 
-                if req_meta is not None:
-                    meta.add_request(req_meta)
-
-        # Handle requests with pending load specs not yet scheduled
-        request_ids = [req.req_id for req in scheduler_output.scheduled_new_reqs]
-        for request_id, (
-            unfinished_req,
-            block_ids,
-        ) in self._unfinished_requests.items():
-            if request_id not in request_ids and request_id not in cached_reqs.req_ids:
-                load_spec = self.load_specs.pop(request_id, None)
-                # A load spec may have been proposed by this connector's
-                # lookup but rejected by MultiConnector in favor of another
-                # connector. Only the chosen connector may issue the pending
-                # load; the normal store path gets its blocks later from
-                # SchedulerOutput once the request is actually scheduled.
-                if load_spec is None or not load_spec.can_load:
-                    continue
-                num_tokens_to_compute = load_spec.kvpool_cached_tokens
-                request_tracker = RequestTracker(
-                    req_id=request_id,
-                    token_len=num_tokens_to_compute,
-                    allocated_block_ids=block_ids,
-                    num_saved_tokens=0,
-                )
-                req_meta = ReqMeta.from_request_tracker(
-                    request_tracker,
-                    self._block_size,
-                    self._hash_block_size,
-                    load_spec=load_spec,
-                    skip_save=None,
-                    block_hashes=unfinished_req.block_hashes,
-                    num_prompt_tokens=unfinished_req.num_prompt_tokens,
-                )
                 if req_meta is not None:
                     meta.add_request(req_meta)
 
@@ -566,7 +392,7 @@ class MooncakeStoreScheduler:
                 req_meta.can_save = False
                 continue
             if self.enable_kv_events and coord.num_hash_lookahead_tokens:
-                request, _ = self._unfinished_requests[req_meta.req_id]
+                request = self._unfinished_requests[req_meta.req_id]
                 req_meta.num_hash_lookahead_tokens = coord.num_hash_lookahead_tokens
                 req_meta.token_ids = list(
                     request.all_token_ids[
@@ -734,8 +560,8 @@ class MooncakeStoreScheduler:
         save_metas = {m.req_id: m for m in meta.requests if m.can_save}
         for req_id, entries in offloads.items():
             tracker = self._request_trackers.get(req_id)
-            req_tuple = self._unfinished_requests.get(req_id)
-            if tracker is None or req_tuple is None:
+            request = self._unfinished_requests.get(req_id)
+            if tracker is None or request is None:
                 # Request finished/preempted within this step; its blocks are
                 # going away, so the offload is conservatively dropped.
                 logger.debug("Dropping boundary-state offload for request %s", req_id)
@@ -769,9 +595,9 @@ class MooncakeStoreScheduler:
                     req_id=req_id,
                     token_len_chunk=0,
                     block_ids=tracker.allocated_block_ids,
-                    block_hashes=req_tuple[0].block_hashes,
+                    block_hashes=request.block_hashes,
                     can_save=True,
-                    num_prompt_tokens=req_tuple[0].num_prompt_tokens,
+                    num_prompt_tokens=request.num_prompt_tokens,
                     prefill_end_tokens=tracker.prefill_end_tokens,
                     boundary_puts=accepted,
                     completed_token_len=tracker.token_len,
@@ -780,16 +606,7 @@ class MooncakeStoreScheduler:
             )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        """Record failed loads and drop the block references of store jobs
-        every rank has finished."""
-        # Every load error is reported per request in failed_recving, so the
-        # block-level invalid_block_ids are not needed here. A request aborted
-        # mid-load is cleaned up before its failure arrives; skip it so the
-        # entry is not leaked.
-        self._load_failed_req_ids |= (
-            connector_output.failed_recving & self._unfinished_request_ids
-        )
-
+        """Drop the block references of store jobs every rank has finished."""
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
             return

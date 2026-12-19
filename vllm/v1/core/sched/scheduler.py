@@ -26,6 +26,10 @@ from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumScheduler
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    SupportsStorePlanner,
+)
+from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorBase_V1,
@@ -78,6 +82,7 @@ from vllm.v1.kv_cache_interface import (
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkloadTally,
     make_scheduled_workload,
@@ -184,6 +189,8 @@ class Scheduler(SchedulerInterface):
         # will have a corresponding KVConnector with Role=WORKER.
         # KV Connector pushes/pull of remote KVs for P/D and offloading.
         self.connector = None
+        # Plans the loads of the connector's KV store side, if any.
+        self.store_loads: StoreLoadPlanner | None = None
         self.connector_prefix_cache_stats: PrefixCacheStats | None = None
         self.recompute_kv_load_failures = True
         self.defer_block_free = False
@@ -424,8 +431,15 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+            if (
+                isinstance(self.connector, SupportsStorePlanner)
+                and (store := self.connector.store_load_backend) is not None
+            ):
+                self.store_loads = StoreLoadPlanner(
+                    store, self.kv_cache_config, self.vllm_config
+                )
         self.kv_checksum = KVChecksumScheduler.create(
-            self.vllm_config, self.kv_cache_manager, self.connector
+            self.vllm_config, self.kv_cache_manager, self._external_cache_hit_sources
         )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
@@ -1306,10 +1320,8 @@ class Scheduler(SchedulerInterface):
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
-                        ext_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, block_aligned_local
-                            )
+                        ext_tokens, load_kv_async = self._get_num_new_matched_tokens(
+                            request, block_aligned_local
                         )
                         if request.skip_reading_external_kv:
                             ext_tokens, load_kv_async = 0, False
@@ -1670,7 +1682,7 @@ class Scheduler(SchedulerInterface):
                     num_external_computed_tokens=num_external_computed_tokens,
                     delay_cache_blocks=load_kv_async,
                     skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids_for_prefix(
+                        self._loaded_kv_cache_group_ids_for_prefix(
                             request, num_computed_tokens
                         )
                         if load_kv_async and self.connector is not None
@@ -1715,10 +1727,8 @@ class Scheduler(SchedulerInterface):
                             connector_prefix_cache_hits,
                         )
                     else:
-                        self.connector.update_state_after_alloc(
-                            request,
-                            self.kv_cache_manager.get_blocks(request_id),
-                            num_external_computed_tokens,
+                        self._update_state_after_alloc(
+                            request, num_external_computed_tokens
                         )
                     if (
                         self.connector_prefix_cache_stats is not None
@@ -1733,7 +1743,7 @@ class Scheduler(SchedulerInterface):
                             # The connector knows the tier only after the load
                             # plan above exists.
                             hits_by_source=(
-                                self.connector.get_external_cache_hit_sources(
+                                self._external_cache_hit_sources(
                                     request, connector_prefix_cache_hits
                                 )
                                 if connector_prefix_cache_hits and not preempted
@@ -3513,6 +3523,8 @@ class Scheduler(SchedulerInterface):
                 request.streaming_queue = deque()
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
+                if self.store_loads is not None:
+                    self.store_loads.on_new_request(request)
                 self.connector.on_new_request(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
@@ -3725,11 +3737,8 @@ class Scheduler(SchedulerInterface):
             if fence > self.processed_step_seq:
                 break
             del self.deferred_loads[request_id]
-            assert self.connector is not None
             request = self.requests[request_id]
-            self.connector.update_state_after_alloc(
-                request, self.kv_cache_manager.get_blocks(request_id), num_tokens
-            )
+            self._update_state_after_alloc(request, num_tokens)
             if self.connector_prefix_cache_stats is not None and queries != 0:
                 preempted = request.num_preemptions > 0
                 self.connector_prefix_cache_stats.record(
@@ -3737,7 +3746,7 @@ class Scheduler(SchedulerInterface):
                     num_hits=hits,
                     preempted=preempted,
                     hits_by_source=(
-                        self.connector.get_external_cache_hit_sources(request, hits)
+                        self._external_cache_hit_sources(request, hits)
                         if hits and not preempted
                         else None
                     ),
@@ -4024,6 +4033,9 @@ class Scheduler(SchedulerInterface):
                 finished_partial_tails,
             )
 
+        if self.store_loads is not None:
+            # Cancel its lookups now: one queued behind a slow lookup never runs.
+            self.store_loads.discard(request.request_id)
         if not isinstance(self.connector, SupportsHMA):
             # NOTE(Kuntai): We should deprecate this code path after we enforce
             # all connectors to support HMA.
@@ -4092,13 +4104,59 @@ class Scheduler(SchedulerInterface):
         """Whether the KV connector's load for `request` restores every DSV41
         SWA bounded-replay group, as a P/D transfer of the request's own blocks
         does; a prefix-cache store holds no window."""
-        assert self.connector is not None
-        loaded_groups = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
-            request, end_token
-        )
+        loaded_groups = self._loaded_kv_cache_group_ids_for_prefix(request, end_token)
         return bool(self.prefix_replay_group_ids) and set(
             self.prefix_replay_group_ids
         ).issubset(loaded_groups)
+
+    def _kv_loader(self, request: Request) -> StoreLoadPlanner | KVConnectorBase_V1:
+        """What loads `request`'s external tokens: the store, if they come
+        from it, else the connector."""
+        assert self.connector is not None
+        if self.store_loads is not None and self.store_loads.loads(request):
+            return self.store_loads
+        return self.connector
+
+    def _get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int | None, bool]:
+        """The connector sees every lookup, as its later hooks expect; the
+        store loads a request the connector has nothing for."""
+        assert self.connector is not None
+        matched = self.connector.get_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+        if self.store_loads is None or matched[0] is None:
+            return matched
+        if matched[0]:
+            self.store_loads.discard(request.request_id)
+            return matched
+        return self.store_loads.get_num_new_matched_tokens(request, num_computed_tokens)
+
+    def _update_state_after_alloc(
+        self, request: Request, num_external_tokens: int
+    ) -> None:
+        assert self.connector is not None
+        blocks = self.kv_cache_manager.get_blocks(request.request_id)
+        if self.store_loads is not None and self.store_loads.update_state_after_alloc(
+            request, blocks, num_external_tokens
+        ):
+            num_external_tokens = 0
+        self.connector.update_state_after_alloc(request, blocks, num_external_tokens)
+
+    def _loaded_kv_cache_group_ids_for_prefix(
+        self, request: Request, end_token: int
+    ) -> tuple[int, ...]:
+        return self._kv_loader(request).get_loaded_kv_cache_group_ids_for_prefix(
+            request, end_token
+        )
+
+    def _external_cache_hit_sources(
+        self, request: Request, num_external_tokens: int
+    ) -> dict[CacheHitSource, int]:
+        return self._kv_loader(request).get_external_cache_hit_sources(
+            request, num_external_tokens
+        )
 
     def _mark_prefix_replay(
         self, request: Request, num_hit_tokens: int, window_loaded: bool
