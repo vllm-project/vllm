@@ -652,9 +652,13 @@ class RequestOffloadState:
         limit = self.offload_token_limit
         return num if limit is None else min(num, limit)
 
-    def register_boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
+    def boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
+        """Build a partial-tail boundary key without recording its position."""
         hash_idx = boundary_tokens // self.config.tokens_per_hash - 1
-        key = make_offload_key(self.req.block_hashes[hash_idx], group_idx)
+        return make_offload_key(self.req.block_hashes[hash_idx], group_idx)
+
+    def register_boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
+        key = self.boundary_key(group_idx, boundary_tokens)
         self.key_index.positions[key] = boundary_tokens
         return key
 

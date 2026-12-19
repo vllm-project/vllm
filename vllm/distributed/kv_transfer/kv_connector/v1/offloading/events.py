@@ -299,6 +299,21 @@ class OffloadingEventsTracker:
         # only through OffloadingEvents.
         meta.active_residencies |= _PRIMARY_RESIDENCY_BIT
 
+    def record_lookups(
+        self,
+        req: Request,
+        group_config: "GroupOffloadConfig",
+        start_chunk_idx: int,
+        offload_keys: Sequence[OffloadKey],
+    ) -> None:
+        """`record_lookup` for a run of ready primary-tier hits."""
+        if not self.self_describing_enabled:
+            return
+        if not describes_group(group_config):
+            return
+        for offset, offload_key in enumerate(offload_keys):
+            self.record_lookup(req, group_config, start_chunk_idx + offset, offload_key)
+
     def record_partial_store(
         self,
         req: Request,

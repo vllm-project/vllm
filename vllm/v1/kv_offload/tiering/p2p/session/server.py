@@ -541,8 +541,8 @@ class ServerRole:
     ) -> list[OffloadKey]:
         """Poll `keys` against the tiering manager and claim what is present.
 
-        For each key not already definitively resolved, query
-        `parent.lookup` and record the outcome on `lookup`: HIT / MISS
+        Queries `parent.lookup` once for the keys not already definitively
+        resolved and records each outcome on `lookup`: HIT / MISS
         land in `resolved` and clear `pending`; HIT_PENDING / RETRY park
         in `pending` for a later serve. HIT keys, and HIT_PENDING keys not
         claimed yet or no longer landing (`parent.is_landing`), are claimed in
@@ -556,24 +556,25 @@ class ServerRole:
         a de-duplicated `keys` collection.
         """
         claimable: list[OffloadKey] = []
-        for h in keys:
-            if h in lookup.resolved:
-                continue
-            result = parent.lookup(h, lookup.ctx)
-            if result is LookupResult.HIT:
-                claimable.append(h)
-                lookup.resolved[h] = True
-                lookup.pending.discard(h)
-            elif result is LookupResult.MISS:
-                lookup.resolved[h] = False
-                lookup.pending.discard(h)
-            else:
-                lookup.pending.add(h)
-                if result is LookupResult.HIT_PENDING and (
-                    h not in lookup.claimed_pending
-                    or not parent.is_landing(h, lookup.ctx)
-                ):
+        unresolved = [h for h in keys if h not in lookup.resolved]
+        if unresolved:
+            results = parent.lookup(unresolved, lookup.ctx)
+            assert len(results) == len(unresolved), "lookup must answer every key"
+            for h, result in zip(unresolved, results):
+                if result is LookupResult.HIT:
                     claimable.append(h)
+                    lookup.resolved[h] = True
+                    lookup.pending.discard(h)
+                elif result is LookupResult.MISS:
+                    lookup.resolved[h] = False
+                    lookup.pending.discard(h)
+                else:
+                    lookup.pending.add(h)
+                    if result is LookupResult.HIT_PENDING and (
+                        h not in lookup.claimed_pending
+                        or not parent.is_landing(h, lookup.ctx)
+                    ):
+                        claimable.append(h)
         if not claimable:
             return []
         claim = parent.claim_hits(claimable, lookup.ctx)
