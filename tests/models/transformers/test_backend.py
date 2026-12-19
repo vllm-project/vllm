@@ -1215,6 +1215,8 @@ def test_output_head_calling_base_model_submodule():
 @pytest.mark.parametrize(
     ("model_type", "arch", "overrides"),
     [
+        # A plain head with a bias registered during checkpoint loading
+        ("phi", "PhiForCausalLM", {}),
         # A kept head whose checkpoint names its output embeddings `decoder`
         ("modernbert-decoder", "ModernBertDecoderForCausalLM", {}),
         # The checkpoint only holds `lm_head.bias`, the source of a tie to `decoder`
@@ -1251,6 +1253,11 @@ def test_output_head_loads_checkpoint(model_type, arch, overrides, tmp_path, tp_
     with torch.no_grad():
         logits = vllm_model.compute_logits(hidden_states.to(device))
     torch.testing.assert_close(logits.cpu(), expected)
+    if model_type == "phi":
+        top = vllm_model.get_top_tokens(hidden_states.to(device))
+        torch.testing.assert_close(top.cpu(), expected.argmax(-1))
+    else:
+        assert not hasattr(vllm_model, "get_top_tokens")
 
 
 # The smallest sizes the fused MoE kernels accept
@@ -1388,6 +1395,16 @@ def test_mtp_draft_for_multimodal_model(tmp_path, tp_init):
     with set_current_vllm_config(vllm_config):
         model = model_loader.get_model(vllm_config=vllm_config, model_config=draft)
     assert len(model.model.layers) == num_mtp_layers
+    with torch.no_grad():
+        # The proposer normally shares the target's LM head with the draft.
+        head = model.lm_head.weight
+        head.normal_()
+        hidden_states = torch.randn(
+            2, head.shape[1], dtype=head.dtype, device=head.device
+        )
+        logits = model.compute_logits(hidden_states, spec_step_idx=1)
+        top = model.get_top_tokens(hidden_states, spec_step_idx=1)
+    torch.testing.assert_close(top, logits.argmax(-1))
 
 
 @pytest.mark.parametrize(
