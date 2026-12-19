@@ -65,10 +65,22 @@ class BlockHashToBlockMap:
         # Kept apart so that `_cache` holds no containers.
         self._dup_ids: dict[BlockHashWithGroupId, dict[int, None]] = {}
 
-    def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
-        """Gets any block with the given block hash key."""
+    def get_one_block(
+        self, key: BlockHashWithGroupId, unmaterialized: set[int] | None = None
+    ) -> KVCacheBlock | None:
+        """Prefer an in-use copy when the caller tracks materialization."""
         block_id = self._cache.get(key)
-        return None if block_id is None else self._blocks[block_id]
+        if block_id is None:
+            return None
+        block = self._blocks[block_id]
+        if self._dup_ids and unmaterialized is not None and block.ref_cnt == 0:
+            # Reusing a referenced copy leaves the free block available for
+            # allocation. Don't replace a warm hit with a same-step write.
+            for other_id in self._dup_ids.get(key, ()):
+                other = self._blocks[other_id]
+                if other.ref_cnt > 0 and other_id not in unmaterialized:
+                    return other
+        return block
 
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
@@ -183,7 +195,7 @@ class BlockPool:
     ) -> list[KVCacheBlock] | None:
         """Get the cached block by the block hash for each group in
         `kv_cache_group_ids`, or None if cache miss for any group.
-        If there are duplicated blocks, we return the first block in the cache.
+        Prefer a materialized copy already in use over one on the free queue.
 
         Args:
             block_hash: The hash value of the block.
@@ -199,7 +211,7 @@ class BlockPool:
                 block_hash, group_id
             )
             block = self.cached_block_hash_to_block.get_one_block(
-                block_hash_with_group_id
+                block_hash_with_group_id, self._unmaterialized_block_ids
             )
             if not block:
                 return None
