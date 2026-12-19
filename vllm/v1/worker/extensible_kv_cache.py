@@ -632,13 +632,15 @@ def measure_kv_cache_bytes(
     memory plus the committed prefix) less a margin of
     `max(margin_floor_bytes, margin_fraction * transient_peak_bytes)`. The
     larger of transient_peak_bytes and torch_reserve_growth_bytes is then kept
-    free in full. The margin guards physical memory, so it never reduces an
-    explicit budget that already leaves that much free.
+    free in full. Torch's caching allocator is capped at the budget, so the
+    margin beyond KV_CACHE_NON_TORCH_RESERVE_BYTES, which absorbs its
+    fragmentation, comes out of an explicit budget too.
     """
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
     margin = max(margin_floor_bytes, int(transient_peak_bytes * margin_fraction))
-    available = min(requested_memory - non_kv_used, headroom - margin)
+    torch_margin = max(margin - KV_CACHE_NON_TORCH_RESERVE_BYTES, 0)
+    available = min(requested_memory - non_kv_used - torch_margin, headroom - margin)
     available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
     return max(available, 0)
 
@@ -657,7 +659,8 @@ def measure_kv_cache_blocks(
     allocated peak) and torch_reserve_growth_bytes. Torch's cache is emptied
     first: its blocks may not fit the large workspaces the first real steps
     allocate. Then caps torch's caching allocator to leave
-    KV_CACHE_NON_TORCH_RESERVE_BYTES free for allocations outside it.
+    KV_CACHE_NON_TORCH_RESERVE_BYTES free for allocations outside it, and the
+    memory free at startup but outside requested_memory free for others.
     """
     torch.accelerator.synchronize()
     gc.collect()
@@ -706,12 +709,19 @@ def measure_kv_cache_blocks(
     )
     num_blocks = kv_cache.blocks_within(kv_cache_bytes)
     # Torch may grow into what stays free once the cache is extended, less the
-    # memory kept for multimodal IPC and for allocations outside torch.
+    # memory kept for multimodal IPC and for allocations outside torch, and
+    # less what was free at startup but outside the requested budget. The
+    # allocations outside torch come out of that memory first, so a budget-
+    # bound cap still covers the transient peak and margin sizing kept free.
     left_free = (
         free_memory
         - (kv_cache.physical_bytes_for(num_blocks) - kv_cache.physical_bytes)
         - (available - kv_cache_bytes)
         - KV_CACHE_NON_TORCH_RESERVE_BYTES
+        - max(
+            init_free_memory - requested_memory - KV_CACHE_NON_TORCH_RESERVE_BYTES,
+            0,
+        )
     )
     torch_memory_limit = torch.accelerator.memory_reserved(device) + max(left_free, 0)
     kv_cache.set_torch_memory_limit(torch_memory_limit)

@@ -210,8 +210,9 @@ def test_measure_kv_cache_bytes():
         == 4 * gib
     )
     # The margin is a share of that peak with a floor, taken off the headroom
-    # (floor or fraction, whichever is larger), never off an explicit budget
-    # that already leaves it free.
+    # (floor or fraction, whichever is larger). An explicit budget gives up
+    # only the part beyond the non-torch reserve, which is free outside it.
+    reserve = extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
     assert (
         measure_kv_cache_bytes(
             requested_memory=20 * gib,
@@ -230,16 +231,18 @@ def test_measure_kv_cache_bytes():
     )
     assert (
         measure_kv_cache_bytes(
-            requested_memory=9 * gib, **{**common, "margin_floor_bytes": gib}
+            requested_memory=9 * gib,
+            **{**common, "margin_floor_bytes": reserve + gib // 2},
         )
-        == 6 * gib
+        == 6 * gib - gib // 2
     )
     # A small explicit budget (0.5 GiB) survives a floor larger than itself.
     assert (
         measure_kv_cache_bytes(
-            requested_memory=3 * gib + gib // 2, **{**common, "margin_floor_bytes": gib}
+            requested_memory=3 * gib + gib // 2,
+            **{**common, "margin_floor_bytes": reserve + gib // 4},
         )
-        == gib // 2
+        == gib // 4
     )
     # The result never goes negative.
     assert measure_kv_cache_bytes(requested_memory=2 * gib, **common) == 0
@@ -300,10 +303,13 @@ def test_transient_peak_excludes_compilation():
     assert kv_cache.reserved_headroom_bytes == 512 * mib
 
 
-def test_measured_sizing_caps_torch_memory(monkeypatch):
+@pytest.mark.parametrize("requested_gib", [10, 9])
+def test_measured_sizing_caps_torch_memory(monkeypatch, requested_gib):
     """Torch's caching allocator may grow into what stays free once the cache
     is extended, less multimodal IPC memory and the non-torch reserve,
-    rather than caching fragmented segments until other allocations fail."""
+    rather than caching fragmented segments until other allocations fail.
+    Memory free at startup but outside the requested budget stays free too:
+    on a unified-memory device it is the CPU's."""
     gib = 1 << 30
     limits: list[int | None] = []
     kv_cache = SimpleNamespace(
@@ -323,6 +329,12 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
         extensible_kv_cache.current_platform,
         "free_device_memory",
         Platform.free_device_memory,
+    )
+    # An integrated GPU would report the host's available memory instead.
+    from vllm.utils import mem_utils
+
+    monkeypatch.setattr(
+        mem_utils.current_platform, "is_integrated_gpu", lambda *args: False
     )
     monkeypatch.setattr(accelerator, "memory_reserved", lambda *args: 2 * gib)
     monkeypatch.setattr(
@@ -346,12 +358,17 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
         vllm_config,
         torch.device("cpu"),
         init_free_memory=10 * gib,
-        requested_memory=10 * gib,
+        requested_memory=requested_gib * gib,
     )
 
     assert num_blocks == 4
     # 6 GiB free, of which extending to 4 blocks takes 3 and IPC keeps 1.
     left_free = 2 * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    if requested_gib == 9:
+        # The 1 GiB free at startup but outside the budget stays free, less
+        # the non-torch reserve it holds: torch can still grow by the 1 GiB
+        # transient peak that sizing kept free.
+        left_free = gib
     assert limits == [2 * gib + left_free]
 
 
@@ -475,8 +492,8 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     num_blocks = measure()
 
     # headroom 101 GiB, margin 0.75 * 7, non-KV use 110 - 100 - 1 = 9 GiB:
-    # min(96 - 9, 101 - 5.25) - 7 = 80 GiB.
-    assert num_blocks == 80
+    # min(96 - 9 - (5.25 - reserve), 101 - 5.25) - 7 = 75 GiB and change.
+    assert num_blocks == 75
 
     # The raw figure would have sized it to nothing.
     monkeypatch.setattr(
