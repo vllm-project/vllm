@@ -407,6 +407,11 @@ torch::stable::Tensor encode_and_reorder_int4b(torch::stable::Tensor const& B) {
   STD_TORCH_CHECK((n * k) % 32 == 0,
                   "need multiples of 32 int4s for 16B chunks");
 
+  // CUTLASS reorder_tensor requires k % 256 == 0 and n % 16 == 0.
+  // These misalignments cause silent OOB unless run under Compute Sanitizer.
+  STD_TORCH_CHECK(k % 256 == 0, "logical k must be divisible by 256");
+  STD_TORCH_CHECK(n % 16 == 0, "n must be divisible by 16");
+
   auto B_ptr = static_cast<QuantType const*>(B.const_data_ptr());
   auto B_packed_ptr = static_cast<QuantType*>(B_packed.data_ptr());
   auto shape_B = cute::make_shape(n, k, 1);
