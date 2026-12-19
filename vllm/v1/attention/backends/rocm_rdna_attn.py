@@ -40,13 +40,12 @@ from vllm.v1.attention.ops.rocm_rdna_hip import (
     expected_kv_cache_strides,
     load,
     load_prefill,
-    make_prefill_scratch,
     make_scratch,
     plan_prefill,
     prefill_batch_variant_for,
+    prefill_scratch,
     prefill_target_workgroups,
     prefill_variant_for,
-    prefill_variants,
     scratch_bytes,
     variant_for,
 )
@@ -74,7 +73,6 @@ _Built = tuple[Any, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 # A larger batch than the budget holds runs on Triton.
 _SCRATCH: dict[tuple[KernelVariant, torch.device], tuple[int, Any]] = {}
 _SCRATCH_BUDGET = 64 * 1024**2
-_PREFILL_SCRATCH: dict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 # The decode kernel's multimodal ranges, a row [count, start0, end0, ...] per
 # request, per device. The metadata builder rewrites them every step, so CUDA
 # graphs replay the current ones.
@@ -676,15 +674,9 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
                 f"{hq}/{hkv}/{d} window {win} page {block_size} {q.dtype}"
             )
             return None
-        # Sized for every build of the shape.
-        shape = (hq, hkv, d, block_size, win, q.dtype)
-        scratch_key = (shape, q.device)
-        scratch = _PREFILL_SCRATCH.get(scratch_key)
-        if scratch is None or scratch[1].numel() < 2 * variant.scratch_rows(q.device):
-            scratch = make_prefill_scratch(
-                [*prefill_variants(*shape), variant], q.device
-            )
-            _PREFILL_SCRATCH[scratch_key] = scratch
+        scratch = prefill_scratch(
+            (hq, hkv, d, block_size, win, q.dtype), variant, q.device
+        )
         args = (
             q,
             kv_cache,
