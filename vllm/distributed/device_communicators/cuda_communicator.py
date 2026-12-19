@@ -99,6 +99,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
             FlashInferPcieIpcAllReduce,
         )
+        from vllm.distributed.device_communicators.hierarchical_custom_all_reduce import (  # noqa: E501
+            HierarchicalCustomAllReduce,
+        )
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
         from vllm.distributed.device_communicators.quick_all_reduce import (
             QuickAllReduce,
@@ -123,6 +126,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
+        self.hier_ca_comm: HierarchicalCustomAllReduce | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
@@ -224,6 +228,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # On ROCm, 'use_custom_allreduce==True' means it must currently be
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
+
+        from vllm.distributed.parallel_state import _HIER_CUSTOM_ALL_REDUCE_BYTES
+
+        hier_min_bytes, hier_max_bytes = _HIER_CUSTOM_ALL_REDUCE_BYTES
+        if (
+            self.world_size == 8
+            and "tp" in unique_name
+            and current_platform.is_rocm()
+            and not envs.VLLM_BATCH_INVARIANT
+            and hier_max_bytes > hier_min_bytes >= 0
+        ):
+            self.hier_ca_comm = HierarchicalCustomAllReduce(
+                group=self.cpu_group,
+                device=self.device,
+                min_bytes=hier_min_bytes,
+                max_bytes=hier_max_bytes,
+            )
 
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
@@ -388,6 +409,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("NCCL_SYMM_MEM")
         if self.qr_comm is not None and not self.qr_comm.disabled:
             enabled_ar_backends.append("QUICK_REDUCE")
+        if self.hier_ca_comm is not None and not self.hier_ca_comm.disabled:
+            enabled_ar_backends.append("HIER_CA")
         if (
             self.use_aiter_allreduce
             and self.aiter_ar_comm is not None
@@ -441,6 +464,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = qr_comm.quick_all_reduce(input_)
             assert out is not None
             return out
+        hier_ca_comm = self.hier_ca_comm
+        if (
+            hier_ca_comm is not None
+            and not hier_ca_comm.disabled
+            and hier_ca_comm.should_all_reduce(input_)
+        ):
+            out = hier_ca_comm.all_reduce(input_)
+            if out is not None:
+                return out
         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
             return fi_pcie_ipc_ar_comm.all_reduce(input_)
