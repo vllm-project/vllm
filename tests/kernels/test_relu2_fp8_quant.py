@@ -227,3 +227,27 @@ def test_relu2_static_fp8_quant_torch_compile_dynamic(
         assert compile_count == 1
     finally:
         torch._dynamo.reset()
+
+
+@requires_sm90
+@torch.inference_mode()
+def test_relu2_static_fp8_quant_more_than_int32_elements(o2_relu2_fp8_ops) -> None:
+    # 65,537 rows of 32,768 (the Nemotron-H 56B intermediate size) is just over
+    # 2**31 elements: the last row starts at element 2**31. The BF16 input (4 GiB)
+    # and the FP8 output (2 GiB) take about 6 GiB.
+    shape = (65537, 32768)
+    free, _ = torch.accelerator.get_memory_info()
+    if free < 8 * 1024**3:
+        pytest.skip("needs about 8 GiB of free GPU memory")
+    torch.manual_seed(0)
+    row = torch.randn((1, shape[1]), device="cuda", dtype=torch.bfloat16)
+    scale = torch.tensor(0.03125, device="cuda", dtype=torch.float32)
+
+    relu2, quant_fp8 = o2_relu2_fp8_ops
+    expected, _ = quant_fp8(relu2(row), scale)
+    x = row.expand(shape).contiguous()
+    result = maybe_fused_act_quant(relu2, x, _StaticFp8Linear(scale))
+
+    assert isinstance(result, QuantizedActivation)
+    _assert_fp8_bitwise_equal(result.data[:1], expected)
+    _assert_fp8_bitwise_equal(result.data[-1:], expected)
