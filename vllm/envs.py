@@ -1018,14 +1018,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Timeout for fetching images when serving multimodal models
     # Default is 5 seconds
+    # Deprecated: use --media-fetch-timeout.image instead. Removal in v0.39.0.
     "VLLM_IMAGE_FETCH_TIMEOUT": lambda: int(os.getenv("VLLM_IMAGE_FETCH_TIMEOUT", "5")),
     # Timeout for fetching videos when serving multimodal models
     # Default is 30 seconds
+    # Deprecated: use --media-fetch-timeout.video instead. Removal in v0.39.0.
     "VLLM_VIDEO_FETCH_TIMEOUT": lambda: int(
         os.getenv("VLLM_VIDEO_FETCH_TIMEOUT", "30")
     ),
     # Timeout for fetching audio when serving multimodal models
     # Default is 10 seconds
+    # Deprecated: use --media-fetch-timeout.audio instead. Removal in v0.39.0.
     "VLLM_AUDIO_FETCH_TIMEOUT": lambda: int(
         os.getenv("VLLM_AUDIO_FETCH_TIMEOUT", "10")
     ),
