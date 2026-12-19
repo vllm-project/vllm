@@ -503,6 +503,7 @@ def test_rocm_aiter_topk_gating_torch_compile_compatibility():
 # ---------------------------------------------------------------------------
 
 from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk import (  # noqa: E402, E501
+    _MAX_MASKED_TOKENS,
     sigmoid_bias_flat_topk,
 )
 
@@ -527,10 +528,9 @@ def _aiter_reference(gating, bias, topk, renormalize, scale_factor, groups=1):
         gating.shape[0], topk, dtype=torch.float32, device=gating.device
     )
     ids = torch.empty(gating.shape[0], topk, dtype=torch.int32, device=gating.device)
-    b = bias if bias.dtype == gating.dtype else bias.to(gating.dtype)
     rocm_aiter_ops.biased_grouped_topk(
         gating,
-        b,
+        bias,
         weights,
         ids,
         groups,
@@ -619,10 +619,10 @@ def test_flat_topk_matches_aiter_with_uneliminating_groups(groups, renormalize):
 
 @pytest.mark.parametrize("token,expert,topk", [(8, 384, 8), (128, 384, 8), (7, 131, 5)])
 @pytest.mark.parametrize("renormalize", [True, False])
-def test_flat_topk_casts_bias_like_aiter(token, expert, topk, renormalize):
+def test_flat_topk_scores_mixed_dtypes_like_aiter(token, expert, topk, renormalize):
     """A bf16 gating output next to an fp32 correction bias is the common
-    router layout, and rocm_aiter_ops.biased_grouped_topk casts the bias to the
-    gating dtype before dispatching."""
+    router layout; rocm_aiter_ops.biased_grouped_topk promotes both to fp32
+    before dispatching, and the flat kernel scores in fp32."""
     _assert_matches_aiter(
         token,
         expert,
@@ -647,6 +647,129 @@ def test_flat_topk_honours_routed_scaling(scale_factor):
         scale_factor=scale_factor,
         seed=11,
     )
+
+
+@pytest.mark.parametrize("path", ["aiter", "graph", "flat"])
+@pytest.mark.parametrize(
+    "token",
+    sorted(
+        {1, 7, 14, 28, 56, 112, 224, 448, _MAX_MASKED_TOKENS, _MAX_MASKED_TOKENS + 1}
+    ),
+)
+def test_biased_topk_padding_routes_only_live_rows(path, token):
+    """Padded rows get expert id -1 (the flat kernel also zeroes their weight);
+    live rows are the unmasked call's, which selects the fp32 reference's
+    experts with its renormalized, scaled weights. "graph" routes under CUDA
+    graph capture, where the dispatch depends on the mask and the row count."""
+    gating, bias, weights, ids = _routing_inputs(
+        token, 256, 8, torch.bfloat16, torch.float32, seed=token
+    )
+    # Trailing padding in an unaligned view; a single row is fully padded.
+    padding = torch.zeros(token + 1, dtype=torch.bool, device="cuda")[1:]
+    padding[(3 * token) // 4 :] = True
+    live = ~padding
+
+    def route(is_padding):
+        w, i = torch.empty_like(weights), torch.empty_like(ids)
+        if path == "flat":
+            sigmoid_bias_flat_topk(gating, bias, w, i, True, 2.827, is_padding)
+            return w, i
+
+        def call():
+            rocm_aiter_ops.biased_grouped_topk(
+                gating, bias, w, i, 8, 8, True, 2.827, is_padding
+            )
+
+        if path == "graph":
+            # Compile both kernels outside the graph.
+            sigmoid_bias_flat_topk(gating, bias, w, i, True, 2.827, is_padding)
+            call()
+            torch.accelerator.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                call()
+            graph.replay()
+        else:
+            call()
+        return w, i
+
+    w, i = route(padding)
+    w0, i0 = route(None)
+    torch.accelerator.synchronize()
+
+    assert (i[padding] == -1).all()
+    if path == "flat":
+        assert (w[padding] == 0).all()
+    assert torch.equal(i[live], i0[live])
+    torch.testing.assert_close(w[live], w0[live])
+
+    scores = gating.float().sigmoid()
+    ref_ids = (scores + bias).topk(8, dim=-1).indices
+    ref_weights = scores.gather(1, ref_ids)
+    ref_weights = 2.827 * ref_weights / ref_weights.sum(-1, keepdim=True)
+    i0, order = i0.long().sort(-1)
+    ref_ids, ref_order = ref_ids.sort(-1)
+    assert torch.equal(i0, ref_ids)
+    torch.testing.assert_close(
+        w0.gather(1, order), ref_weights.gather(1, ref_order), atol=1e-6, rtol=1e-6
+    )
+
+
+@pytest.mark.parametrize("path", ["aiter", "flat"])
+@pytest.mark.parametrize("expert", [8, 256])
+@pytest.mark.parametrize("winner", [3, 4])
+def test_biased_topk_keeps_the_fp32_bias_on_bf16_logits(path, expert, winner):
+    """Experts 3 and 4 tie on their bf16 logits and differ only by an fp32
+    bias step below bf16's resolution: the fourth pick must be the one with
+    the larger bias."""
+    bias = torch.full((expert,), -1.0, dtype=torch.float32, device="cuda")
+    bias[:3] = 1.0
+    bias[3], bias[4] = (0.1003, 0.1) if winner == 3 else (0.1, 0.1003)
+    gating = torch.zeros(2, expert, dtype=torch.bfloat16, device="cuda")
+    weights = torch.empty(2, 4, dtype=torch.float32, device="cuda")
+    ids = torch.empty(2, 4, dtype=torch.int32, device="cuda")
+    if path == "aiter":
+        rocm_aiter_ops.biased_grouped_topk(gating, bias, weights, ids, 1, 1, True)
+    else:
+        sigmoid_bias_flat_topk(gating, bias, weights, ids, True)
+    assert torch.equal(
+        ids.sort(-1).values.cpu(),
+        torch.tensor([[0, 1, 2, winner]] * 2, dtype=torch.int32),
+    )
+
+
+@pytest.fixture
+def aiter_moe(monkeypatch: pytest.MonkeyPatch):
+    for name in ("VLLM_ROCM_USE_AITER", "VLLM_ROCM_USE_AITER_MOE"):
+        monkeypatch.setenv(name, "1")
+    rocm_aiter_ops.refresh_env_variables()
+    yield
+    monkeypatch.undo()
+    rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.parametrize("expert,topk", [(6, 4), (256, 8)])
+def test_fused_topk_bias_with_aiter_moe_matches_fp32_routing(aiter_moe, expert, topk):
+    """`fused_topk_bias` with AITER's MoE on, bf16 logits, an fp32 bias and a
+    routed scaling factor: the fp32 reference's experts, its renormalized
+    unbiased scores times the factor."""
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+        fused_topk_bias,
+    )
+
+    set_random_seed(0)
+    hidden = torch.randn(33, 1024, dtype=torch.bfloat16, device="cuda")
+    logits = torch.randn(33, expert, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(expert, dtype=torch.float32, device="cuda")
+    weights, ids = fused_topk_bias(
+        hidden, logits, "sigmoid", bias, topk, True, routed_scaling_factor=2.5
+    )
+    scores = logits.float().sigmoid()
+    ref_ids = (scores + bias).topk(topk, dim=-1).indices
+    ref_weights = scores.gather(1, ref_ids)
+    ref_weights = 2.5 * ref_weights / ref_weights.sum(-1, keepdim=True)
+    torch.testing.assert_close(ids.long(), ref_ids, atol=0, rtol=0)
+    torch.testing.assert_close(weights, ref_weights, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize(
