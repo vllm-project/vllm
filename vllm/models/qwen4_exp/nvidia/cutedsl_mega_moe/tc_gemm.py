@@ -350,9 +350,9 @@ class TcGemm:
         local: Int64,
         rank: Int32,
         lws: Int64,
-        tmap13: Int64,
+        w13: Int64,
         w13_sf: Int64,
-        tmap2: Int64,
+        w2: Int64,
         w2_sf: Int64,
         alpha1: Int64,
         alpha2: Int64,
@@ -368,9 +368,9 @@ class TcGemm:
             local,
             rank,
             lws,
-            tmap13,
+            w13,
             w13_sf,
-            tmap2,
+            w2,
             w2_sf,
             alpha1,
             alpha2,
@@ -449,9 +449,9 @@ class TcGemm:
         local: Int64,
         rank: Int32,
         lws: Int64,
-        tmap13: Int64,
+        w13: Int64,
         w13_sf: Int64,
-        tmap2: Int64,
+        w2: Int64,
         w2_sf: Int64,
         alpha1: Int64,
         alpha2: Int64,
@@ -539,7 +539,7 @@ class TcGemm:
         if warp == STG_WARP or warp == STG_WARP + 1:
             self._stage(local, land, lws, rq, rs, wfl, flags, base, nu)
         if warp == PROD_WARP:
-            self._produce(tmap13, w13_sf, tmap2, w2_sf, flags, base, nu)
+            self._produce(w13, w13_sf, w2, w2_sf, flags, base, nu)
         _fence_before()
         cute.arch.barrier()
         if warp == MMA_WARP:
@@ -733,10 +733,10 @@ class TcGemm:
         cute.arch.barrier()
 
     @cute.jit
-    def _issue(self, s, tmap, row0, z, sfsrc, base):
+    def _issue(self, s, src, sfsrc, base):
         """Producer warp: weights of stage `s` into ring slot `s % nstages`:
-        128 rows from `row0` and 64 B K chunks `z..` of `tmap`, then the
-        stage's 10 scale atoms from `sfsrc`."""
+        the five `umma.sw64_tiles_` tiles at `src` (128 rows x 640 K), then
+        the stage's 10 scale atoms from `sfsrc`."""
         lane = cute.arch.lane_idx()
         ns = self.L.nstages
         slot = s % ns
@@ -748,12 +748,12 @@ class TcGemm:
             cute.arch.mbarrier_arrive_and_expect_tx(full, STAGE_TX)
             ef = self.evict_first
             fb = full.toint()
-            umma.tma_3d(dst, tmap, Int32(0), row0, Int32(z), fb, ef)
+            ptx.bulk_g2s(dst, src, A_BYTES, fb, ef)
             ptx.bulk_g2s(dst + A_BYTES, sfsrc, SFA_BYTES, fb, ef)
         cute.arch.sync_warp()
 
     @cute.jit
-    def _produce(self, tmap13, w13_sf, tmap2, w2_sf, flags, base, nu):
+    def _produce(self, w13, w13_sf, w2, w2_sf, flags, base, nu):
         """Producer warp: claims the jobs, posts them to the CTA's queue and
         issues their weight stages; the next job is claimed once the current
         one's stages are issued, so CTAs that start late (on SMs DispatchSort
@@ -792,9 +792,7 @@ class TcGemm:
                 for q in cutlass.range_constexpr(FC1_STAGES):
                     self._issue(
                         s,
-                        tmap13,
-                        row0,
-                        q * (KC // 128),
+                        w13 + Int64(row0) * (HIDDEN // 2) + q * A_BYTES,
                         w13_sf + Int64(row0) * (HIDDEN // 16) + q * SFA_BYTES,
                         base,
                     )
@@ -805,7 +803,10 @@ class TcGemm:
                 for h in cutlass.range_constexpr(FP):
                     row0 = e * HIDDEN + ((g % FC2_JOBS) * FP + h) * ROWS
                     self._issue(
-                        s, tmap2, row0, 0, w2_sf + Int64(row0) * (INTER // 16), base
+                        s,
+                        w2 + Int64(row0) * (INTER // 2),
+                        w2_sf + Int64(row0) * (INTER // 16),
+                        base,
                     )
                     s += 1
             if c < total:
@@ -1254,11 +1255,3 @@ class TcGemm:
                 )
             r += 1
         cute.arch.sync_warp()
-
-
-def tensor_maps(w13, w2):
-    """TMA descriptors of a layer's w13 and w2 for `TcGemm`."""
-    return (
-        umma.sw64_tensor_map(w13, ROWS, KC // 128),
-        umma.sw64_tensor_map(w2, ROWS, INTER // 128),
-    )

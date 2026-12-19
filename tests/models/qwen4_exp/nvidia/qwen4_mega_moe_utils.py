@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
 from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.adapter import Qwen4MegaMoELayer
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import Qwen4MegaMoEExperts
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.runtime import prepare_weights_
 from vllm.utils.flashinfer import flashinfer_cute_dsl_fused_moe_nvfp4
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -197,6 +198,7 @@ def make_flashinfer_reference(layer: MoERunner):
         _gather_experts(experts.w13_weight_scale)
     )
     w2 = _gather_experts(experts.w2_weight)
+    prepare_weights_(w13, w2, inverse=True)
     w2_sf = nvfp4_swizzled_scale_to_cutedsl_mma_view(
         _gather_experts(experts.w2_weight_scale)
     )

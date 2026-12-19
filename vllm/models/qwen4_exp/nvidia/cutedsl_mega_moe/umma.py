@@ -6,13 +6,10 @@ addresses."""
 
 import functools
 
-import cuda.bindings.driver as cuda
 import cutlass.memory
 import torch
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
-
-from vllm.cute_utils import EVICT_FIRST
 
 from . import ptx
 
@@ -20,6 +17,9 @@ SW_NONE = 0
 SW_64B = 4
 # TMEM columns of an SM (sm_100, sm_103); the GEMM kernels allocate them all.
 TMEM_COLS = 512
+# rows and bytes of a `sw64_tiles_` tile
+TILE_ROWS = 128
+TILE_BYTES = TILE_ROWS * 64
 
 
 @functools.cache
@@ -57,50 +57,22 @@ def ld_acc(taddr, n: int, *, loc=None, ip=None):
     return ptx._unpack(res, n, loc, ip)
 
 
-@dsl_user_op
-def tma_3d(dst, tmap, x, y, z, mbar, evict_first: bool, *, loc=None, ip=None):
-    args = [ptx._i32(dst, loc, ip), ptx._i64(tmap, loc, ip)]
-    args += [ptx._i32(v, loc, ip) for v in (x, y, z, mbar)]
-    hint, cons = "", "r,l,r,r,r,r"
-    if evict_first:
-        args.append(ptx._i64(EVICT_FIRST, loc, ip))
-        hint, cons = ".L2::cache_hint", cons + ",l"
-    ptx._asm(
-        None,
-        args,
-        "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes"
-        f"{hint} [$0], [$1, {{$2, $3, $4}}], [$5]{', $6' if evict_first else ''};",
-        cons + ",~{memory}",
-        loc,
-        ip,
-    )
-
-
-def sw64_tensor_map(w, rows_box: int, chunks_box: int):
-    """Device copy of a 3D TMA descriptor of the K-major NVFP4 rows of `w`
-    (`[..., rows, K / 2]` bytes): boxes of `chunks_box` 64 B K chunks x
-    `rows_box` rows, stored chunk-major with the 64 B swizzle (the UMMA
-    SW64 K-major layout, 8-row atoms 512 B apart)."""
-    kb = w.shape[-1]
-    rows = w.numel() // kb
-    err, tmap = cuda.cuTensorMapEncodeTiled(
-        cuda.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_UINT8,
-        3,
-        w.data_ptr(),
-        [cuda.cuuint64_t(64), cuda.cuuint64_t(rows), cuda.cuuint64_t(kb // 64)],
-        [cuda.cuuint64_t(kb), cuda.cuuint64_t(64)],
-        [cuda.cuuint32_t(64), cuda.cuuint32_t(rows_box), cuda.cuuint32_t(chunks_box)],
-        [cuda.cuuint32_t(1)] * 3,
-        cuda.CUtensorMapInterleave.CU_TENSOR_MAP_INTERLEAVE_NONE,
-        cuda.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_64B,
-        cuda.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-        cuda.CUtensorMapFloatOOBfill.CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-    )
-    if err != cuda.CUresult.CUDA_SUCCESS:
-        raise RuntimeError(f"cuTensorMapEncodeTiled failed: {err}")
-    words = [int(x) for x in tmap.opaque]
-    return torch.tensor(
-        [x - (1 << 64) if x >= 1 << 63 else x for x in words],
-        dtype=torch.int64,
-        device=w.device,
-    )
+def sw64_tiles_(w: torch.Tensor, inverse: bool = False) -> None:
+    """Rearranges the K-major rows of `w` (`[experts, rows, K bytes]`) in
+    place into tiles of 128 rows x 64 B, each the UMMA SW64 K-major smem
+    image of its rows (row `r`'s 16 B units XOR-ed with `(r >> 1) & 3`), the
+    K tiles of a 128-row block consecutive: a bulk copy of consecutive tiles
+    lands as the UMMA reads them. Experts stay whole (EPLB moves them).
+    `inverse` restores the rows."""
+    w = w.view(torch.uint8)
+    n, kb = w.shape[1:]
+    rows = (-1, n // TILE_ROWS, TILE_ROWS, kb // 64, 4, 16)
+    tiles = (-1, n // TILE_ROWS, kb // 64, TILE_ROWS, 4, 16)
+    r = torch.arange(TILE_ROWS, device=w.device)[:, None]
+    unit = torch.arange(4, device=w.device) ^ ((r >> 1) & 3)
+    for part in w.split(32):
+        if inverse:
+            t = part.view(tiles)[:, :, :, r, unit].transpose(2, 3)
+        else:
+            t = part.view(rows).transpose(2, 3)[:, :, :, r, unit]
+        part.copy_(t.reshape(part.shape))

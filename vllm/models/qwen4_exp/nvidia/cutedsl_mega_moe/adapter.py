@@ -131,7 +131,6 @@ class Qwen4MegaMoELayer:
         self._workspace = get_workspace(
             get_ep_group().device_group, moe.max_num_tokens, weights.w13.device
         )
-        self._workspace.bind(weights)
         self._weights = weights
 
     def num_tokens_hint(self, num_tokens: int) -> int:

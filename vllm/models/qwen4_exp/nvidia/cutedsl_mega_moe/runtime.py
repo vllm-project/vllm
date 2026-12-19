@@ -42,8 +42,9 @@ from .layout import (
     SymmLayout,
 )
 from .tc_gemm import FLAG_WORDS as TC_FLAG_WORDS
-from .tc_gemm import TcGemm, job_flag_words, tensor_maps
+from .tc_gemm import TcGemm, job_flag_words
 from .tc_gemm import max_tokens as tc_limit
+from .umma import sw64_tiles_
 from .variants import TC_OWN_HINTS, Variants, default_tuning, select_variants
 
 # Streaming dispatch: DispatchSort only exchanges the routing and sends the
@@ -64,14 +65,24 @@ _FC1_PREFETCH_TILES = 1
 _FC1_GUESSED_PREFETCH_TILES = 2
 
 
+def prepare_weights_(
+    w13: torch.Tensor, w2: torch.Tensor, inverse: bool = False
+) -> None:
+    """Puts a layer's w13 and w2 in place from the FlashInfer cute_dsl layout
+    into `umma.sw64_tiles_`; `inverse` restores the FlashInfer layout."""
+    sw64_tiles_(w13, inverse)
+    sw64_tiles_(w2, inverse)
+
+
 @dataclass
 class Qwen4MegaMoEWeights:
     """One layer's local experts in kernel format.
 
     `w13`/`w13_sf` are the FlashInfer cute_dsl FC1 layout (up/gate rows
-    interleaved in groups of 64, MMA-layout block scales); `w2`/`w2_sf`
-    likewise for FC2. `fc{1,2}_alpha` are per-local-expert GEMM scales,
-    `a1_gscale` quantizes the layer input and `a2_gscale` the SwiGLU output.
+    interleaved in groups of 64, MMA-layout block scales) with the rows in
+    SW64 tiles (`prepare_weights_`); `w2`/`w2_sf` likewise for FC2.
+    `fc{1,2}_alpha` are per-local-expert GEMM scales, `a1_gscale` quantizes
+    the layer input and `a2_gscale` the SwiGLU output.
     """
 
     w13: torch.Tensor
@@ -182,7 +193,6 @@ class Qwen4MegaMoEWorkspace:
         self._dispatch_fns: dict = {}
         self._combine_fns: dict = {}
         self._tc_fns: dict = {}
-        self._tc_tmaps: dict = {}
 
     def variants(self, hint: int) -> Variants:
         """`select_variants` of the workspace's tuning, cached per hint."""
@@ -304,13 +314,6 @@ class Qwen4MegaMoEWorkspace:
             evict_first_b=evict_first,
         )
 
-    def bind(self, w: Qwen4MegaMoEWeights) -> None:
-        """Register a layer's weights before it runs: builds their TMA
-        descriptors for `TcGemm` (a host-to-device copy, which graph capture
-        does not allow)."""
-        if w.w13.data_ptr() not in self._tc_tmaps:
-            self._tc_tmaps[w.w13.data_ptr()] = tensor_maps(w.w13, w.w2)
-
     def _tc(
         self,
         w: Qwen4MegaMoEWeights,
@@ -322,17 +325,13 @@ class Qwen4MegaMoEWorkspace:
         of up to that many tokens per source; then DispatchSort launches it at
         its start and it waits for the exchange itself (`lamport`: polls the
         Lamport dispatch's landing rows)."""
-        maps = self._tc_tmaps.get(w.w13.data_ptr())
-        if maps is None:
-            raise RuntimeError("qwen4_mega_moe: bind() a layer's weights first")
-        tmap13, tmap2 = maps
         args = [
             Int64(self.buf.data_ptr()),
             Int32(self.rank),
             Int64(self.lws.data_ptr()),
-            Int64(tmap13.data_ptr()),
+            Int64(w.w13.data_ptr()),
             Int64(w.w13_sf.data_ptr()),
-            Int64(tmap2.data_ptr()),
+            Int64(w.w2.data_ptr()),
             Int64(w.w2_sf.data_ptr()),
             Int64(w.fc1_alpha.data_ptr()),
             Int64(w.fc2_alpha.data_ptr()),

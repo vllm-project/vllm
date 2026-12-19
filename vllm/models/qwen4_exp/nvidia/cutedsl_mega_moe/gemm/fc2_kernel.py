@@ -40,16 +40,17 @@
 
 A (permuted_m x K) holds the rows of each expert in 128-row tiles, B is
 (N x K x num_experts); both are K-major NVFP4 with E4M3 block scales (vector 16)
-in the MMA layout. Each valid permuted row r with e =
-permuted_idx_to_expanded_idx[r] adds bf16(alpha[expert] *
+in the MMA layout, B's rows in `umma.sw64_tiles_`. Each valid permuted row r
+with e = permuted_idx_to_expanded_idx[r] adds bf16(alpha[expert] *
 token_final_scales[e // topK, e % topK] * acc) into token row e // topK of the
 output with a bulk bf16 reduce-add.
 
 Warps: 0-3 epilogue (TMEM -> registers -> smem -> bulk reduce), 4 MMA
 (tcgen05.mma block-scaled, scale factors copied smem -> TMEM), 5 TMA loads (A
-and its scales multicast across the cluster's N CTAs), 6 tile scheduler, 7
-per-row finalize metadata loader. Tiles from num_non_exiting_tiles on are not
-scheduled and rows past a tile's mn_limit are not written.
+and its scales multicast across the cluster's N CTAs; B by bulk copies), 6
+tile scheduler, 7 per-row finalize metadata loader. Tiles from
+num_non_exiting_tiles on are not scheduled and rows past a tile's mn_limit are
+not written.
 """
 
 import cuda.bindings.driver as cuda
@@ -444,19 +445,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             self.cluster_layout_vmnk.shape,
         )
 
-        # Setup TMA load for B
-        b_op = sm100_utils.cluster_shape_to_tma_atom_B(
-            self.cluster_shape_mn, tiled_mma.thr_id
-        )
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
-        tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
-            b_op,
-            b,
-            b_smem_layout,
-            self.mma_tiler,
-            tiled_mma,
-            self.cluster_layout_vmnk.shape,
-        )
 
         # Setup TMA load for SFA
         sfa_op = sm100_utils.cluster_shape_to_tma_atom_A(
@@ -585,8 +574,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tiled_mma_sfb,
             tma_atom_a,
             tma_tensor_a,
-            tma_atom_b,
-            tma_tensor_b,
+            b,
             tma_atom_sfa,
             tma_tensor_sfa,
             tma_atom_sfb,
@@ -673,7 +661,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         tiled_mma_sfb: cute.TiledMma,
         tma_atom_a: cute.CopyAtom,
         mA_mkl: cute.Tensor,
-        tma_atom_b: cute.CopyAtom,
         mB_nkl: cute.Tensor,
         tma_atom_sfa: cute.CopyAtom,
         mSFA_mkl: cute.Tensor,
@@ -718,7 +705,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         #
         if warp_idx == self.tma_warp_id:
             cpasync.prefetch_descriptor(tma_atom_a)
-            cpasync.prefetch_descriptor(tma_atom_b)
             cpasync.prefetch_descriptor(tma_atom_sfa)
             cpasync.prefetch_descriptor(tma_atom_sfb)
 
@@ -854,15 +840,11 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # Compute multicast mask for A/B buffer full
         #
         a_full_mcast_mask = None
-        b_full_mcast_mask = None
         sfa_full_mcast_mask = None
         sfb_full_mcast_mask = None
         if cutlass.const_expr(self.is_a_mcast or self.is_b_mcast):
             a_full_mcast_mask = cpasync.create_tma_multicast_mask(
                 cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2
-            )
-            b_full_mcast_mask = cpasync.create_tma_multicast_mask(
-                cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=1
             )
             sfa_full_mcast_mask = cpasync.create_tma_multicast_mask(
                 cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2
@@ -877,10 +859,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # (bM, bK, loopM, loopK, loopL)
         gA_mkl = cute.local_tile(
             mA_mkl, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None)
-        )
-        # (bN, bK, loopN, loopK, loopL)
-        gB_nkl = cute.local_tile(
-            mB_nkl, cute.slice_(self.mma_tiler, (0, None, None)), (None, None, None)
         )
 
         # (bM, bK, RestM, RestK, RestL)
@@ -904,8 +882,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         thr_mma_sfb = tiled_mma_sfb.get_slice(mma_tile_coord_v)
         # (MMA, MMA_M, MMA_K, loopM, loopK, loopL)
         tCgA = thr_mma.partition_A(gA_mkl)
-        # (MMA, MMA_N, MMA_K, loopN, loopK, loopL)
-        tCgB = thr_mma.partition_B(gB_nkl)
         # (MMA, MMA_M, MMA_K, RestM, RestK, RestL)
         tCgSFA = thr_mma.partition_A(gSFA_mkl)
         # (MMA, MMA_N, MMA_K, RestN, RestK, RestL)
@@ -926,19 +902,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             a_cta_layout,
             cute.group_modes(sA, 0, 3),
             cute.group_modes(tCgA, 0, 3),
-        )
-        # TMA load B partition_S/D
-        b_cta_layout = cute.make_layout(
-            cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape
-        )
-        # ((atom_v, rest_v), STAGE)
-        # ((atom_v, rest_v), loopM, loopK, loopL)
-        tBsB, tBgB = cpasync.tma_partition(
-            tma_atom_b,
-            block_in_cluster_coord_vmnk[1],
-            b_cta_layout,
-            cute.group_modes(sB, 0, 3),
-            cute.group_modes(tCgB, 0, 3),
         )
 
         #  TMA load SFA partition_S/D
@@ -1155,6 +1118,12 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             ab_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage
             )
+            # B: bytes per row, per 128-row block and per smem stage
+            b_row = cute.size(mB_nkl, mode=[1]) // 2
+            b_block = cutlass.Int64(b_row) * umma.TILE_ROWS
+            b_stage = cute.size_in_bytes(
+                self.b_dtype, cute.slice_(b_smem_layout_staged, (None, None, None, 0))
+            )
 
             tile_info_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.num_tile_stage
@@ -1187,10 +1156,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 #
                 # ((atom_v, rest_v), loopK)
                 tAgA_slice = tAgA[(None, mma_tile_coord_mnl[0], None, 0)]
-                # ((atom_v, rest_v), loopK)
-                tBgB_slice = tBgB[
-                    (None, mma_tile_coord_mnl[1], None, mma_tile_coord_mnl[2])
-                ]
 
                 # ((atom_v, rest_v), RestK)
                 tAgSFA_slice = tAgSFA[(None, mma_tile_coord_mnl[0], None, 0)]
@@ -1198,6 +1163,10 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 slice_n = mma_tile_coord_mnl[1]
                 # ((atom_v, rest_v), RestK)
                 tBgSFB_slice = tBgSFB[(None, slice_n, None, mma_tile_coord_mnl[2])]
+                b_tile = pf_b + b_row * cutlass.Int64(
+                    mma_tile_coord_mnl[2] * cute.size(mB_nkl, mode=[0])
+                    + slice_n * self.mma_tiler[1]
+                )
 
                 # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt
                 ab_producer_state.reset_count()
@@ -1211,11 +1180,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 #
                 for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):  # noqa: B007
                     tAgA_k = tAgA_slice[(None, ab_producer_state.count)]
-                    tBgB_k = tBgB_slice[(None, ab_producer_state.count)]
                     tAgSFA_k = tAgSFA_slice[(None, ab_producer_state.count)]
                     tBgSFB_k = tBgSFB_slice[(None, ab_producer_state.count)]
                     tAsA_pipe = tAsA[(None, ab_producer_state.index)]
-                    tBsB_pipe = tBsB[(None, ab_producer_state.index)]
                     tAsSFA_pipe = tAsSFA[(None, ab_producer_state.index)]
                     tBsSFB_pipe = tBsSFB[(None, ab_producer_state.index)]
 
@@ -1237,14 +1204,19 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     b_policy = (
                         EVICT_FIRST if cutlass.const_expr(self.evict_first_b) else None
                     )
-                    cute.copy(
-                        tma_atom_b,
-                        tBgB_k,
-                        tBsB_pipe,
-                        tma_bar_ptr=tma_bar,
-                        mcast_mask=b_full_mcast_mask,
-                        cache_policy=b_policy,
-                    )
+                    src = b_tile + ab_producer_state.count * umma.TILE_BYTES
+                    dst = sB.iterator.toint() + ab_producer_state.index * b_stage
+                    with cute.arch.elect_one():
+                        for i in cutlass.range_constexpr(
+                            self.mma_tiler[1] // umma.TILE_ROWS
+                        ):
+                            ptx.bulk_g2s(
+                                dst + i * umma.TILE_BYTES,
+                                src + i * b_block,
+                                umma.TILE_BYTES,
+                                tma_bar.toint(),
+                                self.evict_first_b,
+                            )
 
                     cute.copy(
                         tma_atom_sfa,

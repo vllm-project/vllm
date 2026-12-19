@@ -427,20 +427,34 @@ def bulk_s2g(dst, src_smem, nbytes, *, loc=None, ip=None):
 
 @dsl_user_op
 def bulk_g2s(
-    dst_smem, src, nbytes, mbar, evict_first: bool = False, *, loc=None, ip=None
+    dst_smem,
+    src,
+    nbytes,
+    mbar,
+    evict_first: bool = False,
+    mask=None,
+    *,
+    loc=None,
+    ip=None,
 ):
-    """Bulk copy global -> own smem, completing `nbytes` tx on `mbar`."""
+    """Bulk copy global -> own smem, completing `nbytes` tx on `mbar`; with
+    `mask`: into the same smem offset of each CTA of the cluster in the mask,
+    completing on each one's `mbar`."""
     args = [_i32(dst_smem, loc, ip), _i64(src, loc, ip), _i32(nbytes, loc, ip)]
     args.append(_i32(mbar, loc, ip))
-    hint, cons = "", "r,l,r,r"
+    pre, ops, mcast, hint, cons = "", "", "", "", "r,l,r,r"
+    if mask is not None:
+        args.append(_i32(mask, loc, ip))
+        pre, ops = "{ .reg .b16 m; cvt.u16.u32 m, $4; ", ", m"
+        mcast, cons = ".multicast::cluster", cons + ",r"
     if evict_first:
         args.append(_i64(EVICT_FIRST, loc, ip))
-        hint, cons = ".L2::cache_hint", cons + ",l"
+        ops, hint, cons = ops + f", ${len(args) - 1}", ".L2::cache_hint", cons + ",l"
     _asm(
         None,
         args,
-        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes"
-        f"{hint} [$0], [$1], $2, [$3]{', $4' if evict_first else ''};",
+        f"{pre}cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes"
+        f"{mcast}{hint} [$0], [$1], $2, [$3]{ops};{' }' if pre else ''}",
         cons + ",~{memory}",
         loc,
         ip,
