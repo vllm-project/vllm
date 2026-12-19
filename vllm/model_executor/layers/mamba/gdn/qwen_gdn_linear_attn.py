@@ -280,6 +280,9 @@ _BA_PROJ_OVERLAP_MAX_TOKENS = 256
 # the regular route wins on short prefills. CP is no slower from ~4.4-6.0k
 # tokens at 4-32 value heads per TP rank (GB200, FlashInfer 0.7.6).
 _FI_GDN_PREFILL_CP_MIN_TOKENS = 4096
+# With several prefills in a step the regular route's time follows the longest
+# one, so CP needs a larger step total to pay off.
+_FI_GDN_PREFILL_CP_MIN_TOKENS_MULTI = 8192
 FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # AITER's fused_gdn_decode_qkvz rejects FP16 state.
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
@@ -3011,7 +3014,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # it runs depends on what shares the step, so batch invariance skips it.
         use_cp = (
             not envs.VLLM_BATCH_INVARIANT
-            and attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
+            and attn_metadata.num_prefill_tokens
+            >= (
+                _FI_GDN_PREFILL_CP_MIN_TOKENS
+                if attn_metadata.num_prefills == 1
+                else _FI_GDN_PREFILL_CP_MIN_TOKENS_MULTI
+            )
             and attn_metadata.num_prefills * v.shape[-2]
             < current_platform.num_compute_units(v.device.index)
             and (plan is None or plan.slots is None)
