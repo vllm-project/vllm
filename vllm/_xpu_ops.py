@@ -941,7 +941,7 @@ class xpu_ops:
         return _mhc_pre(*args)
 
     @staticmethod
-    def mhc_pre_delayed(  # unref: ignore[unused-method]
+    def mhc_pre_delayed(
         residual: torch.Tensor,
         fn: torch.Tensor,
         hc_scale: torch.Tensor,
@@ -972,7 +972,7 @@ class xpu_ops:
         )
 
     @staticmethod
-    def mhc_fused_post_pre_delayed(  # unref: ignore[unused-method]
+    def mhc_fused_post_pre_delayed(
         x: torch.Tensor,
         residual: torch.Tensor,
         post_layer_mix: torch.Tensor,
@@ -1209,7 +1209,7 @@ class xpu_ops:
         )
 
     @staticmethod
-    def sparse_mla_decode(  # unref: ignore[unused-method]
+    def sparse_mla_decode(
         q: torch.Tensor,
         kv_cache: torch.Tensor,
         extra_kv_cache: torch.Tensor | None,
@@ -1275,7 +1275,7 @@ class xpu_ops:
             )
 
     @staticmethod
-    def sparse_mla_prefill(  # unref: ignore[unused-method]
+    def sparse_mla_prefill(
         q: torch.Tensor,
         kv: torch.Tensor,
         indices: torch.Tensor,
@@ -1319,7 +1319,7 @@ class xpu_ops:
         return out
 
     @staticmethod
-    def deepseek_qnorm_rope_kv_insert(  # unref: ignore[unused-method]
+    def deepseek_qnorm_rope_kv_insert(
         q: torch.Tensor,
         kv: torch.Tensor,
         kv_cache: torch.Tensor,
@@ -1343,11 +1343,11 @@ class xpu_ops:
         )
 
     @staticmethod
-    def has_qnorm_rope_kv_quant_insert() -> bool:  # unref: ignore[unused-method]
+    def has_qnorm_rope_kv_quant_insert() -> bool:
         return _DEEPKLOX_AVAILABLE
 
     @staticmethod
-    def qnorm_rope_kv_quant_insert(  # unref: ignore[unused-method]
+    def qnorm_rope_kv_quant_insert(
         q: torch.Tensor,
         kv: torch.Tensor,
         kv_cache: torch.Tensor,
@@ -1380,7 +1380,7 @@ class xpu_ops:
         )
 
     @staticmethod
-    def deepseek_inv_rope_fp8_quant(  # unref: ignore[unused-method]
+    def deepseek_inv_rope_fp8_quant(
         attn_output: torch.Tensor,
         positions: torch.Tensor,
         cos_sin_cache: torch.Tensor,
