@@ -22,7 +22,6 @@ vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.pa_fwd_asm
 vllm/_cpu_ops.py:unused-attribute:CPUQuantMethod.UNQUANT
 vllm/_cpu_ops.py:unused-function:is_onednn_acl_supported
 vllm/_custom_ops.py:unused-function:get_device_attribute
-vllm/_custom_ops.py:unused-function:mxfp4_w4a8_gemv_rdna3
 vllm/benchmarks/lib/endpoint_request_func.py:unused-variable:AIOHTTP_TIMEOUT
 vllm/compilation/backends.py:unused-attribute:PiecewiseCompileInterpreter.extra_traceback
 vllm/compilation/caching.py:unused-attribute:VllmSerializableFunction.consts
@@ -336,8 +335,6 @@ vllm/utils/mem_constants.py:unused-variable:MB_bytes
 vllm/utils/mem_utils.py:unused-function:format_kib
 vllm/utils/multi_stream_utils.py:unused-class:EventType
 vllm/utils/tensor_schema.py:unused-method:TensorSchema.print_shapes
-vllm/v1/attention/backends/rocm_rdna_attn.py:unused-attribute:RocmRdnaAttentionImpl.fallback_calls
-vllm/v1/attention/backends/rocm_rdna_attn.py:unused-attribute:RocmRdnaAttentionImpl.kernel_calls
 vllm/v1/attention/ops/flashmla.py:unused-variable:flash_attn_varlen_func
 vllm/v1/attention/ops/flashmla.py:unused-variable:flash_attn_varlen_kvpacked_func
 vllm/v1/attention/ops/flashmla.py:unused-variable:flash_attn_varlen_qkvpacked_func
