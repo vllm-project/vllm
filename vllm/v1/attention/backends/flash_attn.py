@@ -47,6 +47,9 @@ from vllm.v1.attention.ops.dcp import (
     dcp_a2a_lse_reduce,
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+from vllm.v1.attention.ops.sm120_swa_splitkv import (
+    sm120_swa_gqa_splitkv_attention,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if is_flash_attn_varlen_func_available():
@@ -1359,6 +1362,21 @@ class FlashAttentionImpl(AttentionImpl):
                 vllm_config.scheduler_config.max_num_batched_tokens
             )
 
+        self._can_use_sm120_swa_splitkv = (
+            self.vllm_flash_attn_version == 2
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and self.dcp_world_size == 1
+            and self.attn_type == AttentionType.DECODER
+            and self.head_size == 128
+            and self.alibi_slopes is None
+            and not self.logits_soft_cap
+            and self.sinks is None
+            and not is_quantized_kv_cache(self.kv_cache_dtype)
+            and self.num_heads % self.num_kv_heads == 0
+            and self.num_queries_per_kv in (4, 8, 16, 32)
+        )
+
     def _descale(
         self, scale: torch.Tensor, scale_float: float, shape: tuple[int, int]
     ) -> torch.Tensor | None:
@@ -1595,6 +1613,60 @@ class FlashAttentionImpl(AttentionImpl):
                     sliding_window_size is not None and sliding_window_size[1] >= 0
                 )
                 causal = not has_window
+
+            if (
+                self._can_use_sm120_swa_splitkv
+                and 1 <= max_seqlen_q <= 16
+                and mm_mask_mod is None
+                and rswa_mask_mod_fn is None
+                and dynamic_causal is None
+                and isinstance(causal, bool)
+            ):
+                sw = self.sliding_window
+                if causal:
+                    is_swa = sw is not None and sw[0] >= 0 and sw[1] <= 0
+                    is_global_verify = max_seqlen_q >= 2 and (
+                        sw is None or (sw[0] < 0 and sw[1] <= 0)
+                    )
+                else:
+                    is_swa = (
+                        sw is not None
+                        and sw[0] >= 0
+                        and (sw[1] == 0 or sw[1] == sw[0])
+                    )
+                    is_global_verify = False
+
+                if is_swa or is_global_verify:
+                    page_sz = key_cache.shape[1]
+                    if (
+                        query.dtype in (torch.bfloat16, torch.float16)
+                        and key_cache.dtype == query.dtype
+                        and value_cache.dtype == query.dtype
+                        and query.stride(-1) == 1
+                        and output.stride(-1) == 1
+                        and key_cache.stride(-1) == 1
+                        and key_cache.stride() == value_cache.stride()
+                        and page_sz >= 16
+                        and (page_sz & (page_sz - 1)) == 0
+                    ):
+                        sm120_swa_gqa_splitkv_attention(
+                            q=query[:num_actual_tokens],
+                            k_cache=key_cache,
+                            v_cache=value_cache,
+                            out=output[:num_actual_tokens],
+                            cu_seqlens_q=cu_seqlens_q,
+                            seqused_k=seqused_k,
+                            block_table=block_table,
+                            max_seqlen_q=max_seqlen_q,
+                            softmax_scale=self.scale,
+                            window_left=sw[0] if is_swa else -1,
+                            causal=causal,
+                            batch_invariant=bool(
+                                self.batch_invariant_enabled
+                                or envs.VLLM_BATCH_INVARIANT
+                            ),
+                        )
+                        return output
 
             _FA4_DENSE_ATTENTION_KERNEL(
                 q=query[:num_actual_tokens],
