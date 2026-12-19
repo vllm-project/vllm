@@ -613,6 +613,8 @@ class SnapshotCache:
         self.hybrid = layout.hybrid
         self.alignment = layout.alignment
         self.nodes: dict[BlockHash, Snapshot] = {}
+        # Eviction can leave this upper bound loose, never too small.
+        self._max_position = 0
         self.eviction = eviction if eviction is not None else SnapshotLRU()
         self.reqs: dict[str, _ReqState] = {}
         # A partial prefix published this step is not ready for copy-on-write.
@@ -667,7 +669,7 @@ class SnapshotCache:
         while True:
             node = None
             for _, candidate in layout.lookup.candidates(
-                block_hashes, limit, self.nodes
+                block_hashes, min(limit, self._max_position), self.nodes
             ):
                 if self.hybrid and candidate.state is None:
                     continue
@@ -882,6 +884,8 @@ class SnapshotCache:
     def _insert_snapshot(self, node: Snapshot) -> None:
         node.retain(self.layout)
         self.nodes[node.key] = node
+        if node.position > self._max_position:
+            self._max_position = node.position
         if node.parent is not None:
             node.parent.children.append(node.key)
 
@@ -1089,6 +1093,7 @@ class SnapshotCache:
         for node in self.nodes.values():
             node.alive = False
         self.nodes.clear()
+        self._max_position = 0
         self.eviction.clear()
         self.reqs.clear()
         self._covered.clear()

@@ -955,6 +955,26 @@ def test_match_equals_block_mode_finder(
             assert (hit, junction) == (expected, expected_junction)
 
 
+def test_long_request_skips_positions_beyond_the_index():
+    """Capping snapshot search must still allow a longer request to reuse the tip."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=128)
+    tokens = list(range(4097))
+    _run(scheduler, _request(tokens[:65]))
+    probes = []
+
+    class Hashes(list):
+        def __getitem__(self, index):
+            probes.append(index)
+            return super().__getitem__(index)
+
+    request = _request(tokens)
+    coordinator = scheduler.kv_cache_manager.coordinator
+    _, hit, _ = coordinator.find_longest_cache_hit(Hashes(request.block_hashes), 4096)
+    assert hit == 64
+    # At most one extra full block is needed to discover a possible fork.
+    assert max(probes) <= hit // BS
+
+
 @pytest.mark.parametrize("unit", [8, 16])
 def test_snapshot_hit_skips_earlier_hashes(unit: int):
     """An exact hit needs only the last hash, even inside an attention block."""
