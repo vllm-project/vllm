@@ -1068,9 +1068,7 @@ class Platform:
             # TurboQuant and UltraQuant have packed K|V layouts; the standard
             # AttentionSpec formula over-sizes them and trips
             # unify_kv_cache_spec_page_size when all attention layers are
-            # packed. With mixed skip+packed the skip layers still use the
-            # standard layout — take max so mamba padding covers the largest
-            # actual page. Each dtype packs via its own backend.
+            # packed. Each dtype packs via its own backend.
             _pack_backend: type[AttentionBackend]
             if cache_config.cache_dtype == "ultraquant_4bit":
                 from vllm.v1.attention.backends.ultraquant_attn import (
@@ -1092,20 +1090,13 @@ class Platform:
                 dtype=kv_cache_dtype,
                 kv_quant_mode=kv_quant_mode,
             )
-            tq_page = _pack_backend.customize_spec(tq_spec).page_size_bytes
-            if cache_config.kv_cache_dtype_skip_layers:
-                skip_page = AttentionSpec(
-                    block_size=1,
-                    num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-                    head_size=model_config.get_head_size(),
-                    dtype=model_config.dtype,
-                ).page_size_bytes
-                # lcm, not max: skip_page is often not a multiple of
-                # tq_page, so max would leave per-layer page sizes
-                # un-unifiable downstream.
-                attn_page_size_1_token = lcm(tq_page, skip_page)
-            else:
-                attn_page_size_1_token = tq_page
+            # Full-precision skip layers are reconciled later: a sliding-window
+            # one by _align_heterogeneous_kv_block_size, a full-attention one
+            # by unify_kv_cache_spec_page_size, which pads the other pages to
+            # its page.
+            attn_page_size_1_token = _pack_backend.customize_spec(
+                tq_spec
+            ).page_size_bytes
         else:
             attn_spec = AttentionSpec(
                 block_size=1,
@@ -1121,8 +1112,8 @@ class Platform:
                 ).page_size_bytes
                 # A drafter whose attention layers hold more KV per token than the
                 # target's (e.g. an EAGLE head with more KV heads) sets the common
-                # page; size the block for it too (lcm, as for the skip layers
-                # above), or every Mamba page is later padded up to the drafter's.
+                # page; size the block for it too (lcm), or every Mamba page is
+                # later padded up to the drafter's.
                 spec_config = vllm_config.speculative_config
                 if (
                     spec_config is not None
