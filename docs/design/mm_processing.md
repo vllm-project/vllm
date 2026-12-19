@@ -101,9 +101,11 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `granite4-vision`          | `Granite4VisionForConditionalGeneration`      | `ibm-granite/granite-vision-4.1-4b`, etc.             |
 | `h2ovl`                    | `H2OVLChatModel`                              | `h2oai/h2ovl-mississippi-800m`, etc.                  |
 | `idefics3`                 | `Idefics3ForConditionalGeneration`            | `HuggingFaceM4/Idefics3-8B-Llama3`, etc.              |
+| `intern-s1`                | `InternS1ForConditionalGeneration`            | `internlm/Intern-S1-mini`, etc.                       |
 | `intern-s1-pro`            | `InternS1ProForConditionalGeneration`         | `internlm/Intern-S1-Pro`                              |
 | `intern-s2-mobius`         | `InternS2MobiusForConditionalGeneration`      | `internlm/Intern-S2-Mobius`                           |
 | `internvl`                 | `InternVLChatModel`                           | `OpenGVLab/InternVL3-1B`, etc.                        |
+| `internvl-hf`              | `InternVLForConditionalGeneration`            | `OpenGVLab/InternVL3-1B-hf`, etc.                     |
 | `kimi-k2.5`                | `KimiK25ForConditionalGeneration`             | `moonshotai/Kimi-K2.5`, etc.                          |
 | `kimi-k3`                  | `KimiK3ForConditionalGeneration`              | `moonshotai/Kimi-K3`                                  |
 | `lfm2-vl`                  | `Lfm2VlForConditionalGeneration`              | `LiquidAI/LFM2-VL-450M`, etc.                         |
