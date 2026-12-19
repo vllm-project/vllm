@@ -3625,6 +3625,33 @@ def qr_max_size() -> int:
     return torch.ops._C_custom_ar.qr_max_size()
 
 
+# ROCm host-mapped shared-memory all-reduce fallback
+def host_shm_ar_init(
+    shm_name: str, rank: int, world_size: int, create: bool
+) -> int:
+    return torch.ops._C_custom_ar.host_shm_ar_init(
+        shm_name, rank, world_size, create
+    )
+
+
+def host_shm_ar_unlink(shm_name: str) -> None:
+    torch.ops._C_custom_ar.host_shm_ar_unlink(shm_name)
+
+
+def host_shm_ar_destroy(handle: int) -> None:
+    torch.ops._C_custom_ar.host_shm_ar_destroy(handle)
+
+
+def host_shm_ar_all_reduce(
+    handle: int, inp: torch.Tensor, out: torch.Tensor
+) -> None:
+    torch.ops._C_custom_ar.host_shm_ar_all_reduce(handle, inp, out)
+
+
+def host_shm_ar_max_size() -> int:
+    return torch.ops._C_custom_ar.host_shm_ar_max_size()
+
+
 def sm100_cutlass_mla_decode(
     out: torch.Tensor,
     lse: torch.Tensor,
