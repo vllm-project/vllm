@@ -2570,7 +2570,10 @@ class VllmConfig:
             self.instance_id = random_uuid()[:5]
 
         if self.reasoning_config is not None and self.model_config is not None:
-            self.reasoning_config.initialize_token_ids(self.model_config)
+            self.reasoning_config.initialize_token_ids(
+                self.model_config,
+                plugin_path=self.structured_outputs_config.reasoning_parser_plugin,
+            )
             if not self.reasoning_config.enabled:
                 logger.warning_once(
                     "Auto-initialization of reasoning token IDs failed. "

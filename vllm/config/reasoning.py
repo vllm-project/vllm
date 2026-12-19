@@ -66,7 +66,9 @@ class ReasoningConfig:
         """Token IDs that indicate the model naturally ended reasoning."""
         return self._natural_reasoning_end_token_ids
 
-    def initialize_token_ids(self, model_config: ModelConfig) -> None:
+    def initialize_token_ids(
+        self, model_config: ModelConfig, *, plugin_path: str = ""
+    ) -> None:
         """Initialize reasoning token IDs from strings using the tokenizer."""
         if (
             self._reasoning_start_token_ids is not None
@@ -80,10 +82,15 @@ class ReasoningConfig:
         reasoning_start_str = self.reasoning_start_str
         reasoning_end_str = self.reasoning_end_str
         natural_reasoning_end_str = ""
-        if self.reasoning_parser:
-            parser_cls = ReasoningParserManager.get_reasoning_parser(
-                self.reasoning_parser
-            )
+        parser_name = self.reasoning_parser
+        if parser_name:
+            # Workers can rebuild the config without running the CLI plugin imports.
+            if (
+                plugin_path
+                and parser_name not in ReasoningParserManager.list_registered()
+            ):
+                ReasoningParserManager.import_reasoning_parser(plugin_path)
+            parser_cls = ReasoningParserManager.get_reasoning_parser(parser_name)
             reasoning_parser = parser_cls(tokenizer)
             start_token = reasoning_parser.reasoning_start_str
             if start_token and not reasoning_start_str:

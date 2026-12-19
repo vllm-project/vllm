@@ -4100,6 +4100,42 @@ def test_dspark_compile_factors_hash_graph_settings_once():
     assert "dspark" not in factors
 
 
+def test_reasoning_plugin_without_prior_registration(tmp_path: Path):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import LlamaConfig, TokenizersBackend
+
+    from vllm.config import ReasoningConfig, StructuredOutputsConfig
+    from vllm.reasoning import ReasoningParserManager
+
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel({"start": 0, "end": 1}))
+    ).save_pretrained(tmp_path)
+    plugin = tmp_path / "worker_reasoning_plugin.py"
+    plugin.write_text(
+        "from vllm.reasoning import ReasoningParser, ReasoningParserManager\n"
+        "@ReasoningParserManager.register_module('worker_test')\n"
+        "class WorkerParser(ReasoningParser):\n"
+        "    reasoning_start_str = 'start'\n"
+        "    reasoning_end_str = 'end'\n"
+    )
+    try:
+        config = VllmConfig(
+            model_config=ModelConfig(model=str(tmp_path)),
+            structured_outputs_config=StructuredOutputsConfig(
+                reasoning_parser_plugin=str(plugin)
+            ),
+            reasoning_config=ReasoningConfig(reasoning_parser="worker_test"),
+        )
+        assert config.reasoning_config.reasoning_start_token_ids == [0]
+        assert config.reasoning_config.reasoning_end_token_ids == [1]
+    finally:
+        ReasoningParserManager.reasoning_parsers.pop("worker_test", None)
+        ReasoningParserManager.lazy_parsers.pop("worker_test", None)
+        sys.modules.pop(plugin.stem, None)
+
+
 @dataclass(slots=True)
 class _TestConfigFields:
     a: int
