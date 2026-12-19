@@ -4,6 +4,7 @@
 
 import contextlib
 import itertools
+import os
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -446,6 +447,13 @@ class NixlEplbCommunicator(EplbCommunicator):
                 capture_telemetry=False,
                 sync_mode=sync_mode.NIXL_THREAD_SYNC_STRICT,
             )
+            if current_platform.is_xpu():
+                # UCX ze_ipc runs every copy on the device named by
+                # UCX_ZE_IPC_DEVICE_ORDINAL (default 0), so without this all
+                # ranks' EPLB reads would load device 0.
+                os.environ.setdefault(
+                    "UCX_ZE_IPC_DEVICE_ORDINAL", str(self._cuda_device_id)
+                )
             self._nixl_wrapper = nixl_wrapper_cls(self._make_agent_name(), config)
             self._init_step("buffers", self._init_registered_buffers)
         else:
@@ -1023,10 +1031,13 @@ def create_eplb_communicator(
             raise RuntimeError(
                 "EPLB communicator 'nixl' requested but NIXL is unavailable."
             )
-        if not (current_platform.is_cuda_alike() and tensor_device_type != "cpu"):
+        if not (
+            (current_platform.is_cuda_alike() or current_platform.is_xpu())
+            and tensor_device_type != "cpu"
+        ):
             raise RuntimeError(
-                "EPLB communicator 'nixl' supports only cuda-like devices "
-                f"(got {tensor_device_type})."
+                "EPLB communicator 'nixl' supports only cuda-like or XPU "
+                f"devices (got {tensor_device_type})."
             )
         assert expert_buffer is not None
         try:
