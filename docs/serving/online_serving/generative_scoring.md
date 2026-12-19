@@ -4,6 +4,10 @@ The `/generative_scoring` endpoint uses a CausalLM model (e.g., Llama, Qwen, Mis
 
 This endpoint is automatically available when the server is started with a generative model (task `"generate"`). It is separate from the pooling-based [Score API](../../models/pooling_models/scoring.md#score-api), which uses cross-encoder, bi-encoder, or late-interaction models.
 
+With `--skip-tokenizer-init`, pass `query` as a list of token IDs and `items` as
+a list of token ID lists. For example, use `"query": [100, 101]` and
+`"items": [[200], [300, 301]]`. Text in either field requires a tokenizer.
+
 **Requirements:**
 
 - The `label_token_ids` parameter is **required** and must contain **at least 1 token ID**.
