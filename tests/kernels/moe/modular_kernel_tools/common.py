@@ -52,6 +52,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
     kMxfp4Dynamic,
     kMxfp4Static,
+    kMxfp8Dynamic,
 )
 from vllm.utils.import_utils import (
     has_aiter,
@@ -275,9 +276,17 @@ class Config:
 
     def mxfp4_quant_key_pair(self) -> tuple[QuantKey, QuantKey | None]:
         """Derive the (weight_quant_key, activation_quant_key) pair an mxfp4
-        quant config of this shape corresponds to (W4A16 when activations
-        are unquantized, W4A4 when they are also mxfp4)."""
-        return kMxfp4Static, (kMxfp4Dynamic if self.quant_dtype == "mxfp4" else None)
+        quant config of this shape corresponds to."""
+        activation_keys = {"mxfp4": kMxfp4Dynamic, "mxfp8": kMxfp8Dynamic}
+        return kMxfp4Static, activation_keys.get(self.quant_dtype)
+
+    @property
+    def is_mxfp4_mxfp8(self) -> bool:
+        return self.weight_dtype == "mxfp4" and self.quant_dtype == "mxfp8"
+
+    @property
+    def activation_clamped_relu2_limit(self) -> float | None:
+        return 16.0 if self.activation == MoEActivation.CLAMPED_RELU2_NO_MUL else None
 
     @property
     def is_w4a16_mxfp4(self) -> bool:
@@ -287,11 +296,12 @@ class Config:
 
     @property
     def mxfp4_backend(self) -> "Mxfp4MoeBackend":
-        """The AITER mxfp4 kernel backend this config's (weight, activation)
-        dtype pair maps to."""
+        """The MXFP4 backend this config's (weight, activation) dtype pair maps to."""
         from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 
         assert self.weight_dtype == "mxfp4"
+        if self.is_mxfp4_mxfp8:
+            return Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8
         return (
             Mxfp4MoeBackend.AITER
             if self.is_w4a16_mxfp4
@@ -341,6 +351,8 @@ class Config:
         return info.blocked_quantization_support
 
     def supports_apply_weight_on_input(self):
+        if self.is_mxfp4_mxfp8:
+            return False
         info = prepare_finalize_info(self.prepare_finalize_type)
         return info.supports_apply_weight_on_input
 
@@ -376,6 +388,14 @@ class Config:
         return info.backend
 
     def is_valid(self) -> tuple[bool, str | None]:
+        if self.is_mxfp4_mxfp8 and (
+            self.world_size != 1
+            or self.dtype != torch.bfloat16
+            or self.K % 32
+            or self.N % 32
+        ):
+            return False, "Packed MXFP4/MXFP8 requires single-GPU BF16 and MX blocks."
+
         # Check prepare-finalize and fused-experts compatibility
         if not self.fused_experts_format().is_superset(self.prepare_finalize_format()):
             return (
@@ -545,6 +565,24 @@ class WeightTensors:
 
     @staticmethod
     def make(config: Config) -> "WeightTensors":
+        if config.is_mxfp4_mxfp8:
+            # Generate packed checkpoint rows directly; this kernel does not
+            # require triton_kernels or AITER to encode or shuffle the weights.
+            device = torch.device("cuda")
+
+            def packed_pair(n, k):
+                w = torch.randint(
+                    256, (config.E, n, k // 2), dtype=torch.uint8, device=device
+                )
+                scale = torch.randint(
+                    119, 124, (config.E, n, k // 32), dtype=torch.uint8, device=device
+                )
+                return w, scale
+
+            w1, w1_scale = packed_pair(config.N, config.K)
+            w2, w2_scale = packed_pair(config.K, config.N)
+            return WeightTensors(w1, w2, w1_scale, w2_scale)
+
         (_, w1, w1_scale, w1_gs), (_, w2, w2_scale, w2_gs) = make_test_weights(
             e=config.E,
             n=config.N,
@@ -587,7 +625,7 @@ class RankTensors:
         device = torch.accelerator.current_device_index()
         a = torch.randn((m, k), device=device, dtype=dtype) / 15.0
 
-        if config.quant_dtype is None:
+        if config.quant_dtype is None or config.is_mxfp4_mxfp8:
             return a, None
 
         if config.quant_dtype == "mxfp4":
@@ -659,9 +697,52 @@ class RankTensors:
         )
 
 
+def reference_mxfp4_mxfp8_moe(
+    a: torch.Tensor,
+    weights: WeightTensors,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    limit: float,
+) -> torch.Tensor:
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        dequantize_mxfp4_e8m0,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        dequant_mxfp8_to_bf16,
+        mxfp8_e4m3_quantize,
+    )
+
+    assert weights.w1_scale is not None and weights.w2_scale is not None
+
+    def qdq(a):
+        return dequant_mxfp8_to_bf16(*mxfp8_e4m3_quantize(a.contiguous())).float()
+
+    ids = topk_ids.clamp_min(0).long()
+    w1 = dequantize_mxfp4_e8m0(weights.w1, weights.w1_scale, a.dtype).float()
+    w2 = dequantize_mxfp4_e8m0(weights.w2, weights.w2_scale, a.dtype).float()
+    gate = torch.einsum("mh,mkih->mki", qdq(a), w1[ids]).to(a.dtype)
+    # Keep an explicit FP32 reference for the BF16 activation square.
+    clamped = (limit * torch.tanh(gate.float() / limit)).to(a.dtype)
+    act = clamped.float().relu().square().to(a.dtype)
+    act = qdq(act.flatten(0, 1)).reshape_as(act)
+    output = torch.einsum("mki,mkhi->mkh", act, w2[ids])
+    weighted = output * topk_weights[..., None]
+    return weighted.masked_fill(topk_ids[..., None] < 0, 0).sum(1).to(a.dtype)
+
+
 def reference_moe_impl(
     config: Config, weights: WeightTensors, rank_tensors: RankTensors
 ) -> torch.Tensor:
+    if config.is_mxfp4_mxfp8:
+        assert (limit := config.activation_clamped_relu2_limit) is not None
+        return reference_mxfp4_mxfp8_moe(
+            rank_tensors.hidden_states,
+            weights,
+            rank_tensors.topk_ids,
+            rank_tensors.topk_weights,
+            limit,
+        )
+
     reference_activation = config.activation
     if config.quant_dtype == "nvfp4":
         quant_blocksize = 16
@@ -850,6 +931,14 @@ def make_modular_kernel(
     quant_config: FusedMoEQuantConfig,
 ) -> mk.FusedMoEKernel:
     moe = make_moe_config(config, vllm_config)
+    if config.is_mxfp4_mxfp8:
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            make_mxfp4_moe_kernel,
+        )
+
+        return make_mxfp4_moe_kernel(
+            quant_config, moe, config.fused_experts_type, config.mxfp4_backend
+        )
     prepare_finalize = maybe_make_prepare_finalize(
         moe=moe,
         quant_config=quant_config,
@@ -1011,20 +1100,11 @@ def _maybe_convert_weights_for_experts(
     )
 
 
-def run_modular_kernel(
-    pgi: ProcessGroupInfo,
-    vllm_config: VllmConfig,
+def make_quant_config(
     config: Config,
-    weights: WeightTensors,
+    rank_weights: WeightTensors,
     rank_tensors: RankTensors,
-) -> torch.Tensor:
-    assert isinstance(config.Ms, int)
-    assert isinstance(config.topks, int)
-
-    # weights for rank
-    rank_weights = weights.slice_weights(pgi.rank, config.num_local_experts)
-    rank_weights = _maybe_convert_weights_for_experts(config, vllm_config, rank_weights)
-
+) -> FusedMoEQuantConfig:
     if config.quant_dtype == "nvfp4":
         gscale = _make_gscale(config.num_local_experts)
     else:
@@ -1058,6 +1138,23 @@ def run_modular_kernel(
             per_act_token_quant=config.is_per_act_token_quant,
             per_out_ch_quant=config.is_per_out_ch_quant,
         )
+    assert quant_config is not None
+    return quant_config
+
+
+def run_modular_kernel(
+    pgi: ProcessGroupInfo,
+    vllm_config: VllmConfig,
+    config: Config,
+    weights: WeightTensors,
+    rank_tensors: RankTensors,
+) -> torch.Tensor:
+    assert isinstance(config.Ms, int)
+    assert isinstance(config.topks, int)
+
+    rank_weights = weights.slice_weights(pgi.rank, config.num_local_experts)
+    rank_weights = _maybe_convert_weights_for_experts(config, vllm_config, rank_weights)
+    quant_config = make_quant_config(config, rank_weights, rank_tensors)
 
     mk = make_modular_kernel(config, vllm_config, quant_config)
 

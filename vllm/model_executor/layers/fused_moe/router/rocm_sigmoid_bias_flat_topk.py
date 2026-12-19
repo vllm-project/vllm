@@ -50,6 +50,7 @@ def _sigmoid_bias_flat_topk_kernel(
     bias_ptr,
     topk_weights_ptr,
     topk_ids_ptr,
+    is_padding_ptr,
     stride_lm,
     stride_wm,
     stride_im,
@@ -59,6 +60,8 @@ def _sigmoid_bias_flat_topk_kernel(
     TOPK: tl.constexpr,
     BLOCK_K: tl.constexpr,
     RENORM: tl.constexpr,
+    BIAS_ON_LOGITS: tl.constexpr,
+    HAS_PADDING: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = tl.arange(0, BLOCK_E)
@@ -72,7 +75,8 @@ def _sigmoid_bias_flat_topk_kernel(
     # NaN logits (e.g. padded CUDA-graph rows) must not win selection: like
     # AITER's '>'-based scan, treat them as score 0.
     s = tl.where(s == s, s, 0.0)
-    sc = s + b
+    sc = x + b if BIAS_ON_LOGITS else s + b
+    is_padding = tl.load(is_padding_ptr + pid) if HAS_PADDING else False
 
     w_row = topk_weights_ptr + pid.to(tl.int64) * stride_wm
     i_row = topk_ids_ptr + pid.to(tl.int64) * stride_im
@@ -97,8 +101,8 @@ def _sigmoid_bias_flat_topk_kernel(
             scale = routed_scaling_factor / tl.maximum(wsum, 1e-20)
         else:
             scale = routed_scaling_factor
-        tl.store(w_row + rnd, s * scale, mask=picked)
-        tl.store(i_row + rnd, offs, mask=picked)
+        tl.store(w_row + rnd, tl.where(is_padding, 0.0, s * scale), mask=picked)
+        tl.store(i_row + rnd, tl.where(is_padding, -1, offs), mask=picked)
     else:
         # Exact ties: pack (order-preserving score, E-1-idx) into a unique
         # int64 key so equal scores resolve to the lower expert id.
@@ -127,8 +131,8 @@ def _sigmoid_bias_flat_topk_kernel(
             w = w * (routed_scaling_factor / tl.maximum(tl.sum(w, axis=0), 1e-20))
         else:
             w = w * routed_scaling_factor
-        tl.store(w_row + kk, w, mask=kmask)
-        tl.store(i_row + kk, ids, mask=kmask)
+        tl.store(w_row + kk, tl.where(is_padding, 0.0, w), mask=kmask)
+        tl.store(i_row + kk, tl.where(is_padding, -1, ids), mask=kmask)
 
 
 def can_use_sigmoid_bias_flat_topk(
@@ -173,9 +177,15 @@ def sigmoid_bias_flat_topk(
     topk_ids: torch.Tensor,
     need_renorm: bool,
     routed_scaling_factor: float = 1.0,
+    *,
+    bias_on_logits: bool = False,
+    is_padding: torch.Tensor | None = None,
 ) -> None:
-    """In-place equivalent of aiter.biased_grouped_topk when no group is
-    eliminated, i.e. topk_group >= num_expert_group."""
+    """Flat sigmoid top-k with optional logit-space bias and padded rows.
+
+    The default is equivalent to AITER biased grouped top-k with no group
+    elimination. In both bias modes, weights use the unbiased sigmoid.
+    """
     # AITER rejects a bias whose dtype differs from the gating dtype, so
     # rocm_aiter_ops.biased_grouped_topk casts it before dispatching. Routers
     # commonly hold a bf16 gating output next to an fp32 correction bias, so
@@ -193,6 +203,7 @@ def sigmoid_bias_flat_topk(
         correction_bias,
         topk_weights,
         topk_ids,
+        is_padding,
         gating_output.stride(0),
         topk_weights.stride(0),
         topk_ids.stride(0),
@@ -202,5 +213,7 @@ def sigmoid_bias_flat_topk(
         TOPK=topk,
         BLOCK_K=triton.next_power_of_2(topk),
         RENORM=bool(need_renorm),
+        BIAS_ON_LOGITS=bias_on_logits,
+        HAS_PADDING=is_padding is not None,
         num_warps=_NUM_WARPS,
     )

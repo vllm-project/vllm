@@ -664,7 +664,9 @@ def _fp8_paged_mqa_logits_decode_kernel(
     # scale_region_off = block_size*D//4 needs D % 4 == 0 (D=128).
     tl.static_assert(HEAD_SIZE % 4 == 0)
     # Grid (B*NEXT_N, N_SPLITS): disjoint KV tiles per program, no host sync.
-    row = tl.program_id(0)
+    # MTP can flatten more than 2048 rows with a 1M-token logits stride.
+    # Widen before the multiply so the workspace offset cannot wrap.
+    row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
     b = row // NEXT_N
     n = row % NEXT_N

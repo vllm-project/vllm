@@ -1005,6 +1005,9 @@ steps:
       source_file_dependencies:
       - vllm/models/mistral/
       - tests/models/mistral/
+      - tests/models/test_initialization.py
+      - tests/models/registry.py
       - vllm/platforms/rocm.py
       commands:
       - pytest -v -s tests/models/mistral
+      - pytest -v -s tests/models/test_initialization.py -k MistralLarge5

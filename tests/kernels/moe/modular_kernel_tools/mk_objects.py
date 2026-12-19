@@ -19,6 +19,9 @@ from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
     BatchedTritonExperts,
     NaiveBatchedExperts,
 )
+from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (
+    RocmTritonMxfp4Mxfp8Experts,
+)
 from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
     TritonOrDeepGemmExperts,
 )
@@ -104,6 +107,7 @@ common_float_types: list[torch.dtype | str] = [
 ]
 common_float_and_int_types = common_float_types + [torch.int8]
 mxfp4_types: list[torch.dtype | str] = ["mxfp4"]
+mxfp8_types: list[torch.dtype | str] = ["mxfp8"]
 nvfp4_types = ["nvfp4"]
 fp8_types = [current_platform.fp8_dtype()]
 
@@ -177,9 +181,7 @@ def expert_info(kind) -> ExpertInfo:
 register_prepare_and_finalize(
     MoEPrepareAndFinalizeNoDPEPModular,
     standard_format,
-    # mxfp4 is single-GPU (AiterExperts) only, so it is registered here
-    # rather than on any multi-gpu prepare/finalize type.
-    common_float_types + mxfp4_types,
+    common_float_types + mxfp4_types + mxfp8_types,
     blocked_quantization_support=True,
     backend=None,
 )
@@ -206,6 +208,14 @@ register_experts(
     common_float_and_int_types,
     blocked_quantization_support=True,
 )
+
+if RocmTritonMxfp4Mxfp8Experts._supports_current_device():
+    register_experts(
+        RocmTritonMxfp4Mxfp8Experts,
+        standard_format,
+        mxfp4_types + mxfp8_types,
+        blocked_quantization_support=True,
+    )
 
 # Disable on blackwell for now
 if has_deep_ep() and not current_platform.has_device_capability(100):

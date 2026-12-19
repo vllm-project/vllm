@@ -2097,9 +2097,17 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
 
+        is_rocm = current_platform.is_rocm()
+        if is_rocm:
+            from vllm.models.mistral.mistral_large5.amd import verify_device
+
+            verify_device(vllm_config)
+
         # Use the checked-in MoE tactic tables unless the user asked for autotuning.
         kernel_config = vllm_config.kernel_config
-        if config_utils.is_runtime_default(kernel_config.enable_flashinfer_autotune):
+        if not is_rocm and config_utils.is_runtime_default(
+            kernel_config.enable_flashinfer_autotune
+        ):
             kernel_config.enable_flashinfer_autotune = False
             logger.info_once(
                 "MistralLarge5: FlashInfer autotuning disabled (pinned MoE tactics)."
