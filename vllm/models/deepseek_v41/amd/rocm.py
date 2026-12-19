@@ -129,6 +129,23 @@ def _aiter_sparse_mla_enabled(has_foreign_kv_writer: bool) -> bool:
     return True
 
 
+def _opus_fp8_prefill_enabled(has_foreign_kv_writer: bool) -> bool:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not rocm_aiter_ops.is_opus_fp8_prefill_enabled():
+        return False
+    # Same NaN-safety invariant as _aiter_sparse_mla_enabled: direct-paged
+    # FP8 OPUS reads canonical 584-byte fp8_ds_mla caches without NaN scrubbing.
+    if has_foreign_kv_writer:
+        logger.warning_once(
+            "VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL is ignored with a KV "
+            "connector that may load non-canonical KV; keeping the existing "
+            "prefill path."
+        )
+        return False
+    return True
+
+
 def _build_indptr_from_lengths(lengths: torch.Tensor) -> torch.Tensor:
     lengths = lengths.to(dtype=torch.int32).contiguous()
     indptr = torch.zeros(lengths.shape[0] + 1, dtype=torch.int32, device=lengths.device)
@@ -521,8 +538,11 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
         self.decode_swa_ragged_counts_buffer = torch.empty(
             max_tokens, dtype=torch.int32, device=self.device
         )
-        self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
-            kv_connector_may_load_foreign_kv(self.vllm_config)
+        has_foreign_kv = kv_connector_may_load_foreign_kv(self.vllm_config)
+        self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(has_foreign_kv)
+        self._use_opus_fp8_prefill = (
+            self.vllm_config.cache_config.cache_dtype != "fp8_e4m3"
+            and _opus_fp8_prefill_enabled(has_foreign_kv)
         )
         # Set while this step's causal decode SWA metadata is already written.
         self.decode_meta_prelaunched = False
@@ -560,7 +580,7 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
         prefill_ragged_indices = None
         prefill_ragged_indptr = None
         if (
-            self._use_aiter_sparse_mla
+            (self._use_aiter_sparse_mla or self._use_opus_fp8_prefill)
             and base.num_prefill_tokens > 0
             and base.prefill_swa_indices is not None
             and base.prefill_swa_lens is not None
@@ -1372,7 +1392,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 // self.compress_ratio
             )
             M = N + self.window_size + self.max_num_batched_tokens
-            if not self._use_aiter_sparse_mla:
+            if not self._use_aiter_sparse_mla and not self._can_use_opus_fp8_prefill(q):
                 shapes = self._prefill_workspace_shapes(
                     M, self.max_num_batched_tokens, q
                 )
@@ -1673,6 +1693,18 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             )
             return
 
+        if self._try_forward_prefill_opus_fp8_1flag(
+            q=q,
+            positions=positions,
+            compressed_k_cache=compressed_k_cache,
+            swa_k_cache=swa_k_cache,
+            output=output,
+            attn_metadata=attn_metadata,
+            swa_metadata=swa_metadata,
+            mxfp8_out=mxfp8_out,
+        ):
+            return
+
         swa_only = attn_metadata is None
 
         num_prefill_tokens = swa_metadata.num_prefill_tokens
@@ -1887,25 +1919,217 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 swa_metadata, attn_metadata, compressed_k_cache
             )
 
+        q_prefill = q[:num_prefill_tokens]
+        out_prefill = None if output is None else output[:num_prefill_tokens]
+        pos_prefill = positions[:num_prefill_tokens]
+        mxfp8_prefill = (
+            None
+            if mxfp8_out is None
+            else (
+                mxfp8_out[0][:num_prefill_tokens],
+                mxfp8_out[1][:num_prefill_tokens],
+            )
+        )
+        if self._try_forward_prefill_opus_fp8(
+            q=q_prefill,
+            positions=pos_prefill,
+            compressed_k_cache=compressed_k_cache,
+            topk_indices=topk_indices,
+            topk_indptr=topk_indptr,
+            swa_k_cache=swa_k_cache,
+            swa_indices=swa_metadata.prefill_swa_ragged_indices,
+            swa_indptr=swa_metadata.prefill_swa_ragged_indptr,
+            output=out_prefill,
+            mxfp8_out=mxfp8_prefill,
+        ):
+            return
+
         self._aiter_sparse_mla(
-            q[:num_prefill_tokens],
-            None if output is None else output[:num_prefill_tokens],
+            q_prefill,
+            out_prefill,
             swa_k_cache,
             swa_metadata.prefill_swa_ragged_indices,
             swa_metadata.prefill_swa_ragged_indptr,
             compressed_k_cache,
             topk_indices,
             topk_indptr,
-            positions=positions[:num_prefill_tokens],
-            output_mxfp8=(
-                None
-                if mxfp8_out is None
-                else (
-                    mxfp8_out[0][:num_prefill_tokens],
-                    mxfp8_out[1][:num_prefill_tokens],
-                )
-            ),
+            positions=pos_prefill,
+            output_mxfp8=mxfp8_prefill,
         )
+
+    def _try_forward_prefill_opus_fp8_1flag(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        compressed_k_cache: torch.Tensor | None,
+        swa_k_cache: torch.Tensor,
+        output: torch.Tensor | None,
+        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: DeepseekV41ROCMAiterSparseSWAMetadata,
+        mxfp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> bool:
+        """1-flag AITER-only prefill path (VLLM_ROCM_USE_AITER=1 without
+        VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA): read fp8_ds_mla caches directly
+        with FP8 OPUS, skipping the BF16 gather workspace and copies.
+
+        Matches the gather path's inverse-RoPE postcondition: MXFP8 outputs are
+        rotated and quantized here; BF16 outputs stay unrotated so `forward_mqa`
+        rotates them once.
+        """
+        if not self._can_use_opus_fp8_prefill(q):
+            return False
+        num_prefill_tokens = swa_metadata.num_prefill_tokens
+        swa_indices = swa_metadata.prefill_swa_ragged_indices
+        swa_indptr = swa_metadata.prefill_swa_ragged_indptr
+        if swa_indices is None or swa_indptr is None:
+            if (
+                swa_metadata.prefill_swa_indices is None
+                or swa_metadata.prefill_swa_lens is None
+            ):
+                return False
+            swa_indices, swa_indptr = build_ragged_indices_from_dense(
+                swa_metadata.prefill_swa_indices.reshape(num_prefill_tokens, -1),
+                swa_metadata.prefill_swa_lens,
+            )
+
+        topk_indices = None
+        topk_indptr = None
+        if attn_metadata is None:
+            compressed_k_cache = None
+        else:
+            assert compressed_k_cache is not None
+            topk_indices, topk_indptr = self._prefill_topk_ragged(
+                swa_metadata, attn_metadata, compressed_k_cache
+            )
+
+        q_prefill = q[:num_prefill_tokens]
+        out_prefill = None if output is None else output[:num_prefill_tokens]
+        pos_prefill = positions[:num_prefill_tokens]
+        mxfp8_prefill = (
+            None
+            if mxfp8_out is None
+            else (
+                mxfp8_out[0][:num_prefill_tokens],
+                mxfp8_out[1][:num_prefill_tokens],
+            )
+        )
+        return self._try_forward_prefill_opus_fp8(
+            q=q_prefill,
+            positions=pos_prefill,
+            compressed_k_cache=compressed_k_cache,
+            topk_indices=topk_indices,
+            topk_indptr=topk_indptr,
+            swa_k_cache=swa_k_cache,
+            swa_indices=swa_indices,
+            swa_indptr=swa_indptr,
+            output=out_prefill,
+            mxfp8_out=mxfp8_prefill,
+            rotate_bf16_output=False,
+        )
+
+    def _can_use_opus_fp8_prefill(self, q: torch.Tensor) -> bool:
+        """Single shared predicate for warmup workspace reservation and prefill
+        routing so reservation and dispatch cannot diverge."""
+        if not _opus_fp8_prefill_enabled(
+            getattr(self, "_has_foreign_kv_writer", False)
+        ):
+            return False
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        swa_layer = getattr(self, "swa_cache_layer", None)
+        swa_cache = getattr(swa_layer, "kv_cache", None)
+        swa_bs = getattr(swa_layer, "block_size", None)
+        compress_ratio = getattr(self, "compress_ratio", 0)
+        comp_cache = None
+        comp_bs = None
+        if compress_ratio > 0:
+            if getattr(self, "compressed_cache_prefix", None) is not None and hasattr(
+                self, "_static_forward_context"
+            ):
+                comp_cache = self._compressed_kv_cache()
+            if isinstance(swa_bs, int):
+                comp_bs = swa_bs // compress_ratio
+        return rocm_aiter_ops.is_opus_fp8_prefill_config_supported(
+            q=q,
+            kv_cache_dtype=self.kv_cache_dtype,
+            plain_fp8_kv=self._plain_fp8_kv,
+            attn_sink=self.attn_sink,
+            swa_k_cache=swa_cache,
+            swa_block_size=swa_bs if isinstance(swa_bs, int) else None,
+            compressed_k_cache=comp_cache,
+            comp_block_size=comp_bs,
+        )
+
+    def _try_forward_prefill_opus_fp8(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor | None,
+        compressed_k_cache: torch.Tensor | None,
+        topk_indices: torch.Tensor | None,
+        topk_indptr: torch.Tensor | None,
+        swa_k_cache: torch.Tensor,
+        swa_indices: torch.Tensor,
+        swa_indptr: torch.Tensor,
+        output: torch.Tensor | None,
+        mxfp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+        rotate_bf16_output: bool = True,
+    ) -> bool:
+        """Try AITER's direct-paged FP8 OPUS kernel for prefill only.
+
+        Decode stays untouched on the existing path. Plain fp8_e4m3 KV caches
+        are skipped because the OPUS kernel reads the 584-byte `fp8_ds_mla`
+        record layout. Runs standalone inverse-RoPE + MXFP8 quantization when
+        `mxfp8_out` is given, and standalone inverse-RoPE on BF16 outputs when
+        `rotate_bf16_output` is True (2-flag `_forward_prefill_aiter` contract).
+        """
+        if self._plain_fp8_kv or self.kv_cache_dtype != "fp8_ds_mla":
+            return False
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        fuse_mxfp8 = mxfp8_out is not None and positions is not None
+        handled, bf16_out = rocm_aiter_ops.opus_fp8_sparse_mla_prefill_fwd(
+            q=q,
+            swa_k_cache=swa_k_cache,
+            swa_indptr=swa_indptr,
+            swa_indices=swa_indices,
+            sm_scale=self.scale,
+            out=output,
+            attn_sink=(
+                None if self.attn_sink is None else self.attn_sink[: q.shape[1]]
+            ),
+            compressed_k_cache=compressed_k_cache,
+            topk_indptr=topk_indptr,
+            topk_indices=topk_indices,
+            out_mxfp8=mxfp8_out if fuse_mxfp8 else None,
+            positions=positions if fuse_mxfp8 else None,
+            cos_sin_cache=self.rotary_emb.cos_sin_cache if fuse_mxfp8 else None,
+            rope_head_dim=self.rope_head_dim,
+        )
+        if not handled:
+            return False
+
+        if mxfp8_out is not None:
+            # The kernel already rotated and quantized into `mxfp8_out` when it
+            # fused the epilogue (`bf16_out is None`: no bf16 intermediate).
+            if bf16_out is not None:
+                assert positions is not None
+                rocm_inverse_rope_mxfp8_rows(
+                    bf16_out,
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    self.rope_head_dim,
+                    mxfp8_out[0],
+                    mxfp8_out[1],
+                )
+        elif rotate_bf16_output and positions is not None:
+            assert output is not None
+            rocm_inverse_rope_rows_(
+                output[:, : self.n_local_heads, :],
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.rope_head_dim,
+            )
+        return True
 
     def _aiter_sparse_mla(
         self,

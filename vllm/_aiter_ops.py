@@ -5,6 +5,7 @@ import ctypes
 import dataclasses
 import functools
 import importlib
+import inspect
 import itertools
 import logging
 import os
@@ -2470,6 +2471,9 @@ class rocm_aiter_ops:
         VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: Controls Triton sparse MLA (gfx950).
         VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: Routes the fp8_ds_mla sparse MLA
             calls the FlyDSL kernel supports to it (gfx950).
+        VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL: Routes gfx950 fp8_ds_mla sparse
+            MLA prefill to AITER's FP8 OPUS direct-paged kernel when available
+            (default ON; decode stays on AITER Triton).
         VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: Controls shared expert fusion.
         VLLM_ROCM_USE_AITER_MOE_SITUV2: SiTUv2 FlyDSL MoE activation
             dtype (a16w4 | a8w4 | a4w4).
@@ -2552,6 +2556,7 @@ class rocm_aiter_ops:
     # FlyDSL sparse MLA configs (heads, has_invalid, return_lse) that already
     # ran eagerly, i.e. are compiled and loaded; see _flydsl_sparse_mla_fwd.
     _FLYDSL_SPARSE_MLA_COMPILED: set[tuple[int, bool, bool]] = set()
+    _OPUS_FP8_PREFILL = envs.VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL
     _MOE_SHARED_EXPERTS_ENABLED = envs.VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS
     _MOE_SITUV2 = _resolve_situv2_activation()
     # TODO: Consolidate under _LINEAR_ENABLED
@@ -2585,6 +2590,8 @@ class rocm_aiter_ops:
         cls._FLYDSL_SPARSE_MLA_MIN_TOKENS = (
             envs.VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS
         )
+        cls._OPUS_FP8_PREFILL = envs.VLLM_ROCM_USE_AITER_OPUS_FP8_PREFILL
+        cls._opus_fp8_vllm_paged_prefill_op.cache_clear()
         cls._MOE_SHARED_EXPERTS_ENABLED = envs.VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS
         cls._MOE_SITUV2 = _resolve_situv2_activation()
         _sync_aiter_situv2_moe_env()
@@ -3004,6 +3011,112 @@ class rocm_aiter_ops:
             reason,
         )
         return False
+
+    @staticmethod
+    @functools.cache
+    def _opus_fp8_vllm_paged_prefill_op() -> Callable[..., torch.Tensor] | None:
+        """Return AITER's pa_sparse_prefill_fp8_opus_vllm_paged op, or None."""
+        for mod_name in (
+            "aiter.ops.mla_sparse_prefill",
+            "aiter.ops.pa_sparse_prefill_opus",
+        ):
+            try:
+                mod = importlib.import_module(mod_name)
+            except ImportError:
+                continue
+            fn = getattr(mod, "pa_sparse_prefill_fp8_opus_vllm_paged", None)
+            if callable(fn):
+                return fn
+        return None
+
+    @classmethod
+    @if_aiter_supported
+    def is_opus_fp8_prefill_enabled(cls) -> bool:
+        if not (cls._AITER_ENABLED and cls._MLA_ENABLED and cls._OPUS_FP8_PREFILL):
+            return False
+        from vllm.platforms.rocm import on_gfx950
+
+        if not on_gfx950():
+            return False
+        return cls._opus_fp8_vllm_paged_prefill_op() is not None
+
+    @classmethod
+    def is_opus_fp8_prefill_config_supported(
+        cls,
+        *,
+        q: torch.Tensor,
+        kv_cache_dtype: str,
+        plain_fp8_kv: bool = False,
+        attn_sink: torch.Tensor | None = None,
+        swa_k_cache: torch.Tensor | None = None,
+        swa_block_size: int | None = None,
+        compressed_k_cache: torch.Tensor | None = None,
+        comp_block_size: int | None = None,
+    ) -> bool:
+        """Shared predicate for both warmup workspace reservation and prefill
+        routing so reservation and dispatch cannot diverge."""
+        if plain_fp8_kv or kv_cache_dtype != "fp8_ds_mla":
+            return False
+        if not cls.is_opus_fp8_prefill_enabled():
+            return False
+        head_dim = 512
+        record_bytes = 584
+        max_i32 = (1 << 31) - 1
+        if (
+            q.dim() != 3
+            or q.dtype != torch.bfloat16
+            or q.shape[2] != head_dim
+            or q.shape[1] <= 0
+            or q.stride(2) != 1
+            or q.stride(1) < head_dim
+            or q.stride(1) % 8 != 0
+            or q.stride(0) > max_i32
+            or q.data_ptr() % 16 != 0
+        ):
+            return False
+        if attn_sink is not None and (
+            attn_sink.dim() != 1
+            or attn_sink.shape[0] < q.shape[1]
+            or attn_sink.dtype != torch.float32
+            or attn_sink.device != q.device
+        ):
+            return False
+
+        def _cache_ok(cache: torch.Tensor | None, block_size: int | None) -> bool:
+            if cache is not None and cache.dim() == 3:
+                if (
+                    cache.dtype != torch.uint8
+                    or cache.shape[2] != record_bytes
+                    or cache.device != q.device
+                ):
+                    return False
+                bs = cache.shape[1]
+                if bs <= 0 or (bs & (bs - 1)) != 0:
+                    return False
+                if cache.stride(2) != 1 or cache.stride(1) != record_bytes:
+                    return False
+                stride_bytes = cache.stride(0)
+                if (
+                    stride_bytes < bs * record_bytes
+                    or stride_bytes % 16 != 0
+                    or stride_bytes > max_i32
+                ):
+                    return False
+                if cache.data_ptr() % 16 != 0:
+                    return False
+                return True
+            if block_size is not None:
+                if block_size <= 0 or (block_size & (block_size - 1)) != 0:
+                    return False
+                if (block_size * record_bytes) % 16 != 0:
+                    return False
+            return True
+
+        if not _cache_ok(swa_k_cache, swa_block_size):
+            return False
+        if not _cache_ok(compressed_k_cache, comp_block_size):
+            return False
+        return True
 
     @classmethod
     @if_aiter_supported
@@ -4654,6 +4767,367 @@ class rocm_aiter_ops:
             return_lse=return_lse,
         )
         return True, lse
+
+    @staticmethod
+    def _opus_fp8_prefill_unsupported_reason(
+        *,
+        q: torch.Tensor,
+        swa_k_cache: torch.Tensor,
+        swa_indptr: torch.Tensor,
+        swa_indices: torch.Tensor,
+        out: torch.Tensor | None,
+        attn_sink: torch.Tensor | None,
+        compressed_k_cache: torch.Tensor | None,
+        topk_indptr: torch.Tensor | None,
+        topk_indices: torch.Tensor | None,
+        num_kv_splits: int | None,
+    ) -> str | None:
+        """Return an incompatibility reason string, or None if supported."""
+        max_i32 = (1 << 31) - 1
+        head_dim = 512
+        record_bytes = 584
+        max_kv_splits = 32
+
+        if q.dim() != 3 or q.dtype != torch.bfloat16 or q.shape[2] != head_dim:
+            return (
+                f"q must be 3-D bfloat16 [N, H, {head_dim}], "
+                f"got shape={tuple(q.shape)} dtype={q.dtype}"
+            )
+        num_tokens, num_heads, _ = q.shape
+        if num_heads <= 0:
+            return f"q head count must be positive, got {num_heads}"
+        if (
+            q.stride(2) != 1
+            or q.stride(1) < head_dim
+            or q.stride(1) % 8 != 0
+            or q.stride(0) > max_i32
+            or q.data_ptr() % 16 != 0
+        ):
+            return "q strides/alignment do not meet 16-byte head-contiguous layout"
+
+        if out is not None:
+            if (
+                out.dim() != 3
+                or out.dtype != torch.bfloat16
+                or out.shape != q.shape
+                or out.device != q.device
+            ):
+                return (
+                    f"out must match q shape/device as bfloat16, "
+                    f"got shape={tuple(out.shape)} dtype={out.dtype}"
+                )
+            if (
+                out.stride(2) != 1
+                or out.stride(1) < head_dim
+                or out.stride(0) > max_i32
+            ):
+                return "out strides do not meet head-contiguous layout"
+
+        if attn_sink is not None and (
+            attn_sink.dim() != 1
+            or attn_sink.shape[0] != num_heads
+            or attn_sink.dtype != torch.float32
+            or attn_sink.device != q.device
+        ):
+            return (
+                f"attn_sink must be 1-D float32 [{num_heads}] on q device, "
+                f"got shape={tuple(attn_sink.shape)} dtype={attn_sink.dtype}"
+            )
+
+        if num_kv_splits is not None and (
+            isinstance(num_kv_splits, bool)
+            or not isinstance(num_kv_splits, int)
+            or not (1 <= num_kv_splits <= max_kv_splits)
+        ):
+            return f"num_kv_splits must be in [1, {max_kv_splits}], got {num_kv_splits}"
+
+        def _check_cache(name: str, cache: torch.Tensor) -> str | None:
+            if (
+                cache.dim() != 3
+                or cache.dtype != torch.uint8
+                or cache.shape[2] != record_bytes
+                or cache.device != q.device
+            ):
+                return (
+                    f"{name} must be 3-D uint8 [nb, bs, {record_bytes}] on q device, "
+                    f"got shape={tuple(cache.shape)} dtype={cache.dtype}"
+                )
+            if num_tokens > 0 and cache.shape[0] <= 0:
+                return f"{name} must have at least one block"
+            block_size = cache.shape[1]
+            if block_size <= 0 or (block_size & (block_size - 1)) != 0:
+                return f"{name} block_size must be a power of 2, got {block_size}"
+            if cache.stride(2) != 1 or cache.stride(1) != record_bytes:
+                return f"{name} must be contiguous along [block_size, {record_bytes}]"
+            stride_bytes = cache.stride(0)
+            if (
+                stride_bytes < block_size * record_bytes
+                or stride_bytes % 16 != 0
+                or stride_bytes > max_i32
+            ):
+                return (
+                    f"{name} block stride ({stride_bytes} B) must be >= "
+                    f"block_size * {record_bytes}, 16-byte aligned, and < 2 GiB"
+                )
+            if cache.data_ptr() % 16 != 0:
+                return f"{name} base pointer must be 16-byte aligned"
+            return None
+
+        def _check_csr(
+            name: str, indptr: torch.Tensor | None, indices: torch.Tensor | None
+        ) -> str | None:
+            if indptr is None or indices is None:
+                return f"{name} CSR indptr/indices must both be provided"
+            if (
+                indptr.dim() != 1
+                or indptr.dtype != torch.int32
+                or indptr.device != q.device
+                or indptr.shape[0] != num_tokens + 1
+            ):
+                return (
+                    f"{name}_indptr must be 1-D int32 [{num_tokens + 1}] on q device, "
+                    f"got shape={tuple(indptr.shape)} dtype={indptr.dtype}"
+                )
+            if (
+                indices.dim() != 1
+                or indices.dtype != torch.int32
+                or indices.device != q.device
+            ):
+                return (
+                    f"{name}_indices must be 1-D int32 on q device, "
+                    f"got shape={tuple(indices.shape)} dtype={indices.dtype}"
+                )
+            return None
+
+        reason = _check_cache("swa_k_cache", swa_k_cache)
+        if reason is not None:
+            return reason
+        reason = _check_csr("swa", swa_indptr, swa_indices)
+        if reason is not None:
+            return reason
+        if compressed_k_cache is not None:
+            reason = _check_cache("compressed_k_cache", compressed_k_cache)
+            if reason is not None:
+                return reason
+            reason = _check_csr("topk", topk_indptr, topk_indices)
+            if reason is not None:
+                return reason
+        return None
+
+    @staticmethod
+    @functools.cache
+    def _opus_fp8_prefill_op_fuses_mxfp8(op: Callable[..., torch.Tensor]) -> bool:
+        """True when this AITER's op can write the MXFP8 output pair itself."""
+        try:
+            return "out_mxfp8" in inspect.signature(op).parameters
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _opus_fp8_prefill_mxfp8_unsupported_reason(
+        *,
+        q: torch.Tensor,
+        out: torch.Tensor | None,
+        out_mxfp8: tuple[torch.Tensor, torch.Tensor],
+        positions: torch.Tensor | None,
+        cos_sin_cache: torch.Tensor | None,
+        rope_head_dim: int,
+    ) -> str | None:
+        """Why the fused MXFP8 epilogue cannot take this call, or None when it can."""
+        max_i32 = (1 << 31) - 1
+        head_dim = 512
+        if out is not None:
+            return "the fused MXFP8 output replaces the bf16 out"
+        data, scale = out_mxfp8
+        num_tokens, num_heads, _ = q.shape
+        if (
+            data.dtype != torch.float8_e4m3fn
+            or data.dim() != 2
+            or tuple(data.shape) != (num_tokens, num_heads * head_dim)
+            or data.stride(1) != 1
+            or data.stride(0) > max_i32
+            or data.stride(0) % 16 != 0
+            or data.data_ptr() % 16 != 0
+            or data.device != q.device
+        ):
+            return (
+                "MXFP8 data must be e4m3 [N, H * 512] with 16-byte aligned rows, "
+                f"got shape={tuple(data.shape)} dtype={data.dtype} stride={data.stride()}"
+            )
+        if (
+            scale.dtype != torch.uint8
+            or scale.dim() != 2
+            or tuple(scale.shape) != (num_tokens, num_heads * head_dim // 32)
+            or scale.stride(1) != 1
+            or scale.stride(0) > max_i32
+            or scale.stride(0) % 4 != 0
+            or scale.data_ptr() % 4 != 0
+            or scale.device != q.device
+        ):
+            return (
+                "MXFP8 scale must be uint8 [N, H * 16] with 4-byte aligned rows, "
+                f"got shape={tuple(scale.shape)} dtype={scale.dtype} stride={scale.stride()}"
+            )
+        if positions is None or cos_sin_cache is None:
+            return "the fused epilogue needs positions and cos_sin_cache"
+        if rope_head_dim != 64:
+            return f"rope_head_dim must be 64, got {rope_head_dim}"
+        if (
+            positions.dim() != 1
+            or positions.dtype not in (torch.int32, torch.int64)
+            or positions.shape[0] < num_tokens
+            or positions.stride(0) != 1
+            or positions.device != q.device
+        ):
+            return (
+                "positions must be a contiguous int32/int64 [N], "
+                f"got shape={tuple(positions.shape)} dtype={positions.dtype}"
+            )
+        if (
+            cos_sin_cache.dtype != torch.float32
+            or cos_sin_cache.dim() != 2
+            or cos_sin_cache.shape[1] != rope_head_dim
+            or cos_sin_cache.stride(1) != 1
+            or cos_sin_cache.stride(0) % 2 != 0
+            or cos_sin_cache.stride(0) > max_i32
+            or cos_sin_cache.data_ptr() % 8 != 0
+            or cos_sin_cache.device != q.device
+        ):
+            return (
+                "cos_sin_cache must be fp32 [P, 64], "
+                f"got shape={tuple(cos_sin_cache.shape)} dtype={cos_sin_cache.dtype}"
+            )
+        return None
+
+    @classmethod
+    def opus_fp8_sparse_mla_prefill_fwd(
+        cls,
+        q: torch.Tensor,
+        swa_k_cache: torch.Tensor,
+        swa_indptr: torch.Tensor,
+        swa_indices: torch.Tensor,
+        sm_scale: float,
+        *,
+        out: torch.Tensor | None = None,
+        attn_sink: torch.Tensor | None = None,
+        compressed_k_cache: torch.Tensor | None = None,
+        topk_indptr: torch.Tensor | None = None,
+        topk_indices: torch.Tensor | None = None,
+        num_kv_splits: int | None = None,
+        out_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        positions: torch.Tensor | None = None,
+        cos_sin_cache: torch.Tensor | None = None,
+        rope_head_dim: int = 64,
+    ) -> tuple[bool, torch.Tensor | None]:
+        """Try AITER's direct-paged FP8 OPUS sparse MLA prefill on gfx950.
+
+        Returns ``(handled, out_tensor)``. When disabled, unavailable, or
+        unsupported for the given config, returns ``(False, None)`` without
+        raising (logging a one-time warning when enabled on gfx950 but a
+        runtime config is unsupported) so the caller falls back cleanly.
+
+        With ``out_mxfp8=(data, scale)`` plus ``positions`` / ``cos_sin_cache``
+        the kernel itself rotates (inverse GPT-J RoPE) and per-32 UE8M0
+        quantizes into that pair -- no bf16 intermediate -- and the result is
+        ``(True, None)``. When this AITER or the arguments cannot fuse, the
+        call quietly runs the bf16 kernel instead and returns its tensor, so
+        the caller applies the separate epilogue.
+        """
+        if not cls.is_opus_fp8_prefill_enabled():
+            return False, None
+        op = cls._opus_fp8_vllm_paged_prefill_op()
+        if op is None:
+            return False, None
+        reason = cls._opus_fp8_prefill_unsupported_reason(
+            q=q,
+            swa_k_cache=swa_k_cache,
+            swa_indptr=swa_indptr,
+            swa_indices=swa_indices,
+            out=out,
+            attn_sink=attn_sink,
+            compressed_k_cache=compressed_k_cache,
+            topk_indptr=topk_indptr,
+            topk_indices=topk_indices,
+            num_kv_splits=num_kv_splits,
+        )
+        if reason is not None:
+            logger.warning_once(
+                "AITER FP8 OPUS direct-paged sparse prefill skipped (%s); "
+                "falling back to the existing prefill path.",
+                reason,
+            )
+            return False, None
+
+        fuse_mxfp8 = (
+            out_mxfp8 is not None
+            and cls._opus_fp8_prefill_op_fuses_mxfp8(op)
+            and cls._opus_fp8_prefill_mxfp8_unsupported_reason(
+                q=q,
+                out=out,
+                out_mxfp8=out_mxfp8,
+                positions=positions,
+                cos_sin_cache=cos_sin_cache,
+                rope_head_dim=rope_head_dim,
+            )
+            is None
+        )
+        if q.shape[0] == 0:
+            if fuse_mxfp8:
+                return True, None
+            return True, out if out is not None else torch.empty_like(q)
+
+        swa_indices_c = swa_indices.contiguous()
+        swa_indptr_c = swa_indptr.contiguous()
+        if compressed_k_cache is None:
+            unified_kv = swa_k_cache[:1]
+            prefix_indices = swa_indices_c[:0]
+            prefix_indptr = torch.zeros_like(swa_indptr_c)
+        else:
+            assert topk_indices is not None and topk_indptr is not None
+            unified_kv = compressed_k_cache
+            prefix_indices = topk_indices.contiguous()
+            prefix_indptr = topk_indptr.contiguous()
+        sink_c = None if attn_sink is None else attn_sink.contiguous()
+        op_args = (
+            q,
+            unified_kv,
+            prefix_indices,
+            prefix_indptr,
+            swa_k_cache,
+            swa_indices_c,
+            swa_indptr_c,
+            sink_c,
+            float(sm_scale),
+        )
+
+        if fuse_mxfp8:
+            try:
+                op(
+                    *op_args,
+                    out=None,
+                    num_kv_splits=num_kv_splits,
+                    out_mxfp8=out_mxfp8,
+                    positions=positions,
+                    cos_sin_cache=cos_sin_cache,
+                )
+                return True, None
+            except (RuntimeError, ValueError) as exc:
+                logger.warning_once(
+                    "AITER FP8 OPUS fused MXFP8 epilogue failed (%s); using the "
+                    "bf16 output and the separate epilogue.",
+                    exc,
+                )
+
+        try:
+            result = op(*op_args, out=out, num_kv_splits=num_kv_splits)
+        except (RuntimeError, ValueError) as exc:
+            logger.warning_once(
+                "AITER FP8 OPUS direct-paged sparse prefill failed (%s); "
+                "falling back to the existing prefill path.",
+                exc,
+            )
+            return False, None
+        return True, result
 
     @staticmethod
     def triton_sparse_mla_fwd(
