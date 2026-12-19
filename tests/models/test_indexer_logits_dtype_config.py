@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import vllm.utils.deep_gemm as deep_gemm
-from vllm.config import AttentionConfig
+from vllm.config import AttentionConfig, CompilationConfig
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
 
@@ -35,7 +35,9 @@ def test_indexer_logits_dtype_follows_model_default_unless_set(
         attention_config=attention_config,
         # A non-auto KV dtype keeps the hooks off their platform-specific paths.
         cache_config=SimpleNamespace(cache_dtype="fp8"),
+        compilation_config=CompilationConfig(),
         model_config=SimpleNamespace(
+            architecture=arch,
             # dsa_config: the Kimi K3 hook acts only on models with DSA.
             hf_config=SimpleNamespace(index_topk=2048, dsa_config={}),
             hf_text_config=SimpleNamespace(index_topk=2048, dsa_config={}),

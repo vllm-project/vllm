@@ -541,9 +541,13 @@ guide: |
     --attention-backend ROCM_AITER_MLA_SPARSE
   ```
 
-  At TP=4 the FP8 checkpoint reports a 14.92M-token KV pool and ~113.81x max
-  concurrency at 128K context; the BF16 checkpoint reports an 8.87M-token KV
-  pool at the same TP and context.
+  Prefill CUDA graphs are captured up to 2560 tokens by default on ROCm
+  (breakable CUDA graphs); a capture size in `--compilation-config` changes the
+  limit. The graphs take a few percent of the KV pool.
+
+  Before that default, at TP=4 the FP8 checkpoint reported a 14.92M-token KV
+  pool and ~113.81x max concurrency at 128K context; the BF16 checkpoint
+  reported an 8.87M-token KV pool at the same TP and context.
 
   MTP speculative decoding is supported on MI355X by vLLM builds containing
   [vLLM #55239](https://github.com/vllm-project/vllm/pull/55239), validated on 4×MI355X

@@ -209,9 +209,32 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
 
 
 class Glm5NextModelConfig(VerifyAndUpdateConfig):
+    # Largest prefill CUDA graph of GLM-5.3-Flash on ROCm: wider steps are bound
+    # by the GPU, so their graphs would only take KV cache.
+    ROCM_MAX_PREFILL_GRAPH_TOKENS = 2560
+
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.platforms import current_platform
+
+        compilation_config = vllm_config.compilation_config
+        if (
+            current_platform.is_rocm()
+            and vllm_config.model_config.architecture
+            == "Glm5NextForConditionalGeneration"
+            and all(
+                getattr(compilation_config, name) is None
+                for name in (
+                    "cudagraph_capture_sizes",
+                    "max_cudagraph_capture_size",
+                    "prefill_cudagraph_capture_token_sizes",
+                    "max_prefill_cudagraph_capture_tokens",
+                )
+            )
+        ):
+            compilation_config.max_prefill_cudagraph_capture_tokens = (
+                Glm5NextModelConfig.ROCM_MAX_PREFILL_GRAPH_TOKENS
+            )
 
         cache_config = vllm_config.cache_config
         if (

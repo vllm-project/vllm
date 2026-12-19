@@ -818,6 +818,49 @@ def _resolve_capture_sizes(
     return compilation_config
 
 
+_GLM53_FLASH = "Glm5NextForConditionalGeneration"
+
+
+@pytest.mark.parametrize(
+    ("architecture", "user_sizes", "capped"),
+    [
+        (_GLM53_FLASH, {}, True),
+        (_GLM53_FLASH, {"max_decode_cudagraph_capture_requests": 8}, True),
+        (_GLM53_FLASH, {"max_cudagraph_capture_size": 512}, False),
+        ("Glm5NextForCausalLM", {}, False),
+    ],
+)
+def test_glm5next_flash_caps_rocm_prefill_graphs(
+    monkeypatch, architecture, user_sizes, capped
+):
+    """On ROCm, GLM-5.3-Flash sizes its prefill graphs as a user-set cap would,
+    unless the user sized them."""
+    from vllm.model_executor.models.config import Glm5NextModelConfig
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    _select_capture_defaults_platform(monkeypatch, sm100=False)
+
+    def resolve(hook: bool, **kwargs) -> CompilationConfig:
+        compilation_config = CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE, **kwargs
+        )
+        config = _mock_config_for_cudagraph_sizes(
+            max_num_seqs=4,
+            num_speculative_tokens=5,
+            max_num_batched_tokens=16384,
+            compilation_config=compilation_config,
+        )
+        config.model_config.architecture = architecture
+        if hook:
+            Glm5NextModelConfig.verify_and_update_config(config)
+        VllmConfig._set_cudagraph_sizes(config)
+        return compilation_config
+
+    cap = Glm5NextModelConfig.ROCM_MAX_PREFILL_GRAPH_TOKENS
+    expected = {"max_prefill_cudagraph_capture_tokens": cap} if capped else {}
+    assert resolve(True, **user_sizes) == resolve(False, **user_sizes, **expected)
+
+
 @pytest.fixture
 def off_sm100(monkeypatch):
     """The default sizes these tests pin are the ones kept off SM100; model

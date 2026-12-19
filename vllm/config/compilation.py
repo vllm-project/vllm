@@ -797,7 +797,8 @@ class CompilationConfig:
     grid up to `max_prefill_cudagraph_capture_tokens`."""
     max_prefill_cudagraph_capture_tokens: int | None = Field(default=None, ge=0)
     """Largest token count of a prefill CUDA graph. None (default): 8192 on SM100
-    GPUs, otherwise the platform's default `max_cudagraph_capture_size`; at most
+    GPUs, otherwise the platform's default `max_cudagraph_capture_size`, unless
+    the model sets its own (GLM-5.3-Flash on ROCm: 2560); at most
     `max_num_batched_tokens`. More and wider graphs take memory from the KV
     cache and lengthen startup."""
     decode_cudagraph_capture_request_sizes: list[int] | None = None
