@@ -33,6 +33,9 @@ class MacheteLinearKernel(MPLinearKernel):
         if not current_platform.is_device_capability(90):
             return False, "Machete requires compute capability of 90 (Hopper)"
 
+        if c.act_type.itemsize == 1:
+            return False, "Machete does not support 8-bit activations"
+
         if c.weight_type not in query_machete_supported_quant_types(c.zero_points):
             return (
                 False,
