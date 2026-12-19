@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -137,6 +138,15 @@ class StoreTriggerHandler(ABC):
 
     def reset(self) -> None:
         """Called when the scheduler resets the cache, after it clears the jobs."""
+        return
+
+    def bind_block_pool(self, block_pool: BlockPool) -> None:
+        """Called once the block pool of the scheduler's KV cache manager exists.
+
+        Args:
+            block_pool: the block pool that caches the scheduler's blocks by hash.
+
+        """
         return
 
     @abstractmethod

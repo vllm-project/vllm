@@ -18,6 +18,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
     StoreTriggerHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    resolve_cached_decode_states,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     KeyChunk,
     add_store_job,
@@ -25,6 +28,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
     store_boundaries,
 )
 from vllm.logger import init_logger
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -48,6 +52,12 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         super().__init__(config, events_tracker)
         # req_id -> last known total computed tokens before preemption resets it.
         self._last_computed_tokens: dict[ReqId, int] = {}
+        # Bound by the scheduler once its KV cache manager exists.
+        self._block_pool: BlockPool | None = None
+
+    @override
+    def bind_block_pool(self, block_pool: BlockPool) -> None:
+        self._block_pool = block_pool
 
     @override
     def on_load_scheduled(
@@ -135,6 +145,24 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
     ) -> None:
         req_id = req_status.req.request_id
         num_offloadable = req_status.num_offloadable_tokens(computed_tokens)
+        if self._config.supports_handoff:
+            # Attention KV is reusable only up to a recurrent state, so spill
+            # up to the latest one that Core still caches.
+            assert self._block_pool is not None, "bind_block_pool was not called"
+            states = resolve_cached_decode_states(
+                self._config, req_status, self._block_pool, num_offloadable
+            )
+            if not states:
+                return
+            num_offloadable = states[0][2]
+            sources = {group_idx: block_id for group_idx, block_id, _ in states}
+            for group_config, group_state in zip(
+                self._config.kv_group_configs, req_status.group_states
+            ):
+                block_id = sources.get(group_config.group_idx)
+                if block_id is not None:
+                    block_idx = num_offloadable // group_config.tokens_per_block - 1
+                    group_state.block_ids[block_idx] = block_id
 
         boundaries = store_boundaries(
             self._config, req_status.req, resume_tokens=num_offloadable
@@ -144,8 +172,6 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         for group_idx, (group_config, group_state) in enumerate(
             zip(self._config.kv_group_configs, req_status.group_states)
         ):
-            if group_config.requires_cow_source:
-                continue
             num_chunks = req_status.storable_chunks(
                 group_config, group_state, num_offloadable
             )

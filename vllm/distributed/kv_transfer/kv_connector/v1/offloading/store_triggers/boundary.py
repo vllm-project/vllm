@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
 )
 from vllm.utils.math_utils import round_down
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.request import RequestStatus
 
@@ -61,6 +62,36 @@ def collect_finished_decode_states(
         if block_idx < len(group_blocks) and (block_id := group_blocks[block_idx]):
             states.append((group.group_idx, block_id, boundary))
     return states
+
+
+def resolve_cached_decode_states(
+    config: SchedulerOffloadConfig,
+    req_status: RequestOffloadState,
+    block_pool: BlockPool,
+    num_offloadable: int,
+) -> list[tuple[int, int, int]]:
+    """Select the recurrent block states that Core caches at the last
+    common-grid decode boundary within `num_offloadable` tokens."""
+    request = req_status.req
+    boundary = round_down(num_offloadable, config.scheduler_block_size)
+    if boundary <= request.num_prompt_tokens:
+        return []
+    group_ids = []
+    for group, state in zip(config.kv_group_configs, req_status.group_states):
+        if not group.requires_cow_source:
+            continue
+        required_chunks = boundary // group.tokens_per_chunk
+        if req_status.storable_chunks(group, state, boundary) < required_chunks:
+            return []
+        group_ids.append(group.group_idx)
+    block_hash = request.block_hashes[boundary // config.tokens_per_hash - 1]
+    blocks = block_pool.get_cached_block(block_hash, group_ids)
+    if not blocks or any(block_pool.is_block_unmaterialized(b) for b in blocks):
+        return []
+    return [
+        (group_idx, block.block_id, boundary)
+        for group_idx, block in zip(group_ids, blocks)
+    ]
 
 
 def build_aligned_boundary_store_jobs(
