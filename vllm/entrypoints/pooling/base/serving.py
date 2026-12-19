@@ -138,9 +138,7 @@ class PoolingBaseServing(ABC, BaseServing):
         if len(requests) == 0:
             raise ValueError("You must pass at least one prompt")
 
-        ctx.engine_inputs = await asyncio.gather(
-            *(io_processor.render_async(request, budgets) for request in requests)
-        )
+        ctx.engine_inputs = await io_processor.render_online(requests, budgets)
 
     @torch.inference_mode()
     def _postprocessing(

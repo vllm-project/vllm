@@ -293,6 +293,12 @@ which will be treated as a single prompt to the model. Here is a convenience fun
 You can pass multi-modal inputs to embedding models by defining a custom chat template for the server
 and passing a list of `messages` in the request. Refer to the examples below for illustration.
 
+With the default single renderer worker and a thread-safe Hugging Face tokenizer,
+independent image embedding requests can load images concurrently. The server uses
+up to `VLLM_MEDIA_LOADING_THREAD_COUNT` slots for image preparation and keeps
+multimodal cache access on the renderer worker. Requests with multiple conversations
+or explicit media UUIDs retain the original processing order.
+
 === "VLM2Vec"
 
     To serve the model:

@@ -1694,20 +1694,15 @@ class BaseRenderer(ABC, Generic[_T]):
             media_io_kwargs=media_io_kwargs,
         )
 
-    def render_chat(
+    def render_chat_prompts(
         self,
         conversations: Sequence[list["ChatCompletionMessageParam"]],
         chat_params: ChatParams,
-        tok_params: TokenizeParams | None = None,
+        tok_params: TokenizeParams,
         *,
         prompt_extras: dict[str, Any] | None = None,
-        skip_mm_cache: bool = False,
-    ):
-        arrival_time = time.time()
-
-        if tok_params is None:
-            tok_params = self.default_chat_tok_params
-
+    ) -> tuple[list[list["ConversationMessage"]], list[TokPrompt]]:
+        """Render and tokenize chat inputs without touching the MM cache."""
         prompt_extras = dict(prompt_extras or {})
         chat_params = self._prepare_chat_params(chat_params, prompt_extras)
 
@@ -1727,6 +1722,25 @@ class BaseRenderer(ABC, Generic[_T]):
         tok_prompts = self.tokenize_prompts(dict_prompts, tok_params)
         self._apply_prompt_extras(tok_prompts, prompt_extras)
 
+        return out_conversations, tok_prompts
+
+    def render_chat(
+        self,
+        conversations: Sequence[list["ChatCompletionMessageParam"]],
+        chat_params: ChatParams,
+        tok_params: TokenizeParams | None = None,
+        *,
+        prompt_extras: dict[str, Any] | None = None,
+        skip_mm_cache: bool = False,
+    ):
+        arrival_time = time.time()
+
+        if tok_params is None:
+            tok_params = self.default_chat_tok_params
+
+        out_conversations, tok_prompts = self.render_chat_prompts(
+            conversations, chat_params, tok_params, prompt_extras=prompt_extras
+        )
         eng_prompts = [
             self.process_for_engine(
                 prompt, arrival_time, skip_mm_cache=skip_mm_cache, tok_params=tok_params
