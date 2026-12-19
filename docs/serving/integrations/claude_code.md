@@ -63,6 +63,17 @@ The environment variables:
 !!! warning
     Claude Code recently started injecting a per-request hash in the system prompt, which can defeat [prefix caching](../../design/prefix_caching.md) because the prompt changes on every request, causing greatly reduced performance. This is addressed automatically in vLLM versions > 0.17.1 but for older versions `"CLAUDE_CODE_ATTRIBUTION_HEADER": "0"` should be added to the `"env"` section of `~/.claude/settings.json` (see this [blog post](https://unsloth.ai/docs/basics/claude-code#fixing-90-slower-inference-in-claude-code) from Unsloth).
 
+## Qwen4 Tool Search
+
+With the Python frontend, Qwen4 accepts Claude Code's `tool_reference` results.
+Its renderer converts each reference to JSON text containing the tool name and,
+when present in the request's `tools`, the matching function definition including
+its parameter schema. Unmatched references retain only their name. This also
+applies to references sent directly to `/v1/chat/completions`.
+
+This adaptation is specific to Qwen4's native encoder. The Rust frontend does
+not use the Python renderer and is not covered by this support.
+
 ## Testing the Setup
 
 Once Claude Code launches, try a simple prompt to verify the connection:
