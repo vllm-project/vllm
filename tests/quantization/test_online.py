@@ -4645,19 +4645,20 @@ def test_online_int4_moe_is_rocm_only(monkeypatch) -> None:
     not current_platform.is_rocm(), reason="int4_per_group_32 MoE is ROCm-only."
 )
 @pytest.mark.parametrize(
-    ("source", "activation", "aiter", "num_tokens"),
+    ("source", "activation", "aiter", "num_tokens", "llama4_routing"),
     [
-        *(("fp8", "silu", True, n) for n in (1, 16, 256, 4096)),
-        ("fp8", "silu", False, 16),
+        *(("fp8", "silu", True, n, False) for n in (1, 16, 256, 4096)),
+        ("fp8", "silu", False, 16, False),
         *(
-            ("mxfp4", activation, aiter, n)
+            ("mxfp4", activation, aiter, n, False)
             for activation in ("silu", "situ")
             for aiter in (True, False)
             for n in (1, 256)
         ),
-        ("bf16", "silu", True, 1),
-        ("bf16", "silu", True, 256),
-        ("bf16", "silu", False, 16),
+        ("bf16", "silu", True, 1, False),
+        ("bf16", "silu", True, 256, False),
+        ("bf16", "silu", False, 16, False),
+        *(("bf16", "silu", True, n, True) for n in (1, 256)),
     ],
 )
 @pytest.mark.skip_global_cleanup
@@ -4667,6 +4668,7 @@ def test_online_int4_moe_matches_reference(
     activation,
     aiter,
     num_tokens,
+    llama4_routing,
     tmp_path,
     default_vllm_config,
     workspace_init,
@@ -4674,9 +4676,12 @@ def test_online_int4_moe_matches_reference(
 ) -> None:
     """`int4_per_group_32` MoE from block-FP8, MXFP4 (Kimi-K3) and bf16
     checkpoints, on the backend the oracle selects, against a float32 MoE over
-    the same int4 weights."""
+    the same int4 weights. `llama4_routing` is top-1 with the router weight
+    applied to the input."""
     set_aiter_moe(aiter)
     _, scale_name, (num_experts, hidden, inter, top_k) = _INT4_MOE_SOURCES[source]
+    if llama4_routing:
+        top_k = 1
     quant_config = _int4_moe_quant_config(tmp_path, default_vllm_config, source)
     with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
         runner = FusedMoEFactory(
@@ -4688,6 +4693,7 @@ def test_online_int4_moe_matches_reference(
             quant_config=quant_config,
             prefix="model.layers.0.mlp.experts",
             activation=activation,
+            apply_router_weight_on_input=llama4_routing,
             **(_INT4_SITU_BETAS if activation == "situ" else {}),
         )
     method = runner._quant_method
@@ -4730,10 +4736,17 @@ def test_online_int4_moe_matches_reference(
         num_tokens, hidden, device=DEVICE, generator=gen, dtype=torch.bfloat16
     )
     logits = torch.randn(num_tokens, num_experts, device=DEVICE, generator=gen)
-    topk_weights, topk_ids = torch.topk(logits.softmax(-1), top_k, dim=-1)
-    topk_weights /= topk_weights.sum(-1, keepdim=True)
+    if llama4_routing:
+        # Llama4MoE.custom_routing_function: sigmoid of the top-1 logit.
+        topk_weights, topk_ids = torch.topk(logits, 1, dim=-1)
+        topk_weights = topk_weights.sigmoid()
+    else:
+        topk_weights, topk_ids = torch.topk(logits.softmax(-1), top_k, dim=-1)
+        topk_weights /= topk_weights.sum(-1, keepdim=True)
     out = method.apply(layer, x, topk_weights, topk_ids, None, None)
     assert isinstance(out, torch.Tensor) and out.shape == x.shape
+    if llama4_routing:
+        x, topk_weights = x * topk_weights.to(x.dtype), torch.ones_like(topk_weights)
     ref = _int4_reference_moe(x, w13_ref, w2_ref, topk_weights, topk_ids, activation)
     assert ((out.float() - ref).norm() / ref.norm()).item() < 0.02
 
