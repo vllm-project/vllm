@@ -81,6 +81,25 @@ def replicated_vocab_table_enabled() -> bool:
     return akr is not None and akr.ergo_replicated_vocab_table
 
 
+def pcie_only_gfx950(tp: Any) -> bool:
+    """Whether the GPUs of TP group `tp` are gfx950 without xGMI links between
+    them (MI350P: PCIe only). Collective over `tp.cpu_group` on gfx950."""
+    import torch
+    import torch.distributed as dist
+
+    from vllm.platforms import current_platform
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        return False
+    physical_id = current_platform.visible_device_id_to_physical_device_id(
+        torch.accelerator.current_device_index()
+    )
+    physical_ids = [None] * tp.world_size
+    dist.all_gather_object(physical_ids, physical_id, group=tp.cpu_group)
+    return not current_platform.is_fully_connected(physical_ids)
+
+
 # The `amd_kernels` entries each Ergo route calls, to tell an `amd_kernels` that
 # predates a route (e.g. the release `docker/Dockerfile.rocm` pins) from one with it.
 _ATT, _SKINNY, _MLP = (
