@@ -103,7 +103,7 @@ def parse_tool_calls(text: str, *, strict: bool = False) -> list[dict]:
     # Tier 1: Standard format with special tokens.
     # <|tool_call>call:name{args}<tool_call|>
     # Note: Some Gemma4 models emit <turn|> instead of <tool_call|>.
-    standard_pattern = r"<\|tool_call\>call:(\w+)\{(.*?)\}(?:<tool_call\|>|<turn\|>)"
+    standard_pattern = r"<\|tool_call\>call:([\w.-]+)\{(.*?)\}(?:<tool_call\|>|<turn\|>)"
     for match in re.finditer(standard_pattern, text, re.DOTALL):
         name, args_str = match.group(1), match.group(2)
         results.append(
@@ -118,7 +118,7 @@ def parse_tool_calls(text: str, *, strict: bool = False) -> list[dict]:
 
     # Tier 2: Fallback for known Gemma4 output variations.
     # Matches: <call>name{args}, call:name{args}, or bare call:name{args}<eos>
-    fallback_pattern = r"(?:<call>|(?:^|\s)call:)(\w+)\{(.*?)\}"
+    fallback_pattern = r"(?:<call>|(?:^|\s)call:)([\w.-]+)\{(.*?)\}"
     for match in re.finditer(fallback_pattern, text, re.DOTALL):
         name, args_str = match.group(1), match.group(2)
         results.append(
