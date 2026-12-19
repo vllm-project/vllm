@@ -826,3 +826,103 @@ async def test_fetch_image_cache_evicted_after_stat(cached_image_eviction, use_a
     assert _image_equals(image, expected)
     assert cache_path.read_bytes() == cached_bytes
     assert _image_equals(reader.fetch_image(url), expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_fetch_video_with_audio_loads_source_once(
+    monkeypatch: pytest.MonkeyPatch, use_async: bool
+):
+    import vllm.multimodal.media.connector as connector_module
+
+    payload = b"shared-video-payload"
+    budget = MediaRequestDownloadBudget()
+    connector = MediaConnector(download_budget=budget)
+    calls: list[str] = []
+
+    def get_bytes(url: str, **kwargs: object) -> bytes:
+        calls.append(url)
+        budget.charge(len(payload))
+        return payload
+
+    async def async_get_bytes(url: str, **kwargs: object) -> bytes:
+        calls.append(url)
+        budget.charge(len(payload))
+        return payload
+
+    monkeypatch.setattr(connector, "_get_cached_bytes", lambda _url: None)
+    monkeypatch.setattr(connector, "_put_cached_bytes", lambda _url, _data: None)
+    monkeypatch.setattr(connector.connection, "get_bytes", get_bytes)
+    monkeypatch.setattr(connector.connection, "async_get_bytes", async_get_bytes)
+
+    seen_video: list[bytes] = []
+    seen_audio: list[bytes] = []
+    monkeypatch.setattr(
+        connector_module.VideoMediaIO,
+        "load_bytes",
+        lambda _self, data: seen_video.append(data) or "video",
+    )
+    monkeypatch.setattr(
+        connector_module.AudioMediaIO,
+        "load_bytes",
+        lambda _self, data: seen_audio.append(data) or ("audio", 16000),
+    )
+
+    url = "https://example.test/video.mp4"
+    if use_async:
+        video, audio = await connector.fetch_video_with_audio_async(url)
+    else:
+        video, audio = connector.fetch_video_with_audio(url)
+
+    assert calls == [url]
+    assert video == "video"
+    assert audio == ("audio", 16000)
+    assert seen_video == [payload]
+    assert seen_audio == [payload]
+    assert budget.used == len(payload)
+
+
+@pytest.mark.parametrize("url_kind", ["data", "file"])
+def test_fetch_video_with_audio_shares_data_and_file_urls(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, url_kind: str
+):
+    import vllm.multimodal.media.connector as connector_module
+
+    payload = b"shared-video-payload"
+    if url_kind == "data":
+        url = "data:video/mp4;base64," + base64.b64encode(payload).decode()
+    else:
+        video_path = tmp_path / "video.mp4"
+        video_path.write_bytes(payload)
+        url = video_path.as_uri()
+
+    connector = MediaConnector(allowed_local_media_path=str(tmp_path))
+    seen_video: list[bytes] = []
+    seen_audio: list[bytes] = []
+    monkeypatch.setattr(
+        connector_module.VideoMediaIO,
+        "load_bytes",
+        lambda _self, data: seen_video.append(data) or "video",
+    )
+    monkeypatch.setattr(
+        connector_module.AudioMediaIO,
+        "load_bytes",
+        lambda _self, data: seen_audio.append(data) or ("audio", 16000),
+    )
+
+    video, audio = connector.fetch_video_with_audio(url)
+
+    assert video == "video"
+    assert audio == ("audio", 16000)
+    assert seen_video == [payload]
+    assert seen_audio == [payload]
+
+
+def test_fetch_video_data_url_enforces_file_size():
+    payload = b"\x00" * (MiB_bytes + 1)
+    url = "data:video/mp4;base64," + base64.b64encode(payload).decode()
+    connector = MediaConnector(media_io_kwargs={"video": {"max_filesize_mb": 1}})
+
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb") as exc_info:
+        connector.fetch_video(url)
+    assert exc_info.value.parameter == "max_filesize_mb"

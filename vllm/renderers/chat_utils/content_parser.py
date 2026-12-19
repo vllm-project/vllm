@@ -4,7 +4,7 @@ import asyncio
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
 from typing import TYPE_CHECKING, Any, Final
 
 import torch
@@ -13,8 +13,7 @@ from typing_extensions import override
 
 from vllm import envs
 from vllm.config import ModelConfig
-from vllm.connections import MediaFetchDeadlineExceededError
-from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
+from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
 from vllm.multimodal.utils import get_load_audio_from_video
 from vllm.renderers.embed_utils import (
@@ -288,16 +287,20 @@ class MultiModalContentParser(BaseMultiModalContentParser):
 
     def parse_video(self, video_url: str | None, uuid: str | None = None) -> None:
         self._tracker._validate_add("video")
-        audio_url = (
-            video_url
-            if video_url
-            and _loads_audio_from_video(
-                self._tracker.model_config, self._mm_processor_kwargs
-            )
-            else None
-        )
-        if audio_url is not None:
+        if video_url and _loads_audio_from_video(
+            self._tracker.model_config, self._mm_processor_kwargs
+        ):
             self._tracker._validate_add("audio")
+            video, audio = self._connector.fetch_video_with_audio(
+                video_url,
+                video_processor=self._tracker.video_processor_name,
+                video_io_defaults=self._tracker.video_io_defaults,
+            )
+            placeholder = self._tracker.add("video", (video, uuid))
+            self._add_placeholder("video", placeholder)
+            audio_placeholder = self._tracker.add("audio", (audio, uuid))
+            self._add_placeholder("audio", audio_placeholder)
+            return
 
         video = (
             self._connector.fetch_video(
@@ -308,19 +311,8 @@ class MultiModalContentParser(BaseMultiModalContentParser):
             if video_url
             else None
         )
-
         placeholder = self._tracker.add("video", (video, uuid))
         self._add_placeholder("video", placeholder)
-
-        if audio_url is not None:
-            try:
-                audio = self._connector.fetch_audio(audio_url)
-            except VLLMUnprocessableEntityError as exc:
-                if isinstance(exc.__cause__, MediaFetchDeadlineExceededError):
-                    exc.parameter = "video_url"
-                raise
-            audio_placeholder = self._tracker.add("audio", (audio, uuid))
-            self._add_placeholder("audio", audio_placeholder)
 
     def parse_video_embeds(
         self,
@@ -540,19 +532,32 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
         return video, uuid
 
     def parse_video(self, video_url: str | None, uuid: str | None = None) -> None:
-        placeholder = self._tracker.add(
-            "video", partial(self._video_with_uuid_async, video_url, uuid)
-        )
-        self._add_placeholder("video", placeholder)
-
         # `load_audio_from_video` is replacing `use_audio_in_video` in Transformers
         if video_url and _loads_audio_from_video(
             self._tracker.model_config, self._mm_processor_kwargs
         ):
-            audio_placeholder = self._tracker.add(
-                "audio", partial(self._audio_with_uuid_async, video_url, uuid)
+            fetch = partial(
+                self._connector.fetch_video_with_audio_async,
+                video_url,
+                video_processor=self._tracker.video_processor_name,
+                video_io_defaults=self._tracker.video_io_defaults,
             )
+            # Both placeholders await one task, so the video is fetched once.
+            shared = cache(lambda: asyncio.ensure_future(fetch()))
+
+            async def part(index: int) -> tuple[Any, str | None]:
+                return (await shared())[index], uuid
+
+            video_placeholder = self._tracker.add("video", partial(part, 0))
+            self._add_placeholder("video", video_placeholder)
+            audio_placeholder = self._tracker.add("audio", partial(part, 1))
             self._add_placeholder("audio", audio_placeholder)
+            return
+
+        placeholder = self._tracker.add(
+            "video", partial(self._video_with_uuid_async, video_url, uuid)
+        )
+        self._add_placeholder("video", placeholder)
 
     def parse_video_embeds(
         self,

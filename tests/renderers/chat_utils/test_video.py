@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from http import HTTPStatus
-from io import BytesIO
 
 import pytest
 import requests
 import torch
 
 import vllm.envs as envs
-from tests.multimodal.utils import create_long_gop_video
 from vllm.config import ModelConfig
 from vllm.connections import MediaFetchDeadlineExceededError
 from vllm.entrypoints.serve.exception_handling.error_response import (
@@ -115,18 +113,7 @@ def test_parse_chat_messages_media_deadline_reports_url_field(
             "video_url": {"url": "https://media.invalid/video"},
         }
 
-    video_response = None
-    if load_audio_from_video:
-        # Decode a valid video first, then time out fetching its soundtrack.
-        video_response = requests.Response()
-        video_response.status_code = HTTPStatus.OK
-        video_response.raw = BytesIO(create_long_gop_video(num_frames=2))
-
     def fetch(*args: object, **kwargs: object) -> requests.Response:
-        nonlocal video_response
-        if video_response is not None:
-            response, video_response = video_response, None
-            return response
         raise MediaFetchDeadlineExceededError("Media fetch exceeded its time limit")
 
     monkeypatch.setattr(envs, "VLLM_MEDIA_CACHE", "")
@@ -144,6 +131,62 @@ def test_parse_chat_messages_media_deadline_reports_url_field(
     assert error.code == HTTPStatus.UNPROCESSABLE_ENTITY
     assert error.param == parameter
     assert "Media fetch exceeded its time limit" in error.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_parse_chat_messages_video_audio_fetches_once(
+    qwen25omni_model_config_mm_interleaved: ModelConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    from vllm.multimodal.media.connector import MediaConnector
+
+    calls: list[str] = []
+    video = object()
+    audio = object()
+
+    def fetch_video_with_audio(self, video_url, **kwargs):
+        calls.append(video_url)
+        return video, audio
+
+    async def fetch_video_with_audio_async(self, video_url, **kwargs):
+        calls.append(video_url)
+        return video, audio
+
+    monkeypatch.setattr(
+        MediaConnector, "fetch_video_with_audio", fetch_video_with_audio
+    )
+    monkeypatch.setattr(
+        MediaConnector, "fetch_video_with_audio_async", fetch_video_with_audio_async
+    )
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "video_url",
+                    "video_url": {"url": "https://media.invalid/video"},
+                }
+            ],
+        }
+    ]
+    kwargs = {
+        "content_format": "string",
+        "mm_processor_kwargs": {"load_audio_from_video": True},
+    }
+    if use_async:
+        _, mm_data, _ = await parse_chat_messages_async(
+            messages, qwen25omni_model_config_mm_interleaved, **kwargs
+        )
+    else:
+        _, mm_data, _ = parse_chat_messages(
+            messages, qwen25omni_model_config_mm_interleaved, **kwargs
+        )
+
+    assert calls == ["https://media.invalid/video"]
+    assert_mm_data_inputs(mm_data, {"video": 1, "audio": 1})
 
 
 def test_parse_chat_messages_empty_video_embeds_with_uuid(

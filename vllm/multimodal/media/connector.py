@@ -10,6 +10,7 @@ import os
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.request import url2pathname
@@ -17,6 +18,7 @@ from urllib.request import url2pathname
 import aiohttp
 import numpy as np
 import numpy.typing as npt
+import pybase64
 import requests
 import torch
 from PIL import Image, UnidentifiedImageError
@@ -368,11 +370,7 @@ class MediaConnector:
         ext = Path(url.split("?", 1)[0]).suffix or ""
         return Path(self._media_cache_dir) / f"{url_hash}{ext}"  # type: ignore[arg-type]
 
-    def _load_data_url(
-        self,
-        url: str,
-        media_io: MediaIO[_M],
-    ) -> _M:  # type: ignore[type-var]
+    def _parse_data_url(self, url: str) -> tuple[str, str]:
         # Format per RFC 2397:
         # data:[<mediatype>][;<param>=<value>]*[;base64],<data>
         data_spec, sep, data = url[5:].partition(",")
@@ -385,14 +383,17 @@ class MediaConnector:
             msg = "Only base64 data URLs are supported for now."
             raise NotImplementedError(msg)
 
-        media_type = media_type.partition(";")[0]
-        return media_io.load_base64(media_type, data)
+        return media_type.partition(";")[0], data
 
-    def _load_file_url(
+    def _load_data_url(
         self,
-        url_spec: Url,
+        url: str,
         media_io: MediaIO[_M],
     ) -> _M:  # type: ignore[type-var]
+        media_type, data = self._parse_data_url(url)
+        return media_io.load_base64(media_type, data)
+
+    def _resolve_file_path(self, url_spec: Url) -> Path:
         allowed_local_media_path = self.allowed_local_media_path
         if allowed_local_media_path is None:
             raise VLLMValidationError(
@@ -407,8 +408,119 @@ class MediaConnector:
                 f"The file path {filepath} must be a subpath "
                 f"of `--allowed-local-media-path {allowed_local_media_path}`."
             )
+        return filepath
 
-        return media_io.load_file(filepath)
+    def _load_file_url(
+        self,
+        url_spec: Url,
+        media_io: MediaIO[_M],
+    ) -> _M:  # type: ignore[type-var]
+        return media_io.load_file(self._resolve_file_path(url_spec))
+
+    def _load_http_bytes(
+        self,
+        url: str,
+        url_spec: Url,
+        *,
+        max_bytes: int | None,
+        fetch_timeout: int | None,
+        request_field: str,
+    ) -> bytes:
+        cached = self._get_cached_bytes(url)
+        if cached is not None:
+            return cached
+
+        connection = self.connection
+        budget_kwargs = (
+            {"request_budget": self.download_budget}
+            if self.download_budget is not None
+            else {}
+        )
+        try:
+            data = connection.get_bytes(
+                url_spec.url,
+                timeout=fetch_timeout,
+                deadline=(
+                    time.monotonic() + 2 * fetch_timeout
+                    if fetch_timeout is not None
+                    else None
+                ),
+                allow_redirects=envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
+                max_bytes=max_bytes,
+                **budget_kwargs,
+            )
+        except Exception as e:
+            wrapped = _wrap_media_fetch_error(url, e, request_field=request_field)
+            if isinstance(wrapped, VLLMUnprocessableEntityError):
+                raise wrapped from e
+            raise
+
+        self._put_cached_bytes(url, data)
+        return data
+
+    async def _load_http_bytes_async(
+        self,
+        url: str,
+        url_spec: Url,
+        *,
+        max_bytes: int | None,
+        fetch_timeout: int | None,
+        request_field: str,
+    ) -> bytes:
+        loop = asyncio.get_running_loop()
+        cached = await loop.run_in_executor(
+            global_thread_pool, self._get_cached_bytes, url
+        )
+        if cached is not None:
+            return cached
+
+        connection = self.connection
+        budget_kwargs = (
+            {"request_budget": self.download_budget}
+            if self.download_budget is not None
+            else {}
+        )
+        try:
+            data = await connection.async_get_bytes(
+                url_spec.url,
+                timeout=fetch_timeout,
+                deadline=(
+                    time.monotonic() + 2 * fetch_timeout
+                    if fetch_timeout is not None
+                    else None
+                ),
+                allow_redirects=envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
+                max_bytes=max_bytes,
+                **budget_kwargs,
+            )
+        except Exception as e:
+            wrapped = _wrap_media_fetch_error(url, e, request_field=request_field)
+            if isinstance(wrapped, VLLMUnprocessableEntityError):
+                raise wrapped from e
+            raise
+
+        await loop.run_in_executor(
+            global_thread_pool, self._put_cached_bytes, url, data
+        )
+        return data
+
+    @staticmethod
+    def _request_field_for(media_io: MediaIO[Any]) -> str:
+        return next(
+            (
+                f"{modality}_url"
+                for modality, io_type in MODALITY_IO_MAP.items()
+                if isinstance(media_io, io_type)
+            ),
+            "image_url",
+        )
+
+    @staticmethod
+    def _max_bytes(media_ios: tuple[MediaIO[Any], ...]) -> int | None:
+        limits = [
+            limit for io in media_ios if (limit := io.get_max_bytes()) is not None
+        ]
+        return max(limits) if limits else None
 
     def _assert_url_in_allowed_media_domains(self, url_spec: Url) -> None:
         if (
@@ -435,46 +547,13 @@ class MediaConnector:
 
         if url_spec.scheme and url_spec.scheme.startswith("http"):
             self._assert_url_in_allowed_media_domains(url_spec)
-            max_bytes = media_io.get_max_bytes()
-
-            cached = self._get_cached_bytes(url)
-            if cached is not None:
-                return media_io.load_bytes(cached)
-
-            connection = self.connection
-            budget_kwargs = (
-                {"request_budget": self.download_budget}
-                if self.download_budget is not None
-                else {}
+            data = self._load_http_bytes(
+                url,
+                url_spec,
+                max_bytes=media_io.get_max_bytes(),
+                fetch_timeout=fetch_timeout,
+                request_field=self._request_field_for(media_io),
             )
-            try:
-                data = connection.get_bytes(
-                    url_spec.url,
-                    timeout=fetch_timeout,
-                    deadline=(
-                        time.monotonic() + 2 * fetch_timeout
-                        if fetch_timeout is not None
-                        else None
-                    ),
-                    allow_redirects=envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
-                    max_bytes=max_bytes,
-                    **budget_kwargs,
-                )
-            except Exception as e:
-                request_field = next(
-                    (
-                        f"{modality}_url"
-                        for modality, io_type in MODALITY_IO_MAP.items()
-                        if isinstance(media_io, io_type)
-                    ),
-                    "image_url",
-                )
-                wrapped = _wrap_media_fetch_error(url, e, request_field=request_field)
-                if isinstance(wrapped, VLLMUnprocessableEntityError):
-                    raise wrapped from e
-                raise
-
-            self._put_cached_bytes(url, data)
             return media_io.load_bytes(data)
 
         if url_spec.scheme == "file":
@@ -502,44 +581,12 @@ class MediaConnector:
 
         if url_spec.scheme and url_spec.scheme.startswith("http"):
             self._assert_url_in_allowed_media_domains(url_spec)
-            max_bytes = media_io.get_max_bytes()
-
-            cached = await loop.run_in_executor(
-                global_thread_pool, self._get_cached_bytes, url
-            )
-            if cached is not None:
-                future = loop.run_in_executor(
-                    global_thread_pool, media_io.load_bytes, cached
-                )
-                return await future
-
-            connection = self.connection
-            budget_kwargs = (
-                {"request_budget": self.download_budget}
-                if self.download_budget is not None
-                else {}
-            )
-            try:
-                data = await connection.async_get_bytes(
-                    url_spec.url,
-                    timeout=fetch_timeout,
-                    deadline=(
-                        time.monotonic() + 2 * fetch_timeout
-                        if fetch_timeout is not None
-                        else None
-                    ),
-                    allow_redirects=envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
-                    max_bytes=max_bytes,
-                    **budget_kwargs,
-                )
-            except Exception as e:
-                wrapped = _wrap_media_fetch_error(url, e)
-                if isinstance(wrapped, VLLMUnprocessableEntityError):
-                    raise wrapped from e
-                raise
-
-            await loop.run_in_executor(
-                global_thread_pool, self._put_cached_bytes, url, data
+            data = await self._load_http_bytes_async(
+                url,
+                url_spec,
+                max_bytes=media_io.get_max_bytes(),
+                fetch_timeout=fetch_timeout,
+                request_field=self._request_field_for(media_io),
             )
             future = loop.run_in_executor(global_thread_pool, media_io.load_bytes, data)
             return await future
@@ -552,18 +599,121 @@ class MediaConnector:
         msg = "The URL must be either a HTTP, data or file URL."
         raise ValueError(msg)
 
+    def _load_shared_url(
+        self,
+        url: str,
+        media_ios: tuple[MediaIO[Any], ...],
+        *,
+        fetch_timeout: int | None = None,
+    ) -> list[Any]:
+        """Load one URL for several media IOs from a single fetch or read.
+
+        The encoded bytes are downloaded, base64-decoded, or read from disk
+        once and then handed to each IO, so paired video/audio inputs do not
+        fetch the same source twice. Each IO still enforces its own
+        `max_filesize_mb` limit before decoding.
+        """
+        if url[:5].lower() == "data:":
+            media_type, data = self._parse_data_url(url)
+            if media_type.lower() == "video/jpeg":
+                # A JPEG frame sequence is itself a comma-separated base64
+                # payload, so each IO parses the data URL in its own format.
+                return [io.load_base64(media_type, data) for io in media_ios]
+            for io in media_ios:
+                io._validate_base64_size(data)
+            raw = pybase64.b64decode(data, validate=True)
+            return [io.load_bytes(raw) for io in media_ios]
+
+        url_spec = parse_url(url)
+
+        if url_spec.scheme and url_spec.scheme.startswith("http"):
+            self._assert_url_in_allowed_media_domains(url_spec)
+            data = self._load_http_bytes(
+                url,
+                url_spec,
+                max_bytes=self._max_bytes(media_ios),
+                fetch_timeout=fetch_timeout,
+                request_field=self._request_field_for(media_ios[0]),
+            )
+            return [io.load_bytes(data) for io in media_ios]
+
+        if url_spec.scheme == "file":
+            filepath = self._resolve_file_path(url_spec)
+            size = filepath.stat().st_size
+            for io in media_ios:
+                io._validate_encoded_size(size)
+            data = filepath.read_bytes()
+            return [io.load_bytes(data) for io in media_ios]
+
+        msg = "The URL must be either a HTTP, data or file URL."
+        raise ValueError(msg)
+
+    async def _load_shared_url_async(
+        self,
+        url: str,
+        media_ios: tuple[MediaIO[Any], ...],
+        *,
+        fetch_timeout: int | None = None,
+    ) -> list[Any]:
+        loop = asyncio.get_running_loop()
+        if url[:5].lower() != "data:":
+            url_spec = parse_url(url)
+            if url_spec.scheme and url_spec.scheme.startswith("http"):
+                self._assert_url_in_allowed_media_domains(url_spec)
+                data = await self._load_http_bytes_async(
+                    url,
+                    url_spec,
+                    max_bytes=self._max_bytes(media_ios),
+                    fetch_timeout=fetch_timeout,
+                    request_field=self._request_field_for(media_ios[0]),
+                )
+                futures = [
+                    loop.run_in_executor(global_thread_pool, io.load_bytes, data)
+                    for io in media_ios
+                ]
+                return list(await asyncio.gather(*futures))
+
+        future = loop.run_in_executor(
+            global_thread_pool,
+            partial(
+                self._load_shared_url,
+                url,
+                media_ios,
+                fetch_timeout=fetch_timeout,
+            ),
+        )
+        return await future
+
+    def _audio_io(self) -> AudioMediaIO:
+        return AudioMediaIO(
+            decoded_budget=self.decoded_budget, **self.media_io_kwargs.get("audio", {})
+        )
+
+    def _video_io(
+        self,
+        image_mode: str | None = "RGB",
+        video_processor: str | None = None,
+        video_io_defaults: dict[str, Any] | None = None,
+    ) -> VideoMediaIO:
+        image_io = self._image_io(image_mode)
+        video_io_kwargs: dict[str, Any] = {
+            **(video_io_defaults or {}),
+            **self.media_io_kwargs.get("video", {}),
+        }
+        if "video_backend" not in video_io_kwargs and (
+            video_backend := get_video_loader_backend_for_processor(video_processor)
+        ):
+            video_io_kwargs["video_backend"] = video_backend
+        return VideoMediaIO(image_io, **video_io_kwargs)
+
     def fetch_audio(
         self,
         audio_url: str,
     ) -> tuple[np.ndarray, int | float]:
         """Load audio from a URL."""
-        audio_io = AudioMediaIO(
-            decoded_budget=self.decoded_budget, **self.media_io_kwargs.get("audio", {})
-        )
-
         return self.load_from_url(
             audio_url,
-            audio_io,
+            self._audio_io(),
             fetch_timeout=envs.VLLM_AUDIO_FETCH_TIMEOUT,
         )
 
@@ -572,13 +722,9 @@ class MediaConnector:
         audio_url: str,
     ) -> tuple[np.ndarray, int | float]:
         """Asynchronously fetch audio from a URL."""
-        audio_io = AudioMediaIO(
-            decoded_budget=self.decoded_budget, **self.media_io_kwargs.get("audio", {})
-        )
-
         return await self.load_from_url_async(
             audio_url,
-            audio_io,
+            self._audio_io(),
             fetch_timeout=envs.VLLM_AUDIO_FETCH_TIMEOUT,
         )
 
@@ -639,20 +785,9 @@ class MediaConnector:
         video_io_defaults: dict[str, Any] | None = None,
     ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
         """Load video from an HTTP or base64 data URL."""
-        image_io = self._image_io(image_mode)
-        video_io_kwargs = {
-            **(video_io_defaults or {}),
-            **self.media_io_kwargs.get("video", {}),
-        }
-        if "video_backend" not in video_io_kwargs and (
-            video_backend := get_video_loader_backend_for_processor(video_processor)
-        ):
-            video_io_kwargs["video_backend"] = video_backend
-        video_io = VideoMediaIO(image_io, **video_io_kwargs)
-
         return self.load_from_url(
             video_url,
-            video_io,
+            self._video_io(image_mode, video_processor, video_io_defaults),
             fetch_timeout=envs.VLLM_VIDEO_FETCH_TIMEOUT,
         )
 
@@ -670,22 +805,55 @@ class MediaConnector:
         `media_io_kwargs={"image": {"image_mode": None}}` to keep the
         original image mode (e.g. preserving the alpha channel).
         """
-        image_io = self._image_io(image_mode)
-        video_io_kwargs = {
-            **(video_io_defaults or {}),
-            **self.media_io_kwargs.get("video", {}),
-        }
-        if "video_backend" not in video_io_kwargs and (
-            video_backend := get_video_loader_backend_for_processor(video_processor)
-        ):
-            video_io_kwargs["video_backend"] = video_backend
-        video_io = VideoMediaIO(image_io, **video_io_kwargs)
-
         return await self.load_from_url_async(
             video_url,
-            video_io,
+            self._video_io(image_mode, video_processor, video_io_defaults),
             fetch_timeout=envs.VLLM_VIDEO_FETCH_TIMEOUT,
         )
+
+    def fetch_video_with_audio(
+        self,
+        video_url: str,
+        *,
+        image_mode: str | None = "RGB",
+        video_processor: str | None = None,
+        video_io_defaults: dict[str, Any] | None = None,
+    ) -> tuple[
+        MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]],
+        tuple[npt.NDArray, float],
+    ]:
+        """Load a video and its audio track from one fetch of the same URL."""
+        video, audio = self._load_shared_url(
+            video_url,
+            (
+                self._video_io(image_mode, video_processor, video_io_defaults),
+                self._audio_io(),
+            ),
+            fetch_timeout=envs.VLLM_VIDEO_FETCH_TIMEOUT,
+        )
+        return video, audio
+
+    async def fetch_video_with_audio_async(
+        self,
+        video_url: str,
+        *,
+        image_mode: str | None = "RGB",
+        video_processor: str | None = None,
+        video_io_defaults: dict[str, Any] | None = None,
+    ) -> tuple[
+        MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]],
+        tuple[npt.NDArray, float],
+    ]:
+        """Asynchronously load a video and its audio track with one fetch."""
+        video, audio = await self._load_shared_url_async(
+            video_url,
+            (
+                self._video_io(image_mode, video_processor, video_io_defaults),
+                self._audio_io(),
+            ),
+            fetch_timeout=envs.VLLM_VIDEO_FETCH_TIMEOUT,
+        )
+        return video, audio
 
     def fetch_image_embedding(
         self,
