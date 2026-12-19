@@ -2733,12 +2733,22 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
     # when speculative decoding is enabled.
     reorder_batch_threshold: int = 1
 
-    def _validate_dspark_dcp_support(self, supports_dcp_with_varlen: bool) -> None:
+    def _validate_spec_decode_dcp_support(
+        self, supports_dcp_with_varlen: bool
+    ) -> None:
+        """Reject speculative decode + DCP when multi-token queries cannot
+        stay on the decode path.
+
+        Without ``supports_dcp_with_varlen``, DCP forces
+        ``reorder_batch_threshold`` back to 1, so verify rows
+        (``q_len = 1 + num_speculative_tokens``) become prefills. For MLA
+        that combination either fails CUDA-graph capture or silently emits
+        wrong tokens (e.g. TRITON_MLA + ngram). Fail at builder init instead.
+        """
         speculative_config = getattr(self.vllm_config, "speculative_config", None)
         parallel_config = self.vllm_config.parallel_config
         if (
             speculative_config is None
-            or getattr(speculative_config, "method", None) != "dspark"
             or parallel_config.decode_context_parallel_size <= 1
             or not self.kv_cache_spec.dcp_sharded
         ):
@@ -2752,11 +2762,12 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             query_mode = "causal multi-token"
 
         if not supported:
+            method = getattr(speculative_config, "method", None) or "speculative"
             raise ValueError(
                 f"{type(self).__name__} does not support {query_mode} MLA "
-                "attention for DSpark with decode context parallelism. Select "
-                "a backend with explicit DSpark DCP support or set "
-                "decode_context_parallel_size=1."
+                f"attention for {method} with decode context parallelism. "
+                "Select a backend with DCP varlen support "
+                "(e.g. FLASHINFER_MLA) or set decode_context_parallel_size=1."
             )
 
     @staticmethod
@@ -2853,7 +2864,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             getattr(ctx[name], "non_causal_multi_token_decode", False)
             for name in layer_names
         )
-        self._validate_dspark_dcp_support(supports_dcp_with_varlen)
+        self._validate_spec_decode_dcp_support(supports_dcp_with_varlen)
 
         # A draft cache group can have a different head count from the target.
         self.num_heads = get_num_attention_heads_from_layers(
