@@ -52,6 +52,9 @@ class Granite20bFCToolParser(ToolParser):
         self.bot_token = "<function_call>"
         self.tool_start_token = self.bot_token
         self.tool_call_regex = re.compile(r"<function_call>\s*")
+        # Calls followed by another <function_call> do not change; parse them once.
+        self._closed_calls: list[tuple[dict, bool]] = []
+        self._closed_end = 0
 
     def extract_tool_calls(
         self, model_output: str, request: ChatCompletionRequest
@@ -135,13 +138,17 @@ class Granite20bFCToolParser(ToolParser):
         # seen) allows sending the entire tool/ function name at once.
         flags = Allow.ALL if self.current_tool_name_sent else Allow.ALL & ~Allow.STR
         try:
-            tool_call_arr = []
-            is_complete = []
+            tool_call_arr = [call for call, _ in self._closed_calls]
+            is_complete = [complete for _, complete in self._closed_calls]
             try:
-                start_idx = len(self.bot_token)
-                start_idx = consume_space(start_idx, current_text)
+                start_idx = self._closed_end or consume_space(
+                    len(self.bot_token), current_text
+                )
 
                 while start_idx < len(current_text):
+                    if len(tool_call_arr) > len(self._closed_calls):
+                        self._closed_calls.append((tool_call_arr[-1], is_complete[-1]))
+                        self._closed_end = start_idx
                     (obj, end_idx) = partial_json_loads(current_text[start_idx:], flags)
                     is_complete.append(
                         is_complete_json(current_text[start_idx : start_idx + end_idx])
