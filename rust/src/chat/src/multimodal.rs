@@ -2584,18 +2584,15 @@ mod tests {
             AudioSource::InlineBytes,
             "audio".to_owned(),
         ));
-        let audio_support = info.audio.as_ref().unwrap();
-        let preprocessed = info.preprocess_audios(audio_support, &[audio]).await.unwrap();
-        let (replacements, _) = audio_support
-            .spec
-            .build_batch(
-                &info.context,
-                preprocessed,
-                vec!["content:audio".to_owned()],
-                ModelDtype::Float32,
+        let (replacement, _) = info
+            .preprocess_audio_item(
+                info.audio.as_ref().unwrap(),
+                audio,
+                "content:audio".to_owned(),
             )
+            .await
             .unwrap();
-        assert_eq!(replacements[0].tokens, [201463, 200038, 201464]);
+        assert_eq!(replacement.tokens, [201463, 200038, 201464]);
 
         let frame_len = 3 * 28 * 28;
         let video = DecodedRgbVideo::new(
