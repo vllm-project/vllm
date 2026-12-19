@@ -263,3 +263,95 @@ def test_static_fp8_quant_1d_scale(
     torch.testing.assert_close(ref_out.float(), ops_out.float(), rtol=0.12, atol=0.0)
 
     opcheck_fp8_quant(ops_out, x, scale=scale_1d, group_shape=group_shape)
+
+
+@pytest.mark.parametrize("hidden_size", [64, 128, 512, 2048, 4096, 7168, 12288, 24576])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("do_scale_ub", SCALE_UBS)
+@torch.inference_mode()
+def test_dynamic_per_token_fp8_quant_fast_paths(
+    hidden_size: int, dtype: torch.dtype, do_scale_ub: bool
+) -> None:
+    """Cover sub-warp (<=512), single-pass register (<=16384), and streaming
+    (>16384) fast paths against exact PyTorch reference."""
+    set_random_seed(0)
+    num_tokens = 33 if hidden_size <= 8192 else 7
+    x = torch.randn(num_tokens, hidden_size, dtype=dtype, device="cuda")
+    scale_ub = (
+        torch.tensor(0.5, dtype=torch.float32, device="cuda") if do_scale_ub else None
+    )
+    ref_out, ref_scales = ref_dynamic_per_token_quant(x, FP8_DTYPE, scale_ub)
+    ops_out, ops_scales = ops.scaled_fp8_quant(
+        x, scale_ub=scale_ub, use_per_token_if_dynamic=True
+    )
+    torch.testing.assert_close(ref_scales, ops_scales)
+    torch.testing.assert_close(ref_out.float(), ops_out.float())
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_dynamic_per_token_fp8_quant_edge_cases(dtype: torch.dtype) -> None:
+    """Verify non-contiguous strided inputs, all-zero rows, and empty M=0."""
+    set_random_seed(0)
+    for pad in (8, 16):
+        full = torch.randn(19, 512 + pad, dtype=dtype, device="cuda")
+        x = full[:, :512]
+        assert not x.is_contiguous()
+        ops_out, ops_scales = ops.scaled_fp8_quant(x, use_per_token_if_dynamic=True)
+        contig_out, contig_scales = ops.scaled_fp8_quant(
+            x.contiguous(), use_per_token_if_dynamic=True
+        )
+        assert torch.equal(ops_scales, contig_scales)
+        assert torch.equal(ops_out.view(torch.uint8), contig_out.view(torch.uint8))
+
+    # All-zero tokens must produce finite scales and zero bytes (no NaNs).
+    xz = torch.zeros(17, 4096, dtype=dtype, device="cuda")
+    qz, sz = ops.scaled_fp8_quant(xz, use_per_token_if_dynamic=True)
+    assert torch.count_nonzero(qz.view(torch.uint8)) == 0
+    assert torch.isfinite(sz).all()
+
+    # Empty M=0 batch must return cleanly across all three entry points.
+    x0 = torch.empty((0, 128), dtype=dtype, device="cuda")
+    q0_tok, s0_tok = ops.scaled_fp8_quant(x0, use_per_token_if_dynamic=True)
+    assert q0_tok.shape == (0, 128) and s0_tok.shape == (0, 1)
+    q0_stat, _ = ops.scaled_fp8_quant(
+        x0, scale=torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    )
+    assert q0_stat.shape == (0, 128)
+    q0_ten, s0_ten = ops.scaled_fp8_quant(x0)
+    assert q0_ten.shape == (0, 128) and s0_ten.item() == 0.0
+
+
+@pytest.mark.parametrize("hidden_size", [128, 4096, 7168])
+@torch.inference_mode()
+def test_dynamic_per_token_fp8_quant_cudagraph_and_batch_invariance(
+    hidden_size: int,
+) -> None:
+    """Verify CUDA Graph replay determinism and batch-size invariance."""
+    set_random_seed(0)
+    x = torch.randn(128, hidden_size, dtype=torch.bfloat16, device="cuda")
+    ref_out, ref_scales = ops.scaled_fp8_quant(x, use_per_token_if_dynamic=True)
+
+    for m in (1, 16):
+        sub_out, sub_scales = ops.scaled_fp8_quant(
+            x[:m].clone(), use_per_token_if_dynamic=True
+        )
+        assert torch.equal(sub_scales, ref_scales[:m])
+        assert torch.equal(sub_out.view(torch.uint8), ref_out[:m].view(torch.uint8))
+
+    out_g = torch.empty_like(ref_out)
+    scales_g = torch.empty_like(ref_scales)
+    # Warmup before capture
+    torch.ops._C.dynamic_per_token_scaled_fp8_quant(out_g, x, scales_g, None)
+    torch.accelerator.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        torch.ops._C.dynamic_per_token_scaled_fp8_quant(out_g, x, scales_g, None)
+    for _ in range(10):
+        out_g.zero_()
+        scales_g.zero_()
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(scales_g, ref_scales)
+        assert torch.equal(out_g.view(torch.uint8), ref_out.view(torch.uint8))
