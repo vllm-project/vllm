@@ -520,6 +520,89 @@ def test_sampling_replay_config(config, message):
             VllmConfig._verify_sampling_replay_config(config)
 
 
+def _multi_connector(*names: str) -> KVTransferConfig:
+    return KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [{"kv_connector": name, "kv_role": "kv_both"} for name in names]
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("kv_transfer_config", "error"),
+    [
+        pytest.param(None, None, id="none"),
+        pytest.param(
+            KVTransferConfig(kv_connector="SimpleCPUOffloadConnector", kv_role="kv_both"),
+            None,
+            id="simple-cpu-offload",
+        ),
+        pytest.param(
+            _multi_connector("SimpleCPUOffloadConnector"),
+            None,
+            id="multi-simple-cpu-offload",
+        ),
+        pytest.param(
+            KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer"),
+            "got NixlConnector",
+            id="nixl-pd",
+        ),
+        pytest.param(
+            KVTransferConfig(kv_connector="OffloadingConnector", kv_role="kv_both"),
+            "got OffloadingConnector",
+            id="offloading-connector",
+        ),
+        pytest.param(
+            KVTransferConfig(kv_connector="MooncakeStoreConnector", kv_role="kv_both"),
+            "got MooncakeStoreConnector",
+            id="mooncake-store",
+        ),
+        pytest.param(
+            _multi_connector("NixlConnector", "SimpleCPUOffloadConnector"),
+            "got NixlConnector$",
+            id="multi-nixl-and-simple-cpu-offload",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("backend", "num_speculative_tokens"),
+    [(MambaBackendEnum.TRITON, 3), (MambaBackendEnum.FLASHINFER, 0)],
+    ids=["triton-spec", "flashinfer-stp"],
+)
+def test_replayssm_validates_kv_connectors(
+    kv_transfer_config, error, backend, num_speculative_tokens
+):
+    """ReplaySSM accepts only KV connectors that copy whole Mamba pages of
+    finished hashed blocks."""
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            use_replayssm=True,
+            enable_prefix_caching=True,
+            replayssm_buffer_len=16,
+        ),
+        num_speculative_tokens=num_speculative_tokens,
+        model_config=SimpleNamespace(
+            supports_replayssm=True,
+            architecture="NemotronHForCausalLM",
+            dtype=torch.bfloat16,
+        ),
+        mamba_config=SimpleNamespace(
+            backend=backend, enable_stochastic_rounding=False
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, use_ubatching=False
+        ),
+        kv_transfer_config=kv_transfer_config,
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            validate_mamba_cached_kernel(config)
+    else:
+        validate_mamba_cached_kernel(config)
+
+
 def test_kda_recoverssm_derivation_is_revalidated():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
