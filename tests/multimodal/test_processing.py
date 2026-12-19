@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import time
+from collections import Counter
 from collections.abc import Sequence
 from contextlib import nullcontext
 from copy import deepcopy
@@ -31,6 +32,7 @@ from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.multimodal.processing.processor import (
     BaseMultiModalProcessor,
     PlaceholderFeaturesInfo,
+    PromptIndex,
     PromptIndexTargets,
     PromptInsertion,
     PromptReplacement,
@@ -1059,6 +1061,118 @@ def test_apply_matches_many_shared_targets_scales_linearly():
     assert time_ratio < 8, f"Expected linear scaling, got {time_ratio:.1f}x"
 
 
+class _CountingList(list):
+    """Counts the searches done by `index`, keyed by the searched token."""
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        self.index_calls = Counter[int]()
+
+    def index(self, value, *args):
+        self.index_calls[value] += 1
+        return super().index(value, *args)
+
+
+@pytest.mark.parametrize("num_items", [8, 64])
+def test_apply_token_matches_avoids_repeated_searches(num_items):
+    order = range(num_items)[::-1]
+    prompt = _CountingList(token for i in order for token in (0, 1000 + i))
+    mm_prompt_updates = {
+        "image": [
+            [PromptReplacement("image", [1000 + i], [-1 - i]).resolve(i)]
+            for i in range(num_items)
+        ],
+        "audio": [[PromptReplacement("audio", [999], [-999]).resolve(0)]],
+    }
+
+    result, match_result = apply_token_matches(prompt, mm_prompt_updates)
+
+    assert result == [token for i in order for token in (0, -1 - i)]
+    assert match_result == {"image": [0] * num_items, "audio": [None]}
+    assert prompt.index_calls[999] <= 1
+    assert prompt.index_calls.total() <= num_items + 1
+
+
+@pytest.mark.parametrize("extra", [0, 13])
+def test_apply_token_matches_overlapping_targets(extra):
+    # Shortest at the same start, FIFO for ties. Longer matches must be
+    # searched again after each overlap, with few or many distinct rules.
+    targets = [[5, 6, 7], [5, 6], [5], [5]] + [[5, 10 + i] for i in range(extra)]
+    updates = {
+        "image": [
+            [PromptReplacement("image", target, [-1 - i]).resolve(i)]
+            for i, target in enumerate(targets)
+        ]
+    }
+    prompt = [5, 6, 7, 5, 5, 6, 7, 5, 6, 7]
+
+    assert apply_token_matches(prompt, updates) == (
+        [-3, 6, 7, -4, -2, 7, -1],
+        {"image": [0] * 4 + [None] * extra},
+    )
+
+
+def test_apply_token_matches_falls_back_without_consuming_queues():
+    # The last marker needs equality search after earlier hash hits.
+    prompt = [token for i in range(16) for token in (0, i)]
+    prompt[-1] = torch.tensor(15)
+    updates = {
+        "image": [
+            [PromptReplacement("image", [0, i], [i]).resolve(i)] for i in range(16)
+        ]
+    }
+
+    assert apply_token_matches(prompt, updates) == (
+        list(range(16)),
+        {"image": [0] * 16},
+    )
+
+
+def test_apply_token_matches_refreshes_overlapped_alternative():
+    updates = {
+        "image": [
+            [PromptReplacement("image", [1, 2], [7]).resolve(0)],
+            [
+                PromptReplacement("image", [2, 3], [8]).resolve(1),
+                PromptReplacement("image", [3], [9]).resolve(1),
+            ],
+        ]
+    }
+    assert apply_token_matches([1, 2, 3], updates) == ([7, 9], {"image": [0, 1]})
+
+
+@pytest.mark.parametrize(
+    ("target", "expected", "expected_result"),
+    [
+        # Only matches when searching from the start of the prompt
+        (PromptIndexTargets.prefix([1, 2]), [7, 2], None),
+        # Only matches once the first item has been replaced
+        (
+            PromptIndex(
+                lambda prompt, start_idx=0: start_idx or None,
+                lambda tokenizer, prompt, start_idx=0: start_idx or None,
+            ),
+            [7, 8, 2],
+            0,
+        ),
+    ],
+)
+def test_apply_token_matches_resolves_index_targets_from_cursor(
+    target, expected, expected_result
+):
+    """`PromptIndex` targets depend on the search start, so they are resolved
+    again for each lookup rather than reusing an earlier result."""
+    mm_prompt_updates = {
+        "image": [[PromptReplacement("image", [1], [7]).resolve(0)]],
+        "audio": [[PromptInsertion("audio", target, [8]).resolve(0)]],
+    }
+
+    assert apply_token_matches([1, 2], mm_prompt_updates) == (
+        expected,
+        {"image": [0], "audio": [expected_result]},
+    )
+
+
 def test_iter_token_matches_rejects_negative_start_idx():
     with pytest.raises(ValueError, match="non-negative"):
         list(iter_token_matches([1, 2, 3], [2], start_idx=-1))
@@ -1085,6 +1199,34 @@ def test_find_mm_placeholders_avoids_quadratic_false_prefixes():
 
     assert result == {}
     assert elapsed < 0.5, f"find_mm_placeholders took {elapsed:.2f}s, expected < 0.5s"
+
+
+def test_find_mm_placeholders_uses_token_equality():
+    # Scalar tensors compare equal to integers but hash by identity.
+    prompt = [0, torch.tensor(1), 2]
+    updates = {"image": [[PromptReplacement("image", [1], [1, 2]).resolve(0)]]}
+
+    assert find_mm_placeholders(prompt, updates) == {
+        "image": [_placeholder("image", 0, 1, [1, 2])]
+    }
+
+
+def test_find_mm_placeholders_searches_missing_token_once():
+    """A missing placeholder must not be searched again after each found one."""
+    num_items = 20
+    prompt = _CountingList([0, 1] * num_items)
+    mm_prompt_updates = {
+        "image": [
+            [PromptReplacement("image", [1], [1]).resolve(i)] for i in range(num_items)
+        ],
+        "audio": [[PromptReplacement("audio", [9], [9]).resolve(0)]],
+    }
+
+    result = find_mm_placeholders(prompt, mm_prompt_updates)
+
+    assert [p.start_idx for p in result["image"]] == list(range(1, 2 * num_items, 2))
+    assert "audio" not in result
+    assert prompt.index_calls[9] <= 1
 
 
 @pytest.mark.parametrize(

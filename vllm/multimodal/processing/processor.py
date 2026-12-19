@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import heapq
 from abc import ABC, abstractmethod
 from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict, deque
@@ -690,15 +691,125 @@ def _next_priority(queue: _UpdateQueue) -> int:
     return priority
 
 
+def _scan_replacements(
+    prompt: list[int], queues: list[_UpdateQueue]
+) -> list[_MatchedUpdate] | None:
+    """Scan once for many distinct, single-alternative token replacements."""
+    # Do not consume the queues until we know we can use hash lookup.
+    # Other numeric types may compare equal to ints but hash differently.
+    by_target = {}
+    widths: dict[int, set[int]] = {}
+    for queue in queues:
+        _, updates = queue[0]
+        if len(updates) != 1:
+            return None
+        target = updates[0].target
+        if not isinstance(target, list) or not target:
+            return None
+        if any(type(t) is not int for t in target):
+            return None
+        by_target[tuple(target)] = iter(queue)
+        widths.setdefault(target[0], set()).add(len(target))
+
+    # Numbered markers often share a first token; jump directly to it.
+    if len(widths) == 1:
+        matches = iter_token_matches(prompt, list(widths))
+        starts = (m.start_idx for m in matches)
+    else:
+        starts = (i for i, t in enumerate(prompt) if type(t) is not int or t in widths)
+
+    # Match order is (start, end, priority): shortest first at a given
+    # position, then FIFO for identical targets.
+    num_items = sum(map(len, queues))
+    lengths = {token: sorted(sizes) for token, sizes in widths.items()}
+    planned = list[_MatchedUpdate]()
+    end = 0
+    for start in starts:
+        if start < end:
+            continue
+        if type(prompt[start]) is not int:
+            return None
+        for size in lengths[prompt[start]]:
+            if start + size > len(prompt):
+                break
+            key = tuple(prompt[start : start + size])
+            if any(type(t) is not int for t in key):
+                return None
+            queue_iter = by_target.get(key)
+            if queue_iter is None or (head := next(queue_iter, None)) is None:
+                continue
+            priority, updates = head
+            end = start + size
+            match = PromptTargetMatch(start, end)
+            planned.append(_MatchedUpdate(priority, updates[0], 0, match))
+            if len(planned) == num_items:
+                return planned
+            break
+    return planned
+
+
+def _plan_prompt_replacements(
+    queues: list[_UpdateQueue],
+    iter_matches: _IterMatches,
+) -> list[_MatchedUpdate]:
+    """Merge non-empty replacements by (match, priority).
+
+    Earlier alternatives missed the entire suffix. A queued match stays
+    valid until the cursor passes its start, then we recheck that queue.
+    """
+    heap = list[tuple[PromptTargetMatch, int, int, _UpdateQueue]]()
+    planned_updates = list[_MatchedUpdate]()
+    prev_end_idx = 0
+
+    def push_next_match(queue: _UpdateQueue) -> None:
+        queue_match = _find_queue_match(queue, iter_matches, start_idx=prev_end_idx)
+        if queue_match is not None:
+            match, update_idx = queue_match
+            heapq.heappush(heap, (match, _next_priority(queue), update_idx, queue))
+
+    for queue in queues:
+        push_next_match(queue)
+
+    while heap:
+        match, priority, update_idx, queue = heapq.heappop(heap)
+        if match.start_idx >= prev_end_idx:
+            _, updates = queue.popleft()
+            update = updates[update_idx]
+            planned_updates.append(_MatchedUpdate(priority, update, update_idx, match))
+            prev_end_idx = match.end_idx
+
+        if queue:
+            push_next_match(queue)
+
+    return planned_updates
+
+
 def _plan_prompt_updates_with(
     mm_prompt_updates: "MultiModalPromptUpdates",
     iter_matches: _IterMatches,
+    *,
+    token_ids: list[int] | None = None,
 ) -> tuple[list[_MatchedUpdate], "MultiModalPromptUpdatesApplyResult"]:
     """Plan non-overlapping prompt updates before rendering the output."""
     queues = list(_compile_prompt_update_queues(mm_prompt_updates).values())
     result: MultiModalPromptUpdatesApplyResult = {
         modality: [None] * len(items) for modality, items in mm_prompt_updates.items()
     }
+    if all(
+        update.mode == UpdateMode.REPLACE and not isinstance(update.target, PromptIndex)
+        for queue in queues
+        for update in queue[0][1]
+    ):
+        # For a few distinct targets, C-level searches beat a Python scan.
+        replacements = None
+        if token_ids is not None and len(queues) >= 16:
+            replacements = _scan_replacements(token_ids, queues)
+        if replacements is None:
+            replacements = _plan_prompt_replacements(queues, iter_matches)
+        for item in replacements:
+            result[item.update.modality][item.update.item_idx] = item.update_idx
+        return replacements, result
+
     planned_updates = list[_MatchedUpdate]()
     prev_end_idx = 0
 
@@ -793,16 +904,7 @@ def _plan_prompt_updates(
         lambda update, start_idx: update.iter_token_matches(
             prompt, start_idx=start_idx
         ),
-    )
-
-
-def _all_items_found(
-    mm_item_counts: dict[str, int],
-    mm_found_counts: dict[str, int],
-) -> bool:
-    return all(
-        item_idx >= mm_item_counts[modality]
-        for modality, item_idx in mm_found_counts.items()
+        token_ids=prompt,
     )
 
 
@@ -846,7 +948,10 @@ def apply_token_matches(
     """
     token_id_seqs, result = _apply_matches(prompt, mm_prompt_updates)
 
-    return flatten_2d_lists(token_id_seqs), result
+    token_ids = list[int]()
+    for seq in token_id_seqs:
+        token_ids.extend(seq)
+    return token_ids, result
 
 
 def _apply_token_matches_with_placeholders(
@@ -919,47 +1024,62 @@ def _iter_placeholders(
 
     Note that empty matches are ignored.
     """
-    mm_item_counts = {m: len(items) for m, items in mm_prompt_updates.items()}
     item_idx_by_modality = {modality: 0 for modality in mm_prompt_updates}
-
-    if _all_items_found(mm_item_counts, item_idx_by_modality):
-        return
-
     prompt_len = len(prompt)
     start_idx = 0
 
-    # The current (unfound) item's updates for each modality; rebuilt
-    # whenever an item is found. Items are only resolved once the scan
-    # reaches them.
-    candidates: list[tuple[str, ResolvedPromptUpdate, list[int]]] | None = None
+    # First-token locations depend only on the prompt, so they survive
+    # changes to the current item. Refresh only after passing a location.
+    first_token_idxs: dict[int, int] = {}
+    candidates: list[tuple[str, PromptUpdateDetails]] = []
+    first_tokens: list[int] = []
 
     while start_idx < prompt_len:
-        if candidates is None:
-            candidates = [
-                (modality, update, update.content.full)
-                for modality, modality_updates in mm_prompt_updates.items()
-                if item_idx_by_modality[modality] < mm_item_counts.get(modality, 0)
-                for update in modality_updates[item_idx_by_modality[modality]]
-            ]
+        if not candidates:
+            # Only the next item per modality can match. Preserve the
+            # original modality and alternative order for ties.
+            for modality, items in mm_prompt_updates.items():
+                item_idx = item_idx_by_modality[modality]
+                if item_idx >= len(items):
+                    continue
+                for update in items[item_idx]:
+                    content = update.content
+                    if content.full:
+                        candidates.append((modality, content))
+                        first_tokens.append(content.full[0])
             if not candidates:
                 return
 
-        found = False
         first_token = prompt[start_idx]
+        if first_token not in first_tokens:
+            next_idx = prompt_len
+            for token in first_tokens:
+                idx = first_token_idxs.get(token, -1)
+                if idx < start_idx:
+                    try:
+                        idx = prompt.index(token, start_idx)
+                    except ValueError:
+                        idx = prompt_len
+                    first_token_idxs[token] = idx
+                if idx < next_idx:
+                    next_idx = idx
+            if next_idx == prompt_len:
+                return
+            start_idx = next_idx
+            first_token = prompt[start_idx]
 
-        for modality, update, content_tokens_full in candidates:
-            content_len_full = len(content_tokens_full)
-            end_idx_full = start_idx + content_len_full
-
-            if content_len_full == 0 or end_idx_full > prompt_len:
+        for modality, content in candidates:
+            content_tokens_full = content.full
+            if first_token != content_tokens_full[0]:
+                continue
+            end_idx_full = start_idx + len(content_tokens_full)
+            if (
+                end_idx_full > prompt_len
+                or prompt[end_idx_full - 1] != content_tokens_full[-1]
+            ):
                 continue
 
-            # Check the first token before comparing the full slice
-            if (
-                first_token == content_tokens_full[0]
-                and prompt[start_idx:end_idx_full] == content_tokens_full
-            ):
-                content = update.content
+            if prompt[start_idx:end_idx_full] == content_tokens_full:
                 content_is_embed = content.is_embed
                 if content_is_embed is not None:
                     content_is_embed = content_is_embed(content.full)
@@ -975,14 +1095,10 @@ def _iter_placeholders(
                 # Exclude overlapping matches
                 start_idx = end_idx_full
                 item_idx_by_modality[modality] += 1
-                if _all_items_found(mm_item_counts, item_idx_by_modality):
-                    return
-
-                candidates = None
-                found = True
+                candidates.clear()
+                first_tokens.clear()
                 break
-
-        if not found:
+        else:
             start_idx += 1
 
 
