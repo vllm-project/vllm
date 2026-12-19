@@ -153,6 +153,32 @@ Request ids can't serve as the key: the router may forward the caller's
 A request without a ``transfer_id`` skips the KV transfer: P frees its
 blocks right away while D prefills locally.
 
+## Profiling the writer
+
+Run one prefill engine and one decode engine on two local GPUs with NIXL
+installed. At each concurrency level, the engines run one warmup batch and
+then `--iters` measured batches. Each batch finishes before the next starts.
+Prefix caching is disabled.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python benchmarks/benchmark_nixl_push.py \
+    --model Qwen/Qwen3-0.6B --concurrency 1 4 8 16 \
+    --input-len 128 --output-len 8 --iters 10
+```
+
+The benchmark reports producer-side p50 and p95 in microseconds.
+
+| Output | Interval |
+| --- | --- |
+| `queue` | Time finished blocks spend in the writer's inbox. |
+| `dequeue to submit` | Time between dequeue and `_xfer_blocks`, including any wait for `PUSH_REG` or a handshake. |
+| `submit` | Time in `_xfer_blocks` setting up descriptors, preparing and posting the WRITE. |
+| `observed completion` | Time from the return of `_xfer_blocks` to the first engine poll that reports `DONE`. |
+| `NIXL post` | NIXL's own post time within `submit`, if telemetry is available. |
+
+The benchmark also reports the share of total `dequeue to submit` time spent
+submitting other WRITEs. Use `--no-profile` for a throughput-only run.
+
 ## Wire format
 
 A push registration is sent as a NIXL notification:
