@@ -101,20 +101,10 @@ async def test_derender_chat_roundtrip(client):
 
 
 def test_derender_xlam_single_tagged_call(tokenizer):
-    """Only calls outside Markdown examples and reasoning can take precedence."""
-    weather = '{"name":"get_weather","arguments":{"city":"Dallas"}}'
-    tag = f"<tool_call>{weather}</tool_call>"
-    array = f"<tool_call>[{weather}]</tool_call>"
-    real = tag.replace("Dallas", "Tokyo")
-    london = weather.replace("Dallas", "London")
-    legacy = f"[TOOL_CALLS][{london}]"
-    invalid = '{"name":"get_weather","arguments":null}'
-    reasoning = f"<think>\n{legacy}\n</think>"
-    mixed = f"<think>Plan</think>Checking.\n{tag}"
-    fenced = f"[TOOL_CALLS][]\n~~~text\n{legacy}\n~~~"
-    empty = "Checking.<tool_call>[]</tool_call>"
-    heading = f"## Example\n    {tag}"
-    indented = f"\n\n    {tag}"
+    text = (
+        'Checking.<tool_call>{"name":"get_weather",'
+        '"arguments":{"city":"Dallas"}}</tool_call>'
+    )
     args = [
         "--enforce-eager",
         "--enable-scale-out",
@@ -122,14 +112,12 @@ def test_derender_xlam_single_tagged_call(tokenizer):
         "--tool-call-parser",
         "xlam",
     ]
-
-    def derender(server: RemoteOpenAIServer, text: str) -> dict:
-        ids = _encode(tokenizer, text)
+    with RemoteOpenAIServer(MODEL_NAME, args) as server:
         response = httpx.post(
             server.url_for("v1/chat/completions/derender"),
             json={
                 "model": MODEL_NAME,
-                "generate_response": _make_generate_response(ids),
+                "generate_response": _make_generate_response(_encode(tokenizer, text)),
                 "chat_request": {
                     "model": MODEL_NAME,
                     "messages": [{"role": "user", "content": "Weather?"}],
@@ -139,51 +127,13 @@ def test_derender_xlam_single_tagged_call(tokenizer):
             },
             timeout=30,
         )
-        assert response.status_code == 200, response.text
-        return response.json()["choices"][0]
-
-    with RemoteOpenAIServer(MODEL_NAME, args) as server:
-        for example in (
-            f"Here is an example:\n\n    {tag}",
-            heading,
-            f"```text\nDemo\n```\n    {tag}",
-            f"````markdown\n```xml\n{tag}\n```\n````",
-            f"> ~~~xml\n> {tag}\n> ~~~",
-            f"- ~~~xml\n  {tag}\n  ~~~",
-            f"# The ` character\nUse `{tag}` here.",
-            f"Use \\``{tag}` here.",
-            f'See [guide](help "The ` character"). Use `{tag}` here.',
-            empty,
-        ):
-            literal = derender(server, example)
-            assert literal["finish_reason"] == "stop", example
-            assert literal["message"]["content"] == example
-            assert not literal["message"].get("tool_calls")
-
-        for text, content, city in (
-            (f"Checking.{tag}", "Checking.", "Dallas"),
-            (f"Checking.\n    {tag}", "Checking.", "Dallas"),
-            (f"{heading}\n\n{real}", heading, "Tokyo"),
-            (f"{indented}\n\n{real}", indented, "Tokyo"),
-            (f"\n    {tag}\n\n{real}", f"\n    {tag}", "Tokyo"),
-            (reasoning + tag, reasoning, "Dallas"),
-            (reasoning + array, reasoning, "Dallas"),
-            (f"{fenced}\n{tag}", fenced, "Dallas"),
-            (f"{mixed}\n{legacy}", mixed, "London"),
-            (legacy + tag, tag, "London"),
-            (f"{legacy}\n{tag}", tag, "London"),
-            (f"{tag}\n[TOOL_CALLS][{london},{invalid}]", tag, "London"),
-            (empty + legacy, empty, "London"),
-            (f"[TOOL_CALLS][]\n{tag}\n{legacy}", f"[TOOL_CALLS][]\n{tag}", "London"),
-            (f"[TOOL_CALLS][]\n{real}", "[TOOL_CALLS][]", "Tokyo"),
-        ):
-            choice = derender(server, text)
-            assert choice["finish_reason"] == "tool_calls", text
-            message = choice["message"]
-            assert message["content"] == content
-            (call,) = message["tool_calls"]
-            assert call["function"]["name"] == "get_weather"
-            assert json.loads(call["function"]["arguments"]) == {"city": city}
+    assert response.status_code == 200, response.text
+    choice = response.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] == "Checking."
+    (call,) = choice["message"]["tool_calls"]
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "Dallas"}
 
 
 @pytest.mark.asyncio

@@ -380,26 +380,19 @@ Recommended flags: `--tool-call-parser internlm --chat-template examples/tool_ch
 The xLAM tool parser is designed to support models that generate tool calls in various JSON formats. It detects function calls in several different output styles:
 
 1. Direct JSON arrays: Output strings that are JSON arrays starting with `[` and ending with `]`
-2. A JSON array following a `<think>...</think>` reasoning block
+2. Thinking tags: Using `<think>...</think>` tags containing JSON arrays
 3. Code blocks: JSON in code blocks (```json ...```)
 4. Tool calls tags: Using `[TOOL_CALLS]` or `<tool_call>...</tool_call>` tags
 
-For non-streaming requests, each `<tool_call>` tag can contain a single JSON
-object or an array of calls. An empty array produces no calls. The following
-output returns `Checking.` as assistant content and one `get_weather` call.
+In non-streaming replies, a final `<tool_call>...</tool_call>` block can also
+contain a single JSON object. For example, the parser returns `Checking.` as
+assistant content and one `get_weather` call for this output.
 
 ```text
 Checking.<tool_call>{"name":"get_weather","arguments":{"city":"Dallas"}}</tool_call>
 ```
 
-The parser supports parallel calls. In non-streaming replies, it ignores calls
-inside reasoning blocks. Tags and `[TOOL_CALLS]` markers in inline code, fenced
-examples and indented Markdown code blocks stay literal.
-
-For mixed formats, the parser prefers a JSON array in a top-level JSON fence,
-then an array after `[TOOL_CALLS]`, then `<tool_call>` tags. Only arrays with
-a valid call take precedence. The parser removes the selected array and its
-marker or fence from the assistant text and leaves the other examples intact.
+Parallel function calls are supported, and the parser can effectively separate text content from tool calls.
 
 Supported models:
 

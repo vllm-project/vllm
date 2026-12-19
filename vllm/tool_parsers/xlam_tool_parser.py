@@ -2,13 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa
 import json
-from collections.abc import Iterator, Sequence
-from itertools import accumulate
+from collections.abc import Sequence
 from typing import Any, Optional, Union
 
 import regex as re
-from markdown_it import MarkdownIt
-from markdown_it.rules_inline import StateInline
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
@@ -31,82 +28,6 @@ from vllm.tokenizers import TokenizerLike
 from vllm.utils import random_uuid
 
 logger = init_logger(__name__)
-
-
-_MARKER = re.compile(r"</?think>|<tool_call>|\[TOOL_CALLS\]")
-_MARKDOWN = MarkdownIt("commonmark", {"html": False}).disable("inline")
-
-
-def _mask_json_ticks(text: str) -> str:
-    decoder = json.JSONDecoder()
-    parts = []
-    pos = 0
-    for match in re.finditer(r"(?:<tool_call>|\[TOOL_CALLS\])\s*", text):
-        if match.start() < pos:
-            continue
-        try:
-            _, end = decoder.raw_decode(text, match.end())
-        except json.JSONDecodeError:
-            continue
-        parts.append(text[pos : match.end()])
-        parts.append(text[match.end() : end].replace("`", "x"))
-        pos = end
-    return "".join(parts) + text[pos:]
-
-
-def _record_marker(state: StateInline, silent: bool) -> bool:
-    # Record markers only when the inline parser reaches them as ordinary text.
-    if not silent and state.src is state.env["source"]:
-        if match := _MARKER.match(state.src, state.pos):
-            state.env["markers"].append(match)
-    return False
-
-
-_MARKDOWN.inline.ruler.before("text", "xlam_marker", _record_marker)
-
-
-def _markers(text: str) -> Iterator[tuple[int, int, str | None]]:
-    """Yield marker offsets or a top-level JSON fence with its payload."""
-    if "```" not in text and not _MARKER.search(text):
-        return
-    if not re.search(r"[\r\n`~\\]|\A[ \t]|\]\(", text):
-        for match in _MARKER.finditer(text):
-            yield match.start(), match.end(), None
-        return
-
-    # Reasoning and JSON strings can contain backticks unrelated to the reply.
-    # Keep the original offsets for slicing JSON, including CRLF and indentation.
-    offset = 0
-    if reasoning := re.match(r"(?:[ \t]*[\r\n])* {0,3}<think>.*?</think>", text, re.S):
-        offset = reasoning.end()
-        yield offset - len("</think>"), offset, None
-        text = text[offset:]
-    lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", text)
-    offsets = list(accumulate(map(len, lines), initial=offset))
-    for token in _MARKDOWN.parse(text):
-        if not token.map:
-            continue
-        first, last = token.map
-        start, end = offsets[first], offsets[last]
-        if token.type == "inline":
-            block = "".join(lines[first:last])
-            block = block.replace("\r\n", " \n").replace("\r", "\n")
-            if "`" in block:
-                block = _mask_json_ticks(block)
-            markers: list[re.Match] = []
-            _MARKDOWN.inline.parse(
-                block, _MARKDOWN, {"source": block, "markers": markers}, []
-            )
-            for match in markers:
-                yield start + match.start(), start + match.end(), None
-        elif (
-            token.type == "fence"
-            and token.level == 0
-            and token.markup == "```"
-            and token.info.strip() in ("", "json")
-            and re.fullmatch(r"`{3,}", lines[last - 1].strip())
-        ):
-            yield start, end, token.content
 
 
 class xLAMToolParser(ToolParser):
@@ -200,116 +121,56 @@ class xLAMToolParser(ToolParser):
         # If no tool calls found, return the original output as content
         return model_output, None
 
-    @staticmethod
-    def _valid_call(call: object) -> bool:
-        if not isinstance(call, dict):
-            return False
-        name = call.get("name")
-        args = call.get("arguments")
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except json.JSONDecodeError:
-                return False
-        return isinstance(name, str) and bool(name.strip()) and isinstance(args, dict)
-
-    def _parse_complete(self, text: str) -> tuple[str | None, list[dict]]:
-        decoder = json.JSONDecoder()
-
-        def direct_array(start: int) -> list | None:
-            if not re.match(r"\s*\[", text, pos=start):
-                return None
-            try:
-                return json.loads(text[start:])
-            except json.JSONDecodeError:
-                return None
-
-        if (array := direct_array(0)) is not None:
-            return None, [call for call in array if self._valid_call(call)]
-
-        tagged: list[tuple[int, int, list[dict]]] = []
-        legacy = None
-        priority = (False, False)
-        thinking = False
-        pos = 0
-        for start, end, fence in _markers(text):
-            if start < pos:
-                continue
-            marker = text[start:end]
-            if marker == "<think>":
-                thinking = True
-                continue
-            if marker == "</think>":
-                if not thinking:
-                    # The prompt can supply the opening <think>.
-                    tagged.clear()
-                    legacy = None
-                    priority = (False, False)
-                thinking = False
-                if (array := direct_array(end)) is not None:
-                    return text[:end], [c for c in array if self._valid_call(c)]
-                continue
-            if thinking:
-                continue
-
-            try:
-                if fence is not None:
-                    data = json.loads(fence)
-                    pos = end
-                else:
-                    value = re.search(r"\S", text, pos=end)
-                    if not value:
-                        break
-                    data, pos = decoder.raw_decode(text, value.start())
-            except json.JSONDecodeError:
-                continue
-            if marker == "<tool_call>":
-                closing = re.match(r"\s*</tool_call>", text, pos=pos)
-                if not closing:
-                    continue
-                pos = closing.end()
-                items = data if isinstance(data, list) else [data]
-                calls = [c for c in items if self._valid_call(c)]
-                if calls or not items:
-                    tagged.append((start, pos, calls))
-            elif isinstance(data, list):
-                calls = [c for c in data if self._valid_call(c)]
-                if fence is None and not re.match(
-                    r"[ \t]*(?:[\r\n]|\Z|<tool_call>)", text, pos=pos
-                ):
-                    continue
-                rank = (bool(calls), fence is not None)
-                if (calls or not data) and (legacy is None or rank > priority):
-                    legacy = (start, pos, calls)
-                    priority = rank
-
-        if legacy and (legacy[2] or not tagged):
-            start, end, calls = legacy
-            if start == 0 and text.startswith("[TOOL_CALLS]"):
-                newline = re.match(r"[ \t]*(?:\r\n?|\n)", text, pos=end)
-                if newline:
-                    end = newline.end()
-            return (text[:start] + text[end:]).rstrip(), calls
-        if not tagged:
-            return text, []
-
-        content_parts = []
-        calls = []
-        pos = 0
-        for start, end, items in tagged:
-            content_parts.append(text[pos:start])
-            calls.extend(items)
-            pos = end
-        content_parts.append(text[pos:])
-        return "".join(content_parts).rstrip(), calls
-
     def extract_tool_calls(
         self, model_output: str, request: ChatCompletionRequest
     ) -> ExtractedToolCallInformation:
+        """
+        Extract tool calls from a complete model output.
+        """
         try:
-            content, tool_calls_data = self._parse_complete(model_output)
+            # Preprocess the model output
+            content, potential_tool_calls = self.preprocess_model_output(model_output)
+
+            if not potential_tool_calls:
+                return ExtractedToolCallInformation(
+                    tools_called=False, tool_calls=[], content=content
+                )
+
+            # Parse the potential tool calls as JSON
+            tool_calls_data = json.loads(potential_tool_calls)
+
+            # A single object must come from a trailing tool tag, not a JSON example.
+            if isinstance(tool_calls_data, dict):
+                tag = f"<tool_call>{potential_tool_calls}</tool_call>"
+                prefix, marker, suffix = model_output.rpartition(tag)
+                content = model_output
+                if (
+                    marker
+                    and not suffix.strip()
+                    and "<think>" not in prefix.rpartition("</think>")[2]
+                ):
+                    content = prefix.rstrip()
+                    tool_calls_data = [tool_calls_data]
+
+            if not isinstance(tool_calls_data, list):
+                logger.debug("Tool calls data is not an array")
+                return ExtractedToolCallInformation(
+                    tools_called=False,
+                    tool_calls=[],
+                    content=content or model_output,
+                )
+
             tool_calls: list[ToolCall] = []
+
             for idx, call in enumerate(tool_calls_data):
+                if (
+                    not isinstance(call, dict)
+                    or "name" not in call
+                    or "arguments" not in call
+                ):
+                    logger.debug("Invalid tool call format at index %d", idx)
+                    continue
+
                 tool_call = ToolCall(
                     id=f"call_{idx}_{random_uuid()}",
                     type="function",
