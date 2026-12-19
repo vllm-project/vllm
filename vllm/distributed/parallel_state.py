@@ -54,6 +54,7 @@ from vllm.distributed.utils import (
     create_tcp_store,
     get_cached_tcp_store_client,
     stateless_destroy_torch_distributed_process_group,
+    wait_for_tcp_store,
 )
 from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -2047,6 +2048,8 @@ def init_distributed_environment(
             store = torch.distributed.FileStore(
                 distributed_init_method.removeprefix("file://"), world_size
             )
+        if store is None and rank > 0 and distributed_init_method.startswith("tcp://"):
+            wait_for_tcp_store(distributed_init_method, backend, timeout)
         if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
             # split_group needs local_rank early to compute device_id for
             # the eager init. local_rank is not available in torch

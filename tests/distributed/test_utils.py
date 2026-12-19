@@ -2,19 +2,87 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import socket
+from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 import ray
 import torch
 
 import vllm.envs as envs
+from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+from vllm.distributed.parallel_state import init_distributed_environment
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.system_utils import update_environment_variables
 
 from ..utils import multi_gpu_test
+
+
+def test_wait_for_late_tcp_store(caplog_vllm):
+    """DNS can become ready before the head starts listening."""
+    from vllm.distributed.utils import wait_for_tcp_store
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        host, port = listener.getsockname()
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+
+        def lookups():
+            yield socket.gaierror(socket.EAI_NONAME, "head not registered")
+            yield addresses
+            listener.listen()
+            yield addresses
+
+        with patch("socket.getaddrinfo", side_effect=lookups()):
+            wait_for_tcp_store(f"tcp://head.test:{port}", "gloo", timedelta(seconds=5))
+        assert caplog_vllm.text.count("Waiting for TCPStore") == 1
+        listener.settimeout(1)
+        with listener.accept()[0] as probe:
+            probe.settimeout(1)
+            assert probe.recv(1) == b""
+
+
+def test_multinode_worker_times_out_waiting_for_tcp_store():
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        host, port = reserved.getsockname()
+        parallel = ParallelConfig(
+            distributed_executor_backend="mp",
+            tensor_parallel_size=2,
+            nnodes=2,
+            node_rank=1,
+            master_addr=host,
+            master_port=port,
+        )
+        with (
+            set_current_vllm_config(VllmConfig(parallel_config=parallel)),
+            pytest.raises(torch.distributed.DistNetworkError) as exc,
+        ):
+            init_distributed_environment(
+                world_size=2, rank=1, backend="gloo", timeout=timedelta(milliseconds=50)
+            )
+    assert isinstance(exc.value.__cause__, OSError)
+    assert f"{host}:{port}" in str(exc.value)
+
+
+def test_preload_waits_for_ipv6_tcp_store_without_config(monkeypatch):
+    def unresolved(host, *args):
+        assert host == "::1"
+        raise socket.gaierror(socket.EAI_AGAIN, "address not available")
+
+    monkeypatch.setattr(socket, "getaddrinfo", unresolved)
+    with pytest.raises(torch.distributed.DistNetworkError) as exc:
+        init_distributed_environment(
+            world_size=2,
+            rank=1,
+            distributed_init_method=f"tcp://[::1]:{get_open_port()}",
+            backend="gloo",
+            timeout=timedelta(milliseconds=50),
+        )
+    assert isinstance(exc.value.__cause__, socket.gaierror)
 
 
 def test_stateless_many_to_one_messages_keep_each_senders_rounds():
