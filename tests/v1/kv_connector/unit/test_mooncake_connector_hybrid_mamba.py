@@ -21,6 +21,10 @@ from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from vllm import SamplingParams
 from vllm.config import set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
+    HandoffBackend,
+)
+from vllm.distributed.kv_transfer.kv_connector.handoff.planner import HandoffPlanner
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     KVConnectorRole,
     MooncakeConnector,
@@ -313,9 +317,15 @@ def test_lookahead_hashes_follow_truncated_prefill(
     )
     scheduler = scheduler_cls(config, "test-engine", kv_config)
     # No Mamba checkpoint cut: only the lookahead backoff truncates.
-    scheduler.bind_kv_cache_manager(
-        SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
-    )
+    kv_cache_manager = SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
+    if isinstance(scheduler, HandoffBackend):
+        # Core truncates the prefills a handoff connector hands off.
+        on_new_request = HandoffPlanner(
+            config, kv_config, scheduler, kv_cache_manager
+        ).on_new_request
+    else:
+        scheduler.bind_kv_cache_manager(kv_cache_manager)
+        on_new_request = scheduler.on_new_request
     init_none_hash(sha256)
     hasher = get_request_block_hasher(hash_block_size, sha256, num_lookahead)
     tokens = list(range(3 * hash_block_size + num_lookahead))
@@ -333,7 +343,7 @@ def test_lookahead_hashes_follow_truncated_prefill(
     original_hashes = request.block_hashes.copy()
     assert len(original_hashes) == 3
 
-    scheduler.on_new_request(request)
+    on_new_request(request)
 
     assert request.block_hashes == original_hashes[:nixl_kept]
     assert all(a is b for a, b in zip(request.block_hashes, original_hashes))
@@ -350,7 +360,7 @@ def test_lookahead_hashes_follow_truncated_prefill(
     reference.append_output_token_ids(999)
     assert request.block_hashes == reference.block_hashes
     assert request.block_hashes != original_hashes
-    scheduler.on_new_request(request)
+    on_new_request(request)
     assert request.num_prompt_tokens == len(shortened_tokens)
     assert request.block_hashes == reference.block_hashes
     if isinstance(scheduler, (NixlConnectorScheduler, NixlPushConnectorScheduler)):
