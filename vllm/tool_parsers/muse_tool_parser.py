@@ -57,6 +57,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
+from vllm.parser.muse import unescape_parameter_name
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.tool_parsers.abstract_tool_parser import (
     Tool,
@@ -385,7 +386,8 @@ class MuseToolParser(ToolParser):
             props, extra = (types or {}).get(name, ({}, None))
             args: dict = {}
             for pm in _PARAM_RE.finditer(invoke):
-                key, raw = pm.group("key"), pm.group("value")
+                key = unescape_parameter_name(pm.group("key"))
+                raw = pm.group("value")
                 args[key] = convert_value(raw, props.get(key, extra), _decode_value)
             tool_calls.append(
                 ToolCall(

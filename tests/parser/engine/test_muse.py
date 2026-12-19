@@ -137,6 +137,13 @@ def test_atem_quoted_in_answer_is_not_a_call(chunk):
 
 
 @MODES
+def test_unescape_parameter_names_before_schema_lookup(chunk):
+    tool = _tool("echo", {"a&b": {"type": "string"}})
+    raw = _call("echo", **{"a&amp;b": "25"}) + EOT
+    assert _parse(raw, chunk, [tool])[2] == [("echo", {"a&b": "25"})]
+
+
+@MODES
 def test_arguments_follow_the_registered_tool(chunk):
     tool = _tool("echo", {"text": {"type": "string"}, "count": {"type": "integer"}})
     raw = _call("echo", "echo.echo", text="25", count="25") + EOT
