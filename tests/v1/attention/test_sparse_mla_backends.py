@@ -7179,6 +7179,265 @@ def test_fp8_separate_prefill_decode_padding_only_returns_zeros(
     assert lse is None
 
 
+@pytest.mark.parametrize(
+    "num_heads,tp_size,pcp_size,dcp_size,expect_head_padding,expected_saved_bytes",
+    [
+        (128, 1, 1, 1, False, 4_563_402_752),
+        (64, 2, 1, 1, False, 2_281_701_376),
+        (64, 2, 2, 4, False, 4_563_402_752),
+        (32, 4, 1, 1, True, 0),
+        (32, 2, 2, 4, True, 0),
+        (16, 8, 1, 1, True, 0),
+    ],
+)
+def test_flashmla_fp8_prefill_workspace_prunes_unpadded_buffers(
+    monkeypatch,
+    num_heads,
+    tp_size,
+    pcp_size,
+    dcp_size,
+    expect_head_padding,
+    expected_saved_bytes,
+):
+    from vllm.utils.math_utils import round_up
+    from vllm.v1.attention.backends.mla import flashmla_sparse as fm_mod
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseImpl
+
+    max_tokens = 16384
+    vllm_config = create_vllm_config(
+        model_name="deepseek-ai/DeepSeek-V3.2",
+        max_model_len=163840,
+        max_num_batched_tokens=max_tokens,
+        num_gpu_blocks=128,
+        block_size=64,
+        dtype="bfloat16",
+    )
+    vllm_config.cache_config.cache_dtype = "fp8_ds_mla"
+    vllm_config.parallel_config.tensor_parallel_size = tp_size
+    vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+    vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    if num_heads < 32:
+        vllm_config.attention_config.hisparse_config = HiSparseConfig()
+
+    recorded = []
+    monkeypatch.setattr(
+        fm_mod,
+        "current_workspace_manager",
+        lambda: SimpleNamespace(
+            get_simultaneous=lambda *s: recorded.append(list(s)) or ()
+        ),
+    )
+
+    def _fake_common_init(self, *args, **kwargs):
+        self.__dict__.update(
+            num_heads=num_heads,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            kv_cache_dtype="fp8_ds_mla",
+            use_shardq=num_heads < 32,
+            pcp_world_size=pcp_size,
+            dcp_world_size=dcp_size,
+            supports_dense_mha_prefill=True,
+        )
+
+    monkeypatch.setattr(fm_mod.SparseMLACommonImpl, "__init__", _fake_common_init)
+    with set_current_vllm_config(vllm_config):
+        impl = FlashMLASparseImpl(
+            num_heads=num_heads,
+            head_size=576,
+            scale=256**-0.5,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="fp8_ds_mla",
+            logits_soft_cap=None,
+            attn_type="decoder",
+            kv_sharing_target_layer_name=None,
+        )
+
+    assert (
+        not impl.fp8_use_mixed_batch
+        and impl.has_prefill_head_padding is expect_head_padding
+    )
+    assert recorded == [impl.workspace_specs]
+
+    def _aligned(specs):
+        return sum(round_up(math.prod(s) * dt.itemsize, 256) for s, dt in specs)
+
+    prefill_heads = num_heads * (
+        tp_size if impl.pcp_dcp_kv_gather and dcp_size > pcp_size else 1
+    )
+    padded_rows = max_tokens * round_up(prefill_heads, impl.prefill_padding)
+    if impl.use_shardq:
+        padded_rows = max(
+            padded_rows,
+            fm_mod.shardq_rank_tokens(vllm_config, max_tokens)
+            * round_up(num_heads * tp_size, impl.prefill_padding),
+        )
+    prefix = impl.workspace_specs[
+        : len(impl.workspace_specs) - (3 if expect_head_padding else 1)
+    ]
+    legacy = [
+        *prefix,
+        ((padded_rows * impl.q_head_size,), torch.bfloat16),
+        ((padded_rows * impl.kv_lora_rank,), torch.bfloat16),
+        ((max_tokens, prefill_heads, impl.kv_lora_rank), torch.bfloat16),
+    ]
+    assert _aligned(legacy) - _aligned(impl.workspace_specs) == expected_saved_bytes
+
+    # Check allocation alignment at a small token count on CPU.
+    from vllm.v1.worker.workspace import WorkspaceManager
+
+    wm = WorkspaceManager(torch.device("cpu"))
+    small = [((32, num_heads, 576), torch.bfloat16), ((128, 576), torch.bfloat16)]
+    if expect_head_padding:
+        rows = 32 * round_up(prefill_heads, 64)
+        small.extend(((rows * dim,), torch.bfloat16) for dim in (576, 512))
+    small.append(((32, prefill_heads, 512), torch.bfloat16))
+    wm.get_simultaneous(*small)
+    assert wm._workspace_size_bytes(wm._current_workspaces[0]) == _aligned(small)
+
+
+@pytest.mark.parametrize(
+    "num_heads,has_head_padding,small_head_kernel,is_shardq_local,expect_copy",
+    [
+        (128, False, False, False, False),
+        (64, False, False, False, False),
+        (32, True, True, False, False),
+        (32, True, False, False, True),
+        (16, True, False, True, False),
+        (32, None, False, False, True),
+    ],
+)
+def test_flashmla_fp8_separate_prefill_direct_dst_and_zero_copy(
+    monkeypatch,
+    workspace_init,
+    num_heads,
+    has_head_padding,
+    small_head_kernel,
+    is_shardq_local,
+    expect_copy,
+):
+    from vllm.utils.math_utils import round_up
+    from vllm.v1.attention.backends.mla import flashmla_sparse as fm_mod
+    from vllm.v1.attention.backends.mla.flashmla_sparse import (
+        FlashMLASparseImpl,
+        FlashMLASparseMetadata,
+    )
+
+    device = torch.device(DEVICE_TYPE)
+    n_dec, n_pre, kv_rank, q_dim = 2, 6, 512, 576
+    n_tot = n_dec + n_pre
+    padded_h = round_up(num_heads, 64)
+
+    impl = object.__new__(FlashMLASparseImpl)
+    impl.__dict__.update(
+        num_heads=num_heads,
+        kv_lora_rank=kv_rank,
+        q_head_size=q_dim,
+        kv_cache_dtype="fp8_ds_mla",
+        prefill_padding=64,
+        softmax_scale=0.1,
+        index_group=None,
+        index_group_index=0,
+        pcp_dcp_kv_gather=False,
+        need_to_return_lse_for_decode=False,
+    )
+    if has_head_padding is not None:
+        impl.has_prefill_head_padding = has_head_padding
+    pad_specs = (
+        [
+            ((n_tot * padded_h * q_dim,), torch.bfloat16),
+            ((n_tot * padded_h * kv_rank,), torch.bfloat16),
+        ]
+        if has_head_padding is not False
+        else []
+    )
+    impl.workspace_specs = [
+        ((n_tot, num_heads, q_dim), torch.bfloat16),
+        ((32, q_dim), torch.bfloat16),
+        *pad_specs,
+        ((n_tot, num_heads, kv_rank), torch.bfloat16),
+    ]
+
+    torch.manual_seed(7)
+    q = torch.randn(n_tot, num_heads, q_dim, dtype=torch.bfloat16, device=device)
+    topk = torch.zeros((n_tot, 8), dtype=torch.int32, device=device)
+    kv_cache = torch.zeros((4, 64, 656), dtype=torch.uint8, device=device)
+
+    monkeypatch.setattr(
+        fm_mod,
+        "triton_convert_req_index_to_global_index",
+        lambda *a, **kw: (
+            topk,
+            torch.full((n_tot,), 8, dtype=torch.int32, device=device),
+        ),
+    )
+    monkeypatch.setattr(
+        fm_mod.ops, "cp_gather_and_upconvert_fp8_kv_cache", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        fm_mod.current_platform,
+        "is_device_capability_family",
+        lambda family: small_head_kernel and family == 90,
+    )
+    monkeypatch.setattr(
+        impl, "_fp8_flash_mla_kernel", lambda q, **kw: (q[..., :kv_rank] * 2.0, None)
+    )
+
+    def _fake_bf16(chunk_q, _ws, _idx, _len, actual_num_heads=None, out=None):
+        assert out is not None
+        out[:, :num_heads, :] = chunk_q[..., :kv_rank] + 1.0
+        return out[:, :num_heads, :], torch.zeros(
+            (chunk_q.shape[0], num_heads), dtype=torch.float32, device=device
+        )
+
+    monkeypatch.setattr(impl, "_bf16_flash_mla_kernel", _fake_bf16)
+
+    FP8Meta = FlashMLASparseMetadata.FP8SeparatePrefillDecode
+    z_i32 = lambda *s: torch.zeros(s, dtype=torch.int32, device=device)
+    chunks = [
+        FP8Meta.Prefill.Chunk(slice(2, 5), z_i32(1, 1), 0, z_i32(1), 16),
+        FP8Meta.Prefill.Chunk(slice(5, 8), z_i32(1, 1), 1, z_i32(1), 16),
+    ]
+    fp8_meta = FP8Meta(
+        num_decodes=1,
+        num_prefills=2,
+        num_decode_tokens=n_dec,
+        num_prefill_tokens=n_pre,
+        decode=FP8Meta.Decode(
+            torch.ones(1, dtype=torch.int32, device=device), object(), n_dec
+        ),
+        prefill=FP8Meta.Prefill(z_i32(n_tot), z_i32(2), chunks),
+        is_shardq_local=is_shardq_local,
+    )
+    meta = SimpleNamespace(
+        fp8_extra_metadata=fp8_meta,
+        num_actual_tokens=n_tot,
+        num_decode_tokens=n_dec,
+        req_id_per_token=z_i32(n_tot),
+        block_table=z_i32(2, 1),
+        block_size=64,
+    )
+
+    copy_calls, orig_copy = 0, torch.Tensor.copy_
+
+    def _count_copy(self, src, non_blocking=False):
+        nonlocal copy_calls
+        copy_calls += 1
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.Tensor, "copy_", _count_copy)
+        out, lse = impl._forward_fp8_kv_separate_prefill_decode(q, kv_cache, topk, meta)
+
+    expected = torch.cat(
+        [q[:n_dec, :, :kv_rank] * 2.0, q[n_dec:, :, :kv_rank] + 1.0], dim=0
+    )
+    assert lse is None and torch.equal(out, expected)
+    assert copy_calls == (len(chunks) if expect_copy else 0)
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
 @pytest.mark.parametrize(
     "head_size,kv_cache_dtype,has_sink,rejected",
