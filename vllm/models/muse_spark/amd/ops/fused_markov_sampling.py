@@ -86,6 +86,79 @@ def use_fused_markov_sampling(vllm_config) -> bool:
 
 
 @triton.jit
+def markov_block_logits(
+    base_ptr,
+    bias_ptr,
+    offs,
+    mask,
+    mult,
+    inv_cap,
+    cap,
+    HAS_TRANSFORM: tl.constexpr,
+    HAS_CAP: tl.constexpr,
+):
+    """One block of a Markov step's logits as the loop computes them:
+    `apply_output_logit_transform(base + bias)`."""
+    base = tl.load(base_ptr + offs, mask=mask, other=0.0)
+    bias = tl.load(bias_ptr + offs, mask=mask, other=0.0)
+    # torch's bf16 add: fp32 sum, one rounding to the result dtype.
+    x = (base.to(tl.float32) + bias.to(tl.float32)).to(base.dtype)
+    if HAS_TRANSFORM:
+        x = x.to(tl.float32) * mult
+        if HAS_CAP:
+            x = cap * libdevice.tanh(x * inv_cap)
+    return x
+
+
+@triton.jit
+def markov_block_argmax(x, keys, mask, seed, pos, temp, USE_FP64: tl.constexpr):
+    """The block's Gumbel-max of logits `x` (its argmax at temp 0), with the
+    noise keyed by the token ids `keys`. Returns `(value, index in block)`."""
+    # Gumbel reads the logits as fp32. NaN counts as -inf, as in
+    # greedy_argmax: tl.max's result over NaN depends on its reduction order.
+    lf = x.to(tl.float32)
+    lf = tl.where(mask & (lf == lf), lf, float("-inf"))
+    return gumbel_noised_argmax(
+        lf,
+        keys,
+        mask,
+        seed,
+        pos,
+        temp,
+        IS_DRAFTING=True,
+        USE_FP64=USE_FP64,
+        APPLY_TEMPERATURE=True,
+    )
+
+
+def output_transform(model) -> tuple[bool, bool, float, float, float]:
+    """`(has_transform, has_cap, multiplier, cap, 1 / cap)` of the draft
+    model's `apply_output_logit_transform`, as `markov_block_logits` takes
+    them."""
+    has_transform = hasattr(model, "apply_output_logit_transform")
+    soft_cap = model.output_soft_cap_temp if has_transform else None
+    mult = float(model.output_multiplier) if has_transform else 1.0
+    cap = float(soft_cap) if soft_cap is not None else 1.0
+    # torch divides by a CPU scalar as a multiply by its fp32 reciprocal.
+    inv_cap = float(
+        torch.tensor(1.0, dtype=torch.float32) / torch.tensor(cap, dtype=torch.float32)
+    )
+    return has_transform, soft_cap is not None, mult, cap, inv_cap
+
+
+def markov_hook_refusal(spec, model) -> str | None:
+    """Why a `sample_sequential` hook cannot take this speculator's Markov
+    steps: features of the loop that the hooks do not reproduce."""
+    if spec.draft_watermarker is not None:
+        return "a draft watermarker"
+    if spec._draft_topk is not None:
+        return "top-k Markov sampling"
+    if getattr(model, "has_recurrent_markov_head", False):
+        return "a recurrent Markov head"
+    return None
+
+
+@triton.jit
 def _markov_round_kernel(
     base_ptr,  # base logits of row r at base_ptr + r * base_stride + v
     base_stride,
@@ -142,14 +215,17 @@ def _markov_round_kernel(
         seed = 0
     v = p * BLOCK + tl.arange(0, BLOCK)
     mask = v < vocab
-    base = tl.load(base_ptr + r * base_stride + v, mask=mask, other=0.0)
-    bias = tl.load(bias_ptr + r * bias_stride + v, mask=mask, other=0.0)
-    # torch's bf16 add: fp32 sum, one rounding to the result dtype.
-    x = (base.to(tl.float32) + bias.to(tl.float32)).to(base.dtype)
-    if HAS_TRANSFORM:
-        x = x.to(tl.float32) * mult
-        if HAS_CAP:
-            x = cap * libdevice.tanh(x * inv_cap)
+    x = markov_block_logits(
+        base_ptr + r * base_stride,
+        bias_ptr + r * bias_stride,
+        v,
+        mask,
+        mult,
+        inv_cap,
+        cap,
+        HAS_TRANSFORM=HAS_TRANSFORM,
+        HAS_CAP=HAS_CAP,
+    )
     if HAS_CACHE:
         # The loop casts to the cache dtype before Gumbel reads it back as fp32.
         x = x.to(cache_ptr.dtype.element_ty)
@@ -158,21 +234,7 @@ def _markov_round_kernel(
             x,
             mask=mask & (row >= 0),
         )
-    # Gumbel reads the logits as fp32. NaN counts as -inf, as in
-    # greedy_argmax: tl.max's result over NaN depends on its reduction order.
-    lf = x.to(tl.float32)
-    lf = tl.where(mask & (lf == lf), lf, float("-inf"))
-    value, idx = gumbel_noised_argmax(
-        lf,
-        v,
-        mask,
-        seed,
-        pos,
-        temp,
-        IS_DRAFTING=True,
-        USE_FP64=USE_FP64,
-        APPLY_TEMPERATURE=True,
-    )
+    value, idx = markov_block_argmax(x, v, mask, seed, pos, temp, USE_FP64=USE_FP64)
     token = (p * BLOCK + idx).to(tl.int64)
     # Agent-scope atomics are performed at the device coherence point, so
     # relaxed ones suffice: the ticket increment depends on the values the
@@ -246,14 +308,11 @@ class MuseSparkFusedMarkov:
     def why_not(self, spec) -> str | None:
         """Why the speculator's Markov loop cannot take the fused launches."""
         model = self.model
-        if spec.draft_watermarker is not None:
-            return "a draft watermarker"
+        why = markov_hook_refusal(spec, model)
+        if why is not None:
+            return why
         if spec.use_confidence_head or spec.use_acceptance_estimator:
             return "adaptive verification"
-        if spec._draft_topk is not None:
-            return "top-k Markov sampling"
-        if getattr(model, "has_recurrent_markov_head", False):
-            return "a recurrent Markov head"
         # Set by the draft model after loading: the kernel samples draft ids
         # and writes them as target ids.
         if not getattr(model, "d2t_is_identity", False):
@@ -313,15 +372,7 @@ class MuseSparkFusedMarkov:
 
         w1 = model.model.markov_head.markov_w1.weight
         rank = w1.shape[1]
-        has_transform = hasattr(model, "apply_output_logit_transform")
-        soft_cap = model.output_soft_cap_temp if has_transform else None
-        mult = float(model.output_multiplier) if has_transform else 1.0
-        cap = float(soft_cap) if soft_cap is not None else 1.0
-        # torch divides by a CPU scalar as a multiply by its fp32 reciprocal.
-        inv_cap = float(
-            torch.tensor(1.0, dtype=torch.float32)
-            / torch.tensor(cap, dtype=torch.float32)
-        )
+        has_transform, has_cap, mult, cap, inv_cap = output_transform(model)
         if has_cache:
             cache = spec.draft_logits.values
             cache_strides = (cache.stride(0), cache.stride(1))
@@ -387,7 +438,7 @@ class MuseSparkFusedMarkov:
                 BLOCK=BLOCK,
                 PROGS_P2=triton.next_power_of_2(num_progs),
                 HAS_TRANSFORM=has_transform,
-                HAS_CAP=soft_cap is not None,
+                HAS_CAP=has_cap,
                 HAS_CACHE=has_cache,
                 USE_FP64=use_fp64,
                 WRITE_EMB=i + 1 < n_spec,
