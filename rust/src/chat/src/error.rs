@@ -7,6 +7,10 @@ pub use vllm_text::ErrorKind;
 
 pub(crate) type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 
+pub(crate) const RESAMPLE_KERNEL_LIMIT: &str = "audio resample kernel byte limit";
+pub(crate) const RESAMPLE_OUTPUT_LIMIT: &str = "resampled audio byte limit";
+pub(crate) const AUDIO_LIMIT_ENV: &str = "SMG_AUDIO_MAX_DECODED_BYTES";
+
 #[derive(Debug, Error, Construct, Macro)]
 #[thiserror_ext(macro(path = "crate::error"))]
 pub enum Error {
@@ -122,7 +126,14 @@ pub enum Error {
     #[error(transparent)]
     Media(#[from] llm_multimodal::MultiModalError),
     #[error(transparent)]
-    MultimodalTransform(#[from] llm_multimodal::TransformError),
+    MultimodalTransform(llm_multimodal::TransformError),
+    #[error(
+        "these sample rates require a {bytes}-byte audio resampling kernel, \
+         exceeding the {limit}-byte limit"
+    )]
+    AudioResampleKernelTooLarge { bytes: usize, limit: usize },
+    #[error("resampled audio would be {bytes} bytes, over {AUDIO_LIMIT_ENV}={limit}")]
+    ResampledAudioTooLarge { bytes: usize, limit: usize },
     #[error(transparent)]
     MultimodalSpec(#[from] llm_multimodal::registry::ModelRegistryError),
     #[error("{kind} parsing is not available for model `{model_id}`")]
@@ -249,6 +260,8 @@ impl Error {
             | Self::UnsupportedModality { .. }
             | Self::RustFrontendUnsupportedModality { .. }
             | Self::MmLimitExceeded { .. }
+            | Self::AudioResampleKernelTooLarge { .. }
+            | Self::ResampledAudioTooLarge { .. }
             | Self::MmUuidReference { .. }
             | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
@@ -288,6 +301,25 @@ impl Error {
 impl From<llm_multimodal::MediaConnectorError> for Error {
     fn from(error: llm_multimodal::MediaConnectorError) -> Self {
         Self::Media(error.into())
+    }
+}
+
+impl From<llm_multimodal::TransformError> for Error {
+    fn from(error: llm_multimodal::TransformError) -> Self {
+        use llm_multimodal::TransformError::DecodedTooLarge;
+        match error {
+            DecodedTooLarge {
+                bytes,
+                limit,
+                knob: RESAMPLE_KERNEL_LIMIT,
+            } => Self::AudioResampleKernelTooLarge { bytes, limit },
+            DecodedTooLarge {
+                bytes,
+                limit,
+                knob: RESAMPLE_OUTPUT_LIMIT,
+            } => Self::ResampledAudioTooLarge { bytes, limit },
+            other => Self::MultimodalTransform(other),
+        }
     }
 }
 
