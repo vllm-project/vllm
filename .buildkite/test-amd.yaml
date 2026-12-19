@@ -3326,7 +3326,9 @@ steps:
   # Loading weights from the shared HF cache can exceed the default 300s --timeout.
   - python3 examples/features/data_parallel/data_parallel_offline.py --enforce-eager --timeout 900
   # rlhf examples
-  - VLLM_ALLOW_INSECURE_SERIALIZATION=1 python3 examples/rl/rlhf_http_nccl.py
+  # TODO(rjrock): Re-enable once the ROCm KV-cache sizing leaves memory for
+  # /update_weights on the CI guests
+  # - VLLM_ALLOW_INSECURE_SERIALIZATION=1 python3 examples/rl/rlhf_http_nccl.py
   - VLLM_ALLOW_INSECURE_SERIALIZATION=1 python3 examples/rl/rlhf_http_ipc.py
 
 - label: ":amd: (MI355) Distributed DP + EP" # TBD
