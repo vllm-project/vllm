@@ -27,9 +27,10 @@ template <class OutType, int ScaleGranularityM,
           int ScaleGranularityN, int ScaleGranularityK,
           class MmaTileShape, class ClusterShape,
           class EpilogueScheduler, class MainloopScheduler,
-          bool swap_ab_ = false>
+          bool swap_ab_ = false, int max_swizzle_size_ = 1>
 struct cutlass_3x_gemm_fp8_blockwise {
   static constexpr bool swap_ab = swap_ab_;
+  static constexpr int max_swizzle_size = max_swizzle_size_;
   using ElementAB = cutlass::float_e4m3_t;
 
   using ElementA = ElementAB;
@@ -91,8 +92,8 @@ struct cutlass_3x_gemm_fp8_blockwise {
       EpilogueScheduler,
       DefaultOperation
   >::CollectiveOp;
- 
-  using StageCountType = cutlass::gemm::collective::StageCountAuto; 
+
+  using StageCountType = cutlass::gemm::collective::StageCountAuto;
   using CollectiveMainloop = conditional_t<swap_ab,
       typename cutlass::gemm::collective::CollectiveBuilder<
           ArchTag,
@@ -220,8 +221,10 @@ void cutlass_gemm_caller_blockwise(torch::stable::Tensor& out, torch::stable::Te
   auto c_ptr = static_cast<ElementD*>(out.data_ptr());
   typename GemmKernel::EpilogueArguments epilogue_args{
       {}, c_ptr, c_stride, c_ptr, c_stride};
+  typename GemmKernel::TileSchedulerArguments scheduler{};
+  scheduler.max_swizzle_size = Gemm::max_swizzle_size;
   c3x::cutlass_gemm_caller<GemmKernel>(a.device(), prob_shape, mainloop_args,
-                                       epilogue_args);
+                                       epilogue_args, scheduler);
 }
 
 template <typename OutType>

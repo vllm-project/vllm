@@ -524,6 +524,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       13.0: 10.0f 11.0f # 10.0f overrides 10.0a and 10.3a
       13.4: 10.7f
     )
+    set(SM110_ARCHS
+      12.8: 10.1a
+      13.0: 11.0f
+    )
     set(SM120_ARCHS
       12.8: 12.0a 12.1a
       13.0: 12.0f # overrides 12.0a 12.1a
@@ -663,6 +667,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm120_fp8.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm120_fp8.cu"
     DEFINES ENABLE_SCALED_MM_SM120=1
+  )
+
+  optional_cuda_sources(scaled_mm_c3x_sm110
+    ARCHS ${SM110_ARCHS}
+    SRCS
+      "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm110.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm110_fp8.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm110_fp8.cu"
+    DEFINES ENABLE_SCALED_MM_SM110=1
   )
 
   optional_cuda_sources(scaled_mm_c3x_sm100
@@ -846,12 +859,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   endif()
 
   # HIP counterpart of the FUSED_KDA_DECODE block above: same `fused_kda_decode`
-  # op, same VLLM_ENABLE_FUSED_KDA_DECODE guard in torch_bindings.cpp 
-  # Built for the CDNA archs the kernel supports 
-  # (gfx942 / gfx950), so it is only emitted when one of those is in the arch 
-  # list. A multi-arch build that includes them still emits this source for 
+  # op, same VLLM_ENABLE_FUSED_KDA_DECODE guard in torch_bindings.cpp
+  # Built for the CDNA archs the kernel supports
+  # (gfx942 / gfx950), so it is only emitted when one of those is in the arch
+  # list. A multi-arch build that includes them still emits this source for
   # every arch in that list. The runtime gate in kda_decode.py keeps the kernel
-  # off unsupported devices. Fused prefill KDA kernels is Only measured on 
+  # off unsupported devices. Fused prefill KDA kernels is Only measured on
   # gfx950, so it is only built when gfx950 is in the arch list.
   if(VLLM_GPU_LANG STREQUAL "HIP")
     set(FUSED_KDA_DECODE_HIP_ARCHS ${VLLM_GPU_ARCHES})
