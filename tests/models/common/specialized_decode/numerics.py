@@ -31,6 +31,7 @@ the declarations and dispatches into its own workers; see `check_one` for
 that path.
 """
 
+import inspect
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -158,9 +159,12 @@ class DecodeSpec(Protocol):
     near-tie, asserted.
 
     Raising it above 0.0 claims the router really does produce near-ties at
-    that rate, which is the one thing in this contract a reviewer has to
-    take on trust, so it is kept to one scalar. A near-tie whose experts
-    match the reference is reported but not charged against the cap."""
+    that rate *and* that the kernel takes the other side of them, which is the
+    one thing in this contract a reviewer has to take on trust, so it is kept
+    to one scalar. A row whose bounds overlap but whose experts match the
+    reference is reported and not charged: the excusal did no work there, and
+    the sweep's small widths would otherwise turn one such row into a fifth of
+    a declared rate."""
 
     max_excused: float
     """The fraction of elements the vLLM path may excuse, asserted.
@@ -295,10 +299,18 @@ class DecodeNumerics:
         The entry point for a decode that needs more than one GPU: `spec` holds
         a live kernel bound to a rank, so it can only be built inside a worker,
         which is past the point where a fixture could supply it. Such a
-        subclass overrides the tests below with ones that start its workers and
-        call this from inside each. The suite holds no state, so this is the
-        same code path the collected tests take, not a second one."""
-        getattr(self, name)(spec, width)
+        subclass dispatches into its own workers and calls this from inside
+        each. The suite holds no state, so this is the same code path the
+        collected tests take, not a second one.
+
+        `width` is ignored by a check that does not sweep, so that a caller can
+        walk every check of the suite at a width without having to know which
+        of them are parametrized and which are not."""
+        check = getattr(self, name)
+        if "width" in inspect.signature(check).parameters:
+            check(spec, width)
+        else:
+            check(spec)
 
     def test_the_decode_lands_within_its_declared_bound(
         self, spec: DecodeSpec, width: int
@@ -389,28 +401,38 @@ class DecodeNumerics:
         """Which experts ran is a discrete choice, so it is compared by
         equality, not by tolerance.
 
-        A row is excused only where the declared score bounds leave the
-        selected and unselected sets overlapping, and the excused fraction
-        is asserted against the spec's own `max_undetermined`."""
+        A row is excused only where it picked different experts *and* the
+        declared score bounds leave the selected and unselected sets
+        overlapping, and the fraction of rows the excusal actually carried is
+        asserted against the spec's own `max_undetermined`. A row whose bounds
+        overlap but whose picks match the reference cost the comparison
+        nothing, so it is reported and not charged: charging it would make the
+        cap a statement about how wide the bound is rather than about how often
+        the kernel and the reference disagree, and at the small widths of the
+        sweep a single such row is a fifth of the sample."""
         _assert_declares_width(spec, width)
         inputs = spec.build(width, seed=width)
         routing = spec.route(inputs)
         if routing is None:
             pytest.skip("this decode has no router")
         undetermined = routing.undetermined()
-        fraction = undetermined.double().mean().item()
-        print(
-            f"width {width}: {int(undetermined.sum())} of "
-            f"{undetermined.numel()} rows undetermined ({fraction:.3%})"
-        )
-        assert fraction <= spec.max_undetermined, (
-            f"width {width}: {fraction:.3%} of rows have a top-k boundary "
-            f"inside their score bound, over the declared "
-            f"{spec.max_undetermined:.3%}. Either the scores are noisier "
-            "than the spec claims or the declaration overstates them."
-        )
         chosen = routing.chosen.sort(dim=-1).values
         differs = (chosen != routing.reference_choice()).any(dim=-1)
+        excused = differs & undetermined
+        fraction = excused.double().mean().item()
+        print(
+            f"width {width}: {int(differs.sum())} of {undetermined.numel()} "
+            f"rows picked differently, {int(excused.sum())} excused as a "
+            f"near-tie ({fraction:.3%}); {int(undetermined.sum())} rows had "
+            "overlapping bounds at all"
+        )
+        assert fraction <= spec.max_undetermined, (
+            f"width {width}: {fraction:.3%} of rows picked different experts "
+            "and were excused because the top-k boundary sat inside their "
+            f"score bound, over the declared {spec.max_undetermined:.3%}. "
+            "Either the router really does near-tie that often or the "
+            "declaration overstates its scores."
+        )
         unexplained = differs & ~undetermined
         assert not unexplained.any(), (
             f"width {width}: {int(unexplained.sum())} rows chose different "

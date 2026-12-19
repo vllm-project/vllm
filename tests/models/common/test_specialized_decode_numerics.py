@@ -442,10 +442,28 @@ def test_a_kernel_that_accepts_too_many_tokens_is_rejected():
         N.DecodeNumerics().test_a_width_past_the_maximum_is_refused(Greedy())
 
 
+def _seated(routing: N.Routing, bump: float) -> N.Routing:
+    """`routing` with the (k+1)-th score lifted onto the k-th, plus `bump`.
+
+    Above zero the reference prefers the (k+1)-th and the two disagree, with
+    the whole disagreement inside the declared bound; below zero the k-th
+    survives by less than its bound, so the picks still match and the row is
+    undetermined without the excusal having to do anything."""
+    scores = routing.scores
+    tied = scores.value.clone()
+    order = tied.argsort(dim=-1, descending=True)
+    tied.scatter_(
+        -1,
+        order[:, TOPK : TOPK + 1],
+        tied.gather(-1, order[:, TOPK - 1 : TOPK]) + bump,
+    )
+    return N.Routing(routing.chosen, B.Bounded(tied, scores.error), TOPK)
+
+
 def test_an_undetermined_route_is_counted_rather_than_quietly_dropped():
-    """A row whose top-k boundary sits inside its score bound is excused,
-    and a spec that does not declare any such rows fails rather than
-    excusing them silently."""
+    """A row that picked differently and whose top-k boundary sits inside its
+    score bound is excused, and a spec that does not declare any such rows
+    fails rather than excusing them silently."""
     spec = SyntheticDecode()
     inputs = spec.build(WIDTHS[0], seed=WIDTHS[0])
     routing = spec.route(inputs)
@@ -454,22 +472,20 @@ def test_an_undetermined_route_is_counted_rather_than_quietly_dropped():
         "excusing mechanism is doing work it should not"
     )
 
-    # Seat the k-th and (k+1)-th scores on top of each other.
-    scores = routing.scores
-    tied = scores.value.clone()
-    order = tied.argsort(dim=-1, descending=True)
-    tied.scatter_(
-        -1, order[:, TOPK : TOPK + 1], tied.gather(-1, order[:, TOPK - 1 : TOPK])
+    assert _seated(routing, 0.0).undetermined().all(), (
+        "an exact tie must be undetermined"
     )
-    seated = N.Routing(routing.chosen, B.Bounded(tied, scores.error), TOPK)
-    assert seated.undetermined().all(), "an exact tie must be undetermined"
+    # Far enough past the tie for the reference to prefer the other expert,
+    # far short of the bound that separates them.
+    overtaken = _seated(routing, routing.scores.error.amin().item() / 2)
+    assert overtaken.undetermined().all()
 
     @dataclass(frozen=True)
     class Tied(SyntheticDecode):
         def route(self, inputs: _Weights) -> N.Routing:
-            return seated
+            return overtaken
 
-    # `seated` was built at this width, so the check runs at it rather than
+    # `overtaken` was built at this width, so the check runs at it rather than
     # at whichever swept width happens to fail first.
     _rejects(
         Tied(),
@@ -477,6 +493,36 @@ def test_an_undetermined_route_is_counted_rather_than_quietly_dropped():
         "over the declared",
         width=WIDTHS[0],
     )
+
+
+def test_a_near_tie_the_kernel_got_right_is_reported_and_not_charged():
+    """`max_undetermined` caps how often the excusal is *used*, not how often
+    it is available.
+
+    A row whose score bounds overlap but whose experts match the reference
+    cost the comparison nothing, and charging it would turn the cap into a
+    statement about the width of the bound. At the small widths of the sweep
+    that is not a rate a spec can honestly declare: one such row at a width of
+    five is a fifth of the sample, and every real adapter would have to raise
+    `max_undetermined` to 0.2 to survive a seed that produced one."""
+    spec = SyntheticDecode()
+    inputs = spec.build(WIDTHS[0], seed=WIDTHS[0])
+    routing = spec.route(inputs)
+    seated = _seated(routing, -routing.scores.error.amin().item() / 2)
+    assert seated.undetermined().all()
+    chosen = seated.chosen.sort(dim=-1).values
+    assert (chosen == seated.reference_choice()).all(), (
+        "a boundary this side of the tie leaves the kernel's own picks "
+        "standing, which is the case this test is about"
+    )
+
+    @dataclass(frozen=True)
+    class Tied(SyntheticDecode):
+        def route(self, inputs: _Weights) -> N.Routing:
+            return seated
+
+    # Passes at `max_undetermined` of 0.0, where charging the row would not.
+    N.DecodeNumerics().test_the_routing_matches_the_reference_exactly(Tied(), WIDTHS[0])
 
 
 def test_a_wider_bound_further_down_the_order_leaves_the_route_undetermined():
