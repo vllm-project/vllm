@@ -78,3 +78,54 @@ def test_gemma4_routing_kernel_triton_skips_padding(num_tokens: int, num_real: i
     assert torch.equal(w[:num_real], ref_w[:num_real])
     assert (ids[num_real:] == -1).all()
     assert (w[num_real:] == 0).all()
+
+
+@pytest.mark.parametrize("num_tokens", [1, 37])
+@torch.inference_mode()
+def test_gemma4_router_shared_norm_matches_independent_norms(num_tokens: int):
+    """Sharing `router.norm(residual)` with `pre_feedforward_layernorm_2` under
+    native `rms_norm` is bit-identical to evaluating both norms independently."""
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+    from vllm.config import KernelConfig, VllmConfig
+    from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.config.vllm import set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.models.gemma4 import Gemma4Router
+
+    torch.manual_seed(0)
+    cfg = Gemma4TextConfig(hidden_size=2816, num_experts=128, rms_norm_eps=1e-6)
+    vllm_cfg = VllmConfig(
+        kernel_config=KernelConfig(
+            ir_op_priority=IrOpPriorityConfig(rms_norm=["native"])
+        )
+    )
+
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        set_current_vllm_config(vllm_cfg),
+        vllm_cfg.kernel_config.ir_op_priority.set_priority(),
+        torch.device("cuda"),
+    ):
+        old_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            router = Gemma4Router(cfg, prefix="router")
+            pre_ff_ln2 = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+            router.scale.copy_(torch.randn_like(router.scale))
+            router.proj.weight.copy_(torch.randn_like(router.proj.weight) * 0.02)
+            pre_ff_ln2.weight.copy_(torch.randn_like(pre_ff_ln2.weight))
+
+            residual = torch.randn(num_tokens, cfg.hidden_size, dtype=torch.bfloat16)
+            expected_logits = router(residual)
+            expected_h2 = pre_ff_ln2(residual)
+
+            normed = router.norm(residual)
+            actual_h2 = normed * pre_ff_ln2.weight
+            actual_logits = router.project_scaled(router.scale_normed(normed))
+        finally:
+            torch.set_default_dtype(old_dtype)
+
+    assert torch.equal(actual_logits, expected_logits)
+    assert torch.equal(actual_h2, expected_h2)
