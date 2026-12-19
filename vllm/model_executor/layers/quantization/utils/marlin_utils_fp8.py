@@ -115,11 +115,14 @@ def prepare_fp8_layer_for_marlin(
         assert layer.weight.shape == (part_size_n, part_size_k)
 
     # WEIGHT
-    # Repack weights to marlin format
+    # Repack weights to marlin format (zero-transpose when unpadded)
     qweight = pack_fp8_to_int32(layer.weight, size_k_first)
     if not size_k_first:
-        qweight = qweight.T.contiguous()
-    qweight = marlin_pad_qweight(qweight, part_size_n, part_size_k, padded_n, padded_k)
+        qweight = qweight.T
+    if (padded_n, padded_k) != (part_size_n, part_size_k):
+        qweight = marlin_pad_qweight(
+            qweight.contiguous(), part_size_n, part_size_k, padded_n, padded_k
+        )
 
     marlin_qweight = ops.gptq_marlin_repack(
         b_q_weight=qweight,
@@ -245,18 +248,8 @@ def prepare_fp8_moe_layer_for_marlin(
     # WEIGHT
     # Repack weights to marlin format
     def repack_weight(name: str, weight: torch.Tensor) -> torch.Tensor:
-        tensor_list = []
         size_n, size_k = weight.size(1), weight.size(2)
-        for i in range(e):
-            qweight = pack_fp8_to_int32(weight[i], size_k_first=False)
-            qweight = qweight.T.contiguous()
-
-            marlin_qweight = ops.gptq_marlin_repack(
-                b_q_weight=qweight, size_k=size_k, size_n=size_n, num_bits=8
-            )
-            tensor_list.append(marlin_qweight)
-
-        return torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
+        return _repack_fp8_marlin_experts(weight, size_n, size_k)
 
     w13_weight = repack_weight("w13", w13_weight)
     w2_weight = repack_weight("w2", w2_weight)
@@ -328,6 +321,22 @@ def prepare_fp8_moe_layer_for_marlin(
     w2_weight_scale = permute_scales(w2_weight_scale, "w2")
 
     return w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
+
+
+def _repack_fp8_marlin_experts(
+    weight: torch.Tensor,
+    size_n: int,
+    size_k: int,
+) -> torch.Tensor:
+    """Repack all experts from row-major [E, N, K] fp8 directly to Marlin format."""
+    assert weight.dtype == torch.float8_e4m3fn
+    qweight = weight.contiguous().view(torch.int32).transpose(-2, -1)
+    return ops.gptq_marlin_repack(
+        b_q_weight=qweight,
+        size_k=size_k,
+        size_n=size_n,
+        num_bits=8,
+    )
 
 
 def pack_fp8_to_int32(
@@ -412,10 +421,12 @@ def prepare_mxfp8_layer_for_marlin(layer: torch.nn.Module) -> None:
     group_size = 32  # MX standard block size
     padded_n, padded_k = marlin_padded_nk(part_size_n, part_size_k, group_size)
 
-    # WEIGHT - repack FP8 weights to Marlin format
-    qweight = pack_fp8_to_int32(layer.weight, size_k_first=False)
-    qweight = qweight.T.contiguous()
-    qweight = marlin_pad_qweight(qweight, part_size_n, part_size_k, padded_n, padded_k)
+    # WEIGHT - repack FP8 weights to Marlin format (zero-transpose when unpadded)
+    qweight = pack_fp8_to_int32(layer.weight, size_k_first=False).T
+    if (padded_n, padded_k) != (part_size_n, part_size_k):
+        qweight = marlin_pad_qweight(
+            qweight.contiguous(), part_size_n, part_size_k, padded_n, padded_k
+        )
 
     marlin_qweight = ops.gptq_marlin_repack(
         b_q_weight=qweight,
@@ -500,19 +511,7 @@ def prepare_mxfp8_moe_layer_for_marlin(
             size_n, size_k = k, n
 
         assert weight.shape == (e, size_n, size_k)
-
-        tensor_list = []
-        for i in range(e):
-            qweight = pack_fp8_to_int32(weight[i], size_k_first=False)
-            qweight = qweight.T.contiguous()
-            marlin_qweight = ops.gptq_marlin_repack(
-                b_q_weight=qweight,
-                size_k=size_k,
-                size_n=size_n,
-                num_bits=8,
-            )
-            tensor_list.append(marlin_qweight)
-        return torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
+        return _repack_fp8_marlin_experts(weight, size_n, size_k)
 
     w13 = repack_weight(w13, "w13")
     w2 = repack_weight(w2, "w2")

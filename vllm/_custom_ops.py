@@ -1128,8 +1128,14 @@ if hasattr(torch.ops._C, "gptq_marlin_repack"):
     ) -> torch.Tensor:
         pack_factor = 32 // num_bits
         marlin_tile_size = 16
+        out_shape = (
+            size_k // marlin_tile_size,
+            size_n * marlin_tile_size // pack_factor,
+        )
+        if b_q_weight.ndim == 3:
+            out_shape = (b_q_weight.shape[0], *out_shape)
         return torch.empty(
-            (size_k // marlin_tile_size, size_n * marlin_tile_size // pack_factor),
+            out_shape,
             dtype=b_q_weight.dtype,
             device=b_q_weight.device,
         )
@@ -1156,8 +1162,14 @@ if hasattr(torch.ops._C, "awq_marlin_repack"):
     ) -> torch.Tensor:
         pack_factor = 32 // num_bits
         marlin_tile_size = 16
+        out_shape = (
+            size_k // marlin_tile_size,
+            size_n * marlin_tile_size // pack_factor,
+        )
+        if b_q_weight.ndim == 3:
+            out_shape = (b_q_weight.shape[0], *out_shape)
         return torch.empty(
-            (size_k // marlin_tile_size, size_n * marlin_tile_size // pack_factor),
+            out_shape,
             dtype=b_q_weight.dtype,
             device=b_q_weight.device,
         )
@@ -1169,18 +1181,10 @@ def gptq_marlin_moe_repack(
     size_n: int,
     num_bits: int,
 ) -> torch.Tensor:
-    num_experts = b_q_weight.shape[0]
     assert size_k % 16 == 0
-    output = torch.empty(
-        (num_experts, size_k // 16, size_n * (num_bits // 2)),
-        device=b_q_weight.device,
-        dtype=b_q_weight.dtype,
+    return torch.ops._C.gptq_marlin_repack(
+        b_q_weight.contiguous(), size_k, size_n, num_bits
     )
-    for e in range(num_experts):
-        output[e] = torch.ops._C.gptq_marlin_repack(
-            b_q_weight[e], size_k, size_n, num_bits
-        )
-    return output
 
 
 def awq_marlin_moe_repack(
@@ -1189,18 +1193,10 @@ def awq_marlin_moe_repack(
     size_n: int,
     num_bits: int,
 ) -> torch.Tensor:
-    num_experts = b_q_weight.shape[0]
     assert size_k % 16 == 0
-    output = torch.empty(
-        (num_experts, size_k // 16, size_n * (num_bits // 2)),
-        device=b_q_weight.device,
-        dtype=b_q_weight.dtype,
+    return torch.ops._C.awq_marlin_repack(
+        b_q_weight.contiguous(), size_k, size_n, num_bits
     )
-    for e in range(num_experts):
-        output[e] = torch.ops._C.awq_marlin_repack(
-            b_q_weight[e], size_k, size_n, num_bits
-        )
-    return output
 
 
 def marlin_gemm(
