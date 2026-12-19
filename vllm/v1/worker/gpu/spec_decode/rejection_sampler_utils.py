@@ -728,9 +728,8 @@ def _rejection_kernel(
                     rate = tl.load(synthetic_conditional_rates_ptr + i)
                     accepted = u < rate
                 else:
-                    # Probability ratio test: p(x) > u * q(x)
-                    # Equivalent log form: log_p(x) > log(u) + log_q(x)
-                    accepted = target_logprob > tl.log(u) + draft_logprob
+                    # Form the log ratio first to avoid rounding away log(u).
+                    accepted = target_logprob - draft_logprob > tl.log(u)
                 if FLY_WINDOW_SIZE > 0:
                     accepted &= is_valid_draft
                     can_defer = (
