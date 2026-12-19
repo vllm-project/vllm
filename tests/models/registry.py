@@ -201,7 +201,7 @@ class _HfExamplesInfo:
 
 
 # One block of each kind: GDP with a dense, no, or MoE FFN, and sparse MQA.
-_MISTRAL_LARGE5_OVERRIDES = {
+_MISTRAL5_OVERRIDES = {
     "text_config": {
         "num_hidden_layers": 4,
         "hybrid_layer_pattern": "M-M*EME",
@@ -484,9 +484,9 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "MistralLarge4ForCausalLM": _HfExamplesInfo(
         "mistralai/Mistral-Large-4-1T-A52B", is_available_online=False
     ),
-    "MistralLarge5ForCausalLM": _HfExamplesInfo(
+    "Mistral5ForCausalLM": _HfExamplesInfo(
         "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-        # Published checkpoints resolve to MistralLarge5ForConditionalGeneration.
+        # Published checkpoints resolve to Mistral5ForConditionalGeneration.
         is_available_online=False,
     ),
     "MixtralForCausalLM": _HfExamplesInfo(
@@ -1219,12 +1219,12 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
         extras={"fp8": "nm-testing/Mistral-Small-3.1-24B-Instruct-2503-FP8-dynamic"},
     ),
-    "MistralLarge5ForConditionalGeneration": _HfExamplesInfo(
+    "Mistral5ForConditionalGeneration": _HfExamplesInfo(
         "mistralai/NemoChonk-Nano-95B-A7B-Preview",
         tokenizer_mode="mistral",
         max_model_len=4096,
         use_original_num_layers=True,
-        hf_overrides=_MISTRAL_LARGE5_OVERRIDES,
+        hf_overrides=_MISTRAL5_OVERRIDES,
     ),
     "MolmoForCausalLM": _HfExamplesInfo(
         "allenai/Molmo-7B-D-0924",
@@ -1708,13 +1708,13 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         is_available_online=False,
         use_original_num_layers=True,  # DSpark has >1 draft block
     ),
-    "MistralLarge5MTP": _HfExamplesInfo(
+    "Mistral5MTP": _HfExamplesInfo(
         "mistralai/NemoChonk-Nano-95B-A7B-Preview",
         speculative_model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
         tokenizer_mode="mistral",
         max_model_len=4096,
         use_original_num_layers=True,
-        hf_overrides=_MISTRAL_LARGE5_OVERRIDES,
+        hf_overrides=_MISTRAL5_OVERRIDES,
     ),
     "Qwen3DSparkModel": _HfExamplesInfo(
         "Qwen/Qwen3-8B",

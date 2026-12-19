@@ -107,7 +107,7 @@ MTPModelTypes = Literal[
     "gemma4_mtp",
     "inkling_mtp",
     "glm5_next_mtp",
-    "mistral_large5_mtp",
+    "mistral5_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
@@ -889,14 +889,14 @@ class SpeculativeConfig:
             )
 
             return get_mistral_large_4_dspark_config(text_config)
-        if getattr(text_config, "model_type", None) == "mistral_large5" and getattr(
+        if getattr(text_config, "model_type", None) == "mistral5" and getattr(
             text_config, "mtp_config", None
         ):
             from vllm.transformers_utils.configs.mistral import (
-                get_mistral_large_5_mtp_config,
+                get_mistral5_mtp_config,
             )
 
-            return get_mistral_large_5_mtp_config(text_config)
+            return get_mistral5_mtp_config(text_config)
         use_v32_mtp = hf_config.model_type in ("deepseek_v32", "glm_moe_dsa")
         if hf_config.model_type == "dots3_note":
             n_predict = getattr(hf_config, "num_nextn_predict_layers", 1)

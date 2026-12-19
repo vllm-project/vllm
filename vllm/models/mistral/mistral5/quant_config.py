@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Quantization config for Mistral Large 5."""
+"""Quantization config for Mistral 5."""
 
 from typing import Any
 
@@ -17,7 +17,7 @@ from vllm.model_executor.layers.quantization.modelopt import build_linear_method
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
 
-class MistralLarge5QuantConfig(QuantizationConfig):
+class Mistral5QuantConfig(QuantizationConfig):
     """Packed MXFP4 routed experts, with the other linears in MXFP8 or BF16.
 
     Linears that checkpoints never quantize are built without a quant config.
@@ -29,7 +29,7 @@ class MistralLarge5QuantConfig(QuantizationConfig):
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
-        return "mistral_large5"
+        return "mistral5"
 
     @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
@@ -44,7 +44,7 @@ class MistralLarge5QuantConfig(QuantizationConfig):
         return []
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "MistralLarge5QuantConfig":
+    def from_config(cls, config: dict[str, Any]) -> "Mistral5QuantConfig":
         return cls(config["mxfp8_linears"])
 
     def get_quant_method(
