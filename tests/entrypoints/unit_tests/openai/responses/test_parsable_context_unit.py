@@ -23,6 +23,7 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.entrypoints.mcp.tool import HarmonyPythonTool
 from vllm.entrypoints.openai.responses.context import ParsableContext
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.openai.responses.utils import construct_input_messages
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.abstract_parser import DelegatingParser
 
@@ -249,14 +250,18 @@ def test_process_empty_text_without_parser():
     ctx.append_output(_make_request_output(text=""))
 
     assert len(ctx.response_messages) == 0
+    assert not ctx.need_builtin_tool_call()
 
 
 def test_process_empty_text_with_parser():
     """Empty text with parser produces no output items."""
-    ctx = _make_context(_NoOpParser)
+    ctx = _make_context(
+        _NoOpParser, response_messages=construct_input_messages(request_input="hi")
+    )
     ctx.append_output(_make_request_output(text=""))
 
-    assert len(ctx.response_messages) == 0
+    assert ctx.make_response_output_items() == []
+    assert not ctx.need_builtin_tool_call()
 
 
 # ---------------------------------------------------------------------------
