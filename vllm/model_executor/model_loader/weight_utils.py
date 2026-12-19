@@ -1576,6 +1576,7 @@ def finalize_model_weights(
         QuantizeMethodBase,
     )
     from vllm.model_executor.model_loader.utils import device_loading_context
+    from vllm.preload.utils import record_post_load_param_access
 
     seen: set[torch.nn.Module] = set()
 
@@ -1590,15 +1591,16 @@ def finalize_model_weights(
                 yield from children_first(child)
         yield module
 
-    for module in children_first(model):
-        if isinstance(module, QuantizeMethodBase):
-            continue
-        hook = getattr(module, "process_weights_after_loading", None)
-        if callable(hook):
-            # only attention hooks need offloaded weights on the device
-            device = target_device if is_deferred_attention_layer(module) else None
-            with device_loading_context(module, device):
-                hook()
+    with record_post_load_param_access(model):
+        for module in children_first(model):
+            if isinstance(module, QuantizeMethodBase):
+                continue
+            hook = getattr(module, "process_weights_after_loading", None)
+            if callable(hook):
+                # only attention hooks need offloaded weights on the device
+                device = target_device if is_deferred_attention_layer(module) else None
+                with device_loading_context(module, device):
+                    hook()
 
 
 def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
