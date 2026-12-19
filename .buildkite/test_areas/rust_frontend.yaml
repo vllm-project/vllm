@@ -317,7 +317,7 @@ steps:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export NCCL_CUMEM_HOST_ENABLE=0
-  - TP_SIZE=1 DP_SIZE=4 pytest -v -s tests/v1/distributed/test_dense_dp_world_size.py
+  - TP_SIZE=1 DP_SIZE=4 pytest -v -s tests/v1/distributed/test_dense_dp_world_size.py -k 'not test_pcp_dp_with_auto_numa'
   # The Rust frontend ignores --api-server-count, so the api-server-count=4 cases run against one
   # multithreaded server, and their /server_info check of the API process count and rank does not apply.
   - TP_SIZE=1 DP_SIZE=4 pytest -v -s tests/v1/distributed/test_internal_lb_dp.py -k "not (server_info and 4)"

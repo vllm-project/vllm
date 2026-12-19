@@ -758,12 +758,37 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   num_devices: 2
+  source_file_dependencies:
+  - vllm/config/parallel.py
+  - vllm/distributed/
+  - vllm/model_executor/layers/attention/
+  - vllm/v1/attention/
+  - vllm/v1/worker/gpu/
+  - tests/utils.py
+  - tests/models/utils.py
+  - csrc/attention/dcp_utils/
+  - vllm/utils/flashinfer.py
+  - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+  - tests/distributed/test_context_parallel.py
+  - vllm/model_executor/models/
+  - vllm/v1/simple_kv_offload/
+  - tests/v1/attention/test_shardq.py
+  - tests/v1/distributed/test_dbo.py
+  - tests/distributed/test_weight_transfer_m2n.py
   commands:
-    - pytest -v -s tests/distributed/test_context_parallel.py
-    - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
+    - >-
+      pytest -v -s
+      tests/distributed/test_context_parallel.py::test_mooncake_consumer_starts_with_two_pcp_shards
+      tests/distributed/test_context_parallel.py::test_kimi_image_pcp_matches_unpartitioned
+      tests/distributed/test_context_parallel.py::test_flash_attention_diffkv_dcp
+      tests/distributed/test_context_parallel.py::test_flash_attention_dcp_sinks
+      tests/distributed/test_context_parallel.py::test_dcp_routed_experts_match_tp[2]
+      tests/distributed/test_context_parallel.py::test_flashinfer_dcp_fp8_kv_cache
+    - >-
+      pytest -v -s
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cuda-packed-ws2]
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cuda-transposed-ws2]
     - pytest -v -s tests/v1/attention/test_shardq.py
-    - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
-    - pytest -v -s tests/distributed/test_flashinfer_dcp.py
     - pytest -v -s tests/v1/distributed/test_dbo.py
     # nccl.m2n uses ncclDevCommCreate, which requires NVLink/SM90+.
     - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
@@ -906,9 +931,42 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   num_devices: 2
+  source_file_dependencies:
+  - vllm/config/parallel.py
+  - vllm/distributed/
+  - vllm/model_executor/layers/attention/
+  - vllm/v1/attention/
+  - vllm/v1/worker/gpu/
+  - tests/utils.py
+  - tests/models/utils.py
+  - csrc/attention/dcp_utils/
+  - vllm/utils/flashinfer.py
+  - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+  - tests/distributed/test_context_parallel.py
+  - vllm/model_executor/kernels/attention/dsa/
+  - vllm/models/kimi_k3/
+  - vllm/models/deepseek_v32/
+  - tests/distributed/test_kimi_linear_context_parallel.py
+  - tests/v1/attention/test_dcp_shardq.py
+  - tests/distributed/test_custom_all_gather_reduce_scatter.py
+  - tests/distributed/test_nccl_symm_mem.py
+  - tests/v1/distributed/test_dbo.py
+  - tests/distributed/test_mnnvl_alltoall.py
+  - tests/distributed/test_pp_cudagraph.py
   commands:
     - pytest -v -s tests/distributed/test_custom_all_gather_reduce_scatter.py
-    - pytest -v -s tests/distributed/test_context_parallel.py
+    - >-
+      pytest -v -s
+      tests/distributed/test_context_parallel.py::test_flash_attention_diffkv_dcp
+      tests/distributed/test_context_parallel.py::test_flashinfer_dcp_fp8_kv_cache
+    - >-
+      pytest -v -s
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cutedsl-packed-ws2]
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cutedsl-transposed-ws2]
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[mixed-packed-ws2]
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[mixed-transposed-ws2]
+    - pytest -v -s tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_runs_dcp_prefill_as_shardq -k prims_ts
+    - pytest -v -s tests/distributed/test_kimi_linear_context_parallel.py
     - pytest -v -s tests/distributed/test_nccl_symm_mem.py
     - pytest -v -s tests/v1/distributed/test_dbo.py
     - pytest -v -s tests/distributed/test_mnnvl_alltoall.py
@@ -935,6 +993,73 @@ steps:
       - tests/utils.py
       commands:
       - pytest -v -s tests/distributed/test_mnnvl_alltoall.py::test_args_dispatch_combine
+
+- label: ":nvidia: (B200) [Nightly] Sparse MLA joint PCP and DCP"
+  key: cp-topology-4xb200
+  optional: true
+  soft_fail: false
+  timeout_in_minutes: 30
+  device: b200-k8s
+  num_devices: 4
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/config/parallel.py
+  - vllm/distributed/
+  - vllm/model_executor/layers/attention/
+  - vllm/v1/attention/
+  - vllm/v1/worker/gpu/
+  - tests/utils.py
+  - tests/models/utils.py
+  - vllm/models/deepseek_v32/
+  - vllm/model_executor/kernels/attention/dsa/
+  - vllm/model_executor/layers/sparse_attn_indexer.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/v1/core/
+  - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
+  - tests/distributed/test_context_parallel.py
+  - tests/distributed/test_cp_topology.py
+  commands:
+    - pytest -v -s tests/distributed/test_cp_topology.py::test_sparse_joint_layout
+
+- label: ":nvidia: (H100) [Nightly] DCP generation and collectives"
+  key: cp-collectives-4xh100
+  optional: true
+  soft_fail: false
+  timeout_in_minutes: 60
+  device: h100
+  num_devices: 4
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/config/parallel.py
+  - vllm/distributed/
+  - vllm/model_executor/layers/attention/
+  - vllm/v1/attention/
+  - vllm/v1/worker/gpu/
+  - tests/utils.py
+  - tests/models/utils.py
+  - csrc/attention/dcp_utils/
+  - vllm/utils/flashinfer.py
+  - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+  - tests/distributed/test_context_parallel.py
+  - vllm/model_executor/models/
+  - vllm/models/qwen3_5/
+  - vllm/v1/simple_kv_offload/
+  - tests/distributed/test_dcp_a2a.py
+  - tests/distributed/test_flashinfer_dcp.py
+  commands:
+    - >-
+      pytest -v -s
+      tests/distributed/test_context_parallel.py::test_cuda_cp_generation_short
+      tests/distributed/test_context_parallel.py::test_dcp_routed_experts_match_tp[4]
+    - >-
+      pytest -v -s
+      tests/distributed/test_dcp_a2a.py::test_distributed_packed_a2a_matches_reference
+      tests/distributed/test_dcp_a2a.py::test_distributed_packed_a2a_with_workspace_matches_reference
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cuda-packed-ws4]
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cuda-transposed-ws4]
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_q_gather_cuda_graph_replay
+      tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_kv_gather_matches_reference
+      tests/distributed/test_flashinfer_dcp.py::test_flashinfer_combine_on_nccl_symm_mem[4]
 
 - label: ":nvidia: (B200) GEMM-RS/AR"
   key: gemm-rs-ar-2xb200
@@ -1011,7 +1136,7 @@ steps:
       NUM_NODES=2 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=node0 tests/distributed/test_node_count.py | grep 'Node count test passed' &&
       python3 examples/features/data_parallel/data_parallel_offline.py -dp=2 -tp=1 --dp-num-nodes=2 --dp-node-rank=1 --dp-master-addr=node0 --dp-master-port=12345 --enforce-eager"
 
-- label: ":nvidia: (L4) [Nightly] Pipeline + Context Parallelism"
+- label: ":nvidia: (L4) [Nightly] Pipeline Parallelism"
   key: pipeline-context-parallelism-4-gpus
   # Nightly only: 4-GPU L4 pods wait behind smaller jobs on per-PR runs.
   optional: true
