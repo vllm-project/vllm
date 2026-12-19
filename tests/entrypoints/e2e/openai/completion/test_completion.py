@@ -966,3 +966,18 @@ async def test_invalid_grammar(client: openai.AsyncOpenAI, model_name: str):
                 "structured_outputs": {"grammar": invalid_simplified_sql_grammar}
             },
         )
+
+
+@pytest.mark.asyncio
+async def test_malformed_data_parallel_rank_header_is_rejected(
+    client: openai.AsyncOpenAI,
+):
+    """A rank header that is not a non-negative integer is a 400 naming the
+    header, not a pin that is silently dropped."""
+    with pytest.raises(BadRequestError, match="X-data-parallel-rank"):
+        await client.completions.create(
+            model=MODEL_NAME,
+            prompt="Hello",
+            max_tokens=1,
+            extra_headers={"X-data-parallel-rank": "abc"},
+        )

@@ -16,7 +16,7 @@ from vllm.entrypoints.serve import create_error_response
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.engine.types import AnyRequest
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
-from vllm.exceptions import VLLMNotFoundError
+from vllm.exceptions import VLLMNotFoundError, VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.lora.request import LoRARequest
 from vllm.renderers.inputs.preprocess import (
@@ -148,14 +148,18 @@ class BaseServing:
         if raw_request is None:
             return None
 
-        rank_str = raw_request.headers.get("X-data-parallel-rank")
-        if rank_str is None:
+        rank_str = raw_request.headers.get("X-data-parallel-rank", "").strip(" \t")
+        if not rank_str:
             return None
 
-        try:
-            return int(rank_str)
-        except ValueError:
-            return None
+        # Stricter than int(), which also takes "-1", "1_0" and non-ASCII input.
+        # Ten digits hold any 32-bit rank.
+        digits = rank_str.removeprefix("+")
+        if not (digits.isascii() and digits.isdigit() and len(digits) <= 10):
+            raise VLLMValidationError(
+                "Invalid X-data-parallel-rank header: expected a non-negative integer."
+            )
+        return int(digits)
 
     def _get_message_types(self, request: AnyRequest | AnyPoolingRequest) -> set[str]:
         """Retrieve the set of types from message content dicts up

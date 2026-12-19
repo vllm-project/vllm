@@ -1001,9 +1001,7 @@ class TestInitializeToolSessions:
     @pytest.mark.asyncio
     @pytest.mark.cpu_test
     @pytest.mark.parametrize("stream", [False, True])
-    @pytest.mark.parametrize(
-        "header,expected_rank", [(None, None), ("invalid", None), ("0", 0), ("3", 3)]
-    )
+    @pytest.mark.parametrize("header,expected_rank", [(None, None), ("0", 0), ("3", 3)])
     async def test_responses_data_parallel_rank(
         self, serving_responses_instance, stream, header, expected_rank
     ):
