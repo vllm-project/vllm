@@ -505,6 +505,59 @@ def use_rocm_custom_paged_attention(
         )
 
 
+def _rocm_attn_uses_hip_kernel(
+    attn_selector_config: "AttentionSelectorConfig",
+    vllm_config: "VllmConfig | None",
+) -> bool:
+    """Whether ROCM_ATTN would run its HIP paged-attention kernel, as far as
+    the selector can tell. Where it would not, ROCM_ATTN runs its Triton
+    fallbacks.
+
+    This is use_rocm_custom_paged_attention() with the values known at
+    selection time, plus the run-wide reasons chunked_prefill_paged_decode()
+    skips the kernel:
+    - spec decode: verification batches have max_query_len > 1, which runs the
+      prefix-prefill Triton kernel instead
+    - hybrid models and quantized KV with --kv-cache-dtype-skip-layers: blocks
+      are stride-padded (has_native_kv_cache_layout() is False)
+    - a sliding window in any layer: the kernel rejects it, and every layer
+      shares one KV cache layout
+    The run-wide inputs are read from the config; the selector keeps them in
+    its cache key.
+    """
+    from vllm.v1.attention.selector import get_num_queries_per_kv
+    from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+
+    cfg = attn_selector_config
+    model_config = getattr(vllm_config, "model_config", None)
+    cache_config = getattr(vllm_config, "cache_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    has_padded_kv_blocks = bool(
+        getattr(cache_config, "kv_cache_dtype_skip_layers", None)
+    ) and is_quantized_kv_cache(str(getattr(cache_config, "cache_dtype", "auto")))
+    if (
+        getattr(vllm_config, "speculative_config", None) is not None
+        or getattr(model_config, "is_hybrid", False)
+        or has_padded_kv_blocks
+        or cfg.has_sliding_window
+        or getattr(hf_text_config, "sliding_window", None) is not None
+    ):
+        return False
+    return use_rocm_custom_paged_attention(
+        qtype=cfg.dtype,
+        head_size=cfg.head_size,
+        # Unset: ROCM_ATTN prefers a kernel block size of 16.
+        block_size=cfg.block_size or 16,
+        # Unknown without a model config; let the other checks decide.
+        gqa_ratio=get_num_queries_per_kv(vllm_config) or 1,
+        # The sequence length is only known at runtime, and sliding windows
+        # are checked above. Sinks already make ROCM_ATTN invalid.
+        max_seq_len=0,
+        sliding_window=0,
+        kv_cache_dtype=cfg.kv_cache_dtype or "auto",
+    )
+
+
 def _get_backend_priorities(
     use_mla: bool,
     use_sparse: bool,
@@ -737,6 +790,7 @@ class RocmPlatform(Platform):
             attn_selector_config.use_sparse,
             attn_selector_config.use_kv_connector,
         )
+        from vllm._aiter_ops import rocm_aiter_ops
         from vllm.config import get_current_vllm_config_or_none
 
         vllm_config = get_current_vllm_config_or_none()
@@ -767,6 +821,22 @@ class RocmPlatform(Platform):
                 AttentionBackendEnum.TRITON_ATTN,
                 AttentionBackendEnum.ROCM_ATTN,
             )
+        # On CDNA, where ROCM_ATTN would not run its HIP paged-attention
+        # kernel, it runs Triton fallbacks that are slower than
+        # ROCM_AITER_UNIFIED_ATTN, so rank it right after that backend. With
+        # AITER MHA on, ROCM_AITER_FA would come next instead; keep the order.
+        if (
+            on_cdna()
+            and not rocm_aiter_ops.is_mha_enabled()
+            and AttentionBackendEnum.ROCM_ATTN in backend_priorities
+            and AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN in backend_priorities
+            and not _rocm_attn_uses_hip_kernel(attn_selector_config, vllm_config)
+        ):
+            backend_priorities.remove(AttentionBackendEnum.ROCM_ATTN)
+            unified_idx = backend_priorities.index(
+                AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
+            )
+            backend_priorities.insert(unified_idx + 1, AttentionBackendEnum.ROCM_ATTN)
         is_turboquant_run = _uses_turboquant(vllm_config)
         is_ultraquant_run = _uses_ultraquant(vllm_config)
         for priority, backend in enumerate(backend_priorities):
