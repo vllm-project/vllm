@@ -550,7 +550,7 @@ class KVCacheManager:
         self,
         request: Request,
         num_new_tokens: int,
-        num_new_computed_tokens: int = 0,
+        num_new_computed_tokens: int | None = None,
         new_computed_blocks: KVCacheBlocks | None = None,
         num_lookahead_tokens: int = 0,
         num_external_computed_tokens: int = 0,
@@ -566,8 +566,8 @@ class KVCacheManager:
         Args:
             request: The request to allocate slots.
             num_new_tokens: The number of new tokens to be allocated and computed.
-            num_new_computed_tokens: The number of new computed tokens just
-                hitting the prefix caching, excluding external tokens.
+            num_new_computed_tokens: Local hit length. Defaults to the length
+                of a SnapshotHit, or zero for ordinary block tables.
             new_computed_blocks: The cached blocks for the above new computed
                 tokens, grouped as a tuple by kv cache groups.
             num_lookahead_tokens: The number of speculative tokens to allocate.
@@ -646,6 +646,13 @@ class KVCacheManager:
             A list of new allocated blocks.
 
         """
+        if num_new_computed_tokens is None:
+            num_new_computed_tokens = (
+                new_computed_blocks.num_tokens
+                if isinstance(new_computed_blocks, SnapshotHit)
+                else 0
+            )
+
         # A step may need no slots of its own while still adopting computed
         # tokens: an async KV load, or a chunk that ends inside the replayed
         # range of a hit (SWA bounded replay).
