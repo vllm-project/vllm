@@ -2406,3 +2406,169 @@ def test_worker_retains_kv_cache_blocks_in_the_sending_generation():
     step.metadata.released_block_hashes = PackedBlockHashes(_HASHES[1], 32)
     _begin_step(worker, step)
     assert not store._references
+
+
+def test_worker_keeps_own_recomputed_blocks_after_prefix_hit():
+    worker = _make_worker(2, max_num_batched_tokens=3 * _BLOCK_SIZE)
+    producer_rows = np.arange(2 * _BLOCK_SIZE * 6, dtype=_DTYPE).reshape(
+        2 * _BLOCK_SIZE, *_SHAPE
+    )
+    consumer_rows = (producer_rows[: _BLOCK_SIZE + 2] + 100).astype(_DTYPE)
+    try:
+        step = _metadata(
+            0,
+            [_request_metadata("producer", 0, 2 * _BLOCK_SIZE, 0, list(_HASHES[:2]))],
+            {},
+        )
+        _process_output(
+            worker, step, producer_rows, ["producer"], np.array([0]), np.array([1])
+        )
+        # Keep both blocks retained in the store (e.g. hybrid model where full
+        # attention still caches block 1 while a recurrent group only hits block 0).
+        retain = _metadata(0, [], {"producer": []})
+        retain.metadata.retained_block_hashes = PackedBlockHashes(
+            b"".join(_HASHES[:2]), 32
+        )
+        _begin_step(worker, retain)
+
+        recompute = _metadata(
+            0,
+            [
+                _request_metadata(
+                    "consumer",
+                    _BLOCK_SIZE,
+                    _BLOCK_SIZE + 2,
+                    0,
+                    list(_HASHES[:2]),
+                )
+            ],
+            {},
+        )
+        output = _process_output(
+            worker,
+            recompute,
+            consumer_rows,
+            ["consumer"],
+            np.array([0]),
+            np.array([1]),
+        )["consumer"]
+
+        expected = np.concatenate((producer_rows[:_BLOCK_SIZE], consumer_rows))
+        assert output.token_start == 0
+        np.testing.assert_array_equal(output.rows, expected)
+        assert not worker._requests["consumer"].computed_blocks
+        # Existing pinned store entry stays immutable for consumers of producer's KV.
+        assert worker._store is not None
+        np.testing.assert_array_equal(
+            materialize_routed_experts(
+                worker._store,
+                routed_experts_keys([_HASHES[1]], "0"),
+                shape_per_token=_SHAPE,
+                dtype=_DTYPE,
+            ),
+            producer_rows[_BLOCK_SIZE:],
+        )
+    finally:
+        worker.close()
+
+
+def test_worker_chunked_prefill_keeps_own_recomputed_blocks():
+    worker = _make_worker(2, max_num_batched_tokens=3 * _BLOCK_SIZE)
+    producer_rows = np.arange(2 * _BLOCK_SIZE * 6, dtype=_DTYPE).reshape(
+        2 * _BLOCK_SIZE, *_SHAPE
+    )
+    chunked_rows = (producer_rows + 100).astype(_DTYPE)
+    partial_rows = (producer_rows + 150).astype(_DTYPE)
+    try:
+        step = _metadata(
+            0,
+            [_request_metadata("producer", 0, 2 * _BLOCK_SIZE, 0, list(_HASHES[:2]))],
+            {},
+        )
+        _process_output(
+            worker, step, producer_rows, ["producer"], np.array([0]), np.array([1])
+        )
+        retain = _metadata(0, [], {"producer": []})
+        retain.metadata.retained_block_hashes = PackedBlockHashes(
+            b"".join(_HASHES[:2]), 32
+        )
+        _begin_step(worker, retain)
+
+        # Case 1: full recompute across two prefill chunks with pinned keys in store.
+        chunk1 = _metadata(
+            0,
+            [_request_metadata("chunked", 0, _BLOCK_SIZE, 0, [_HASHES[0]])],
+            {},
+        )
+        assert (
+            _process_output(
+                worker,
+                chunk1,
+                chunked_rows[:_BLOCK_SIZE],
+                ["chunked"],
+                np.array([0]),
+                np.array([0]),
+            )
+            == {}
+        )
+        chunk2 = _metadata(
+            0,
+            [_request_metadata("chunked", _BLOCK_SIZE, _BLOCK_SIZE, 0, [_HASHES[1]])],
+            {},
+        )
+        out1 = _process_output(
+            worker,
+            chunk2,
+            chunked_rows[_BLOCK_SIZE:],
+            ["chunked"],
+            np.array([0]),
+            np.array([1]),
+        )["chunked"]
+        assert out1.token_start == 0
+        np.testing.assert_array_equal(out1.rows, chunked_rows)
+        assert not worker._requests["chunked"].computed_blocks
+
+        # Case 2: mid-block emit_start + prefix hit on block 0 + two recompute chunks.
+        pchunk1 = _metadata(
+            0,
+            [
+                _request_metadata(
+                    "partial", _BLOCK_SIZE, _BLOCK_SIZE, 2, list(_HASHES[:2])
+                )
+            ],
+            {},
+        )
+        assert (
+            _process_output(
+                worker,
+                pchunk1,
+                partial_rows[:_BLOCK_SIZE],
+                ["partial"],
+                np.array([0]),
+                np.array([0]),
+            )
+            == {}
+        )
+        pchunk2 = _metadata(
+            0,
+            [
+                _request_metadata(
+                    "partial", 2 * _BLOCK_SIZE, _BLOCK_SIZE, 2, [_HASHES[2]]
+                )
+            ],
+            {},
+        )
+        out2 = _process_output(
+            worker,
+            pchunk2,
+            partial_rows[_BLOCK_SIZE:],
+            ["partial"],
+            np.array([0]),
+            np.array([1]),
+        )["partial"]
+        expected2 = np.concatenate((producer_rows[2:_BLOCK_SIZE], partial_rows))
+        assert out2.token_start == 2
+        np.testing.assert_array_equal(out2.rows, expected2)
+        assert not worker._requests["partial"].computed_blocks
+    finally:
+        worker.close()

@@ -214,6 +214,8 @@ class _ObjectRun:
 class _WorkerRequestState:
     aux_output_keys: list[str] = field(default_factory=list)
     pending_blocks: list[tuple[int, np.ndarray]] = field(default_factory=list)
+    # Completed prefill blocks owned by this request until first emission.
+    computed_blocks: dict[int, np.ndarray] = field(default_factory=dict)
     capture_cursor: int | None = None
     buffer_start: int = 0
     scheduled_cursor: int = 0
@@ -643,8 +645,12 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                         emit_start, rows[emit_start - capture_start :].copy()
                     )
                     state.emit_cursor = token_end
+                    state.computed_blocks.clear()
                 else:
+                    self._save_computed_blocks(state, completed, emit_start, block_size)
                     materialize_outputs.append((request_id, emit_start, token_end))
+            elif emit_start < token_end:
+                self._save_computed_blocks(state, completed, emit_start, block_size)
 
         # A consumer may reuse a block produced earlier in the same batch.
         self._publish_blocks(block_batches)
@@ -654,28 +660,52 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             stored_end = (
                 min(token_end // block_size, len(state.aux_output_keys)) * block_size
             )
-            if emit_start < stored_end:
+            cached_end = min(stored_end, state.buffer_start)
+            parts: list[np.ndarray] = []
+            if emit_start < cached_end:
                 first_block = emit_start // block_size
                 stored = materialize_routed_experts(
                     store,
-                    state.aux_output_keys[first_block : stored_end // block_size],
+                    state.aux_output_keys[first_block : cached_end // block_size],
                     shape_per_token=buffer.shape_per_token,
                     dtype=buffer.dtype,
                 )
                 local_start = emit_start % block_size
-                rows = stored[local_start : local_start + stored_end - emit_start]
-                if stored_end < token_end:
-                    suffix = buffer.read(
-                        request_id, stored_end, token_end, state.pending_blocks
-                    )
-                    rows = np.concatenate((rows, suffix))
-            else:
-                rows = buffer.read(
-                    request_id, emit_start, token_end, state.pending_blocks
+                parts.append(
+                    stored[local_start : local_start + cached_end - emit_start]
                 )
+            computed_start = max(emit_start, cached_end)
+            if computed_start < stored_end:
+                for block_start in range(
+                    computed_start // block_size * block_size, stored_end, block_size
+                ):
+                    block_rows = state.computed_blocks[block_start]
+                    parts.append(block_rows[max(computed_start - block_start, 0) :])
+            if stored_end < token_end:
+                parts.append(
+                    buffer.read(
+                        request_id,
+                        max(emit_start, stored_end),
+                        token_end,
+                        state.pending_blocks,
+                    )
+                )
+            rows = parts[0] if len(parts) == 1 else np.concatenate(parts)
             outputs[request_id] = AuxRequestOutput(emit_start, rows)
             state.emit_cursor = token_end
+            state.computed_blocks.clear()
         return outputs
+
+    @staticmethod
+    def _save_computed_blocks(
+        state: _WorkerRequestState,
+        completed: list[tuple[int, np.ndarray]],
+        emit_start: int,
+        block_size: int,
+    ) -> None:
+        for block_start, block_rows in completed:
+            if block_start + block_size > emit_start:
+                state.computed_blocks[block_start] = block_rows.copy()
 
     def _publish_blocks(
         self,
