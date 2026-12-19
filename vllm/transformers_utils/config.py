@@ -233,6 +233,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     openvla="OpenVLAConfig",
     ovis="OvisConfig",
     ultravox="UltravoxConfig",
+    wemm_qwen3_5_moe="WeMMQwen3_5MoeConfig",
     step3_vl="Step3VLConfig",
     step3_text="Step3TextConfig",
     step3p5="Step3p7TextConfig",  # Upstream class, hub remote code fails validation

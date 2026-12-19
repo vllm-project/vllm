@@ -692,6 +692,8 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `UltravoxModel` | Ultravox | T + A<sup>E+</sup> | `fixie-ai/ultravox-v0_5-llama-3_2-1b` | ✅︎ | ✅︎ |
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR | T + I<sup>+</sup> | `baidu/Unlimited-OCR`, etc. | ✅︎ | ✅︎ |
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR-2 | T + I<sup>+</sup> | `baidu/Unlimited-OCR-2` | | |
+| `WeMMVideoForConditionalGeneration` | WeMM-Video | T + I<sup>+</sup> + V<sup>+</sup> + A<sup>+</sup> | `tencent/WeMM-Video-2B`, `tencent/WeMM-Video-9B`, etc. | | ✅︎ |
+| `WeMMVideoMoeForConditionalGeneration` | WeMM-Video-MoE | T + I<sup>+</sup> + V<sup>+</sup> + A<sup>+</sup> | `tencent/WeMM-Video-35BA3B` | | ✅︎ |
 
 !!! note "Inkling 2 on NVIDIA Rubin"
 

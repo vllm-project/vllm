@@ -35,6 +35,7 @@ from vllm.multimodal.video import (
     VideoLoader,
     VideoSourceMetadata,
     VideoTargetMetadata,
+    WeMMVideoBackend,
     get_video_loader_backend_for_processor,
 )
 from vllm.multimodal.video_decoders import decode_video, resolve_video_backend_kwargs
@@ -1410,6 +1411,25 @@ def test_qwen3_vl_unknown_source_fps_matches_hf(
     assert (
         Qwen3VLVideoBackend.compute_frames_index_to_sample(source, target) == hf_indices
     )
+
+
+@pytest.mark.parametrize(
+    ("total", "fps", "expected"),
+    [
+        # 2 fps over 55.6 s, rounded down to whole frame pairs
+        (278, 5.0, np.linspace(0, 277, 110, dtype=int).tolist()),
+        # at least 4 frames
+        (9, 30.0, [0, 2, 5, 8]),
+        # at most 128 frames
+        (3000, 10.0, np.linspace(0, 2999, 128, dtype=int).tolist()),
+    ],
+)
+def test_wemm_video_backend_sampling(total, fps, expected):
+    assert isinstance(VIDEO_LOADER_REGISTRY.load("wemm"), WeMMVideoBackend)
+    source = VideoSourceMetadata(total, original_fps=fps, duration=total / fps)
+    # `num_frames` is not used, as in `qwen3_vl`: the count follows `fps`
+    target = VideoTargetMetadata(num_frames=32, fps=2, max_duration=300)
+    assert WeMMVideoBackend.compute_frames_index_to_sample(source, target) == expected
 
 
 @pytest.mark.parametrize(

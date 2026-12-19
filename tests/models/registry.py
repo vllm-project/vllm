@@ -1566,6 +1566,15 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         extras={"2.0": "nvidia/NVIDIA-Nemotron-Parse-2.0"},
         trust_remote_code=True,
     ),
+    "WeMMVideoForConditionalGeneration": _HfExamplesInfo(
+        "tencent/WeMM-Video-2B",
+        extras={"9b": "tencent/WeMM-Video-9B"},
+        max_model_len=4096,
+    ),
+    "WeMMVideoMoeForConditionalGeneration": _HfExamplesInfo(
+        "tencent/WeMM-Video-35BA3B",
+        max_model_len=4096,
+    ),
     "WhisperForConditionalGeneration": _HfExamplesInfo(
         "openai/whisper-large-v3-turbo",
         extras={"v3": "openai/whisper-large-v3"},

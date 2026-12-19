@@ -686,6 +686,14 @@ _MULTIMODAL_MODELS = {
     "UltravoxModel": ("ultravox", "UltravoxModel"),
     "VoxtralForConditionalGeneration": ("voxtral", "VoxtralForConditionalGeneration"),
     "VoxtralRealtimeGeneration": ("voxtral_realtime", "VoxtralRealtimeGeneration"),
+    "WeMMVideoForConditionalGeneration": (
+        "wemm_video",
+        "WeMMVideoForConditionalGeneration",
+    ),
+    "WeMMVideoMoeForConditionalGeneration": (
+        "wemm_video",
+        "WeMMVideoMoeForConditionalGeneration",
+    ),
     # [Encoder-decoder]
     "CanaryForConditionalGeneration": ("canary", "CanaryForConditionalGeneration"),
     "CohereAsrForConditionalGeneration": (
