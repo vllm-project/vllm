@@ -10,15 +10,18 @@ Includes the store worker, transfer threads, lookup server,
 and MooncakeDistributedStore integration.
 """
 
+import ctypes
 import dataclasses
 import functools
 import itertools
 import math
+import mmap
 import os
 import queue
 import socket
 import threading
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
@@ -89,8 +92,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.selective_lease
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
     MooncakeStoreService,
+    Piece,
 )
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.distributed.utils import get_default_pp_partition, get_pp_indices
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
@@ -941,7 +946,15 @@ class KVCacheStoreSendingThread(KVTransferThread):
         batch_bytes = _sum_batch_bytes(sizes)
         put_start = time.perf_counter()
         try:
-            res = self.store_service.put(keys, addrs, sizes, self.replicate_config)
+            res = self.store_service.put(
+                keys,
+                addrs,
+                sizes,
+                self.replicate_config,
+                groups=[puts[i][3].group_id for i in missing],
+                tp_rank=self.tp_rank,
+                store_job_id=req_meta.store_job_id,
+            )
         except Exception as e:
             self._record_operation(
                 "save_put",
@@ -1194,6 +1207,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     addrs,
                     sizes,
                     self.replicate_config,
+                    groups=group_indices,
+                    tp_rank=self.tp_rank,
+                    store_job_id=req_meta.store_job_id,
                 )
             except Exception as e:
                 self._record_operation(
@@ -1446,6 +1462,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         size_list: list[list[int]] = []
         key_list: list[str] = []
         block_id_list: list[int] = []
+        groups: list[int] = []
         for g_idx, db in enumerate(self.token_databases):
             if not self.group_participates[g_idx]:
                 continue
@@ -1479,6 +1496,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             addr_list.extend(g_addrs)
             size_list.extend(g_sizes)
             block_id_list.extend(g_block_ids)
+            if self.store_service.pieces:
+                groups.extend([g_idx] * len(g_block_ids))
 
         if not key_list:
             return
@@ -1489,6 +1508,10 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         addr_list_c = _rotate_list(addr_list, rotation)
         size_list_c = _rotate_list(size_list, rotation)
         block_id_list_c = _rotate_list(block_id_list, rotation)
+        if groups:
+            # PiecePut is memory-only, so this batch is never split for disk.
+            assert self.usable_disk_offload_buffer_budget_bytes is None
+            groups = _rotate_list(groups, rotation)
 
         load_batches = [
             (
@@ -1564,7 +1587,9 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     tiers_by_key = _get_replica_tiers_by_key(self.store, batch_keys)
                 # Reset so the recorded RPC duration excludes tier lookup.
                 load_get_start = time.perf_counter()
-                res = self.store_service.get(batch_keys, batch_addrs, batch_sizes)
+                res = self.store_service.get(
+                    batch_keys, batch_addrs, batch_sizes, groups=groups
+                )
                 if tiers_by_key is not None:
                     _log_mooncake_load_tier_summary(
                         req_id, batch_keys, res, tiers_by_key
@@ -1638,6 +1663,7 @@ class MooncakeStoreWorker:
 
     # Bare workers built with __new__ in tests read this default.
     _reuse_pd_transfer_engine: bool = False
+    enable_piece_put: bool = False
 
     @staticmethod
     def _create_mem_pool(
@@ -1748,6 +1774,18 @@ class MooncakeStoreWorker:
         self._reuse_pd_transfer_engine = (
             extra_config.get("reuse_pd_transfer_engine") is True
         )
+        self.store = MooncakeDistributedStore()
+        self.store_service = MooncakeStoreService(self.store)
+        piece_put_mode = extra_config.get("enable_piece_put", "auto")
+        if not (isinstance(piece_put_mode, bool) or piece_put_mode == "auto"):
+            raise ValueError("enable_piece_put must be a boolean or 'auto'")
+        self._piece_put_mode: bool | Literal["auto"] = piece_put_mode
+        self.enable_piece_put = piece_put_mode is True
+        if self.enable_piece_put and not self._capacity_only:
+            self._validate_piece_put_support(store_config, extra_config)
+            self.store_service.write_id_prefix = (
+                f"{vllm_config.instance_id}:{self.dp_rank}"
+            )
         shared_engine: Any | None = None
         if self._reuse_pd_transfer_engine:
             shared = _reused_transfer_engine()
@@ -1764,8 +1802,6 @@ class MooncakeStoreWorker:
         else:
             local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
 
-        self.store = MooncakeDistributedStore()
-        self.store_service = MooncakeStoreService(self.store)
         setup_mooncake_store(
             self.store, store_config, local_hostname, engine=shared_engine
         )
@@ -1844,6 +1880,8 @@ class MooncakeStoreWorker:
         self._device_regions: dict[int, int] = {}
         # Device regions unregistered for sleep and not yet registered again.
         self._released_regions: set[int] = set()
+        # Probe mappings retained when unregister_buffer fails, avoiding UAF.
+        self._pinned_probe_buffers: list[mmap.mmap] = []
         self.finished_store_req: set[str] = set()
         self._kv_connector_stats_lock = threading.Lock()
         self.kv_connector_stats = MooncakeStoreConnectorStats()
@@ -1876,6 +1914,13 @@ class MooncakeStoreWorker:
         )
         self.store_tp_size, rank_local_format, store_group_plans = (
             self._select_store_layout(extra_config)
+        )
+        self.enable_piece_put = self._resolve_piece_put(
+            vllm_config,
+            store_config,
+            extra_config,
+            store_group_plans,
+            cache_prefix,
         )
         num_layers = model_config.get_total_num_hidden_layers()
         stages = [
@@ -1911,6 +1956,12 @@ class MooncakeStoreWorker:
                 store_layer_ranges,
                 extra_config.get("store_pp_size"),
             )
+        if self.enable_piece_put:
+            logger.info(
+                "Mooncake PiecePut route=pieceput tp_size=%d groups=%s",
+                self.tp_size,
+                self.store_service.pieces,
+            )
         self._init_lookup_key_prefixes()
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
             self._selective_lease = SelectiveLookupLease(
@@ -1920,6 +1971,282 @@ class MooncakeStoreWorker:
                 self._lookup_key_prefixes,
                 self._record_kv_connector_operation,
             )
+
+    def _validate_piece_put_support(
+        self, config: MooncakeStoreConfig, extra_config: dict[str, Any]
+    ) -> None:
+        if config.enable_offload or config.protocol not in ("rdma", "tcp"):
+            raise ValueError(
+                "enable_piece_put requires a memory Store over rdma or tcp "
+                "without enable_offload (got protocol="
+                f"{config.protocol!r}, enable_offload={config.enable_offload})"
+            )
+        if self._reuse_pd_transfer_engine:
+            raise ValueError(
+                "enable_piece_put needs Store-registered buffers for range reads "
+                "and cannot use reuse_pd_transfer_engine"
+            )
+        if (
+            extra_config.get("store_tp_size") is not None
+            or extra_config.get("enable_store_tp_lcm") is True
+        ):
+            raise ValueError(
+                "enable_piece_put cannot be combined with store_tp_size "
+                "or enable_store_tp_lcm"
+            )
+        try:
+            from mooncake.store import PieceTarget, PutItem  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "enable_piece_put requires Mooncake with PieceTarget and PutItem "
+                "(kvcache-ai/Mooncake#5806)"
+            ) from exc
+        for method in (
+            "batch_piece_put",
+            "prepare_get_into_ranges_snapshot",
+            "get_into_ranges_from_snapshot",
+        ):
+            if not callable(getattr(self.store, method, None)):
+                raise RuntimeError(f"enable_piece_put requires Mooncake {method}")
+
+    @staticmethod
+    def _agree_in_group(value: Any, group: Any) -> list[Any]:
+        values: list[Any] = [None] * torch.distributed.get_world_size(group)
+        torch.distributed.all_gather_object(values, value, group=group)
+        return values
+
+    def _piece_put_local_layout(
+        self,
+        vllm_config: VllmConfig,
+        store_config: MooncakeStoreConfig,
+        extra_config: dict[str, Any],
+        store_group_plans: tuple[_StoreGroupPlan | None, ...] | None,
+        cache_prefix: str,
+    ) -> tuple[Any, ...]:
+        """Validate local auto-enable eligibility and return the KV layout key."""
+        if store_config.protocol != "rdma":
+            raise ValueError(
+                "auto PiecePut requires protocol='rdma' "
+                f"(got {store_config.protocol!r})"
+            )
+        if store_group_plans is not None:
+            raise ValueError("heterogeneous Store TP layout is active")
+        if self.tp_size > 128:
+            raise ValueError(f"tp_size={self.tp_size} exceeds PiecePut probe limit")
+        sharded = [f for f in self._group_tp_replication_factors if self.tp_size > f]
+        if not sharded or any(self.tp_size % f for f in sharded):
+            raise ValueError("no supported TP-sharded KV cache group")
+        self._validate_piece_put_support(store_config, extra_config)
+        for method in ("register_buffer", "unregister_buffer", "remove"):
+            if not callable(getattr(self.store, method, None)):
+                raise RuntimeError(f"Mooncake binding lacks {method}")
+        return (
+            cache_prefix,
+            vllm_config.model_config.model.rstrip("/").split("/")[-1],
+            self.tp_size,
+            self.dcp_size,
+            self.pcp_size,
+            self.pp_rank,
+            self._group_tp_replication_factors,
+            self.block_size,
+            self.hash_block_size,
+            self.cache_config.get_resolved_kv_cache_layout().name,
+            tuple(
+                (g.block_size, g.page_size_bytes, len(g.layer_names))
+                for g in self._kv_cache_groups
+            ),
+        )
+
+    def _probe_piece_put(self, tp_group: Any, probe_id: str) -> bool:
+        """Exercise registered piece writes and snapshot range reads once."""
+        store = self.store
+        assert store is not None
+        key = f"vllm-pieceput-probe:{probe_id}"
+        expected = (self.tp_rank + 1) & 0xFF
+        scratch: mmap.mmap | None = None
+        ptr, registered, wrote = 0, False, False
+        try:
+            from mooncake.store import PieceTarget, PutItem, ReplicateConfig
+
+            cfg = ReplicateConfig()
+            if hasattr(cfg, "replica_num"):
+                cfg.replica_num = 1
+            if self.preferred_segment is not None:
+                cfg.preferred_segment = self.preferred_segment
+            scratch = mmap.mmap(-1, mmap.PAGESIZE)
+            ptr = ctypes.addressof(ctypes.c_ubyte.from_buffer(scratch))
+            registered = store.register_buffer(ptr, mmap.PAGESIZE) == 0
+            if registered:
+                scratch[0] = expected
+                item = PutItem(
+                    key, [ptr], [1], target=PieceTarget(self.tp_rank, self.tp_size, key)
+                )
+                wrote = store.batch_piece_put([item], cfg) == [0]
+        except Exception:
+            logger.debug("Mooncake PiecePut write probe failed", exc_info=True)
+
+        wrote_votes = self._agree_in_group(wrote, tp_group)
+        all_wrote = all(wrote_votes)
+        read_ok = False
+        if all_wrote:
+            assert scratch is not None
+            try:
+                snap = store.prepare_get_into_ranges_snapshot([key])
+                res = store.get_into_ranges_from_snapshot(
+                    snap, [ptr], [[key]], [[[1]]], [[[self.tp_rank]]], [[[1]]]
+                )
+                read_ok = (
+                    res == [[[1]]]
+                    and scratch[1] == expected
+                    and store.batch_is_exist([key]) == [1]
+                )
+            except Exception:
+                logger.debug("Mooncake PiecePut range-read probe failed", exc_info=True)
+            read_ok = all(self._agree_in_group(read_ok, tp_group))
+
+        if self.tp_rank == 0 and any(wrote_votes):
+            try:
+                store.remove(key, force=True)
+            except Exception:
+                logger.warning("Could not remove Mooncake PiecePut probe key %s", key)
+
+        cleanup_ok = True
+        if registered:
+            try:
+                cleanup_ok = store.unregister_buffer(ptr) == 0
+            except Exception:
+                cleanup_ok = False
+            if not cleanup_ok:
+                logger.warning(
+                    "Mooncake PiecePut probe unregister_buffer failed; "
+                    "retaining probe page"
+                )
+        if scratch is not None:
+            if cleanup_ok:
+                scratch.close()
+            else:
+                self._pinned_probe_buffers.append(scratch)
+
+        all_clean = all(self._agree_in_group(cleanup_ok, tp_group))
+        return all_wrote and read_ok and all_clean
+
+    def _resolve_piece_put(
+        self,
+        vllm_config: VllmConfig,
+        store_config: MooncakeStoreConfig,
+        extra_config: dict[str, Any],
+        store_group_plans: tuple[_StoreGroupPlan | None, ...] | None,
+        cache_prefix: str,
+    ) -> bool:
+        """Verify mode consistency across parallel ranks and auto-negotiate."""
+        if self.tp_size < 2 or not torch.distributed.is_initialized():
+            return self.enable_piece_put
+        tp_group = getattr(get_tp_group(), "cpu_group", None)
+        if (
+            tp_group is None
+            or torch.distributed.get_world_size(tp_group) != self.tp_size
+        ):
+            return self.enable_piece_put
+
+        layout: tuple[Any, ...] | None = None
+        rejected = False
+        if self._piece_put_mode == "auto":
+            try:
+                layout = self._piece_put_local_layout(
+                    vllm_config,
+                    store_config,
+                    extra_config,
+                    store_group_plans,
+                    cache_prefix,
+                )
+            except (ValueError, RuntimeError) as exc:
+                logger.info("Mooncake PiecePut route=native reason=%s", exc)
+                rejected = True
+
+        write_prefix = (
+            f"{getattr(vllm_config, 'instance_id', '')}:{self.dp_rank}:"
+            f"{uuid.uuid4().hex}"
+            if self.tp_rank == 0
+            else None
+        )
+        offers = self._agree_in_group(
+            (self.tp_rank, self._piece_put_mode, layout, write_prefix), tp_group
+        )
+        rank0 = next((o for o in offers if o[0] == 0), offers[0])
+        agreed_mode: bool | Literal["auto"] | str = rank0[1]
+        agreed_layout = rank0[2]
+        agreed_prefix: str | None = rank0[3]
+        if any(mode != agreed_mode for _, mode, _, _ in offers):
+            agreed_mode = "__mismatch__"
+
+        peer_groups = [
+            (axis, getattr(getter(), "cpu_group", None))
+            for axis, size, getter in (
+                ("PP", self.pp_size, get_pp_group),
+                ("PCP", self.pcp_size, get_pcp_group),
+            )
+            if size > 1
+        ]
+        for _, grp in peer_groups:
+            if grp is not None:
+                modes = self._agree_in_group(agreed_mode, grp)
+                if any(m != modes[0] for m in modes) or modes[0] == "__mismatch__":
+                    agreed_mode = "__mismatch__"
+
+        if agreed_mode == "__mismatch__":
+            raise ValueError(
+                "Inconsistent enable_piece_put modes across parallel ranks; "
+                "configure the same enable_piece_put value on every rank."
+            )
+        if agreed_mode is False:
+            return False
+        if agreed_mode is True:
+            if agreed_prefix:
+                self.store_service.write_id_prefix = agreed_prefix
+            return True
+
+        agreed = (
+            not rejected
+            and bool(agreed_prefix)
+            and agreed_layout is not None
+            and all(
+                rank == i and fp == agreed_layout
+                for i, (rank, _, fp, _) in enumerate(offers)
+            )
+        )
+        if agreed:
+            assert agreed_prefix is not None
+            enabled = self._probe_piece_put(tp_group, agreed_prefix)
+            if not enabled:
+                logger.warning(
+                    "Mooncake PiecePut route=native reason=registered I/O "
+                    "probe failed (switches key namespace; set "
+                    "enable_piece_put explicitly across shared instances)"
+                )
+        else:
+            if not rejected:
+                logger.info(
+                    "Mooncake PiecePut route=native reason=TP ranks disagreed on layout"
+                )
+            enabled = False
+
+        for axis, grp in peer_groups:
+            if grp is None:
+                enabled = False
+            elif not all(self._agree_in_group(enabled, grp)):
+                if enabled:
+                    logger.warning(
+                        "Mooncake PiecePut route=native reason=%s ranks "
+                        "disagreed on probe (switches key namespace; set "
+                        "enable_piece_put explicitly across shared instances)",
+                        axis,
+                    )
+                enabled = False
+
+        if enabled:
+            assert agreed_prefix is not None
+            self.store_service.write_id_prefix = agreed_prefix
+        return enabled
 
     def _select_store_layout(
         self, extra_config: dict[str, Any]
@@ -2166,6 +2493,32 @@ class MooncakeStoreWorker:
             plan = plans[group_idx] if plans is not None else None
             if plan is None:
                 group_metadata = self._group_metadata(metadata, group_idx, group)
+                factor = self._group_tp_replication_factors[group_idx]
+                # DCP already sets factor=1. Fully replicated or MLA-shared groups
+                # keep their existing keys and whole-object I/O.
+                if (
+                    self.enable_piece_put
+                    and not self._shares_mla_keys(group)
+                    and self.tp_size > factor
+                ):
+                    count, remainder = divmod(self.tp_size, factor)
+                    if remainder or count > 128:
+                        raise ValueError(
+                            f"PiecePut requires at most 128 equal pieces, got "
+                            f"tp_size={self.tp_size}, replication factor={factor}"
+                        )
+                    self.store_service.pieces[group_idx] = Piece(
+                        group_metadata.tp_rank, count
+                    )
+                    group_metadata = replace(
+                        group_metadata,
+                        tp_rank=0,
+                        dcp_rank=0,
+                        store_namespace=(
+                            f"{metadata.store_namespace}@pieceput:tp{self.tp_size}"
+                            f"_dcp{self.dcp_size}_f{factor}"
+                        ),
+                    )
                 range_objects = _group_range_objects(
                     group_metadata,
                     group,
@@ -2359,8 +2712,10 @@ class MooncakeStoreWorker:
 
     def _init_lookup_key_prefixes(self) -> None:
         def rank_namespaces(
-            group: KVCacheGroup, factor: int
+            group_idx: int, group: KVCacheGroup, factor: int
         ) -> tuple[tuple[int, int, int], ...]:
+            if self.enable_piece_put and group_idx in self.store_service.pieces:
+                return tuple((0, pcp, 0) for pcp in range(self.pcp_size))
             if self._shares_mla_keys(group):
                 return (
                     tuple((0, 0, rank) for rank in range(self.dcp_size))
@@ -2398,6 +2753,7 @@ class MooncakeStoreWorker:
         self._lookup_key_prefixes = tuple(
             db.store_layout.lookup_key_prefixes(
                 rank_namespaces(
+                    g_idx,
                     self._kv_cache_groups[g_idx],
                     self._group_tp_replication_factors[g_idx],
                 )
@@ -2438,6 +2794,7 @@ class MooncakeStoreWorker:
         assert self.store is not None
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
+        registered_regions: list[tuple[int, int]] = []
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
             layer_names = group.layer_names
             group_tensors = [kv_caches[name] for name in layer_names]
@@ -2454,12 +2811,14 @@ class MooncakeStoreWorker:
                         f"Mooncake register_buffer failed for {addr:#x} "
                         f"len {length}: {ret}"
                     )
+                registered_regions.append((addr, length))
                 if not group.host_resident:
                     self._device_regions[addr] = length
             num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
             db.store_layout.register_kv_caches(
                 group_tensors, num_blocks, layer_names=layer_names
             )
+        self.store_service.set_registered_regions(registered_regions)
         logger.info(
             "Registered KV caches: num_groups=%d, num_regions=%d (host=%d)",
             len(self.token_dbs),

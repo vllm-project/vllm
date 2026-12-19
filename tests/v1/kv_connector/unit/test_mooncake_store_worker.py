@@ -10,7 +10,7 @@ import queue
 import sys
 import threading
 import types
-from collections import Counter
+from collections import Counter, namedtuple
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -76,6 +76,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import 
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
     _partial_tail_non_mamba_puts,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
+    Piece,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.platforms import current_platform
@@ -5207,6 +5210,637 @@ def test_lookup_key_prefixes_expand_tp_sharded_groups_per_rank():
     )
 
 
+@pytest.fixture
+def piece_store(monkeypatch):
+    store = MagicMock()
+    _install_fake_mooncake(monkeypatch, store)
+    module = sys.modules["mooncake.store"]
+    monkeypatch.setattr(
+        module,
+        "PieceTarget",
+        namedtuple("PieceTarget", "offset total_size write_id"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        module,
+        "PutItem",
+        namedtuple("PutItem", "key ptrs sizes target"),
+        raising=False,
+    )
+    return store
+
+
+@pytest.mark.parametrize(
+    "extra,store_config,error",
+    [
+        ({"store_tp_size": 2}, {}, "store_tp_size"),
+        ({"enable_store_tp_lcm": True}, {}, "enable_store_tp_lcm"),
+        ({}, {"enable_offload": True}, "enable_offload"),
+        ({}, {"protocol": "rpc_only"}, "rpc_only"),
+        ({"enable_piece_put": "yes"}, {}, "boolean"),
+        ({"reuse_pd_transfer_engine": True}, {}, "reuse_pd_transfer_engine"),
+    ],
+)
+def test_piece_put_rejects_incompatible_config_before_setup(
+    tmp_path, monkeypatch, piece_store, extra, store_config, error
+):
+    _patch_worker_runtime(monkeypatch, tp_size=2)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH", _write_mooncake_config(tmp_path, store_config)
+    )
+    config = _make_vllm_config(extra_config={"enable_piece_put": True, **extra})
+    with pytest.raises(ValueError, match=error):
+        worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    piece_store.setup.assert_not_called()
+
+
+def test_piece_put_separates_dp_writers(tmp_path, monkeypatch, piece_store):
+    piece_store.setup.return_value = 0
+    monkeypatch.setattr(_FakeModelConfig, "get_total_num_kv_heads", lambda _self: 8)
+    _patch_worker_runtime(monkeypatch, tp_size=2)
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", _write_mooncake_config(tmp_path, {}))
+    config = _make_vllm_config(
+        tensor_parallel_size=2, extra_config={"enable_piece_put": True}
+    )
+    config.instance_id = "engine"
+    config.parallel_config.data_parallel_index = 1
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.store_service.write_id_prefix == "engine:1"
+    assert w.store_service.pieces == {0: Piece(0, 2)}
+
+
+@pytest.mark.parametrize("method", ["batch_piece_put", "get_into_ranges_from_snapshot"])
+def test_piece_put_requires_native_api(piece_store, method):
+    w = _make_bare_worker()
+    w.store = piece_store
+    setattr(w.store, method, None)
+    with pytest.raises(RuntimeError, match=method):
+        w._validate_piece_put_support(
+            SimpleNamespace(enable_offload=False, protocol="rdma"), {}
+        )
+
+
+@pytest.mark.parametrize(
+    "kv_heads,dcp,pieces", [(8, 1, 8), (4, 1, 4), (1, 4, 8), (1, 1, 1)]
+)
+def test_piece_put_shares_one_lookup_key_per_pcp_rank(kv_heads, dcp, pieces):
+    keys = set()
+    for rank in range(8):
+        w = _make_bare_worker()
+        w.tp_size, w.tp_rank, w.num_kv_head = 8, rank, kv_heads
+        w.pcp_size, w.dcp_size = 2, dcp
+        w.enable_piece_put = True
+        _rebuild_token_dbs(w)
+        key = w.token_dbs[0].store_layout.key_for(0, BlockHash(b"hash"))
+        keys.add(key)
+        (prefixes,) = w._lookup_key_prefixes
+        assert len(prefixes) == 2 and "@pcp1@" in prefixes[1]
+        assert key == prefixes[0] + "@68617368"
+        if pieces == 1:
+            assert not w.store_service.pieces and "@pieceput" not in key
+        else:
+            assert f"@pieceput:tp8_dcp{dcp}_f{8 // pieces}@" in key
+            assert w.store_service.pieces[0] == (rank // (8 // pieces), pieces)
+    assert len(keys) == 1
+
+
+@pytest.mark.parametrize("config", [SimpleNamespace(), SimpleNamespace(group_ids=[])])
+def test_piece_put_replicas_stripe_blocks_without_overlaps(piece_store, config):
+    """Two copies of each KV shard must submit each range exactly once."""
+    piece_store.batch_is_exist.return_value = [0]
+    piece_store.batch_piece_put.return_value = [0]
+    for rank in range(4):
+        thread = _make_store_sending_thread(
+            piece_store, tp_rank=rank, put_step=2, replicate_config=config
+        )
+        thread.store_service.pieces = {0: Piece(rank // 2, 2)}
+        req = _make_store_req("req", _hashes(b"a0", b"a1"))
+        req.store_job_id = 7
+        _run_store_req(thread, req)
+
+    writes = [
+        (item.key.rsplit("@", 1)[-1], item.target.offset)
+        for call in piece_store.batch_piece_put.call_args_list
+        for item in call.args[0]
+    ]
+    assert sorted(writes) == [("6130", 0), ("6130", 256), ("6131", 0), ("6131", 256)]
+
+
+def test_piece_put_rotation_and_write_rounds(piece_store):
+    service = worker.MooncakeStoreService(piece_store)
+    service.write_id_prefix = "engine:0"
+    service.pieces = {1: Piece(1, 4)}
+    config = SimpleNamespace(group_ids=["a", "b", "c", "d"])
+    seen = []
+
+    def put(items, config):
+        seen.append((items, config.group_ids))
+        # An overlap, a competing writer, and an already published object.
+        return [-700, -1010, -705]
+
+    piece_store.batch_piece_put.side_effect = put
+    piece_store.batch_put_from_multi_buffers.side_effect = (
+        lambda keys, ptrs, sizes, cfg: [0] if cfg.group_ids == ["b"] else [-1]
+    )
+    for job in (1, 2):
+        assert service.put(
+            ["k0", "k1", "k2", "k3"],
+            [[11, 12], [21], [31, 32], [41, 42]],
+            [[3, 5], [9], [4, 4], [4, 4]],
+            config,
+            groups=[1, 0, 1, 1],
+            tp_rank=1,
+            store_job_id=job,
+        ) == [0, 0, -700, -1010]
+        assert config.group_ids == ["a", "b", "c", "d"]
+        items, group_ids = seen[-1]
+        assert group_ids == ["c", "d", "a"]
+        assert [item.key for item in items] == ["k2", "k3", "k0"]
+        # Uniform slice rows pass scalar size and share PieceTarget; mixed keeps list.
+        assert items[0].sizes == 4 and items[1].sizes == 4
+        assert items[0].target is items[1].target
+        assert items[-1].sizes == [3, 5]
+        assert items[-1].target == (8, 32, f"engine:0:{job}")
+        assert items[-1].ptrs == [11, 12]
+    piece_store.batch_is_exist.assert_not_called()
+
+
+def test_piece_put_boundary_preserves_group_ids_on_failure(piece_store):
+    cfg = SimpleNamespace(group_ids=None)
+    thread = _make_partial_tail_send_thread(
+        piece_store,
+        replicate_config=cfg,
+        enable_group_semantics=True,
+        supports_group_ids=True,
+    )
+    thread.store_service.pieces = {1: Piece(1, 2)}
+    req = _resolve_partial_tail(thread, _make_partial_tail_req([1, 2, 3]))
+    req.store_job_id = 7
+    piece_store.batch_is_exist.return_value = [1, 1, 0, 0]
+    piece_store.batch_put_from_multi_buffers.return_value = [0]
+    piece_store.batch_piece_put.side_effect = RuntimeError("failed")
+    assert not thread._maybe_offload_boundary_states(req)
+    items, _ = piece_store.batch_piece_put.call_args.args
+    assert len(items) == 1 and "@group:1@" in items[0].key
+    assert items[0].target.offset == 256
+    assert len(cfg.group_ids) == 2
+
+
+def test_piece_get_reads_disjoint_slices_and_keeps_whole_groups(piece_store):
+    service = worker.MooncakeStoreService(piece_store)
+    service.pieces = {1: Piece(2, 4)}
+    piece_store.batch_get_into_multi_buffers.return_value = [9]
+    piece_store.get_into_ranges_from_snapshot.return_value = [
+        [[3]],
+        [[5]],
+        [[2]],
+        [[-42]],
+        [],
+    ]
+    assert service.get(
+        ["a", "b", "c", "d", "e"],
+        [[10, 20], [30], [40], [50], [60]],
+        [[3, 5], [9], [4], [6], [8]],
+        groups=[1, 0, 1, 1, 1],
+    ) == [8, 9, -1, -42, -1]
+    piece_store.batch_get_into_multi_buffers.assert_called_once_with(
+        ["b"], [[30]], [[9]]
+    )
+    piece_store.prepare_get_into_ranges_snapshot.assert_called_once_with(
+        ["a", "c", "d", "e"]
+    )
+    piece_store.get_into_ranges_from_snapshot.assert_called_once_with(
+        piece_store.prepare_get_into_ranges_snapshot.return_value,
+        [10, 20, 40, 50, 60],
+        [["a"], ["a"], ["c"], ["d"], ["e"]],
+        [[[0]]] * 5,
+        [[[16]], [[19]], [[8]], [[12]], [[16]]],
+        [[[3]], [[5]], [[4]], [[6]], [[8]]],
+    )
+
+
+@pytest.mark.parametrize("reads,failed", [([[[1]], [[256]]], {1}), ([], {0, 1})])
+def test_piece_get_short_read_reports_rotated_block_ids(piece_store, reads, failed):
+    thread = _make_store_recving_thread(piece_store, tp_rank=1)
+    thread.store_service.pieces = {0: Piece(1, 2)}
+    piece_store.get_into_ranges_from_snapshot.return_value = reads
+    thread._handle_request(_make_load_req("req", [b"h0", b"h1"], token_len=32))
+    assert thread.get_and_clear_block_ids_with_load_errors() == failed
+
+
+def test_piece_get_groups_slices_by_registered_base_regions(piece_store):
+    service = worker.MooncakeStoreService(piece_store)
+    service.pieces = {0: Piece(1, 2)}
+    service.set_registered_regions([(1000, 200), (2000, 200)])
+    # Block 0 ("a") succeeds across both regions; block 1 ("b") fails in region 2;
+    # block 2 ("a", duplicate key) has a short read in region 1.
+    piece_store.get_into_ranges_from_snapshot.return_value = [
+        [[4, 6], [4, 6], [3, 6]],
+        [[8], [-42], [8]],
+    ]
+    assert service.get(
+        ["a", "b", "a"],
+        [
+            [1010, 1050, 2010],
+            [1020, 1060, 2020],
+            [1030, 1070, 2030],
+        ],
+        [[4, 6, 8], [4, 6, 8], [4, 6, 8]],
+        groups=[0, 0, 0],
+    ) == [18, -42, -1]
+    piece_store.prepare_get_into_ranges_snapshot.assert_called_once_with(["a", "b"])
+    piece_store.get_into_ranges_from_snapshot.assert_called_once_with(
+        piece_store.prepare_get_into_ranges_snapshot.return_value,
+        [1000, 2000],
+        [["a", "b", "a"], ["a", "b", "a"]],
+        [[[10, 50], [20, 60], [30, 70]], [[10], [20], [30]]],
+        [[[18, 22], [18, 22], [18, 22]], [[28], [28], [28]]],
+        [[[4, 6], [4, 6], [4, 6]], [[8], [8], [8]]],
+    )
+
+
+def test_piece_get_uniform_single_region_and_mixed_fallback(piece_store):
+    service = worker.MooncakeStoreService(piece_store)
+    service.pieces = {0: Piece(1, 2), 1: Piece(0, 2)}
+    service.set_registered_regions([(1000, 200), (2000, 200)])
+    # Group 0 is a uniform single-region group; group 1 shares region 1000 on
+    # block 1 and crosses into an unregistered pointer on block 2 (fallback).
+    piece_store.get_into_ranges_from_snapshot.return_value = [
+        [[4, 6], [4, 6], [8]],
+        [[8]],
+    ]
+    assert service.get(
+        ["g0a", "g1a", "g1b", "g0b"],
+        [[1010, 1020], [1100], [5000], [1030, 1040]],
+        [[4, 6], [8], [8], [4, 6]],
+        groups=[0, 1, 1, 0],
+    ) == [10, 8, 8, 10]
+    piece_store.get_into_ranges_from_snapshot.assert_called_once_with(
+        piece_store.prepare_get_into_ranges_snapshot.return_value,
+        [1000, 5000],
+        [["g0a", "g0b", "g1a"], ["g1b"]],
+        [[[10, 20], [30, 40], [100]], [[0]]],
+        [[[10, 14], [10, 14], [0]], [[0]]],
+        [[[4, 6], [4, 6], [8]], [[8]]],
+    )
+
+
+def test_register_kv_caches_records_registered_regions_on_store_service(piece_store):
+    piece_store.register_buffer.return_value = 0
+    w = _make_bare_worker()
+    w.store = piece_store
+    w.store_service = worker.MooncakeStoreService(piece_store)
+    w.can_put = False
+    w.num_recv_threads = 0
+    w.enable_kv_events = False
+    w.disk_offload_buffer_budget_bytes = None
+    w._is_hma_required = False
+    w._kv_cache_config = SimpleNamespace(pool_num_blocks=lambda _pool: 2)
+    cache = torch.zeros((2, 2, 16, 1, 8), dtype=torch.bfloat16)
+    storage = cache.untyped_storage()
+    w._kv_cache_groups = [
+        SimpleNamespace(
+            layer_names=["layer0"], host_resident=False, prefix_cacheable=True
+        )
+    ]
+    layout = MagicMock()
+    w.token_dbs = [SimpleNamespace(store_layout=layout)]
+    w.register_kv_caches({"layer0": cache})
+    assert w.store_service._region_bases == [storage.data_ptr()]
+    assert w.store_service._region_ends == [storage.data_ptr() + storage.nbytes()]
+
+
+def _install_probe_store_io(piece_store) -> None:
+    import ctypes
+
+    piece_store.setup.return_value = 0
+    piece_store.register_buffer.return_value = 0
+    piece_store.unregister_buffer.return_value = 0
+    piece_store.remove.return_value = 0
+    piece_store.batch_is_exist.return_value = [1]
+    written: dict[tuple[str, int], int] = {}
+
+    def fake_piece_put(items, _cfg):
+        for item in items:
+            written[(item.key, item.target.offset)] = (ctypes.c_ubyte * 1).from_address(
+                item.ptrs[0]
+            )[0]
+        return [0] * len(items)
+
+    def fake_get_ranges(_snap, buffers, range_keys, dst_offs, src_offs, lengths):
+        out = []
+        for base, ks, d_grp, s_grp, l_grp in zip(
+            buffers, range_keys, dst_offs, src_offs, lengths, strict=True
+        ):
+            rows = []
+            for key, ds, ss, ls in zip(ks, d_grp, s_grp, l_grp, strict=True):
+                row = []
+                for d, s, ln in zip(ds, ss, ls, strict=True):
+                    (ctypes.c_ubyte * 1).from_address(base + d)[0] = written[(key, s)]
+                    row.append(ln)
+                rows.append(row)
+            out.append(rows)
+        return out
+
+    piece_store.batch_piece_put.side_effect = fake_piece_put
+    piece_store.get_into_ranges_from_snapshot.side_effect = fake_get_ranges
+
+
+def _setup_piece_put_dist(
+    tmp_path,
+    monkeypatch,
+    *,
+    tp_size: int = 2,
+    tp_rank: int = 0,
+    pp_size: int = 1,
+    pcp_size: int = 1,
+    extra_config: dict[str, object] | None = None,
+    store_config: dict[str, object] | None = None,
+    instance_id: str = "inst",
+    all_gather=None,
+):
+    tp_grp, pp_grp, pcp_grp = object(), object(), object()
+    monkeypatch.setattr(_FakeModelConfig, "get_total_num_kv_heads", lambda _self: 8)
+    _patch_worker_runtime(
+        monkeypatch, tp_size=tp_size, tp_rank=tp_rank, pcp_size=pcp_size
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda g: tp_size if g is tp_grp else (pp_size if g is pp_grp else pcp_size),
+    )
+    monkeypatch.setattr(
+        worker, "get_tp_group", lambda: SimpleNamespace(cpu_group=tp_grp)
+    )
+    monkeypatch.setattr(
+        worker,
+        "get_pp_group",
+        lambda: SimpleNamespace(
+            world_size=pp_size,
+            rank_in_group=0,
+            is_first_rank=True,
+            is_last_rank=pp_size == 1,
+            cpu_group=pp_grp,
+        ),
+    )
+    monkeypatch.setattr(
+        worker,
+        "get_pcp_group",
+        lambda: SimpleNamespace(
+            world_size=pcp_size, rank_in_group=0, cpu_group=pcp_grp
+        ),
+    )
+
+    def default_all_gather(output_list, obj, group=None):
+        if isinstance(obj, tuple) and len(obj) == 4:
+            output_list[:] = [obj, (1, obj[1], obj[2], None)]
+        else:
+            output_list[:] = [obj, True if isinstance(obj, bool) else obj]
+
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_object", all_gather or default_all_gather
+    )
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH", _write_mooncake_config(tmp_path, store_config or {})
+    )
+    config = _make_vllm_config(
+        tensor_parallel_size=tp_size, extra_config=extra_config or {}
+    )
+    config.instance_id = instance_id
+    config.parallel_config.pipeline_parallel_size = pp_size
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    return config, (tp_grp, pp_grp, pcp_grp)
+
+
+def test_piece_put_auto_negotiates_and_probes_live_store(
+    tmp_path, monkeypatch, piece_store
+):
+    _install_probe_store_io(piece_store)
+    config, _ = _setup_piece_put_dist(tmp_path, monkeypatch)
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is True
+    assert w.store_service.pieces == {0: Piece(0, 2)}
+    assert w.store_service.write_id_prefix.startswith("inst:0:")
+    piece_store.remove.assert_called_once()
+    piece_store.unregister_buffer.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["auto", True])
+def test_piece_put_headless_syncs_write_id_prefix_from_tp_rank0(
+    tmp_path, monkeypatch, piece_store, mode
+):
+    _install_probe_store_io(piece_store)
+
+    def fake_all_gather(output_list, obj, group=None):
+        if isinstance(obj, tuple) and len(obj) == 4:
+            output_list[:] = [(0, obj[1], obj[2], "node0:0:agreed-epoch"), obj]
+        else:
+            output_list[:] = [True, obj]
+
+    extra = {} if mode == "auto" else {"enable_piece_put": True}
+    config, _ = _setup_piece_put_dist(
+        tmp_path,
+        monkeypatch,
+        tp_rank=1,
+        extra_config=extra,
+        instance_id="node1-local-id",
+        all_gather=fake_all_gather,
+    )
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is True
+    assert w.store_service.write_id_prefix == "node0:0:agreed-epoch"
+
+
+@pytest.mark.parametrize("mismatch_axis", ["tp", "pp", "pcp"])
+@pytest.mark.parametrize(
+    ("local_mode", "peer_mode"),
+    [("auto", True), ("auto", False), (True, False)],
+)
+def test_piece_put_mode_mismatch_raises_across_ranks(
+    tmp_path, monkeypatch, piece_store, mismatch_axis, local_mode, peer_mode
+):
+    piece_store.setup.return_value = 0
+    pp_size = 2 if mismatch_axis == "pp" else 1
+    pcp_size = 2 if mismatch_axis == "pcp" else 1
+    extra = {} if local_mode == "auto" else {"enable_piece_put": local_mode}
+    config, (tp_grp, pp_grp, pcp_grp) = _setup_piece_put_dist(
+        tmp_path, monkeypatch, pp_size=pp_size, pcp_size=pcp_size, extra_config=extra
+    )
+
+    def fake_all_gather(output_list, obj, group=None):
+        if group is tp_grp:
+            mode = peer_mode if mismatch_axis == "tp" else obj[1]
+            output_list[:] = [obj, (1, mode, obj[2], None)]
+        elif group is pp_grp:
+            output_list[:] = [obj, peer_mode if mismatch_axis == "pp" else obj]
+        elif group is pcp_grp:
+            output_list[:] = [obj, peer_mode if mismatch_axis == "pcp" else obj]
+        else:
+            raise AssertionError(f"Unexpected group: {group!r}")
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather)
+    with pytest.raises(ValueError, match="Inconsistent enable_piece_put modes"):
+        worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    piece_store.batch_piece_put.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", [True, "auto"])
+def test_piece_put_tp_over_128_syncs_explicit_and_falls_back_auto(
+    tmp_path, monkeypatch, piece_store, mode
+):
+    piece_store.setup.return_value = 0
+    tp_size = 256
+
+    def fake_all_gather(output_list, obj, group=None):
+        if isinstance(obj, tuple) and len(obj) == 4:
+            output_list[:] = [
+                (r, obj[1], obj[2], "node0:0:ep256" if r == 0 else None)
+                for r in range(tp_size)
+            ]
+        else:
+            output_list[:] = [obj] * tp_size
+
+    extra = {} if mode == "auto" else {"enable_piece_put": True}
+    config, _ = _setup_piece_put_dist(
+        tmp_path,
+        monkeypatch,
+        tp_size=tp_size,
+        tp_rank=32,
+        extra_config=extra,
+        instance_id="node-rank32",
+        all_gather=fake_all_gather,
+    )
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    if mode is True:
+        assert w.enable_piece_put is True
+        assert w.store_service.write_id_prefix == "node0:0:ep256"
+        assert w.store_service.pieces == {0: Piece(1, 8)}
+    else:
+        assert w.enable_piece_put is False
+        assert not w.store_service.pieces
+        piece_store.batch_piece_put.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["rank_disagree", "mmap_enomem", "write_fail", "read_bad", "unreg_rc", "unreg_exc"],
+)
+def test_piece_put_auto_falls_back_to_native_on_probe_or_agreement_failure(
+    tmp_path, monkeypatch, piece_store, failure_mode
+):
+    import errno
+    import mmap as mmap_mod
+
+    _install_probe_store_io(piece_store)
+    if failure_mode == "write_fail":
+        piece_store.batch_piece_put.side_effect = None
+        piece_store.batch_piece_put.return_value = [-1]
+    elif failure_mode == "read_bad":
+        piece_store.get_into_ranges_from_snapshot.side_effect = None
+        piece_store.get_into_ranges_from_snapshot.return_value = [[[1]]]
+    elif failure_mode == "mmap_enomem":
+        monkeypatch.setattr(
+            mmap_mod,
+            "mmap",
+            MagicMock(side_effect=OSError(errno.ENOMEM, "Out of memory")),
+        )
+    elif failure_mode == "unreg_rc":
+        piece_store.unregister_buffer.return_value = -1
+    elif failure_mode == "unreg_exc":
+        piece_store.unregister_buffer.side_effect = RuntimeError("unreg boom")
+
+    votes: list[bool] = []
+
+    def fake_all_gather(output_list, obj, group=None):
+        if isinstance(obj, bool):
+            votes.append(obj)
+        if isinstance(obj, tuple) and len(obj) == 4:
+            peer_layout = ("different",) if failure_mode == "rank_disagree" else obj[2]
+            output_list[:] = [obj, (1, obj[1], peer_layout, None)]
+        else:
+            output_list[:] = [obj, True]
+
+    config, _ = _setup_piece_put_dist(tmp_path, monkeypatch, all_gather=fake_all_gather)
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is False
+    assert not w.store_service.pieces
+    if failure_mode == "rank_disagree":
+        piece_store.batch_piece_put.assert_not_called()
+    elif failure_mode == "mmap_enomem":
+        assert votes == [False, True]
+        piece_store.unregister_buffer.assert_not_called()
+    elif failure_mode in ("unreg_rc", "unreg_exc"):
+        assert votes == [True, True, False]
+        assert len(w._pinned_probe_buffers) == 1
+        assert not w._pinned_probe_buffers[0].closed
+        w._pinned_probe_buffers[0].close()
+    else:
+        piece_store.unregister_buffer.assert_called_once()
+        assert not w._pinned_probe_buffers
+
+
+def test_piece_put_explicit_false_skips_auto_probe(tmp_path, monkeypatch, piece_store):
+    piece_store.setup.return_value = 0
+    config, _ = _setup_piece_put_dist(
+        tmp_path, monkeypatch, extra_config={"enable_piece_put": False}
+    )
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is False
+    assert not w.store_service.pieces
+    piece_store.batch_piece_put.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("auto", False), (True, True)])
+def test_piece_put_tcp_falls_back_in_auto_and_works_explicit(
+    tmp_path, monkeypatch, piece_store, mode, expected
+):
+    piece_store.setup.return_value = 0
+    extra = {} if mode == "auto" else {"enable_piece_put": True}
+    config, _ = _setup_piece_put_dist(
+        tmp_path, monkeypatch, extra_config=extra, store_config={"protocol": "tcp"}
+    )
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is expected
+    assert bool(w.store_service.pieces) is expected
+    piece_store.batch_piece_put.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("pp_size", "pcp_size", "peer_vote", "expected"),
+    [
+        (2, 1, True, True),
+        (2, 1, False, False),
+        (1, 2, True, True),
+        (1, 2, False, False),
+    ],
+    ids=["pp-agree", "pp-disagree", "pcp-agree", "pcp-disagree"],
+)
+def test_piece_put_auto_agrees_across_pp_and_pcp_groups(
+    tmp_path, monkeypatch, piece_store, pp_size, pcp_size, peer_vote, expected
+):
+    _install_probe_store_io(piece_store)
+    config, (tp_grp, pp_grp, pcp_grp) = _setup_piece_put_dist(
+        tmp_path, monkeypatch, pp_size=pp_size, pcp_size=pcp_size
+    )
+
+    def fake_all_gather(output_list, obj, group=None):
+        if group is tp_grp:
+            if isinstance(obj, tuple) and len(obj) == 4:
+                output_list[:] = [obj, (1, obj[1], obj[2], None)]
+            else:
+                output_list[:] = [obj, True]
+        elif group in (pp_grp, pcp_grp):
+            output_list[:] = [obj, peer_vote if isinstance(obj, bool) else obj]
+        else:
+            raise AssertionError(f"Unexpected group: {group!r}")
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather)
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+    assert w.enable_piece_put is expected
+    assert bool(w.store_service.pieces) is expected
+
+
 def test_group_tp_replication_factors_mixed_mla_gqa_mamba():
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
@@ -6931,9 +7565,16 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         mla=True,
     ):
         world_size = tp * pcp
-        monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda *args: rank)
         monkeypatch.setattr(
             torch.distributed, "get_world_size", lambda *args: world_size
+        )
+        monkeypatch.setattr(
+            torch.distributed,
+            "all_gather_object",
+            lambda values, value, group=None: values.__setitem__(
+                slice(None), [value] * len(values)
+            ),
         )
         dcp_order = [p * tp + t for t in range(tp) for p in range(pcp)]
         rank_sets = {
