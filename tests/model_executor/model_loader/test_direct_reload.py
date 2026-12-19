@@ -14,6 +14,10 @@ post-load processing has the hazards found on real models:
     the existing storage to keep its address;
 (g) online quantization: the kernel dtype cannot hold the checkpoint tensor,
     which its loader quantizes as it arrives.
+(h) post-load processing deletes a checkpoint tensor it no longer reads
+    (`del layer.weight_packed` / `del layer.input_rotation`): the tensor
+    must stay registered, moved to its runtime name or retired, so a reload
+    can resend it and rerun the processing.
 
 Invariant: a reload equals a cold start on the new weights, at the startup
 addresses.
