@@ -153,6 +153,7 @@ from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -2400,8 +2401,9 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
 
 
 @pytest.mark.cpu_test
-def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
-    """A zero-hit lookup after a deferred commit releases committed pins."""
+@pytest.mark.parametrize("readers", [1, 2])
+def test_zero_hit_after_deferred_commit_releases_pins(tmp_path, readers):
+    """A shared chunk stays pinned until the last reader gives up its plan."""
     vllm_config = _make_vllm_config()
     vllm_config.speculative_config = None
     vllm_config.num_hash_lookahead_tokens = 0
@@ -2432,10 +2434,15 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_config)
 
     try:
-        request = create_request(num_tokens=48, block_size=16, max_tokens=1)
-        scheduler.on_new_request(request)
-        req_status = scheduler._req_status[request.request_id]
-        keys = list(req_status.group_states[0].offload_keys)
+        requests = [
+            create_request(
+                num_tokens=48, common_prefix_len=48, block_size=16, max_tokens=1
+            )
+            for _ in range(readers)
+        ]
+        for request in requests:
+            scheduler.on_new_request(request)
+        keys = [make_offload_key(h, 0) for h in requests[0].block_hashes]
         assert len(keys) == 3
 
         producer = ReqContext("producer")
@@ -2447,17 +2454,20 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
         # three and pins k1, then defers on HIT_PENDING.
         manager.complete_store(keys[1:2], producer, trigger=trigger, success=True)
 
-        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-        assert req_status.load_sources
+        for request in requests:
+            assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+            assert scheduler._req_status[request.request_id].load_sources
         assert not primary.is_evictable(keys[1])
         scheduler._release_step()
 
         # Failing k0 turns the next lookup into a zero-hit while k2 stays pending.
         manager.complete_store(keys[:1], producer, trigger=trigger, success=False)
-        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-        assert req_status.load_sources == {}
-        assert req_status.partial_tail_boundary is None
-        assert primary.is_evictable(keys[1])
+        for i, request in enumerate(requests, 1):
+            assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+            req_status = scheduler._req_status[request.request_id]
+            assert req_status.load_sources == {}
+            assert req_status.partial_tail_boundary is None
+            assert primary.is_evictable(keys[1]) is (i == readers)
         scheduler._release_step()
 
         manager.on_schedule_end(
@@ -3159,6 +3169,71 @@ def test_cache_reset_never_promotes_after_a_flushed_job_fails_fatally(
         assert not scheduler.has_requests()
         assert manager.lookup(key, ctx) is LookupResult.MISS
         manager.on_request_finished(ctx)
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("policy", ["lru", "arc", "tiered"])
+@pytest.mark.parametrize("fail_replacement", [False, True])
+def test_stale_report_does_not_complete_replacement_store(policy, fail_replacement):
+    """A repeated pre-reset report must not count toward a new store of the same key."""
+    config = _make_vllm_config(
+        tensor_parallel_size=2,
+        extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "eviction_policy": "arc" if policy == "arc" else "lru",
+        },
+    )
+    config.speculative_config = None
+    kv = _make_kv_cache_config()
+    kv.cache_hit_alignment_tokens = None
+    spec_cls = TieringOffloadingSpec if policy == "tiered" else CPUOffloadingSpec
+    spec = spec_cls(build_offloading_config(config, kv))
+    scheduler = OffloadingConnectorScheduler(spec, config, kv)
+    manager = scheduler.manager
+
+    def submit(block_id):
+        request = create_request(num_tokens=16, common_prefix_len=16, block_size=16)
+        scheduler.on_new_request(request)
+        output = SchedulerOutput.make_empty()
+        _schedule_new_request(output, request, ([block_id],), 16)
+        meta = scheduler.build_connector_meta(output)
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        (job_id,) = meta.store_jobs
+        return job_id, make_offload_key(request.block_hashes[0], 0)
+
+    def report(job_id, failed=False):
+        scheduler.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs={job_id: 1},
+                    failed_jobs={job_id} if failed else set(),
+                )
+            )
+        )
+
+    try:
+        old, key = submit(1)
+        report(old, failed=not fail_replacement)
+        scheduler.reset_cache()
+        flush = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(flush, OffloadingConnectorMetadata)
+        assert flush.jobs_to_flush == {old}
+        report(old)
+
+        reader = ReqContext("reader")
+        manager.on_new_request(reader)
+        assert manager.lookup(key, reader) is LookupResult.MISS
+        new, new_key = submit(2)
+        assert new != old and new_key == key
+        report(new, failed=fail_replacement)
+        report(old, failed=not fail_replacement)
+        assert manager.lookup(key, reader) is LookupResult.HIT_PENDING
+        report(new)
+        expected = LookupResult.MISS if fail_replacement else LookupResult.HIT
+        assert manager.lookup(key, reader) is expected
+        manager.on_request_finished(reader)
     finally:
         scheduler.shutdown()
 
