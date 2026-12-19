@@ -804,8 +804,15 @@ class MultiModalConfig:
         if self.mm_device_do_normalize:
             # The model expects raw pixels and normalises on device;
             # overriding these per request would silently double-normalise.
-            for key in ("do_normalize", "do_rescale"):
-                if inference_kwargs.get(key):
+            flags = ("do_normalize", "do_rescale")
+            for scope_key in _PIXEL_KWARG_SCOPES:
+                scope = merged.get(scope_key)
+                if isinstance(scope, Mapping):
+                    merged[scope_key] = {
+                        k: v for k, v in scope.items() if k not in flags
+                    }
+            for key in flags:
+                if any(s.get(key) for s in _pixel_kwarg_scopes(inference_kwargs)):
                     logger.warning_once(
                         "mm_device_do_normalize is enabled; ignoring "
                         "per-request mm_processor_kwargs[%r].",

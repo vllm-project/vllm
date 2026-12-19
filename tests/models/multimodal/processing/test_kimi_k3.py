@@ -423,7 +423,10 @@ def test_fused_image_processor_composites_transparency_like_hf(
 
 
 @pytest.mark.usefixtures("default_vllm_config")
-def test_mm_device_do_normalize():
+@pytest.mark.parametrize(
+    "mm_processor_kwargs", [{}, {"images_kwargs": {"do_resize": True}}]
+)
+def test_mm_device_do_normalize(mm_processor_kwargs):
     device = current_platform.device_type
     ctx = build_model_context(_MODEL_ID, limit_mm_per_prompt={"image": 2})
     assert ctx.model_config.multimodal_config.mm_device_do_normalize
@@ -437,12 +440,16 @@ def test_mm_device_do_normalize():
     prompt = processor.info.get_hf_config().image_placeholder * len(images)
     mm_items = processor.info.parse_mm_data({"image": images})
 
-    normalized_inputs = processor(prompt, mm_items=mm_items)
+    normalized_inputs = processor(
+        prompt, mm_items=mm_items, hf_processor_mm_kwargs=mm_processor_kwargs
+    )
     normalized_values = normalized_inputs["mm_kwargs"].get_data()["pixel_values"]
     assert isinstance(normalized_values, torch.Tensor)
 
     ctx.model_config.multimodal_config.mm_device_do_normalize = True
-    raw_inputs = processor(prompt, mm_items=mm_items)
+    raw_inputs = processor(
+        prompt, mm_items=mm_items, hf_processor_mm_kwargs=mm_processor_kwargs
+    )
     raw_values = raw_inputs["mm_kwargs"].get_data()["pixel_values"]
     assert isinstance(raw_values, torch.Tensor)
     assert raw_values.dtype == torch.uint8
