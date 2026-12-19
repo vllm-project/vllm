@@ -357,11 +357,10 @@ def resample_audio_torchaudio(
     # The kernel is float32; cast the input to match (same coercion as the
     # PyAV path).
     tensor = torch.as_tensor(audio, dtype=torch.float32)
-    # Resampling runs in the API/server parent process. Keep it from
-    # touching OpenMP or oneDNN thread state: both poison subsequently
-    # forked engine-core processes, which then segfault on their first
-    # parallel CPU op.
-    with set_default_torch_num_threads(1), torch.backends.mkldnn.flags(enabled=False):
+    # Resampling runs in the API/server parent process. Pin to 1 thread to
+    # avoid OpenMP oversubscription across concurrent request workers;
+    # get_mp_context() releases libgomp workers before fork().
+    with set_default_torch_num_threads(1):
         resampler = _get_torchaudio_resampler(orig_sr_int, target_sr_int)
         return resampler(tensor).numpy()
 
