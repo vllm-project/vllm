@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Latent shortcut MoE with clamped squared-ReLU activation for Mistral Large 5."""
+"""Latent shortcut MoE with clamped squared-ReLU activation for Mistral 5."""
 
 from collections.abc import Callable
 from functools import partial
@@ -22,9 +22,9 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
-from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
-from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
+from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward
+from vllm.models.mistral.mistral5.nvidia.sp_residual import local_router_logits
+from vllm.models.mistral.mistral5.nvidia.wide_residual import WideResidualReadout
 from vllm.triton_utils import tl, triton
 
 RouterBiasSpace = Literal["logit", "score"]
@@ -146,9 +146,9 @@ def sigmoid_bias_routing(
     bias_space: RouterBiasSpace,
     is_padding: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Custom routing function for `FusedMoEFactory` matching ML5 training."""
+    """Custom routing function for `FusedMoEFactory` matching Mistral 5 training."""
     del hidden_states
-    assert renormalize, "ML5 sigmoid routing always renormalizes top-k weights"
+    assert renormalize, "Mistral 5 sigmoid routing always renormalizes top-k weights"
     if is_padding is None:
         is_padding = get_moe_padding_mask(gating_output.shape[0])
     if router_biases is not None and gating_output.is_cuda:
