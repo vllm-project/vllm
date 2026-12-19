@@ -96,7 +96,10 @@ from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
 )
 from vllm.model_executor.layers.fused_moe.oracle.w4a8 import (
     W4A8MoeBackend,
+    W4A8MoEKernelOracle,
     make_w4a8_moe_kernel,
+    map_w4a8_backend,
+    select_w4a8_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.w4a8_int8 import (
     W4A8Int8MoeBackend,
@@ -155,6 +158,12 @@ SELECT_CASES = {
         _BACKEND_NAME_MAP.__getitem__,
         "marlin",
         "MXFP8",
+    ),
+    "w4a8": (
+        select_w4a8_moe_backend,
+        map_w4a8_backend,
+        "cutlass",
+        "W4A8",
     ),
     "w4a8_int8": (
         lambda cfg: select_w4a8_int8_moe_backend(cfg, None, None),
@@ -365,6 +374,8 @@ TRY_BACKEND_CASES = [
     ),
     pytest.param(W4A8Int8MoEKernelOracle, W4A8Int8MoeBackend.CPU_INT4, id="w4a8_int8"),
     pytest.param(Mxfp8MoEKernelOracle, Fp8MoeBackend.MARLIN, id="mxfp8"),
+    pytest.param(W4A8MoEKernelOracle, W4A8MoeBackend.CUTLASS, id="w4a8"),
+    pytest.param(W4A8MoEKernelOracle, W4A8MoeBackend.HUMMING, id="w4a8-humming"),
 ]
 
 
@@ -1114,3 +1125,56 @@ def test_mxfp4_passthrough_experts_keep_checkpoint_weights(backend):
             backend, experts_cls, torch.nn.Module(), *weights
         )
         assert all(a is b for a, b in zip(converted, weights, strict=True))
+
+
+def test_w4a8_select_auto_fallback_and_reasons(monkeypatch):
+    """`select_w4a8_moe_backend` falls back from CUTLASS to HUMMING, aggregates
+    rejection reasons across all probed classes, and honors explicit HUMMING."""
+    config = make_dummy_moe_config()
+    humming_classes = W4A8MoEKernelOracle(config).backend_to_kernel_cls(
+        W4A8MoeBackend.HUMMING
+    )
+
+    monkeypatch.setattr(
+        CutlassExpertsW4A8Fp8,
+        "is_supported_config",
+        staticmethod(lambda *_: (False, "cutlass unsupported")),
+    )
+    for cls in humming_classes:
+        accepted = cls is HummingGroupedExperts
+        monkeypatch.setattr(
+            cls,
+            "is_supported_config",
+            staticmethod(
+                lambda *_, ok=accepted, name=cls.__name__: (
+                    ok,
+                    None if ok else f"{name} unsupported",
+                )
+            ),
+        )
+
+    assert select_w4a8_moe_backend(config) == (
+        W4A8MoeBackend.HUMMING,
+        HummingGroupedExperts,
+    )
+
+    config_explicit = make_dummy_moe_config()
+    config_explicit.moe_backend = "humming"
+    assert select_w4a8_moe_backend(config_explicit) == (
+        W4A8MoeBackend.HUMMING,
+        HummingGroupedExperts,
+    )
+
+    monkeypatch.setattr(
+        HummingGroupedExperts,
+        "is_supported_config",
+        staticmethod(lambda *_: (False, "HummingGroupedExperts unsupported")),
+    )
+    with pytest.raises(ValueError, match="HummingIndexedExperts unsupported"):
+        select_w4a8_moe_backend(config_explicit)
+
+    with pytest.raises(NotImplementedError) as exc_info:
+        select_w4a8_moe_backend(config)
+    msg = str(exc_info.value)
+    assert "CutlassExpertsW4A8Fp8: cutlass unsupported" in msg
+    assert "HummingGroupedExperts: HummingGroupedExperts unsupported" in msg

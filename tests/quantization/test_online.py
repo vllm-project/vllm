@@ -4978,6 +4978,7 @@ def source_construction(monkeypatch, default_vllm_config):
                 "nvfp4",
                 "int8",
                 "wna16",
+                "w4a8",
                 "w4a8_int8",
                 "unquantized",
             )
@@ -5004,6 +5005,7 @@ def test_moe_oracles_skip_dispatch_for_requantization_source(
         "nvfp4": ("NvFp4MoEKernelOracle", "NvFp4MoeBackend"),
         "int8": ("Int8MoEKernelOracle", "Int8MoeBackend"),
         "int_wna16": ("WNA16MoEKernelOracle", "WNA16MoEBackend"),
+        "w4a8": ("W4A8MoEKernelOracle", "W4A8MoeBackend"),
         "w4a8_int8": ("W4A8Int8MoEKernelOracle", "W4A8Int8MoeBackend"),
         "unquantized": ("UnquantizedMoEKernelOracle", "UnquantizedMoeBackend"),
     }[module]
