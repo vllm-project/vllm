@@ -17,6 +17,7 @@ from argparse import (
     _ArgumentGroup,
 )
 from collections import defaultdict
+from contextlib import suppress
 from typing import Any, NoReturn
 
 import regex as re
@@ -460,6 +461,11 @@ class FlexibleArgumentParser(ArgumentParser):
                 continue
 
             if processed_arg.startswith("-") and "." in processed_arg:
+                # Leave negative numbers for argparse to process as values.
+                with suppress(ValueError):
+                    float(processed_arg)
+                    continue
+
                 if "=" in processed_arg:
                     processed_arg, value_str = processed_arg.split("=", 1)
                     if "." not in processed_arg:
