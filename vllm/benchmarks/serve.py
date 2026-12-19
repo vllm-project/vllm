@@ -186,6 +186,60 @@ async def _align_prompts_to_server_tokenizer(
         ]
 
 
+def _get_reset_prefix_cache_url(base_url: str, endpoint: str) -> str:
+    base_url = base_url.rstrip("/")
+    endpoint_path = endpoint.split("?", 1)[0]
+    if not endpoint_path.startswith("/"):
+        endpoint_path = f"/{endpoint_path}"
+    # Strip /v1 only for the versionless form of a versioned inference route.
+    # For custom or unversioned routes it is part of the deployment mount.
+    if base_url.endswith("/v1") and endpoint_path in {
+        "/completions",
+        "/chat/completions",
+        "/responses",
+        "/embeddings",
+        "/rerank",
+    }:
+        base_url = base_url.removesuffix("/v1")
+    return f"{base_url}/reset_prefix_cache"
+
+
+async def _reset_prefix_cache(
+    session: aiohttp.ClientSession,
+    reset_url: str,
+    extra_headers: dict[str, str] | None,
+) -> None:
+    # A local-only reset leaves connector-managed prefixes available to the
+    # timed requests, so their cold-cache results can still depend on warmups.
+    # This is a no-op success when the server has no KV connector.
+    async with session.post(
+        reset_url,
+        headers=extra_headers,
+        params={"reset_external": "true"},
+    ) as response:
+        if response.status == 404:
+            raise RuntimeError(
+                f"POST {reset_url} returned HTTP 404. The /reset_prefix_cache "
+                "endpoint is unavailable at this URL. For vLLM cold-cache "
+                "benchmarking, restart 'vllm serve' with "
+                "VLLM_SERVER_DEV_MODE=1 (or --enable-cache-reset where "
+                "available), or disable prefix caching with "
+                "--no-enable-prefix-caching. Also check --base-url if the "
+                "server is behind a proxy."
+            )
+        response.raise_for_status()
+        try:
+            result = await response.json()
+        except (aiohttp.ContentTypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"POST {reset_url} did not return a JSON reset confirmation."
+            ) from exc
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise RuntimeError(
+                f"POST {reset_url} did not confirm a prefix cache reset: {result!r}"
+            )
+
+
 async def get_first_model_from_server(
     base_url: str,
     headers: dict | None = None,
@@ -882,6 +936,7 @@ async def benchmark(
     ssl_context: ssl.SSLContext | bool | None = None,
     self_timed: bool = False,
     probe_request_rate: float = 0.0,
+    reset_prefix_cache_url: str | None = None,
 ):
     try:
         request_func = ASYNC_REQUEST_FUNCS[endpoint_type]
@@ -1024,6 +1079,11 @@ async def benchmark(
         if warmup_pbar is not None:
             warmup_pbar.close()
         print("Warmup run completed.")
+
+    if reset_prefix_cache_url is not None:
+        print(f"Resetting prefix cache at {reset_prefix_cache_url}...")
+        await _reset_prefix_cache(session, reset_prefix_cache_url, extra_headers)
+        print("Prefix cache reset confirmed.")
 
     print("Starting main benchmark run...")
 
@@ -1881,6 +1941,16 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "they are retried without it.",
     )
     parser.add_argument(
+        "--reset-prefix-cache",
+        action="store_true",
+        help="Reset the vLLM server's local and connector-managed prefix "
+        "caches after warmups and before the timed run. The server must "
+        "expose POST /reset_prefix_cache (currently enabled with "
+        "VLLM_SERVER_DEV_MODE=1). The benchmark fails if the reset is "
+        "unavailable or refused. This also clears a shared external KV "
+        "pool. Multi-modal and encoder caches are not reset.",
+    )
+    parser.add_argument(
         "--profile",
         action="store_true",
         help="Use vLLM Profiling. --profiler-config must be provided on the server.",
@@ -2396,6 +2466,11 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         ssl_context=ssl_context,
         self_timed=args.self_timed,
         probe_request_rate=args.probe_request_rate,
+        reset_prefix_cache_url=(
+            _get_reset_prefix_cache_url(base_url, args.endpoint)
+            if args.reset_prefix_cache
+            else None
+        ),
     )
 
     # Save config and results to json
