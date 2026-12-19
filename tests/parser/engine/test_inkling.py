@@ -994,6 +994,25 @@ class TestDelegatingTwoPass:
         assert TOOL_JSON not in content
         assert END_MESSAGE not in content
 
+    @pytest.mark.parametrize("chunk_size", range(1, 17))
+    def test_reasoning_reopened_in_same_delta_stays_reasoning(
+        self, mock_tokenizer, mock_request, chunk_size
+    ):
+        """A delta can confirm reasoning end (text block) and open a new thinking
+        block; the reopened thought must not leak into content."""
+        content, reasoning, tools, _ = _stream_delegating(
+            _delegating(mock_tokenizer),
+            mock_request,
+            f"{THINK_START}plan{END_MESSAGE}{MSG_MODEL}{TEXT_START}ok{END_MESSAGE}"
+            f"{MSG_MODEL}{THINK_START}more{END_MESSAGE}{MSG_MODEL}"
+            + _tool_block("get_weather", '{"city":"SF"}'),
+            chunk_size,
+            self.GEN_PROMPT,
+        )
+        assert content == "ok"
+        assert reasoning == "planmore"
+        assert tools == ["get_weather"]
+
     def test_function_name_not_in_content_after_reasoning(
         self, mock_tokenizer, mock_request
     ):

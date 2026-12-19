@@ -131,7 +131,11 @@ class ParserEngineReasoningAdapter(ReasoningParser):
         return self._parser_engine.adjust_request(request)
 
     def has_engine_confirmed_reasoning_end(self) -> bool:
-        return self._parser_engine.reasoning_ended
+        # One delta may close reasoning and reopen it.
+        engine = self._parser_engine
+        return (
+            engine.reasoning_ended and engine._engine.state is not ParserState.REASONING
+        )
 
     @property
     def opens_reasoning_in_content(self) -> bool:
