@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import json
 from typing import ClassVar
 
 import pytest
@@ -14,6 +15,7 @@ from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 from vllm.v1.structured_output.backend_xgrammar import (
     XgrammarBackend,
+    _limit_json_whitespace,
     has_xgrammar_unsupported_json_features,
     validate_xgrammar_grammar,
 )
@@ -604,3 +606,125 @@ class TestXgrammarBackend:
                 backend,
                 '{"where_space_after_comma":42, "wow_thats_cool":4242}',
             )
+
+    class TestMaxWhitespaceCnt:
+        """Without a limit, a model that wants a token the schema forbids can pad
+        the JSON with whitespace until it runs out of tokens."""
+
+        _TOKENIZER = "openai-community/gpt2"
+        _VOCAB_SIZE = 50257
+        _SCHEMA: ClassVar[dict] = {
+            "type": "object",
+            "properties": {
+                "event_name": {"type": "string"},
+                "date": {"type": "string"},
+                "participants": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["event_name", "date", "participants"],
+            "additionalProperties": False,
+        }
+        # The model wants "}" here, before the required "participants".
+        _STUCK = '{\n  "event_name": "Science Fair",\n  "date": "Friday"'
+        _REST = ',\n  "participants": ["Alice", "Bob"]\n}'
+        tokenizer: ClassVar[PreTrainedTokenizerBase]
+
+        @pytest.fixture(scope="class", autouse=True)
+        @classmethod
+        def _shared_tokenizer(cls):
+            cls.tokenizer = AutoTokenizer.from_pretrained(cls._TOKENIZER)
+
+        @classmethod
+        def _accepts(cls, kind: str, text: str, **config) -> bool:
+            """Compile the schema as `kind` and check that it accepts `text`."""
+            vllm_config = VllmConfig(
+                structured_outputs_config=StructuredOutputsConfig(
+                    backend="xgrammar", **config
+                )
+            )
+            backend = XgrammarBackend(
+                vllm_config, tokenizer=cls.tokenizer, vocab_size=cls._VOCAB_SIZE
+            )
+            if kind == "json":
+                request_type, spec = StructuredOutputOptions.JSON, cls._SCHEMA
+            else:
+                request_type = StructuredOutputOptions.STRUCTURAL_TAG
+                text = f"<answer>{text}</answer>"
+                spec = {
+                    "type": "structural_tag",
+                    "format": {
+                        "type": "tag",
+                        "begin": "<answer>",
+                        "content": {"type": "json_schema", "json_schema": cls._SCHEMA},
+                        "end": "</answer>",
+                    },
+                }
+                if kind == "legacy_structural_tag":
+                    spec = {
+                        "structures": [
+                            {
+                                "begin": "<answer>",
+                                "schema": cls._SCHEMA,
+                                "end": "</answer>",
+                            }
+                        ],
+                        "triggers": ["<answer>"],
+                    }
+            grammar = backend.compile_grammar(request_type, json.dumps(spec))
+            return grammar.accept_tokens("req", cls.tokenizer.encode(text))
+
+        @pytest.mark.parametrize(
+            "kind", ["json", "structural_tag", "legacy_structural_tag"]
+        )
+        def test_whitespace_is_limited(self, kind):
+            limit = 4
+            at_limit = self._STUCK + " " * limit + self._REST
+            assert self._accepts(kind, at_limit, max_whitespace_cnt=limit), (
+                f"The {kind} grammar rejected {limit} spaces between tokens, "
+                f"but the limit is {limit}."
+            )
+            over = self._STUCK + " " * (limit + 1) + self._REST
+            assert not self._accepts(kind, over, max_whitespace_cnt=limit), (
+                f"The {kind} grammar accepted {limit + 1} spaces between tokens, "
+                f"but the limit is {limit}."
+            )
+
+        @pytest.mark.parametrize(
+            "kind", ["json", "structural_tag", "legacy_structural_tag"]
+        )
+        def test_no_limit_by_default(self, kind):
+            text = self._STUCK + " " * 1000 + self._REST
+            assert self._accepts(kind, text), (
+                f"The {kind} grammar rejected 1000 spaces between tokens, but "
+                "by default it should allow any amount."
+            )
+
+        def test_only_json_formats_without_a_limit_get_one(self):
+            schema = {"type": "object"}
+            tag = {
+                "type": "sequence",
+                "elements": [
+                    {"type": "json_schema", "json_schema": schema},
+                    {
+                        "type": "json_schema",
+                        "json_schema": schema,
+                        "max_whitespace_cnt": 4,
+                    },
+                    {"type": "json_schema", "json_schema": schema, "style": "qwen_xml"},
+                ],
+            }
+            _limit_json_whitespace(tag, 32)
+            limits = [e.get("max_whitespace_cnt") for e in tag["elements"]]
+            assert limits == [32, 4, None], (
+                f"The formats got the limits {limits}, but the expected limits "
+                "are [32, 4, None]."
+            )
+            assert schema == {"type": "object"}, (
+                f"The schema changed to {schema}, but it should stay "
+                '{"type": "object"}.'
+            )
+
+        @pytest.mark.parametrize("backend", ["guidance", "outlines"])
+        def test_other_backends_reject_the_limit(self, backend):
+            message = r"max_whitespace_cnt is only supported for the xgrammar backend\."
+            with pytest.raises(ValueError, match=message):
+                StructuredOutputsConfig(backend=backend, max_whitespace_cnt=32)
