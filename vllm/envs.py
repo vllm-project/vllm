@@ -264,6 +264,7 @@ if TYPE_CHECKING:
     VLLM_P2P_SIDE_CHANNEL_HOST: str = "localhost"
     VLLM_P2P_SIDE_CHANNEL_PORT: int = 5710
     VLLM_P2P_MAX_PEERS: int = 128
+    VLLM_P2P_MAX_PEER_BLOCKS: int = 1_000_000
     VLLM_P2P_HANDSHAKE_TIMEOUT_S: int = 30
     VLLM_P2P_IDLE_TIMEOUT_S: int = 300
     VLLM_P2P_TRANSFER_STALL_TIMEOUT_S: float = 20.0
@@ -1981,6 +1982,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # consumption to prevent denial-of-service via unbounded peer
     # creation from client-supplied kv_transfer_params. Default: 128.
     "VLLM_P2P_MAX_PEERS": lambda: int(os.getenv("VLLM_P2P_MAX_PEERS", "128")),
+    # Maximum number of blocks a P2P CPU-tier region (local or remote peer)
+    # may register, bounding per-peer NIXL descriptor memory. Default: 1000000.
+    "VLLM_P2P_MAX_PEER_BLOCKS": lambda: int(
+        os.getenv("VLLM_P2P_MAX_PEER_BLOCKS", "1000000")
+    ),
     # Seconds to wait for a P2P peer handshake to complete (connected
     # but not yet ready). Sessions exceeding this deadline are reaped.
     # Prevents never-responding peers from accumulating indefinitely.

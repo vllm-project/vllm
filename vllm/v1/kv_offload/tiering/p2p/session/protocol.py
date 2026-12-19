@@ -68,6 +68,8 @@ compatible model configurations (model, dtype, block sizes). Mismatches
 are rejected during the handshake.
 """
 
+from vllm.v1.kv_offload.tiering.p2p import get_max_peer_blocks
+
 TYPE_KEY = "type"
 
 
@@ -87,7 +89,7 @@ def _require(msg: dict, key: str, typ: type, *, name: str = "") -> None:
 def _require_pos_int(msg: dict, key: str, *, name: str = "") -> None:
     """Raise ValueError if msg[key] is not a positive int."""
     val = msg.get(key)
-    if not isinstance(val, int) or val <= 0:
+    if type(val) is not int or val <= 0:
         label = name or key
         raise ValueError(f"{label}: expected positive int, got {val!r}")
 
@@ -95,7 +97,7 @@ def _require_pos_int(msg: dict, key: str, *, name: str = "") -> None:
 def _require_non_neg_int(msg: dict, key: str, *, name: str = "") -> None:
     """Raise ValueError if msg[key] is not a non-negative int."""
     val = msg.get(key)
-    if not isinstance(val, int) or val < 0:
+    if type(val) is not int or val < 0:
         label = name or key
         raise ValueError(f"{label}: expected non-negative int, got {val!r}")
 
@@ -151,6 +153,13 @@ class ConnectMsg:
         _require(msg, ConnectMsg.AGENT_METADATA, bytes)
         _require_non_neg_int(msg, ConnectMsg.BASE_ADDR)
         _require_pos_int(msg, ConnectMsg.NUM_BLOCKS)
+        max_blocks = get_max_peer_blocks()
+        if msg[ConnectMsg.NUM_BLOCKS] > max_blocks:
+            raise ValueError(
+                f"num_blocks: got {msg[ConnectMsg.NUM_BLOCKS]!r}, "
+                f"maximum is {max_blocks} (per-peer NIXL descriptor limit; "
+                "override with VLLM_P2P_MAX_PEER_BLOCKS)"
+            )
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
         _require(msg, ConnectMsg.HASH_SEED, str)
         if ConnectMsg.TRANSPORT_COMPAT in msg:
@@ -218,7 +227,7 @@ class FetchMsg:
                 f"keys/block_indexes length mismatch: {len(keys)} vs {len(indexes)}"
             )
         for idx in indexes:
-            if not isinstance(idx, int) or idx < 0:
+            if type(idx) is not int or idx < 0:
                 raise ValueError(f"block_indexes: invalid index {idx!r}")
 
 

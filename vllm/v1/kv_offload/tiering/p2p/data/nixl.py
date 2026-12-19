@@ -48,6 +48,7 @@ from vllm.distributed.nixl_utils import NixlWrapper as _NixlAgent
 from vllm.distributed.nixl_utils import nixl_agent_config as _NixlAgentConfig
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.tiering.nixl_params import to_nixl_param
+from vllm.v1.kv_offload.tiering.p2p import get_max_peer_blocks
 from vllm.v1.kv_offload.tiering.p2p.data.base import (
     CancelMode,
     ConnectCompatField,
@@ -304,6 +305,15 @@ class NixlTransport(DataTransport):
         return {key: to_nixl_param(value) for key, value in params.items()}
 
     def _init(self, view: memoryview) -> None:
+        max_blocks = get_max_peer_blocks()
+        if type(self._num_blocks) is not int or not 1 <= self._num_blocks <= max_blocks:
+            raise ValueError(
+                f"num_blocks: got {self._num_blocks!r}, "
+                f"expected integer in [1, {max_blocks}] "
+                "(per-peer NIXL descriptor limit; override with "
+                "VLLM_P2P_MAX_PEER_BLOCKS)"
+            )
+
         if _NixlAgent is None:
             return
 
@@ -381,6 +391,19 @@ class NixlTransport(DataTransport):
         num_blocks: int,
         block_len: int,
     ) -> Future[None]:
+        max_blocks = get_max_peer_blocks()
+        if type(num_blocks) is not int or not 1 <= num_blocks <= max_blocks:
+            future: Future[None] = Future()
+            future.set_exception(
+                ValueError(
+                    f"num_blocks: got {num_blocks!r}, "
+                    f"expected integer in [1, {max_blocks}] "
+                    "(per-peer NIXL descriptor limit; override with "
+                    "VLLM_P2P_MAX_PEER_BLOCKS)"
+                )
+            )
+            return future
+
         gen = self._begin_registration(peer_id)
 
         def register() -> None:
@@ -399,7 +422,8 @@ class NixlTransport(DataTransport):
         with self._peer_lock:
             # Invalidate any registration still being built for this peer so
             # its worker releases the handles instead of publishing them.
-            self._peer_gen[peer_id] = self._peer_gen.get(peer_id, 0) + 1
+            if (gen := self._peer_gen.get(peer_id)) is not None:
+                self._peer_gen[peer_id] = gen + 1
             nixl_name = self._peer_nixl_names.pop(peer_id, None)
             dlist = self._remote_dlists.pop(peer_id, None)
         self._peer_strikes.pop(peer_id, None)

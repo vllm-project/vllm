@@ -31,11 +31,13 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.tiering.base import ClaimResult
 from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
+from vllm.v1.kv_offload.tiering.p2p import MAX_PEER_BLOCKS
 from vllm.v1.kv_offload.tiering.p2p.data.base import ConnectCompatField
 from vllm.v1.kv_offload.tiering.p2p.data.nixl import UCX_ERROR_HANDLING_MODE_KEY
 from vllm.v1.kv_offload.tiering.p2p.session import (
     LoadResult,
     P2PSession,
+    SessionCloseResult,
     StoreResult,
 )
 from vllm.v1.kv_offload.tiering.p2p.session.client import (
@@ -478,14 +480,46 @@ class TestConnectHandshake:
         assert msg[ConnectMsg.BLOCK_LEN] == 4096
         assert ConnectMsg.AGENT_METADATA in msg
 
-    def test_peer_connect_triggers_add_remote_and_ack(self):
+    @pytest.mark.parametrize("num_blocks", [1, 16, 32, MAX_PEER_BLOCKS])
+    def test_peer_connect_triggers_add_remote_and_ack(self, num_blocks):
         """Receiving ConnectMsg registers peer and replies with ConnectAck."""
         session, conn, transport = _make_session()
-        conn.enqueue(_peer_connect_msg())
+        msg = _peer_connect_msg()
+        msg[ConnectMsg.NUM_BLOCKS] = num_blocks
+        conn.enqueue(msg)
         session.poll()
-        assert "peer:8000" in transport._remote_peers
+        remote = transport._remote_peers[session.peer_id]
+        assert remote[ConnectMsg.NUM_BLOCKS] == num_blocks
         ack = next(m for m in conn._sent if m[TYPE_KEY] == ConnectAckMsg.TYPE)
         assert ack[ConnectAckMsg.PEER_ID] == "local:9000"
+
+    @pytest.mark.parametrize("num_blocks", [True, MAX_PEER_BLOCKS + 1, 50_000_000])
+    def test_invalid_peer_block_count_rejected_before_registration(self, num_blocks):
+        session, conn, transport = _make_session()
+        msg = _peer_connect_msg()
+        msg[ConnectMsg.NUM_BLOCKS] = num_blocks
+        conn.enqueue(msg)
+        with patch.object(
+            transport, "add_remote_peer_async", wraps=transport.add_remote_peer_async
+        ) as register:
+            session.poll()
+            assert not session.alive
+            assert "num_blocks" in session.death_reason
+            assert not session.has_pending_work
+            closed = session.close()
+            register.assert_not_called()
+
+        assert closed == SessionCloseResult([], [], [], [], {})
+        assert not session.connected
+        assert not any(m[TYPE_KEY] == ConnectAckMsg.TYPE for m in conn._sent)
+
+        retry, retry_conn, _ = _make_session(
+            transport=transport, peer_id=session.peer_id
+        )
+        _activate(retry, retry_conn, session.peer_id)
+        assert retry.alive and retry.ready
+        assert session.peer_id in transport._remote_peers
+        assert any(m[TYPE_KEY] == ConnectAckMsg.TYPE for m in retry_conn._sent)
 
     def test_ack_withheld_until_registration_completes(self):
         """ConnectAck must not precede registration.
@@ -4338,8 +4372,11 @@ class TestConnectMsgValidation:
             ConnectMsg.HASH_SEED: "0",
         }
 
-    def test_valid_message_passes(self):
-        ConnectMsg.validate(self._valid_msg())
+    @pytest.mark.parametrize("num_blocks", [1, 8, MAX_PEER_BLOCKS])
+    def test_valid_message_passes(self, num_blocks):
+        msg = self._valid_msg()
+        msg[ConnectMsg.NUM_BLOCKS] = num_blocks
+        ConnectMsg.validate(msg)
 
     def test_missing_peer_id(self):
         msg = self._valid_msg()
@@ -4359,16 +4396,34 @@ class TestConnectMsgValidation:
         with pytest.raises(ValueError, match="agent_metadata"):
             ConnectMsg.validate(msg)
 
-    def test_base_addr_negative(self):
+    @pytest.mark.parametrize("base_addr", [True, -1])
+    def test_invalid_base_addr(self, base_addr):
         msg = self._valid_msg()
-        msg[ConnectMsg.BASE_ADDR] = -1
+        msg[ConnectMsg.BASE_ADDR] = base_addr
         with pytest.raises(ValueError, match="base_addr"):
             ConnectMsg.validate(msg)
 
-    def test_num_blocks_zero(self):
+    @pytest.mark.parametrize(
+        "num_blocks", [0, -1, False, True, "16", MAX_PEER_BLOCKS + 1]
+    )
+    def test_invalid_num_blocks(self, num_blocks):
         msg = self._valid_msg()
-        msg[ConnectMsg.NUM_BLOCKS] = 0
+        msg[ConnectMsg.NUM_BLOCKS] = num_blocks
         with pytest.raises(ValueError, match="num_blocks"):
+            ConnectMsg.validate(msg)
+
+    def test_max_peer_blocks_env_override(self, monkeypatch):
+        monkeypatch.setenv("VLLM_P2P_MAX_PEER_BLOCKS", "4")
+        msg = self._valid_msg()
+        msg[ConnectMsg.NUM_BLOCKS] = 4
+        ConnectMsg.validate(msg)
+        msg[ConnectMsg.NUM_BLOCKS] = 5
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+            ConnectMsg.validate(msg)
+
+        monkeypatch.setenv("VLLM_P2P_MAX_PEER_BLOCKS", "0")
+        msg[ConnectMsg.NUM_BLOCKS] = 1
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
             ConnectMsg.validate(msg)
 
     def test_block_len_zero(self):
@@ -4413,6 +4468,20 @@ class TestFetchMsgValidation:
         msg = self._valid_msg()
         msg[FetchMsg.BLOCK_INDEXES] = [0, -1]
         with pytest.raises(ValueError, match="invalid index"):
+            FetchMsg.validate(msg)
+
+    @pytest.mark.parametrize("bad_idx", [False, True])
+    def test_bool_index_rejected(self, bad_idx):
+        msg = self._valid_msg()
+        msg[FetchMsg.BLOCK_INDEXES] = [0, bad_idx]
+        with pytest.raises(ValueError, match="invalid index"):
+            FetchMsg.validate(msg)
+
+    @pytest.mark.parametrize("round_seq", [False, True, -1])
+    def test_invalid_round_seq_rejected(self, round_seq):
+        msg = self._valid_msg()
+        msg[FetchMsg.ROUND_SEQ] = round_seq
+        with pytest.raises(ValueError, match="round_seq"):
             FetchMsg.validate(msg)
 
 

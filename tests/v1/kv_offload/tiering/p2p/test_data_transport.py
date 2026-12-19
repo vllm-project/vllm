@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
+from vllm.v1.kv_offload.tiering.p2p import MAX_PEER_BLOCKS
 from vllm.v1.kv_offload.tiering.p2p.data import nixl as nixl_module
 from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult
 from vllm.v1.kv_offload.tiering.p2p.data.nixl import (
@@ -56,6 +57,113 @@ def registration_transport():
 
 
 class TestNixlRegistrationRollback:
+    @pytest.mark.parametrize("asynchronous", [False, True])
+    @pytest.mark.parametrize(
+        "num_blocks", [0, -1, False, True, MAX_PEER_BLOCKS + 1, 50_000_000]
+    )
+    def test_invalid_peer_block_count_rejected_before_registration(
+        self, registration_transport, asynchronous, num_blocks
+    ):
+        transport, agent, registered = registration_transport
+        register = (
+            transport.add_remote_peer_async
+            if asynchronous
+            else transport.add_remote_peer
+        )
+        agent.get_xfer_descs.reset_mock()
+        with pytest.raises(ValueError, match="num_blocks"):
+            result = register("peer:1", b"peer", 0x1000, num_blocks, 1024)
+            if asynchronous:
+                result.result(timeout=5)
+
+        transport.remove_remote_peer("peer:1")
+        agent.add_remote_agent.assert_not_called()
+        agent.get_xfer_descs.assert_not_called()
+        agent.remove_remote_agent.assert_not_called()
+        assert not registered
+        assert transport.write_blocks("peer:1", [0], [1]) is None
+
+        result = register("peer:1", b"peer", 0x1000, transport.num_blocks + 1, 1024)
+        if asynchronous:
+            result.result(timeout=5)
+        assert registered == {"peer"}
+        transfer = transport.write_blocks("peer:1", [0], [transport.num_blocks])
+        assert transfer is not None
+        assert transfer in transport.poll().done
+        transport.remove_remote_peer("peer:1")
+        assert not registered
+
+    def test_max_peer_blocks_boundary_accepted(self, registration_transport):
+        transport, agent, registered = registration_transport
+        future = transport.add_remote_peer_async(
+            "peer:max", b"peer-max", 0x1000, MAX_PEER_BLOCKS, 1024
+        )
+        future.result(timeout=10)
+        assert registered == {"peer-max"}
+        transport.remove_remote_peer("peer:max")
+        assert not registered
+
+    @pytest.mark.parametrize("has_agent", [True, False])
+    def test_local_num_blocks_over_limit_rejected_before_agent_init(
+        self, monkeypatch, has_agent
+    ):
+        agent_cls = MagicMock() if has_agent else None
+        agent_cfg = MagicMock()
+        monkeypatch.setattr(nixl_module, "_NixlAgent", agent_cls)
+        monkeypatch.setattr(nixl_module, "_NixlAgentConfig", agent_cfg)
+        view = np.zeros((MAX_PEER_BLOCKS + 1, 1), dtype=np.uint8)
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+            NixlTransport("test:oversized", memoryview(view))
+        if has_agent:
+            agent_cls.assert_not_called()
+            agent_cfg.assert_not_called()
+
+    def test_local_zero_blocks_rejected_before_agent_init(self, monkeypatch):
+        agent_cls = MagicMock()
+        agent_cfg = MagicMock()
+        monkeypatch.setattr(nixl_module, "_NixlAgent", agent_cls)
+        monkeypatch.setattr(nixl_module, "_NixlAgentConfig", agent_cfg)
+        empty_view = np.zeros((0, 16), dtype=np.uint8)
+        with pytest.raises(ValueError):
+            NixlTransport("test:zero-blocks", memoryview(empty_view))
+        agent_cls.assert_not_called()
+        agent_cfg.assert_not_called()
+
+        transport = NixlTransport(
+            "test:direct-init", memoryview(np.zeros((1, 16), dtype=np.uint8))
+        )
+        try:
+            agent_cls.reset_mock()
+            agent_cfg.reset_mock()
+            transport._num_blocks = 0
+            with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+                transport._init(transport._view)
+            agent_cls.assert_not_called()
+            agent_cfg.assert_not_called()
+        finally:
+            transport.close()
+
+    def test_max_peer_blocks_env_override_and_validation(
+        self, monkeypatch, registration_transport
+    ):
+        monkeypatch.setenv("VLLM_P2P_MAX_PEER_BLOCKS", "4")
+        agent_cls = MagicMock()
+        monkeypatch.setattr(nixl_module, "_NixlAgent", agent_cls)
+        monkeypatch.setattr(nixl_module, "_NixlAgentConfig", lambda **kwargs: None)
+        oversized = np.zeros((5, 16), dtype=np.uint8)
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+            NixlTransport("test:env-limit", memoryview(oversized))
+        agent_cls.assert_not_called()
+
+        transport, agent, registered = registration_transport
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+            transport.add_remote_peer("peer:5", b"peer", 0x1000, 5, 1024)
+        agent.add_remote_agent.assert_not_called()
+
+        monkeypatch.setenv("VLLM_P2P_MAX_PEER_BLOCKS", "0")
+        with pytest.raises(ValueError, match="VLLM_P2P_MAX_PEER_BLOCKS"):
+            transport.add_remote_peer("peer:1", b"peer", 0x1000, 1, 1024)
+
     @pytest.mark.parametrize("stage", ["get_xfer_descs", "prep_xfer_dlist"])
     def test_failed_local_initialization_releases_registered_memory(
         self, monkeypatch, stage
