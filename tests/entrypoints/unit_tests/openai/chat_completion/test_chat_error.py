@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+from argparse import Namespace
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -717,3 +720,103 @@ def test_non_integer_logprobs_rejected(field_name, value):
             messages=[{"role": "user", "content": "hello"}],
             **{field_name: value},
         )
+
+
+MALFORMED_TOOLS_CASES = [
+    "not_a_list",
+    123,
+    {"function": {"name": "my_func"}},
+    ["not_a_dict"],
+    [None],
+    [{}],
+    [{"type": "function"}],
+    [{"type": "function", "function": "not_a_dict"}],
+    [{"type": "function", "function": None}],
+    [{"type": "function", "function": {}}],
+    [{"type": "function", "function": {"name": 123}}],
+]
+
+
+@pytest.mark.parametrize("tools", MALFORMED_TOOLS_CASES)
+def test_named_tool_choice_with_malformed_tools_raises_validation_error(tools):
+    """Malformed tools with a named tool_choice must raise ValidationError,
+    not KeyError or TypeError."""
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "hello"}],
+            tools=tools,
+            tool_choice={"type": "function", "function": {"name": "my_func"}},
+        )
+
+
+def test_named_tool_choice_valid_and_mismatched():
+    """Valid named tool_choice succeeds and mismatched name still raises 400."""
+    req = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "my_func", "parameters": {}}}],
+        tool_choice={"type": "function", "function": {"name": "my_func"}},
+    )
+    assert req.tool_choice.function.name == "my_func"
+
+    with pytest.raises(
+        VLLMValidationError,
+        match="does not match any of the specified `tools`",
+    ):
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": "other_func", "parameters": {}},
+                }
+            ],
+            tool_choice={"type": "function", "function": {"name": "my_func"}},
+        )
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        "not_a_list",
+        [{}],
+        [{"type": "function", "function": {}}],
+        [{"type": "function", "function": "not_a_dict"}],
+        ["not_a_dict"],
+    ],
+)
+def test_chat_completions_endpoint_malformed_tools_returns_400(tools):
+    """POST /v1/chat/completions with malformed tools and named tool_choice
+    must return HTTP 400 instead of 500."""
+    from vllm.entrypoints.launchers.app import build_app
+
+    args = Namespace(
+        disable_fastapi_docs=True,
+        enable_offline_docs=False,
+        root_path="",
+        allowed_origins=["*"],
+        allow_credentials=False,
+        allowed_methods=["*"],
+        allowed_headers=["*"],
+        api_key=None,
+        enable_request_id_headers=False,
+        enable_fault_tolerance=False,
+        middleware=[],
+        log_error_stack=False,
+    )
+    client = TestClient(
+        build_app(args, supported_tasks=("generate",)),
+        raise_server_exceptions=False,
+    )
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": MODEL_NAME,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": tools,
+            "tool_choice": {"type": "function", "function": {"name": "my_func"}},
+        },
+    )
+    assert response.status_code == 400
