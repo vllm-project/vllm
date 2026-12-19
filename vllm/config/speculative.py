@@ -585,7 +585,11 @@ class SpeculativeConfig:
     """Batch-size schedule used to dynamically choose speculative-token count.
 
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
-    inclusive batch-size range.
+    inclusive batch-size range. "Batch size" is the number of requests in the
+    RUNNING queue (the formed batch), not the per-step scheduled count. Under
+    async scheduling with pipeline parallelism, a request is scheduled every
+    `pp_size` steps and receives `tier[len(running)]` draft tokens on each
+    step it is scheduled.
     """
 
     # params generated in the post-init stage
