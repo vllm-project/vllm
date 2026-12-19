@@ -138,10 +138,15 @@ def deep_select_topk(
         # logits from uninitialized KV cache; the reference topk kernels do
         # not trap on NaN, and trapping would abort CUDA graph capture.
     )
-    if mask_out_of_range:
+    if mask_out_of_range and topk > 0:
         assert end is not None
         selected = output_idx[:num_rows, :topk]
-        selected.masked_fill_(selected >= end.unsqueeze(1), IDX_OOB_FILL_VALUE)
+        end_col = end.unsqueeze(1)
+        # Mask negative or out-of-range indices, and invalidate the full row
+        # when slot 0 trips DeepSelect's NaN OOB sentinel (slots 1..topk-1
+        # are left untouched on NaN bailout).
+        bad = (selected < 0) | (selected >= end_col) | (selected[:, :1] >= end_col)
+        selected.masked_fill_(bad, IDX_OOB_FILL_VALUE)
     return output_idx
 
 
@@ -542,7 +547,13 @@ class SparseIndexerTopk(torch.nn.Module):
         logger.info_once("Sparse indexer decode top-k backend: %s", backend)
         if backend == "deep_select":
             row_ends = self._row_ends(seq_lens, next_n, logits.shape[0])
-            deep_select_topk(logits, topk_tokens, end=row_ends, output_idx=topk_indices)
+            deep_select_topk(
+                logits,
+                topk_tokens,
+                end=row_ends,
+                output_idx=topk_indices,
+                mask_out_of_range=True,
+            )
         elif backend == "cooperative":
             (topk_workspace,) = current_workspace_manager().get_simultaneous(
                 ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
@@ -626,6 +637,7 @@ class SparseIndexerTopk(torch.nn.Module):
             in_range = torch.arange(topk_tokens, device=logits.device).unsqueeze(
                 0
             ) < row_ends.unsqueeze(1)
+            in_range &= indices < row_ends.unsqueeze(1)
             indices = torch.where(in_range, indices, -1)
             topk_indices.copy_(indices)
         elif backend == "aiter":

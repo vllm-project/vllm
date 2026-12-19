@@ -64,7 +64,11 @@ def _markov_sample_kernel(
         value, idx = tl.max(logits, axis=0, return_indices=True)
         tl.store(partial_max_ptr + out, value)
         # Temperature 0 keeps the block's argmax in partial_sum (exact below 2^24).
-        tl.store(partial_sum_ptr + out, (block_idx * BLOCK_SIZE + idx).to(tl.float32))
+        # If all in-bounds lanes are NaN, IEEE maxnum selects a padded -inf lane
+        # at block_idx * BLOCK_SIZE + idx >= VOCAB; map OOB lanes to 0.
+        tok_idx = block_idx * BLOCK_SIZE + idx
+        tok_idx = tl.where(tok_idx < VOCAB, tok_idx, 0)
+        tl.store(partial_sum_ptr + out, tok_idx.to(tl.float32))
 
 
 @triton.jit(do_not_specialize=["step"])
@@ -133,6 +137,9 @@ def _markov_select_kernel(
     else:
         winner = tl.argmax(values, axis=0, tie_break_left=True)
         token = tl.sum(tl.where(p == winner, sums, 0.0)).to(tl.int64)
+    token = tl.where(is_valid, tl.minimum(tl.maximum(token, 0), VOCAB - 1), 0).to(
+        tl.int64
+    )
     tl.store(draft_tokens_ptr + req * draft_tokens_stride + step, token)
     r = tl.arange(0, RANK)
     tl.store(embed_ptr + req * RANK + r, tl.load(embed_weight_ptr + token * RANK + r))

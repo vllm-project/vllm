@@ -467,6 +467,8 @@ class NgramHashState(nn.Module):
         )
         if num_tokens == 0:
             return output
+        if query_start_loc.numel() <= 1:
+            return self.dummy_hashes(input_ids)[0]
         _hash_ids_kernel[(triton.cdiv(num_tokens, 32), num_layers)](
             input_ids,
             self.token_map,
@@ -624,13 +626,13 @@ def _engram_lookup_kernel(
             row_weight, row_scales = weight, scales
         row_weight += local * ROW_BYTES
         row_scales += local * (DIM // QUANT_BLOCK)
+        dst = dst.to(tl.int64)
         if PACKED:
             # Copy values and scales WORD at a time: one memory request a word.
             word_bytes: tl.constexpr = WORD.primitive_bitwidth // 8
             value_words = tl.arange(0, DIM // word_bytes)
             scale_words = tl.arange(0, DIM // QUANT_BLOCK // word_bytes)
             width: tl.constexpr = DIM + DIM // QUANT_BLOCK
-            dst = dst.to(tl.int64)
             dst = dst // LOCAL_HEADS * OUT_STRIDE + dst % LOCAL_HEADS * width
             out_row = (out + dst).to(tl.pointer_type(WORD))
             # Load both first: a load after a store waits out its round trip.

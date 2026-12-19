@@ -247,7 +247,9 @@ def _dequantize_and_gather_k_kernel(
         pos_in_block = pos % cache_block_size
 
         # Get physical block index from block table
-        block_table_row_ptr = block_table_ptr + batch_idx * max_blocks_per_seq
+        block_table_row_ptr = (
+            block_table_ptr + batch_idx.to(tl.int64) * max_blocks_per_seq
+        )
         physical_block_idx = tl.load(block_table_row_ptr + block_in_seq)  # int32
 
         # int64: physical_block_idx * block_stride can exceed 2^31 with many
@@ -269,7 +271,7 @@ def _dequantize_and_gather_k_kernel(
         token_bf16_ptr = token_data_ptr + fp8_dim
 
         # Output pointer for this token (flattened)
-        output_row_ptr = out_row_ptr + (offset + i) * out_stride1
+        output_row_ptr = out_row_ptr + tl.cast(offset + i, tl.int64) * out_stride1
 
         # ========== Dequantize FP8 portion using UE8M0 ==========
         for qblock_idx in tl.static_range(n_quant_blocks):
@@ -363,7 +365,9 @@ def _dequantize_and_gather_k_one_pass_kernel(
         block_in_seq = pos // cache_block_size
         pos_in_block = pos % cache_block_size
 
-        block_table_row_ptr = block_table_ptr + batch_idx * max_blocks_per_seq
+        block_table_row_ptr = (
+            block_table_ptr + batch_idx.to(tl.int64) * max_blocks_per_seq
+        )
         physical_block_idx = tl.load(block_table_row_ptr + block_in_seq)
         cache_block_ptr = k_cache_ptr + physical_block_idx.to(tl.int64) * block_stride
 
@@ -374,7 +378,7 @@ def _dequantize_and_gather_k_one_pass_kernel(
             + cache_block_size * token_data_size
             + pos_in_block * scale_dim
         )
-        output_row_ptr = out_row_ptr + (offset + i) * out_stride1
+        output_row_ptr = out_row_ptr + tl.cast(offset + i, tl.int64) * out_stride1
 
         # The tile is scale_dim * quant_block = 512 against an fp8 region of
         # 448: the tail reads the token's own bf16 bytes, is scaled by a scale
@@ -444,7 +448,9 @@ def _dequantize_and_gather_k_mxfp8_kernel(
         block_in_seq = pos // cache_block_size
         pos_in_block = pos % cache_block_size
 
-        block_table_row_ptr = block_table_ptr + batch_idx * max_blocks_per_seq
+        block_table_row_ptr = (
+            block_table_ptr + batch_idx.to(tl.int64) * max_blocks_per_seq
+        )
         physical_block_idx = tl.load(block_table_row_ptr + block_in_seq)  # int32
 
         # int64: physical_block_idx * block_stride can exceed 2^31.
@@ -464,7 +470,7 @@ def _dequantize_and_gather_k_mxfp8_kernel(
         scale = tl.exp2(encoded.to(tl.float32) - 127.0)
         dequant = tl.reshape(tiles * tl.reshape(scale, (scale_dim, 1)), (head_dim,))
 
-        output_row_ptr = out_row_ptr + (offset + i) * out_stride1
+        output_row_ptr = out_row_ptr + tl.cast(offset + i, tl.int64) * out_stride1
         tl.store(output_row_ptr + d, dequant.to(tl.bfloat16))
 
 
@@ -511,7 +517,7 @@ def _dequantize_and_gather_k_nvfp4_kernel(
     )
     t = tl.arange(0, TILE)
     d = tl.arange(0, head_dim)
-    block_table_row_ptr = block_table_ptr + batch_idx * max_blocks_per_seq
+    block_table_row_ptr = block_table_ptr + batch_idx.to(tl.int64) * max_blocks_per_seq
     out_row_ptr = out_ptr + batch_idx.to(tl.int64) * out_stride0
     for tile_start in range(worker_id * TILE, gather_len, num_workers * TILE):
         i = tile_start + t
@@ -584,6 +590,10 @@ def dequantize_and_gather_k_cache_triton(
     max_gather_len: int | None = None,
 ) -> None:
     num_reqs = seq_lens.shape[0]
+    assert block_table.stride(1) == 1, (
+        f"block_table must have unit column stride, got {block_table.stride()}"
+    )
+    block_table_stride = block_table.stride(0)
     NUM_WORKERS = 128
     if k_cache.shape[-1] == V41_NVFP4_BYTES_PER_TOKEN:
         # One tile per worker up to the cap: the free width of ``out`` bounds
@@ -601,7 +611,7 @@ def dequantize_and_gather_k_cache_triton(
             block_table,
             offset,
             gather_lens,
-            max_blocks_per_seq=block_table.shape[-1],
+            max_blocks_per_seq=block_table_stride,
             head_dim=512,
             scale_dim=V41_NVFP4_NUM_SCALES,
             quant_block=V41_NVFP4_QUANT_BLOCK,
@@ -622,7 +632,7 @@ def dequantize_and_gather_k_cache_triton(
             block_table,
             offset,
             gather_lens,
-            max_blocks_per_seq=block_table.shape[-1],
+            max_blocks_per_seq=block_table_stride,
             head_dim=512,
             scale_dim=V41_NUM_SCALES,
             quant_block=V41_QUANT_BLOCK,
@@ -654,7 +664,7 @@ def dequantize_and_gather_k_cache_triton(
         block_table,
         offset,
         gather_lens,
-        max_blocks_per_seq=block_table.shape[-1],
+        max_blocks_per_seq=block_table_stride,
         fp8_dim=TOKEN_FP8_DIM,
         bf16_dim=TOKEN_BF16_DIM,
         scale_dim=TOKEN_SCALE_DIM,
@@ -756,6 +766,8 @@ def compute_global_topk_indices_and_lens(
         token_to_req_indices,
         block_table,
         block_table.stride(0),
+        block_table.shape[0],
+        block_table.shape[1],
         block_size,
         is_valid_token,
         TRITON_BLOCK_SIZE=1024,
@@ -764,6 +776,18 @@ def compute_global_topk_indices_and_lens(
 
 
 @triton.jit
+def _packed_topk_offsets(offset, valid, prior_count, width: tl.constexpr):
+    # Keep valid slots in order at the front and pack sentinels from the end.
+    rank = prior_count + tl.cumsum(valid.to(tl.int32), axis=0)
+    return tl.where(valid, rank - 1, width - 1 - offset + rank)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_reqs",
+        "max_num_blocks_per_req",
+    ]
+)
 def _compute_global_topk_indices_and_lens_kernel(
     global_topk_indices_ptr,
     global_topk_indices_stride: tl.constexpr,
@@ -774,13 +798,19 @@ def _compute_global_topk_indices_and_lens_kernel(
     token_to_req_indices_ptr,
     block_table_ptr,
     block_table_stride: tl.constexpr,
+    num_reqs,
+    max_num_blocks_per_req,
     block_size: tl.constexpr,
     is_valid_token_ptr,
     TRITON_BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
+    token_row = token_idx.to(tl.int64)
     is_valid_token = tl.load(is_valid_token_ptr + token_idx)
     req_idx = tl.load(token_to_req_indices_ptr + token_idx)
+    req_valid = is_valid_token & (req_idx >= 0) & (req_idx < num_reqs)
+    safe_req_idx = tl.where(req_valid, req_idx, 0)
+    req_row_offset = safe_req_idx.to(tl.int64) * block_table_stride
 
     count = tl.zeros((), dtype=tl.int32)
     for i in range(0, topk, TRITON_BLOCK_SIZE):
@@ -788,23 +818,29 @@ def _compute_global_topk_indices_and_lens_kernel(
         mask = offset < topk
 
         local_idx = tl.load(
-            topk_indices_ptr + token_idx * topk_indices_stride + offset,
+            topk_indices_ptr + token_row * topk_indices_stride + offset,
             mask=mask,
             other=-1,
         )
-        is_valid = local_idx >= 0
-
         block_indices = local_idx // block_size
-        block_numbers = tl.load(
-            block_table_ptr + req_idx * block_table_stride + block_indices,
-            mask=mask & is_valid,
+        is_valid = (
+            req_valid & (local_idx >= 0) & (block_indices < max_num_blocks_per_req)
         )
+        safe_block_indices = tl.where(is_valid, block_indices, 0)
+        block_numbers = tl.load(
+            block_table_ptr + req_row_offset + safe_block_indices,
+            mask=mask & is_valid,
+            other=0,
+        )
+        # Physical block 0 is the reserved null block; never read from it.
+        is_valid &= block_numbers > 0
         block_offsets = local_idx % block_size
 
         slot_ids = block_numbers * block_size + block_offsets
         slot_ids = tl.where(is_valid, slot_ids, -1)
+        dst = _packed_topk_offsets(offset, is_valid, count, topk)
         tl.store(
-            global_topk_indices_ptr + token_idx * global_topk_indices_stride + offset,
+            global_topk_indices_ptr + token_row * global_topk_indices_stride + dst,
             slot_ids,
             mask=mask,
         )
@@ -982,17 +1018,18 @@ class CombineTopkSwaIndicesKernel(
             swa_start = tl.maximum(swa_start, gather_start)
             swa_len = tl.maximum(pos - swa_start + 1, 0)
 
+            token_row = tl.cast(token_idx, tl.int64)
             offset = tl.arange(0, PADDED_TOP_K)
             mask = offset < topk_len
             topk_indices = tl.load(
-                topk_indices_ptr + token_idx * topk_indices_stride + offset,
+                topk_indices_ptr + token_row * topk_indices_stride + offset,
                 mask=mask,
             )
             # A failed (-1) or out-of-pool candidate stays -1 instead of landing
             # in the previous request's rows or this request's SWA rows.
             valid = (topk_indices >= 0) & (topk_indices < N)
             tl.store(
-                combined_indices_ptr + token_idx * combined_indices_stride + offset,
+                combined_indices_ptr + token_row * combined_indices_stride + offset,
                 tl.where(valid, topk_indices + M * batch_idx, -1),
                 mask=mask,
             )
@@ -1002,7 +1039,7 @@ class CombineTopkSwaIndicesKernel(
             swa_offset = tl.arange(0, WINDOW_SIZE)
             tl.store(
                 combined_indices_ptr
-                + token_idx * combined_indices_stride
+                + token_row * combined_indices_stride
                 + topk_len
                 + swa_offset,
                 M * batch_idx + N + swa_start + swa_offset - gather_start,
@@ -1227,10 +1264,14 @@ def build_flashinfer_mixed_sparse_indices(
         replay_start,
         swa_block_table,
         swa_block_table.stride(0),
+        swa_block_table.shape[0],
+        swa_block_table.shape[1],
         swa_block_size,
         swa_span,
         compressed_block_table,
         compressed_block_table.stride(0),
+        compressed_block_table.shape[0],
+        compressed_block_table.shape[1],
         compressed_block_size,
         compressed_span,
         NUM_DECODE_TOKENS=num_decode_tokens,
@@ -1257,9 +1298,13 @@ def build_flashinfer_mixed_sparse_indices(
         "decode_compressed_stride",
         "prefill_topk_stride",
         "swa_block_table_stride",
+        "swa_num_reqs",
+        "swa_max_blocks",
         "swa_block_size",
         "swa_block_span",
         "compressed_block_table_stride",
+        "compressed_num_reqs",
+        "compressed_max_blocks",
         "compressed_block_size",
         "compressed_block_span",
         "NUM_DECODE_TOKENS",
@@ -1284,10 +1329,14 @@ def _build_flashinfer_mixed_sparse_indices_kernel(
     replay_start_ptr,
     swa_block_table_ptr,
     swa_block_table_stride,
+    swa_num_reqs,
+    swa_max_blocks,
     swa_block_size,
     swa_block_span,
     compressed_block_table_ptr,
     compressed_block_table_stride,
+    compressed_num_reqs,
+    compressed_max_blocks,
     compressed_block_size,
     compressed_block_span,
     NUM_DECODE_TOKENS,
@@ -1304,19 +1353,20 @@ def _build_flashinfer_mixed_sparse_indices_kernel(
     TOPK_BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
+    token_row = token_idx.to(tl.int64)
 
     if token_idx < NUM_DECODE_TOKENS:
         for i in range(0, SWA_INDEX_WIDTH, WINDOW_BLOCK_SIZE):
             offset = i + tl.arange(0, WINDOW_BLOCK_SIZE)
             mask = offset < SWA_INDEX_WIDTH
             values = tl.load(
-                decode_swa_indices_ptr + token_idx * decode_swa_stride + offset,
+                decode_swa_indices_ptr + token_row * decode_swa_stride + offset,
                 mask=mask,
                 other=-1,
             )
             values = remap_flashinfer_index(values, swa_block_size, swa_block_span)
             tl.store(
-                sparse_indices_ptr + token_idx * sparse_indices_stride + offset,
+                sparse_indices_ptr + token_row * sparse_indices_stride + offset,
                 values,
                 mask=mask,
             )
@@ -1327,35 +1377,66 @@ def _build_flashinfer_mixed_sparse_indices_kernel(
             mask = offset < PADDED_TOP_K
             values = tl.load(
                 decode_compressed_indices_ptr
-                + token_idx * decode_compressed_stride
+                + token_row * decode_compressed_stride
                 + offset,
                 mask=offset < DECODE_COMPRESSED_TOPK,
                 other=-1,
             )
-            if DECODE_COMPRESSED_INDICES_ARE_LOCAL:
+            if DECODE_COMPRESSED_INDICES_ARE_LOCAL and DECODE_COMPRESSED_TOPK > 0:
                 token_valid = tl.load(decode_is_valid_token_ptr + token_idx)
-                is_valid = values >= 0
                 req_idx = tl.load(token_to_req_indices_ptr + token_idx)
+                req_valid = (
+                    token_valid & (req_idx >= 0) & (req_idx < compressed_num_reqs)
+                )
+                safe_req_idx = tl.where(req_valid, req_idx, 0)
+                if COMPRESS_RATIO > 0:
+                    end = tl.load(
+                        query_start_loc_ptr + safe_req_idx + 1,
+                        mask=req_valid,
+                        other=0,
+                    )
+                    length = tl.load(
+                        seq_lens_ptr + safe_req_idx,
+                        mask=req_valid,
+                        other=0,
+                    )
+                    position = length - end + token_idx
+                    visible = tl.maximum(position + 1, 0) // COMPRESS_RATIO
+                else:
+                    visible = 0
                 block_indices = values // compressed_block_size
+                is_valid = (
+                    req_valid
+                    & (values >= 0)
+                    & (values < visible)
+                    & (block_indices < compressed_max_blocks)
+                )
+                safe_block_indices = tl.where(is_valid, block_indices, 0)
                 block_numbers = tl.load(
                     compressed_block_table_ptr
-                    + req_idx * compressed_block_table_stride
-                    + block_indices,
+                    + safe_req_idx.to(tl.int64) * compressed_block_table_stride
+                    + safe_block_indices,
                     mask=mask & is_valid,
-                    other=-1,
+                    other=0,
                 )
+                is_valid &= block_numbers > 0
                 block_offsets = values % compressed_block_size
                 values = block_numbers * compressed_block_size + block_offsets
                 values = tl.where(is_valid, values, -1)
-                compressed_len += tl.sum((is_valid & token_valid).to(tl.int32), axis=0)
+                dst = _packed_topk_offsets(
+                    offset, is_valid, compressed_len, PADDED_TOP_K
+                )
+                compressed_len += tl.sum(is_valid.to(tl.int32), axis=0)
+            else:
+                dst = offset
             values = remap_flashinfer_index(
                 values, compressed_block_size, compressed_block_span
             )
             tl.store(
                 sparse_indices_ptr
-                + token_idx * sparse_indices_stride
+                + token_row * sparse_indices_stride
                 + SWA_INDEX_WIDTH
-                + offset,
+                + dst,
                 values,
                 mask=mask,
             )
@@ -1372,70 +1453,94 @@ def _build_flashinfer_mixed_sparse_indices_kernel(
         return
 
     prefill_idx = token_idx - NUM_DECODE_TOKENS
+    prefill_row = prefill_idx.to(tl.int64)
     req_idx = tl.load(token_to_req_indices_ptr + token_idx)
-    query_start = tl.load(query_start_loc_ptr + req_idx)
-    query_end = tl.load(query_start_loc_ptr + req_idx + 1)
+    req_valid = (req_idx >= 0) & (req_idx < swa_num_reqs)
+    safe_req_idx = tl.where(req_valid, req_idx, 0)
+    query_start = tl.load(query_start_loc_ptr + safe_req_idx, mask=req_valid, other=0)
+    query_end = tl.load(query_start_loc_ptr + safe_req_idx + 1, mask=req_valid, other=0)
     query_len = query_end - query_start
-    seq_len = tl.load(seq_lens_ptr + req_idx)
+    seq_len = tl.load(seq_lens_ptr + safe_req_idx, mask=req_valid, other=0)
     start_pos = seq_len - query_len
     token_idx_in_query = token_idx - query_start
     pos = start_pos + token_idx_in_query
     swa_start_pos = tl.maximum(pos - (WINDOW_SIZE - 1), 0)
     # SWA bounded replay: no window KV exists below the request's replay start.
-    swa_start_pos = tl.maximum(swa_start_pos, tl.load(replay_start_ptr + req_idx))
-    swa_len = pos - swa_start_pos + 1
+    swa_start_pos = tl.maximum(
+        swa_start_pos, tl.load(replay_start_ptr + safe_req_idx, mask=req_valid, other=0)
+    )
+    swa_len = tl.where(req_valid, tl.maximum(pos - swa_start_pos + 1, 0), 0)
     if COMPRESS_RATIO > 0:
-        topk_len = tl.minimum((pos + 1) // COMPRESS_RATIO, TOP_K)
+        visible = tl.where(req_valid, tl.maximum(pos + 1, 0) // COMPRESS_RATIO, 0)
     else:
         # SWA-only layers (ratio 0): no indexer topk; div by constexpr 0 is UB.
-        topk_len = 0
+        visible = 0
+    topk_len = tl.maximum(tl.minimum(visible, TOP_K), 0)
 
+    req_swa_row_offset = safe_req_idx.to(tl.int64) * swa_block_table_stride
     for i in range(0, SWA_INDEX_WIDTH, WINDOW_BLOCK_SIZE):
         offset = i + tl.arange(0, WINDOW_BLOCK_SIZE)
         mask = offset < SWA_INDEX_WIDTH
         pos_offset = swa_start_pos + offset
         block_indices = pos_offset // swa_block_size
-        block_numbers = tl.load(
-            swa_block_table_ptr + req_idx * swa_block_table_stride + block_indices,
-            mask=mask & (offset < swa_len),
-            other=-1,
+        swa_valid = (
+            req_valid
+            & (offset < swa_len)
+            & (pos_offset >= 0)
+            & (block_indices < swa_max_blocks)
         )
+        safe_block_indices = tl.where(swa_valid, block_indices, 0)
+        block_numbers = tl.load(
+            swa_block_table_ptr + req_swa_row_offset + safe_block_indices,
+            mask=mask & swa_valid,
+            other=0,
+        )
+        swa_valid &= block_numbers > 0
         block_offsets = pos_offset % swa_block_size
         slot_ids = block_numbers * swa_block_size + block_offsets
-        slot_ids = tl.where(offset < swa_len, slot_ids, -1)
+        slot_ids = tl.where(swa_valid, slot_ids, -1)
         slot_ids = remap_flashinfer_index(slot_ids, swa_block_size, swa_block_span)
         tl.store(
-            sparse_indices_ptr + token_idx * sparse_indices_stride + offset,
+            sparse_indices_ptr + token_row * sparse_indices_stride + offset,
             slot_ids,
             mask=mask,
         )
 
+    req_comp_valid = (req_idx >= 0) & (req_idx < compressed_num_reqs)
+    safe_comp_req_idx = tl.where(req_comp_valid, req_idx, 0)
+    req_comp_row_offset = safe_comp_req_idx.to(tl.int64) * compressed_block_table_stride
     for i in range(0, PADDED_TOP_K, TOPK_BLOCK_SIZE):
         offset = i + tl.arange(0, TOPK_BLOCK_SIZE)
         mask = offset < PADDED_TOP_K
         local_idx = tl.load(
-            prefill_topk_indices_ptr + prefill_idx * prefill_topk_stride + offset,
+            prefill_topk_indices_ptr + prefill_row * prefill_topk_stride + offset,
             mask=(offset < PREFILL_TOPK_STRIDE) & (offset < topk_len),
             other=-1,
         )
-        is_valid = local_idx >= 0
         block_indices = local_idx // compressed_block_size
-        block_numbers = tl.load(
-            compressed_block_table_ptr
-            + req_idx * compressed_block_table_stride
-            + block_indices,
-            mask=mask & is_valid,
-            other=-1,
+        is_valid = (
+            req_comp_valid
+            & (offset < topk_len)
+            & (local_idx >= 0)
+            & (local_idx < visible)
+            & (block_indices < compressed_max_blocks)
         )
+        safe_block_indices = tl.where(is_valid, block_indices, 0)
+        block_numbers = tl.load(
+            compressed_block_table_ptr + req_comp_row_offset + safe_block_indices,
+            mask=mask & is_valid,
+            other=0,
+        )
+        is_valid &= block_numbers > 0
         block_offsets = local_idx % compressed_block_size
         slot_ids = block_numbers * compressed_block_size + block_offsets
-        slot_ids = tl.where((offset < topk_len) & is_valid, slot_ids, -1)
+        slot_ids = tl.where(is_valid, slot_ids, -1)
         slot_ids = remap_flashinfer_index(
             slot_ids, compressed_block_size, compressed_block_span
         )
         tl.store(
             sparse_indices_ptr
-            + token_idx * sparse_indices_stride
+            + token_row * sparse_indices_stride
             + SWA_INDEX_WIDTH
             + offset,
             slot_ids,

@@ -52,6 +52,7 @@ from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import fp8_einsum, get_tma_aligned_size
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.attention.backends.mla.sparse_swa import max_prefill_kv_workspace_rows
 from vllm.v1.attention.ops.flashmla import is_flashmla_sparse_supported
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -361,7 +362,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         )
         num_decode_tokens = swa_metadata.num_decode_tokens
 
-        if swa_metadata.num_prefills > 0:
+        if swa_metadata.num_prefill_tokens > 0:
             self._forward_prefill_mega(
                 q[num_decode_tokens:],
                 positions[num_decode_tokens:],
@@ -370,7 +371,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                 output,
                 num_decode_tokens,
             )
-        if swa_metadata.num_decodes > 0:
+        if num_decode_tokens > 0:
             self._forward_decode_mega(
                 q[:num_decode_tokens],
                 positions[:num_decode_tokens],
@@ -383,6 +384,9 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         swa_only = self.compress_ratio == 0
         n = 0 if swa_only else -(-self.max_model_len // self.compress_ratio)
         m = n + self.window_size + self.max_num_batched_tokens
+        reserved_rows = max_prefill_kv_workspace_rows(
+            m, self.PREFILL_CHUNK_SIZE, head_dim=q.shape[-1]
+        )
         if swa_only:
             top_k = 0
         else:
@@ -391,7 +395,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         # One request covers the KV chunk (retained at the tail at runtime) and
         # the index scratch (taken from the head) side by side.
         current_workspace_manager().get_simultaneous(
-            ((self.PREFILL_CHUNK_SIZE, m, q.shape[-1]), torch.bfloat16),
+            ((reserved_rows, q.shape[-1]), torch.bfloat16),
             *self._prefill_index_workspace_specs(top_k),
         )
 
@@ -527,6 +531,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
             compress_ratio=self.compress_ratio,
             prefill_chunk_size=self.PREFILL_CHUNK_SIZE,
             has_compressed=not swa_only,
+            head_dim=q.shape[-1],
         )
         assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
         workspace_manager = current_workspace_manager()

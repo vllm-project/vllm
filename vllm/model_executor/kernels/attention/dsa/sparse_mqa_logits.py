@@ -101,7 +101,7 @@ def _expand_candidates_kernel(
     `end` counts valid sparse-token columns; valid columns form a prefix
     because block ids are sorted.
     """
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     ks = tl.load(ks_ptr + row * ks_stride)
     ke = tl.load(ke_ptr + row * ke_stride)
     cols = tl.arange(0, K)
@@ -159,7 +159,7 @@ def _sparse_topk_remap_kernel(
     `(si[row, j] - ks // SBK) * SBK + o`; columns outside `[0, width)`
     (including DeepSelect's sentinel for NaN rows) become -1.
     """
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     ks_base = tl.load(ks_ptr + row * ks_stride) // SBK
     cols = tl.arange(0, K_POW2)
     c = tl.load(col_ptr + row * col_stride + cols, mask=cols < k, other=-1)
