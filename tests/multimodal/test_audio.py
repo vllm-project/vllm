@@ -1021,6 +1021,35 @@ class TestAudioChunking:
         total_samples = sum(c.shape[-1] for c in chunks)
         assert total_samples == nan_audio.shape[-1]
 
+    @pytest.mark.parametrize(
+        "sample_rate, max_clip_duration_s",
+        [
+            (16000, 0.0),  # zero duration -> chunk_size == 0
+            (16000, 1e-5),  # sub-sample duration -> chunk_size == 0
+            (0, 30.0),  # zero sample rate -> chunk_size == 0
+            (16000, -1.0),  # negative duration -> chunk_size < 0
+        ],
+    )
+    def test_split_audio_rejects_non_positive_chunk_size(
+        self, sample_rate, max_clip_duration_s
+    ):
+        """chunk_size <= 0 must raise instead of looping forever (#73521).
+
+        With chunk_size <= 0 the forward-progress fallback computes
+        split_point == i, so the split loop never advances and appends
+        empty chunks until OOM.
+        """
+        audio = np.zeros(100, dtype=np.float32)
+
+        with pytest.raises(ValueError, match="at least 1 sample"):
+            split_audio(
+                audio_data=audio,
+                sample_rate=sample_rate,
+                max_clip_duration_s=max_clip_duration_s,
+                overlap_duration_s=1.0,
+                min_energy_window_size=1600,
+            )
+
     def test_split_audio_with_different_sample_rates(self):
         """Test chunking works with different sample rates."""
         # 40 seconds at 8kHz
