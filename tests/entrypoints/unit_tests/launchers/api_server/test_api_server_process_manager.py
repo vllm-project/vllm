@@ -1069,3 +1069,177 @@ def test_rust_frontend_spawn_failure_cleans_up_listeners(tmp_path):
     for listener in (input_listener, output_listener):
         assert listener.socket.fileno() == -1
         assert not os.path.exists(listener.address.removeprefix("ipc://"))
+
+
+@pytest.mark.parametrize(
+    "cli_args",
+    [
+        ["--enable-fault-tolerance"],
+        ["--fault-tolerance-config", '{"engine_recovery_timeout_sec": 30}'],
+    ],
+)
+def test_rust_frontend_forwards_fault_tolerance_flags(monkeypatch, cli_args):
+    """Both --enable-fault-tolerance and --fault-tolerance-config enable FT in Rust."""
+    import json
+    import subprocess as subprocess_mod
+
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.v1.utils import RustFrontendProcessManager
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["--model", "org/model", *cli_args]
+    )
+
+    class _FakeProc:
+        pid = 4321
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    popen_calls = []
+
+    def fake_popen(cmd, **kwargs):
+        popen_calls.append(cmd)
+        return _FakeProc()
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    input_listener = make_zmq_listener("tcp://127.0.0.1:0", zmq.ROUTER)
+    output_listener = make_zmq_listener("tcp://127.0.0.1:0", zmq.PULL)
+    try:
+        monkeypatch.setattr(subprocess_mod, "Popen", fake_popen)
+        RustFrontendProcessManager(
+            binary_path="/nonexistent/vllm-rs",
+            sock=sock,
+            args=args,
+            input_listener=input_listener,
+            output_listener=output_listener,
+            engine_start_index=0,
+            engine_count=1,
+            data_parallel_size=2,
+        )
+    finally:
+        sock.close()
+
+    [cmd] = popen_calls
+    args_json = json.loads(cmd[cmd.index("--args-json") + 1])
+    assert args_json["enable_fault_tolerance"] is True
+
+
+@pytest.mark.parametrize("enable_fault_tolerance", [False, True])
+def test_run_multi_api_server_coordinator_watch_under_fault_tolerance(
+    monkeypatch, enable_fault_tolerance
+):
+    """Under FT, run_multi_api_server ignores DP Coordinator exit so the
+    frontend stays alive to report engine status, while still shutting the
+    coordinator down on exit."""
+    import contextlib
+    from types import SimpleNamespace
+
+    import vllm.entrypoints.cli.serve as serve_mod
+    import vllm.v1.engine.utils as engine_utils_mod
+
+    class _FakeCoordinator:
+        def __init__(self):
+            self.shutdown_called = False
+
+        def get_stats_publish_address(self):
+            return "ipc:///tmp/fake-stats"
+
+        def shutdown(self, timeout=None):
+            self.shutdown_called = True
+
+    class _FakeManager:
+        def __init__(self, *args, **kwargs):
+            self.processes = []
+            self.shutdown_called = False
+
+        def shutdown(self, timeout=None):
+            self.shutdown_called = True
+
+    fake_coord = _FakeCoordinator()
+    fake_engine_manager = _FakeManager()
+    wait_calls = []
+
+    @contextlib.contextmanager
+    def fake_launch_core_engines(*args, **kwargs):
+        yield SimpleNamespace(
+            engine_manager=fake_engine_manager,
+            coordinator=fake_coord,
+            addresses=SimpleNamespace(),
+            tensor_queue=None,
+            assign_kv_event_addresses=False,
+            watched_frontend_processes=None,
+        )
+
+    fake_vllm_config = SimpleNamespace(
+        observability_config=SimpleNamespace(otlp_traces_endpoint=None),
+        parallel_config=SimpleNamespace(
+            data_parallel_rank=0,
+            data_parallel_size=2,
+            data_parallel_size_local=1,
+            local_engines_only=True,
+            enable_fault_tolerance=enable_fault_tolerance,
+        ),
+        model_config=SimpleNamespace(),
+        shutdown_timeout=5,
+    )
+    fake_engine_args = SimpleNamespace(
+        disable_log_stats=True,
+        _api_process_count=1,
+        _api_process_rank=-1,
+        mm_processor_cache_gb=0,
+        create_engine_config=lambda usage_context: fake_vllm_config,
+    )
+
+    monkeypatch.setattr(serve_mod.envs, "VLLM_USE_RUST_FRONTEND", True)
+    monkeypatch.setattr(serve_mod.envs, "VLLM_RUST_FRONTEND_PATH", "/fake/vllm-rs")
+    monkeypatch.setattr(serve_mod, "warn_if_rust_frontend_stale", lambda path: None)
+    monkeypatch.setattr(
+        serve_mod, "setup_server", lambda args, reuse_port=False: ("127.0.0.1:0", None)
+    )
+    monkeypatch.setattr(
+        serve_mod.vllm.AsyncEngineArgs,
+        "from_cli_args",
+        classmethod(lambda cls, args: fake_engine_args),
+    )
+    monkeypatch.setattr(
+        serve_mod, "propagate_flash_late_interaction", lambda a, e: None
+    )
+    monkeypatch.setattr(serve_mod.Executor, "get_class", lambda cfg: object)
+    monkeypatch.setattr(
+        engine_utils_mod,
+        "bind_engine_zmq_listeners",
+        lambda cfg, n: SimpleNamespace(
+            addresses=SimpleNamespace(),
+            inputs=[object()],
+            outputs=[object()],
+        ),
+    )
+    monkeypatch.setattr(serve_mod, "launch_core_engines", fake_launch_core_engines)
+    monkeypatch.setattr(serve_mod, "RustFrontendProcessManager", _FakeManager)
+    monkeypatch.setattr(
+        serve_mod,
+        "wait_for_completion_or_failure",
+        lambda **kwargs: wait_calls.append(kwargs),
+    )
+    monkeypatch.setattr(serve_mod.signal, "signal", lambda *args: None)
+
+    args = SimpleNamespace(
+        headless=False,
+        api_server_count=1,
+        grpc_port=None,
+    )
+    serve_mod.run_multi_api_server(args)
+
+    [call] = wait_calls
+    if enable_fault_tolerance:
+        assert call["coordinator"] is None
+    else:
+        assert call["coordinator"] is fake_coord
+    assert fake_coord.shutdown_called is True
+    assert fake_engine_manager.shutdown_called is True

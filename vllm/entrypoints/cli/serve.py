@@ -472,10 +472,15 @@ def run_multi_api_server(args: argparse.Namespace):
 
     # Wait for API servers.
     try:
+        # When fault tolerance is enabled, DP Coordinator exit is survivable
+        # (matching the single-API-server Python path, which only monitors
+        # engine cores), so keep the frontend alive to report engine status.
         wait_for_completion_or_failure(
             api_server_manager=api_server_manager,
             engine_manager=local_engine_manager,
-            coordinator=coordinator,
+            coordinator=(
+                None if parallel_config.enable_fault_tolerance else coordinator
+            ),
         )
     finally:
         timeout = shutdown_by = None

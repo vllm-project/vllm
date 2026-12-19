@@ -179,7 +179,8 @@ impl Error {
                 } if error.retryable => ErrorKind::Unavailable,
                 LlmError::Unavailable { .. }
                 | LlmError::QueueFull
-                | LlmError::PrefillBacklogFull => ErrorKind::Unavailable,
+                | LlmError::PrefillBacklogFull
+                | LlmError::EngineFaulted => ErrorKind::Unavailable,
                 LlmError::SamplingMaskTokenCountMismatch { .. }
                 | LlmError::EngineRequestFailed { .. }
                 | LlmError::InvalidPoolingOutput { .. }
