@@ -120,6 +120,7 @@ async def test_batched_chat_completions(
 
     # Each conversation should produce a non-empty text response.
     for choice in choices:
+        assert choice["message"]["role"] == "assistant"
         assert choice["message"]["content"]
 
 

@@ -1392,6 +1392,29 @@ class TestInkling2:
             parser.adjust_request(self._json_request(assistant="{"))
 
     @pytest.mark.parametrize(
+        "parser_cls", [InklingParser, _ToolOnlyInklingParser, _TwoPassInklingParser]
+    )
+    def test_json_response_format_inherits_continuation(
+        self, mock_tokenizer, parser_cls
+    ):
+        request = self._json_request(assistant="{")
+        request.continue_final_message = None
+        parser = parser_cls(
+            mock_tokenizer, chat_template_kwargs={"continue_final_message": True}
+        )
+        with pytest.raises(ValueError, match="nonempty assistant message"):
+            parser.adjust_request(request)
+
+    def test_json_response_format_disables_continuation(self, mock_tokenizer):
+        request = self._json_request(assistant="{")
+        request.continue_final_message = False
+        parser = InklingParser(
+            mock_tokenizer, chat_template_kwargs={"continue_final_message": True}
+        )
+        outputs = parser.adjust_request(request).structured_outputs
+        assert outputs is not None and outputs.structural_tag
+
+    @pytest.mark.parametrize(
         "output",
         [
             # JSON outside a text block.

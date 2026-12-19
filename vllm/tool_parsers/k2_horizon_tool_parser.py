@@ -87,9 +87,12 @@ class K2HorizonToolParser(ToolParser):
         self,
         tokenizer: TokenizerLike,
         tools: list[Tool] | None = None,
+        *,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(tokenizer, tools)
-        self.tool_format = "xml"
+        default_format = (chat_template_kwargs or {}).get("tool_call_format")
+        self.tool_format = "xml" if default_format in (None, "auto") else default_format
         self._stream_text = ""
         self._stream_cursor = 0
         self._stream_group_start: int | None = None
@@ -97,15 +100,16 @@ class K2HorizonToolParser(ToolParser):
         self._pending_content = ""
         self._content_seen = False
 
-    @classmethod
-    def _request_tool_format(cls, request: ToolParserRequest) -> str:
+    def _request_tool_format(self, request: ToolParserRequest) -> str:
         chat_template_kwargs = request.chat_template_kwargs or {}
-        tool_format = chat_template_kwargs.get("tool_call_format", "xml")
+        tool_format = chat_template_kwargs.get("tool_call_format")
+        if tool_format in (None, "auto"):
+            tool_format = self.tool_format
         if (
             not isinstance(tool_format, str)
-            or tool_format not in cls._SUPPORTED_TOOL_FORMATS
+            or tool_format not in self._SUPPORTED_TOOL_FORMATS
         ):
-            supported = ", ".join(sorted(cls._SUPPORTED_TOOL_FORMATS))
+            supported = ", ".join(sorted(self._SUPPORTED_TOOL_FORMATS))
             raise ValueError(
                 f"Unsupported tool_call_format {tool_format!r}. "
                 f"Supported values: {supported}."

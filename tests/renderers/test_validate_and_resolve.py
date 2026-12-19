@@ -1,49 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import numpy as np
 import pytest
-from transformers import GPT2Config
 
-from vllm.config import ModelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.pooling.embed.protocol import EmbeddingChatRequest
+from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
 from vllm.renderers.hf import HfRenderer
+from vllm.renderers.mistral import MistralRenderer
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams, RawChatParams
-from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
-
-# ============================================================================
-# Renderer construction
-# ============================================================================
-
-
-@pytest.fixture
-def make_renderer(tmp_path: Path) -> Iterator[Callable[..., HfRenderer]]:
-    """Factory for a tokenizer-less `HfRenderer` on a synthetic GPT2 config."""
-    GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(tmp_path)
-    created: list[HfRenderer] = []
-
-    def _factory(
-        *,
-        chat_template_config: ChatTemplateConfig | None = None,
-        mm_request_policy: MultiModalRequestPolicy | None = None,
-    ) -> HfRenderer:
-        model_config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
-        renderer = HfRenderer(VllmConfig(model_config=model_config), tokenizer=None)
-        if chat_template_config is not None:
-            renderer.set_chat_template_config(chat_template_config)
-        if mm_request_policy is not None:
-            renderer.set_mm_request_policy(mm_request_policy)
-        created.append(renderer)
-        return renderer
-
-    yield _factory
-    for renderer in created:
-        renderer.shutdown()
+from vllm.renderers.types import ChatTemplateConfig
 
 
 # ============================================================================
@@ -482,6 +457,115 @@ class TestResolveChatParamsContentFormat:
         assert resolved.chat_template_content_format == "auto"
 
 
+@pytest.mark.parametrize(
+    "request_cls, default_prompt",
+    [
+        (ChatCompletionRequest, True),
+        (TokenizeChatRequest, True),
+        (EmbeddingChatRequest, False),
+    ],
+)
+def test_request_flag_precedence(make_renderer, request_cls, default_prompt):
+    """Requests preserve unset flags until the renderer applies task defaults."""
+    renderer = make_renderer()
+    messages = [{"role": "assistant", "content": "Hello"}]
+    request = request_cls(model="test-model", messages=messages)
+    params = renderer.resolve_chat_params(request.build_chat_params())
+    assert params.add_generation_prompt is default_prompt
+    assert not params.continue_final_message
+
+    request = request_cls(
+        model="test-model",
+        messages=messages,
+        add_generation_prompt=None,
+        chat_template_kwargs={"continue_final_message": True},
+    )
+    params = renderer.resolve_chat_params(request.build_chat_params())
+    assert not params.add_generation_prompt
+    assert params.continue_final_message
+
+    request.continue_final_message = False
+    params = renderer.resolve_chat_params(request.build_chat_params())
+    assert params.add_generation_prompt is default_prompt
+    assert not params.continue_final_message
+
+
+@pytest.mark.parametrize("status", ["completed", "in_progress", "incomplete"])
+def test_responses_status_overrides_template_flags(make_renderer, status):
+    """The final input status determines both flags even with template overrides."""
+    partial = status != "completed"
+    message = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": status,
+        "content": [{"type": "output_text", "text": "Hello", "annotations": []}],
+    }
+    request = ResponsesRequest(
+        model="test-model",
+        input=[message],
+        chat_template_kwargs={
+            "add_generation_prompt": partial,
+            "continue_final_message": not partial,
+        },
+    )
+    params = make_renderer().resolve_chat_params(request.build_chat_params())
+    assert params.add_generation_prompt is (not partial)
+    assert params.continue_final_message is partial
+
+
+@pytest.mark.parametrize(
+    "request_flag, template_flag, expected",
+    [
+        (None, None, False),
+        (None, "auto", False),
+        (None, True, True),
+        (False, True, False),
+    ],
+    ids=["server_default", "auto", "template_override", "request_override"],
+)
+def test_continuation_uses_effective_prompt(
+    make_renderer, request_flag, template_flag, expected
+):
+    renderer = make_renderer(
+        chat_template_config=_make_config(
+            default_chat_template_kwargs={"add_generation_prompt": False}
+        )
+    )
+    online = OnlineRenderer(renderer.model_config, renderer, request_logger=None)
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "Hello"}],
+        add_generation_prompt=request_flag,
+        chat_template_kwargs={"add_generation_prompt": template_flag},
+    )
+    params = online.effective_chat_params(request)
+    assert params.chat_template_kwargs["add_generation_prompt"] is expected
+    assert online.continues_chat_message(request) is (not expected)
+
+
+@pytest.mark.parametrize(
+    "renderer_cls, continue_final, expected",
+    [
+        (DeepseekV4Renderer, True, False),
+        (DeepseekV41Renderer, False, True),
+        (MistralRenderer, False, False),
+        (MistralRenderer, True, True),
+    ],
+)
+def test_model_continuation(make_renderer, renderer_cls, continue_final, expected):
+    renderer = renderer_cls(make_renderer().config, tokenizer=None)
+    try:
+        online = OnlineRenderer(renderer.model_config, renderer, request_logger=None)
+        request = ChatCompletionRequest(
+            messages=[{"role": "assistant", "content": "prefix"}],
+            add_generation_prompt=False,
+            continue_final_message=continue_final,
+        )
+        assert online.continues_chat_message(request) is expected
+    finally:
+        renderer.shutdown()
+
+
 class TestResolveChatParamsTemplateKwargs:
     """Request kwargs override resolver kwargs and config defaults when set."""
 
@@ -496,6 +580,63 @@ class TestResolveChatParamsTemplateKwargs:
         kwargs = resolved.get_apply_chat_template_kwargs()
         assert "add_generation_prompt" not in kwargs
         assert "continue_final_message" not in kwargs
+
+    @pytest.mark.parametrize(
+        ("default", "add", "cont", "expected"),
+        [
+            (True, None, None, (True, False)),
+            (False, None, None, (False, False)),
+            (True, None, True, (False, True)),
+            (False, True, None, (True, False)),
+        ],
+    )
+    def test_task_defaults(self, default, add, cont, expected):
+        request = RawChatParams(
+            default_add_generation_prompt=default,
+            add_generation_prompt=add,
+            continue_final_message=cont,
+        )
+        resolved = request.resolve()
+        assert isinstance(resolved, ChatParams)
+        kwargs = resolved.get_apply_chat_template_kwargs()
+        assert (resolved.add_generation_prompt, resolved.continue_final_message) == (
+            expected
+        )
+        assert (kwargs["add_generation_prompt"], kwargs["continue_final_message"]) == (
+            expected
+        )
+
+    def test_flags_checked_after_merging(self, make_renderer):
+        config = _make_config(
+            default_chat_template_kwargs={"add_generation_prompt": True}
+        )
+        renderer = make_renderer(chat_template_config=config)
+        request = RawChatParams(
+            chat_template_kwargs={"add_generation_prompt": "auto"},
+            continue_final_message=True,
+        )
+        with pytest.raises(VLLMValidationError, match="Cannot set both"):
+            _call_resolve(renderer, request)
+
+        resolved = _call_resolve(
+            renderer,
+            RawChatParams(
+                chat_template_kwargs={"add_generation_prompt": True},
+                add_generation_prompt=False,
+                continue_final_message=True,
+            ),
+        )
+        assert not resolved.add_generation_prompt
+        assert resolved.continue_final_message
+
+    @pytest.mark.parametrize(
+        "name", ["add_generation_prompt", "continue_final_message"]
+    )
+    @pytest.mark.parametrize("value", ["false", 1, []])
+    def test_invalid_template_flag(self, make_renderer, name, value):
+        request = RawChatParams(chat_template_kwargs={name: value})
+        with pytest.raises(VLLMValidationError, match=name):
+            _call_resolve(make_renderer(), request)
 
     def test_flags_use_merged_kwargs(self, make_renderer) -> None:
         defaults = {"add_generation_prompt": True, "continue_final_message": True}

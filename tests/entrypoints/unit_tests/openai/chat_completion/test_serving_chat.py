@@ -202,6 +202,10 @@ def _build_minimal_metrics_serving_chat(
     enable_force_include_usage: bool = False,
 ) -> OpenAIServingChat:
     serving = OpenAIServingChat.__new__(OpenAIServingChat)
+    config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
+    serving.online_renderer = OnlineRenderer(
+        config.model_config, HfRenderer(config, tokenizer=None), request_logger=None
+    )
     serving.response_role = "assistant"
     serving.parser_cls = None
     serving.enable_auto_tools = False
@@ -537,10 +541,6 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
     serving.parser_cls = RecordingParser
     serving.model_config = None
-    config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
-    serving.online_renderer = OnlineRenderer(
-        config.model_config, HfRenderer(config, tokenizer=None), request_logger=None
-    )
     request_output = _make_metrics_request_output()
     request_output.prompt_token_ids = [7, 8]
     request_output.outputs.append(
@@ -1966,18 +1966,16 @@ class TestServingChatWithHarmony:
         )
 
         online_renderer = serving_chat.online_renderer
-        chat_template_kwargs = online_renderer.effective_chat_template_kwargs(req)
+        chat_params = online_renderer.effective_chat_params(req)
         if stream:
-            extra_kwargs: dict[str, Any] = {
-                "chat_template_kwargs": chat_template_kwargs,
-            }
+            extra_kwargs: dict[str, Any] = {"chat_params": chat_params}
         else:
             parser = None
             if serving_chat.parser_cls is not None:
                 parser = serving_chat.parser_cls(
                     tokenizer,
                     req.tools,
-                    chat_template_kwargs=chat_template_kwargs,
+                    chat_template_kwargs=chat_params.chat_template_kwargs,
                 )
             extra_kwargs = {"parser": parser}
 
@@ -2773,6 +2771,14 @@ def _build_harmony_online_renderer(
     )
     assert online_renderer.use_harmony
     return online_renderer
+
+
+def test_harmony_always_starts_assistant_turn():
+    online = _build_harmony_online_renderer(None)
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}], add_generation_prompt=False
+    )
+    assert not online.continues_chat_message(request)
 
 
 @pytest.mark.parametrize(

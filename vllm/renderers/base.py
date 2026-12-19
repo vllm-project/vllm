@@ -67,14 +67,7 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import (
-    ChatParams,
-    RawChatParams,
-    TokenizeParams,
-    filter_unset_kwargs,
-    merge_kwargs,
-    recursively_merge_kwargs,
-)
+from .params import ChatParams, RawChatParams, TokenizeParams
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
@@ -644,49 +637,16 @@ class BaseRenderer(ABC, Generic[_T]):
         template_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
-        """Filter unset request kwargs, resolve reasoning effort, and apply defaults."""
-        config = template_config or self.chat_template_config
-        template = chat_params.chat_template
-        content_format = chat_params.chat_template_content_format
-        effort = chat_params.reasoning_effort
-        template_defaults = None
-        if config is not None:
-            template = template or config.chat_template
-            content_format = config.resolve_content_format(content_format)
-            effort = config.resolve_reasoning_effort(effort)
-            template_defaults = config.default_chat_template_kwargs
-        if template_kwargs:
-            template_defaults = merge_kwargs(template_defaults, template_kwargs)
-
-        # Drop unset values even without defaults so templates and parsers agree.
-        kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
-        if effort is not None:
-            kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
-            kwargs.setdefault("enable_thinking", effort != "none")
-        if template_defaults:
-            kwargs = template_defaults | kwargs
-
-        resolved_mm_kwargs = chat_params.mm_processor_kwargs
-        if mm_processor_kwargs:
-            resolved_mm_kwargs = recursively_merge_kwargs(
-                mm_processor_kwargs, resolved_mm_kwargs
-            )
-
-        return ChatParams(
-            chat_template=template,
-            chat_template_content_format=content_format,
-            chat_template_kwargs=kwargs,
-            media_io_kwargs=(
-                merge_media_io_kwargs(
-                    self._get_default_media_io_kwargs(), chat_params.media_io_kwargs
-                )
+        """Apply the renderer's template and media defaults to a chat request."""
+        return chat_params.resolve(
+            template_config=template_config or self.chat_template_config,
+            template_kwargs=template_kwargs,
+            mm_processor_kwargs=mm_processor_kwargs,
+            default_media_io_kwargs=(
+                self._get_default_media_io_kwargs()
                 if chat_params.media_io_kwargs
                 else None
             ),
-            mm_processor_kwargs=resolved_mm_kwargs,
-            tool_choice=chat_params.tool_choice,
-            parallel_tool_calls=chat_params.parallel_tool_calls,
-            response_format=chat_params.response_format,
         )
 
     def validate_chat_template(
@@ -790,6 +750,14 @@ class BaseRenderer(ABC, Generic[_T]):
         return await asyncio.gather(
             *(self._render_prompt_async(prompt) for prompt in prompts)
         )
+
+    def continues_chat_message(
+        self,
+        messages: list["ChatCompletionMessageParam"],
+        params: ChatParams,
+    ) -> bool:
+        """Whether the rendered prompt continues the last message's role."""
+        return not params.add_generation_prompt
 
     @abstractmethod
     def render_messages(

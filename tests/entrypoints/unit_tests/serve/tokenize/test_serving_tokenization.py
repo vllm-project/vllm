@@ -115,6 +115,25 @@ async def test_tokenize_chat_skips_mm_cache_for_renderer_only_path():
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "add_prompt,continue_final", [(None, None), (False, True), (True, False)]
+)
+def test_tokenize_chat_preserves_generation_flags(add_prompt, continue_final):
+    template = {"add_generation_prompt": True, "continue_final_message": False}
+    request = TokenizeChatRequest(
+        messages=[{"role": "assistant", "content": "Hello"}],
+        add_generation_prompt=add_prompt,
+        continue_final_message=continue_final,
+        chat_template_kwargs=template,
+    )
+
+    params = request.build_chat_params()
+    assert params.add_generation_prompt is add_prompt
+    assert params.continue_final_message is continue_final
+    assert params.chat_template_kwargs == template
+
+
+@pytest.mark.skip_global_cleanup
 def test_tokenize_chat_forwards_response_format_to_renderer():
     """Structured formats must affect Mistral tokenization, not just generation."""
     response_format = {
