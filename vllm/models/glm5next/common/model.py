@@ -4,6 +4,7 @@
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, ClassVar, Literal
 
+import regex as re
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
@@ -31,8 +32,8 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
 )
-from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
-    fused_topk_bias,
+from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+    fused_grouped_topk,
 )
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
@@ -79,9 +80,11 @@ from vllm.model_executor.models.interfaces import (
     SupportsEagle3,
     SupportsPP,
 )
+from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
+    WeightsMapper,
     extract_layer_index,
     get_fused_shared_expert_layers,
     init_vllm_registered_model,
@@ -103,6 +106,11 @@ from vllm.utils.math_utils import cdiv, round_up
 from ..nvidia.specialized_decode.runtime import specialized_decode_config
 from .attention import Glm5NextMLAAttention
 from .kda import Glm5NextLinearAttention
+from .modelopt_dequant import (
+    BF16TargetDequantizer,
+    is_modelopt_mixed,
+    stacked_bf16_target_fn,
+)
 from .multimodal import (
     Glm5NextProcessingInfo,
     Glm5NextProfilingInputsBuilder,
@@ -131,10 +139,6 @@ def get_sparse_topk_buffer_width(config: Glm5NextTextConfig) -> int:
     assert kpool is not None
     return round_up(topk + kpool - 1, 128)
 
-
-_MHC_TAU = 0.05
-"""mHC routing temperature. A GLM-5.3-Flash trained value that neither the
-checkpoint nor `Glm5NextTextConfig` carries."""
 
 _MHC_POST_MULT_VALUE = 2.0
 """mHC post-multiplier. A GLM-5.3-Flash trained value that neither the
@@ -248,6 +252,7 @@ class Glm5NextMoE(nn.Module):
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
+        self.use_sequence_parallel = False  # Read by the MegaMoE warmup.
         self.tp_rank = get_tensor_model_parallel_rank()
 
         self.routed_scaling_factor = config.routed_scaling_factor
@@ -290,9 +295,6 @@ class Glm5NextMoE(nn.Module):
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
 
         self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
-        self.physical_expert_end = (
-            self.physical_expert_start + self.n_local_physical_experts
-        )
 
         swiglu_limit = config.swiglu_limit
         vllm_config = get_current_vllm_config()
@@ -384,6 +386,10 @@ class Glm5NextMoE(nn.Module):
             )
         if (config.n_group or 1) > 1 or (config.topk_group or 1) > 1:
             raise NotImplementedError("GLM-5.3 MegaMoE requires one expert group.")
+        if config.scoring_func != "sigmoid" or config.topk_method != "noaux_tc":
+            raise NotImplementedError(
+                "GLM-5.3 MegaMoE requires sigmoid routing with a correction bias."
+            )
         weight_block_size = getattr(quant_config, "weight_block_size", None)
         if quant_config is not None and weight_block_size is None:
             raise NotImplementedError(
@@ -396,7 +402,6 @@ class Glm5NextMoE(nn.Module):
                 f"by ep_size={self.ep_size}."
             )
         self.mega_renormalize = config.norm_topk_prob
-        self.mega_scoring_func = config.scoring_func
         self.experts = Glm5NextMegaMoEExperts(
             vllm_config,
             num_experts=self.n_physical_experts,
@@ -416,7 +421,7 @@ class Glm5NextMoE(nn.Module):
 
     def finalize_mega_moe_weights(self) -> None:
         if self.use_mega_moe and self.experts.weight_block_size is not None:
-            self.experts.requantize_block_fp8()
+            self.experts.finalize_block_fp8_weights()
 
     def forward(
         self,
@@ -425,15 +430,15 @@ class Glm5NextMoE(nn.Module):
     ) -> torch.Tensor:
         if self.use_mega_moe:
             router_logits, _ = self.gate(hidden_states)
-            bias = self.gate.e_score_correction_bias
-            topk_weights, topk_ids = fused_topk_bias(
-                hidden_states=hidden_states,
-                gating_output=router_logits,
-                scoring_func=self.mega_scoring_func,
-                e_score_correction_bias=bias.data if bias is not None else None,
-                topk=self.experts.top_k,
-                renormalize=self.mega_renormalize,
-                indices_type=torch.int64,
+            topk_weights, topk_ids = fused_grouped_topk(
+                hidden_states,
+                router_logits,
+                self.experts.top_k,
+                self.mega_renormalize,
+                self.gate.e_score_correction_bias.data,
+                num_expert_group=1,
+                topk_group=1,
+                scoring_func="sigmoid",
                 routed_scaling_factor=self.routed_scaling_factor,
             )
             return self.experts(hidden_states, topk_weights, topk_ids)
@@ -513,13 +518,18 @@ class Glm5NextDecoderLayer(nn.Module):
                 kv_lora_rank=config.kv_lora_rank,
                 max_position_embeddings=config.max_position_embeddings,
                 cache_config=cache_config,
-                quant_config=None,  # MLA projections run in BF16 (Glm5NextMLAAttention)
+                # FP8 / Quark checkpoints store the MLA projections in FP8, and
+                # Glm5NextMLAAttention runs them in BF16 without a quant config.
+                quant_config=(
+                    None if _mla_dequantized_at_load(quant_config) else quant_config
+                ),
                 prefix=f"{prefix}.self_attn",
                 topk_indices_buffer=topk_indices_buffer,
                 skip_rope=config.mla_use_nope,
                 # MTP draft steps reuse each token slot's top-k, which
-                # ShardQ's compact per-rank layout would break.
-                shardq_eligible=not is_mtp_layer,
+                # ShardQ's compact per-rank layout would break. The ROCm kpool
+                # indexer ignores shardq_gather_indices and scores every token.
+                shardq_eligible=not is_mtp_layer and not current_platform.is_rocm(),
             )
 
         # MTP layers sit past the base model's hidden layers (layer_idx >=
@@ -569,8 +579,6 @@ class Glm5NextDecoderLayer(nn.Module):
         self.hc_ffn_fn_split: torch.Tensor | None = None
         if self.mhc and not is_mtp_layer:
             # mhc config
-            self.mhc_num_residual_streams = config.hc_mult
-            self.mhc_tau = _MHC_TAU
             self.hc_eps = config.hc_eps
             self.mhc_sinkhorn_iterations = config.hc_sinkhorn_iters
             self.mhc_post_mult_value = _MHC_POST_MULT_VALUE
@@ -886,6 +894,12 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         config = vllm_config.model_config.hf_text_config
         _validate_supported_config(config)
         self.config = config
+        self.quant_config = vllm_config.quant_config
+        # ModelOpt mixed-precision checkpoints (e.g. FP4-Local) quantize the
+        # KDA / MLA / indexer projections, which this model holds in BF16.
+        self.modelopt_dequantizer = (
+            BF16TargetDequantizer() if is_modelopt_mixed(self.quant_config) else None
+        )
         self.use_mega_moe = (
             vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
         )
@@ -1042,6 +1056,10 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             return hidden_states, aux_hidden_states
         return hidden_states
 
+    def process_weights_after_loading(self) -> None:
+        if self.modelopt_dequantizer is not None:
+            self.modelopt_dequantizer.finish()
+
     def split_mhc_fns(self) -> None:
         for layer in self._active_layers:
             if isinstance(layer, Glm5NextDecoderLayer):
@@ -1105,6 +1123,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         kv_a_pad_size = 0
         if self.config.mla_use_nope and self.config.qk_rope_head_dim > 0:
             kv_a_pad_size = self.config.qk_rope_head_dim
+
+        if self.modelopt_dequantizer is not None:
+            weights = self.modelopt_dequantizer(
+                weights, stacked_bf16_target_fn(params_dict, stacked_params_mapping)
+            )
 
         for args in weights:
             name, loaded_weight = args[:2]
@@ -1203,7 +1226,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                     ):  # noqa: E501
                         continue
                     # Remapping the name of FP8 kv-scale.
-                    remapped_name = maybe_remap_kv_scale_name(name, params_dict)
+                    remapped_name = _remap_glm5next_kv_scale_name(name, params_dict)
                     if remapped_name is None:
                         continue
                     name = remapped_name
@@ -1368,23 +1391,47 @@ class Glm5NextForConditionalGeneration(
     is_hybrid: ClassVar[Literal[True]] = True
     supports_mm_device_do_normalize = False
 
-    # GLM-5.3-Flash stores the dense-MLP gate/up as separate tensors (like
-    # ``Glm4vMoeForConditionalGeneration``, ``glm4_moe`` and ``deepseek_v2``),
-    # so the fused ``gate_up_proj`` must expand to its real shard names for
-    # per-layer quant-scheme resolution. The identity ``gate_up_proj`` entry
-    # inherited from ``Glm4vForConditionalGeneration`` (pre-fused gate_up_proj)
-    # would otherwise route the module to ``global_quant_config`` and mismatch
-    # at load for mixed-precision Quark checkpoints.
+    # Fused projections for LoRA
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
+        "in_proj_qkvbfg_a": [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "b_proj",
+            "f_a_proj",
+            "g_a_proj",
+        ],
+        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+        "wk_weights_proj": ["wk", "weights_proj"],
+        "qkv": ["qkv"],
     }
 
-    # NOTE: weight-prefix mapping is inherited from Glm4vForConditionalGeneration
+    embedding_modules = {"lm_head": "output_embeddings"}
+
+    # Weight prefixes follow the GLM-OCR / GLM-4V serialization convention
     # (``model.visual.`` -> ``visual.``, ``model.language_model.`` ->
-    # ``language_model.model.``, ``lm_head.`` -> ``language_model.lm_head.``),
-    # matching the GLM-OCR / GLM-4V serialization convention. If the real
-    # checkpoint's safetensors keys differ (e.g. ``language_model.model.`` with
-    # no outer ``model.``), override ``hf_to_vllm_mapper`` accordingly.
+    # ``language_model.model.``, ``lm_head.`` -> ``language_model.lm_head.``).
+    # The FP8 checkpoint's ``modules_to_not_convert`` names the attention
+    # modules ``model.layers.N.self_attn`` instead, so map those too. Other
+    # ``model.layers.N`` names are left alone: the NVFP4 checkpoint uses them
+    # for the MTP layer, which shares this quant config.
+    hf_to_vllm_mapper = Glm4vForConditionalGeneration.hf_to_vllm_mapper | (
+        WeightsMapper(
+            orig_to_new_regex={
+                re.compile(r"^model\.layers\.(\d+)\.self_attn\."): (
+                    r"language_model.model.layers.\1.self_attn."
+                )
+            }
+        )
+    )
+
+    def get_mm_mapping(self) -> MultiModelKeys:
+        return MultiModelKeys.from_string_field(
+            language_model="language_model",
+            connector="visual.merger.",
+            tower_model="visual.",
+        )
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
@@ -1436,6 +1483,9 @@ class Glm5NextForConditionalGeneration(
                 quant_config=None,
                 input_norm=build_mm_input_norm(self.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
+                dequantize_quantized_weights=is_modelopt_mixed(
+                    vllm_config.quant_config
+                ),
             )
 
         with self._mark_language_model(vllm_config):
@@ -1593,6 +1643,36 @@ def _fused_shared_expert_name(name: str, n_routed_experts: int) -> str:
     return name.replace("mlp.shared_experts.", f"mlp.experts.{n_routed_experts}.", 1)
 
 
+def _remap_glm5next_kv_scale_name(name: str, params_dict: dict) -> str | None:
+    """Map GLM5Next checkpoint cache scales to its nested MLA parameters.
+
+    GLM checkpoints use `self_attn.attn` (or bare `self_attn`) scale
+    names, while vLLM registers them under `self_attn.mla_attn.mla_attn`.
+    Keep this format-specific mapping here so other models using the shared
+    KV-scale remapper retain their existing naming behavior.
+    """
+    for scale in ("q", "k", "v"):
+        mla_suffix = f".self_attn.mla_attn.mla_attn.{scale}_scale"
+        for checkpoint_suffix in (
+            f".self_attn.attn.{scale}_scale",
+            f".self_attn.{scale}_scale",
+        ):
+            if name.endswith(checkpoint_suffix):
+                mla_name = name[: -len(checkpoint_suffix)] + mla_suffix
+                if mla_name in params_dict:
+                    return mla_name
+
+    return maybe_remap_kv_scale_name(name, params_dict)
+
+
+def _find_unique_weight_name(params_dict, name):
+    """Resolve a checkpoint weight by exact suffix."""
+    if name in params_dict:
+        return name
+    matches = [candidate for candidate in params_dict if candidate.endswith(f".{name}")]
+    return matches[0] if len(matches) == 1 else None
+
+
 # MLA projections the model runs in BF16 that a quantized checkpoint may store
 # as block-FP8: checkpoint suffix -> the parameter the projection loads into.
 _FP8_ATTN_PROJS = {
@@ -1601,6 +1681,18 @@ _FP8_ATTN_PROJS = {
     ".q_b_proj.": "q_b_proj",
     ".o_proj.": "o_proj",
 }
+
+
+def _mla_dequantized_at_load(quant_config: QuantizationConfig | None) -> bool:
+    """Whether the checkpoint stores the MLA projections in FP8 (FP8 and Quark
+    checkpoints), which the model dequantizes to BF16 at load (`bf16_linear`)."""
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+
+    return isinstance(quant_config, QuarkConfig) or (
+        isinstance(quant_config, Fp8Config)
+        and quant_config.is_checkpoint_fp8_serialized
+    )
 
 
 def _mla_proj_checkpoint_tensor(
@@ -1619,10 +1711,14 @@ def _mla_proj_checkpoint_tensor(
     if suffix is None:
         return name, tensor
     prefix = name.rsplit(suffix, 1)[0]
-    scale_name = f"{prefix}.{_FP8_ATTN_PROJS[suffix]}.weight_scale_inv"
-    if scale_name not in params_dict:  # no q_lora_rank: kv_a is not fused
-        scale_name = f"{prefix}{suffix}weight_scale_inv"
-    is_fp8_proj = scale_name in params_dict  # see `bf16_linear`
+    scale_name = _find_unique_weight_name(
+        params_dict, f"{prefix}.{_FP8_ATTN_PROJS[suffix]}.weight_scale_inv"
+    )
+    if scale_name is None:  # no q_lora_rank: kv_a is not fused
+        scale_name = _find_unique_weight_name(
+            params_dict, f"{prefix}{suffix}weight_scale_inv"
+        )
+    is_fp8_proj = scale_name is not None  # see `bf16_linear`
     if is_fp8_proj and name.endswith(".weight_scale"):
         name = f"{name}_inv"
     if kv_a_pad_size > 0 and suffix == ".kv_a_proj_with_mqa.":

@@ -32,7 +32,10 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    SlidingWindowManager,
+    SparseSlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from .ops.sconv import sconv_seq_metadata
@@ -130,26 +133,32 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         hidden_size: int,
         kernel_size: int,
         prefix: str,
+        replicate_hidden: bool = False,
+        sparse_history: bool = False,
     ) -> None:
         super().__init__()
         self.prefix = prefix
+        self.sparse_history = sparse_history
         # Bound to the manager-allocated paged cache by bind_kv_cache; a
         # placeholder until then. Read out-of-band by InklingShortConv.
         self.kv_cache = torch.tensor([])
         tp_size = get_tensor_model_parallel_world_size()
         # Guardrails for the conv-state layout below; only these are exercised.
         # tp_size <= num_kv_heads keeps >=1 whole KV head per rank (no
-        # replication/clamping), so the per-head width stays TP-invariant.
+        # replication/clamping).
         assert tp_size <= num_kv_heads, (
             f"sconv SWA cache supports tp_size <= num_kv_heads ({num_kv_heads}), "
             f"got {tp_size}"
         )
-        # Per-rank head count; D is TP-invariant (K/V heads and the hidden
-        # chunk both scale 1/TP together). The attn-/mlp-output sconv streams
-        # are hidden-sharded: each rank owns its H/tp chunk (the sublayer
-        # outputs are reduce-scattered / all-gathered around the conv).
+        # By default the attn-/mlp-output sconv streams are hidden-sharded:
+        # each rank owns its H/tp chunk (the sublayer outputs are
+        # reduce-scattered / all-gathered around the conv), so D is
+        # TP-invariant. With ``replicate_hidden``, each rank spreads the full
+        # hidden width over its local heads, so D grows with TP.
         self.num_kv_heads = num_kv_heads // tp_size
-        hidden_per_head = hidden_size // num_kv_heads
+        hidden_per_head = hidden_size // (
+            self.num_kv_heads if replicate_hidden else num_kv_heads
+        )
         # Packed per-head width: K + V + attn-output chunk + mlp-output chunk,
         # padded to a power of two so every layer's conv page is the same size.
         # The page unifier may still scale the logical conv block size up to
@@ -199,6 +208,24 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             head_size_v=0,  # all 4 streams packed into head_size
             dtype=self._dtype,
         )
+        # One launch writes the current tokens' conv inputs and reads the
+        # earlier ones (see `ops/sconv.py`): no hits on blocks other requests
+        # fill in the same step.
+        # Connectors read the retention interval even with prefix caching off,
+        # and a later microbatch can read conv rows from inside the same step.
+        if (
+            self.sparse_history
+            and vllm_config.cache_config.prefix_cache_retention_interval == 0
+            and not vllm_config.parallel_config.use_ubatching
+        ):
+            return SparseSlidingWindowManager.layer_config(
+                spec,
+                sliding_window=self.sliding_window,
+                same_step_hits=False,
+                num_speculative_tokens=vllm_config.num_speculative_tokens,
+                max_in_flight_steps=vllm_config.max_concurrent_batches,
+                num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+            )
         return SlidingWindowManager.layer_config(
-            spec, sliding_window=self.sliding_window
+            spec, sliding_window=self.sliding_window, same_step_hits=False
         )

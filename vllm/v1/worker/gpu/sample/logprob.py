@@ -3,7 +3,9 @@
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
@@ -33,7 +35,7 @@ def _topk_log_softmax_kernel(
         block = i + tl.arange(0, BLOCK_SIZE)
         logits = tl.load(row_ptr + block, mask=block < vocab_size, other=float("-inf"))
         max_val = tl.max(tl.maximum(logits, max_val))
-    max_val = max_val.to(tl.float32)  # type: ignore
+    max_val = max_val.to(tl.float32)
 
     se = 0.0
     for i in range(0, vocab_size, BLOCK_SIZE):
@@ -88,6 +90,14 @@ def compute_token_logprobs(
     # [batch_size, vocab_size] logprobs tensor. The kernel computes
     # max + logsumexp per row and only emits logprobs at `token_ids`.
     batch_size, vocab_size = logits.shape
+    if envs.VLLM_BATCH_INVARIANT and (
+        logits.dtype != torch.float32 or logits.stride() != (vocab_size, 1)
+    ):
+        # The kernel's reduction order follows input dtype and row-stride
+        # divisibility, so always run on contiguous FP32 logits.
+        logits = torch.empty_like(
+            logits, dtype=torch.float32, memory_format=torch.contiguous_format
+        ).copy_(logits)
     token_ids = token_ids.to(torch.int64)
     num_logprobs = token_ids.shape[1]
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
@@ -102,10 +112,27 @@ def compute_token_logprobs(
         token_ids.stride(0),
         num_logprobs,
         vocab_size,
-        BLOCK_SIZE=1024,  # type: ignore
+        BLOCK_SIZE=1024,
         TOPK_BLOCK_SIZE=topk_block_size,
     )
     return logprobs
+
+
+def _topk_token_ids(logits: torch.Tensor, k: int) -> torch.Tensor:
+    """Ids of the `k` largest logits in each row, largest first.
+
+    `k` is the largest number of logprobs any request in the batch asks for,
+    and `torch.topk` orders tied logits differently for different `k`. With
+    batch invariance on, order tied logits by token id, so that a request's top
+    logprobs don't depend on what the rest of the batch asks for.
+    """
+    values, token_ids = torch.topk(logits, k, dim=-1)
+    if envs.VLLM_BATCH_INVARIANT:
+        token_ids, order = token_ids.sort(dim=-1)
+        values = values.gather(-1, order)
+        order = values.sort(dim=-1, descending=True, stable=True).indices
+        token_ids = token_ids.gather(-1, order)
+    return token_ids
 
 
 def compute_topk_scores(
@@ -125,7 +152,7 @@ def compute_topk_scores(
         # Fast path: no request asked for custom logprob_token_ids.
         logprob_token_ids = sampled_token_ids.unsqueeze(-1)
         if num_logprobs > 0:
-            topk_indices = torch.topk(logits, num_logprobs, dim=-1).indices
+            topk_indices = _topk_token_ids(logits, num_logprobs)
             logprob_token_ids = torch.cat((logprob_token_ids, topk_indices), dim=1)
         if logits_mode:
             scores = logits.gather(-1, logprob_token_ids).to(torch.float32)
@@ -140,7 +167,7 @@ def compute_topk_scores(
         assert expanded_idx_mapping is not None
 
         if num_logprobs > 0:
-            topk_token_ids = torch.topk(logits, num_logprobs, dim=-1).indices
+            topk_token_ids = _topk_token_ids(logits, num_logprobs)
             topk_token_ids = topk_token_ids.to(torch.int32)
         else:
             # This tensor just used as an int32 pointer, data not accessed.
@@ -177,7 +204,7 @@ def compute_topk_scores(
         logits.stride(0),
         sampled_token_ids,
         vocab_size,
-        BLOCK_SIZE=8192,  # type: ignore
+        BLOCK_SIZE=8192,
     )
     is_tensor = isinstance(cu_num_logits, torch.Tensor)
     return LogprobsTensors(
@@ -269,3 +296,51 @@ class LogprobTokenIdsState:
 
     def max_num_token_ids(self, idx_mapping_np: np.ndarray) -> int:
         return int(self.num_token_ids.np[idx_mapping_np].max(initial=0))
+
+
+def concat_logprob_stashes(
+    parts: list[LogprobsTensors], cu_num_generated_tokens: list[int]
+) -> LogprobsTensors:
+    """Join the logprobs stashed for the requests committing this step.
+
+    Each stash is as wide as the widest logprobs request in the batch at the
+    step that request converged, so stashes from different steps can differ
+    in width. Pad the narrow ones the way compute_topk_scores pads a mixed
+    batch: token id 0 at -inf, which the output processor never reports.
+    """
+    width = max(p.logprob_token_ids.shape[1] for p in parts)
+
+    def pad(t: torch.Tensor, value: float) -> torch.Tensor:
+        return F.pad(t, (0, width - t.shape[1]), value=value)
+
+    return LogprobsTensors(
+        logprob_token_ids=torch.cat([pad(p.logprob_token_ids, 0) for p in parts]),
+        logprobs=torch.cat([pad(p.logprobs, float("-inf")) for p in parts]),
+        selected_token_ranks=torch.cat([p.selected_token_ranks for p in parts]),
+        cu_num_generated_tokens=cu_num_generated_tokens,
+    )
+
+
+def masked_stash_write(
+    stash: LogprobsTensors,
+    slots: torch.Tensor,
+    keep: torch.Tensor,
+    new: LogprobsTensors,
+) -> None:
+    """Write `new` ([n * W] rows) into the per-slot stash where `keep`.
+
+    The PyTorch counterpart of DiffusionGemma's `stash_converged_logprobs`.
+    """
+    n = slots.shape[0]
+    pad = stash.logprobs.shape[-1] - new.logprobs.shape[1]
+    ids = F.pad(new.logprob_token_ids.to(torch.int64), (0, pad))
+    lps = F.pad(new.logprobs, (0, pad), value=float("-inf"))
+    ranks = new.selected_token_ranks.to(torch.int64).view(n, -1)
+    W = ranks.shape[1]
+    for buf, rows in (
+        (stash.logprob_token_ids, ids.view(n, W, -1)),
+        (stash.logprobs, lps.view(n, W, -1)),
+        (stash.selected_token_ranks, ranks),
+    ):
+        mask = keep.view(n, *[1] * (rows.dim() - 1))
+        buf[slots, :W] = torch.where(mask, rows, buf[slots, :W])

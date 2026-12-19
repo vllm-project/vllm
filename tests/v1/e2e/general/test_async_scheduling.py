@@ -15,7 +15,7 @@ from vllm import SamplingParams
 from vllm.logprobs import Logprob
 from vllm.platforms import current_platform
 from vllm.sampling_params import StructuredOutputsParams
-from vllm.v1.metrics.reader import Counter, Metric
+from vllm.v1.metrics.reader import Counter, Metric, Vector
 
 from ....conftest import VllmRunner
 from ....models.utils import check_outputs_equal
@@ -76,7 +76,7 @@ def test_without_spec_decoding(
     ]
 
     # test_preemption, executor, async_scheduling,
-    # spec_config, test_prefill_chunking
+    # spec_config, test_prefill_chunking[, async_scheduling_depth]
     test_configs = [
         (False, "mp", False, None, False),
         (True, "mp", False, None, True),
@@ -87,6 +87,8 @@ def test_without_spec_decoding(
         (False, "mp", True, None, True),
         (True, "mp", True, None, True),
         (True, "uni", True, None, True),
+        (False, "mp", True, None, False, 4),
+        (True, "mp", True, None, True, 4),
     ]
 
     if current_platform.is_rocm():
@@ -138,7 +140,7 @@ def test_with_eagle3_spec_decoding(sample_json_schema, monkeypatch: pytest.Monke
     ]
 
     # test_preemption, executor, async_scheduling,
-    # spec_config, test_prefill_chunking
+    # spec_config, test_prefill_chunking[, async_scheduling_depth]
     test_configs = [
         (False, "mp", False, None, False),
         (False, "mp", False, spec_config, False),
@@ -151,6 +153,9 @@ def test_with_eagle3_spec_decoding(sample_json_schema, monkeypatch: pytest.Monke
         (True, "uni", True, spec_config_short, False),
         (True, "mp", True, spec_config, True),
         (True, "uni", True, spec_config_short, True),
+        (False, "mp", True, spec_config, False, 4),
+        (True, "mp", True, spec_config, True, 3),
+        (True, "uni", True, spec_config_short, True, 4),
     ]
 
     run_tests(monkeypatch, MTP_MODEL, test_configs, test_sampling_params)
@@ -180,7 +185,7 @@ def test_with_ngram_gpu_spec_decoding(monkeypatch: pytest.MonkeyPatch):
 
     # Test configurations covering various scenarios
     # test_preemption, executor, async_scheduling,
-    # spec_config, test_prefill_chunking
+    # spec_config, test_prefill_chunking[, async_scheduling_depth]
     test_configs = [
         (False, "mp", False, None, False),
         (False, "mp", False, ngram_gpu_config, False),
@@ -189,6 +194,7 @@ def test_with_ngram_gpu_spec_decoding(monkeypatch: pytest.MonkeyPatch):
         (True, "mp", True, ngram_gpu_config, False),
         (True, "uni", True, ngram_gpu_config, False),
         (True, "mp", True, ngram_gpu_config, True),
+        (True, "mp", True, ngram_gpu_config, True, 4),
     ]
 
     # Use MODEL (Qwen) for ngram_gpu tests as it's lighter weight
@@ -268,6 +274,7 @@ def run_tests(
             async_scheduling,
             spec_config,
             test_prefill_chunking,
+            *async_scheduling_depth,
         ) in enumerate(test_configs, 1):
             test_str = f"{n}/{len(test_configs)}"
             test_results = run_test(
@@ -280,6 +287,9 @@ def run_tests(
                 spec_config,
                 test_prefill_chunking=test_prefill_chunking,
                 attention_config=attention_config,
+                async_scheduling_depth=(
+                    async_scheduling_depth[0] if async_scheduling_depth else 2
+                ),
             )
             outputs.append(test_results)
 
@@ -376,6 +386,7 @@ def run_test(
     spec_config: dict[str, Any] | None,
     test_prefill_chunking: bool,
     attention_config: dict[str, Any] | None = None,
+    async_scheduling_depth: int = 2,
 ):
     spec_decoding = spec_config is not None
     cache_arg: dict[str, Any] = (
@@ -396,6 +407,8 @@ def run_test(
         f"chunk_prefill={test_prefill_chunking}, "
         f"spec_decoding={spec_decoding}, spec_method={spec_method}, spec_mml={spec_mml}"
     )
+    if async_scheduling:
+        test_config += f", async_depth={async_scheduling_depth}"
     print("-" * 80)
     print(f"---- TESTING {test_str}: {test_config}")
     print("-" * 80)
@@ -407,6 +420,7 @@ def run_test(
         max_num_batched_tokens=48 if test_prefill_chunking else None,
         enforce_eager=ENFORCE_EAGER,
         async_scheduling=async_scheduling,
+        async_scheduling_depth=async_scheduling_depth,
         distributed_executor_backend=executor,
         dtype="float32",
         speculative_config=spec_config,
@@ -502,6 +516,27 @@ def _check_draft_counts(before: list[Metric], after: list[Metric]) -> None:
     verified = _get_count(before, after, "vllm:spec_decode_num_verified_tokens")
     accepted = _get_count(before, after, "vllm:spec_decode_num_accepted_tokens")
     assert drafted >= verified >= accepted, (drafted, verified, accepted)
+    # Per-position counts split the totals, and are the denominator of the
+    # per-position acceptance rate.
+    drafted_per_pos = _get_vector(
+        before, after, "vllm:spec_decode_num_draft_tokens_per_pos"
+    )
+    accepted_per_pos = _get_vector(
+        before, after, "vllm:spec_decode_num_accepted_tokens_per_pos"
+    )
+    assert sum(drafted_per_pos) == drafted, (drafted_per_pos, drafted)
+    assert all(d >= a for d, a in zip(drafted_per_pos, accepted_per_pos)), (
+        drafted_per_pos,
+        accepted_per_pos,
+    )
+
+
+def _get_vector(before: list[Metric], after: list[Metric], name: str) -> list[int]:
+    before_metric = next(m for m in before if m.name == name)
+    after_metric = next(m for m in after if m.name == name)
+    assert isinstance(before_metric, Vector)
+    assert isinstance(after_metric, Vector)
+    return [a - b for a, b in zip(after_metric.values, before_metric.values)]
 
 
 def _get_count(before: list[Metric], after: list[Metric], name: str) -> int:
