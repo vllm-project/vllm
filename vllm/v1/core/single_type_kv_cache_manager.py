@@ -3123,6 +3123,10 @@ class SinkFullAttentionManager(FullAttentionManager):
         assert isinstance(self.manager_config.params, SinkFullAttentionManager.Params)
         sink_len = self.manager_config.params.sink_len
         assert sink_len > 0 and sink_len % self.block_size == 0
+        num_sink_block = sink_len // self.block_size
+        # StaticSinkAttention populates blocks [1, num_sink_block] once and
+        # prepends them to every request's block table.
+        self.block_pool.reserve_blocks(range(1, num_sink_block + 1))
 
 
 class HiSparseHostManager(FullAttentionManager):
