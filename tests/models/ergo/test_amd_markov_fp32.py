@@ -122,8 +122,11 @@ def fp32_sharded_markov_matches_the_stock_loop(
         )
         model = _DraftModel(w1, w2, lm)
         spec = _speculator(model, device)
+        # a server with fewer rows than the chain takes warms up within them
+        Fp32ShardedMarkov(model, NSPEC, 1, VOCAB // WORLD).warm_up()
         chain = Fp32ShardedMarkov(model, NSPEC, MAX_ROWS, VOCAB // WORLD)
         chain.warm_up()
+        assert chain.chain_programs  # rows up to CHAIN_ROWS take the one launch
         model.sample_sequential = chain
         lm64, w2_64 = lm.double(), w2.double()
         # the stock loop keys each step's draw by its cache column
