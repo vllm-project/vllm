@@ -716,6 +716,10 @@ class AiterUnquantizedExperts(AiterExperts):
     _AITER_QUANT_TYPE = AiterQuantType.NO
 
     @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
+
+    @staticmethod
     def is_supported_config(
         cls, moe_config, weight_key, activation_key, activation_format
     ):
