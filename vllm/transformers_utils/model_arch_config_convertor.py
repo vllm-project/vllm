@@ -827,6 +827,15 @@ class Gemma4MTPModelArchConfigConvertor(ModelArchConfigConvertorBase):
         return getattr(self.hf_text_config, "num_hidden_layers", 0)
 
 
+# The Strands Decider class for each Gemma 4 multimodal base.
+_STRANDS_DECIDER_ARCHITECTURES = {
+    "Gemma4ForConditionalGeneration": "StrandsDeciderForSequenceClassification",
+    "Gemma4UnifiedForConditionalGeneration": (
+        "StrandsDeciderUnifiedForSequenceClassification"
+    ),
+}
+
+
 class Gemma4ModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def __init__(
         self,
@@ -834,12 +843,28 @@ class Gemma4ModelArchConfigConvertor(ModelArchConfigConvertorBase):
         hf_text_config: PreTrainedConfig,
         revision: str | None = None,
     ):
+        architectures = getattr(hf_config, "architectures", None)
+        model_path = hf_config.name_or_path
         if (
-            getattr(hf_config, "architectures", None)
-            == ["Gemma4ForConditionalGeneration"]
+            architectures == ["Gemma4ForConditionalGeneration"]
             and getattr(hf_config, "baseten_modeling_overrides", None) is not None
         ):
             hf_config.architectures = ["Gemma4ForSlotDecision"]
+        elif (
+            architectures is not None
+            and len(architectures) == 1
+            and architectures[0] in _STRANDS_DECIDER_ARCHITECTURES
+            and model_path
+            and file_or_path_exists(model_path, "decision_config.json", revision)
+        ):
+            decision = get_hf_file_to_dict("decision_config.json", model_path, revision)
+            if decision.get("interface") != "strands-decider":
+                raise ValueError(
+                    "unsupported decision_config.json interface "
+                    f"{decision.get('interface')!r}; vLLM reads strands-decider"
+                )
+            hf_config.architectures = [_STRANDS_DECIDER_ARCHITECTURES[architectures[0]]]
+            hf_config.decision_config = decision
         super().__init__(hf_config, hf_text_config, revision)
 
     def is_mm_prefix_lm(self, supports_multimodal: bool = True) -> bool:

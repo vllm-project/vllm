@@ -819,6 +819,19 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
         "cross-encoder/quora-roberta-base"
     ),
     "ShieldGemma2ForImageClassification": _HfExamplesInfo("google/shieldgemma-2-4b-it"),
+    "StrandsDeciderForSequenceClassification": _HfExamplesInfo(
+        "StrandsAgents/strands-decider-E2B-gemma4-v2-2611",
+        extras={
+            "e4b": "StrandsAgents/strands-decider-E4B-gemma4-v2-2611",
+            "26b-a4b": "StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611",
+            "31b": "StrandsAgents/strands-decider-31B-gemma4-v2-2611",
+        },
+        max_model_len=4096,
+    ),
+    "StrandsDeciderUnifiedForSequenceClassification": _HfExamplesInfo(
+        "StrandsAgents/strands-decider-12B-gemma4-v2-2611",
+        max_model_len=4096,
+    ),
     "XLMRobertaForSequenceClassification": _HfExamplesInfo("BAAI/bge-reranker-v2-m3"),
 }
 

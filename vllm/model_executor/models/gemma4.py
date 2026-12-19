@@ -542,7 +542,13 @@ class Gemma4Attention(nn.Module):
         # Q norm: output = norm(x) * weight (learnable per-head scale)
         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
-        sliding_window = config.sliding_window if self.is_sliding else None
+        # With `use_sliding_window=False`, sliding layers attend to the whole
+        # sequence and keep their own head size and RoPE.
+        sliding_window = (
+            config.sliding_window
+            if self.is_sliding and getattr(config, "use_sliding_window", True)
+            else None
+        )
 
         # Initialize RoPE based on layer type.
         # Gemma4 uses different RoPE parameters for sliding vs full attention.

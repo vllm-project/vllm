@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Prefix caching for PrefixLM requests, which send their prefix length in
-`extra_args["prefix_lm_len"]`: salts each prefix's blocks by its digest, as the KV
-of every prefix token depends on the whole prefix, and caps hits at the prefix.
-The model turns chunked prefill off, so the rest of the prompt is prefilled in
-one step."""
+`prefix_lm_len` of `SamplingParams.extra_args` or `PoolingParams.extra_kwargs`:
+salts each prefix's blocks by its digest, as the KV of every prefix token depends
+on the whole prefix, and caps hits at the prefix. The model turns chunked prefill
+off, so the rest of the prompt is prefilled in one step."""
 
 import copy
 import hashlib
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 
 from vllm.logger import init_logger
+from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -22,18 +24,26 @@ from vllm.v1.request import Request
 logger = init_logger(__name__)
 
 PREFIX_LM_LEN = "prefix_lm_len"
-"""`SamplingParams.extra_args` key of the length of a prompt's PrefixLM prefix."""
+"""Key of the length of a prompt's PrefixLM prefix in `SamplingParams.extra_args`
+or `PoolingParams.extra_kwargs`."""
 
 PREFIX_LM_SALT = "prefix-lm:"
 """Start of the `cache_salt` of every PrefixLM request, and of no other."""
 
 
+def _extra(params: SamplingParams | PoolingParams | None) -> dict[str, Any] | None:
+    if isinstance(params, PoolingParams):
+        return params.extra_kwargs
+    return params.extra_args if params is not None else None
+
+
 def prefix_lm_len(
-    params: SamplingParams | None, prompt_token_ids: Sequence[int] | None
+    params: SamplingParams | PoolingParams | None,
+    prompt_token_ids: Sequence[int] | None,
 ) -> int | None:
     """The valid PrefixLM prefix length a request sends, else None."""
-    extra_args = params.extra_args if params is not None else None
-    prefix_len = extra_args.get(PREFIX_LM_LEN) if extra_args else None
+    extra = _extra(params)
+    prefix_len = extra.get(PREFIX_LM_LEN) if extra else None
     if (
         type(prefix_len) is int
         and prompt_token_ids is not None
@@ -53,7 +63,8 @@ def prefix_lm_salt(prefix_token_ids: Sequence[int], cache_salt: str | None) -> s
 
 
 def _request_prefix_lm_len(request: Request) -> int | None:
-    return prefix_lm_len(request.sampling_params, request.prompt_token_ids)
+    params = request.sampling_params or request.pooling_params
+    return prefix_lm_len(params, request.prompt_token_ids)
 
 
 class PrefixLMScheduler(Scheduler):
@@ -66,20 +77,26 @@ class PrefixLMScheduler(Scheduler):
         return super().__new__(cls)
 
     def add_request(self, request: Request) -> None:
-        params = request.sampling_params
+        params = request.sampling_params or request.pooling_params
         if (
             (request.resumable or request.mm_features)
             and params is not None
-            and PREFIX_LM_LEN in (params.extra_args or {})
+            and PREFIX_LM_LEN in (_extra(params) or {})
         ):
             # Later inputs and encoder budgets can cut such a prompt short.
             logger.warning_once(
                 "Requests with streamed or multimodal inputs ignore %s",
                 PREFIX_LM_LEN,
             )
-            request.sampling_params = params = copy.copy(params)
-            params.extra_args = dict(params.extra_args or {})
-            del params.extra_args[PREFIX_LM_LEN]
+            params = copy.copy(params)
+            extra = dict(_extra(params) or {})
+            del extra[PREFIX_LM_LEN]
+            if isinstance(params, PoolingParams):
+                request.pooling_params = params
+                params.extra_kwargs = extra
+            else:
+                request.sampling_params = params
+                params.extra_args = extra
         # A streaming update re-adds an existing request.
         if request.request_id not in self.requests:
             self._salt_by_kind(request)
@@ -95,6 +112,9 @@ class PrefixLMScheduler(Scheduler):
             salt = f"causal:{salt}"
         else:
             assert request.prompt_token_ids is not None
+            # Earlier blocks depend on later embeddings that the token digest misses.
+            if request.prompt_embeds is not None:
+                request.prefix_cache_hit_limit = 0
             own = prefix_lm_salt(request.prompt_token_ids[:prefix_len], None)
             if salt == own or (salt and salt.startswith(f"{own}:")):
                 return
