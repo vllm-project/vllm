@@ -10,6 +10,7 @@ pub(crate) mod decisions;
 mod generative_scoring;
 mod health;
 mod inference;
+mod kv_connector;
 mod kv_event_sources;
 mod load;
 mod lora;
@@ -292,6 +293,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             .route("/is_paused", get(pause::is_paused))
             .route("/server_info", get(server_info::server_info))
             .route("/get_world_size", get(world_size::get_world_size))
+            .route("/v1/kv_connector/rpc", post(kv_connector::kv_connector_rpc));
     }
 
     if has_engine_core {

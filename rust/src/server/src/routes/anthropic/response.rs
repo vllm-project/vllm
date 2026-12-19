@@ -46,6 +46,13 @@ impl AnthropicError {
             | ApiError::Conflict { .. }
             | ApiError::UnprocessableEntity { .. } => ErrorType::InvalidRequestError,
             ApiError::PayloadTooLarge { .. } => ErrorType::RequestTooLarge,
+            ApiError::HttpException { status, .. } => match status.as_u16() {
+                413 => ErrorType::RequestTooLarge,
+                404 => ErrorType::NotFoundError,
+                429 | 503 => ErrorType::OverloadedError,
+                500..=599 => ErrorType::ApiError,
+                _ => ErrorType::InvalidRequestError,
+            },
             ApiError::ModelNotFound { .. } | ApiError::NotFound { .. } => ErrorType::NotFoundError,
             ApiError::ServiceUnavailable { .. } => ErrorType::OverloadedError,
             ApiError::ServerError { .. } => ErrorType::ApiError,

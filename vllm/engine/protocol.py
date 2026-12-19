@@ -204,6 +204,37 @@ class EngineClient(ABC):
         ...
 
     @abstractmethod
+    async def kv_connector_rpc(
+        self,
+        payload: bytes,
+        dp_rank: int | None = None,
+        connector: str | None = None,
+    ) -> bytes | None:
+        """Deliver a generic control RPC to the scheduler-side KV connector.
+
+        The payload is opaque to vLLM and forwarded verbatim to the
+        connector's `on_rpc` hook on exactly one engine. Returns the
+        connector's response bytes, or `None` if the connector does not
+        implement the hook.
+
+        Args:
+            payload: The connector-defined request payload, as raw bytes.
+            dp_rank: Data-parallel rank of the target engine. `None` targets
+                the single engine this client fronts.
+            connector: With `MultiConnector`, the target child's
+                `kv_connector` name, or `"*"` for every child (see
+                `MultiConnector.on_rpc_to`). Must be `None` otherwise.
+
+        Raises:
+            ValueError: `dp_rank` is `None` but this client fronts more than
+                one engine, or `dp_rank` is not an engine this client fronts.
+                Also raised by the engine, as a generic failure, when
+                `connector` is invalid for the configured KV connector.
+
+        """
+        ...
+
+    @abstractmethod
     async def sleep(
         self, level: int = 1, mode: "PauseMode" = "abort", reset_connector: bool = True
     ) -> None:
