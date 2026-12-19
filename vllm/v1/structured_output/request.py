@@ -31,6 +31,8 @@ class StructuredOutputRequest:
     # Implicit reasoning-end tokens the grammar rejects as the first content
     # token; masked while the request reasons. Computed on first use.
     masked_reasoning_end_ids: tuple[int, ...] | None = None
+    # What the last bitmask row of this request cost to fill, in seconds.
+    bitmask_fill_cost_s: float = 0.0
 
     @staticmethod
     def from_sampling_params(
