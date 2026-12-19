@@ -366,6 +366,10 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     def load_range_alignment(self):
         return self.options.get("alignment")
 
+    @property
+    def supports_divergent_local_hybrid_hits(self):
+        return self.options.get("divergent", False)
+
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         self.lookups.append(num_computed_tokens)
         endpoint = self.options.get("endpoint", 0)
@@ -837,6 +841,72 @@ def test_range_hybrid_block_alignment():
         [KVLoadRange(0, 256)],
         [KVLoadRange(256, 512, window_group_ids=(1,), window_end_token=512)],
     ]
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.cpu_test
+def test_range_load_restores_the_mamba_state_at_the_end(claimed):
+    """A source that restores the Mamba state at the end of the prefix lets
+    another source load the start of the full-attention range."""
+    cache = _range_cache()
+    spec = MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,))
+    cache.kv_cache_groups.append(make_kv_cache_group(["mamba"], spec))
+    pd = {"endpoint": 96, "groups": [0, 1] if claimed else [0]}
+    connector = MultiConnector(
+        _range_config([{"endpoint": 64}, pd]), KVConnectorRole.SCHEDULER, cache
+    )
+    request = create_request(num_tokens=160)
+    assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
+    connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 96)
+    assert _range_loads(connector) == (
+        [
+            [KVLoadRange(0, 64)],
+            [KVLoadRange(64, 96, window_group_ids=(1,), window_end_token=96)],
+        ]
+        if claimed
+        else [[0], [96]]
+    )
+
+
+@pytest.mark.parametrize("block_size,divergent", [(16, True), (32, False)])
+@pytest.mark.cpu_test
+def test_range_divergent_hit_needs_one_full_attention_lookup(block_size, divergent):
+    """A range starts at D's one full-attention hit, so a second full-attention
+    group with its own lookup, and hit, cannot keep a divergent hit."""
+    cache = _range_cache()
+    full = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    spec = MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,))
+    cache.kv_cache_groups += [
+        make_kv_cache_group(["full2"], full),
+        make_kv_cache_group(["mamba"], spec),
+    ]
+    children = [{"divergent": True}, {"divergent": True}]
+    for policy, expected in (("range_aware", divergent), (None, True)):
+        connector = MultiConnector(
+            _range_config(children, policy), KVConnectorRole.SCHEDULER, cache
+        )
+        assert connector.supports_divergent_local_hybrid_hits is expected
+
+
+@pytest.mark.parametrize("store_groups", [[0], [0, 1]])
+@pytest.mark.cpu_test
+def test_single_source_fallback_restores_every_group(store_groups):
+    """With no window source, the fallback takes the longest hit that restores
+    every group: a store hit without the window loses a tie."""
+    store = {"endpoint": 32, "groups": store_groups, "windows": {}}
+    read = {"endpoint": 32, "groups": [0, 1], "range": False, "async": False}
+    connector = MultiConnector(
+        _range_config([store, read]), KVConnectorRole.SCHEDULER, _range_cache("swa")
+    )
+    request = create_request(num_tokens=48)
+    assert connector.get_num_new_matched_tokens(request, 0)[0] == 32
+    connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 32)
+    assert _range_loads(connector) == (
+        [[0], [32]] if store_groups == [0] else [[32], [0]]
+    )
+    assert connector.get_loaded_kv_cache_group_ids(request) == (0, 1)
 
 
 @pytest.mark.parametrize("groups", [[0], [0, 1]])

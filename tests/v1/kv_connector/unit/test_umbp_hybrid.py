@@ -21,6 +21,10 @@ from tests.v1.kv_connector.umbp_test_utils import (
     make_scheduler_output,
     mori_has_umbp,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
+    UMBPStoreConnector,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
     scheduler as umbp_scheduler,
 )
@@ -474,7 +478,12 @@ def test_hybrid_external_hit_keeps_local_sparse_checkpoint(
         scheduler.close()
 
 
-def test_hybrid_model_loads_asynchronously_even_when_sync_is_requested():
+# Without range-aware loading, a remote-prefill hit still reaches the last
+# Mamba checkpoint before the final prompt token.
+@pytest.mark.parametrize("remote_prefill", [False, True])
+def test_hybrid_model_loads_asynchronously_even_when_sync_is_requested(
+    remote_prefill,
+):
     codec = BlockIdentityCodec(UMBPNamespace("hybrid-sync"))
     block_hashes = [b"a", b"b"]
     hits = {
@@ -489,7 +498,12 @@ def test_hybrid_model_loads_asynchronously_even_when_sync_is_requested():
         codec,
     )
     try:
-        request = make_request("hybrid-sync", block_hashes=block_hashes, num_tokens=33)
+        request = make_request(
+            "hybrid-sync",
+            block_hashes=block_hashes,
+            num_tokens=33,
+            kv_transfer_params={"do_remote_prefill": remote_prefill},
+        )
 
         assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
     finally:
@@ -1206,3 +1220,103 @@ def test_several_cache_groups_report_failed_loads_per_request(several_groups):
     assert worker.get_finished(set()) == (None, {"req"})
     assert worker.get_failed_recving() == ({"req"} if several_groups else set())
     assert worker.get_block_ids_with_load_errors() == (set() if several_groups else {3})
+
+
+def _window_config():
+    """One full-attention group plus a 32-token sliding window."""
+    config = _kv_cache_config()
+    window = SlidingWindowManager.layer_config(
+        uniform_spec(config.kv_cache_groups[0]), sliding_window=32
+    )
+    config.kv_cache_groups.append(new_kv_cache_group(["sliding"], window))
+    return config
+
+
+@pytest.mark.parametrize("lookup_async", [False, True])
+@pytest.mark.parametrize(
+    "mamba,remote_prefill", [(False, False), (False, True), (True, True)]
+)
+def test_range_lookup_matches_full_attention_groups_only(
+    mamba, remote_prefill, lookup_async
+):
+    """With no window or Mamba state in the pool, a remote-prefill request
+    still hits on its full-attention blocks and loads only those; the P/D
+    connector restores the window, and the Mamba state one token before the
+    prompt end, so the hit stops before that token."""
+    codec = BlockIdentityCodec(UMBPNamespace("range"))
+    # Mamba checkpoints use finer hashes than the full-attention blocks.
+    hashes = [bytes([i]) for i in range(16 if mamba else 4)]
+    full_hashes = hashes[3::4] if mamba else hashes
+    handle = _SchedulerHandle({codec.key(h, 0): True for h in full_hashes})
+    config = _hybrid_kv_cache_config() if mamba else _window_config()
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config(
+            {"range_aware_load": True, "lookup_async": lookup_async},
+            prefix_match_unit=4 if mamba else None,
+        ),
+        config,
+        handle,
+        codec,
+    )
+    request = make_request(
+        "range",
+        num_tokens=65 if mamba else 64,
+        block_hashes=hashes,
+        block_ids=([1, 2, 3, 4, 5], [6]) if mamba else ([1, 2, 3, 4], [5, 6, 7, 8]),
+        kv_transfer_params={"do_remote_prefill": remote_prefill},
+    )
+    try:
+        assert scheduler.supports_load_range
+        result = scheduler.get_num_new_matched_tokens(request, 0)
+        deadline = time.monotonic() + 5
+        while result[0] is None and time.monotonic() < deadline:
+            time.sleep(0.001)
+            result = scheduler.get_num_new_matched_tokens(request, 0)
+        assert result == ((48, True) if remote_prefill else (0, False))
+        groups = (0,) if remote_prefill else (0, 1)
+        assert scheduler.loaded_group_ids(request) == groups
+        assert handle.queries == [
+            [codec.key(h, group) for group in groups for h in full_hashes[:3]]
+        ]
+        if remote_prefill:
+            blocks = SimpleNamespace(get_block_ids=lambda group_ids: request.block_ids)
+            scheduler.update_state_after_alloc_for_range(
+                request, blocks, KVLoadRange(0, 32)
+            )
+            loaded = scheduler._pending_loads[request.request_id]
+            assert loaded.keys == [codec.key(h, 0) for h in full_hashes[:2]]
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize(
+    "mamba,range_aware", [(False, True), (True, False), (True, True)]
+)
+def test_divergent_hit_extends_only_local_full_attention_blocks(mamba, range_aware):
+    """On a Mamba model, a range-aware UMBP lets D keep a hit that only full
+    attention reaches. That hit gives the window fresh blocks, so a request
+    without a P/D source must not count D's cached window block [16, 32) for
+    the window at 48. Core never splits the hit of a model without Mamba."""
+    codec = BlockIdentityCodec(UMBPNamespace("divergent"))
+    config = _window_config()
+    if mamba:
+        config.kv_cache_groups.append(_hybrid_kv_cache_config().kv_cache_groups[1])
+    handle = _SchedulerHandle(
+        {codec.key(b"c", group_id): True for group_id in range(3 if mamba else 2)}
+    )
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"range_aware_load": range_aware}), config, handle, codec
+    )
+    divergent = mamba and range_aware
+    cached = {(0, b"a"), (0, b"b"), (1, b"b")}
+    scheduler.bind_local_cache_lookup(lambda group_id, h: (group_id, h) in cached)
+    request = make_request("divergent", num_tokens=64, block_hashes=[b"a", b"b", b"c"])
+    try:
+        connector = SimpleNamespace(connector_scheduler=scheduler)
+        prop = UMBPStoreConnector.supports_divergent_local_hybrid_hits
+        assert prop.fget(connector) is divergent
+        assert scheduler.get_num_new_matched_tokens(request, 32) == (
+            (0, False) if divergent else (16, True)
+        )
+    finally:
+        scheduler.close()
