@@ -809,6 +809,48 @@ def deepseek_v41_server():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["chat/completions", "responses"])
+@pytest.mark.parametrize(
+    ("alias", "canonical", "budget"),
+    [("minimal", "low", 50), ("medium", "high", 75)],
+)
+async def test_render_deepseek_v41_reasoning_effort_aliases(
+    deepseek_v41_server, endpoint, alias, canonical, budget
+):
+    """Compatibility aliases render exactly the canonical numeric-effort prompt."""
+    body = {"model": DEEPSEEK_V41_MODEL_NAME}
+    if endpoint == "chat/completions":
+        body["messages"] = [{"role": "user", "content": "Reply with ok."}]
+        body["max_tokens"] = 16
+    else:
+        body["input"] = "Reply with ok."
+        body["max_output_tokens"] = 16
+
+    async with httpx.AsyncClient(
+        base_url=deepseek_v41_server.url_for(""), timeout=30.0
+    ) as client:
+        token_ids = []
+        for effort in (canonical, alias):
+            effort_field = (
+                {"reasoning_effort": effort}
+                if endpoint == "chat/completions"
+                else {"reasoning": {"effort": effort}}
+            )
+            response = await client.post(
+                f"/v1/{endpoint}/render", json=body | effort_field
+            )
+            assert response.status_code == 200, response.text
+            token_ids.append(response.json()["token_ids"])
+
+        assert token_ids[0]
+        assert token_ids[1] == token_ids[0]
+        detokenize = await client.post("/detokenize", json={"tokens": token_ids[1]})
+
+    assert detokenize.status_code == 200, detokenize.text
+    assert f"Reasoning Effort: {budget} (range 1-100," in detokenize.json()["prompt"]
+
+
+@pytest.mark.asyncio
 async def test_messages_render_tool_search_result_for_deepseek_v41(
     deepseek_v41_server,
 ):
