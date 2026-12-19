@@ -114,7 +114,10 @@ class LoRAModel:
                 continue
             # Handle PEFT file format where experts.base_layer is the
             # gate_up_proj and experts is the down_proj
-            if "base_layer" in lora_module:
+            if "base_layer" in lora_module and (
+                ".experts.base_layer." not in lora_module
+                or "experts" in expected_lora_modules
+            ):
                 continue
             # Skip modules based on model-defined prefixes
             if skip_prefixes and cls._should_skip_module(lora_module, skip_prefixes):

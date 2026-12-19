@@ -32,6 +32,8 @@ from vllm.lora.layers import (
     MergedQKVParallelLinearWithShardedLoRA,
     MLAKVBProjWithLoRA,
     MLAKVBProjWithShardedLoRA,
+    MuseSparkQKVOGateWithLoRA,
+    MuseSparkQKVOGateWithShardedLoRA,
     QKVParallelLinearWithLoRA,
     QKVParallelLinearWithShardedLoRA,
     ReplicatedLinearWithLoRA,
@@ -92,6 +94,8 @@ _all_lora_classes: tuple[type[BaseLayerWithLoRA], ...] = (
     Glm5NextIndexerWkWeightsWithLoRA,
     MLAKVBProjWithLoRA,
     MLAKVBProjWithShardedLoRA,
+    MuseSparkQKVOGateWithLoRA,
+    MuseSparkQKVOGateWithShardedLoRA,
     VocabParallelEmbeddingWithLoRA,
     ColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithLoRA,
@@ -264,6 +268,9 @@ def get_supported_lora_modules(model: nn.Module) -> list[str]:
 
         if isinstance(module, (LinearBase, MoERunner)):
             supported_lora_modules.add(name.split(".")[-1])
+
+    if not getattr(model, "supports_moe_lora", True):
+        supported_lora_modules.discard("experts")
 
     return list(supported_lora_modules)
 
