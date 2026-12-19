@@ -2536,9 +2536,8 @@ class MooncakeStoreWorker:
     def start_load_kv(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async loads.
 
-        Runs after the forward launch on steps without sync loads
-        (SchedulerOutput.has_sync_kv_loads), keeping load submission off
-        the critical path while preserving compute-I/O overlap.
+        Runs in pre_forward() (via start_load_kv_before_forward) because it
+        only enqueues requests onto load_queue, overlapping I/O with forward.
         """
         if self._capacity_only:
             return

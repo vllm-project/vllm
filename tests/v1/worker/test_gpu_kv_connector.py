@@ -33,10 +33,12 @@ def _make_connector(
     monkeypatch: pytest.MonkeyPatch,
     events: list[str],
     polls: bool = False,
+    start_before_forward: bool = False,
     checksum_worker: object | None = None,
 ) -> ActiveKVConnector:
     backend = Mock()
     backend.supports_transfer_polling = polls
+    backend.start_load_kv_before_forward = start_before_forward
     backend.handle_preemptions.side_effect = lambda _: events.append("handle")
     backend.bind_connector_metadata.side_effect = lambda _: events.append("bind")
     backend.start_load_kv.side_effect = lambda *_args, **_kwargs: events.append("start")
@@ -88,13 +90,19 @@ def _scheduler_output(
     return output
 
 
-@pytest.mark.parametrize("has_sync_kv_loads", [False, True])
+@pytest.mark.parametrize(
+    ("has_sync_kv_loads", "start_before_forward"),
+    [(False, False), (False, True), (True, False)],
+)
 def test_load_start_phase(
     monkeypatch: pytest.MonkeyPatch,
     has_sync_kv_loads: bool,
+    start_before_forward: bool,
 ):
     events: list[str] = []
-    connector = _make_connector(monkeypatch, events)
+    connector = _make_connector(
+        monkeypatch, events, start_before_forward=start_before_forward
+    )
     output = _scheduler_output(has_sync_kv_loads)
 
     request_indices = torch.tensor([3, 1])
@@ -105,8 +113,9 @@ def test_load_start_phase(
     attn_metadata = {"layer": object()}
     connector.handle_preemptions(output)
     connector.pre_forward(output, input_batch, attn_metadata=attn_metadata)
+    start_early = has_sync_kv_loads or start_before_forward
     assert events == (
-        ["handle", "bind", "start"] if has_sync_kv_loads else ["handle", "bind"]
+        ["handle", "bind", "start"] if start_early else ["handle", "bind"]
     )
 
     connector.post_forward(set())
