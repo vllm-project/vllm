@@ -483,6 +483,8 @@ def rocm_aiter_fused_experts(
     # at load time (oracle/mxfp4.py).
     from aiter.ops.flydsl.moe_common import GateMode
 
+    from vllm.platforms.rocm import on_gfx1250
+
     gate_mode = ""
     if activation == MoEActivation.SITU:
         gate_mode = (
@@ -494,6 +496,8 @@ def rocm_aiter_fused_experts(
         gate_mode = GateMode.SEPARATED.value
     elif gate_mode_override is not None:
         gate_mode = gate_mode_override
+    elif quant_config.use_mxfp4_w4a4 and on_gfx1250():
+        gate_mode = GateMode.INTERLEAVE.value
     elif activation_interleave is not None:
         gate_mode = (
             GateMode.INTERLEAVE.value
@@ -854,7 +858,7 @@ class AiterFp8ChannelExperts(AiterExperts):
 
 class AiterMxfp4Experts(AiterExperts):
     """MXFP4 weights with AITER's default activation policy, or separated
-    MXFP4 activations. gfx950-only (not gfx1250)."""
+    MXFP4 activations. gfx950 and gfx1250."""
 
     @staticmethod
     def prepare_mxfp4_weights(
@@ -998,7 +1002,7 @@ class AiterMxfp4Experts(AiterExperts):
         ]
         if (weight_key, activation_key) not in SUPPORTED_W_A:
             return False
-        return on_gfx950() and not on_gfx1250()
+        return on_gfx950() or (on_gfx1250() and activation_key == kMxfp4Dynamic)
 
     @staticmethod
     def _uses_fixed_mxfp8(moe_config: FusedMoEConfig) -> bool:
