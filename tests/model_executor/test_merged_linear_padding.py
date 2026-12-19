@@ -10,6 +10,8 @@ CPU only: the quantized cases compare the dequantized weights after
 `process_weights_after_loading`, not a quantized GEMM.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -236,6 +238,67 @@ def test_nvfp4_padding_slot_follows_loaded_shards(dist_init) -> None:
     assert not padded.weight_scale.float()[sum(ROWS) :].any()
     padded.quant_method.process_weights_after_loading(padded)
     torch.testing.assert_close(padded.weight_global_scale, torch.tensor(7.0e-4))
+
+
+def test_nvfp4_padding_slot_follows_a_direct_reload(dist_init, monkeypatch) -> None:
+    """`VLLM_RELOAD_MODE=direct` does not zero-fill the per-shard global scale,
+    so its padding slot must be mirrored again: through `load_weights` and
+    through a load plan, where the mirror's read makes the name a fallback."""
+    from vllm.distributed.weight_transfer.base import ParamMeta
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Static,
+    )
+    from vllm.model_executor.model_loader.reload import (
+        finish_reload,
+        lifecycle,
+        load_planned,
+        plan_loads,
+        start_reload,
+    )
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    monkeypatch.setattr(lifecycle, "_weight_update_active", False)
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+    config = SimpleNamespace(
+        word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=None
+    )
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.hc = _merged(_config(kNvfp4Static, group_size=16), PAD)
+
+        def load_weights(self, weights):
+            for name, tensor in weights:
+                _, shard, local = name.split(".")
+                param = getattr(self.hc, local)
+                param.weight_loader(param, tensor, int(shard))
+            return {f"hc.{name.split('.')[-1]}" for name, _ in weights}
+
+    def checkpoint(scales):
+        return {
+            f"hc.{k}.{name}": tensor
+            for k, shard in enumerate(_nvfp4_shards(scales))
+            for name, tensor in shard.items()
+        }
+
+    old, new = checkpoint((7.0e-4, 5.0e-4)), checkpoint((3.0e-4, 9.0e-4))
+    model = _Model()
+    model.load_weights(old.items())
+    process_weights_after_loading(model, config, torch.device("cpu"))
+    start_reload(model)
+    model.load_weights(new.items())
+    finish_reload(model, config, torch.device("cpu"))
+    assert model.hc.weight_scale_2.tolist() == pytest.approx([3.0e-4, 9.0e-4, 9.0e-4])
+
+    start_reload(model)
+    plan = plan_loads(model, [ParamMeta(n, t.dtype, t.shape) for n, t in old.items()])
+    assert plan.get_dest("hc.1.weight_scale_2") is None
+    load_planned(model, plan, old.items())
+    finish_reload(model, config, torch.device("cpu"))
+    assert model.hc.weight_scale_2.tolist() == pytest.approx([7.0e-4, 5.0e-4, 5.0e-4])
+    torch.testing.assert_close(model.hc.weight_global_scale, torch.tensor(7.0e-4))
 
 
 def test_nvfp4_fused_on_disk_fills_the_padding_slot(dist_init) -> None:
