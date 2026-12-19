@@ -882,6 +882,11 @@ class ParserEngine(Parser):
         self._emit_arg_deltas = False
         try:
             delta = self._events_to_delta(events, finished=True)
+            deferred_delta = (
+                self._events_to_delta([], finished=True)
+                if self._deferred_content
+                else None
+            )
         finally:
             self._emit_arg_deltas = True
         tool_call_info = self._build_extracted_result()
@@ -891,6 +896,8 @@ class ParserEngine(Parser):
             reasoning = reasoning.rstrip() or None
 
         content = delta.content if delta else None
+        if deferred_delta and deferred_delta.content:
+            content = f"{content or ''}{deferred_delta.content}"
         if content:
             content = self._strip_content_whitespace(
                 content, tool_call_info.tools_called
