@@ -776,6 +776,16 @@ class Scheduler(SchedulerInterface):
         )
         return blocks, num_local, shared_prefix_boundary, False
 
+    def _cap_prefill_chunk(
+        self, threshold: int, num_new_tokens: int, remaining: int
+    ) -> int:
+        # A smaller chunk would leave too few tokens for the drafter and
+        # _clip_prefill_chunk_end would reduce it to zero on every step.
+        # Only relax the per-request cap for the actual tail, not draft slots.
+        if num_new_tokens == remaining and remaining <= self.num_prefill_lookahead:
+            return num_new_tokens
+        return threshold
+
     def _clip_prefill_chunk_end(
         self,
         request: Request,
@@ -917,7 +927,11 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
-                num_new_tokens = long_prefill_token_threshold
+                num_new_tokens = self._cap_prefill_chunk(
+                    long_prefill_token_threshold,
+                    num_new_tokens,
+                    request.num_tokens - request.num_computed_tokens,
+                )
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -1538,7 +1552,11 @@ class Scheduler(SchedulerInterface):
                             pad_spec_decode = True
 
                     if 0 < long_prefill_token_threshold < num_new_tokens:
-                        num_new_tokens = long_prefill_token_threshold
+                        num_new_tokens = self._cap_prefill_chunk(
+                            long_prefill_token_threshold,
+                            num_new_tokens,
+                            request.num_tokens - num_computed_tokens,
+                        )
 
                     # chunked prefill has to be enabled explicitly to allow
                     # pooling requests to be chunked

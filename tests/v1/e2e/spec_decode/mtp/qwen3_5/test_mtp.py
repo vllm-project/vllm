@@ -545,3 +545,51 @@ def test_mtp_draft_lm_head_quantization_survives_sleep_and_reload(
             context="after weight reload",
         )
         assert al == pytest.approx(ref_al, rel=0.03)
+
+
+def test_multi_module_mtp_small_prefill_cap(tmp_path: Path, vllm_runner):
+    """Concurrent requests can finish a prefill longer than the cap."""
+    from transformers import Qwen3_5TextConfig
+
+    config = Qwen3_5TextConfig(
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        vocab_size=512,
+        mtp_num_hidden_layers=2,
+        layer_types=["full_attention"] * 2,
+        architectures=["Qwen3_5ForCausalLM"],
+    )
+    config.save_pretrained(tmp_path)
+    with vllm_runner(
+        str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        max_model_len=128,
+        max_num_seqs=2,
+        max_num_batched_tokens=64,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        long_prefill_token_threshold=1,
+        async_scheduling=False,
+        enforce_eager=True,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 2},
+    ) as runner:
+        engine = runner.llm.llm_engine
+        assert engine.vllm_config.num_prefill_lookahead_tokens == 2
+        params = SamplingParams(temperature=0, max_tokens=1, detokenize=False)
+        for i in range(2):
+            engine.add_request(
+                str(i), TokensPrompt(prompt_token_ids=[5 + i, 8, 10]), params
+            )
+
+        # Bound the loop so a regression fails instead of hanging generation.
+        finished = set()
+        for _ in range(3):
+            finished.update(out.request_id for out in engine.step() if out.finished)
+            if not engine.has_unfinished_requests():
+                break
+        assert finished == {"0", "1"}

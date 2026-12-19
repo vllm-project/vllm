@@ -2329,6 +2329,45 @@ def test_long_prefill_threshold_applies_with_other_requests():
     assert output.num_scheduled_tokens[short_req.request_id] == 10
 
 
+@pytest.mark.parametrize(
+    "threshold, length, budget, expected",
+    [(0, 8, 64, 8), (1, 2, 64, 2), (1, 8, 3, 1), (2, 8, 64, 2), (4, 8, 64, 4)],
+)
+def test_long_prefill_threshold_with_lookahead(
+    tmp_path, threshold, length, budget, expected
+):
+    """A cap below the lookahead must not strand concurrent prefills."""
+    from transformers import Qwen3_5TextConfig
+
+    Qwen3_5TextConfig(
+        architectures=["Qwen3_5ForCausalLM"],
+        mtp_num_hidden_layers=2,
+    ).save_pretrained(tmp_path)
+    model = str(tmp_path)
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=2,
+        target_model_config=ModelConfig(model=model, tokenizer_mode="skip"),
+        target_parallel_config=ParallelConfig(),
+    )
+    scheduler = create_scheduler(
+        max_num_seqs=3,
+        max_num_batched_tokens=budget,
+        model=model,
+        skip_tokenizer_init=True,
+        speculative_config=spec,
+        long_prefill_token_threshold=threshold,
+    )
+    assert scheduler.num_prefill_lookahead == 2
+    requests = create_requests(num_requests=2, num_tokens=length)
+    short = create_requests(num_requests=1, num_tokens=1, req_ids=["short"])[0]
+    for request in [*requests, short]:
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"0": expected, "1": expected, "short": 1}
+
+
 def test_long_prefill_threshold_floored_by_fair_share():
     """With the adaptive flag, the effective threshold never falls below the
     fair share of the token budget: max_num_batched_tokens / num queued +
@@ -8732,6 +8771,10 @@ def test_running_skip_releases_only_new_encoder_cache_hits(kv_exhausted):
     assert manager.can_allocate(owner, 1, 576, 0)
     manager.allocate(owner, 1)
     manager.free(owner)
+    if not kv_exhausted:
+        # Force a partial chunk even when the final chunk can exceed the
+        # per-request cap. Lookahead must clip this one-token budget to zero.
+        scheduler.max_num_scheduled_tokens = 1
     output = scheduler.schedule()
 
     assert running.status == RequestStatus.RUNNING
