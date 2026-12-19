@@ -27,7 +27,11 @@ new, reading vLLM's KV records and weights as loaded.
 - Steps: decode only (FULL graph or eager), M <= 48 rows (8 requests x 6
   DSpark tokens), TP2 / TP4 / TP8 (gfx950), `fp8_ds_mla` KV records (ROCm) or,
   on gfx950, plain fp8 rows (`--kv-cache-dtype fp8_e4m3`, `MonoBuild.plain_fp8_kv`),
-  text tokens (the routing bias is `e_score_correction_bias`).
+  text tokens (the routing bias is `e_score_correction_bias`). On gfx942 the
+  replay batch of an eager prefill step also runs here, as decode-only steps of
+  32 rows, when it has no replay graph, serving is text-only with fixed
+  verification, and only its last request keeps more rows than a decode holds
+  (`DeepseekV41RocmModelState._replay_parts`).
 - Tuned builds (`MonoBuild.tuned`): on gfx950, the target's whole layers at
   TP2 and the target's and DSpark draft's whole layers at TP4 and TP8, of every
   compress ratio, compile paths tuned for those step widths, bit-exact against
