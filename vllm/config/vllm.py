@@ -4133,14 +4133,12 @@ class VllmConfig:
         # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
         # interleave is already the local block size here.
         if self.parallel_config.decode_context_parallel_size > 1:
-            assert (
-                self.parallel_config.cp_kv_cache_interleave_size <= block_size
-                and block_size % self.parallel_config.cp_kv_cache_interleave_size == 0
-            ), (
-                f"Block_size({block_size}) should be greater "
-                "than or equal to and divisible by cp_kv_cache_interleave_size "
-                f"({self.parallel_config.cp_kv_cache_interleave_size})."
-            )
+            interleave_size = self.parallel_config.cp_kv_cache_interleave_size
+            if block_size % interleave_size != 0:
+                raise ValueError(
+                    f"block_size ({block_size}) must be divisible by "
+                    f"cp_kv_cache_interleave_size ({interleave_size})."
+                )
         # Mamba prefix caching constraints
         if (
             self.cache_config.enable_prefix_caching

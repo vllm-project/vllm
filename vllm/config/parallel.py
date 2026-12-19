@@ -637,8 +637,8 @@ class ParallelConfig:
     in the group.
     """
 
-    cp_kv_cache_interleave_size: int = 1
-    """Interleave size of kv_cache storage while using DCP.
+    cp_kv_cache_interleave_size: int = Field(default=1, ge=1)
+    """Number of consecutive KV cache tokens stored per DCP rank. Must be positive.
     Store interleave_size tokens on dcp_rank i, then store next
     interleave_size tokens on dcp_rank i+1.
     Interleave_size=1: token-level alignment, where token `i` is stored on
