@@ -67,6 +67,7 @@ from vllm.model_executor.offloader import (
     get_offloader,
 )
 from vllm.models.kimi_k3.nvidia.ops import attn_res
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
@@ -135,6 +136,15 @@ def _make_kimi_kda_config(config: PreTrainedConfig) -> KimiLinearConfig:
         "gate_lower_bound": None,
     }
     return cast(KimiLinearConfig, adapted)
+
+
+def _kimi_kda_layer_cls() -> type[KimiGatedDeltaNetAttention]:
+    if current_platform.is_xpu():
+        # The XPU subclass runs the vllm-xpu-kernels KDA ops.
+        from vllm.models.kimi_k3.xpu.kda import KimiLinearGatedDeltaNetAttention
+
+        return KimiLinearGatedDeltaNetAttention
+    return KimiGatedDeltaNetAttention
 
 
 def _make_alice_ai_full_attention_config(
@@ -331,7 +341,7 @@ class AliceAIDecoderBlock(nn.Module):
         self.attn_res_rms_norm_eps = float(config.rms_norm_eps)
 
         if layer_type == "linear_attention":
-            self.linear_attn = KimiGatedDeltaNetAttention(
+            self.linear_attn = _kimi_kda_layer_cls()(
                 config=_make_kimi_kda_config(config),
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",

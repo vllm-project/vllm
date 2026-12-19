@@ -366,6 +366,7 @@ if TYPE_CHECKING:
     VLLM_XPU_SUPPORT_FP8_QUERY: bool | None = None
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
     VLLM_XPU_INC_WNA16_BACKEND: Literal["auto", "ark", "w4a16", "w4a8"] = "auto"
+    VLLM_XPU_KDA_BACKEND: Literal["auto", "sycl", "triton"] = "auto"
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
     VLLM_NIC_SELECTION_VARS: str = ""
     VLLM_ENABLE_HPC_OPS: bool = False
@@ -2527,6 +2528,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Which one is fastest is device-dependent, so this is left as an opt-in.
     "VLLM_XPU_INC_WNA16_BACKEND": env_with_choices(
         "VLLM_XPU_INC_WNA16_BACKEND", "auto", ["auto", "ark", "w4a16", "w4a8"]
+    ),
+    # Kernel backend for Kimi KDA layers on XPU. "auto" runs the
+    # vllm-xpu-kernels SYCL ops and falls back to Triton for inputs they do not
+    # cover; "sycl" requires the SYCL ops; "triton" always uses Triton (not
+    # allowed with a bounded gate, whose Triton chunk prefill does not run on
+    # XPU). Applies to every KDA stage without an explicit
+    # --kda-prefill-backend / --kda-decode-backend (which take precedence);
+    # a non-auto value that differs from such an explicit choice raises.
+    "VLLM_XPU_KDA_BACKEND": env_with_choices(
+        "VLLM_XPU_KDA_BACKEND", "auto", ["auto", "sycl", "triton"]
     ),
     # Enable simple KV offload.
     "VLLM_USE_SIMPLE_KV_OFFLOAD": lambda: bool(
