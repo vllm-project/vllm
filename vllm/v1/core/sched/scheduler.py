@@ -1579,6 +1579,7 @@ class Scheduler(SchedulerInterface):
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
+                        num_tokens_before_encoder = num_new_tokens
                         (
                             encoder_inputs_to_schedule,
                             num_new_tokens,
@@ -1594,21 +1595,20 @@ class Scheduler(SchedulerInterface):
                             shift_computed_tokens=self.num_prefill_lookahead,
                             publication_inputs=publication_inputs,
                         )
+                        if (
+                            not self.scheduler_config.enable_chunked_prefill
+                            and not self.is_mm_encoder_only
+                            and 0 < num_new_tokens < num_tokens_before_encoder
+                        ):
+                            # Encoder cache pressure must not split a prompt
+                            # below the tokens planned before encoder scheduling
+                            # (which may already be block-aligned for Mamba
+                            # prefix caching).
+                            num_new_tokens = 0
 
                     num_new_tokens = self._clip_prefill_chunk_end(
                         request, num_computed_tokens, num_new_tokens
                     )
-
-                    if (
-                        request.has_encoder_inputs
-                        and not self.scheduler_config.enable_chunked_prefill
-                        and not self.is_mm_encoder_only
-                        and num_new_tokens > 0
-                        and num_new_tokens < request.num_tokens - num_computed_tokens
-                    ):
-                        # Encoder cache pressure must not split a prompt that
-                        # requires full prefill.
-                        num_new_tokens = 0
 
                     if num_new_tokens == 0:
                         # The request cannot be scheduled. Release any encoder

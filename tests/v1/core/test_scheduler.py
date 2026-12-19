@@ -1354,6 +1354,123 @@ def test_encoder_cache_pressure_respects_disabled_chunked_prefill(
     assert scheduler.schedule().num_scheduled_tokens == {second.request_id: 600}
 
 
+@pytest.mark.parametrize(
+    "mm_positions",
+    [
+        # Both images fit inside the first Mamba block.
+        [
+            PlaceholderRange(offset=10, length=200),
+            PlaceholderRange(offset=250, length=200),
+        ],
+        # Second image straddles the Mamba block boundary at token 640.
+        [
+            PlaceholderRange(offset=10, length=200),
+            PlaceholderRange(offset=500, length=160),
+        ],
+    ],
+    ids=["within-block", "straddling-boundary"],
+)
+def test_mamba_prefix_cache_multimodal_unchunked_no_livelock(mm_positions):
+    """Mamba block-aligned splitting with chunked prefill disabled must not be
+    zeroed out by the encoder-cache-pressure guard (#75448)."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        block_size=640,
+        max_num_batched_tokens=4096,
+        max_model_len=4096,
+        enable_prefix_caching=True,
+        enable_chunked_prefill=False,
+    )
+    scheduler.has_mamba_layers = True
+    scheduler.need_mamba_block_aligned_split = True
+
+    (req,) = create_requests(
+        num_requests=1,
+        num_tokens=682,
+        max_tokens=1,
+        req_ids=["mm-mamba"],
+        mm_positions=[mm_positions],
+        mm_hashes_list=[["img1", "img2"]],
+    )
+    scheduler.add_request(req)
+
+    # Step 1: Mamba alignment splits 682 -> 640 without triggering livelock.
+    out1 = scheduler.schedule()
+    assert out1.num_scheduled_tokens == {req.request_id: 640}
+    assert req.status == RequestStatus.RUNNING
+    scheduler.update_from_output(
+        out1,
+        ModelRunnerOutput(req_ids=[req.request_id], sampled_token_ids=[[]]),
+    )
+
+    # Step 2: remaining 42 tokens complete the prompt.
+    out2 = scheduler.schedule()
+    assert out2.num_scheduled_tokens == {req.request_id: 42}
+    scheduler.update_from_output(
+        out2,
+        ModelRunnerOutput(req_ids=[req.request_id], sampled_token_ids=[[EOS_TOKEN_ID]]),
+    )
+    assert req.is_finished()
+
+
+def test_mamba_prefix_cache_multimodal_unchunked_still_defers_on_encoder_pressure():
+    """Under encoder cache pressure, an unchunked multimodal request with Mamba
+    prefix caching still defers cleanly instead of splitting below the Mamba
+    block boundary."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        block_size=640,
+        max_num_batched_tokens=4096,
+        max_model_len=4096,
+        enable_prefix_caching=True,
+        enable_chunked_prefill=False,
+        encoder_cache_size=700,
+    )
+    scheduler.has_mamba_layers = True
+    scheduler.need_mamba_block_aligned_split = True
+
+    first, second = (
+        create_requests(
+            num_requests=1,
+            num_tokens=num_tokens,
+            max_tokens=1,
+            req_ids=[req_id],
+            mm_positions=[positions],
+            mm_hashes_list=[hashes],
+        )[0]
+        for req_id, num_tokens, positions, hashes in [
+            ("first", 400, [PlaceholderRange(offset=100, length=300)], ["busy"]),
+            ("second", 682, [PlaceholderRange(offset=100, length=450)], ["new"]),
+        ]
+    )
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+
+    # Encoder cache pressure defers `second` while `first` holds 300 embeds.
+    out1 = scheduler.schedule()
+    assert out1.num_scheduled_tokens == {first.request_id: 400}
+    assert second.status == RequestStatus.WAITING
+    assert second.num_computed_tokens == 0
+
+    scheduler.update_from_output(
+        out1,
+        ModelRunnerOutput(
+            req_ids=[first.request_id],
+            sampled_token_ids=[[EOS_TOKEN_ID]],
+        ),
+    )
+
+    # Once encoder cache frees up, `second` advances across 640 + 42 tokens.
+    out2 = scheduler.schedule()
+    assert out2.num_scheduled_tokens == {second.request_id: 640}
+    scheduler.update_from_output(
+        out2,
+        ModelRunnerOutput(req_ids=[second.request_id], sampled_token_ids=[[]]),
+    )
+    out3 = scheduler.schedule()
+    assert out3.num_scheduled_tokens == {second.request_id: 42}
+
+
 @pytest.mark.parametrize("async_scheduling", [True, False], ids=["async", "sync"])
 @pytest.mark.parametrize(
     "big_images",
