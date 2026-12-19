@@ -783,9 +783,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     num_computed_tokens + num_hit_tokens, tokens_per_chunk
                 )
                 start_chunk_idx = num_computed_tokens // tokens_per_chunk
-                offload_keys = offload_keys[start_chunk_idx:num_chunks]
                 if sliding_window_size_in_chunks is not None:
-                    offload_keys = offload_keys[-sliding_window_size_in_chunks:]
+                    # Not offload_keys[-window:]: a chunked-local window can be 0.
+                    start_chunk_idx = max(
+                        start_chunk_idx, num_chunks - sliding_window_size_in_chunks
+                    )
+                offload_keys = offload_keys[start_chunk_idx:num_chunks]
                 if any(key in self._chunks_being_loaded for key in offload_keys):
                     # Hit chunks are being loaded, so delay the request.
                     logger.debug(
