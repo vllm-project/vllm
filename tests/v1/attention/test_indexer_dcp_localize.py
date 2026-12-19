@@ -932,7 +932,8 @@ def test_dcp_filter_compacts_valid_slots_for_sparse_kernel(
 
 
 @requires_accelerator
-@pytest.mark.parametrize("interleave", [1, 2])
+# interleave == block_size is the layout NIXL P/D needs on a DCP decode.
+@pytest.mark.parametrize("interleave", [1, 2, 8])
 @pytest.mark.parametrize("dcp_rank", [0, 1])
 # Include padded single-tile compaction and the multi-tile atomic fallback.
 @pytest.mark.parametrize("num_topk", [1024, 2176, 4224])
