@@ -809,6 +809,8 @@ steps:
   source_file_dependencies:
   - csrc/gdn/
   - csrc/mamba/
+  - csrc/flashkda_registration.cpp
+  - cmake/external_projects/flashkda.cmake
   - tests/kernels/mamba
   - vllm/model_executor/layers/mamba/checkpoint.py
   - vllm/model_executor/layers/mamba/gdn

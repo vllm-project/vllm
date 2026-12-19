@@ -13,8 +13,13 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.distributed import divide, get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.gdn.flashkda import (
+    flashkda_prefill,
+    supports_softplus_flashkda,
+)
 from vllm.model_executor.layers.mamba.kda_checkpoint import (
     FlashKDAPrefillCheckpointExporter,
     TritonKDACheckpointSpec,
@@ -32,6 +37,10 @@ from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 from ...linear import (
     ColumnParallelLinear,
@@ -50,6 +59,8 @@ from ..ops.scatter_states import scatter_states
 
 # Empirical lower bound for the KDA gate to avoid numerical underflow.
 _KDA_GATE_LOGBOUND_MIN = -5.0
+
+logger = init_logger(__name__)
 
 
 def a_log_weight_loader(
@@ -287,10 +298,48 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
             else "auto"
         )
         backend = "triton" if backend == "auto" else backend
-        assert backend == "triton", (
-            "The shared Kimi GDN layer only supports the Triton KDA "
-            f"prefill backend, got {backend!r}."
+        assert backend in ("triton", "flashkda"), (
+            "The shared Kimi GDN layer supports the Triton and FlashKDA "
+            f"prefill backends, got {backend!r}."
         )
+        self.kda_prefill_backend = backend
+        self._flashkda_buffer_specs: (
+            tuple[tuple[tuple[int, ...], torch.dtype], ...] | None
+        ) = None
+        if backend == "flashkda":
+            if self.gate_lower_bound is not None:
+                raise ValueError("Shared Kimi FlashKDA prefill requires softplus gates")
+            if current_platform.get_device_capability() != (9, 0):
+                raise ValueError("Shared Kimi FlashKDA prefill requires SM90")
+            if self.model_config.dtype != torch.bfloat16:
+                raise ValueError("Shared Kimi FlashKDA prefill requires BF16 inputs")
+            if self.local_num_heads != 16 or self.head_dim != 128:
+                raise ValueError("Shared Kimi FlashKDA prefill requires H=16 and D=128")
+            if self.get_state_dtype()[1] != torch.float32:
+                raise ValueError("Shared Kimi FlashKDA prefill requires FP32 state")
+            if vllm_config.cache_config.enable_prefix_caching:
+                logger.info_once("Shared Kimi FlashKDA uses Triton when APC is enabled")
+            else:
+                import vllm._flashkda_C  # noqa: F401
+
+                scheduler = vllm_config.scheduler_config
+                workspace_size = torch.ops._flashkda_C.get_workspace_size(
+                    scheduler.max_num_batched_tokens,
+                    self.local_num_heads,
+                    scheduler.max_num_seqs,
+                )
+                self._flashkda_buffer_specs = (
+                    (
+                        (scheduler.max_num_seqs, self.local_num_heads, 128, 128),
+                        torch.float32,
+                    ),
+                    ((workspace_size,), torch.uint8),
+                )
+                if is_workspace_manager_initialized():
+                    current_workspace_manager().get_simultaneous(
+                        *self._flashkda_buffer_specs
+                    )
+                logger.info_once("Shared Kimi FlashKDA softplus prefill enabled")
         self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(
             state_len=self.conv_size - 1
         )
@@ -604,25 +653,69 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                 checkpoint_state, checkpoint_offsets = get_triton_kda_checkpoint_buffer(
                     checkpoint, self._triton_checkpoint_spec, initial_state.shape[0]
                 )
-                (
-                    core_attn_out_non_spec,
-                    last_recurrent_state,
-                ) = chunk_kda_with_fused_gate(
-                    q=q_ns,
-                    k=k_ns,
-                    v=v_ns,
-                    raw_g=g1_ns,
-                    raw_beta=beta_ns,
-                    A_log=self.A_log,
-                    g_bias=self.dt_bias,
-                    lower_bound=self.gate_lower_bound,
-                    initial_state=initial_state,
-                    output_final_state=True,
-                    use_qk_l2norm_in_kernel=True,
-                    cu_seqlens=non_spec_query_start_loc,
-                    checkpoint_state=checkpoint_state,
-                    checkpoint_offsets=checkpoint_offsets,
-                )
+                if (
+                    self._flashkda_buffer_specs is not None
+                    and supports_softplus_flashkda(
+                        q_ns,
+                        k_ns,
+                        v_ns,
+                        g1_ns,
+                        beta_ns,
+                        self.A_log,
+                        self.dt_bias,
+                        initial_state,
+                        non_spec_query_start_loc,
+                        self.gate_lower_bound,
+                        checkpoint,
+                    )
+                ):
+                    final_state, workspace = (
+                        current_workspace_manager().get_simultaneous(
+                            *self._flashkda_buffer_specs
+                        )
+                    )
+                    (
+                        core_attn_out_non_spec,
+                        last_recurrent_state,
+                    ) = flashkda_prefill(
+                        q_ns,
+                        k_ns,
+                        v_ns,
+                        g1_ns,
+                        beta_ns,
+                        self.A_log,
+                        self.dt_bias,
+                        self.gate_lower_bound,
+                        initial_state,
+                        non_spec_query_start_loc,
+                        core_attn_out[:, : q_ns.shape[1]],
+                        final_state[: initial_state.shape[0]],
+                        workspace,
+                    )
+                    logger.info_once(
+                        "Shared Kimi FlashKDA softplus prefill executed",
+                        scope="process",
+                    )
+                else:
+                    (
+                        core_attn_out_non_spec,
+                        last_recurrent_state,
+                    ) = chunk_kda_with_fused_gate(
+                        q=q_ns,
+                        k=k_ns,
+                        v=v_ns,
+                        raw_g=g1_ns,
+                        raw_beta=beta_ns,
+                        A_log=self.A_log,
+                        g_bias=self.dt_bias,
+                        lower_bound=self.gate_lower_bound,
+                        initial_state=initial_state,
+                        output_final_state=True,
+                        use_qk_l2norm_in_kernel=True,
+                        cu_seqlens=non_spec_query_start_loc,
+                        checkpoint_state=checkpoint_state,
+                        checkpoint_offsets=checkpoint_offsets,
+                    )
                 if checkpoint is not None:
                     self._checkpoint_exporter.export(
                         checkpoint,
