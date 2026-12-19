@@ -74,10 +74,21 @@ def run_benchmark(
     output_path: Path,
     dry_run: bool,
 ):
+    parser = argparse.ArgumentParser(
+        add_help=False, allow_abbrev=False, exit_on_error=False
+    )
+    parser.add_argument("--percentile-metrics", "--percentile_metrics")
+    args, cmd = parser.parse_known_args(bench_overrides.apply_to_cmd(bench_cmd))
+
+    # Keep the sweep defaults (the workload explorer needs E2EL) and any
+    # additional metrics requested by the benchmark.
+    metrics = ["ttft", "tpot", "itl", "e2el"]
+    if args.percentile_metrics:
+        metrics.extend(args.percentile_metrics.split(","))
     benchmark_cmd = [
-        *bench_overrides.apply_to_cmd(bench_cmd),
+        *cmd,
         "--percentile-metrics",
-        "ttft,tpot,itl,e2el",
+        ",".join(dict.fromkeys(metrics)),
         "--save-result",
         "--result-dir",
         str(output_path.parent),
