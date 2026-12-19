@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
+import math
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -18,6 +22,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
 )
 from vllm.triton_utils import triton
+
+logger = init_logger(__name__)
 
 __all__ = [
     "AiterW4A4Experts",
@@ -425,11 +431,67 @@ def shuffle_w4a4_moe_weights(layer: torch.nn.Module) -> None:
         )
 
 
-class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
-    """Monolithic MXFP4 W4A4 expert using AITER Triton/Gluon kernels (gfx1250).
+# Calls with fewer token rows than this keep the Triton/Gluon kernels instead
+# of AITER's FlyDSL grouped MoE.
+FLYDSL_MOE_MIN_TOKENS = 1
 
-    Uses moe_gemm_a4w4 (auto-selects gluon backend on gfx1250) with dynamic
-    MXFP4 activation quantization via mxfp4_quant.
+# AITER's FlyDSL SwiGLU-OAI has alpha 1.702 and the (up + 1) residual built in.
+_FLYDSL_SWIGLU_ALPHA = 1.702
+
+
+@functools.cache
+def _flydsl_moe_available() -> bool:
+    """Whether AITER has the gfx1250 FlyDSL grouped MoE and fused top-k gating."""
+    from vllm.platforms.rocm import on_gfx1250
+
+    if not on_gfx1250():
+        return False
+    try:
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import (  # noqa: F401
+            grouped_gemm_gfx1250_a8w4,
+        )
+        from aiter.ops.flydsl.moe_common import GateMode  # noqa: F401
+        from aiter.ops.topk import topk_gating  # noqa: F401
+    except ImportError:
+        return False
+    return rocm_aiter_ops.fused_moe_supports_gate_mode()
+
+
+def _flydsl_moe_views(
+    w1: torch.Tensor, w2: torch.Tensor, w1_scale: torch.Tensor, w2_scale: torch.Tensor
+) -> tuple[torch.Tensor, ...] | None:
+    """The preshuffled weights and scales as FlyDSL operands, without copies.
+
+    `shuffle_w4a4_moe_weights` stores the weights as [E, K/2*16, N/16] views of
+    [E, N/16, K/2*16] storage, whose bytes are the gate/up-interleaved
+    (16, 16)-shuffled [E, N, K/2] layout `aiter.fused_moe` takes on gfx1250;
+    the scales are [E, K/32*32, N/32] views of shuffled [E, N/32, K/32*32]
+    storage. Returns None if a tensor is not laid out that way.
+    """
+    views = []
+    for t in (w1, w2, w1_scale, w2_scale):
+        if t.element_size() != 1:
+            return None
+        v = t.view(torch.uint8).transpose(1, 2)
+        if not v.is_contiguous():
+            return None
+        views.append(v)
+    v1, v2, s1, s2 = views
+    v1 = v1.reshape(v1.shape[0], v1.shape[1] * 16, -1)
+    v2 = v2.reshape(v2.shape[0], v2.shape[1] * 16, -1)
+    v1.is_shuffled = True
+    v2.is_shuffled = True
+    return v1, v2, s1, s2
+
+
+class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
+    """Monolithic MXFP4 W4A4 expert using AITER kernels (gfx1250).
+
+    Runs AITER's FlyDSL grouped MoE (`aiter.fused_moe`) when the layer is one
+    it covers (sigmoid + bias top-k without groups, SwiGLU-OAI with alpha
+    1.702 and the (up + 1) residual, no expert bias, padding or expert
+    parallelism), else moe_gemm_a4w4 (auto-selects gluon backend on gfx1250)
+    with dynamic MXFP4 activation quantization via mxfp4_quant.
     """
 
     def __init__(
@@ -454,6 +516,47 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         # garbage on identical inputs at some tile configs; the preshuffled
         # one does not.
         self.preshuffle_weights = True
+        self.use_flydsl = self._flydsl_supports_layer()
+        # (data_ptrs of the weights and scales, their FlyDSL views)
+        self._flydsl_views: tuple[tuple, tuple] | None = None
+
+    def _flydsl_supports_layer(self) -> bool:
+        moe, qc = self.moe_config, self.quant_config
+        return (
+            _flydsl_moe_available()
+            and moe.routing_method
+            in (RoutingMethodType.DeepSeekV3, RoutingMethodType.MiniMax2)
+            and moe.activation
+            in (MoEActivation.SWIGLUOAI, MoEActivation.SWIGLUOAI_UNINTERLEAVE)
+            and qc.gemm1_alpha is not None
+            and math.isclose(qc.gemm1_alpha, _FLYDSL_SWIGLU_ALPHA, rel_tol=1e-6)
+            and qc.gemm1_beta == 1.0
+            and qc.w1_bias is None
+            and qc.w2_bias is None
+            and moe.hidden_dim_unpadded == moe.hidden_dim
+            and moe.intermediate_size_per_partition_unpadded
+            == moe.intermediate_size_per_partition
+        )
+
+    def _get_flydsl_views(
+        self, w1: torch.Tensor, w2: torch.Tensor
+    ) -> tuple[torch.Tensor, ...] | None:
+        tensors = tuple(
+            _aiter_raw(t)
+            for t in (w1, w2, self.quant_config.w1_scale, self.quant_config.w2_scale)
+        )
+        key = tuple(t.data_ptr() for t in tensors)
+        if self._flydsl_views is None or self._flydsl_views[0] != key:
+            views = _flydsl_moe_views(*tensors)
+            if views is None:
+                logger.warning_once(
+                    "MXFP4 W4A4 MoE weights are not in the preshuffled layout "
+                    "AITER's FlyDSL MoE takes; using the Triton kernels."
+                )
+                self.use_flydsl = False
+                return None
+            self._flydsl_views = (key, views)
+        return self._flydsl_views[1]
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.preshuffle_weights:
@@ -554,6 +657,24 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     ) -> torch.Tensor:
         assert self.moe_config.intermediate_size_per_partition_unpadded is not None
         assert self.moe_config.hidden_dim_unpadded is not None
+        if (
+            self.use_flydsl
+            and hidden_states.shape[0] >= FLYDSL_MOE_MIN_TOKENS
+            and expert_map is None
+            and hash_indices_table is None
+            and e_score_correction_bias is not None
+            and (num_expert_group is None or num_expert_group <= 1)
+            and not apply_router_weight_on_input
+        ):
+            views = self._get_flydsl_views(w1, w2)
+            if views is not None:
+                return self._apply_flydsl(
+                    hidden_states,
+                    router_logits,
+                    views,
+                    e_score_correction_bias,
+                    routed_scaling_factor,
+                )
         routing_method = self.moe_config.routing_method
         if routing_method == RoutingMethodType.DeepseekV4:
             score_mode = "sqrtsoftplus"
@@ -592,6 +713,56 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             input_ids=input_ids,
             hash_indices_table=hash_indices_table,
             preshuffle_weights=self.preshuffle_weights,
+        )
+
+    def _apply_flydsl(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        views: tuple[torch.Tensor, ...],
+        e_score_correction_bias: torch.Tensor,
+        routed_scaling_factor: float | None,
+    ) -> torch.Tensor:
+        """Sigmoid + bias top-k with AITER's `topk_gating`, then the MXFP4
+        activation quant and both GEMMs in AITER's FlyDSL grouped MoE."""
+        from aiter import ActivationType, QuantType, dtypes
+        from aiter.ops.flydsl.moe_common import GateMode
+
+        num_tokens = hidden_states.shape[0]
+        device = hidden_states.device
+        topk_weights = torch.empty(
+            num_tokens, self.topk, dtype=torch.float32, device=device
+        )
+        topk_ids = torch.empty(num_tokens, self.topk, dtype=torch.int32, device=device)
+        gating = torch.nan_to_num(router_logits.float(), 0.0, 0.0, 0.0)
+        rocm_aiter_ops.topk_gating(
+            topk_weights,
+            topk_ids,
+            torch.empty_like(topk_ids),  # token_expert_indices, unused
+            gating.contiguous(),
+            self.renormalize,
+            score_func="sigmoid",
+            correction_bias=e_score_correction_bias.float(),
+            routed_scaling_factor=(
+                1.0 if routed_scaling_factor is None else routed_scaling_factor
+            ),
+        )
+        w1, w2, w1_scale, w2_scale = views
+        clamp = self.quant_config.gemm1_clamp_limit
+        return rocm_aiter_ops.fused_moe(
+            hidden_states.to(torch.bfloat16).contiguous(),
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation_method=ActivationType.Swiglu.value,
+            quant_method=QuantType.per_1x32.value,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            gate_mode=GateMode.INTERLEAVE.value,
+            # Same clamp as the Triton path: 7.0 when unset, none when <= 0.
+            swiglu_limit=7.0 if clamp is None else max(clamp, 0.0),
+            q_dtype_a=dtypes.fp4x2,
         )
 
 
