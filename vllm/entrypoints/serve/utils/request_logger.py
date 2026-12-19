@@ -85,7 +85,10 @@ class RequestLogger:
             level,
             "Request %s JSON body: %s",
             getattr(request, "request_id", "N/A"),
-            request.model_dump_json(exclude_unset=True)[: self.max_log_len],
+            # fallback: e.g. the UploadFile of transcription requests
+            request.model_dump_json(exclude_unset=True, fallback=repr)[
+                : self.max_log_len
+            ],
         )
 
     def log_outputs(
