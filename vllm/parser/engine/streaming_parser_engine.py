@@ -271,14 +271,23 @@ class StreamingParserEngine:
 
         if len(scanner_items) == 1 and isinstance(scanner_items[0], TextChunk):
             item = scanner_items[0]
-            lex_tokens = self._lexer.feed(item.text, item.token_texts, item.token_count)
-            if len(lex_tokens) == 1 and lex_tokens[0].terminal == CONTENT_TERMINAL:
-                events = self._emit_for_state(
-                    lex_tokens[0].value,
-                    token_count=lex_tokens[0].token_count,
+            if not item.text:
+                events = (
+                    self._emit_for_state("", token_count=item.token_count)
+                    if item.token_count
+                    else []
                 )
             else:
-                events = self._process_lex_tokens(lex_tokens)
+                lex_tokens = self._lexer.feed(
+                    item.text, item.token_texts, item.token_count
+                )
+                if len(lex_tokens) == 1 and lex_tokens[0].terminal == CONTENT_TERMINAL:
+                    events = self._emit_for_state(
+                        lex_tokens[0].value,
+                        token_count=lex_tokens[0].token_count,
+                    )
+                else:
+                    events = self._process_lex_tokens(lex_tokens)
             self._record_reasoning_tokens(events)
             return events
 
