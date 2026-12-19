@@ -1428,8 +1428,12 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
 ):
     """Rolling-upgrade peers cannot overwrite or delete the other format's files."""
     new_spec = _canonical_gqa_spec(2, layout)
-    # Reproduce the old TP2 allocation and version without changing FS behavior.
-    old_spec = TieringOffloadingSpec(replace(new_spec.config, canonical_kv_replicas=1))
+    # Reproduce the old TP2 allocation (one copy per rank) and version without
+    # changing FS behavior.
+    old_sizes = tuple(2 * size for size in new_spec.config.canonical_slot_sizes)
+    old_spec = TieringOffloadingSpec(
+        replace(new_spec.config, canonical_slot_sizes=old_sizes)
+    )
     tensors = [
         _page_aligned_zero_tensor(4, spec.kv_bytes_per_chunk, torch.uint8)
         for spec in (old_spec, new_spec)

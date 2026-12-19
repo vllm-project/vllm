@@ -232,8 +232,13 @@ class CPUOffloadingSpec(OffloadingSpec):
             if self.replicated_layout:
                 region_copies = world_size // config.parallel.local_world_size
             region_budget = int(cpu_bytes_to_use) // region_copies
-            num_copies = self._num_kv_copies()
-            kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
+            num_copies = 1 if self.replicated_layout else world_size
+            # A canonical row holds every layer's canonical page once.
+            kv_bytes_per_block = (
+                sum(config.canonical_slot_sizes)
+                if config.canonical_layout
+                else config.worker_kv_bytes_per_block * num_copies
+            )
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
 
             # calculate cpu_page_size_per_worker
@@ -270,6 +275,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             # some padding. i.e. each offloaded chunk is of the form,
             # |--- W0-C0---|---- W1-C0---| ... |---- Wn-C0---| *** maybe-pad *** |
             # or |--- C0 (single copy) ---| *** maybe-pad *** |
+            # or |--- S0-C0 ---| ... |--- Sm-C0 ---| *** maybe-pad *** |
+            # (canonical layout: one cell per slot, shared by all workers)
             self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
 
         self.cpu_info = CPUOffloadingInfo.from_config(
@@ -316,9 +323,6 @@ class CPUOffloadingSpec(OffloadingSpec):
                 num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
             )
         return self._manager
-
-    def _num_kv_copies(self) -> int:
-        return 1 if self.replicated_layout else self.config.parallel.world_size
 
     def _uses_shared_region(self) -> bool:
         """Whether the worker CPU buffer is the shared mmap region (vs a private

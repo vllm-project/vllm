@@ -13,21 +13,13 @@ import torch
 from tests.v1.kv_offload.cpu.helpers import (
     PAGE_SIZE,
     _cleanup_file,
-    _nhd_mapping,
-    _ref,
     _region,
 )
-from vllm.v1.kv_offload.base import (
-    CanonicalKVCaches,
-    CanonicalKVCacheTensor,
-    CanonicalPageMapping,
-    CopyRun,
-)
+from vllm.v1.kv_offload.base import CanonicalKVCaches, CanonicalKVCacheTensor
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
 from vllm.v1.kv_offload.cpu.endpoints import local as endpoint_module
 from vllm.v1.kv_offload.cpu.endpoints.local import (
     LocalCPUEndpoint,
-    _canonical_block_sizes,
     pin_mmap_region,
 )
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
@@ -197,11 +189,26 @@ def test_stop_joins_deferred_setup(iid, monkeypatch):
         endpoint.cleanup()
 
 
-def test_canonical_block_sizes_take_max_per_tensor():
-    identity = CopyRun(0, 0, 512, 1, 512, 512)
-    small = CanonicalPageMapping(2048, 512, (identity,), 1, 0, False)
-    refs = [[_ref(_nhd_mapping(), 0), _ref(small, 0)], [_ref(small, 1)]]
-    assert _canonical_block_sizes(refs, 2) == [4096, 2048]
+def test_canonical_endpoint_slices_rows_per_slot(iid):
+    """Under the canonical layout, rows are sliced into the row's slots, not
+    per device tensor."""
+    with _region(iid, num_chunks=4, cpu_page_size=2 * PAGE_SIZE) as region:
+        endpoint = LocalCPUEndpoint(
+            kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
+            blocks_per_chunk=1,
+            num_cpu_chunks=4,
+            mmap_region=region,
+            canonical_slot_sizes=(4096, 2048),
+            runtime=MagicMock(spec=DeviceRuntime),
+        )
+
+        assert endpoint.canonical_layout
+        base = region._base.data_ptr()
+        assert [(rows.base - base, rows.size) for rows in endpoint.cpu_rows] == [
+            (0, 4096),
+            (4096, 2048),
+        ]
+        endpoint.cleanup()
 
 
 @pytest.mark.parametrize("worker_slot_only", [False, True])

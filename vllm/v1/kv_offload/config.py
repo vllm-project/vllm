@@ -121,7 +121,8 @@ class OffloadingParallelConfig:
 class OffloadingConfig:
     groups: tuple[OffloadingGroupConfig, ...]
     # CPU bytes reserved for each worker per block, the same on every pipeline
-    # stage: the largest stage's KV bytes per block.
+    # stage: the largest stage's KV bytes per block. The canonical layout sizes
+    # its rows by canonical_slot_sizes instead.
     worker_kv_bytes_per_block: int
     # Whether the scheduler emits KV cache events. When true,
     # the offloading backend should emit events as well.
@@ -135,16 +136,22 @@ class OffloadingConfig:
     parallel: OffloadingParallelConfig
     # True when the offloaded bytes of every worker are expected to be
     # byte-identical per block (pure-MLA model, single-node TP-only
-    # parallelism), enabling a single-copy host layout in backends that
-    # support it. Aggregate layout decision; per-layer replication metadata
-    # is planned for CanonicalKVCacheRef (#48408).
+    # parallelism), or when the workers of a single node store one canonical
+    # copy of an MLA latent (any TP and PP), enabling a single-copy host layout
+    # in backends that support it. Aggregate layout decision; per-layer
+    # replication metadata is planned for CanonicalKVCacheRef (#48408).
     replicated_layout: bool = False
-    # True when the canonical per-layer host byte layout was requested via
-    # kv_connector_extra_config; certified per-layer at worker registration.
-    canonical_layout: bool = False
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
-    # Identical GQA head copies per shard in a certified canonical TP layout.
-    canonical_kv_replicas: int = 1
+    # Canonical bytes per block of each slot of a CPU chunk row, in row order,
+    # for the whole model's layers; set when the canonical layout was
+    # requested via kv_connector_extra_config.
+    canonical_slot_sizes: tuple[int, ...] = ()
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
     default_num_blocks: int | None = None
+
+    @property
+    def canonical_layout(self) -> bool:
+        """Whether CPU rows hold canonical pages, certified per layer at
+        worker registration."""
+        return bool(self.canonical_slot_sizes)

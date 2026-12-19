@@ -560,9 +560,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             ):
                 logger.warning(
                     "Secondary-tier KV is only valid for engines with the same "
-                    "parallel configuration; sharing it across TP sizes needs "
-                    "canonical_layout=true in kv_connector_extra_config, "
-                    "parallelism-agnostic KV cache layers, and no PP, DCP or PCP."
+                    "parallel configuration; sharing it across TP and PP sizes "
+                    "needs canonical_layout=true in kv_connector_extra_config, "
+                    "parallelism-agnostic KV cache layers, and no DCP or PCP."
                 )
 
         return self._manager
@@ -619,21 +619,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         return True
 
     @override
-    def _num_kv_copies(self) -> int:
-        return super()._num_kv_copies() // self.config.canonical_kv_replicas
-
-    @override
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         if self.secondary_tier_configs and self.config.parallel.world_size > 1:
             _reject_workers_across_nodes()
         runtime = get_device_runtime()
-        worker_index = self.config.parallel.rank
-        engine_rank = worker_index % self._workers_per_engine
-        rank = (
-            0
-            if self.replicated_layout
-            else engine_rank // self.config.canonical_kv_replicas
-        )
+        engine_rank = self.config.parallel.rank % self._workers_per_engine
+        rank = 0 if self.replicated_layout else engine_rank
         prefault_shard = self._replicated_prefault_shard
         if self.config.canonical_layout:
             self._validate_canonical_refs(kv_caches)
@@ -655,7 +646,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             blocks_per_chunk=self.blocks_per_chunk,
             num_cpu_chunks=self.num_chunks,
             mmap_region=worker_mmap,
-            canonical_layout=self.config.canonical_layout,
+            canonical_slot_sizes=self.config.canonical_slot_sizes,
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,
@@ -684,8 +675,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             raise RuntimeError(
                 "canonical_layout was requested but the KV cache layout "
                 "could not be certified for canonical offload (offload "
-                "workers must be exactly the TP group, and packed / "
-                "cross-layer KV layouts are not supported). Remove "
+                "workers must be exactly the PP x PCP x TP grid; packed / "
+                "cross-layer KV layouts, and unrecognized page layouts of "
+                "heads that TP replicates, are not supported). Remove "
                 "canonical_layout from kv_connector_extra_config."
             )
         self.all_layers_portable = all(

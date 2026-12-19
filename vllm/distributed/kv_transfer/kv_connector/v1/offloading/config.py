@@ -4,6 +4,10 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    canonical_row,
+    spec_certifies,
+)
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
@@ -17,7 +21,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
     KVCacheGroupRole,
     KVCacheSpec,
     MLAAttentionSpec,
@@ -230,38 +233,28 @@ def build_offloading_config(
     # group, qualifies; certification happens per layer at registration and
     # create_worker fails closed on this flag.
     is_parallelism_agnostic = False
+    canonical_slot_sizes: tuple[int, ...] = ()
     if canonical_layout:
-        tp_size = parallel_config.tensor_parallel_size
-        total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
 
         def spec_certifiable(group: "KVCacheGroup", spec: KVCacheSpec) -> bool:
-            """Conservative static mirror of _layer_mapping's per-layer checks."""
-            if not isinstance(spec, AttentionSpec):
-                return False
-            if spec.kv_quant_mode.is_per_token_head:
-                return False
-            if type(spec) is MLAAttentionSpec and issubclass(
-                group.manager_cls, FullAttentionManager
-            ):
-                return (
-                    spec.tokens_per_state == 1
-                    and spec.real_page_size_bytes % spec.block_size == 0
-                )
+            """Spec certification of the mapping derivation, conservatively
+            limited to plain MLA and to full and sliding-window attention."""
             if isinstance(spec, MLAAttentionSpec):
-                return False
-            if not (
-                issubclass(group.manager_cls, FullAttentionManager)
-                or issubclass(group.manager_cls, SlidingWindowManager)
-            ):
-                return False
-            return (
-                total_kv_heads % tp_size == 0 or tp_size % total_kv_heads == 0
-            ) and spec.num_kv_heads == max(1, total_kv_heads // tp_size)
+                kind_supported = type(spec) is MLAAttentionSpec and issubclass(
+                    group.manager_cls, FullAttentionManager
+                )
+            else:
+                kind_supported = issubclass(
+                    group.manager_cls, (FullAttentionManager, SlidingWindowManager)
+                )
+            return kind_supported and spec_certifies(vllm_config, spec)
 
-        # Certify per layer, as the mapping derivation does.
+        # Certify per layer, as the mapping derivation does, over the whole
+        # model's groups so that the scheduler and every pipeline stage agree.
+        global_groups = kv_cache_config.global_kv_cache_groups
         layer_specs = [
             (group, spec)
-            for group in kv_cache_config.kv_cache_groups
+            for group in global_groups
             for spec in group.kv_cache_specs.values()
         ]
         is_parallelism_agnostic = (
@@ -269,25 +262,17 @@ def build_offloading_config(
             and all(spec_certifiable(group, spec) for group, spec in layer_specs)
             and parallel_config.decode_context_parallel_size == 1
             and parallel_config.prefill_context_parallel_size == 1
-            and parallel_config.world_size == tp_size
+            and parallel_config.world_size
+            == parallel_config.tensor_parallel_size
+            * parallel_config.pipeline_parallel_size
         )
-
-    canonical_kv_replicas = 1
-    if canonical_layout:
-        total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
-        if is_parallelism_agnostic and all(
-            not isinstance(spec, MLAAttentionSpec)
-            for _, group in selected_groups
-            for spec in group.kv_cache_specs.values()
-        ):
-            canonical_kv_replicas = max(
-                1, parallel_config.tensor_parallel_size // total_kv_heads
-            )
+        offloaded_groups = [global_groups[group_id] for group_id, _ in selected_groups]
+        canonical_slot_sizes = canonical_row(vllm_config, offloaded_groups)
         replicated_layout = (
             is_parallelism_agnostic
             and all(
                 type(spec) is MLAAttentionSpec
-                for _, group in selected_groups
+                for group in offloaded_groups
                 for spec in group.kv_cache_specs.values()
             )
             and parallel_config.nnodes_within_dp == 1
@@ -373,8 +358,7 @@ def build_offloading_config(
             ),
         ),
         replicated_layout=replicated_layout,
-        canonical_layout=canonical_layout,
-        canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
+        canonical_slot_sizes=canonical_slot_sizes,
         default_num_blocks=default_num_blocks,
     )

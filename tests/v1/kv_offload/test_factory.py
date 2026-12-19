@@ -5,7 +5,6 @@
 import logging
 import os
 import uuid
-from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -474,13 +473,12 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
 
 
 @pytest.mark.parametrize(
-    "rank,local_rank,per_rank_engine,replicas,expected_slot,unlink_owner",
+    "rank,local_rank,per_rank_engine,canonical_layout,expected_slot,unlink_owner",
     [
-        (1, 0, False, 1, 1, True),  # first worker on a second Ray host
-        (2, 1, False, 1, 2, False),
-        (2, 0, True, 1, 0, False),  # per-rank scheduler unlinks
-        (2, 0, False, 2, 1, True),  # two canonical KV heads
-        (3, 3, False, 4, 0, False),  # one canonical KV head
+        (1, 0, False, False, 1, True),  # first worker on a second Ray host
+        (2, 1, False, False, 2, False),
+        (2, 0, True, False, 0, False),  # per-rank scheduler unlinks
+        (3, 3, False, True, 3, False),
     ],
 )
 def test_tiering_spec_create_sharded_worker(
@@ -488,10 +486,11 @@ def test_tiering_spec_create_sharded_worker(
     rank,
     local_rank,
     per_rank_engine,
-    replicas,
+    canonical_layout,
     expected_slot,
     unlink_owner,
 ):
+    """Each worker pre-faults its own share of the row."""
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
     config = make_offloading_config(
@@ -501,9 +500,9 @@ def test_tiering_spec_create_sharded_worker(
         world_size=4,
         tp_size=2 if per_rank_engine else 4,
         per_rank_engine=per_rank_engine,
-        canonical_layout=replicas > 1,
+        canonical_layout=canonical_layout,
     )
-    spec = TieringOffloadingSpec(replace(config, canonical_kv_replicas=replicas))
+    spec = TieringOffloadingSpec(config)
 
     region = MagicMock()
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", region)

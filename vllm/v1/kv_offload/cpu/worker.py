@@ -161,7 +161,8 @@ class CopyPlanner:
         """Initialize a CopyPlanner.
 
         Args:
-            cpu_rows: rows of each CPU KV cache tensor, one CPU chunk each.
+            cpu_rows: rows of each CPU KV cache tensor (canonical layout: of
+                each row slot), one CPU chunk each.
             blocks_per_chunk: number of device blocks per CPU chunk.
             layer_refs_per_group: list of CanonicalKVCacheRef per group.
             device_to_cpu: if True, transfer from device to CPU; otherwise CPU
@@ -282,7 +283,8 @@ class CopyPlanner:
         ):
             if plan.num_frags == 0:
                 continue
-            t_idx = data_ref.tensor_idx
+            mapping = data_ref.mapping
+            assert mapping is not None
 
             # 1. Base byte pointer of every block on each side
             ptr_start = dev_ptr_offset + d * group_size
@@ -292,7 +294,7 @@ class CopyPlanner:
                 cpu_block_ids,
                 self.blocks_per_chunk,
                 cpu_bases,
-                self.cpu_rows[t_idx],
+                self.cpu_rows[mapping.slot],
                 skip_count=cpu_skip_count,
             )
 
@@ -304,8 +306,6 @@ class CopyPlanner:
                 block_bases_dst = dev_bases
 
             # 2. On store, keep only the blocks this rank is elected to write
-            mapping = data_ref.mapping
-            assert mapping is not None
             if self.device_to_cpu and mapping.num_writers > 1:
                 block_bases_src, block_bases_dst = self._filter_writer_blocks(
                     block_bases_src,
@@ -423,8 +423,9 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         """Initialize a SingleDirectionOffloadingHandler.
 
         Args:
-            cpu_rows: rows of each CPU KV cache tensor, one CPU chunk each.
-                The caller keeps the memory they address alive.
+            cpu_rows: rows of each CPU KV cache tensor (canonical layout: of
+                each row slot), one CPU chunk each. The caller keeps the
+                memory they address alive.
             blocks_per_chunk: number of device blocks per CPU chunk.
             layer_refs_per_group: list of CanonicalKVCacheRef per group.
             device_to_cpu: if True, transfer from device to CPU; otherwise CPU
