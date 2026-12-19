@@ -83,7 +83,9 @@ def _finish(spec, req_states, slot_by_id):
     spec.on_requests_finished(list(slot_by_id))
 
 
-def _propose(spec, req_states, slots, num_sampled=None, num_rejected=None):
+def _propose(
+    spec, req_states, slots, num_sampled=None, num_rejected=None, seq_lens_ub=None
+):
     n = len(slots)
     max_reqs = req_states.total_len.gpu.shape[0]
     last_sampled = torch.zeros(max_reqs, 1, dtype=torch.int64, device=DEVICE)
@@ -95,6 +97,8 @@ def _propose(spec, req_states, slots, num_sampled=None, num_rejected=None):
         idx_mapping=torch.tensor(slots, dtype=torch.int32, device=DEVICE),
         idx_mapping_np=np.array(slots),
     )
+    if seq_lens_ub is not None:
+        batch.seq_lens_cpu_upper_bound = torch.tensor(seq_lens_ub, dtype=torch.int32)
     if num_sampled is None:
         num_sampled = [1] * n
     if num_rejected is None:
@@ -134,6 +138,74 @@ def test_local_matches_reference(vocab):
             assert drafts[s, : len(ref)].tolist() == ref
             # Filler slots carry the last sampled token.
             assert (drafts[s, len(ref) :] == hist[-1]).all()
+
+
+@pytest.mark.parametrize("vocab", [1, 4, 1000])
+def test_local_bounded_scan_matches_reference(vocab):
+    """Scanning only the blocks covered by seq_lens_cpu_upper_bound (total_len
+    is at most one past it after a bonus token) must find the same drafts,
+    including dense matches (vocab=1) at full depth, block-boundary
+    occurrences, and more scan blocks than one reduction step."""
+    k, depth = 4, 24
+    # block_l=256 and 300 blocks (> 256 reduced per step).
+    max_len = 256 * 300
+    spec, rs = _make(k, depth, 4, max_len, corpus_tokens=0)
+    rng = np.random.default_rng(vocab)
+    lens = [257, 512, 1025, 256 * 290 + 1]
+    hists = []
+    for s, n in enumerate(lens):
+        toks = rng.integers(0, vocab, n)
+        _set(rs, s, toks[:1], toks[1:])
+        hists.append(toks)
+    drafts, num_valid = _propose(
+        spec, rs, list(range(4)), seq_lens_ub=[n - 1 for n in lens]
+    )
+    for s, hist in enumerate(hists):
+        ref = _local_draft(hist, k, depth)
+        assert num_valid[s] == len(ref)
+        assert drafts[s, : len(ref)].tolist() == ref
+
+
+def test_local_bounded_scan_bonus_token_margin():
+    """Grid bound pins the +1 bonus-token margin at a block boundary."""
+    k, depth, max_len = 4, 24, 1024
+    spec, rs = _make(k, depth, 1, max_len, corpus_tokens=0)
+    assert spec.block_l == 256
+
+    # Single 257-token row with vocab=1 and seq_lens_ub=[256]: pos=256 lives in
+    # block 1 and wins as rightmost (num_valid=1); dropping +1 scans only
+    # block 0 and returns pos=255 (num_valid=2).
+    toks = np.zeros(257, dtype=np.int64)
+    _set(rs, 0, toks[:1], toks[1:])
+    drafts, num_valid = _propose(spec, rs, [0], seq_lens_ub=[256])
+    ref = _local_draft(toks, k, depth)
+    assert num_valid[0] == len(ref) == 1
+    assert drafts[0, :1].tolist() == ref
+
+
+@pytest.mark.parametrize("depth", [3, 6])
+def test_local_non_multiple_of_4_depth(depth):
+    """Match length stops at MAX_DEPTH when MAX_DEPTH is not a multiple of 4."""
+    k, max_len = 4, 128
+    spec, rs = _make(k, depth, 2, max_len, corpus_tokens=0)
+    # Earlier occurrence matches depth + 2 tokens; later matches exactly depth.
+    # Capping at depth ties them so the rightmost occurrence must win.
+    suffix = list(range(10, 10 + depth))
+    hist = [99, 98] + suffix + [70, 71, 72, 73] + [1, 2] + suffix + [80, 81, 82, 83]
+    hist += [99, 98] + suffix
+    _set(rs, 0, [], hist)
+    drafts, num_valid = _propose(spec, rs, [0])
+    assert num_valid[0] == k
+    assert drafts[0].tolist() == [80, 81, 82, 83]
+
+    rng = np.random.default_rng(depth)
+    for vocab in (1, 4):
+        toks = rng.integers(0, vocab, 80)
+        _set(rs, 1, [], toks)
+        drafts, num_valid = _propose(spec, rs, [1])
+        ref = _local_draft(toks, k, depth)
+        assert num_valid[0] == len(ref)
+        assert drafts[0, : len(ref)].tolist() == ref
 
 
 @pytest.mark.parametrize("vocab", [16, 1000])
