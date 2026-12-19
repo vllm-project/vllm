@@ -387,6 +387,15 @@ impl EngineCoreLlm {
             {
                 sampling_params.seed = Some(seed.wrapping_add(index.into()));
             }
+            // KV connectors pair the P and D copies of child `index` by this field.
+            // Python's `ParentRequest` sets the same field, so mixed frontends agree.
+            if let Some(kv_transfer_params) = (child.sampling_params.as_mut())
+                .and_then(|sampling_params| sampling_params.extra_args.as_mut())
+                .and_then(|extra_args| extra_args.get_mut("kv_transfer_params"))
+                .and_then(|params| params.as_object_mut())
+            {
+                kv_transfer_params.insert("sampling_index".to_string(), index.into());
+            }
             // A failed submission drops the earlier streams, which aborts them.
             streams.push(
                 self.submit(

@@ -5095,6 +5095,7 @@ def test_scheduler_advertises_transfer_topology(
     [
         ("vllm_version", {}, {"vllm_version": "0.6.1"}, True, True),
         ("nixl_connector_version", {}, {"connector_version": 37}, True, True),
+        ("pre_child_transfer_id", {}, {"connector_version": 20}, True, True),
         ("model_name", {"model": "facebook/opt-350m"}, {}, True, True),
         ("model_revision", {"revision": "main"}, {}, True, True),
         ("dtype", {"dtype": "bfloat16"}, {}, True, True),

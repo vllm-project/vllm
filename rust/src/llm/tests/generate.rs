@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Once};
 use std::time::Duration;
@@ -312,6 +312,118 @@ async fn generate_streams_outputs() {
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
     llm.shutdown().await.unwrap();
+}
+
+/// Runs a two-sample `generate_n` against a mock engine and returns each child's
+/// request id and `extra_args`, in child order.
+async fn generate_two_samples(
+    extra_args: Option<HashMap<String, serde_json::Value>>,
+) -> Vec<(String, Option<HashMap<String, serde_json::Value>>)> {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let (children_tx, children_rx) = oneshot::channel();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-kv-index".to_vec(),
+        move |dealer, push| {
+            Box::pin(async move {
+                let mut children = Vec::new();
+                for _ in 0..2 {
+                    let add = timeout(Duration::from_secs(10), recv_engine_message(dealer))
+                        .await
+                        .expect("the engine got both samples");
+                    assert_eq!(add[0].as_ref(), &[0x00]);
+                    let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                    let extra_args = request.sampling_params.and_then(|params| params.extra_args);
+                    children.push((request.request_id, extra_args));
+                }
+                children.sort_by(|a, b| a.0.cmp(&b.0));
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: children
+                            .iter()
+                            .map(|(request_id, _)| {
+                                request_output(
+                                    request_id,
+                                    vec![1],
+                                    Some(EngineCoreFinishReason::Length),
+                                )
+                            })
+                            .collect(),
+                        finished_requests: Some(
+                            children.iter().map(|(request_id, _)| request_id.clone()).collect(),
+                        ),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+                let _ = children_tx.send(children);
+            })
+        },
+    );
+
+    let llm = connect_async_llm_with_ipc(handshake_address, 0, "test-model", &ipc).await;
+    let mut request = sample_generate_request("req-kv-index", 1);
+    request.sampling_params.extra_args = extra_args;
+    let streams = llm.generate_n(request, NonZeroU32::new(2).unwrap()).await.unwrap();
+    assert_eq!(streams.len(), 2);
+    for mut stream in streams {
+        let output = timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("each sample finished")
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.finish_reason, Some(FinishReason::Length));
+    }
+    let children = children_rx.await.unwrap();
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    llm.shutdown().await.unwrap();
+    children
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generate_n_gives_each_sample_its_kv_transfer_index() {
+    let extra_args = HashMap::from([
+        (
+            "kv_transfer_params".to_string(),
+            serde_json::json!({"transfer_id": "dispatch-1"}),
+        ),
+        ("other".to_string(), serde_json::json!(1)),
+    ]);
+    let children = generate_two_samples(Some(extra_args)).await;
+
+    // A KV connector pairs the P and D copies of a sample by this index.
+    for (index, (request_id, extra_args)) in children.iter().enumerate() {
+        assert!(request_id.starts_with(&format!("{index}_")), "{request_id}");
+        let extra_args = extra_args.as_ref().unwrap();
+        assert_eq!(
+            extra_args["kv_transfer_params"],
+            serde_json::json!({"transfer_id": "dispatch-1", "sampling_index": index})
+        );
+        assert_eq!(extra_args["other"], serde_json::json!(1));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generate_n_leaves_samples_without_kv_transfer_params_alone() {
+    let not_an_object = HashMap::from([(
+        "kv_transfer_params".to_string(),
+        serde_json::json!("not-an-object"),
+    )]);
+    let other_only = HashMap::from([("other".to_string(), serde_json::json!(1))]);
+    for extra_args in [None, Some(not_an_object), Some(other_only)] {
+        let children = generate_two_samples(extra_args.clone()).await;
+        assert!(
+            children.iter().all(|(_, child)| *child == extra_args),
+            "{children:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

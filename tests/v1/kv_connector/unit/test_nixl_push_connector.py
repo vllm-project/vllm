@@ -52,11 +52,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_transfer_id
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     validate_push_block_sizes,
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
 )
+from vllm.sampling_params import SamplingParams
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -678,6 +682,55 @@ class TestPushWriterMatching:
         assert w.start_push_calls == []
 
 
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({"transfer_id": "x"}, "x"),
+        ({"transfer_id": "x", "sampling_index": 0}, "x"),
+        ({"transfer_id": "x", "sampling_index": 2}, "x#2"),
+        ({"transfer_id": "x#2"}, "x%232"),
+        ({"transfer_id": "x%232"}, "x%25232"),
+        ({"transfer_id": "x#2", "sampling_index": 1}, "x%232#1"),
+        ({"transfer_id": "x", "sampling_index": True}, "x"),
+        ({"transfer_id": "x", "sampling_index": -1}, "x"),
+        ({"transfer_id": "x", "sampling_index": 1.0}, "x"),
+        ({"transfer_id": "x", "sampling_index": "1"}, "x"),
+        ({"transfer_id": "", "sampling_index": 2}, None),
+        ({"transfer_id": 7, "sampling_index": 2}, None),
+        ({"sampling_index": 2}, None),
+    ],
+)
+def test_get_transfer_id_suffixes_only_parallel_sampling_children(params, expected):
+    assert get_transfer_id(params) == expected
+
+
+def _sampling_children(
+    parent_id: str, kv_transfer_params: dict[str, Any], n: int
+) -> list[tuple[str, dict[str, Any]]]:
+    """Fan out a request the way the engine does for `n > 1`."""
+    parent = ParentRequest(
+        EngineCoreRequest(
+            request_id=parent_id,
+            external_req_id=parent_id,
+            prompt_token_ids=None,
+            mm_features=None,
+            sampling_params=SamplingParams(
+                n=n, extra_args={"kv_transfer_params": kv_transfer_params}
+            ),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+    )
+    children = []
+    for i in range(n):
+        child_id, child_params = parent.get_child_info(i)
+        children.append((child_id, child_params.extra_args["kv_transfer_params"]))
+    return children
+
+
 class TestPushWriterTransferId:
     def test_pairs_by_transfer_id_when_prefill_finishes_first(self):
         # Given
@@ -752,6 +805,47 @@ class TestPushWriterTransferId:
             for p_id, blocks, reg in w.start_push_calls
         ]
         assert pushes == [(p_1, ([1],), "decode-1"), (p_2, ([2],), "decode-2")]
+
+    def test_parallel_sampling_children_registering_first_each_get_a_push(self):
+        """With `n = 2` the children share the router's transfer_id, and D
+        registers both before P finishes."""
+        # Given
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        d_parent = _make_request(request_id="cmpl-r-0-dddddddd", transfer_id="xfer-n")
+        p_parent = _make_request(
+            request_id="cmpl-r-0-aaaaaaaa", is_d_side=False, transfer_id="xfer-n"
+        )
+        d_children = _sampling_children(
+            d_parent.request_id, d_parent.kv_transfer_params, n=2
+        )
+        p_children = _sampling_children(
+            p_parent.request_id, p_parent.kv_transfer_params, n=2
+        )
+        w = _StubWriterWorker.fresh()
+        for i, (d_id, d_params) in enumerate(d_children):
+            d_req = _make_request(request_id=d_id)
+            d_req.kv_transfer_params = d_params
+            sched.update_state_after_alloc(
+                d_req, _BlocksMock(([100 + i],)), num_external_tokens=16
+            )
+            reg = sched._push_pending_registrations.pop(d_id)
+            w._handle_push_reg_notif(
+                PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg)
+            )
+
+        # When
+        for i, (p_id, p_params) in enumerate(p_children):
+            p_req = _make_request(request_id=p_id, is_d_side=False)
+            p_req.kv_transfer_params = p_params
+            sched.request_finished(p_req, ([i],))
+            blocks, transfer_id = sched._newly_finished_push_blocks.pop(p_id)
+            w._handle_finished_blocks(p_id, blocks, transfer_id)
+
+        # Then
+        pushes = [(p_id, reg["request_id"]) for p_id, _, reg in w.start_push_calls]
+        assert pushes == [(p, d) for (p, _), (d, _) in zip(p_children, d_children)]
+        assert w._push_finished_blocks == {}
 
     def test_registration_without_transfer_id_is_dropped(self, caplog):
         # Given

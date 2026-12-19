@@ -81,10 +81,18 @@ class ParentRequest:
         # Build child sampling_params
         child_sampling_params = copy(self.sampling_params)
         child_sampling_params.n = 1
-        if seed is None:
+        extra_args = self.sampling_params.extra_args or {}
+        kv_transfer_params = extra_args.get("kv_transfer_params")
+        if isinstance(kv_transfer_params, dict):
+            # KV connectors pair the P and D copies of child `index` by this field.
+            child_sampling_params.extra_args = {
+                **extra_args,
+                "kv_transfer_params": {**kv_transfer_params, "sampling_index": index},
+            }
+        elif seed is None:
             # Cache child sampling_params for later reuse
             self.cached_child_sampling_params = child_sampling_params
-        else:
+        if seed is not None:
             # Each child gets a clone with a unique seed
             child_sampling_params.seed = seed + index
         return child_sampling_params
