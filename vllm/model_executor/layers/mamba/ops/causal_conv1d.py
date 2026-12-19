@@ -568,27 +568,10 @@ def causal_conv1d_fn(
     if isinstance(activation, bool) and activation:
         activation = "silu"
 
-    args = None
     # Store original dtype to cast back at the end
     original_x_dtype = x.dtype
     x = x.to(conv_states.dtype)
     out = torch.empty_like(x)
-    if metadata is not None:
-        nums_dict = metadata.nums_dict
-        args = nums_dict
-        batch_ptr = metadata.batch_ptr
-        token_chunk_offset_ptr = metadata.token_chunk_offset_ptr
-    else:
-        seqlens = query_start_loc.diff().to("cpu")
-        args = seqlens
-        MAX_NUM_PROGRAMS = 1024
-
-        batch_ptr = torch.full(
-            (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=x.device
-        )  # tracking which seq-idx the Triton program is handling
-        token_chunk_offset_ptr = torch.full(
-            (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=x.device
-        )  # tracking BLOCK_M-based index in the sequence the Triton program is handling
 
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
     dim, cu_seqlen = x.shape
@@ -652,75 +635,49 @@ def causal_conv1d_fn(
         assert is_channel_last, "Need to run in channel-last layout"
 
     if metadata is None:
-
-        def num_program(META, seqlens):
-            tot = 0
-
-            mlist = []
-            offsetlist = []
-
-            nums = -(-seqlens // META["BLOCK_M"])
-
-            tot = nums.sum().item()
-            mlist = np.repeat(np.arange(len(nums)), nums)
-            for num in nums:
-                offsetlist.extend(
-                    range(num)
-                )  # chunk-idx if a sequence is split into multiple chunks
-
-            if META["batch_ptr"].nelement() < len(mlist):
-                newlen = len(mlist) + 1
-                META["batch_ptr"].resize_(newlen).fill_(PAD_SLOT_ID)
-                META["token_chunk_offset_ptr"].resize_(newlen).fill_(PAD_SLOT_ID)
-
-            if META["batch_ptr"].nelement() >= len(mlist):
-                META["batch_ptr"][0 : len(mlist)].copy_(
-                    torch.from_numpy(np.array(mlist))
-                )
-                META["token_chunk_offset_ptr"][0 : len(mlist)].copy_(
-                    torch.from_numpy(np.array(offsetlist))
-                )
-
-            META["batch_ptr"] = META["batch_ptr"].to(META["x_ptr"].device)
-            META["token_chunk_offset_ptr"] = META["token_chunk_offset_ptr"].to(
-                META["x_ptr"].device
-            )
-            return tot
-    else:
-
-        def num_program(META, nums_dict):
-            tot = nums_dict[META["BLOCK_M"]]["tot"]
-
-            mlist = nums_dict[META["BLOCK_M"]]["mlist"]
-            mlist_len = nums_dict[META["BLOCK_M"]]["mlist_len"]
-
-            offsetlist = nums_dict[META["BLOCK_M"]]["offsetlist"]
-
-            if nums_dict[META["BLOCK_M"]]["batch_ptr"] is not None:
-                META["batch_ptr"] = nums_dict[META["BLOCK_M"]]["batch_ptr"]
-                META["token_chunk_offset_ptr"] = nums_dict[META["BLOCK_M"]][
-                    "token_chunk_offset_ptr"
-                ]
-            else:
-                if META["batch_ptr"].nelement() < mlist_len:
-                    newlen = mlist_len + 1
-                    META["batch_ptr"].resize_(newlen).fill_(PAD_SLOT_ID)
-                    META["token_chunk_offset_ptr"].resize_(newlen).fill_(PAD_SLOT_ID)
-
-                if META["batch_ptr"].nelement() >= mlist_len:
-                    META["batch_ptr"][0:mlist_len].copy_(mlist)
-                    META["token_chunk_offset_ptr"][0:mlist_len].copy_(offsetlist)
-            return tot
-
-    def grid(META):
-        return (
-            num_program(META, args),
-            triton.cdiv(dim, META["BLOCK_N"]),
+        seqlens = query_start_loc.diff().to("cpu")
+        nums = -(-seqlens // BLOCK_M)
+        tot = int(nums.sum().item())
+        mlist = np.repeat(np.arange(len(nums), dtype=np.int32), nums)
+        offsetlist = [i for num in nums for i in range(num)]
+        batch_ptr = torch.from_numpy(mlist).to(x.device)
+        token_chunk_offset_ptr = torch.tensor(
+            offsetlist, dtype=torch.int32, device=x.device
         )
+    else:
+        block_meta = metadata.nums_dict[BLOCK_M]
+        tot = block_meta["tot"]
+        if block_meta["batch_ptr"] is not None:
+            batch_ptr = block_meta["batch_ptr"]
+            token_chunk_offset_ptr = block_meta["token_chunk_offset_ptr"]
+        else:
+            mlist = block_meta["mlist"]
+            mlist_len = block_meta["mlist_len"]
+            offsetlist = block_meta["offsetlist"]
+            batch_ptr = getattr(metadata, "batch_ptr", None)
+            token_chunk_offset_ptr = getattr(metadata, "token_chunk_offset_ptr", None)
+            if (
+                batch_ptr is None
+                or token_chunk_offset_ptr is None
+                or batch_ptr.device != x.device
+                or token_chunk_offset_ptr.device != x.device
+                or batch_ptr.nelement() < mlist_len
+                or token_chunk_offset_ptr.nelement() < mlist_len
+            ):
+                batch_ptr = torch.empty(mlist_len, dtype=torch.int32, device=x.device)
+                token_chunk_offset_ptr = torch.empty(
+                    mlist_len, dtype=torch.int32, device=x.device
+                )
+            batch_ptr[0:mlist_len].copy_(mlist)
+            token_chunk_offset_ptr[0:mlist_len].copy_(offsetlist)
 
     if batch_ptr.device != x.device:
         batch_ptr = batch_ptr.to(x.device)
+    if token_chunk_offset_ptr.device != x.device:
         token_chunk_offset_ptr = token_chunk_offset_ptr.to(x.device)
+
+    def grid(META):
+        return (tot, triton.cdiv(dim, META["BLOCK_N"]))
 
     _causal_conv1d_fwd_kernel[grid](
         # Pointers to matrices
