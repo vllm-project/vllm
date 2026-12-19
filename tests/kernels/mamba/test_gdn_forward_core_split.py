@@ -19,7 +19,7 @@ from tests.v1.attention.utils import (
     create_common_attn_metadata,
     create_vllm_config,
 )
-from vllm.config import set_current_vllm_config
+from vllm.config import SpeculativeConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.gdn.olmo_gdn_linear_attn import (
     OlmoHybridGatedDeltaNetAttention,
@@ -353,3 +353,115 @@ def test_flashinfer_prefill_correctness(
     in_batch[meta.non_spec_state_indices_tensor.long()] = True
     torch.testing.assert_close(ssm[in_batch], ssm_ref[in_batch], atol=atol, rtol=rtol)
     assert torch.equal(ssm[~in_batch], ssm_state[~in_batch])
+
+
+@pytest.mark.parametrize(
+    "backend,entrypoint,use_replayssm",
+    [
+        (None, "fused_norm", False),
+        pytest.param("flashinfer", "fused_norm", False, marks=requires_flashinfer_gdn),
+        (None, "core", True),
+        pytest.param("flashinfer", "fused_norm", True, marks=requires_flashinfer_gdn),
+    ],
+    ids=["triton-mtp", "flashinfer-mtp", "triton-replayssm", "flashinfer-replayssm"],
+)
+@torch.inference_mode()
+def test_spec_mixed_contiguous_matches_gather_scatter(
+    dist_init, backend, entrypoint, use_replayssm
+):
+    """Contiguous spec-prefix mixed batches match gather/scatter for both fused
+    CUDA MTP and ReplaySSM (outputs and all state/ring tensors)."""
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    num_spec, num_spec_reqs, decode_len, prefill_lens = 3, 4, 4, [1, 300, 77]
+    cfg = _make_vllm_config("qwen", backend)
+    cfg.cache_config.mamba_ssm_cache_dtype = "float32"
+    cfg.cache_config.use_replayssm = use_replayssm
+    cfg.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=num_spec
+    )
+    hf = cfg.model_config.hf_text_config
+    h, hv = hf.linear_num_key_heads, hf.linear_num_value_heads
+    k, v = hf.linear_key_head_dim, hf.linear_value_head_dim
+    conv_dim, value_dim = 2 * h * k + hv * v, hv * v
+    batch = BatchSpec(
+        seq_lens=[64 + decode_len] * num_spec_reqs + [65, 300, 114],
+        query_lens=[decode_len] * num_spec_reqs + prefill_lens,
+    )
+    num_reqs, num_actual_tokens = batch.batch_size, batch.compute_num_tokens()
+    num_padded_tokens = num_actual_tokens + 8
+    bt_cols = 1 if use_replayssm else num_spec + 2
+    block_table = 1 + torch.arange(
+        num_reqs * bt_cols, dtype=torch.int32, device=device
+    ).view(num_reqs, bt_cols)
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, device).replace(
+        block_table_tensor=block_table
+    )
+    pool_size = num_reqs * bt_cols + 1
+    a_log = 0.1 * torch.randn(hv, dtype=torch.float32, device=device)
+    dt_bias = 0.1 * torch.randn_like(a_log)
+    conv_weight = 0.1 * torch.randn(conv_dim, 1, 4, dtype=torch.bfloat16, device=device)
+    norm_weight = 1 + 0.1 * torch.randn(v, device=device)
+    mixed_qkvz = 0.1 * torch.randn(
+        num_padded_tokens, conv_dim + value_dim, dtype=torch.bfloat16, device=device
+    )
+    ba = 0.1 * torch.randn(
+        num_padded_tokens, 2 * hv, dtype=torch.bfloat16, device=device
+    )
+    probe = _build_layer(
+        cfg, "qwen", torch.empty(0), torch.empty(0), a_log, dt_bias, conv_weight
+    )
+    shapes, dtypes = probe.get_state_shape(), probe.get_state_dtype()
+    init_states = tuple(
+        torch.full((pool_size, *s), 2, dtype=dt, device=device)
+        if dt == torch.int32
+        else (0.05 * torch.randn(pool_size, *s, device=device)).to(dt)
+        for s, dt in zip(shapes, dtypes)
+    )
+    with set_current_vllm_config(cfg):
+        builder = GDNAttentionMetadataBuilder(
+            MambaSpec(block_size=BLOCK_SIZE, shapes=shapes, dtypes=dtypes),
+            [PREFIX],
+            cfg,
+            device,
+        )
+        meta_fast = builder.build(
+            0,
+            common,
+            num_accepted_tokens=torch.randint(
+                1, num_spec + 2, (num_reqs,), dtype=torch.int32, device=device
+            ),
+            num_decode_draft_tokens_cpu=torch.tensor(
+                [num_spec] * num_spec_reqs + [-1] * len(prefill_lens), dtype=torch.int32
+            ),
+        )
+    assert meta_fast.is_spec_prefix_contiguous
+    meta_gather = dataclasses.replace(meta_fast, is_spec_prefix_contiguous=False)
+
+    outputs, caches = [], []
+    for meta in (meta_fast, meta_gather):
+        states = tuple(t.clone() for t in init_states)
+        layer = _build_layer(
+            cfg, "qwen", states[0], states[1], a_log, dt_bias, conv_weight
+        )
+        layer.kv_cache = states
+        layer.load_state_dict({"norm.weight": norm_weight}, strict=False)
+        out = torch.full(
+            (num_padded_tokens, hv, v), torch.nan, dtype=torch.bfloat16, device=device
+        )
+        with (
+            set_current_vllm_config(cfg),
+            set_forward_context({layer.prefix: meta}, cfg),
+        ):
+            if entrypoint == "fused_norm":
+                layer._forward_core_fused_norm_packed(mixed_qkvz.clone(), ba, out)
+            else:
+                b, a = layer.split_ba(ba)
+                layer._forward_core(mixed_qkvz[:, :conv_dim].clone(), b, a, out)
+        outputs.append(out[:num_actual_tokens])
+        caches.append(layer.kv_cache)
+
+    tol = 0.0 if use_replayssm else 3e-2
+    torch.testing.assert_close(outputs[0], outputs[1], atol=tol, rtol=tol)
+    for fast_s, ref_s in zip(caches[0], caches[1]):
+        torch.testing.assert_close(fast_s, ref_s, atol=tol, rtol=tol)
