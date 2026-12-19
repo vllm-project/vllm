@@ -45,6 +45,9 @@ pub struct AppState {
     /// `system_fingerprint` of chat and completion responses, fixed at
     /// startup.
     pub system_fingerprint: Option<String>,
+    /// Role of a chat completion message that starts a new turn
+    /// (`--response-role`).
+    pub response_role: String,
     /// CORS settings applied to every HTTP response.
     pub cors: CorsConfig,
     /// HTTP access log settings.
@@ -90,6 +93,7 @@ impl AppState {
             chat,
             api_server_options: ApiServerOptions::default(),
             system_fingerprint: None,
+            response_role: "assistant".to_string(),
             cors: CorsConfig::default(),
             access_log: AccessLogConfig::default(),
             server_info: None,
@@ -124,6 +128,12 @@ impl AppState {
     /// Set the `system_fingerprint` of chat and completion responses.
     pub fn with_system_fingerprint(mut self, system_fingerprint: Option<String>) -> Self {
         self.system_fingerprint = system_fingerprint;
+        self
+    }
+
+    /// Set the role of a chat completion message that starts a new turn.
+    pub fn with_response_role(mut self, response_role: String) -> Self {
+        self.response_role = response_role;
         self
     }
 
