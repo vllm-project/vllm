@@ -220,3 +220,41 @@ def test_mllama4_vit_compilation(vllm_runner, monkeypatch):
         ),
     ):
         pass
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not CUDA or ROCm"
+)
+@pytest.mark.parametrize(
+    ("compile_mm_encoder", "expected_models"),
+    [
+        # WhisperDecoder registers 1 compiled module.
+        # Enabling encoder compilation adds one per WhisperEncoderLayer
+        # (4 for openai/whisper-tiny).
+        pytest.param(False, 1, id="disabled"),
+        pytest.param(True, 5, id="enabled"),
+    ],
+)
+@create_new_process_for_each_test("spawn")
+def test_whisper_compilation(
+    vllm_runner, monkeypatch, compile_mm_encoder: bool, expected_models: int
+):
+    """Test that Whisper encoder layers compile only when enabled."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+    with (
+        compilation_counter.expect(num_models_seen=expected_models),
+        vllm_runner(
+            "openai/whisper-tiny",
+            dtype="half",
+            max_model_len=448,
+            limit_mm_per_prompt={"audio": 1},
+            gpu_memory_utilization=0.5,
+            compilation_config={
+                "mode": CompilationMode.VLLM_COMPILE,
+                "compile_mm_encoder": compile_mm_encoder,
+                "cudagraph_mode": CUDAGraphMode.NONE,
+            },
+        ) as _,
+    ):
+        pass
