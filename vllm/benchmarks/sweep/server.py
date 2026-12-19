@@ -50,6 +50,9 @@ class ServerProcess:
         self.stop()
 
     def start(self, *, log: BinaryIO | None = None, dev_mode: bool = True) -> None:
+        if self.is_server_ready(timeout=1.0):
+            raise RuntimeError(f"{self.server_address} already answers")
+
         stdout: BinaryIO | int | None = log
         if log is None and not self.show_stdout:
             stdout = subprocess.DEVNULL
@@ -141,13 +144,16 @@ class ServerProcess:
         request_timeout: float | None = None,
     ) -> None:
         start_time = time.monotonic()
-        while not self.is_server_ready(timeout=request_timeout):
-            # Check if server process has crashed
+        while True:
+            ready = self.is_server_ready(timeout=request_timeout)
+            # A dead process means any answer came from another server
             if self._server_process.poll() is not None:
                 returncode = self._server_process.returncode
                 raise RuntimeError(
                     f"Server process crashed with return code {returncode}"
                 )
+            if ready:
+                return
             if time.monotonic() - start_time > timeout:
                 raise TimeoutError(
                     f"Server failed to become ready within {timeout} seconds."
