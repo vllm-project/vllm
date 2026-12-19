@@ -28,10 +28,11 @@ logger = init_logger(__name__)
 
 
 class AiterFlyDSLMxfp8LinearKernel(Mxfp8LinearKernel):
-    """MXFP8 linear on AITER's tuned FlyDSL GEMM (gfx950).
+    """MXFP8 linear on AITER's tuned FlyDSL GEMM (gfx950, gfx1250).
 
     Weights are (16, 16)-preshuffled once at load; activation and weight
-    scales stay row-major E8M0, [M, K / 32] and [N, K / 32]. Activations are
+    scales stay row-major E8M0, [M, K / 32] and [N, K / 32], except the weight
+    scales on gfx1250, which take AITER's 32x4 shuffle. Activations are
     MXFP8-quantized here, or arrive pre-quantized as a `QuantizedActivation`
     with the same row-major scales.
     """
@@ -71,11 +72,15 @@ class AiterFlyDSLMxfp8LinearKernel(Mxfp8LinearKernel):
         replace_parameter(
             layer, "weight", rocm_aiter_ops.shuffle_weight(weight.contiguous())
         )
-        replace_parameter(
-            layer,
-            "weight_scale",
-            weight_scale.contiguous().view(torch.float8_e8m0fnu),
-        )
+        weight_scale = weight_scale.contiguous().view(torch.float8_e8m0fnu)
+        from vllm.platforms.rocm import on_gfx1250
+
+        if on_gfx1250():
+            # AITER's gfx1250 MXFP8 GEMM reads 32x4-shuffled weight scales.
+            from aiter.ops.shuffle import shuffle_mxfp8fp4_scale
+
+            weight_scale = shuffle_mxfp8fp4_scale(weight_scale)
+        replace_parameter(layer, "weight_scale", weight_scale)
 
     def input_quant_key(self) -> QuantKey:
         # Row-major [M, K // 32] E8M0 scales, as RocmDotScaledMxfp8LinearKernel
