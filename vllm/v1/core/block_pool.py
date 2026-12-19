@@ -395,6 +395,7 @@ class BlockPool:
             group_idx=kv_cache_group_id,
             session_id=request.session_id,
             lookahead_token_ids=lookahead_token_ids,
+            kv_epoch=request.kv_epoch,
         )
 
     def emit_cached_block_events(
@@ -593,6 +594,7 @@ class BlockPool:
                     ]
                     if self.num_hash_lookahead_tokens
                     else None,
+                    kv_epoch=request.kv_epoch,
                 )
             )
         return block_hash_with_group_id

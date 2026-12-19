@@ -144,6 +144,10 @@ pub struct BlockStored {
     /// None when lookahead hashing is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookahead_token_ids: Option<Vec<Vec<u32>>>,
+    /// KV epoch the block hashes chain from, usually the weight version. None
+    /// means no epoch was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_epoch: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
