@@ -1610,3 +1610,78 @@ class TestMalformedDsmlNoise:
         assert output.tool_calls[0]["name"] == "get_weather"
         assert json.loads(output.tool_calls[0]["arguments"]) == {"city": "Seoul"}
         assert "DSML" not in (output.content or "")
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("prompt_token_ids", "text", "expected_reasoning", "expected_content"),
+    [
+        # continue_final_message: the current turn already closed reasoning.
+        ([54, 100, 55, 50, 101, 51, 102], "12", "", "12"),
+        # Reasoning-only continue_final_message: <think> stays open in this turn.
+        ([54, 100, 55, 50, 101], "Plan.</think>12", "Plan.", "12"),
+        # A closed block in an earlier turn does not end this turn's reasoning,
+        # even when the new turn boundary (<|Assistant|>) is not followed by <think>.
+        (
+            [54, 100, 55, 50, 101, 51, 102, 54, 103, 55],
+            "Plan.</think>12",
+            "Plan.",
+            "12",
+        ),
+        (
+            [54, 100, 55, 50, 101, 51, 102, 54, 103, 55, 50],
+            "Plan.</think>12",
+            "Plan.",
+            "12",
+        ),
+    ],
+)
+def test_prompt_closed_reasoning_is_scoped_to_current_turn(
+    streaming,
+    prompt_token_ids,
+    text,
+    expected_reasoning,
+    expected_content,
+):
+    vocab = {
+        DSML_THINK_START: _THINK_START_ID,
+        DSML_THINK_END: _THINK_END_ID,
+        "<｜User｜>": 54,
+        "<｜Assistant｜>": 55,
+    }
+    tokens: list[tuple[int, str]] = []
+    pos = 0
+    next_id = 100
+    while pos < len(text):
+        match = next((t for t in vocab if text.startswith(t, pos)), None)
+        if match:
+            tokens.append((vocab[match], match))
+            pos += len(match)
+        else:
+            tokens.append((next_id, text[pos]))
+            next_id += 1
+            pos += 1
+    tokenizer = MockTokenizer(vocab=vocab, tokens=tokens)
+    parser = _DeepSeekV4Delegating(tokenizer, chat_template_kwargs={"thinking": True})
+    output_ids = [tid for tid, _ in tokens]
+    if streaming:
+        output = collect_output(
+            replay_streaming(
+                parser,
+                tokens,
+                chunk_size=1,
+                finished_on_last=True,
+                prompt_token_ids=prompt_token_ids,
+            )
+        )
+        reasoning, content = output.reasoning, output.content
+    else:
+        parser.set_prompt_token_ids(prompt_token_ids)
+        reasoning, content, _ = parser.parse(
+            text, _test_request(), model_output_token_ids=output_ids
+        )
+    assert (reasoning or "") == expected_reasoning
+    assert content == expected_content
+    assert (parser.reasoning_parser.count_reasoning_tokens(output_ids) == 0) == (
+        not expected_reasoning
+    )
