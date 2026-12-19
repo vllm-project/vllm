@@ -39,6 +39,8 @@ steps:
   - vllm/model_executor/kernels/linear/mxfp4/zentorch.py
   - vllm/model_executor/kernels/linear/zentorch_utils.py
   - vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py
+  - vllm/model_executor/layers/mamba/ops/gather_initial_states.py
+  - vllm/model_executor/layers/mamba/ops/scatter_states.py
   - tests/kernels/mamba/cpu/test_cpu_gdn_ops.py
   - tests/kernels/mamba/test_cpu_short_conv.py
   - tests/kernels/mamba/test_causal_conv1d.py

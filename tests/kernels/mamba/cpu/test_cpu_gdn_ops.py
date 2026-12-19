@@ -10,9 +10,15 @@ import torch.nn.functional as F
 
 import vllm._cpu_ops as ops
 from vllm.model_executor.layers.mamba.ops.cpu import gdn_attention
+from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
+    gather_initial_states,
+)
+from vllm.model_executor.layers.mamba.ops.scatter_states import scatter_states
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)
@@ -1810,3 +1816,28 @@ def test_spec_decode_unpacked_conv_weight_stash():
     )
 
     torch.testing.assert_close(out_cpp, out_torch, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="requires Triton CPU")
+def test_fp16_gather_prefill_states():
+    state = torch.arange(4 * 3 * 16, dtype=torch.float16).reshape(4, 3, 16)
+    indices = torch.tensor([3, 2, 1], dtype=torch.int32)
+    has_initial_state = torch.tensor([True, False, True])
+
+    expected = state[indices]
+    expected[~has_initial_state] = 0
+    gathered = gather_initial_states(state, indices, has_initial_state)
+    torch.testing.assert_close(gathered, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="requires Triton CPU")
+def test_fp16_scatter_prefill_states():
+    state = torch.arange(4 * 3 * 16, dtype=torch.float16).reshape(4, 3, 16)
+    src = torch.arange(-144, 0, dtype=torch.float16).reshape(3, 3, 16)
+    indices = torch.tensor([3, NULL_BLOCK_ID, 1], dtype=torch.int32)
+
+    expected = state.clone()
+    valid = indices != NULL_BLOCK_ID
+    expected[indices[valid]] = src[valid]
+    scatter_states(state, src, indices)
+    torch.testing.assert_close(state, expected, atol=0, rtol=0)
