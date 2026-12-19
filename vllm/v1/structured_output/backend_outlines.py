@@ -41,9 +41,14 @@ class OutlinesBackend(StructuredOutputBackend):
         self.cache = get_outlines_cache()
 
     def _compile_index(
-        self, regex_string: str, vocabulary: OutlinesVocabulary
+        self,
+        regex_string: str,
+        vocabulary: OutlinesVocabulary,
+        cache_salt: str | None = None,
     ) -> oc.Index:
         cache_key = f"{vocabulary._hash}_{regex_string}"
+        if cache_salt is not None:
+            cache_key = f"{cache_salt}_{cache_key}"
         if cache_key in self.cache:
             return self.cache[cache_key]
 
@@ -60,6 +65,7 @@ class OutlinesBackend(StructuredOutputBackend):
         request_type: StructuredOutputOptions,
         grammar_spec: str,
         stop_token_ids: set[int] | None = None,
+        cache_salt: str | None = None,
     ) -> StructuredOutputGrammar:
         if request_type == StructuredOutputOptions.JSON:
             regex = json_schema.build_regex_from_schema(grammar_spec)
@@ -73,7 +79,7 @@ class OutlinesBackend(StructuredOutputBackend):
             raise ValueError(
                 f"Invalid request type for Outlines backend ({request_type!s})"
             )
-        index = self._compile_index(regex, self.vocabulary)
+        index = self._compile_index(regex, self.vocabulary, cache_salt)
         max_rollback_tokens = (
             self.vllm_config.speculative_config.num_speculative_tokens
             if self.vllm_config.speculative_config is not None

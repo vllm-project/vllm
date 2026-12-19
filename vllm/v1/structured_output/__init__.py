@@ -174,18 +174,32 @@ class StructuredOutputManager:
 
         grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
         if self._use_async_grammar_compilation:
-            grammar = self.executor.submit(self._create_grammar, request, backend)
+            grammar = self.executor.submit(
+                self._create_grammar,
+                request,
+                backend,
+                self._request_cache_salt(request),
+            )
         else:
             try:
-                grammar = self._create_grammar(request, backend)
+                grammar = self._create_grammar(
+                    request, backend, self._request_cache_salt(request)
+                )
             except Exception as e:
                 grammar = Future()
                 grammar.set_exception(e)
         request.structured_output_request.grammar = grammar
 
+    def _request_cache_salt(self, request: "Request") -> str | None:
+        if not self.vllm_config.structured_outputs_config.grammar_cache_salt_isolation:
+            return None
+        return request.cache_salt
+
     @staticmethod
     def _create_grammar(
-        request: "Request", backend: StructuredOutputBackend
+        request: "Request",
+        backend: StructuredOutputBackend,
+        cache_salt: str | None = None,
     ) -> StructuredOutputGrammar:
         struct_request = request.structured_output_request
         assert struct_request is not None
@@ -201,7 +215,10 @@ class StructuredOutputManager:
                 else None
             )
             return backend.compile_grammar(
-                request_type, grammar_spec, stop_token_ids=stop_token_ids
+                request_type,
+                grammar_spec,
+                stop_token_ids=stop_token_ids,
+                cache_salt=cache_salt,
             )
         except Exception:
             logger.exception(

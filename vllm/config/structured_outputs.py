@@ -28,6 +28,12 @@ class StructuredOutputsConfig:
     """If `True`, the `guidance` backend will not use `additionalProperties`
     in the JSON schema. This is only supported for the `guidance` backend and
     is used to better align its behaviour with `outlines` and `xgrammar`."""
+    grammar_cache_salt_isolation: bool = True
+    """If `True`, a request's `cache_salt` scopes the compiled-grammar
+    cache of the structured-output backends, so requests with different
+    salts do not share compiled grammars. If `False`, requests with
+    different salts share compiled grammars, as before this option
+    existed."""
     reasoning_parser: str = ""
     """Select the reasoning parser depending on the model that you're using.
     This is used to parse the reasoning content into OpenAI API format."""
