@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Test that we handle a startup Error and shutdown."""
 
+import subprocess
+import sys
+
 import pytest
 
 from tests.conftest import VllmRunner
@@ -116,6 +119,30 @@ def test_llm_delete(
             devices=list(range(tensor_parallel_size)),
             threshold_bytes=SHUTDOWN_TEST_THRESHOLD_BYTES,
         )
+
+
+@pytest.mark.timeout(SHUTDOWN_TEST_TIMEOUT_SEC)
+@pytest.mark.parametrize("model", MODELS)
+def test_llm_shutdown_at_exit(model: str) -> None:
+    """Test that a process exits cleanly, without reporting an engine failure,
+    when its LLM is still alive at interpreter exit. Prompt logprobs of a long
+    prompt make the last output hold zero-copy tensors."""
+    script = (
+        "from vllm import LLM, SamplingParams\n"
+        "from vllm.config import KernelConfig\n"
+        f"llm = LLM({model!r}, enforce_eager=True,\n"
+        "    kernel_config=KernelConfig(enable_jit_warmup=False))\n"
+        "llm.generate('Hello my name is ' * 16,\n"
+        "    SamplingParams(max_tokens=1, prompt_logprobs=1))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout[-4000:]
+    assert "engine core exited unexpectedly" not in result.stdout
 
 
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
