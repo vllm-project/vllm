@@ -8,6 +8,7 @@ from typing import Literal
 
 import torch
 
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.mamba.abstract import (
@@ -129,40 +130,6 @@ def build_flashinfer_kda_checkpoint_plan(
     )
 
 
-def compute_prefill_has_any_initial_state(
-    m: CommonAttentionMetadata,
-    num_decodes: int,
-    spec_sequence_masks_cpu: torch.Tensor | None,
-) -> bool | None:
-    """Return False iff all active prefill requests are guaranteed fresh on CPU.
-
-    Uses ``seq_lens_cpu_upper_bound - query_lens_cpu`` so async scheduling and
-    speculative decode never suffer false negatives or D2H synchronizations.
-    Returns ``None`` when CPU sequence length upper bounds are unavailable.
-    """
-    seq_lens_ub = m.seq_lens_cpu_upper_bound
-    if seq_lens_ub is None:
-        return None
-    query_lens_cpu = m.query_start_loc_cpu.diff()
-    if seq_lens_ub.shape[0] < query_lens_cpu.shape[0]:
-        return None
-    prior_ub = seq_lens_ub[: query_lens_cpu.shape[0]] - query_lens_cpu
-    if spec_sequence_masks_cpu is not None:
-        mask = ~spec_sequence_masks_cpu
-        prefill_prior_ub = prior_ub[mask]
-        prefill_qlen = query_lens_cpu[mask]
-    elif num_decodes > 0:
-        prefill_prior_ub = prior_ub[num_decodes:]
-        prefill_qlen = query_lens_cpu[num_decodes:]
-    else:
-        prefill_prior_ub = prior_ub
-        prefill_qlen = query_lens_cpu
-    active = prefill_qlen > 0
-    if not bool(active.any().item()):
-        return False
-    return bool((prefill_prior_ub[active] > 0).any().item())
-
-
 class GDNAttentionBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
@@ -197,6 +164,9 @@ class GDNAttentionMetadata:
     # for AITER's fused FlyDSL prefill.
     aiter_checkpoint_chunk_indices: torch.Tensor | None = None
     has_initial_state: torch.Tensor | None = None
+    # Batch invariance: the conv metadata covers the prefills only, and decodes
+    # take the decode conv kernel, as in a decode-only step.
+    convolve_decodes_separately: bool = False
 
     spec_query_start_loc: torch.Tensor | None = None  # shape: [num_spec_decodes + 1,]
     non_spec_query_start_loc: torch.Tensor | None = (
@@ -231,8 +201,8 @@ class GDNAttentionMetadata:
     prefill_query_start_loc: torch.Tensor | None = None
     prefill_state_indices: torch.Tensor | None = None
     prefill_has_initial_state: torch.Tensor | None = None
-    # CPU-computed upper bound indicating whether any prefill request carries
-    # prior recurrent state (False => all fresh, enables zero-gather fast path).
+    # False guarantees fresh state for all active prefill rows. True is an
+    # upper bound, and None means no prefill or no usable CPU bound.
     prefill_has_any_initial_state: bool | None = None
     aiter_prefill_metadata: object | None = None
 
@@ -671,6 +641,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         prefill_query_start_loc: torch.Tensor | None = None
         prefill_state_indices: torch.Tensor | None = None
         prefill_has_initial_state: torch.Tensor | None = None
+        prefill_has_any_initial_state: bool | None = None
         aiter_prefill_metadata: object | None = None
         if num_prefills > 0:
             # In a mixed non-spec batch, decodes are peeled off to the recurrent
@@ -714,7 +685,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     query_start_loc.device,
                 )
 
-        prefill_has_any_initial_state: bool | None = None
+        convolve_decodes_separately = (
+            envs.VLLM_BATCH_INVARIANT
+            and spec_sequence_masks is None
+            and num_prefills > 0
+            and num_decodes > 0
+        )
         if num_prefills > 0:
             context_lens_tensor = m.compute_num_computed_tokens()
             has_initial_state = context_lens_tensor > 0
@@ -723,7 +699,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 assert non_spec_query_start_loc_cpu is not None
             nums_dict, batch_ptr, token_chunk_offset_ptr = (
                 compute_causal_conv1d_metadata(
-                    non_spec_query_start_loc_cpu,
+                    prefill_query_start_loc_cpu
+                    if convolve_decodes_separately
+                    else non_spec_query_start_loc_cpu,
                     device=query_start_loc.device,
                 )
             )
@@ -735,11 +713,14 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_has_initial_state = has_initial_state[num_decodes:]
             else:
                 prefill_has_initial_state = has_initial_state
-            prefill_has_any_initial_state = (
-                compute_prefill_has_any_initial_state(
-                    m, num_decodes, spec_sequence_masks_cpu
-                )
-            )
+
+            upper_bound = m.seq_lens_cpu_upper_bound
+            if upper_bound is not None and len(upper_bound) >= len(query_lens_cpu):
+                prior = upper_bound[: len(query_lens_cpu)] > query_lens_cpu
+                prior &= query_lens_cpu > 0
+                if spec_sequence_masks_cpu is not None:
+                    prior &= ~spec_sequence_masks_cpu
+                prefill_has_any_initial_state = bool(prior[num_decodes:].any())
         else:
             has_initial_state = None
 
@@ -893,6 +874,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             flashinfer_checkpoint_plan=flashinfer_checkpoint_plan,
             aiter_checkpoint_chunk_indices=aiter_checkpoint_chunk_indices,
             has_initial_state=has_initial_state,
+            convolve_decodes_separately=convolve_decodes_separately,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             prefill_query_start_loc=prefill_query_start_loc,

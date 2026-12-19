@@ -26,7 +26,6 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
     build_flashinfer_kda_checkpoint_plan,
-    compute_prefill_has_any_initial_state,
     plan_flashinfer_checkpoints,
 )
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
@@ -291,6 +290,25 @@ def test_update_block_table_matches_build(
         # FULL graph state indices land in this group's own buffers.
         if full_cuda_graph and meta.num_prefills == 0 and actual is not None:
             assert actual.data_ptr() == getattr(dst, field).data_ptr()
+
+
+@pytest.mark.parametrize(
+    "seq_lens, query_lens, drafts, expected",
+    [
+        ([40, 50], [1, 50], None, False),
+        ([40, 100], [1, 50], None, True),
+        ([80, 50, 16], [3, 50, 0], [2, -1, -1], False),
+        ([80, 100, 16], [3, 50, 0], [2, -1, -1], True),
+        ([80, 65], [3, 1], [2, -1], True),
+        ([80, 96], [3, 3], [2, 2], None),
+    ],
+)
+def test_prefill_has_any_initial_state(seq_lens, query_lens, drafts, expected):
+    """Ignore decode and padding rows, but include reclassified one-token rows."""
+    builder = _create_gdn_builder(2 if drafts else 0)
+    batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
+    meta = _build(builder, batch, drafts)
+    assert meta.prefill_has_any_initial_state is expected
 
 
 def test_has_initial_state_after_reclassification():
@@ -844,66 +862,3 @@ def test_flashinfer_kda_prefill_warmup_keys():
         Key(-5.0, torch.bfloat16, False, False),
         Key(-5.0, torch.bfloat16, False, True),
     ]
-
-
-def test_compute_prefill_has_any_initial_state_cpu_upper_bound():
-    from types import SimpleNamespace
-
-    # 1. All fresh prefills (seq_len_ub == query_len).
-    m_fresh = SimpleNamespace(
-        query_start_loc_cpu=torch.tensor([0, 512, 1024], dtype=torch.int32),
-        seq_lens_cpu_upper_bound=torch.tensor([512, 512], dtype=torch.int32),
-    )
-    assert compute_prefill_has_any_initial_state(m_fresh, 0, None) is False
-
-    # 2. Resumed chunked prefill with prior context.
-    m_chunk = SimpleNamespace(
-        query_start_loc_cpu=torch.tensor([0, 512, 1024], dtype=torch.int32),
-        seq_lens_cpu_upper_bound=torch.tensor([512, 1024], dtype=torch.int32),
-    )
-    assert compute_prefill_has_any_initial_state(m_chunk, 0, None) is True
-
-    # 3. Mixed decodes (prior state) + fresh prefills -> prefills are fresh.
-    m_mixed = SimpleNamespace(
-        query_start_loc_cpu=torch.tensor([0, 1, 2, 514, 1026], dtype=torch.int32),
-        seq_lens_cpu_upper_bound=torch.tensor(
-            [100, 200, 512, 512], dtype=torch.int32
-        ),
-    )
-    assert compute_prefill_has_any_initial_state(m_mixed, 2, None) is False
-
-    # 4. Mixed spec-decodes + fresh prefill + trailing zero-len pad.
-    m_spec_fresh = SimpleNamespace(
-        query_start_loc_cpu=torch.tensor([0, 4, 516, 516], dtype=torch.int32),
-        seq_lens_cpu_upper_bound=torch.tensor([128, 512, 99], dtype=torch.int32),
-    )
-    spec_mask = torch.tensor([True, False, False], dtype=torch.bool)
-    assert (
-        compute_prefill_has_any_initial_state(m_spec_fresh, 0, spec_mask)
-        is False
-    )
-
-    # 5. Mixed spec-decodes + resumed chunked prefill.
-    m_spec_resumed = SimpleNamespace(
-        query_start_loc_cpu=torch.tensor([0, 4, 516], dtype=torch.int32),
-        seq_lens_cpu_upper_bound=torch.tensor([128, 1024], dtype=torch.int32),
-    )
-    spec_mask_2 = torch.tensor([True, False], dtype=torch.bool)
-    assert (
-        compute_prefill_has_any_initial_state(m_spec_resumed, 0, spec_mask_2)
-        is True
-    )
-
-    # 6. Missing CPU upper bound falls back conservatively to None.
-    m_none = SimpleNamespace(
-        query_start_loc_cpu=torch.tensor([0, 512], dtype=torch.int32),
-        seq_lens_cpu_upper_bound=None,
-    )
-    assert compute_prefill_has_any_initial_state(m_none, 0, None) is None
-
-    # 7. Upper bound shorter than query_lens falls back conservatively to None.
-    m_short = SimpleNamespace(
-        query_start_loc_cpu=torch.tensor([0, 512, 1024], dtype=torch.int32),
-        seq_lens_cpu_upper_bound=torch.tensor([512], dtype=torch.int32),
-    )
-    assert compute_prefill_has_any_initial_state(m_short, 0, None) is None

@@ -243,7 +243,7 @@ impl MuseUnifiedParser {
         output: &mut UnifiedParserOutput,
     ) -> Result<()> {
         match event {
-            MuseEvent::Text => output.push_text(piece.text),
+            MuseEvent::Text => output.push_text(piece),
             MuseEvent::Reasoning => output.push_reasoning(piece),
             MuseEvent::Skip => {}
             MuseEvent::SegmentHeader { recipient } => {
@@ -379,7 +379,7 @@ impl UnifiedParser for MuseUnifiedParser {
             // visible text, matching how other unified parsers treat
             // incomplete output.
             MuseMode::Header { .. } | MuseMode::Text => {
-                output.push_text(self.buffer.take().text);
+                output.push_text(self.buffer.take());
             }
             MuseMode::Reasoning => output.push_reasoning(self.buffer.take()),
             MuseMode::Skip | MuseMode::Done => self.buffer.clear(),
@@ -392,10 +392,10 @@ impl UnifiedParser for MuseUnifiedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = MuseMode::default();
         self.emitted_call_count = 0;
-        self.buffer.take().text
+        self.buffer.take()
     }
 }
 
@@ -673,10 +673,8 @@ fn admits_only_string(parameters: &Value, key: &str) -> bool {
 /// Types the schema of parameter `key` admits; empty when unconstrained.
 fn parameter_types(parameters: &Value, key: &str) -> Vec<JsonType> {
     let root = SchemaRoot::new(parameters);
-    root.resolved()
-        .get("properties")
-        .and_then(|properties| properties.get(key))
-        .or_else(|| root.resolved().get("additionalProperties"))
+    root.object()
+        .property(key)
         .and_then(|schema| schema_types(root, schema))
         .unwrap_or_default()
 }
@@ -776,7 +774,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(text) => Some(text.as_str()),
+                    UnifiedParserEvent::Text(piece) => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -786,7 +784,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Reasoning(text) => Some(text.text.as_str()),
+                    UnifiedParserEvent::Reasoning(piece) => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -1509,7 +1507,7 @@ mod tests {
 
         let raw = parser.reset();
 
-        assert_eq!(raw, "<|eo");
+        assert_eq!(raw.text, "<|eo");
 
         output = parser.parse_chunk(&format!(" to=user{MESSAGE}again")).unwrap();
         output.append(parser.finish().unwrap());
@@ -1603,7 +1601,10 @@ mod tests {
                     },
                 ),
                 Text(
-                    "Checking. ",
+                    DecodedText {
+                        text: "Checking. ",
+                        attributions: [],
+                    },
                 ),
                 ToolCall(
                     ToolCallDelta {
@@ -1621,7 +1622,10 @@ mod tests {
                     },
                 ),
                 Text(
-                    "Done.",
+                    DecodedText {
+                        text: "Done.",
+                        attributions: [],
+                    },
                 ),
             ]
         "#]]
@@ -1774,5 +1778,44 @@ mod tests {
                 assert_eq!(value, case[2], "{schema} {key} {raw:?}");
             }
         }
+    }
+
+    #[test]
+    fn answer_with_calls_is_refused_without_a_tool_grammar() {
+        use xgrammar_structural_tag::ToolChoice;
+        use xgrammar_structural_tag::format::Format;
+
+        use crate::output_grammar::{OutputGrammarContext, OutputGrammarError};
+
+        let tools = [Tool {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: json!({"type": "object"}),
+            strict: None,
+            defer_loading: None,
+        }];
+        let answer = Format::json_schema(json!({"type": "object"}));
+        let parser = MuseUnifiedParser::new(&tools, Arc::new(tokenizer())).unwrap();
+        let build = |tool_choice: &ToolChoice, answer: Option<&Format>| {
+            parser.build_output_grammar(&OutputGrammarContext {
+                tools: &tools,
+                tool_choice,
+                tool_strict_level: Default::default(),
+                parallel_tool_calls: true,
+                answer,
+            })
+        };
+        for tool_choice in [ToolChoice::auto(), ToolChoice::required()] {
+            assert!(
+                matches!(
+                    build(&tool_choice, Some(&answer)),
+                    Err(OutputGrammarError::UnsupportedRequest(_))
+                ),
+                "{tool_choice:?}"
+            );
+            assert!(build(&tool_choice, None).unwrap().is_none());
+        }
+        // Without calls the request keeps its own constraint.
+        assert!(build(&ToolChoice::none(), Some(&answer)).unwrap().is_none());
     }
 }
