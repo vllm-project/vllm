@@ -53,6 +53,7 @@ applies, else [layerwise reload](layerwise.md).
 | Backend | Transport | Use Case |
 | ------- | --------- | -------- |
 | [NCCL](engines/nccl.md) | NCCL broadcast | Separate GPUs for training and inference |
+| [torch_dist](engines/nccl.md#torch_dist) | `torch.distributed` broadcast (`xccl` on XPU) | The NCCL protocol on accelerators without NCCL (Intel XPU) |
 | [IPC](engines/ipc.md) | CUDA IPC handles | Colocated training and inference on same GPU |
 | [inproc](engines/inproc.md) | Tensors passed by reference | Trainer and vLLM worker in the same process (`external_launcher`) |
 | [sparse_nccl](engines/nccl.md#sparse-nccl) | NCCL broadcast | Checkpoint-coordinate sparse weight patches |
@@ -76,7 +77,7 @@ from vllm.config import WeightTransferConfig
 
 llm = LLM(
     model="my-model",
-    # Other backends: "ipc", "inproc", "sparse_nccl", "sharded_rdt", "sharded_nixl", "nccl_m2n", "modelexpress".
+    # Other backends: "torch_dist", "ipc", "inproc", "sparse_nccl", "sharded_rdt", "sharded_nixl", "nccl_m2n", "modelexpress".
     weight_transfer_config=WeightTransferConfig(backend="nccl"),
 )
 ```

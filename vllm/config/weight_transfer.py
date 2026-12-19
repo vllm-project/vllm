@@ -12,6 +12,7 @@ class WeightTransferConfig:
     backend: (
         Literal[
             "nccl",
+            "torch_dist",
             "ipc",
             "sparse_nccl",
             "sparse_disk",
