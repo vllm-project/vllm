@@ -111,7 +111,12 @@ impl InferenceServiceImpl {
                 let mm_features = self
                     .state
                     .chat
-                    .prepare_media(media, &mut token_ids, mm_cache.as_ref())
+                    .prepare_media(
+                        media,
+                        &mut token_ids,
+                        mm_cache.as_ref(),
+                        text_request.cache_salt.as_deref(),
+                    )
                     .await
                     .map_err(chat_error_to_status)?;
                 text_request.prompt = Prompt::TokenIds(token_ids);

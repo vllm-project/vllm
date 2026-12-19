@@ -81,6 +81,7 @@ async fn prepares_engine_inputs_like_python_processor() {
             ModelDtype::BFloat16,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
