@@ -42,6 +42,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.mla.prefill.aiter_flydsl_fp8 import (
     AiterFlyDSLFP8PrefillBackend,
 )
+from vllm.v1.attention.backends.mla.rocm_mla_decode_prep import try_cat_pad
 from vllm.v1.attention.backends.mla.triton_mla import _compute_num_kv_splits
 from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
@@ -3885,8 +3886,16 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
                 decode.attn_out_dtype,
             )
 
+        mla_padded_q = None
         if type(q) is tuple:
-            q = torch.cat(q, dim=-1)
+            if decode.asm_decode_num_heads <= self._decode_num_heads:
+                mla_padded_q = try_cat_pad(
+                    q[0],
+                    q[1],
+                    decode.padded_num_heads
+                    or AiterMLAHelper.get_actual_mla_num_heads(self._decode_num_heads),
+                )
+            q = q[0] if mla_padded_q is not None else torch.cat(q, dim=-1)
 
         assert isinstance(q, torch.Tensor)
         assert decode.paged_kv_indptr is not None
@@ -3913,9 +3922,10 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
                 decode.padded_num_heads
                 or AiterMLAHelper.get_actual_mla_num_heads(self._decode_num_heads)
             )
-            mla_padded_q = AiterMLAHelper.get_mla_padded_q(
-                self._decode_num_heads, q, target_heads=mla_num_heads
-            )
+            if mla_padded_q is None:
+                mla_padded_q = AiterMLAHelper.get_mla_padded_q(
+                    self._decode_num_heads, q, target_heads=mla_num_heads
+                )
         o = torch.empty(
             B,
             mla_num_heads,
