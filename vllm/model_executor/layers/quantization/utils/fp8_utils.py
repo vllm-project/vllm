@@ -1193,15 +1193,29 @@ def requant_weight_ue8m0_inplace(
         s_old.copy_(s_requant)
 
 
-def _upcast_e8m0_to_fp32(scale: torch.Tensor) -> torch.Tensor:
-    """Upcast E8M0 (exponent-only) scale to float32.
+# OCP MX E8M0 codes that do not decode to `code << 23`: code 0 is `2**-127`,
+# a float32 subnormal, and code 255 is NaN.
+_E8M0_MIN_FP32_BITS = 0x00400000
+_E8M0_NAN_FP32_BITS = 0x7FC00000
 
-    E8M0 stores only the 8-bit biased exponent (bias=127). To convert
-    to float32 we place those 8 bits into the exponent field of an
-    IEEE-754 float32 (bits 23-30) with sign=0 and mantissa=0.
+
+def _upcast_e8m0_to_fp32(scale: torch.Tensor) -> torch.Tensor:
+    """Upcast OCP MX E8M0 (exponent-only) scales to float32.
+
+    The 8-bit biased exponent (bias 127) occupies the exponent field of a
+    float32 (bits 23-30) with sign and mantissa zero. The two endpoints follow
+    the MX spec instead of that pattern: code 0 is `2**-127`, a float32
+    subnormal, and code 255 is NaN.
+
+    Args:
+        scale: E8M0 codes, `torch.uint8` or `torch.float8_e8m0fnu`.
+
+    Returns:
+        The float32 scales, with the shape and device of `scale`.
     """
-    exp_bits = scale.view(torch.uint8).to(torch.int32)
-    fp32_bits = exp_bits << 23
+    exp_bits = scale.contiguous().view(torch.uint8).to(torch.int32)
+    fp32_bits = torch.where(exp_bits == 0, _E8M0_MIN_FP32_BITS, exp_bits << 23)
+    fp32_bits = torch.where(exp_bits == 0xFF, _E8M0_NAN_FP32_BITS, fp32_bits)
     return fp32_bits.view(torch.float32)
 
 
