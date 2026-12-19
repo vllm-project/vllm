@@ -90,6 +90,33 @@ def _misaligned_clone(x: torch.Tensor) -> torch.Tensor:
     return view.view(x.shape).copy_(x)
 
 
+@pytest.mark.parametrize(
+    "use_smem_schedule", [False, True], ids=["register", "smem"]
+)
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Native CUDA/ROCm kernel required",
+)
+def test_per_token_group_quant_fp8_non_ue8m0_tie_rounds_like_division(
+    use_smem_schedule: bool,
+):
+    """FP32-scale FP8 ties use per-element division in both kernel schedules."""
+    device = current_platform.device_type
+    x = torch.zeros((1, 128), device=device, dtype=torch.bfloat16)
+    x[0, 0] = 3.25
+    x[0, 1] = 1.21875
+    if use_smem_schedule:
+        x = _misaligned_clone(x)
+
+    out_q, scale = fp8_utils.per_token_group_quant_fp8(x, 128, use_ue8m0=False)
+
+    expected_scale = torch.tensor(3.25 / 448.0, device=device, dtype=torch.float32)
+    assert torch.equal(scale, expected_scale.reshape_as(scale))
+    fp8_min, fp8_max = get_fp8_min_max()
+    expected_q = (x.float() / scale).clamp(fp8_min, fp8_max).to(out_q.dtype)
+    assert torch.equal(out_q.view(torch.uint8), expected_q.view(torch.uint8))
+
+
 @pytest.mark.parametrize("shape", [(1, 128), (333, 128), (1024, 6144)])
 @pytest.mark.parametrize("column_major", [False, True])
 @pytest.mark.parametrize("scale_ue8m0", [False, True])
