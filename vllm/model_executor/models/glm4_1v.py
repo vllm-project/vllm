@@ -920,8 +920,7 @@ class Glm4vVisionTransformer(nn.Module):
         x = self.patch_embed(x)
         x = self.post_conv_layernorm(x)
 
-        pos_embeds = encoder_metadata["pos_embeds"]
-        x = x + pos_embeds
+        x = x + encoder_metadata.pop("pos_embeds")
 
         # transformers
         x = x.unsqueeze(1)
