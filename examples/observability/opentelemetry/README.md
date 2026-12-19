@@ -54,6 +54,25 @@
 1. Clicking on a trace will show its spans and their tags. In this demo, each trace has 2 spans. One from the dummy client containing the prompt text and one from vLLM containing metadata about the request.
 ![Spans details](https://i.imgur.com/OPf6CBL.png)
 
+## Worker startup
+
+With `--otlp-traces-endpoint`, vLLM exports startup spans when each worker
+finishes warming up. Open the loading trace in Jaeger, filter by
+`vllm.worker.rank` and expand a phase such as `torch.compile` or `JIT warmup`.
+
+Each phase reports nonzero wall time for each kind of kernel work as
+`vllm.startup.<kind>.seconds`. The kinds are `triton_compile`,
+`triton_cache_load`, `triton_autotune` and `flashinfer_jit`. For example,
+`vllm.startup.triton_compile.seconds` counts overlapping compiles once and
+includes compiles in child spans.
+
+The innermost phase active when a kernel operation finishes gets an event
+named after the operation kind. `vllm.kernel.name` and
+`vllm.kernel.duration_seconds` identify the kernel and its full duration.
+The OpenTelemetry SDK keeps up to 128 events per span by default
+(`OTEL_SPAN_EVENT_COUNT_LIMIT`). The wall times include all recorded
+operations even when the SDK drops individual events.
+
 ## Exporter Protocol
 
 OpenTelemetry supports either `grpc` or `http/protobuf` as the transport protocol for trace data in the exporter.
