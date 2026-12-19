@@ -1291,10 +1291,6 @@ class RocmPlatform(Platform):
         return True
 
     @classmethod
-    def is_navi(cls) -> bool:
-        return "gfx1" in _GCN_ARCH
-
-    @classmethod
     def enable_multi_stream_overlap(
         cls,
         aux_stream_list: list[torch.cuda.Stream] | None,
