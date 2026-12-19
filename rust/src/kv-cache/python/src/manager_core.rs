@@ -671,6 +671,28 @@ impl KVCacheManagerCore {
         block_hashes=None,
         processed_computed_tokens=0,
         num_prompt_tokens=None,
+    ))]
+    fn cache_retained_blocks(
+        &mut self,
+        request_id: &str,
+        block_hashes: Option<&Bound<'_, PyAny>>,
+        processed_computed_tokens: usize,
+        num_prompt_tokens: Option<usize>,
+    ) -> Result<()> {
+        let py_hashes = block_hashes.map(PyBlockHashes::new);
+        Ok(self.coordinator.cache_retained_blocks(
+            request_id,
+            py_hashes.as_ref().map(|h| h as &dyn BlockHashSource),
+            processed_computed_tokens,
+            num_prompt_tokens,
+        )?)
+    }
+
+    #[pyo3(signature = (
+        request_id,
+        block_hashes=None,
+        processed_computed_tokens=0,
+        num_prompt_tokens=None,
         shared_prefix_boundary=0,
         is_finished_normally=false,
     ))]
@@ -853,6 +875,18 @@ impl KVCacheManagerCore {
 
     fn get_block_ids(&self, request_id: &str) -> Vec<Vec<u32>> {
         self.coordinator.get_block_ids(request_id)
+    }
+
+    fn get_block_ids_from_token(&self, request_id: &str, start_token: usize) -> Vec<Vec<u32>> {
+        self.coordinator.get_block_ids_from_token(request_id, start_token)
+    }
+
+    fn get_block_ids_from_first_of(
+        &self,
+        request_id: &str,
+        block_ids: Vec<Vec<u32>>,
+    ) -> Option<Vec<Vec<u32>>> {
+        self.coordinator.get_block_ids_from_first_of(request_id, &block_ids)
     }
 
     fn get_group_block_ids(&self, request_id: &str, group_id: usize) -> Option<Vec<u32>> {

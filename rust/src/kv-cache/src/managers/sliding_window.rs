@@ -317,19 +317,9 @@ impl SingleTypeManager for SlidingWindowManager {
         self.allocate_new_blocks_with_unbacked(pool, outputs, coord, req_id, num_tokens, 0)
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
+    fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
         self.partial_hits.remove(&req_id);
-        if let Some(state) = self.requests.remove(&req_id) {
-            pool.release(state.table.live_slice().iter().copied().rev())?;
-        }
-        Ok(())
-    }
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
-        self.partial_hits.remove(&req_id);
-        if let Some(state) = self.requests.remove(&req_id) {
-            out.extend_from_slice(state.table.live_slice());
-        }
+        self.requests.remove(&req_id).map_or_else(BlockTable::default, |s| s.table)
     }
 
     fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
@@ -637,14 +627,9 @@ impl TailBackedSlidingWindow {
         Ok(())
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
+    fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
         self.released_prefix_blocks.remove(&req_id);
-        self.inner.free(pool, req_id)
-    }
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
-        self.released_prefix_blocks.remove(&req_id);
-        self.inner.pop_blocks_for_free(req_id, out);
+        self.inner.pop_blocks_for_free(req_id)
     }
 }
 
@@ -798,12 +783,8 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
             .allocate_new_blocks_with_unbacked(pool, outputs, coord, req_id, num_tokens, unbacked)
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
-        self.tb.free(pool, req_id)
-    }
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
-        self.tb.pop_blocks_for_free(req_id, out);
+    fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
+        self.tb.pop_blocks_for_free(req_id)
     }
 
     fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
@@ -1172,12 +1153,8 @@ impl SingleTypeManager for SparseSlidingWindowManager {
         Ok(Some(BlockTable::from_dense(entries)))
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
-        self.tb.free(pool, req_id)
-    }
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
-        self.tb.pop_blocks_for_free(req_id, out);
+    fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
+        self.tb.pop_blocks_for_free(req_id)
     }
 
     fn request_block_slice(&self, req_id: ReqId) -> &[u32] {

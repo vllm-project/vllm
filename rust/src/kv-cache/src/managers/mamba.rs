@@ -623,6 +623,59 @@ impl SingleTypeManager for MambaManager {
         Ok((!returned.is_empty()).then_some(returned))
     }
 
+    fn cache_retained_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        coord: &CoordConfig,
+        ctx: &FreeContext<'_>,
+    ) -> Result<()> {
+        if !self.enable_prefix_caching
+            || !coord.enable_caching
+            || !self.requests.contains_key(&ctx.req_id)
+        {
+            return Ok(());
+        }
+        let hash_bs = coord.hash_block_size;
+        let num_hashed_tokens = ctx.hash_len * hash_bs;
+        if self.keep_decode_resume_state(coord)
+            && let (Some(bh), Some(prompt_tokens)) = (ctx.block_hashes, ctx.num_prompt_tokens)
+            && let Some(idx) = self.decode_resume_block_idx(
+                coord,
+                ctx.req_id,
+                ctx.processed_computed_tokens,
+                prompt_tokens,
+            )
+        {
+            let block_id = self.requests[&ctx.req_id].table.get(idx).unwrap_or(0);
+            if block_id != 0
+                && pool.cache_key(block_id).is_none()
+                && num_hashed_tokens >= (idx + 1) * self.block_size
+            {
+                let hash_idx = coord.group_hash_index(self.block_size, idx);
+                let block_hash = bh.extract_boxed(hash_idx)?;
+                pool.cache(
+                    block_id,
+                    CacheKey::new(self.group_id, block_hash.clone()),
+                    (idx + 1) * self.block_size,
+                    true,
+                )?;
+                if pool.tracks_events() {
+                    pool.record_full_blocks_stored(
+                        self.group_id,
+                        self.block_size,
+                        idx,
+                        idx + 1,
+                        vec![idx],
+                    );
+                }
+                if let Some(state) = self.requests.get_mut(&ctx.req_id) {
+                    Self::record_tip(state, (idx + 1) * self.block_size, block_hash);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn cache_blocks_on_free(
         &mut self,
         pool: &mut BlockPool,
@@ -633,45 +686,8 @@ impl SingleTypeManager for MambaManager {
         if !self.enable_prefix_caching {
             return Ok(());
         }
+        self.cache_retained_blocks(pool, coord, ctx)?;
         if coord.enable_caching && self.requests.contains_key(&ctx.req_id) {
-            let hash_bs = coord.hash_block_size;
-            let num_hashed_tokens = ctx.hash_len * hash_bs;
-            if self.keep_decode_resume_state(coord)
-                && let (Some(bh), Some(prompt_tokens)) = (ctx.block_hashes, ctx.num_prompt_tokens)
-                && let Some(idx) = self.decode_resume_block_idx(
-                    coord,
-                    ctx.req_id,
-                    ctx.processed_computed_tokens,
-                    prompt_tokens,
-                )
-            {
-                let block_id = self.requests[&ctx.req_id].table.get(idx).unwrap_or(0);
-                if block_id != 0
-                    && pool.cache_key(block_id).is_none()
-                    && num_hashed_tokens >= (idx + 1) * self.block_size
-                {
-                    let hash_idx = coord.group_hash_index(self.block_size, idx);
-                    let block_hash = bh.extract_boxed(hash_idx)?;
-                    pool.cache(
-                        block_id,
-                        CacheKey::new(self.group_id, block_hash.clone()),
-                        (idx + 1) * self.block_size,
-                        true,
-                    )?;
-                    if pool.tracks_events() {
-                        pool.record_full_blocks_stored(
-                            self.group_id,
-                            self.block_size,
-                            idx,
-                            idx + 1,
-                            vec![idx],
-                        );
-                    }
-                    if let Some(state) = self.requests.get_mut(&ctx.req_id) {
-                        Self::record_tip(state, (idx + 1) * self.block_size, block_hash);
-                    }
-                }
-            }
             self.deprioritize_superseded_state(pool, coord, ctx)?;
         }
 
@@ -688,17 +704,8 @@ impl SingleTypeManager for MambaManager {
         Ok(())
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
-        if let Some(state) = self.requests.remove(&req_id) {
-            pool.release(state.table.live_slice().iter().copied().rev())?;
-        }
-        Ok(())
-    }
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
-        if let Some(state) = self.requests.remove(&req_id) {
-            out.extend_from_slice(state.table.live_slice());
-        }
+    fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
+        self.requests.remove(&req_id).map_or_else(BlockTable::default, |s| s.table)
     }
 
     fn request_block_slice(&self, req_id: ReqId) -> &[u32] {

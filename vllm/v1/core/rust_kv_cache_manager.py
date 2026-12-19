@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 from vllm.distributed.kv_events import (
@@ -1761,6 +1761,19 @@ class RustKVCacheManager:
             return KVCacheBlockIds._from_nonempty_lists(result, self.block_pool.blocks)
         return _NativeKVCacheBlocks(result, self.block_pool.blocks)
 
+    def cache_retained_blocks(self, request: Request) -> None:
+        if not self.enable_caching:
+            return
+        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        self._core.cache_retained_blocks(
+            request.request_id,
+            request.block_hashes if self._has_prefix_cached_mamba else None,
+            processed,
+            request.num_prompt_tokens,
+        )
+        if self._has_post_hooks:
+            self._flush_post_hooks(request)
+
     def free(self, request: Request) -> None:
         self._core.free(*self._free_args(request))
         if self._has_post_hooks:
@@ -1822,6 +1835,26 @@ class RustKVCacheManager:
                 strict=True,
             )
         )
+
+    def get_block_ids_from_token(
+        self, request_id: str, start_token: int
+    ) -> tuple[list[int], ...]:
+        return tuple(self._core.get_block_ids_from_token(request_id, start_token))
+
+    def get_block_ids_from_first_of(
+        self, request_id: str, block_ids: Sequence[Collection[int]]
+    ) -> tuple[list[int], ...] | None:
+        result = self._core.get_block_ids_from_first_of(
+            request_id, [list(group) for group in block_ids]
+        )
+        return tuple(result) if result is not None else None
+
+    def evict_blocks_by_group(self, block_ids: Sequence[set[int]]) -> None:
+        for _, ids in zip(range(self._num_groups), block_ids):
+            if ids:
+                self._core.evict_blocks(list(ids))
+        if self._has_post_hooks:
+            self._flush_post_hooks()
 
     def estimate_cached_tokens(self, request: Request) -> int:
         return self._core.estimate_cached_tokens(request.request_id)

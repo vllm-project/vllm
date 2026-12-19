@@ -188,19 +188,9 @@ impl SingleTypeManager for ChunkedLocalManager {
         Ok((!allocated.is_empty()).then(|| BlockTable::from_tail(0, allocated)))
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
+    fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
         self.partial_hits.remove(&req_id);
-        if let Some(state) = self.requests.remove(&req_id) {
-            pool.release(state.table.live_slice().iter().copied().rev())?;
-        }
-        Ok(())
-    }
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
-        self.partial_hits.remove(&req_id);
-        if let Some(state) = self.requests.remove(&req_id) {
-            out.extend_from_slice(state.table.live_slice());
-        }
+        self.requests.remove(&req_id).map_or_else(BlockTable::default, |s| s.table)
     }
 
     fn request_block_slice(&self, req_id: ReqId) -> &[u32] {

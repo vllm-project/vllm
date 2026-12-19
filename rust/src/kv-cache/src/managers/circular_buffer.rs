@@ -100,17 +100,10 @@ impl SingleTypeManager for CircularBufferManager {
         }
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
-        if let Some(block_id) = self.req_to_block.remove(&req_id) {
-            pool.release_one(block_id)?;
-        }
-        Ok(())
-    }
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
-        if let Some(block_id) = self.req_to_block.remove(&req_id) {
-            out.push(block_id);
-        }
+    fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
+        self.req_to_block
+            .remove(&req_id)
+            .map_or_else(BlockTable::default, |id| BlockTable::from_dense(vec![id]))
     }
 
     fn request_block_slice(&self, req_id: ReqId) -> &[u32] {

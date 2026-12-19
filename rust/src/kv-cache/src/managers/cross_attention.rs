@@ -44,6 +44,10 @@ impl SingleTypeManager for CrossAttentionManager {
         self.block_size
     }
 
+    fn is_cross_attention(&self) -> bool {
+        true
+    }
+
     fn get_num_blocks_to_allocate(
         &self,
         _pool: &BlockPool,
@@ -117,17 +121,8 @@ impl SingleTypeManager for CrossAttentionManager {
         Ok(Some(BlockTable::from_tail(0, allocated)))
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
-        if let Some(table) = self.req_to_blocks.remove(&req_id) {
-            pool.release(table.live_slice().iter().copied().rev())?;
-        }
-        Ok(())
-    }
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
-        if let Some(table) = self.req_to_blocks.remove(&req_id) {
-            out.extend_from_slice(table.live_slice());
-        }
+    fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
+        self.req_to_blocks.remove(&req_id).unwrap_or_default()
     }
 
     fn request_block_slice(&self, req_id: ReqId) -> &[u32] {

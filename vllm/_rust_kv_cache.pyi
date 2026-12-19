@@ -173,6 +173,13 @@ class KVCacheManagerCore:
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
     ) -> None: ...
+    def cache_retained_blocks(
+        self,
+        request_id: str,
+        block_hashes: Sequence[bytes] | None = None,
+        processed_computed_tokens: int = 0,
+        num_prompt_tokens: int | None = None,
+    ) -> None: ...
     def free(
         self,
         request_id: str,
@@ -210,6 +217,12 @@ class KVCacheManagerCore:
     ) -> list[list[int]]: ...
     def count_hashed_view(self, view: NativeBlockView) -> list[int]: ...
     def get_block_ids(self, request_id: str) -> list[list[int]]: ...
+    def get_block_ids_from_token(
+        self, request_id: str, start_token: int
+    ) -> list[list[int]]: ...
+    def get_block_ids_from_first_of(
+        self, request_id: str, block_ids: Sequence[Sequence[int]]
+    ) -> list[list[int]] | None: ...
     def get_group_block_ids(
         self, request_id: str, group_id: int
     ) -> list[int] | None: ...

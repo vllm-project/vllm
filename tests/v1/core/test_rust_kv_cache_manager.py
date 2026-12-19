@@ -1429,7 +1429,7 @@ def test_rust_kv_connector_and_metrics_match_python():
         fa_bid = r0_ids[0][0]
         mgr.evict_blocks({r0_ids[1][3]})
         popped = mgr.pop_blocks_for_free(r0)
-        mgr.free_blocks(reversed(popped))
+        mgr.free_blocks(popped)
         assert mgr.get_num_free_blocks() == initial_free
         mgr.touch_block_ids([fa_bid])
         assert mgr.get_num_free_blocks() == initial_free - 1
@@ -3874,8 +3874,8 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                         ]
                         deferred.append(
                             (
-                                list(reversed(py_pop)),
-                                list(reversed(rs_pop)),
+                                py_pop,
+                                rs_pop,
                                 step_num + rng.randint(1, 2),
                             )
                         )
@@ -3899,14 +3899,17 @@ def test_rust_differential_fuzz_real_models(model_arch: str):
                 assert rs.finalize_partial_tail_offloads(
                     r_rs
                 ) == py.finalize_partial_tail_offloads(r_py)
+                if rng.random() < 0.5:
+                    py.cache_retained_blocks(r_py)
+                    rs.cache_retained_blocks(r_rs)
                 if rng.random() < 0.35:
                     py_pop = py.pop_blocks_for_free(r_py)
                     rs_pop = rs.pop_blocks_for_free(r_rs)
                     assert [b.block_id for b in rs_pop] == [b.block_id for b in py_pop]
                     deferred.append(
                         (
-                            list(reversed(py_pop)),
-                            list(reversed(rs_pop)),
+                            py_pop,
+                            rs_pop,
                             step_num + rng.randint(1, 2),
                         )
                     )
@@ -4243,7 +4246,7 @@ def test_rust_mamba_same_step_preemption_free_queue_parity(deferred_free: bool):
                 b.block_id
                 for b in mgr.block_pool.free_block_queue.get_all_free_blocks()
             ]
-            mgr.free_blocks(reversed(popped))
+            mgr.free_blocks(popped)
         else:
             popped_ids = None
             mid_fq = None
@@ -4802,3 +4805,220 @@ else:
         check=False,
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("enable_caching", [True, False])
+def test_rust_hybrid_interleaved_free_and_pop_parity(enable_caching):
+    """Verify Rust matches Python's #63851 tail-first hybrid free ordering
+    (interleaved by descending token end when caching, group-wise otherwise)."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    def run(mgr_cls):
+        cfg = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(
+                    ["full"],
+                    AttentionSpec(
+                        block_size=16,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float16,
+                    ),
+                ),
+                new_kv_cache_group(
+                    ["swa"],
+                    SlidingWindowManager.layer_config(
+                        AttentionSpec(
+                            block_size=32,
+                            num_kv_heads=1,
+                            head_size=1,
+                            dtype=torch.float16,
+                        ),
+                        sliding_window=32,
+                    ),
+                ),
+            ],
+        )
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=256,
+            scheduler_block_size=32,
+            hash_block_size=16,
+            enable_caching=enable_caching,
+        )
+        r0 = make_request("r0", list(range(96)), 16, sha256)
+        assert mgr.allocate_slots(r0, 96) is not None
+        r0.num_computed_tokens = 96
+        mgr.remove_skipped_blocks("r0", 96)
+        popped = mgr.pop_blocks_for_free(r0)
+        popped_ids = [b.block_id for b in popped]
+        mgr.free_blocks(popped)
+        fq_after_pop = [
+            b.block_id for b in mgr.block_pool.free_block_queue.get_all_free_blocks()
+        ]
+
+        r1 = make_request("r1", list(range(200, 296)), 16, sha256)
+        assert mgr.allocate_slots(r1, 96) is not None
+        r1.num_computed_tokens = 96
+        mgr.free(r1)
+        fq_after_free = [
+            b.block_id for b in mgr.block_pool.free_block_queue.get_all_free_blocks()
+        ]
+        return popped_ids, fq_after_pop, fq_after_free
+
+    assert run(RustKVCacheManager) == run(KVCacheManager)
+
+
+@pytest.mark.cpu_test
+def test_rust_cache_retained_blocks_parity():
+    """Verify cache_retained_blocks publishes decode-resume Mamba checkpoints
+    before free() and remains idempotent when free() subsequently runs."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    def run(mgr_cls):
+        cfg = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            prefix_cache_retention_interval=0,
+            kv_cache_groups=[
+                new_kv_cache_group(
+                    ["full"],
+                    AttentionSpec(
+                        block_size=16,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float16,
+                    ),
+                ),
+                new_kv_cache_group(
+                    ["mamba"],
+                    MambaManager.layer_config(
+                        MambaSpec(
+                            shapes=((2, 2),),
+                            dtypes=(torch.float32,),
+                            block_size=16,
+                        ),
+                        enable_prefix_caching=True,
+                    ),
+                ),
+            ],
+        )
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=256,
+            scheduler_block_size=16,
+            hash_block_size=16,
+            enable_caching=True,
+            enable_kv_cache_events=True,
+        )
+        req = make_request("r_ret", list(range(20)), 16, sha256)
+        assert mgr.allocate_slots(req, 20) is not None
+        req.num_computed_tokens = 20
+        mgr.new_step_starts()
+        # Append decode tokens crossing the 32-token boundary.
+        for tok in range(20, 34):
+            req.append_output_token_ids(tok)
+            assert mgr.allocate_slots(req, 1) is not None
+            req.num_computed_tokens += 1
+            mgr.new_step_starts()
+        mgr.take_events()
+
+        before_hit = mgr.has_cached_block(req.block_hashes[1], 1)
+        mgr.cache_retained_blocks(req)
+        after_retained_hit = mgr.has_cached_block(req.block_hashes[1], 1)
+        retained_events = len(mgr.take_events())
+
+        req.status = RequestStatus.FINISHED_STOPPED
+        mgr.free(req)
+        free_events = len(mgr.take_events())
+        fq = [b.block_id for b in mgr.block_pool.free_block_queue.get_all_free_blocks()]
+        return before_hit, after_retained_hit, retained_events, free_events, fq
+
+    py_res = run(KVCacheManager)
+    rs_res = run(RustKVCacheManager)
+    assert rs_res == py_res
+    assert py_res[0] is False and py_res[1] is True
+
+
+@pytest.mark.cpu_test
+def test_rust_block_ids_from_token_first_of_and_evict_by_group_parity():
+    """Verify #65923 helpers: get_block_ids_from_token,
+    get_block_ids_from_first_of, and evict_blocks_by_group."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    def run(mgr_cls):
+        cfg = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(
+                    ["full"],
+                    AttentionSpec(
+                        block_size=16,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float16,
+                    ),
+                ),
+                new_kv_cache_group(
+                    ["swa"],
+                    SlidingWindowManager.layer_config(
+                        AttentionSpec(
+                            block_size=32,
+                            num_kv_heads=1,
+                            head_size=1,
+                            dtype=torch.float16,
+                        ),
+                        sliding_window=32,
+                    ),
+                ),
+            ],
+        )
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=256,
+            scheduler_block_size=32,
+            hash_block_size=16,
+            enable_caching=True,
+            enable_kv_cache_events=True,
+        )
+        req = make_request("r_fail", list(range(96)), 16, sha256)
+        assert mgr.allocate_slots(req, 96) is not None
+        req.num_computed_tokens = 96
+        mgr.remove_skipped_blocks("r_fail", 96)
+        ids = mgr.get_block_ids("r_fail")
+        from_0 = mgr.get_block_ids_from_token("r_fail", 0)
+        from_48 = mgr.get_block_ids_from_token("r_fail", 48)
+        from_missing = mgr.get_block_ids_from_token("unknown", 0)
+
+        first_none = mgr.get_block_ids_from_first_of("r_fail", [{999}, {998}])
+        first_null_only = mgr.get_block_ids_from_first_of("r_fail", [{0}, {0}])
+        # Hit group 0 block 3 (token 48) and group 1 block 1 (token 32) -> earliest 32.
+        first_hit = mgr.get_block_ids_from_first_of(
+            "r_fail", [{ids[0][3]}, {ids[1][1]}]
+        )
+        mgr.take_events()
+        mgr.evict_blocks_by_group([{ids[0][0]}, {ids[1][1]}])
+        evict_events = len(mgr.take_events())
+        cached_after = (
+            mgr.has_cached_block(req.block_hashes[0], 0),
+            mgr.has_cached_block(req.block_hashes[3], 1),
+        )
+        return (
+            from_0,
+            from_48,
+            from_missing,
+            first_none,
+            first_null_only,
+            first_hit,
+            evict_events,
+            cached_after,
+        )
+
+    assert run(RustKVCacheManager) == run(KVCacheManager)

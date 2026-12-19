@@ -621,6 +621,10 @@ pub(crate) fn record_table_blocks_for_zeroing(
 pub(crate) trait SingleTypeManager: Send + Sync {
     fn block_size(&self) -> usize;
 
+    fn is_cross_attention(&self) -> bool {
+        false
+    }
+
     fn get_num_blocks_to_allocate(
         &self,
         pool: &BlockPool,
@@ -686,6 +690,15 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>>;
 
+    fn cache_retained_blocks(
+        &mut self,
+        _pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        _ctx: &FreeContext<'_>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn cache_blocks_on_free(
         &mut self,
         _pool: &mut BlockPool,
@@ -696,9 +709,7 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         Ok(())
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()>;
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>);
+    fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable;
 
     fn request_block_slice(&self, req_id: ReqId) -> &[u32];
 

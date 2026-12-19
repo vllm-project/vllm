@@ -7,6 +7,8 @@
 //! reconciliation and two-phase block adoption without touching any policy's
 //! private per-request state.
 
+use rustc_hash::FxHashSet;
+
 use crate::block_pool::BlockPool;
 use crate::block_table::{
     BlockHashSource, BlockTable, ReqId, ReqIdInterner, reusable_prefix_length,
@@ -819,6 +821,87 @@ impl KVCacheCoordinator {
         })
     }
 
+    fn order_blocks_for_free(&self, tables: &[BlockTable]) -> Vec<u32> {
+        let total: usize = tables.iter().map(|t| t.live_slice().len()).sum();
+        let mut ordered = Vec::with_capacity(total);
+        if !self.config.enable_caching || tables.len() <= 1 {
+            for table in tables {
+                ordered.extend(table.live_slice().iter().copied().rev());
+            }
+            return ordered;
+        }
+        // Matches HybridKVCacheCoordinator._order_blocks_for_free: evict later
+        // token positions first across all groups. Strict `>` breaks ties in
+        // favor of the first group, matching Python's `max(range(n), key=...)`.
+        let mut base = 0;
+        let mut best_live = tables[0].live_slice().len();
+        for (i, table) in tables.iter().enumerate().skip(1) {
+            let live = table.live_slice().len();
+            if live > best_live {
+                best_live = live;
+                base = i;
+            }
+        }
+        let base_table = &tables[base].blocks;
+        let base_start = tables[base].first_live;
+        let base_size = self.managers[base].block_size();
+        let mut inserts: Vec<(usize, u32)> = Vec::new();
+        for (group, table) in tables.iter().enumerate() {
+            if group == base {
+                continue;
+            }
+            let group_bs = self.managers[group].block_size();
+            for i in table.first_live..table.blocks.len() {
+                let bid = table.blocks[i];
+                if bid != 0 {
+                    inserts.push(((i + 1) * group_bs, bid));
+                }
+            }
+        }
+        // Stable descending sort by end-token position.
+        inserts.sort_by_key(|&(end, _)| std::cmp::Reverse(end));
+
+        let mut hi = base_table.len();
+        for (end, block_id) in inserts {
+            let lo = base_start.max(end / base_size);
+            if lo < hi {
+                ordered.extend(base_table[lo..hi].iter().copied().rev());
+                hi = lo;
+            }
+            ordered.push(block_id);
+        }
+        ordered.extend(base_table[base_start..hi].iter().copied().rev());
+        ordered
+    }
+
+    pub fn cache_retained_blocks(
+        &mut self,
+        request_id: &str,
+        block_hashes: Option<&dyn BlockHashSource>,
+        processed_computed_tokens: usize,
+        num_prompt_tokens: Option<usize>,
+    ) -> Result<()> {
+        if !self.config.enable_caching {
+            return Ok(());
+        }
+        let Some(req_id) = self.req_ids.get(request_id) else {
+            return Ok(());
+        };
+        let ctx = self.build_free_context(
+            req_id,
+            request_id,
+            block_hashes,
+            processed_computed_tokens,
+            num_prompt_tokens,
+            0,
+            false,
+        )?;
+        for mgr in &mut self.managers {
+            mgr.cache_retained_blocks(&mut self.pool, &self.config, &ctx)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn free(
         &mut self,
@@ -830,11 +913,8 @@ impl KVCacheCoordinator {
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
     ) -> Result<()> {
-        let Some(req_id) = self.req_ids.get(request_id) else {
-            return Ok(());
-        };
-        let ctx = self.build_free_context(
-            req_id,
+        let ordered = self.pop_blocks_for_free(
+            outputs,
             request_id,
             block_hashes,
             processed_computed_tokens,
@@ -842,14 +922,7 @@ impl KVCacheCoordinator {
             shared_prefix_boundary,
             is_finished_normally,
         )?;
-        for mgr in &mut self.managers {
-            mgr.cache_blocks_on_free(&mut self.pool, outputs, &self.config, &ctx)?;
-            mgr.free(&mut self.pool, req_id)?;
-        }
-        // Only unmap and recycle ReqId after all managers have succeeded.
-        self.req_ids.remove(request_id);
-        self.bump_block_table_version();
-        Ok(())
+        self.pool.release(ordered.into_iter())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -875,15 +948,15 @@ impl KVCacheCoordinator {
             shared_prefix_boundary,
             is_finished_normally,
         )?;
-        let mut popped = Vec::new();
+        let mut tables = Vec::with_capacity(self.managers.len());
         for mgr in &mut self.managers {
             mgr.cache_blocks_on_free(&mut self.pool, outputs, &self.config, &ctx)?;
-            mgr.pop_blocks_for_free(req_id, &mut popped);
+            tables.push(mgr.pop_blocks_for_free(req_id));
         }
         // Only unmap and recycle ReqId after all managers have succeeded.
         self.req_ids.remove(request_id);
         self.bump_block_table_version();
-        Ok(popped)
+        Ok(self.order_blocks_for_free(&tables))
     }
 
     pub fn request_block_slices(&self, request_id: &str) -> Option<Vec<&[u32]>> {
@@ -899,6 +972,63 @@ impl KVCacheCoordinator {
             .iter()
             .map(|mgr| mgr.request_block_slice(req_id).to_vec())
             .collect()
+    }
+
+    pub fn get_block_ids_from_token(&self, request_id: &str, start_token: usize) -> Vec<Vec<u32>> {
+        let Some(req_id) = self.req_ids.get(request_id) else {
+            return (0..self.managers.len()).map(|_| Vec::new()).collect();
+        };
+        self.managers
+            .iter()
+            .map(|mgr| {
+                let slice = mgr.request_block_slice(req_id);
+                let start_idx = if mgr.is_cross_attention() {
+                    0
+                } else {
+                    (start_token / mgr.block_size()).min(slice.len())
+                };
+                slice[start_idx..].iter().copied().filter(|&id| id != 0).collect()
+            })
+            .collect()
+    }
+
+    pub fn get_block_ids_from_first_of(
+        &self,
+        request_id: &str,
+        block_ids: &[Vec<u32>],
+    ) -> Option<Vec<Vec<u32>>> {
+        let req_id = self.req_ids.get(request_id)?;
+        let mut first_token: Option<usize> = None;
+        for (mgr, group_ids) in self.managers.iter().zip(block_ids.iter()) {
+            if group_ids.is_empty() {
+                continue;
+            }
+            let set =
+                (group_ids.len() > 8).then(|| group_ids.iter().copied().collect::<FxHashSet<_>>());
+            let slice = mgr.request_block_slice(req_id);
+            for (idx, &bid) in slice.iter().enumerate() {
+                if bid == 0 {
+                    continue;
+                }
+                let matched = match &set {
+                    Some(s) => s.contains(&bid),
+                    None => group_ids.contains(&bid),
+                };
+                if !matched {
+                    continue;
+                }
+                let token = if mgr.is_cross_attention() {
+                    0
+                } else {
+                    idx * mgr.block_size()
+                };
+                if first_token.is_none_or(|t| token < t) {
+                    first_token = Some(token);
+                }
+                break;
+            }
+        }
+        first_token.map(|token| self.get_block_ids_from_token(request_id, token))
     }
 
     pub fn get_group_block_ids(&self, request_id: &str, group_id: usize) -> Option<Vec<u32>> {
