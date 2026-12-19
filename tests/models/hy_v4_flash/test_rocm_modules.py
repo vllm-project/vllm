@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HYV4 Flash ROCm (`amd/`) IndexPool indexer and latent MoE modules against
-pure-torch references built from the same weights, on gfx950."""
+pure-torch references built from the same weights, on gfx942 / gfx950."""
 
 from types import SimpleNamespace
 
@@ -30,6 +30,20 @@ def _is_rocm_gfx950() -> bool:
 
 requires_rocm_gfx950 = pytest.mark.skipif(
     not _is_rocm_gfx950(), reason="HYV4 Flash ROCm modules require gfx950"
+)
+
+
+def _is_rocm_gfx942_or_gfx950() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942, on_gfx950
+
+    return on_gfx942() or on_gfx950()
+
+
+requires_rocm_indexpool = pytest.mark.skipif(
+    not _is_rocm_gfx942_or_gfx950(),
+    reason="HYV4 Flash IndexPool requires gfx942 or gfx950",
 )
 
 
@@ -214,7 +228,8 @@ class _IndexerHarness:
         scale = pages.gather(
             1, _PAGE * _INDEX_DIM + row * 4 + torch.arange(4, device=DEVICE)
         )
-        return quant.view(torch.float8_e4m3fn), scale.view(torch.float32)[:, 0]
+        fp8 = current_platform.fp8_dtype()
+        return quant.view(fp8), scale.view(torch.float32)[:, 0]
 
 
 def _assert_indexer_rows(harness, out, chunks):
@@ -278,7 +293,7 @@ _STEPS = [
 ]
 
 
-@requires_rocm_gfx950
+@requires_rocm_indexpool
 @pytest.mark.parametrize(
     "num_heads,three_axis,chunked",
     [(16, False, False), (16, True, True), (4, True, False), (4, False, True)],
@@ -303,7 +318,7 @@ def test_compressed_indexer_matches_reference(
         _assert_pool_matches_reference(harness, request, end // _RATIO)
 
 
-@requires_rocm_gfx950
+@requires_rocm_indexpool
 def test_compressed_indexer_cuda_graph_replay(
     dist_init, default_vllm_config, workspace_init
 ):
@@ -347,7 +362,7 @@ def test_compressed_indexer_cuda_graph_replay(
         _assert_pool_matches_reference(harness, request, (n + 4) // _RATIO)
 
 
-@requires_rocm_gfx950
+@requires_rocm_indexpool
 def test_compressed_indexer_without_tokens_returns_dead_rows(
     dist_init, default_vllm_config, workspace_init
 ):

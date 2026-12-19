@@ -1034,13 +1034,17 @@ def test_hpc_clamp_rejected_during_backend_selection():
     assert reason is not None and "SwiGLU clamp" in reason
 
 
+@pytest.mark.parametrize("on_gfx950", [True, False])
 @pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float16])
-def test_aiter_unquantized_clamp_requires_bf16(in_dtype):
-    """AITER drops (or rejects) the clamp for unquantized fp16, so selection
-    must exclude it there and leave bf16 to its other checks."""
+def test_aiter_unquantized_clamp_requires_bf16(in_dtype, on_gfx950, monkeypatch):
+    """AITER drops (or rejects) the clamp for unquantized fp16, and for bf16
+    off gfx950, so selection must exclude those and leave bf16 on gfx950 to
+    its other checks."""
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterUnquantizedExperts,
     )
+
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: on_gfx950)
 
     config = make_dummy_moe_config(
         hidden_dim=128, intermediate_size=128, in_dtype=in_dtype
@@ -1054,7 +1058,7 @@ def test_aiter_unquantized_clamp_requires_bf16(in_dtype):
         AiterUnquantizedExperts.activation_format(),
     )
     clamp_rejected = not supported and "SwiGLU clamp" in (reason or "")
-    assert clamp_rejected == (in_dtype == torch.float16)
+    assert clamp_rejected == (in_dtype == torch.float16 or not on_gfx950)
 
 
 def test_fp8_weights_without_prepare_hook_are_unchanged():
