@@ -255,6 +255,33 @@ def _make_derenderer(
     return OnlineDerenderer(online_renderer, response_role=response_role)
 
 
+@pytest.mark.asyncio
+async def test_derender_chat_abort_preserves_other_choices(tokenizer):
+    derenderer = _make_derenderer(
+        tokenizer, enable_auto_tools=True, tool_parser="hermes"
+    )
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Weather in Paris?"}],
+        tools=_E2E_TOOLS,
+        tool_choice="auto",
+        return_token_ids=True,
+    )
+    ids = tokenizer.encode("Hello", add_special_tokens=False)
+    payload = _make_generate_response([], finish_reason="abort")
+    payload["choices"].append({"index": 1, "token_ids": ids, "finish_reason": "abort"})
+    response = GenerateTokensResponse.model_validate(payload)
+
+    (empty, partial), _, _ = await derenderer.derender_chat(response, request)
+
+    assert empty.message.content == ""
+    assert not empty.message.tool_calls
+    assert empty.token_ids == []
+    assert partial.message.content == "Hello"
+    assert partial.token_ids == ids
+    assert empty.finish_reason == partial.finish_reason == "abort"
+
+
 _STOP_TEXT = "one two three four"
 
 

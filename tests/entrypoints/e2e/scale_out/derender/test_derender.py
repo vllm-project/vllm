@@ -430,6 +430,28 @@ async def test_derender_chat_metrics_passthrough(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["chat", "completion"])
+async def test_derender_abort_before_first_token(client, endpoint):
+    generated = _make_generate_response([], finish_reason="abort")
+    if endpoint == "chat":
+        response = await client.post(
+            "/v1/chat/completions/derender", json={"generate_response": generated}
+        )
+    else:
+        response = await client.post(
+            "/v1/completions/derender", json={"generate_responses": [generated]}
+        )
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    (choice,) = data["choices"]
+    text = choice["message"]["content"] if endpoint == "chat" else choice["text"]
+    assert text == ""
+    assert choice["finish_reason"] == "abort"
+    assert data["usage"]["completion_tokens"] == 0
+
+
+@pytest.mark.asyncio
 async def test_derender_chat_empty_token_ids(client):
     """Empty token_ids list returns 400."""
     response = await client.post(
@@ -443,13 +465,16 @@ async def test_derender_chat_empty_token_ids(client):
 
 
 @pytest.mark.asyncio
-async def test_derender_chat_null_token_ids(client):
+@pytest.mark.parametrize("finish_reason", ["stop", "abort"])
+async def test_derender_chat_null_token_ids(client, finish_reason):
     """Null token_ids returns 400."""
     response = await client.post(
         "/v1/chat/completions/derender",
         json={
             "model": MODEL_NAME,
-            "generate_response": _make_generate_response(None),
+            "generate_response": _make_generate_response(
+                None, finish_reason=finish_reason
+            ),
         },
     )
     assert response.status_code == 400
