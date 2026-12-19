@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from collections.abc import Callable
 
 import torch
@@ -10,6 +11,7 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
     dbo_enabled,
@@ -17,6 +19,29 @@ from vllm.v1.worker.ubatching import (
 )
 
 MOONCAKE_EP_QUANT_BLOCK_SHAPE = [128, 128]
+
+
+def get_mooncake_ep_max_tokens_per_rank(
+    max_num_tokens: int,
+    sp_size: int,
+    max_num_ep_ranks: int,
+    use_fp8_dispatch: bool,
+) -> int:
+    """Compute per-EP-rank dispatch token capacity under sequence parallelism.
+
+    When FP8 dispatch is enabled, Mooncake EP requires
+    `(max_num_ep_ranks * num_max_dispatch_tokens_per_rank) % 4 == 0` for TMA
+    scale alignment.
+    """
+    if sp_size < 1:
+        raise ValueError(f"sp_size must be >= 1, got {sp_size}")
+    if max_num_ep_ranks < 1:
+        raise ValueError(f"max_num_ep_ranks must be >= 1, got {max_num_ep_ranks}")
+    tokens = cdiv(max_num_tokens, sp_size)
+    if use_fp8_dispatch:
+        tma_align = 4 // math.gcd(max_num_ep_ranks, 4)
+        tokens = cdiv(tokens, tma_align) * tma_align
+    return tokens
 
 
 class MooncakeEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
@@ -93,6 +118,11 @@ class MooncakeEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 "Mooncake EP does not support deferred input quantization"
             )
         self._check_supported(a1, quant_config)
+        if a1.size(0) > self.max_tokens_per_rank:
+            raise ValueError(
+                f"Mooncake EP dispatch received {a1.size(0)} tokens, which "
+                f"exceeds max_tokens_per_rank={self.max_tokens_per_rank}."
+            )
         if apply_router_weight_on_input:
             if topk_ids.size(1) != 1:
                 raise NotImplementedError(
