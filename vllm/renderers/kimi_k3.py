@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from functools import cached_property
 from typing import Any, cast
 
 from openai.types.chat import ChatCompletionFunctionToolParam
@@ -8,7 +9,6 @@ from transformers import PreTrainedTokenizerBase
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TextPrompt, TokensPrompt
-from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -20,7 +20,10 @@ from vllm.renderers.chat_utils.chat_message import (
     parse_chat_message_content_mm_part,
 )
 from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
-from vllm.transformers_utils.processors.kimi_k3 import encode_k3_text_prompt
+from vllm.transformers_utils.processors.kimi_k3 import (
+    KIMI_K3_VIDEO_PLACEHOLDER,
+    encode_k3_text_prompt,
+)
 from vllm.utils.async_utils import make_async
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
@@ -38,9 +41,19 @@ _K31_THINKING_EFFORTS = ("low", "medium", "high", "max")
 
 
 def _merge_k3_media_io_kwargs(
-    media_io_kwargs: dict[str, dict[str, Any]] | None,
-) -> dict[str, dict[str, Any]] | None:
-    return merge_media_io_kwargs(_K3_MEDIA_IO_DEFAULTS, media_io_kwargs)
+    defaults: dict[str, dict[str, Any]],
+    overrides: dict[str, dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    overrides = overrides or {}
+    merged = {
+        modality: {**defaults.get(modality, {}), **overrides.get(modality, {})}
+        for modality in defaults.keys() | overrides.keys()
+    }
+    if video := defaults.get("video"):
+        # The frame plan is owned by the checkpoint, not the server or a request.
+        merged["video"]["video_backend"] = video["video_backend"]
+        merged["video"]["media_proc_cfg"] = video["media_proc_cfg"]
+    return merged
 
 
 def _dump_k3_template_value(value: Any) -> Any:
@@ -137,7 +150,8 @@ def _prepare_k3_conversation(
 
     The encoder renders and tokenizes each part in order with no separator.
     Parsing joins the text parts of a tool message with newlines, so those are
-    taken from the request instead.
+    taken from the request instead. The encoder has no video part, so a video
+    becomes a text part holding its placeholder.
     """
     for request_message, message in zip(messages, conversation, strict=True):
         content = message.get("content")
@@ -152,6 +166,8 @@ def _prepare_k3_conversation(
             message["content"] = [  # type: ignore[typeddict-item]
                 {"type": "text", "text": part["name"]}
                 if part["type"] == "tool_reference"
+                else {"type": "text", "text": KIMI_K3_VIDEO_PLACEHOLDER}
+                if part["type"] == "video"
                 else part
                 for part in content
             ]
@@ -269,6 +285,20 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    @cached_property
+    def _k3_media_io_defaults(self) -> dict[str, dict[str, Any]]:
+        get_kwargs = getattr(
+            getattr(self.mm_processor, "info", None), "get_video_loader_kwargs", None
+        )
+        if get_kwargs is None or not (video := get_kwargs()):
+            return _K3_MEDIA_IO_DEFAULTS
+        return {**_K3_MEDIA_IO_DEFAULTS, "video": video}
+
+    def _get_default_media_io_kwargs(self) -> dict[str, dict[str, Any]] | None:
+        return _merge_k3_media_io_kwargs(
+            self._k3_media_io_defaults, super()._get_default_media_io_kwargs()
+        )
+
     def _apply_chat_template(
         self,
         conversation: list[ConversationMessage],
@@ -336,7 +366,9 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             messages,
             self.model_config,
             content_format="openai",
-            media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
+            media_io_kwargs=_merge_k3_media_io_kwargs(
+                self._k3_media_io_defaults, params.media_io_kwargs
+            ),
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
@@ -360,7 +392,9 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             messages,
             self.model_config,
             content_format="openai",
-            media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
+            media_io_kwargs=_merge_k3_media_io_kwargs(
+                self._k3_media_io_defaults, params.media_io_kwargs
+            ),
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
