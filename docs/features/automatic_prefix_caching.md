@@ -160,11 +160,7 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 | Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
 | Speculative decoding | yes |
 | Tensor, pipeline and data parallelism | yes |
-| No KV connector; `MooncakeStoreConnector` as `kv_both` or `kv_producer` | yes |
-| Disaggregated prefill, prefill instance: `NixlConnector` as `kv_producer` in pull transfer mode (the default), or a `MultiConnector` of it and `MooncakeStoreConnector` | yes |
-| `NixlConnector` in push transfer mode (`"transfer_mode": "push"`, which uses `NixlPushConnector`) | no |
-| Disaggregated prefill, decode instance: `NixlConnector` as `kv_consumer` or `kv_both`, `MooncakeStoreConnector` as `kv_consumer` | no |
-| Other KV connectors (LMCache, offloading, P2P NCCL, ...) | no |
+| KV connectors (`--kv-transfer-config`), including disaggregated prefill and KV offloading | no |
 | Sliding-window and chunked local attention, alone or with Mamba (e.g. gpt-oss, Llama 4, MiMo) | yes (a snapshot holds each such group's window at its position) |
 | DFlash and DSpark drafters (a sliding window read only before the end of the request) | yes (a hit checks the drafter blocks the request reads, as block mode does) |
 | Models without a full-attention group (e.g. Mamba-only) | no |
@@ -173,7 +169,7 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 | Decode context parallelism | yes, except with sliding-window or chunked local attention, including DFlash and DSpark drafters |
 | Prefill context parallelism | no |
 
-For disaggregated prefill with NIXL pull, `auto` can use snapshots on the prefill instance and block mode on the decode instance. The prefill instance keeps blocks in use until the send completes. With `MooncakeStoreConnector`, asynchronously loaded KV becomes eligible for a local hit only after the load succeeds. The existing load failure policy applies in both modes.
+With a KV connector, `auto` runs block mode.
 
 ## Example workloads
 

@@ -1567,36 +1567,7 @@ class VllmConfig:
         if self.parallel_config.prefill_context_parallel_size > 1:
             unsupported = "prefill context parallelism"
         elif transfer is not None and transfer.kv_connector:
-            from vllm.distributed.kv_transfer.kv_connector.factory import (
-                KVConnectorFactory,
-            )
-
-            if KVConnectorFactory.supports_snapshot_prefix_cache(transfer):
-                return
-            unsupported = f"{transfer.kv_connector} with kv_role={transfer.kv_role}"
-            if mode == "snapshot":
-                # Name the concrete backend or offending child on explicit requests.
-                from vllm.distributed.kv_transfer.kv_connector.v1 import (
-                    multi_connector,
-                )
-
-                MultiConnector = multi_connector.MultiConnector
-                connector = KVConnectorFactory.get_connector_class(transfer)
-                unsupported = f"{connector.__name__} with kv_role={transfer.kv_role}"
-                if issubclass(connector, MultiConnector):
-                    for child in transfer.kv_connector_extra_config.get(
-                        "connectors", []
-                    ):
-                        config = MultiConnector._build_child_config(transfer, child)
-                        if not KVConnectorFactory.supports_snapshot_prefix_cache(
-                            config
-                        ):
-                            cls = KVConnectorFactory.get_connector_class(config)
-                            unsupported = (
-                                f"{cls.__name__} with kv_role={config.kv_role}"
-                                f" in {connector.__name__}"
-                            )
-                            break
+            unsupported = f"KV connectors ({transfer.kv_connector})"
         if unsupported is not None:
             if mode == "auto":
                 logger.info_once("Using block prefix caching for %s.", unsupported)

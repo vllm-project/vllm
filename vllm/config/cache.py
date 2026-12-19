@@ -310,8 +310,9 @@ class CacheConfig:
     prefix_caching_mode: PrefixCachingMode = "auto"
     """How the prefix cache is indexed and evicted:
 
-    - "auto" (default): use snapshots on supported layouts and connectors.
-      Keep block mode for other setups and single full-attention groups.
+    - "auto" (default): use snapshots on supported layouts. Keep block mode
+      with KV connectors, for other setups and for single full-attention
+      groups.
     - "block": opt out of snapshots. Evict cached blocks in LRU order.
     - "snapshot": require a supported setup. Index each prefix the engine can
       resume from (for hybrid models, this requires a saved state).

@@ -2,25 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """External-store cache-hit coordinator for MooncakeStoreConnector."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
-    MooncakeLookupResult,
-    TailKeyBoundary,
-)
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    KVCacheBlock,
     is_mamba_group,
     resolve_dcp_kv_block_size,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.core.snapshot_lookup import SnapshotLookup
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -32,8 +30,46 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
+class ExternalCachedBlockPool:
+    """Duck-typed BlockPool backed by a `(group_id, hash)` exists set."""
+
+    def __init__(
+        self,
+        hash_block_size: int,
+        exists: set[tuple[int, bytes]] | None = None,
+    ) -> None:
+        # ``exists=None`` is used on the recv side where hit_length is already
+        # determined and we just want each spec's manager to apply its own mask.
+        self._exists = exists
+        self.hash_block_size = hash_block_size
+        self.null_block = KVCacheBlock(block_id=0)
+        # Dummy ID 1 for present block for duck-typing.
+        self._present_block = KVCacheBlock(block_id=1)
+
+    def get_cached_block(
+        self,
+        block_hash: BlockHash,
+        group_ids: list[int],
+    ) -> list[KVCacheBlock] | None:
+        # Mirrors BlockPool.get_cached_block: hit only when every group_id
+        # (groups sharing a spec) has the hash cached.
+        if self._exists is None:
+            return [self._present_block] * len(group_ids)
+        h = bytes(block_hash)
+        if all((g, h) in self._exists for g in group_ids):
+            return [self._present_block] * len(group_ids)
+        return None
+
+    def contains(self, group_id: int, block_hash: BlockHash) -> bool:
+        """Return whether a group has a loadable key for this hash."""
+        return (
+            self._exists is not None and (group_id, bytes(block_hash)) in self._exists
+        )
+
+
 class MooncakeStoreCoordinator:
-    """Resolve store keys to a prefix length and plan the transfer for that hit."""
+    """Mirror of `HybridKVCacheCoordinator.find_longest_cache_hit` over an
+    `ExternalCachedBlockPool`."""
 
     def __init__(
         self,
@@ -72,14 +108,7 @@ class MooncakeStoreCoordinator:
         self.enable_partial_hash_hits = enable_partial_hash_hits
         # Mirror vLLM core's KVCacheCoordinator.retention_interval.
         self.retention_interval = retention_interval
-        self.lookup = SnapshotLookup(
-            hash_block_size,
-            hash_block_size if enable_partial_hash_hits else scheduler_block_size,
-        )
-        self.attention_groups = [
-            g._replace(manager_config=_coverage_config(g.manager_config))
-            for g in prefix_lookup_groups(self.kv_cache_groups)
-        ]
+        self._verify_and_split_kv_cache_groups()
 
     @classmethod
     def from_kv_cache_config(
@@ -116,60 +145,59 @@ class MooncakeStoreCoordinator:
         )
 
     def align_lookup_length(self, length: int) -> int:
-        return length // self.lookup.alignment * self.lookup.alignment
+        alignment = (
+            self.hash_block_size
+            if self.enable_partial_hash_hits
+            else self.lcm_block_size
+        )
+        return length // alignment * alignment
 
-    def match(
+    def _verify_and_split_kv_cache_groups(self) -> None:
+        """Group the prefix-cacheable groups into joint cache-hit lookups."""
+        attention_groups = [
+            g._replace(manager_config=_coverage_config(g.manager_config))
+            for g in prefix_lookup_groups(self.kv_cache_groups)
+        ]
+        # Full attention first (matches upstream convergence ordering).
+        attention_groups.sort(
+            key=lambda g: not issubclass(g.manager_cls, FullAttentionManager)
+        )
+        self.attention_groups = attention_groups
+
+    def find_longest_cache_hit(
         self,
         block_hashes: Sequence[BlockHash],
         max_length: int,
-        available: set[tuple[int, bytes]]
-        | Mapping[BlockHash, tuple[TailKeyBoundary, ...]],
-        *,
-        chunk_sizes: Sequence[int] | None = None,
-    ) -> tuple[MooncakeLookupResult, tuple[list[bool], ...]]:
-        """Plan one load from a batch of block keys or complete snapshots.
-
-        A snapshot index maps each resumable prefix hash to its store tail
-        keys. The enclosing store namespace must match this model and layout.
+        cached_block_pool: ExternalCachedBlockPool,
+    ) -> tuple[tuple[list[bool], ...], int]:
+        """Returns `(load_mask_per_group, hit_length)`. `mask[g][i]` is True iff
+        group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
+        recv-side callers skip False slots.
         """
-        if isinstance(available, Mapping):
-            candidates = self.lookup.candidates(block_hashes, max_length, available)
-            length, tails = next(candidates, (0, ()))
-            return MooncakeLookupResult(length, tails), self.load_mask(length)
-
-        length = self.lookup.match_blocks(
-            block_hashes, max_length, self.attention_groups, available
+        blocks_per_group, hit_length = self._find_hit_blocks(
+            block_hashes, max_length, cached_block_pool
         )
-        masks = self.load_mask(length)
-        # A longer stored chunk can supply a shorter KV tail. Preserve the
-        # actual key for the transfer without extending the logical hit.
-        boundaries = []
-        unit = self.hash_block_size
-        for gid, mask in enumerate(masks):
-            if not mask or not mask[-1]:
-                continue
-            size = (
-                chunk_sizes[gid]
-                if chunk_sizes
-                else self.kv_cache_groups[gid].block_size
-            )
-            end = min(cdiv(length, size) * size, len(block_hashes) * unit)
-            for p in range(length, end + 1, unit):
-                if (gid, bytes(block_hashes[p // unit - 1])) in available:
-                    boundaries.append(TailKeyBoundary(gid, p))
-                    break
-            else:
-                raise AssertionError(f"Missing store key for group {gid} at {length}")
-        return MooncakeLookupResult(length, tuple(boundaries)), masks
+        masks = tuple(
+            [blk is not cached_block_pool.null_block for blk in blocks]
+            for blocks in blocks_per_group
+        )
+        return masks, hit_length
 
-    def load_mask(self, token_len: int) -> tuple[list[bool], ...]:
-        """Translate a confirmed prefix into the physical slots to transfer."""
-        masks: list[list[bool]] = [[] for _ in self.kv_cache_groups]
-        for group in self.attention_groups:
-            start, end = group.get_required_context_block_range(token_len, token_len)
-            for gid in group.group_ids:
-                masks[gid] = [False] * start + [True] * (end - start)
-        return tuple(masks)
+    def load_mask(
+        self,
+        block_hashes: Sequence[BlockHash],
+        token_len: int,
+    ) -> tuple[list[bool], ...]:
+        """Per-group load masks: `mask[g][i]` is True iff group `g`'s
+        spec would populate physical block `i` at length `token_len`
+        (e.g. SWA / Mamba tail-only).
+        """
+        masks, _ = self.find_longest_cache_hit(
+            block_hashes,
+            token_len,
+            ExternalCachedBlockPool(self.hash_block_size),
+        )
+        return masks
 
     def store_mask(
         self,
@@ -223,7 +251,11 @@ class MooncakeStoreCoordinator:
         num_prompt_tokens: int | None,
         exclude_mamba: bool = False,
     ) -> tuple[list[bool] | None, ...]:
-        mask_alignment = self.lookup.alignment
+        mask_alignment = (
+            self.hash_block_size
+            if self.enable_partial_hash_hits
+            else self.lcm_block_size
+        )
         assert aligned_token_len % mask_alignment == 0, (
             f"aligned_token_len ({aligned_token_len}) must be a multiple of "
             f"{mask_alignment}"
@@ -258,6 +290,90 @@ class MooncakeStoreCoordinator:
                 assert len(mask) == end_block - start_block
             masks.append(mask)
         return tuple(masks)
+
+    def _find_hit_blocks(
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_length: int,
+        cached_block_pool: ExternalCachedBlockPool,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        """Converge registered managers' hits as in HybridKVCacheCoordinator."""
+        alignment_tokens = (
+            self.hash_block_size
+            if self.enable_partial_hash_hits
+            else self.lcm_block_size
+        )
+        if len(self.attention_groups) == 1:
+            manager_config, block_size, group_ids = self.attention_groups[0]
+            manager_cls = manager_config.manager_cls
+            hit_blocks, hit_length = manager_cls.find_longest_cache_hit(
+                block_hashes=block_hashes,  # type: ignore[arg-type]
+                max_length=max_length,
+                kv_cache_group_ids=group_ids,
+                block_pool=cast(BlockPool, cached_block_pool),
+                block_size=block_size,
+                manager_config=manager_config,
+                alignment_tokens=alignment_tokens,
+            )
+            num_groups = len(self.kv_cache_groups)
+            blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
+            for gid, blks in zip(group_ids, hit_blocks, strict=True):
+                blocks_by_group[gid] = blks
+            return tuple(blocks_by_group), hit_length
+
+        num_groups = len(self.kv_cache_groups)
+        hit_length = max_length
+        hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
+
+        is_simple_hybrid = len(self.attention_groups) == 2 and issubclass(
+            self.attention_groups[0].manager_cls, FullAttentionManager
+        )
+
+        while True:
+            curr_hit_length = hit_length
+
+            for manager_config, block_size, group_ids in self.attention_groups:
+                manager_cls = manager_config.manager_cls
+                first_group_id = group_ids[0]
+                cached = hit_blocks_by_group[first_group_id]
+                if issubclass(manager_cls, FullAttentionManager) and cached is not None:
+                    continue
+
+                hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
+                    block_hashes=block_hashes,  # type: ignore[arg-type]
+                    max_length=curr_hit_length,
+                    kv_cache_group_ids=group_ids,
+                    block_pool=cast(BlockPool, cached_block_pool),
+                    block_size=block_size,
+                    manager_config=manager_config,
+                    alignment_tokens=alignment_tokens,
+                )
+                curr_hit_length = _new_hit_length
+                for gid, blocks in zip(group_ids, hit_blocks, strict=True):
+                    hit_blocks_by_group[gid] = blocks
+
+            if curr_hit_length >= hit_length:
+                break
+            hit_length = curr_hit_length
+            if is_simple_hybrid:
+                break
+
+        # Truncate full-attention hit_blocks to final converged length;
+        # other specs already trim themselves inside their hit logic. cdiv keeps
+        # the partial tail block when hit_length is not block-aligned.
+        for group in self.attention_groups:
+            if not issubclass(group.manager_cls, FullAttentionManager):
+                continue
+            num_blocks = cdiv(hit_length, group.block_size)
+            for group_id in group.group_ids:
+                full_blks = hit_blocks_by_group[group_id]
+                assert full_blks is not None
+                del full_blks[num_blocks:]
+
+        return (
+            tuple(blks if blks is not None else [] for blks in hit_blocks_by_group),
+            hit_length,
+        )
 
 
 def _coverage_config(config: ManagerConfig) -> ManagerConfig:

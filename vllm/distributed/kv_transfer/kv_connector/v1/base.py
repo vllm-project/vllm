@@ -309,13 +309,6 @@ class KVConnectorBase_V1(ABC):
         """Whether a process checkpoint of the engine can be restored."""
         return False
 
-    @classmethod
-    def supports_snapshot_prefix_cache(
-        cls, kv_transfer_config: "KVTransferConfig"
-    ) -> bool:
-        """Whether the connector works with `--prefix-caching-mode snapshot`."""
-        return False
-
     def __init__(
         self,
         vllm_config: "VllmConfig",
