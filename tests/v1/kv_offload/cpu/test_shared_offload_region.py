@@ -1739,3 +1739,72 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
     assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+
+def test_thp_range_is_two_mib_aligned():
+    start, length = region_module._thp_range(0x1000, 8 << 20)
+
+    assert start == (2 << 20) - 0x1000
+    assert length == 6 << 20
+    assert (0x1000 + start) % (2 << 20) == 0
+    assert start + length <= 8 << 20
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [("default", False), ("shm", False), ("thp", True)],
+)
+def test_parse_use_thp(backend, expected):
+    assert region_module.parse_use_thp({"cpu_memory_backend": backend}) is expected
+
+
+def test_parse_use_thp_rejects_unknown_backend():
+    with pytest.raises(ValueError, match="Invalid cpu_memory_backend"):
+        region_module.parse_use_thp({"cpu_memory_backend": "hugetlbfs"})
+
+
+def test_parse_use_thp_rejects_non_linux(monkeypatch):
+    monkeypatch.setattr(region_module.sys, "platform", "darwin")
+    with pytest.raises(ValueError, match="only supported on Linux"):
+        region_module.parse_use_thp({"cpu_memory_backend": "thp"})
+
+
+def test_enable_thp_restores_process_flag_on_madvise_failure(monkeypatch):
+    restored = []
+    monkeypatch.setattr(region_module, "_MADV_HUGEPAGE", -1)
+    monkeypatch.setattr(region_module, "_clear_process_thp_disable", lambda: True)
+    monkeypatch.setattr(
+        region_module, "_restore_process_thp_disable", lambda: restored.append(True)
+    )
+    mapping = mmap.mmap(-1, 2 << 20)
+    try:
+        with pytest.raises(RuntimeError, match="Could not request"):
+            region_module._enable_thp(mapping, 2 << 20)
+    finally:
+        mapping.close()
+    assert restored == [True]
+
+
+def test_region_requests_thp_when_enabled(iid, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size: calls.append(total_size) or (0, total_size),
+    )
+
+    with _region(iid, use_thp=True) as region:
+        assert region.use_thp
+
+    assert calls == [region.total_size_bytes]
+
+
+def test_region_does_not_request_thp_by_default(iid, monkeypatch):
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        MagicMock(side_effect=AssertionError("THP must stay opt-in")),
+    )
+
+    with _region(iid) as region:
+        assert not region.use_thp
