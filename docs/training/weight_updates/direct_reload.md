@@ -3,7 +3,13 @@
 Direct reload updates a running model's weights in place. It is the default
 (`VLLM_RELOAD_MODE=auto`), with or without `--weight-transfer-config`:
 weight-transfer updates and disk `reload_weights` calls both reload directly.
-Each update must cover the model's own checkpoint weights. A configuration
+Each update must cover the model's own checkpoint weights. With
+`--weight-transfer-config '{"allow_partial_updates": true}'`, an update may
+leave out weights whose post-load processing does not change them (e.g. bf16
+weights without a kernel layout, such as the frozen base weights of merged
+LoRA training); padded weights must still be resent. Leaving out any other
+weight corrupts it silently.
+A configuration
 direct reload refuses (see [Known Limitations](#known-limitations)) reloads
 layerwise instead (see [Layerwise (Re)loading](layerwise.md)) with a log
 saying why.

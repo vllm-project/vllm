@@ -169,7 +169,12 @@ class IPCWeightTransferEngine(
         consumer, self._packed_consumer = self._packed_consumer, None
         if consumer is not None:
             consumer.close()  # raises if the transfer was cut short
-        finish_reload(self.model, self.model_config, self.device)
+        finish_reload(
+            self.model,
+            self.model_config,
+            self.device,
+            allow_partial=self.config.allow_partial_updates,
+        )
 
     def receive_weights(self, update_info: IPCWeightTransferUpdateInfo) -> None:
         """Receive weights from the trainer via CUDA IPC handles and load them.
