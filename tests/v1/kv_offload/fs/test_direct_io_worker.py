@@ -9,9 +9,12 @@ temp-file publishing, cleanup) without direct-storage hardware.
 """
 
 import os
+import threading
+import time
 from collections.abc import Iterator
 from typing import NamedTuple
 
+import numpy as np
 import pytest
 import torch
 
@@ -20,9 +23,12 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    DevicePointers,
+    make_offload_key,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs import worker as fs_worker
+from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.gds import worker as gds_worker
 from vllm.v1.kv_offload.fs.gds.cufile_bindings import CUfileBoolConfigParameter
 from vllm.v1.kv_offload.fs.hipfile import worker as hipfile_worker
@@ -368,3 +374,168 @@ def test_read_block_short_read_raises(worker, tmp_path):
 
     with pytest.raises(RuntimeError, match="Read short read"):
         worker.read_block(str(path), [FileOp(0x11, _PAGE_SIZE, _PAGE_SIZE)])
+
+
+def _hold_writes(fake: FakeDirectIO, monkeypatch: pytest.MonkeyPatch):
+    entered = threading.Event()
+    release = threading.Event()
+    original = fake.Write
+
+    def _write(fd: int, dev_ptr: int, size: int, file_offset: int) -> int:
+        entered.set()
+        if not release.wait(timeout=30):
+            raise TimeoutError("direct I/O write was not released")
+        return original(fd, dev_ptr, size, file_offset)
+
+    monkeypatch.setattr(fake.backend.module, fake.backend.api + "Write", _write)
+    return entered, release
+
+
+def _store_block(
+    worker: DirectIOFSWorker,
+    block: torch.Tensor,
+    job_id: int = 1,
+    key: bytes = b"reuseblk",
+) -> None:
+    device_ptrs = DevicePointers(
+        ptrs=np.array([block.data_ptr()], dtype=np.uint64),
+        sizes=np.array([_PAGE_SIZE], dtype=np.uint64),
+        group_block_counts=(1,),
+        group_data_ref_counts=(1,),
+        block_indices=(0,),
+    )
+    assert worker.submit_store(
+        job_id, device_ptrs, FSLoadStoreSpec([make_offload_key(key, 0)])
+    )
+
+
+def test_make_compute_wait_returns_before_store_future_done(
+    fake, monkeypatch, mapper, kv_caches, tmp_path
+):
+    """Flush wait returns on the host while the store Future is still running."""
+    worker = _make_worker(fake.backend, mapper, kv_caches, tmp_path)
+    entered, release = _hold_writes(fake, monkeypatch)
+    block = kv_caches.tensors[0].tensor[1]
+    block.fill_(0x11)
+    torch.accelerator.synchronize()
+    returned = threading.Event()
+    blocked_on_host = threading.Event()
+
+    def _watchdog() -> None:
+        if not returned.wait(timeout=5):
+            blocked_on_host.set()
+            release.set()
+
+    try:
+        _store_block(worker, block)
+        assert entered.wait(timeout=5)
+        threading.Thread(target=_watchdog, daemon=True).start()
+        try:
+            worker.make_compute_wait({1})
+        finally:
+            returned.set()
+        assert not blocked_on_host.is_set()
+        assert worker.get_finished() == []
+        release.set()
+        worker.wait({1})
+        finished = worker.get_finished()
+        assert [(result.job_id, result.success) for result in finished] == [(1, True)]
+    finally:
+        release.set()
+        worker.shutdown()
+
+
+def test_reused_block_is_not_rewritten_before_store_finishes(
+    fake, monkeypatch, mapper, kv_caches, tmp_path
+):
+    """A compute-stream rewrite of a flushed block waits for the direct write."""
+    worker = _make_worker(fake.backend, mapper, kv_caches, tmp_path)
+    entered, release = _hold_writes(fake, monkeypatch)
+    block = kv_caches.tensors[0].tensor[1]
+    block.fill_(0x11)
+    torch.accelerator.synchronize()
+
+    try:
+        _store_block(worker, block)
+        assert entered.wait(timeout=5)
+        returned = threading.Event()
+        blocked_on_host = threading.Event()
+
+        def _watchdog() -> None:
+            if not returned.wait(timeout=5):
+                blocked_on_host.set()
+                release.set()
+
+        threading.Thread(target=_watchdog, daemon=True).start()
+        try:
+            worker.make_compute_wait({1})
+        finally:
+            returned.set()
+        assert not blocked_on_host.is_set()
+        block.fill_(0x22)
+        reuse_done = torch.Event()
+        reuse_done.record()
+
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            assert not reuse_done.query()
+
+        release.set()
+        deadline = time.monotonic() + 10.0
+        while not reuse_done.query():
+            if time.monotonic() > deadline:
+                pytest.fail("compute stream did not resume after the direct write")
+        torch.accelerator.synchronize()
+        assert int(block[0].item()) == 0x22
+        worker.wait({1})
+        finished = worker.get_finished()
+        assert [(result.job_id, result.success) for result in finished] == [(1, True)]
+    finally:
+        release.set()
+        worker.shutdown()
+
+
+def test_compute_wait_for_one_job_does_not_wait_for_an_earlier_job(
+    fake, monkeypatch, mapper, kv_caches, tmp_path
+):
+    """Waiting on a later job must not stall behind an earlier unfinished store."""
+    worker = _make_worker(fake.backend, mapper, kv_caches, tmp_path)
+    held_ptr = kv_caches.tensors[0].tensor[1].data_ptr()
+    entered = threading.Event()
+    release = threading.Event()
+    original = fake.Write
+
+    def _write(fd: int, dev_ptr: int, size: int, file_offset: int) -> int:
+        if dev_ptr == held_ptr:
+            entered.set()
+            if not release.wait(timeout=30):
+                raise TimeoutError("direct I/O write was not released")
+        return original(fd, dev_ptr, size, file_offset)
+
+    monkeypatch.setattr(fake.backend.module, fake.backend.api + "Write", _write)
+    first = kv_caches.tensors[0].tensor[1]
+    second = kv_caches.tensors[0].tensor[2]
+    first.fill_(0x11)
+    second.fill_(0x33)
+    torch.accelerator.synchronize()
+
+    try:
+        _store_block(worker, first, job_id=1, key=b"earlier")
+        assert entered.wait(timeout=5)
+        _store_block(worker, second, job_id=2, key=b"laterjob")
+        worker.wait({2})
+
+        worker.make_compute_wait({2})
+        later_done = torch.Event()
+        later_done.record()
+        deadline = time.monotonic() + 5.0
+        while not later_done.query():
+            if time.monotonic() > deadline:
+                pytest.fail(
+                    "compute wait for the later job stalled on the earlier store"
+                )
+        release.set()
+        worker.wait({1})
+    finally:
+        release.set()
+        worker.shutdown()
