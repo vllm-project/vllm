@@ -1083,9 +1083,7 @@ def _addmm_impl(bias, a, b, beta, alpha, out):
     if fused_bias is not None or (alpha == 1 and beta == 0):
         result = mm_batch_invariant(a, b, bias=fused_bias)
     else:
-        upcast = (
-            a.dtype in (torch.float16, torch.bfloat16) and a.device.type != "xpu"
-        )
+        upcast = a.dtype in (torch.float16, torch.bfloat16) and a.device.type != "xpu"
         result = (
             matmul_persistent(a, b, out_dtype=torch.float32)
             if upcast

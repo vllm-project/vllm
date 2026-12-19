@@ -421,7 +421,9 @@ def test_addmm_unfused_epilogue_preserves_fp32_precision():
     torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
     out = torch.empty_like(got)
-    assert bi.addmm_out_batch_invariant(bias, a, b, beta=-1.0, alpha=0.5, out=out) is out
+    assert (
+        bi.addmm_out_batch_invariant(bias, a, b, beta=-1.0, alpha=0.5, out=out) is out
+    )
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     # Unfused 2D bias in bf16: accumulator 1 + 3 * 2**-10 plus bias 2**-8 rounds
