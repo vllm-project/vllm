@@ -5,10 +5,13 @@ import math
 
 import pytest
 import torch
+from PIL import Image
 
 from vllm import SamplingParams
+from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import CompletionOutput
 from vllm.platforms import current_platform
+from vllm.utils.serial_utils import tensor2base64
 
 from .vlm_utils.builders import sample_frames_with_video_metadata
 
@@ -40,6 +43,39 @@ MAX_LOGPROB_GAP = 2.0
 
 def qwen3_vl_chat_template(*query: str) -> str:
     return f"<|im_start|>user\n{''.join(query)}<|im_end|>\n<|im_start|>assistant\n"
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("model_id", [MODEL, "CohereLabs/North-Micro-Vision-Instruct"])
+def test_deepstack_image_with_prompt_embeds(vllm_runner, monkeypatch, model_id):
+    """Replacing text with its embeddings must preserve the DeepStack output."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    with vllm_runner(
+        model_id,
+        enable_prompt_embeds=True,
+        enable_prefix_caching=False,
+        enforce_eager=True,
+    ) as runner:
+        llm = runner.llm
+        text = "What color is the image? Answer with one word."
+        ids = llm.get_tokenizer().encode(text, add_special_tokens=False)
+
+        def embed(model):
+            tokens = torch.tensor(ids, device=next(model.parameters()).device)
+            return model.language_model.embed_input_ids(tokens).cpu()
+
+        (embeds,) = llm.apply_model(embed)
+        url = encode_image_url(Image.new("RGB", (224, 224), "red"))
+        image = {"type": "image_url", "image_url": {"url": url}}
+        params = SamplingParams(temperature=0, max_tokens=8)
+
+        def generate(part):
+            messages = [{"role": "user", "content": [image, part]}]
+            return llm.chat(messages, params, use_tqdm=False)[0].outputs[0].token_ids
+
+        expected = generate({"type": "text", "text": text})
+        actual = generate({"type": "prompt_embeds", "data": tensor2base64(embeds)})
+        assert actual == expected
 
 
 def max_logprob_gap(miss: CompletionOutput, hit: CompletionOutput) -> float:
