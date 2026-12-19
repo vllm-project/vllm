@@ -113,6 +113,7 @@ def _vllm_config(**over) -> SimpleNamespace:
         compilation_config=SimpleNamespace(
             mode=CompilationMode.VLLM_COMPILE,
             cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8, 16, 24, 32],
         ),
     )
     for path, v in over.items():
@@ -317,7 +318,60 @@ def test_regular_decode_config_is_accepted(on_mi355x, dcp, cache_dtype, m1):
             "cache_config.cache_dtype": cache_dtype,
         },
     )
-    assert specialized_decode_config(cfg) == DecodeConfig(q=1, m1=m1)
+    assert specialized_decode_config(cfg) == DecodeConfig(
+        q=1, m1=m1, capture_sizes=(1, 2, 4, 8, 16, 24, 32)
+    )
+
+
+def _step_width(rows: int, captured: list[int]) -> int:
+    """The width a uniform regular-decode step of `rows` requests runs at. The V2
+    runner (`CudaGraphManager.dispatch`) replays the smallest captured graph that
+    covers it, padded with whole requests; wider than every graph, a step runs
+    eagerly at its own width."""
+    covering = [size for size in captured if size >= rows]
+    return min(covering) if covering else rows
+
+
+@pytest.mark.parametrize(
+    "mode, sizes",
+    [
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 2, 4, 8, 16, 24, 32, 64]),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 4, 16]),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [8, 16, 32]),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 2, 4, 8]),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [4]),
+        (CUDAGraphMode.NONE, [1, 4, 16]),
+    ],
+    ids=["stock", "sparse", "starts-at-8", "ends-at-8", "single", "no-graphs"],
+)
+def test_every_batch_size_runs_at_a_built_width(on_mi355x, mode, sizes):
+    """Batch sizes outside the captured set (3, 5..7, 9..15, ...) pad to a captured
+    width or run eagerly at their own: each runs at a width that has kernels, and
+    no other width is built. Without FULL graphs (NONE) every step runs eagerly."""
+    cfg = _vllm_config(
+        speculative_config=None,
+        **{
+            "scheduler_config.max_num_seqs": 128,
+            "compilation_config.cudagraph_mode": mode,
+            "compilation_config.decode_cudagraph_capture_request_sizes": sizes,
+        },
+    )
+    decode_config = specialized_decode_config(cfg)
+    assert decode_config is not None
+    captured = sizes if mode == CUDAGraphMode.FULL_DECODE_ONLY else []
+    runs_at = {
+        rows: _step_width(rows, captured) for rows in range(1, runtime.MAX_ROWS + 1)
+    }
+    unbuilt = {
+        rows: width
+        for rows, width in runs_at.items()
+        if width <= runtime.MAX_ROWS and width not in decode_config.widths
+    }
+    assert not unbuilt, f"steps run at widths without kernels (rows: width) {unbuilt}"
+    # nothing is built that no step runs at
+    assert set(decode_config.widths) == {
+        width for width in runs_at.values() if width <= runtime.MAX_ROWS
+    }
 
 
 @pytest.mark.parametrize("dcp", [1, 8])
@@ -390,6 +444,13 @@ def test_mla_without_m1_runs_vllm_ops(on_mi355x, monkeypatch, over, env, why):
             "torch.compile",
         ),
         ({"model_config.hf_text_config.hidden_size": 4096}, "model shapes"),
+        (
+            {
+                "speculative_config": None,
+                "compilation_config.decode_cudagraph_capture_request_sizes": [24, 32],
+            },
+            "plain decode without a FULL decode graph of <= 16 requests",
+        ),
     ],
 )
 def test_refusals(on_mi355x, over, reason):
