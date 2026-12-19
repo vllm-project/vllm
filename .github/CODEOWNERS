@@ -134,7 +134,7 @@
 /vllm/v1/attention/ops/pcp.py @LucasWilkinson @MatthewBonanni @pisceskkk
 /vllm/v1/attention/ops/shardq.py @LucasWilkinson @MatthewBonanni @pisceskkk
 /vllm/v1/core @WoosukKwon @robertgshaw2-redhat @njhill @ywang96 @alexm-redhat @heheda12345 @ApostaC @orozery @ivanium @ZJY0516
-/vllm/v1/spec_decode @benchislett @MatthewBonanni
+/vllm/v1/metrics/spec_decode.py @benchislett @MatthewBonanni
 /vllm/v1/structured_output @mgoin @aarnphm @benchislett @arpera
 /vllm/v1/kv_cache_interface.py @heheda12345 @ivanium @ZJY0516 @wangxiyuan
 /vllm/v1/kv_offload @ApostaC @orozery

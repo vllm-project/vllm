@@ -54,7 +54,8 @@ steps:
   timeout_in_minutes: 25
   device: h200_35gb
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
@@ -70,7 +71,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
       - vllm/v1/worker/gpu/sample/topk_topp_
@@ -84,7 +86,8 @@ steps:
   timeout_in_minutes: 25
   device: h200_35gb
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
@@ -100,7 +103,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
       - vllm/v1/worker/gpu/sample/topk_topp_
@@ -115,7 +119,8 @@ steps:
   device: b200-k8s
   optional: true
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
@@ -133,7 +138,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/models/
       - vllm/model_executor/model_loader/
@@ -152,7 +158,8 @@ steps:
   timeout_in_minutes: 30
   device: h200_35gb
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - vllm/v1/attention/backends/
     - vllm/transformers_utils/configs/speculators/
@@ -170,7 +177,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
       - vllm/v1/worker/gpu/sample/topk_topp_
@@ -185,7 +193,8 @@ steps:
   timeout_in_minutes: 30
   device: h200_35gb
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - vllm/v1/attention/backends/
     - vllm/transformers_utils/configs/speculators/
@@ -203,7 +212,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
       - vllm/v1/worker/gpu/sample/topk_topp_
@@ -219,7 +229,8 @@ steps:
   timeout_in_minutes: 30
   device: h200_35gb
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - vllm/v1/attention/backends/
     - vllm/transformers_utils/configs/speculators/
@@ -242,7 +253,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
       - vllm/v1/worker/gpu/sample/topk_topp_
@@ -260,7 +272,7 @@ steps:
   timeout_in_minutes: 30
   device: h200_35gb
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
     - vllm/v1/worker/gpu/spec_decode/
     - vllm/v1/attention/backends/
     - vllm/transformers_utils/configs/speculators/
@@ -282,7 +294,7 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
       - vllm/v1/worker/gpu/sample/topk_topp_
@@ -306,7 +318,8 @@ steps:
     - vllm/model_executor/layers/hierarchical_lm_head.py
     - vllm/models/nemotron_h/
     - vllm/model_executor/models/gemma4_mtp.py
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - vllm/transformers_utils/configs/speculators/
     - tests/v1/e2e/spec_decode/
@@ -326,7 +339,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/models/
       - vllm/model_executor/model_loader/
@@ -345,7 +359,8 @@ steps:
   device: h200_35gb
   source_file_dependencies:
     - vllm/sampling_params.py
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/sample/
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
@@ -363,7 +378,8 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/sampling_params.py
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/sample/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
@@ -378,7 +394,8 @@ steps:
   timeout_in_minutes: 60
   device: h200_18gb
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
@@ -394,7 +411,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/model_loader/
       - vllm/v1/worker/gpu/sample/topk_topp_
@@ -409,7 +427,8 @@ steps:
   device: b200-k8s
   optional: true
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
     - vllm/model_executor/models/qwen3_dflash.py
@@ -432,7 +451,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/model_executor/models/
       - vllm/model_executor/model_loader/
@@ -451,7 +471,8 @@ steps:
   optional: true
   num_devices: 1
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/dflash/
     - vllm/model_executor/models/qwen3_dflash.py
     - tests/v1/spec_decode/test_speculators_correctness.py
@@ -509,7 +530,8 @@ steps:
       - vllm/model_executor/models/deepseek_v2.py
       - vllm/v1/attention/
       - vllm/v1/engine/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - tests/v1/e2e/spec_decode/test_mtp_parallel_load.py
       - vllm/platforms/rocm.py
@@ -521,7 +543,8 @@ steps:
   device: h200_35gb
   optional: true
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - vllm/model_executor/models/qwen3_dflash.py
     - vllm/model_executor/models/qwen3_dflash2.py
@@ -548,7 +571,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/attention/
       - vllm/v1/worker/gpu/sample/topk_topp_
@@ -568,7 +592,7 @@ steps:
   device: b200-k8s
   optional: true
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
     - vllm/v1/worker/gpu/spec_decode/
     - vllm/model_executor/models/qwen3_dflash.py
     - vllm/model_executor/models/qwen3_dflash2.py
@@ -598,7 +622,7 @@ steps:
       - tests/v1/e2e/spec_decode/
       - tests/evals/gsm8k/
       - tests/utils.py
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/worker/gpu/sample/
       - vllm/v1/worker/gpu/model_runner.py
@@ -624,7 +648,8 @@ steps:
   device: h200_35gb
   optional: true
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/xpress/
     - vllm/model_executor/models/qwen3_xpress.py
     - tests/v1/e2e/spec_decode/acceptance_rates/xpress/
@@ -642,7 +667,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/attention/
       - vllm/model_executor/models/qwen3.py
@@ -659,7 +685,8 @@ steps:
   device: h200_35gb
   optional: true
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - vllm/model_executor/models/qwen3_dspark.py
     - vllm/model_executor/models/gemma4_dspark.py
@@ -677,7 +704,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/attention/
       - vllm/v1/worker/gpu/sample/topk_topp_
@@ -701,7 +729,8 @@ steps:
   device: h200_35gb
   optional: true
   source_file_dependencies:
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/conftest.py
     - tests/v1/e2e/spec_decode/
@@ -719,7 +748,8 @@ steps:
       - image-build-amd
       working_dir: "/vllm-workspace/"
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/v1/worker/gpu/
       - vllm/v1/worker/gpu_worker.py
