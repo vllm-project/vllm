@@ -146,12 +146,23 @@ fn store_and_fill_slots(
     entry: MmCacheItem,
     indices: &[usize],
     slots: &mut [Option<(Arc<PromptReplacement>, PreparedItem)>],
-) {
-    let entry = match cache {
-        Some(cache) => cache.put_or_inline(&key, entry),
-        None => entry,
+) -> usize {
+    let (entry, repeated_hits) = match cache {
+        Some(cache) => {
+            let stored = cache.put_or_inline(&key, entry);
+            // As in Python, a repeated item hits the first one's entry,
+            // unless that one could not be cached.
+            let repeated_hits = if indices.len() > 1 && cache.is_cached(&key) {
+                indices.len() - 1
+            } else {
+                0
+            };
+            (stored, repeated_hits)
+        }
+        None => (entry, 0),
     };
     fill_slots(key, entry, indices, slots);
+    repeated_hits
 }
 
 impl MultimodalModelInfo {
@@ -198,7 +209,9 @@ impl MultimodalModelInfo {
         }
 
         let cache = self.mm_cache_for(modality, mm_cache);
-        let mut slots = vec![None; sources.len()];
+        let count = sources.len();
+        let mut hits = 0usize;
+        let mut slots = vec![None; count];
         let mut remaining: Vec<_> = sources
             .into_iter()
             .enumerate()
@@ -217,6 +230,7 @@ impl MultimodalModelInfo {
                 if let Some(cache) = cache
                     && try_fill_shm_hit(cache, &key, &indices, &mut slots)
                 {
+                    hits += indices.len();
                     continue;
                 }
                 // Only content-addressed keys can be deduplicated or coalesced.
@@ -240,6 +254,7 @@ impl MultimodalModelInfo {
                             if let Some(cache) = cache
                                 && try_fill_shm_hit(cache, &key, &indices, &mut slots)
                             {
+                                hits += indices.len();
                                 drop(claim);
                                 continue;
                             }
@@ -276,7 +291,8 @@ impl MultimodalModelInfo {
                             .as_ref()
                             .filter(|c| c.has_followers())
                             .map(|_| clone_entry(&entry));
-                        store_and_fill_slots(cache, item.mm_hash, entry, &indices, &mut slots);
+                        hits +=
+                            store_and_fill_slots(cache, item.mm_hash, entry, &indices, &mut slots);
                         if let Some(claim) = claim {
                             claim.complete(|| published);
                         }
@@ -307,17 +323,21 @@ impl MultimodalModelInfo {
                     if let Some(cache) = cache
                         && try_fill_shm_hit(cache, &key, &indices, &mut slots)
                     {
+                        hits += indices.len();
                         continue;
                     }
                     let entry = MmCacheItem {
                         data: done.data.clone(),
                         replacement: Arc::clone(&done.replacement),
                     };
-                    store_and_fill_slots(cache, key, entry, &indices, &mut slots);
+                    hits += store_and_fill_slots(cache, key, entry, &indices, &mut slots);
                 }
             }
         }
-
+        // Like Python, count only media that was prepared successfully.
+        if let Some(cache) = cache {
+            cache.record_lookups(count, hits);
+        }
         let (replacements, items) =
             slots.into_iter().map(|s| s.expect("one result per media item")).unzip();
         Ok(PreparedMedia {
@@ -394,6 +414,21 @@ pub(super) mod tests {
         )])
     }
 
+    /// The query and hit counts of engine 0.
+    fn mm_cache_counts(metrics: &vllm_metrics::Metrics) -> (u64, u64) {
+        let labels = vllm_metrics::EngineLabels {
+            model_name: "model".to_string(),
+            engine: 0,
+        };
+        let count = |family: &vllm_metrics::Family<_, vllm_metrics::U64Counter>| {
+            family.get_or_create(&labels).get()
+        };
+        (
+            count(&metrics.mm_cache.queries),
+            count(&metrics.mm_cache.hits),
+        )
+    }
+
     #[test]
     fn duplicate_put_preserves_cached_replacement_and_address() {
         let pins = test_shm_cache().pins();
@@ -432,7 +467,10 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn cold_content_duplicates_share_one_result_in_request_order() {
-        let pins = test_shm_cache().pins();
+        let cache = test_shm_cache();
+        let metrics = vllm_metrics::Metrics::new();
+        cache.set_metrics(metrics.mm_cache.resolve("model", 0));
+        let pins = cache.pins();
         let hot = pins
             .put_or_inline(
                 "content:hot",
@@ -486,6 +524,29 @@ pub(super) mod tests {
         assert!(Arc::ptr_eq(&replacements[0], &replacements[3]));
         assert!(is_address_item(&items[1].data));
         assert_eq!(items[4].data, test_item(4));
+
+        // The hits are `content:hot` and the second `content:a`.
+        assert_eq!(mm_cache_counts(&metrics), (5, 2));
+    }
+
+    #[tokio::test]
+    async fn failed_preparation_counts_no_lookups() {
+        let cache = test_shm_cache();
+        let metrics = vllm_metrics::Metrics::new();
+        cache.set_metrics(metrics.mm_cache.resolve("model", 0));
+        let info = qwen3_vl_info();
+        let result = info
+            .prepare_media(
+                Modality::Image,
+                &info.image.as_ref().unwrap().placeholder,
+                vec![((), "content:a".to_string())],
+                ModelDtype::Float32,
+                Some(&cache.pins()),
+                |_| async move { Err(crate::Error::Multimodal("undecodable image".to_string())) },
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(mm_cache_counts(&metrics), (0, 0));
     }
 
     #[tokio::test]
@@ -499,6 +560,8 @@ pub(super) mod tests {
             .unwrap(),
         );
         shm.set_n_readers(1);
+        let metrics = vllm_metrics::Metrics::new();
+        shm.set_metrics(metrics.mm_cache.resolve("model", 0));
         let prepare = async |cache: Option<&MmCachePins>| {
             let media = MediaContentPart::ImageUrl {
                 max_long_side_pixel: None,
@@ -520,6 +583,8 @@ pub(super) mod tests {
             (tokens, features)
         };
         assert_eq!(prepare(Some(&shm.pins())).await, prepare(None).await);
+        // The second image reuses the first one's result, not a cached item.
+        assert_eq!(mm_cache_counts(&metrics), (2, 0));
     }
 
     /// Both prepares fetch the image. The second one reuses the
