@@ -19,6 +19,7 @@ from .base_linear import BaseLinearLayerWithLoRA
 from .column_parallel_linear import (
     ColumnParallelLinearWithLoRA,
     ColumnParallelLinearWithShardedLoRA,
+    MergedColumnParallelLinearVariableSliceWithLoRA,
     MergedColumnParallelLinearWithLoRA,
 )
 
@@ -287,4 +288,51 @@ class Glm5NextIndexerWkWeightsWithLoRA(MergedColumnParallelLinearWithLoRA):
         return (
             type(source_layer).__name__ == "Glm5NextIndexerWkWeightsLinear"
             and len(packed_modules_list) == 2
+        )
+
+
+class Inkling2QKVRWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
+    """Apply packed adapters to the Q/R/gate/sink, K and V input streams."""
+
+    def forward(self, input_, x_k=None, x_v=None):
+        x_q = input_
+        x_k = x_q if x_k is None else x_k
+        x_v = x_q if x_v is None else x_v
+        base = self.base_layer
+        projected = base.project(x_q, x_k, x_v)
+        shared = x_k is x_q and x_v is x_q
+        n = 6 if shared else 4
+        self.punica_wrapper.add_lora_linear(
+            projected[0] if isinstance(projected, tuple) else projected,
+            x_q,
+            self.lora_a_stacked[:n],
+            self.lora_b_stacked[:n],
+            1.0,
+            self.output_slices[:n],
+        )
+        outputs = base.split_projections(projected)
+        if not shared:
+            # Grouped LoRA can write directly to strided K/V views of the BMM.
+            for i, x in ((4, x_k), (5, x_v)):
+                self.punica_wrapper.add_lora_grouped_linear(
+                    outputs[i].unsqueeze(1),
+                    x.unsqueeze(1),
+                    self.lora_a_stacked[i],
+                    self.lora_b_stacked[i],
+                )
+        return outputs
+
+    @classmethod
+    def can_replace_layer(
+        cls,
+        source_layer,
+        lora_config,
+        packed_modules_list,
+        model_config=None,
+        decorate: bool = True,
+    ) -> bool:
+        return (
+            type(source_layer).__name__ == "Inkling2QKVR"
+            and len(packed_modules_list) == 6
+            and not lora_config.fully_sharded_loras
         )
