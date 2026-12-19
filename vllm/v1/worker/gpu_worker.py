@@ -145,6 +145,7 @@ from vllm.v1.worker.iteration_timing import (
     start_iteration_timing,
     time_dummy_batch,
 )
+from vllm.v1.worker.sentinel.eplb_redistribute import raise_if_eplb_apply_failed
 from vllm.v1.worker.sentinel.gpu_worker_sentinel import WorkerSentinel
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
@@ -1760,6 +1761,8 @@ class Worker(WorkerBase):
                 num_active_loras=0,
             )
             self.synchronize_device()
+            # The dummy run's EPLB step may have applied a layer.
+            raise_if_eplb_apply_failed(getattr(self.model_runner, "eplb_state", None))
         except Exception as e:
             logger.exception("Forward probe failed")
             # The engine keeps serving: undo the dummy run's connector disable.

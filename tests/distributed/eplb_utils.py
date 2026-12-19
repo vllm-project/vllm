@@ -2,17 +2,34 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import atexit
+import functools
 import os
 import random
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.multiprocessing as mp
+from transformers import Qwen3MoeConfig
 
-from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.distributed.parallel_state import (
-    init_distributed_environment,
+from vllm.config import (
+    EPLBConfig,
+    ModelConfig,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
 )
+from vllm.distributed.eplb import async_worker
+from vllm.distributed.eplb import eplb_state as eplb_state_module
+from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.eplb.policy import AbstractEplbPolicy
+from vllm.distributed.eplb.policy_process import EplbPolicyProcess
+from vllm.distributed.eplb.rebalance_execute import move_from_buffer, transfer_layer
+from vllm.distributed.parallel_state import init_distributed_environment
+from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
 from vllm.utils.system_utils import update_environment_variables
 
@@ -93,3 +110,196 @@ def set_env_vars_and_device(env: dict[str, str]) -> None:
 def _destroy_process_group_if_initialized() -> None:
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
+
+
+# Only turns a deadlock into a failure; a healthy job finishes in milliseconds.
+ASYNC_JOB_TIMEOUT_S = 60
+
+
+class ExpertModel(MixtureOfExperts):
+    """An MoE model that only holds expert weights; EPLB never runs its layers."""
+
+    moe_layers = ()
+    num_shared_experts = 0
+
+    def __init__(
+        self,
+        expert_weights: list[list[torch.Tensor]],
+        num_logical_experts: int,
+        num_physical_experts: int,
+    ) -> None:
+        self.expert_weights = expert_weights
+        self.num_moe_layers = len(expert_weights)
+        self.num_logical_experts = num_logical_experts
+        self.num_routed_experts = num_logical_experts
+        self.num_expert_groups = num_logical_experts
+        self.num_physical_experts = num_physical_experts
+        self.num_redundant_experts = num_physical_experts - num_logical_experts
+        self.num_local_physical_experts = len(expert_weights[0][0])
+
+    def set_eplb_state(
+        self, expert_load_view, logical_to_physical_map, logical_replica_count
+    ) -> None:
+        pass
+
+    def update_physical_experts_metadata(
+        self, num_physical_experts, num_local_physical_experts
+    ) -> None:
+        raise NotImplementedError
+
+
+@functools.cache
+def moe_model_config(index: int) -> ModelConfig:
+    """The config under which the model with this index is registered."""
+    with tempfile.TemporaryDirectory() as path:
+        Qwen3MoeConfig(architectures=["Qwen3MoeForCausalLM"]).save_pretrained(path)
+        return ModelConfig(path, skip_tokenizer_init=True)
+
+
+def make_eplb_state(
+    models: list[ExpertModel],
+    device: torch.device,
+    communicator: str = "torch_gloo",
+    shift: int = 1,
+) -> EplbState:
+    """Register the models for async EPLB with a policy that moves every
+    physical expert `shift` slots to the right.
+    """
+
+    # Local, so that the policy process does not import this module.
+    class RollPolicy(AbstractEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            return torch.roll(old_global_expert_indices, shift, dims=1)
+
+    class RollEplbState(EplbState):
+        def create_policy(self) -> AbstractEplbPolicy:
+            return RollPolicy()
+
+    # The interval is large enough that finishing a cycle never triggers another
+    # one; tests start each rearrangement with start_async_rearrangement().
+    eplb_config = EPLBConfig(
+        window_size=2, step_interval=1000, use_async=True, communicator=communicator
+    )
+    state = RollEplbState(ParallelConfig(eplb_config=eplb_config), device)
+    if state.device_index is None:
+        pytest.skip("Async EPLB needs a CUDA or XPU device")
+    for index, model in enumerate(models):
+        state.add_model(model, moe_model_config(index), f"model{index}")
+    state.start_async_loop()
+    return state
+
+
+def make_async_eplb_state(
+    monkeypatch: pytest.MonkeyPatch, device: torch.device, num_models: int = 1
+) -> SimpleNamespace:
+    """Build async EPLB over the current EP group for models of two layers and
+    four experts. The weight row of an expert is `(model, layer, expert)`.
+
+    Counts the plans and records the `(model, layer)` of every transfer and
+    apply. One in `run.fail_apply` raises instead, and one in `run.fail_transfer`
+    raises once, after the transfer. One in `run.gated` ends only after
+    `run.gate` is set; it sets `run.at_gate` first.
+    """
+    run = SimpleNamespace(
+        transfers=[],
+        applied=[],
+        fail_transfer=set(),
+        fail_apply=set(),
+        gated=set(),
+        num_plans=0,
+        gate=threading.Event(),
+        at_gate=threading.Event(),
+    )
+    rebalance_experts = EplbPolicyProcess.rebalance_experts
+
+    def counted_rebalance_experts(*args):
+        run.num_plans += 1
+        return rebalance_experts(*args)
+
+    def gated_transfer_layer(*, expert_weights, **kwargs):
+        layer = tuple(expert_weights[0][0, :2].tolist())
+        metadata = transfer_layer(expert_weights=expert_weights, **kwargs)
+        run.transfers.append(layer)
+        # Only now, because a peer would wait for this rank in the transfer.
+        if layer in run.gated:
+            run.at_gate.set()
+            assert run.gate.wait(ASYNC_JOB_TIMEOUT_S)
+        if layer in run.fail_transfer:
+            run.fail_transfer.remove(layer)
+            raise RuntimeError(f"injected transfer failure at {layer}")
+        return metadata
+
+    def recorded_move_from_buffer(*, expert_weights, **kwargs):
+        layer = tuple(expert_weights[0][0, :2].tolist())
+        if layer in run.fail_apply:
+            raise RuntimeError(f"injected apply failure at {layer}")
+        move_from_buffer(expert_weights=expert_weights, **kwargs)
+        run.applied.append(layer)
+
+    monkeypatch.setattr(async_worker, "transfer_layer", gated_transfer_layer)
+    monkeypatch.setattr(
+        eplb_state_module, "move_from_buffer", recorded_move_from_buffer
+    )
+    monkeypatch.setattr(
+        EplbPolicyProcess, "rebalance_experts", counted_rebalance_experts
+    )
+
+    group = async_worker.get_eplb_group()
+    models = []
+    for m in range(num_models):
+        rows = torch.cartesian_prod(torch.tensor([m]), torch.arange(2), torch.arange(4))
+        weights = [
+            [layer.chunk(group.world_size)[group.rank_in_group].to(device)]
+            for layer in rows.int().chunk(2)
+        ]
+        models.append(ExpertModel(weights, 4, 4))
+    run.state = make_eplb_state(models, device)
+    return run
+
+
+def assert_placements_match_applied(run) -> None:
+    """Every apply moved each expert, its weights and map entries, one slot on."""
+    group = async_worker.get_eplb_group()
+    for m, model_state in enumerate(run.state.model_states.values()):
+        for layer, (weight,) in enumerate(model_state.model.expert_weights):
+            placement = torch.arange(4).roll(run.applied.count((m, layer)))
+            assert torch.equal(
+                model_state.physical_to_logical_map[layer].cpu(), placement
+            )
+            assert torch.equal(
+                model_state.logical_to_physical_map[layer, :, 0].cpu(),
+                placement.argsort(),
+            )
+            local = placement.chunk(group.world_size)[group.rank_in_group]
+            assert weight.tolist() == [[m, layer, expert] for expert in local.tolist()]
+
+
+def run_forward(state) -> None:
+    """What the model runner calls before a forward."""
+    state.prepare_forward(moe_model_config(0), 0)
+
+
+def start_async_rearrangement(state) -> None:
+    """Run the step that reaches the rearrangement interval."""
+    state.expert_rearrangement_step = state.expert_rearrangement_step_interval - 1
+    state.step()
+
+
+def async_cycle_running(state) -> bool:
+    return state.async_runner.cycle_running
+
+
+def step_until(state, condition) -> None:
+    """Run forwards and steps until the condition holds."""
+    deadline = time.monotonic() + ASYNC_JOB_TIMEOUT_S
+    while not condition():
+        assert time.monotonic() < deadline, "async EPLB job hung"
+        run_forward(state)
+        state.step()
+        time.sleep(0.001)
+
+
+def finish_async_cycle(state) -> None:
+    """Step until the running async cycle has applied every layer."""
+    step_until(state, lambda: not async_cycle_running(state))
+    run_forward(state)

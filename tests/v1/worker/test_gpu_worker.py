@@ -1290,6 +1290,7 @@ def test_probe_forward_leaves_serving_state(fails):
         connector.set_disabled(False)
 
     worker = object.__new__(gpu_worker.Worker)
+    # No eplb_state, as on the standalone CPU model runner.
     worker.model_runner = SimpleNamespace(
         decode_query_len=1, kv_connector=connector, _dummy_run=dummy_run
     )
@@ -1297,7 +1298,7 @@ def test_probe_forward_leaves_serving_state(fails):
 
     error = worker.probe_forward()
 
-    assert (error is not None and "injected" in error) == fails
+    assert (error is not None and "injected" in error) if fails else error is None
     assert not connector.disabled
     assert not worker.iteration_timer.method_calls
 

@@ -269,24 +269,22 @@ def reset_eplb_async_state(eplb_state: EplbState | None) -> None:
     if eplb_state is None:
         return
 
-    # Stop first, so a cycle that starts after the epoch change transfers
-    # nothing.
+    if eplb_state.async_runner is not None:
+        # An in-flight layer result is discarded, not applied.
+        eplb_state.async_runner.reset()
     for ms in eplb_state.model_states.values():
-        ms.rebalanced = False
-    # Increment the epoch before the sweep, so an async worker that publishes
-    # a result or stores an error after this point sees the change and
-    # discards it.
-    eplb_state.ft_reset_epoch += 1
-    eplb_state.async_worker_recoverable_error = None
-    for ms in eplb_state.model_states.values():
-        result = ms.pending_result
-        ms.pending_result = None
-        if result is not None:
-            # Wake an async worker waiting on consumed_event; the in-flight
-            # layer result is discarded, not applied.
-            result.consumed_event.record()
         ms.expert_load_pass.zero_()
         ms.expert_load_window.zero_()
 
     eplb_state.expert_rearrangement_step = 0
     eplb_state.expert_load_window_step = 0
+
+
+def raise_if_eplb_apply_failed(eplb_state: EplbState | None) -> None:
+    """Fail the recovery if this rank's expert placement may differ from the
+    other ranks', because nothing restores it."""
+    runner = eplb_state.async_runner if eplb_state is not None else None
+    if runner is not None and runner.apply_error is not None:
+        raise RuntimeError(
+            "Async EPLB failed to apply a layer on this rank; restart the engine."
+        ) from runner.apply_error

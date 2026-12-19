@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from datetime import timedelta
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -14,28 +14,51 @@ import torch.multiprocessing as mp
 import vllm.config.parallel as parallel_config_module
 import vllm.distributed.eplb.eplb_state as eplb_state_module
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import ParallelConfig
+from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
+from vllm.distributed import (
+    cleanup_dist_env_and_memory,
+    init_distributed_environment,
+    parallel_state,
+)
+from vllm.distributed.eplb import async_worker
 from vllm.distributed.eplb.eplb_state import (
     EplbLayerState,
     EplbModelState,
     EplbState,
 )
-from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.eplb.policy import (
     AbstractEplbPolicy,
     EplbStats,
     PhasedEplbStats,
 )
-from vllm.distributed.eplb.rebalance_execute import (
-    AsyncEplbLayerResult,
-    TransferMetadata,
+from vllm.distributed.eplb.policy_process import (
+    EplbPolicyProcess,
+    EplbPolicyProcessError,
 )
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
+from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.worker.gpu.eplb_utils import draft_model_supports_eplb
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu_worker import Worker
+from vllm.v1.worker.sentinel.eplb_redistribute import reset_eplb_async_state
+from vllm.v1.worker.sentinel.gpu_worker_sentinel import WorkerSentinel
+
+from .eplb_utils import (
+    ASYNC_JOB_TIMEOUT_S,
+    ExpertModel,
+    assert_placements_match_applied,
+    async_cycle_running,
+    finish_async_cycle,
+    make_async_eplb_state,
+    make_eplb_state,
+    moe_model_config,
+    start_async_rearrangement,
+    step_until,
+)
 
 
 @pytest.mark.parametrize(
@@ -102,8 +125,6 @@ def _make_model_state(
         model_name="map-test",
         model=torch.nn.Module(),
         expert_buffer=[],
-        rebalanced=False,
-        eplb_stats=None,
         device_index=None,
         communicator=MagicMock(),
     )
@@ -141,33 +162,6 @@ def test_commit_eplb_maps_shape_change():
     assert model_state.physical_to_logical_map.shape[1] == num_physical + 2
     assert model_state.physical_to_logical_map.data_ptr() == storage.data_ptr()
     assert torch.equal(model_state.physical_to_logical_map, new_phy2log_larger)
-
-
-def test_commit_eplb_maps_for_layer_logical_padding():
-    """Test that logical_to_physical_map is padded with -1 to fill the
-    pre-allocated slots when the new map has fewer replicas than the max.
-    """
-    num_layers, num_logical, num_physical = 2, 4, 6
-    max_replicas = 3
-
-    model_state = _make_model_state(
-        phy2log=torch.zeros(num_layers, num_physical, dtype=torch.long),
-        log2phy=torch.full(
-            (num_layers, num_logical, max_replicas), -1, dtype=torch.long
-        ),
-        logcnt=torch.zeros(num_layers, num_logical, dtype=torch.long),
-    )
-
-    new_phy2log = (
-        (torch.arange(num_physical, dtype=torch.long) % num_logical)
-        .unsqueeze(0)
-        .expand(num_layers, -1)
-        .contiguous()
-    )
-    layer = 0
-    model_state._commit_eplb_maps_for_layer(new_phy2log[layer], layer)
-
-    assert torch.all(model_state.logical_to_physical_map[layer, :, 2] == -1)
 
 
 def test_commit_eplb_maps_for_layer_shape_assert():
@@ -209,9 +203,11 @@ def test_commit_eplb_maps():
     assert torch.equal(model_state.logical_replica_count, new_logcnt)
 
 
-def test_commit_eplb_maps_for_layer():
-    """Test that only the target layer is updated"""
-    num_layers, num_logical, max_replicas = 2, 3, 2
+@pytest.mark.parametrize("max_replicas", [2, 3])
+def test_commit_eplb_maps_for_layer(max_replicas):
+    """Test that only the target layer is updated, and that replica slots the new
+    map does not use are padded with -1."""
+    num_layers, num_logical = 2, 3
 
     original_phy2log = torch.tensor([[9, 9, 9, 9], [8, 8, 8, 8]], dtype=torch.long)
     model_state = _make_model_state(
@@ -225,6 +221,9 @@ def test_commit_eplb_maps_for_layer():
     new_phy2log = torch.tensor([[0, 1, 2, 0], [1, 2, 0, 1]], dtype=torch.long)
     new_log2phy = torch.tensor(
         [[[0, 3], [1, -1], [2, -1]], [[2, -1], [0, 3], [1, -1]]], dtype=torch.long
+    )
+    new_log2phy = torch.nn.functional.pad(
+        new_log2phy, (0, max_replicas - new_log2phy.shape[-1]), value=-1
     )
     new_logcnt = torch.tensor([[2, 1, 1], [1, 2, 1]], dtype=torch.long)
 
@@ -315,16 +314,7 @@ class _EplbTestGroup:
         return 2
 
 
-class _EplbTestEvent:
-    def ensure_unrecorded(self) -> None:
-        pass
-
-    def record(self, stream: torch.Stream | None = None) -> None:
-        pass
-
-
-@pytest.mark.parametrize("use_async", [False, True])
-def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async):
+def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch):
     """Rearrangement keeps each model's physical expert and group counts."""
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
@@ -337,11 +327,10 @@ def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async
         eplb_config=EPLBConfig(
             window_size=4,
             step_interval=8,
-            use_async=use_async,
+            use_async=False,
             communicator="torch_gloo",
         ),
     )
-    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
     state = EplbState(parallel_config, torch.device("cpu"))
     group = _EplbTestGroup()
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
@@ -371,22 +360,7 @@ def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async
 
     state.rearrange()
 
-    target_state = state.model_states[hash_config_cached(model_configs[0])]
-    draft_state = state.model_states[hash_config_cached(model_configs[1])]
-    if use_async:
-        assert target_state.eplb_stats is not None
-        assert (
-            target_state.eplb_stats.num_replicas,
-            target_state.eplb_stats.num_groups,
-        ) == (6, 4)
-        assert draft_state.eplb_stats is not None
-        assert (
-            draft_state.eplb_stats.num_replicas,
-            draft_state.eplb_stats.num_groups,
-        ) == (8, 6)
-        assert target_state.rebalanced and draft_state.rebalanced
-    else:
-        assert _TopologyEncodingPolicy.calls == [(6, 4), (8, 6)]
+    assert _TopologyEncodingPolicy.calls == [(6, 4), (8, 6)]
 
 
 def test_allreduce_list_reduces_single_tensor_in_place(monkeypatch):
@@ -452,108 +426,47 @@ def test_allreduce_heterogeneous_loads_across_two_ranks(tmp_path):
     )
 
 
-def test_async_rearrangement_interval_starts_after_last_layer_commit(dist_init):
-    """An async cycle longer than step_interval must not start the next
-    rearrangement in the step its last layer commits.
-    """
-    num_layers, num_experts, interval, steps_per_layer = 3, 4, 4, 2
-    device = torch.device(current_platform.device_type)
-    phy2log = torch.arange(num_experts).repeat(num_layers, 1)
-    model_state = _make_model_state(
-        phy2log=phy2log.to(device),
-        log2phy=phy2log.unsqueeze(-1).to(device),
-        logcnt=torch.ones(num_layers, num_experts, dtype=torch.long, device=device),
-    )
-    model_state.model.num_moe_layers = num_layers
-    model_state.model.num_logical_experts = num_experts
-    model_state.model.num_physical_experts = num_experts
-    model_state.model.num_expert_groups = 1
-    model_state.model.expert_weights = [[] for _ in range(num_layers)]
-    model_state.rebalanced = False
-    model_state.pending_result = None
-    model_state.expert_load_pass = torch.zeros(
-        num_layers, num_experts, dtype=torch.int32, device=device
-    )
-    model_state.expert_load_window = torch.zeros(
-        interval, num_layers, num_experts, dtype=torch.int32, device=device
-    )
-
-    state = EplbState(ParallelConfig(), device)
-    state.is_async = True
-    state.expert_load_window_size = interval
-    state.expert_rearrangement_step_interval = interval
-    state.expert_rearrangement_step = interval - 1
-    state.model_states = {"m": model_state}
-
-    unchanged = TransferMetadata(
-        is_unchanged=np.ones(num_experts, dtype=bool),
-        is_received_locally=np.zeros(num_experts, dtype=bool),
-        recv_primary_mask=np.zeros(num_experts, dtype=bool),
-        recv_count=0,
-        recv_expert_ids=np.full(num_experts, -1),
-        recv_dst_rows=np.full(num_experts, -1),
-    )
-    rearrange_steps = []
-    next_layer = 0
-    last_commit_step = num_layers * steps_per_layer
-    for step in range(last_commit_step + interval + 1):
-        # Play the async worker: publish one layer every steps_per_layer steps.
-        if model_state.rebalanced and step % steps_per_layer == 0:
-            if next_layer == 0:
-                state.rearrange_event.wait()
-            model_state.pending_result = AsyncEplbLayerResult(
-                layer_idx=next_layer,
-                new_physical_to_logical_map=phy2log[next_layer],
-                transfer_metadata=unchanged,
-                consumed_event=CpuGpuEvent(),
-            )
-            next_layer = (next_layer + 1) % num_layers
-        state.step()
-        if step == last_commit_step:
-            assert model_state.num_committed_layers == num_layers
-        if model_state.rebalanced and state.expert_rearrangement_step == 0:
-            rearrange_steps.append(step)
-
-    assert rearrange_steps == [0, last_commit_step + interval]
-
-
 def _overrun_warning_worker(rank: int, world_size: int, port: int):
-    dist.init_process_group(
-        "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
-        rank=rank,
-        world_size=world_size,
-    )
-    ep_group = GroupCoordinator(
-        group_ranks=[list(range(world_size))],
-        local_rank=0,
-        torch_distributed_backend="gloo",
-        use_device_communicator=False,
-        group_name="eplb_overrun_warning_test",
-    )
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.tensor_parallel_size = world_size
+    vllm_config.parallel_config.enable_eplb = True
     # A rank that skips the collective fails the test instead of hanging it.
-    ep_group.cpu_timeout = timedelta(seconds=30)
-
-    interval = 4
-    model_state = MagicMock()
-    model_state.model_name = "m"
-    model_state.model.num_moe_layers = 3
-    model_state.rebalanced = True
-    model_state.pending_result = None
-    model_state.num_committed_layers = 1
-    # Rank 0 has published layer 1; rank 1 is still transferring it.
-    model_state.worker_progress = 3 - rank
-    state = EplbState(ParallelConfig(), torch.device("cpu"))
-    state.is_async = True
-    state.expert_rearrangement_step_interval = interval
-    state.expert_rearrangement_step = interval - 1
-    state.model_states = {"m": model_state}
-
+    vllm_config.parallel_config.cpu_distributed_timeout_seconds = 30
     with (
-        patch.object(eplb_state_module, "get_ep_group", return_value=ep_group),
-        patch.object(eplb_state_module.logger, "warning") as warning,
+        set_current_vllm_config(vllm_config),
+        pytest.MonkeyPatch.context() as monkeypatch,
     ):
-        state.step()
+        init_distributed_environment(
+            world_size, rank, f"tcp://127.0.0.1:{port}", 0, backend="gloo"
+        )
+        # Both ranks share one device, which NCCL rejects.
+        for name in ("_EP", "_EPLB"):
+            group = GroupCoordinator(
+                group_ranks=[list(range(world_size))],
+                local_rank=0,
+                torch_distributed_backend="gloo",
+                use_device_communicator=False,
+                group_name=f"overrun{name}",
+            )
+            monkeypatch.setattr(parallel_state, name, group)
+        device = torch.device(current_platform.device_type, 0)
+        run = make_async_eplb_state(monkeypatch, device)
+        state = run.state
+        if rank == 1:
+            run.gated.add((0, 1))
+        start_async_rearrangement(state)
+        step_until(state, lambda: run.applied)
+        # Wait until rank 0 has finished layer 1 and only rank 1 is still in it.
+        deadline = time.monotonic() + ASYNC_JOB_TIMEOUT_S
+        while state.async_runner.busy_ranks()[2] != [1]:
+            assert time.monotonic() < deadline
+        state.expert_rearrangement_step_interval = state.expert_rearrangement_step + 1
+        with patch.object(eplb_state_module.logger, "warning") as warning:
+            state.step()
+        run.gate.set()
+        state.expert_rearrangement_step_interval = 1000
+        finish_async_cycle(state)
+        state.stop_async_loop()
 
     if rank == 0:
         warning.assert_called_once()
@@ -561,9 +474,13 @@ def _overrun_warning_worker(rank: int, world_size: int, port: int):
         assert message.endswith("slowest EP ranks [1]: transferring layer 1")
     else:
         warning.assert_not_called()
-    dist.destroy_process_group()
+    cleanup_dist_env_and_memory()
 
 
+# The two ranks share one device over gloo, which cannot reduce XPU tensors.
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="needs a CUDA or ROCm device"
+)
 def test_async_rearrangement_overrun_warning_names_slowest_rank():
     """When an async cycle overruns step_interval, every EP rank must enter
     the progress all-reduce, and only rank 0 logs the rank that is behind.
@@ -693,7 +610,6 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
             window_size=4, step_interval=8, use_async=False, communicator="torch_gloo"
         ),
     )
-    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
     state = EplbState(parallel_config, torch.device("cpu"))
     group = _EplbTestGroup()
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
@@ -813,7 +729,6 @@ def _add_planned_model(
             initial_placement=initial_placement,
         ),
     )
-    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
     group = _EplbTestGroup()
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
     monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
@@ -933,3 +848,269 @@ def test_initial_placement_prefers_the_given_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     np.savez(tmp_path / "plan.npz", phys2log=np.zeros((1, 2)), layer_ids=[0])
     assert initial_placement.resolve("plan.npz", (str(shipped),)) == "plan.npz"
+
+
+@pytest.fixture
+def eplb_group(request):
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.enable_eplb = True
+    with set_current_vllm_config(vllm_config):
+        request.getfixturevalue("dist_init")  # creates the EPLB group too
+        yield
+
+
+@pytest.fixture
+def async_eplb(eplb_group, monkeypatch):
+    run = make_async_eplb_state(
+        monkeypatch, torch.device(current_platform.device_type), num_models=2
+    )
+    yield run
+    run.state.stop_async_loop()
+
+
+def test_async_rearrange_handles_heterogeneous_model_topologies(
+    eplb_group, monkeypatch
+):
+    """An async cycle plans each model with its own expert and group counts."""
+    device = torch.device(current_platform.device_type)
+    topologies = [(6, 4), (8, 6)]
+    models = [
+        ExpertModel([[torch.zeros(physical, 1, device=device)]], logical, physical)
+        for physical, logical in topologies
+    ]
+    plans = []
+    rebalance_experts = EplbPolicyProcess.rebalance_experts
+
+    def recorded_rebalance_experts(process, stats, placement):
+        plans.append((stats.num_replicas, stats.num_groups))
+        return rebalance_experts(process, stats, placement)
+
+    monkeypatch.setattr(
+        EplbPolicyProcess, "rebalance_experts", recorded_rebalance_experts
+    )
+    state = make_eplb_state(models, device)
+    start_async_rearrangement(state)
+    finish_async_cycle(state)
+    state.stop_async_loop()
+    assert plans == topologies
+
+
+def test_async_rearrangement_interval_starts_after_last_layer_commit(async_eplb):
+    """An async cycle longer than step_interval must not start the next
+    rearrangement in the step its last layer commits.
+    """
+    state = async_eplb.state
+    start_async_rearrangement(state)
+    # Shorter than the cycle, which applies one of its four layers per step.
+    state.expert_rearrangement_step_interval = 2
+    finish_async_cycle(state)
+    assert state.expert_rearrangement_step == 0
+
+    state.step()
+    assert not async_cycle_running(state)
+    state.step()
+    assert async_cycle_running(state)
+    state.expert_rearrangement_step_interval = 1000
+    finish_async_cycle(state)
+
+
+@pytest.mark.parametrize("running_job_fails", [False, True])
+def test_reset_drops_the_running_and_the_queued_job(
+    async_eplb, monkeypatch, running_job_fails
+):
+    """Fault recovery does not wait for a job blocked on a failed peer, nor
+    cancels one queued behind it, which a peer may wait for in a collective.
+    The running job is never applied, and its late error faults nothing; the
+    queued one neither plans nor transfers. Neither joins a collective of the
+    rebuilt group.
+    """
+    run = async_eplb
+    if running_job_fails:
+        run.fail_transfer.add((0, 0))
+    run.gated.add((0, 0))
+    start_async_rearrangement(run.state)
+    assert run.at_gate.wait(ASYNC_JOB_TIMEOUT_S)
+    reset_eplb_async_state(run.state)
+    start_async_rearrangement(run.state)
+    reset_eplb_async_state(run.state)
+    assert not async_cycle_running(run.state)
+    rebuilt = dist.new_group([0], backend="gloo")
+    monkeypatch.setattr(async_worker.get_eplb_group(), "cpu_group", rebuilt)
+    all_reduce = MagicMock(wraps=dist.all_reduce)
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+
+    start_async_rearrangement(run.state)
+    run.gate.set()
+    finish_async_cycle(run.state)
+    cycle = [(m, layer) for m in range(2) for layer in range(2)]
+    assert run.applied == cycle
+    assert run.transfers == [(0, 0)] + cycle
+    assert run.num_plans == 3
+    # Before each transfer and after each apply.
+    assert all_reduce.call_count == 2 * len(cycle)
+    assert_placements_match_applied(run)
+
+
+@pytest.mark.parametrize(
+    "fails,num_applied",
+    [
+        ("transfer", 1),
+        ("apply", 0),
+        ("apply", 2),
+        ("apply", 3),
+        # The event after an apply, which also surfaces queued device errors.
+        ("event", 2),
+        # The event of the first job, before any apply.
+        ("event", -1),
+    ],
+)
+def test_failure_stops_the_cycle_until_a_reset(
+    async_eplb, monkeypatch, fails, num_applied
+):
+    """A rank whose apply failed still submits the next job, because its peers
+    do. The workers' vote before it fails, so no rank transfers that layer.
+    """
+    run = async_eplb
+    runner = run.state.async_runner
+    cycle = [(m, layer) for m in range(2) for layer in range(2)]
+    with monkeypatch.context() as m:
+        if fails == "event":
+            failing = MagicMock()
+            failing.record.side_effect = RuntimeError("injected event failure")
+            events = [torch.Event() for _ in range(num_applied + 1)] + [failing]
+            m.setattr(torch, "Event", MagicMock(side_effect=events))
+        else:
+            getattr(run, f"fail_{fails}").add(cycle[num_applied])
+        with pytest.raises(RuntimeError, match=r"EP ranks \[0\] failed") as exc_info:
+            start_async_rearrangement(run.state)
+            finish_async_cycle(run.state)
+    failure = exc_info.value.__cause__
+    error = failure.__cause__
+    assert f"injected {fails} failure" in str(error)
+    apply_failed = fails != "transfer" and num_applied >= 0
+    assert runner.apply_error is (error if apply_failed else None)
+    assert run.transfers == cycle[: num_applied + 1]
+    # The step after a failed forward runs on some ranks only, so it raises
+    # before any collective. Elastic EP must not drain a cycle on a failed
+    # runner either.
+    all_reduce = MagicMock(wraps=eplb_state_module.all_reduce)
+    monkeypatch.setattr(eplb_state_module, "all_reduce", all_reduce)
+    for resume in (lambda: run.state.step(log_stats=True), run.state.drain_async):
+        with pytest.raises(RuntimeError, match=r"EP ranks \[0\] failed") as exc_info:
+            resume()
+        assert exc_info.value.__cause__ is failure
+    all_reduce.assert_not_called()
+
+    if not apply_failed:
+        reset_eplb_async_state(run.state)
+        start_async_rearrangement(run.state)
+        finish_async_cycle(run.state)
+        assert_placements_match_applied(run)
+
+
+def test_reset_keeps_a_failed_policy_process_failing(async_eplb):
+    """Nothing restarts a failed policy process. After a reset, the next
+    rearrangement raises instead of reporting a healthy EPLB that cannot plan.
+    """
+    state = async_eplb.state
+    state.policy_process._process.kill()
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match=r"EP ranks \[0\] failed") as exc_info:
+            start_async_rearrangement(state)
+            finish_async_cycle(state)
+        assert isinstance(exc_info.value.__cause__.__cause__, EplbPolicyProcessError)
+        reset_eplb_async_state(state)
+
+
+def test_fault_tolerance_retry_fails_after_a_failed_apply(async_eplb):
+    """A layer that failed to apply can leave the ranks with different
+    placements. Nothing restores them, so every retry fails instead of serving
+    wrong outputs.
+    """
+    run = async_eplb
+    config = VllmConfig(
+        model_config=moe_model_config(0),
+        parallel_config=ParallelConfig(all2all_backend="nixl_ep"),
+    )
+    worker = Worker(config, 0, 0, "", is_driver_worker=True)
+    worker.model_runner = GPUModelRunner(config, run.state.device)
+    worker.model_runner.eplb_state = run.state
+    sentinel = WorkerSentinel(worker)
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True)
+    request = FaultToleranceRequest(
+        "retry",
+        {
+            "dp_master_ip": "127.0.0.1",
+            "recovery_store_port": store.port,
+            "recovery_round": 0,
+            "dp_group_rank": 0,
+            "dp_group_size": 1,
+        },
+    )
+    sentinel.retry(request)
+
+    run.fail_apply.add((0, 0))
+    with pytest.raises(RuntimeError, match=r"EP ranks \[0\] failed"):
+        start_async_rearrangement(run.state)
+        finish_async_cycle(run.state)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="restart") as exc_info:
+            sentinel.retry(request)
+        assert "injected apply failure" in str(exc_info.value.__cause__)
+
+
+def test_probe_fails_when_its_eplb_step_fails_to_apply(async_eplb, monkeypatch):
+    """The `/health_generate` probe runs a dummy batch, whose EPLB step can apply
+    a layer. The probe in which that apply fails must fail itself. Its forward
+    needs a loaded model, so the dummy batch runs only its EPLB step.
+    """
+    run = async_eplb
+    config = VllmConfig(model_config=moe_model_config(0))
+    worker = Worker(config, 0, 0, "", is_driver_worker=True)
+    worker.model_runner = GPUModelRunner(config, run.state.device)
+    worker.model_runner.eplb_state = run.state
+    worker.model_runner.decode_query_len = 1  # Set by load_model().
+    monkeypatch.setattr(
+        worker.model_runner,
+        "_dummy_run",
+        lambda *args, **kwargs: run.state.step(is_dummy=True),
+    )
+    run.fail_apply.add((0, 0))
+    start_async_rearrangement(run.state)
+    deadline = time.monotonic() + ASYNC_JOB_TIMEOUT_S
+    while (error := worker.probe_forward()) is None:
+        assert run.state.async_runner.apply_error is None, "a failed apply passed"
+        assert time.monotonic() < deadline, "async EPLB job hung"
+    assert "failed to apply a layer" in error
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_shutdown_stops_the_worker_and_reaps_the_policy_process(async_eplb, in_flight):
+    """Stopping async EPLB drops the cycle, ends the thread and reaps the child."""
+    state = async_eplb.state
+    runner, process = state.async_runner, state.policy_process
+    # A job stuck on a dead peer must not block interpreter exit.
+    assert runner._executor.thread.daemon
+    if in_flight:
+        state.rearrange(use_last_expert_load=True)
+        assert runner._state.job.exception(ASYNC_JOB_TIMEOUT_S) is None
+    state.stop_async_loop(timeout=5)
+    state.stop_async_loop(timeout=5)
+    assert not runner._executor.thread.is_alive()
+    assert process._process.poll() is not None
+    assert state.async_runner is None
+    assert state.policy_process is None
+    assert not runner.cycle_running
+
+
+def test_drain_waits_for_the_submitted_job_and_applies_nothing(async_eplb):
+    """Elastic EP follows a drain with a full rearrange, so a drain only waits
+    for the submitted job; no other layer is transferred or applied."""
+    run = async_eplb
+    start_async_rearrangement(run.state)
+
+    run.state.drain_async()
+    assert not async_cycle_running(run.state)
+    assert run.transfers == [(0, 0)]
+    assert run.applied == []
+    assert_placements_match_applied(run)
