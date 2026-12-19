@@ -121,6 +121,16 @@ def test_rfind_token_sequences(wrap):
     assert rfind_token_sequences(ids, [(4,), (None,), ()]) == (-1, -1)
 
 
+@pytest.mark.parametrize(
+    "wrap",
+    [list, TokenBuffer, lambda ids: TokenIdsView(TokenBuffer(ids[:-3]), ids[-3:])],
+)
+def test_rfind_token_sequences_past_decoys(wrap):
+    tokens = wrap([1, 2, 3] + [1, 9] * 2000)
+    assert rfind_token_sequences(tokens, [(1, 2, 3)]) == (0, 0)
+    assert rfind_token_sequences(tokens, [(1, 2, 3)], start=1) == (-1, -1)
+
+
 def test_token_ids_view_searches_in_place():
     tokens = TokenBuffer([1, 2, 3, 4])
     view = TokenIdsView(tokens, [5, 6])
