@@ -536,10 +536,15 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         )
         install_lm_head_method(self.lm_head)
         spec = vllm_config.speculative_config
-        if spec is not None and spec.method == "dspark" and spec_routes.routes():
+        if spec is not None and spec.method == "dspark":
             # The draft loads after this target: build it with the drafter
-            # routes.
-            register_drafter()
+            # routes and, under the mono, its layers as launches.
+            if self.use_mono:
+                from .pdraft import register
+
+                register()
+            elif spec_routes.routes():
+                register_drafter()
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
         moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoE)]

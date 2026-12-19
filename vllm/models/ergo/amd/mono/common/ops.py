@@ -90,6 +90,19 @@ def sfresh64(v):
     )
 
 
+def sfresh(v):
+    """Pass a wave-uniform i32 through an opaque scalar move (as `sfresh64`)."""
+    return fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [fx.Int32(v).ir_value()],
+            "s_mov_b32 $0, $1",
+            "=s,s",
+            has_side_effects=True,
+        )
+    )
+
+
 def uniform64(v):
     v = fx.Int64(v)
     return (fx.Int64(uniform(fx.Int32(v >> 32))) << 32) | fx.Int64(

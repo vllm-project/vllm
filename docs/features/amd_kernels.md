@@ -95,8 +95,13 @@ Amazon-FMR/Ergo on 8 x MI355X with `--tensor-parallel-size 8
 --enable-expert-parallel` and DSpark speculative decoding. The routes serve
 decode, verify and prefill steps of every size up to the bounds below, where
 their amd-kernels entry accepts the call. With `--monokernel`, the mono decode
-kernel runs the target layers of the steps it serves; the routes serve
-everything else, including the attention of those steps and the drafter.
+kernel runs the target layers of the steps it serves, and the DSpark draft
+layers of 1- and 2-request draft steps at `num_speculative_tokens` 6 as
+persistent launches (compiled at startup; about 0.5 GiB per GPU, mostly a
+shuffled copy of the draft MLP weights; not bitwise equal to the stock layers).
+The routes serve everything else: the attention of
+the target steps, and the drafter's attention (between the launches), Markov
+chain and context store.
 Every route checks its amd-kernels entry's blocker and runs the stock path
 (logging the reason once) where it declines. The routes are declared in
 `vllm/models/ergo/amd/akr_attention.py`, `akr_glue.py`, `akr_spec.py` and

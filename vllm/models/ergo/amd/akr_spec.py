@@ -28,9 +28,11 @@ draft (`register_drafter`), which binds the drafter routes after loading
 its context K/V writer. The target's model state warms
 them up before graph capture.
 
-The mono decode kernel replaces only the target forward, so these routes serve
-steps of every size, also those the mono serves. Each call checks its entry's
-blocker and logs once when it runs stock.
+The mono decode kernel replaces the target forward and, for small draft steps,
+the draft layers (`pdraft`, a subclass of the draft class above that keeps the
+drafter's attention between its launches), so these routes serve steps of every
+size, also those the mono serves. Each call checks its entry's blocker and logs
+once when it runs stock.
 """
 
 import weakref
@@ -232,14 +234,17 @@ class ErgoAmdQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         attach_drafter(self, get_current_vllm_config())
 
 
-def register_drafter() -> None:
-    """Serve Qwen3 DSpark drafts with `ErgoAmdQwen3DSparkForCausalLM` in this
+def register_drafter(
+    draft_cls: type[Qwen3DSparkForCausalLM] = ErgoAmdQwen3DSparkForCausalLM,
+) -> None:
+    """Serve Qwen3 DSpark drafts with `draft_cls` (default
+    `ErgoAmdQwen3DSparkForCausalLM`; a subclass keeps the routes) in this
     process, dropping a draft class resolved earlier (as Ergo NVIDIA's
     specialized decode `register`)."""
     from vllm.model_executor.model_loader import utils as loader_utils
     from vllm.model_executor.models.registry import ModelRegistry
 
-    ModelRegistry.register_model(DRAFT_ARCH, ErgoAmdQwen3DSparkForCausalLM)
+    ModelRegistry.register_model(DRAFT_ARCH, draft_cls)
     cached = loader_utils._MODEL_ARCH_BY_HASH
     for key, (cls, _) in list(cached.items()):
         if cls is Qwen3DSparkForCausalLM:
@@ -554,21 +559,24 @@ def warm_up_drafter(model) -> None:
 
 class DraftAttentionCall:
     """`forward` of a draft attention layer with route `ergo_draft_attention`:
-    the stock KV cache write, then the draft-block attention op."""
+    the stock KV cache write, then the draft-block attention op. Without k / v
+    the cache is not written (as the stock layer)."""
 
     def __init__(self, attn) -> None:
         self.attn = attn
 
     def __call__(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+        self, q: torch.Tensor, k: torch.Tensor | None, v: torch.Tensor | None
     ) -> torch.Tensor:
         attn = self.attn
         name = _encode_layer_name(attn.layer_name)
-        dep = torch.ops.vllm.unified_kv_cache_update(
-            k.view(-1, attn.num_kv_heads, attn.head_size),
-            v.view(-1, attn.num_kv_heads, attn.head_size_v),
-            name,
-        )
+        dep = None
+        if k is not None and v is not None:
+            dep = torch.ops.vllm.unified_kv_cache_update(
+                k.view(-1, attn.num_kv_heads, attn.head_size),
+                v.view(-1, attn.num_kv_heads, attn.head_size_v),
+                name,
+            )
         output = torch.empty(
             q.shape[0],
             attn.num_heads * attn.head_size_v,
