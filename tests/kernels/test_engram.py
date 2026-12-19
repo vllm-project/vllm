@@ -136,6 +136,7 @@ def test_fused_engram_post_wkv_matches_reference(
     module.clamp_value = clamp_value
     module.use_sequence_parallel = use_sequence_parallel
     module.embed_tokens = torch.nn.Identity()
+    module.embed_tokens.row_wise = False
     # `forward` reads rows staged by `prepare_embeddings`, so inject kv there.
     module.embed_tokens.tp_size = module.embed_tokens.n_hash_cols = 1
     module.embed_tokens.dp_size = 1
@@ -717,6 +718,7 @@ def _make_embedding(cpu_offload, rows=4096, dim=256, block=32, packed_fp4=False)
     layer.dp_size = 1
     layer.n_hash_cols = layer.part_n_hash_cols = 24
     layer.head_start = 0
+    layer.row_wise = False
     layer.cpu_offload = cpu_offload
     layer.dp_shared_memory = False
     layer.peer_rows = 0
@@ -826,18 +828,56 @@ def test_engram_layerwise_reload_preserves_storage(
 
 
 @pytest.mark.parametrize(
-    "tp_size,dp_size,n_heads", [(1, 4, 5), (2, 2, 5), (4, 1, 6), (8, 1, 6)]
+    "tp_size,dp_size,n_heads",
+    [
+        (1, 4, 5),
+        (2, 2, 5),
+        (4, 1, 6),
+        (8, 1, 6),
+        (16, 1, 24),
+        (32, 1, 24),
+        (8, 2, 24),
+    ],
 )
-def test_engram_rejects_empty_head_shards(tp_size, dp_size, n_heads, monkeypatch):
-    """Reject empty owners before allocating weights or accessing CUDA."""
+def test_engram_row_shards_balance_rows(tp_size, dp_size, n_heads, monkeypatch):
+    """Use balanced, nonempty row ranges when whole heads leave empty shards."""
     monkeypatch.setattr(
         engram_ops, "get_tensor_model_parallel_world_size", lambda: tp_size
     )
     monkeypatch.setattr(engram_ops, "get_engram_dp_size", lambda: dp_size)
-    monkeypatch.setattr(engram_ops, "get_tensor_model_parallel_rank", lambda: 0)
-    with pytest.raises(AssertionError, match="ranks without hash heads"):
-        # GPU tables at TP1 shard rows across DP instead of heads.
-        ParallelEngramEmbedding(n_heads * 17, 64, (17,) * n_heads, cpu_offload=True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(engram_ops, "is_uva_available", lambda: True)
+    num_shards = tp_size * dp_size
+    num_rows = n_heads * 17
+    rows_per_shard, remainder = divmod(num_rows, num_shards)
+    for shard in range(num_shards):
+        monkeypatch.setattr(
+            engram_ops, "engram_head_shard_rank", lambda shard=shard: shard
+        )
+        monkeypatch.setattr(
+            engram_ops,
+            "get_tensor_model_parallel_rank",
+            lambda shard=shard: shard // dp_size,
+        )
+        with torch.device("meta"):
+            layer = ParallelEngramEmbedding(
+                num_rows, 64, (17,) * n_heads, cpu_offload=True
+            )
+        start = shard * rows_per_shard + min(shard, remainder)
+        rows = rows_per_shard + (shard < remainder)
+        assert layer.row_wise
+        assert layer.part_n_hash_cols == n_heads
+        assert layer.head_start == 0
+        assert layer.vocab_start_idx == start
+        assert layer.vocab_end_idx == start + rows
+        assert layer.part_num_embeddings == rows
+        assert layer.weight.shape == (rows, 64)
+        assert layer.weight_scale_inv.shape == (rows, 2)
 
 
 @pytest.mark.skipif(
@@ -846,17 +886,20 @@ def test_engram_rejects_empty_head_shards(tp_size, dp_size, n_heads, monkeypatch
 @pytest.mark.parametrize(
     "cpu_offload,sort_rows", [(False, False), (True, False), (True, True)]
 )
-@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
-def test_engram_head_shards_reconstruct_checkpoint(
-    cpu_offload, sort_rows, tp_size, monkeypatch
+@pytest.mark.parametrize(
+    "tp_size,n_heads", [(1, 15), (2, 15), (4, 15), (8, 15), (16, 24), (32, 24)]
+)
+def test_engram_shards_reconstruct_checkpoint(
+    cpu_offload, sort_rows, tp_size, n_heads, monkeypatch
 ):
-    """Keep complete buckets and reconstruct head order, including TP padding,
-    whether or not the host lookup sorts its rows by table offset."""
+    """Reconstruct complete rows from head shards or balanced row shards,
+    including TP padding and host lookups sorted by table offset."""
     if sort_rows:
         monkeypatch.setattr(
             engram_ops, "_engram_lookup_thresholds", lambda _: (0, None)
         )
     head_sizes = (17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73)
+    head_sizes = (head_sizes + (79, 83, 89, 97, 101, 103, 107, 109, 113))[:n_heads]
     num_rows, dim = sum(head_sizes), 64
     torch.manual_seed(0)
     weight = torch.randn(num_rows + 7, dim).to(torch.float8_e4m3fn)
@@ -897,7 +940,8 @@ def test_engram_head_shards_reconstruct_checkpoint(
         layer.lookup(ids, out)
         shards.append(out)
         layers.append(layer)
-    gathered = torch.cat(shards, dim=1)
+    row_wise = layers[0].row_wise
+    gathered = torch.stack(shards).sum(0) if row_wise else torch.cat(shards, dim=1)
     torch.testing.assert_close(gathered[:, : len(head_sizes)], expected, rtol=0, atol=0)
     assert torch.count_nonzero(gathered[:, len(head_sizes) :]) == 0
     assert sum(layer.part_num_embeddings for layer in layers) == num_rows
@@ -906,7 +950,12 @@ def test_engram_head_shards_reconstruct_checkpoint(
         torch.testing.assert_close(local, shards[0], rtol=0, atol=0)
         return torch.cat(shards, dim=dim)
 
+    def reduce(local):
+        torch.testing.assert_close(local, shards[0], rtol=0, atol=0)
+        return torch.stack(shards).sum(0)
+
     monkeypatch.setattr(engram_ops, "tensor_model_parallel_all_gather", gather)
+    monkeypatch.setattr(engram_ops, "tensor_model_parallel_all_reduce", reduce)
     torch.testing.assert_close(layers[0](ids), expected, rtol=0, atol=0)
     module = Engram.__new__(Engram)
     torch.nn.Module.__init__(module)
@@ -915,7 +964,7 @@ def test_engram_head_shards_reconstruct_checkpoint(
     module.staged_rows = torch.empty_like(shards[0])
     module.prepare_embeddings(ids)
     torch.testing.assert_close(module.embed(ids), expected, rtol=0, atol=0)
-    # Slicing before head reordering must preserve padded heads and tokens.
+    # Each SP rank keeps its token window, with zeros past the final token.
     module.use_sequence_parallel = True
     chunk = (len(ids) + tp_size - 1) // tp_size
     padded = torch.nn.functional.pad(expected, (0, 0, 0, 0, 0, (-len(ids)) % tp_size))
@@ -1426,6 +1475,70 @@ def _run_engram_prepared_rows(
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+def _run_engram_row_wise(cpu_offload, capture, tp_size, rank, use_sequence_parallel):
+    head_sizes = (97,)
+    torch.manual_seed(0)
+    weight = torch.randn(sum(head_sizes), 64).to(torch.float8_e4m3fn)
+    scales = torch.randint(120, 134, (sum(head_sizes), 2), dtype=torch.uint8)
+    with torch.device("cuda"):
+        table = ParallelEngramEmbedding(
+            sum(head_sizes), 64, head_sizes, cpu_offload=cpu_offload
+        )
+    assert table.row_wise
+    table.weight.weight_loader(table.weight, weight)
+    table.weight_scale_inv.weight_loader(
+        table.weight_scale_inv, scales.view(torch.float8_e8m0fnu)
+    )
+    engram = Engram.__new__(Engram)
+    torch.nn.Module.__init__(engram)
+    engram.embed_tokens = table
+    engram.use_sequence_parallel = use_sequence_parallel
+    with torch.device("cuda"):
+        engram._init_staging(65, 64)
+
+    num_tokens = 65
+    chunk = (num_tokens + tp_size - 1) // tp_size
+    local_tokens = chunk if use_sequence_parallel else num_tokens
+    ids = torch.empty(num_tokens, 1, dtype=torch.int32, device="cuda")
+    out = torch.empty(local_tokens, 1, 64, dtype=torch.bfloat16, device="cuda")
+
+    def step():
+        engram.prepare_embeddings(ids)
+        out.copy_(engram.embed(ids))
+
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        ids.random_(0, sum(head_sizes))
+        step()
+    torch.cuda.current_stream().wait_stream(warmup)
+    graph = None
+    if capture == "full":
+        from vllm.distributed import get_tp_group
+
+        graph = torch.cuda.CUDAGraph()
+        with (
+            get_tp_group().graph_capture() as capture_context,
+            torch.cuda.graph(graph, stream=capture_context.stream),
+        ):
+            step()
+
+    for _ in range(3):
+        ids.random_(0, sum(head_sizes))
+        ids[0, 0] = 0
+        ids[-1, 0] = head_sizes[0] - 1
+        if graph is None:
+            step()
+        else:
+            graph.replay()
+        expected = _reference_lookup(weight.cuda(), scales.cuda(), ids, 0, 97)
+        if use_sequence_parallel:
+            expected = torch.nn.functional.pad(
+                expected, (0, 0, 0, 0, 0, chunk * tp_size - num_tokens)
+            )[rank * chunk : (rank + 1) * chunk]
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 def _engram_tp_worker(rank, tp_size, port):
     from tests.utils import init_test_distributed_environment
     from vllm.distributed import cleanup_dist_env_and_memory
@@ -1439,6 +1552,36 @@ def _engram_tp_worker(rank, tp_size, port):
                     _run_engram_prepared_rows(cpu_offload, capture, tp_size, rank, sp)
     finally:
         cleanup_dist_env_and_memory()
+
+
+def _engram_row_wise_tp_worker(rank, tp_size, port, capture):
+    from tests.utils import init_test_distributed_environment
+    from vllm.distributed import cleanup_dist_env_and_memory
+
+    torch.accelerator.set_device_index(rank)
+    init_test_distributed_environment(tp_size, 1, rank, str(port), local_rank=rank)
+    try:
+        for cpu_offload in (False, True):
+            for sp in (False, True):
+                _run_engram_row_wise(cpu_offload, capture, tp_size, rank, sp)
+    finally:
+        cleanup_dist_env_and_memory()
+
+
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="CUDA or ROCm required"
+)
+@pytest.mark.parametrize("capture", ["eager", "full"])
+def test_engram_row_wise_collectives_survive_graph_breaks(capture):
+    """Row-wise all-reduce preserves values and local SP tokens across graphs."""
+    from vllm.utils.network_utils import get_open_port
+
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("Requires two GPUs")
+    torch.multiprocessing.spawn(
+        _engram_row_wise_tp_worker, args=(2, get_open_port(), capture), nprocs=2
+    )
 
 
 @pytest.mark.distributed(num_gpus=2)
