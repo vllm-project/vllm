@@ -4257,6 +4257,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                                 },
                             ],
                         ),
+                        streaming_update_dropped: true,
                     },
                 ],
                 scheduler_stats: None,
