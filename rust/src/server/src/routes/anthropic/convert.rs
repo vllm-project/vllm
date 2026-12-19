@@ -153,6 +153,7 @@ pub(super) fn prepare_chat_request(
         session_id: request_context.session_id,
         lora_request: model.lora_request.clone(),
         return_prompt_text: false,
+        attach_logprobs_to_blocks: false,
     })
 }
 
