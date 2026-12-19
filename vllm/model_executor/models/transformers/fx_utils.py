@@ -693,19 +693,23 @@ _METADATA_ATTRS = frozenset(
 )
 
 
-def _aliasing_reads(node: ast.expr) -> set[str]:
+def _aliasing_reads(node: ast.expr, module: nn.Module) -> set[str]:
     """Names `node` reads in a way that could yield a view of them.
 
     Metadata (`x.shape`, `x.size(0)`, `x.dtype`) is ints and tuples sharing no
-    storage with `x`, so reaching a name only through metadata cannot alias it.
-    Shape arithmetic is pervasive between projections, so propagating through it
-    would taint nearly every later name.
+    storage with `x`, and a fresh value (`_returns_fresh`) shares none with what
+    it is computed from, so reaching a name only through either cannot alias it
+    (`torch.chunk(self.q_proj(x), 2)` does not alias `x`). Shape arithmetic is
+    pervasive between projections, so propagating through it would taint nearly
+    every later name.
     """
     names: set[str] = set()
     stack: list[ast.AST] = [node]
     while stack:
         current = stack.pop()
         if isinstance(current, ast.Attribute) and current.attr in _METADATA_ATTRS:
+            continue
+        if isinstance(current, ast.expr) and _returns_fresh(current, module):
             continue
         if (
             isinstance(current, ast.Call)
@@ -754,7 +758,8 @@ def _returns_fresh(node: ast.expr, module: nn.Module) -> bool:
             # Anything else can only return storage it was handed, so it is
             # fresh exactly when its inputs are (`q_norm(q_proj(x))`).
             return bool(node.args) and all(
-                _returns_fresh(arg, module) for arg in node.args
+                _returns_fresh(arg, module)
+                for arg in [*node.args, *(kw.value for kw in node.keywords)]
             )
         node = func.value
     return False
@@ -766,23 +771,21 @@ def aliasing_names(
     """`seed` plus every name that may alias one of them.
 
     A view shares storage with its base (`h = x.view(-1)`), so mutating `h`
-    mutates `x`; tracking only `seed` would miss that. Any assignment reading a
-    tracked name therefore taints its targets, transitively, unless its value is
-    freshly allocated (`_returns_fresh`).
+    mutates `x`; tracking only `seed` would miss that. Any assignment that may
+    alias a tracked name (`_aliasing_reads`) therefore taints its targets,
+    transitively.
     """
     names = set(seed)
     assigns = [
-        (node, node.value)
+        (node, _aliasing_reads(node.value, module))
         for node in ast.walk(funcdef)
-        if isinstance(node, (ast.Assign, ast.AnnAssign))
-        and node.value is not None
-        and not _returns_fresh(node.value, module)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None
     ]
     changed = True
     while changed:
         changed = False
-        for node, value in assigns:
-            if not _aliasing_reads(value) & names:
+        for node, reads in assigns:
+            if not reads & names:
                 continue
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             stores = {

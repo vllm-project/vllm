@@ -535,6 +535,71 @@ class BranchedKVAttention(FakeAttention):
         return self.o_proj(attn_output.reshape(*input_shape, -1).contiguous()), None
 
 
+class GatedQueryAttention(FakeAttention):
+    """Qwen3.5-style: a free function splits the output gate off `q_proj`."""
+
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
+        q, gate = torch.chunk(self.q_proj(hidden_states), 2, dim=-1)
+        k = self.k_proj(hidden_states)
+        v = self.v_proj(hidden_states)
+        return self.o_proj(torch.cat([q, gate], -1) + k + v), None
+
+
+class ScaledQueryAttention(FakeAttention):
+    """OPT-style: an operator scales the `q_proj` output."""
+
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
+        q = self.q_proj(hidden_states) * self.scaling
+        k = self.k_proj(hidden_states)
+        v = self.v_proj(hidden_states)
+        return self.o_proj(q + k + v), None
+
+
+class FreshTupleAliasAttention(FakeAttention):
+    """A view of the input bound beside a fresh projection still aliases it."""
+
+    recompute = False
+
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
+        q, alias = self.q_proj(hidden_states), hidden_states.view(-1)
+        if self.recompute:
+            alias.mul_(2)
+        k = self.k_proj(hidden_states)
+        v = self.v_proj(hidden_states)
+        return self.o_proj(q + k + v), None
+
+
+class Passthrough(nn.Module):
+    def forward(self, x, residual=None):
+        return residual
+
+
+class KeywordAliasAttention(FakeAttention):
+    """A module may return its keyword argument, here the input itself."""
+
+    recompute = False
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.mix = Passthrough()
+
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
+        q = self.mix(self.q_proj(hidden_states), residual=hidden_states)
+        if self.recompute:
+            q.mul_(2)
+        k = self.k_proj(hidden_states)
+        v = self.v_proj(hidden_states)
+        return self.o_proj(q + k + v), None
+
+
 class RebindArgAttention(FakeAttention):
     """The projection input is rebound (in an untaken branch) before k/v.
 
@@ -1055,7 +1120,10 @@ def test_glu_identifies_down_projection():
             assert fuser.down_name == down_name
 
 
-@pytest.mark.parametrize("attn_cls", [FakeAttention, ReversedFakeAttention])
+@pytest.mark.parametrize(
+    "attn_cls",
+    [FakeAttention, ReversedFakeAttention, GatedQueryAttention, ScaledQueryAttention],
+)
 @pytest.mark.parametrize("kv_heads", [4, 2])
 def test_detects_and_rewrites_qkv(attn_cls, kv_heads):
     if attn_cls is ReversedFakeAttention and kv_heads == 4:
@@ -1173,6 +1241,8 @@ def test_fuses_gemma4_qkv_obstacles(attn_cls):
         AliasMutatedArgAttention,
         FunctionalInplaceArgAttention,
         NonFoldableRefAttention,
+        FreshTupleAliasAttention,
+        KeywordAliasAttention,
     ],
 )
 def test_qkv_refuses_unsound_rewrites(attn_cls):
@@ -1184,8 +1254,9 @@ def test_qkv_refuses_unsound_rewrites(attn_cls):
     writes an argument (`F.relu(x, inplace=True)`) -- each would change what k/v
     see if the GEMM were hoisted above them.
     `NonFoldableRefAttention` reads `v_proj` outside an existence guard (the fuser
-    cannot fold it away). All fail closed in `update_forward`, so `get_fuser`
-    returns `None`.
+    cannot fold it away). `FreshTupleAliasAttention` and `KeywordAliasAttention`
+    alias the input beside or inside a fresh projection. All fail closed in
+    `update_forward`, so `get_fuser` returns `None`.
     """
     with torch.device("meta"):
         meta = attn_cls()
