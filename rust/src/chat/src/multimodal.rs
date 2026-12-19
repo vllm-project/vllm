@@ -38,7 +38,7 @@ use vllm_tokenizer::read_checkpoint_json;
 
 use crate::error::{Error, Result, bail_multimodal, multimodal};
 use crate::renderer::{MediaPartSource, RenderedPrompt};
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
+use crate::request::{ChatContent, ChatContentPart, ChatRequest};
 
 mod audio;
 mod cache;
@@ -1027,15 +1027,11 @@ fn extract_media_parts(
                     source.message_index
                 )
             })?;
-            let content = match message {
-                ChatMessage::System { content }
-                | ChatMessage::Developer { content, .. }
-                | ChatMessage::User { content }
-                | ChatMessage::ToolResponse { content, .. }
-                | ChatMessage::Custom { content, .. } => content,
-                ChatMessage::Assistant { .. } => {
-                    bail_multimodal!("renderer reported multimodal assistant content")
-                }
+            let Some(content) = message.content() else {
+                bail_multimodal!(
+                    "renderer reported multimodal content in chat message {}, which has none",
+                    source.message_index
+                )
             };
             let ChatContent::Parts(parts) = content else {
                 bail_multimodal!("renderer reported multimodal content in a text-only chat message")
@@ -1051,15 +1047,7 @@ fn extract_media_parts(
         })),
         // Fall back to all media in request message and content-part order (e.g. Jinja).
         None => Either::Right(request.messages.iter().flat_map(|message| {
-            let content = match message {
-                ChatMessage::System { content }
-                | ChatMessage::Developer { content, .. }
-                | ChatMessage::User { content }
-                | ChatMessage::ToolResponse { content, .. }
-                | ChatMessage::Custom { content, .. } => Some(content),
-                ChatMessage::Assistant { .. } => None,
-            };
-            match content {
+            match message.content() {
                 Some(ChatContent::Parts(parts)) => parts.as_slice(),
                 _ => &[],
             }
@@ -1513,10 +1501,10 @@ mod tests {
     use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::*;
-    use crate::ChatRequestProcessor;
     use crate::backend::{ChatBackend, NewChatOutputProcessorOptions};
     use crate::output::DynChatOutputProcessor;
     use crate::renderer::{ChatRenderer, DynChatRenderer};
+    use crate::{ChatMessage, ChatRequestProcessor};
 
     pub(super) const LLAMA4_IMAGE_START_ID: u32 = 200088;
     pub(super) const LLAMA4_IMAGE_END_ID: u32 = 200089;
