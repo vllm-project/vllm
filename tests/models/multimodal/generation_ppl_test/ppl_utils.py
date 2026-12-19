@@ -42,12 +42,14 @@ def vqa_ppl_test(
             trust_remote_code=model_info.trust_remote_code,
         )
         if model_info.image_placeholder is None
-        else AutoTokenizer.from_pretrained(
+        else None
+    )
+    if processor is None or processor.chat_template is None:
+        processor = AutoTokenizer.from_pretrained(
             model_info.name,
             revision=model_info.revision,
             trust_remote_code=model_info.trust_remote_code,
         )
-    )
     image_token_id = model_info.image_token_id or processor.image_token_id
     ignore_token_ids = [image_token_id, *(model_info.ignore_token_ids or [])]
 
