@@ -187,8 +187,11 @@ class CPULogitBiasState(LogitsProcessor):
                 dtype=torch.int32,
                 device=self.stop_token_ids.device,
             )
+            # An allowlist that only holds stop tokens would otherwise leave the
+            # row all -inf; let the allowed stop token win over min_tokens.
             self.restore_when_all_masked_np[req_idx] = int(
                 sampling_params.structured_outputs is not None
+                or allowed_token_ids is not None
             )
             use_logit_bias = True
         else:

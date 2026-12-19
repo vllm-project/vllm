@@ -99,6 +99,14 @@ def _min_tokens_params(structured: bool) -> SamplingParams:
     )
 
 
+def _min_tokens_allowed_params(allowed_token_ids: list[int]) -> SamplingParams:
+    return SamplingParams(
+        min_tokens=MIN_TOKENS,
+        stop_token_ids=[STOP_TOKEN],
+        allowed_token_ids=allowed_token_ids,
+    )
+
+
 def _only_stop_token_left(num_rows: int) -> torch.Tensor:
     logits = torch.full((num_rows, VOCAB_SIZE), -float("inf"))
     logits[:, STOP_TOKEN] = 1.0
@@ -144,6 +152,26 @@ def test_cpu_min_tokens_restores_terminal_structured_output() -> None:
 def test_cpu_min_tokens_keeps_empty_unstructured_row() -> None:
     actual = _apply(_only_stop_token_left(1), [_min_tokens_params(False)])
     assert torch.isneginf(actual).all()
+
+
+def test_cpu_min_tokens_restores_allowed_stop_token() -> None:
+    """An allowlist of stop tokens must not sample an id outside it."""
+    actual = _apply(
+        _only_stop_token_left(1), [_min_tokens_allowed_params([STOP_TOKEN])]
+    )
+
+    assert actual[0, STOP_TOKEN] == 1.0
+    assert (actual[0] > -torch.inf).sum() == 1
+
+
+def test_cpu_min_tokens_restores_only_allowed_rows_in_mixed_batch() -> None:
+    actual = _apply(
+        _only_stop_token_left(2),
+        [_min_tokens_allowed_params([STOP_TOKEN]), _min_tokens_params(False)],
+    )
+
+    assert actual[0, STOP_TOKEN] == 1.0
+    assert torch.isneginf(actual[1]).all()
 
 
 def test_cpu_min_tokens_keeps_masking_when_another_token_remains() -> None:
