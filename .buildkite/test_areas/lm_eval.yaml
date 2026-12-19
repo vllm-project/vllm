@@ -141,6 +141,7 @@ steps:
 # 30B FP8 Hopper models fit on 1x H100 (80GB) instead of reserving 4x H100.
 - label: ":nvidia: (H100) [Nightly] LM Eval Medium Models"
   key: lm-eval-medium-models-1xh100
+  gpu_memory_gib: 39
   automatic_shard: true
   device: h100
   optional: true
@@ -923,6 +924,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] MoE Refactor Integration"
   key: moe-refactor-integration-test-h100-temporary
+  gpu_memory_gib: 36
   automatic_shard: true
   device: h100
   optional: true
@@ -1074,6 +1076,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Humming Default"
   key: lm-eval-humming-h100-default
+  whole_gpu: true
   automatic_shard: true
   optional: true
   timeout_in_minutes: 70
@@ -1109,6 +1112,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Humming Activation FP8/INT8"
   key: lm-eval-humming-h100-act
+  whole_gpu: true
   automatic_shard: true
   optional: true
   timeout_in_minutes: 90
@@ -1144,6 +1148,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Humming DeepEP"
   key: lm-eval-humming-h100-deepep
+  gpu_memory_gib: 26
   automatic_shard: true
   optional: true
   timeout_in_minutes: 60
@@ -1417,6 +1422,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] GPQA Eval (GPT-OSS)"
   key: gpqa-eval-gpt-oss-2xh100
+  gpu_memory_gib: 19
   automatic_shard: true
   timeout_in_minutes: 35
   device: h100
@@ -1796,6 +1802,7 @@ steps:
 
 - label: ":nvidia: (H100) LM Eval KV-Offload Medium"
   key: kv-offload-medium
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 45
   device: h100
