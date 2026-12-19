@@ -288,7 +288,13 @@ def set_forward_context(
     Here we can inject common logic for every model forward pass.
     """
     global forward_start_time
-    need_to_track_batchsize = track_batchsize and attn_metadata is not None
+    # Skip during graph capture: the sync on exit is not allowed while the
+    # stream is capturing, and capture timings are not real forward times.
+    need_to_track_batchsize = (
+        track_batchsize
+        and attn_metadata is not None
+        and not current_platform.is_current_stream_capturing()
+    )
     if need_to_track_batchsize:
         forward_start_time = time.perf_counter()
 
