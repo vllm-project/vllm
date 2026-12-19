@@ -267,24 +267,21 @@ class KimiK3ReasoningParser(ReasoningParser):
 
         if not self._thinking_enabled:
             return ReasoningEnd(0, False)
-        close = self._think_close_ids
+        size = len(self._think_open_ids)
         # A context-free scan is safe only when the streaming carry cannot
-        # contain a complete close, nor finish one at the start of this delta.
-        if not close or len(close) != len(self._think_open_ids):
+        # contain a complete exit, nor finish one at the start of this delta.
+        if not size or any(len(marker) != size for marker in self._exit_ids):
             return None
         num_tokens = len(token_ids)
-        for offset in range(1, len(close)):
-            remaining = len(close) - offset
-            if (
-                remaining <= num_tokens
-                and token_ids[0] == close[offset]
-                and all(token_ids[i] == close[offset + i] for i in range(remaining))
-            ):
-                return None
-        for i in range(num_tokens - len(close) + 1):
-            if token_ids[i] == close[0] and _match_at(token_ids, i, close):
-                return ReasoningEnd(i + len(close) - 1, False)
-        return ReasoningEnd(num_tokens, False)
+        for marker in self._exit_ids:
+            for offset in range(1, size):
+                tail = marker[offset:]
+                if len(tail) <= num_tokens and _match_at(token_ids, 0, tail):
+                    return None
+        index, _ = self._first_think_exit(token_ids)
+        if index == -1:
+            return ReasoningEnd(num_tokens, False)
+        return ReasoningEnd(index + size - 1, False)
 
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
