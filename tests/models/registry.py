@@ -1438,7 +1438,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "Qwen4MoeForConditionalGeneration": _HfExamplesInfo(
         "Qwen/Qwen4-35B-A3B",
         trust_remote_code=True,
-        extras={"fp8": "Qwen/Qwen4-35B-A3B-FP8"},
+        extras={
+            "fp8": "Qwen/Qwen4-35B-A3B-FP8",
+            "nvfp4-ple": "local-inference-lab/Qwen4-35B-A3B-NVFP4",
+        },
     ),
     "Qwen4ExpForConditionalGeneration": _HfExamplesInfo(
         "",
