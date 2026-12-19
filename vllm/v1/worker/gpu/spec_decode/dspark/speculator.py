@@ -121,7 +121,7 @@ class DSparkSpeculator(DFlashSpeculator):
             )
         elif self._draft_topk is not None:
             reason = "top-k Markov sampling is not supported"
-        elif not self._model_sampler_shards():
+        elif not self._model_sampler_honors_row_mapping():
             reason = "the draft model fuses its own sequential sampling"
         elif not hasattr(self.model, "compute_draft_logits_local") or (
             getattr(lm_head, "tp_size", None) != tp_size
@@ -178,10 +178,10 @@ class DSparkSpeculator(DFlashSpeculator):
     def supports_batch_sharded_draft_logits(self) -> bool:
         return (
             super().supports_batch_sharded_draft_logits()
-            and self._model_sampler_shards()
+            and self._model_sampler_honors_row_mapping()
         )
 
-    def _model_sampler_shards(self) -> bool:
+    def _model_sampler_honors_row_mapping(self) -> bool:
         """A model's own `sample_sequential` writes the full-size cache unless it
         sets `supports_batch_sharded_draft_logits` (it then also honors
         DraftLogitsCache.row_mapping)."""
@@ -262,9 +262,10 @@ class DSparkSpeculator(DFlashSpeculator):
         self, num_reqs: int, head_hidden: torch.Tensor
     ) -> bool:
         """Run the Markov steps with the draft model's own kernels, if it has
-        them (under batch-sharded sampling, only one that `_model_sampler_shards`
-        accepts). It returns False, having done nothing, for a step that the
-        stock loop of the active layout must run."""
+        them (under batch-sharded sampling, only one that
+        `_model_sampler_honors_row_mapping` accepts). It returns False, having
+        done nothing, for a step that the stock loop of the active layout must
+        run."""
         sample_sequential = getattr(self.model, "sample_sequential", None)
         return sample_sequential is not None and sample_sequential(
             self, num_reqs, head_hidden

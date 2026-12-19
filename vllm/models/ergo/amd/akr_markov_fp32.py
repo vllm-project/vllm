@@ -203,7 +203,8 @@ class Fp32ShardedMarkov:
     """The Markov steps of a DSpark speculator with an FP32 draft-logits cache,
     on this rank's vocabulary shard (TP8)."""
 
-    # It writes a batch-sharded cache through its row_mapping (DSparkSpeculator).
+    # It writes a batch-sharded cache through its row_mapping (a flag that
+    # DSparkSpeculator reads, unlike the speculator method of the same name).
     supports_batch_sharded_draft_logits = True
 
     def __init__(self, model, num_steps: int, max_rows: int, vocab_shard: int) -> None:

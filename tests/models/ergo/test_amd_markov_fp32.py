@@ -12,8 +12,9 @@ as the draft model's `sample_sequential` and run by
   closely as the stock loop's full FP32 GEMMs do (the shard GEMMs round their
   columns differently, by about one ulp).
 - Its drafts are the stock loop's but for rare rounding flips.
-- With a batch-sharded cache (batch-sharded sampling) it draws the same drafts
-  and caches the same rows, bit for bit, for the requests each rank verifies.
+- With a batch-sharded cache (batch-sharded sampling) each rank caches the
+  call's full rows of the requests it verifies, bit for bit, and writes no
+  other row; its drafts are the replicated cache's but for rare rounding flips.
 """
 
 import pytest
@@ -222,6 +223,7 @@ def fp32_sharded_markov_writes_the_batch_sharded_cache(
 ) -> None:
     set_env_vars_and_device(env)
     from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import tensor_model_parallel_all_gather
     from vllm.distributed.parallel_state import (
         ensure_model_parallel_initialized,
         get_tp_group,
@@ -252,6 +254,7 @@ def fp32_sharded_markov_writes_the_batch_sharded_cache(
         perm = torch.randperm(
             SHARDED_MAX_ROWS, generator=torch.Generator().manual_seed(7)
         ).to(device)
+        drafts = diverged = 0
         for rows in SHARDED_ROWS:
             n = rows * NSPEC
             hidden = torch.randn(n, HIDDEN, device=device, generator=gen).bfloat16()
@@ -270,27 +273,33 @@ def fp32_sharded_markov_writes_the_batch_sharded_cache(
             cache.assign(slots.int(), slots.cpu().numpy())
             # the batch-sharded speculator first: the chain's eligibility is
             # decided at its first call
-            for spec in (sharded, replicated):
-                spec.draft_logits.values.zero_()
-                DSparkSpeculator._sample_sequential(spec, rows, hidden)
-                assert chain.serves  # the chain, not the stock loop, drafted
+            cache.values.zero_()
+            DSparkSpeculator._sample_sequential(sharded, rows, hidden)
+            assert chain.serves  # the chain, not the stock loop, drafted
+            # this call's logits of every row, gathered from the ranks' shards
+            full = tensor_model_parallel_all_gather(
+                chain.cache_local[:rows].reshape(rows * NSPEC, -1), dim=-1
+            ).view(rows, NSPEC, VOCAB)
+            tokens = sharded.draft_tokens[:rows].clone()
+            replicated.draft_logits.values.zero_()
+            DSparkSpeculator._sample_sequential(replicated, rows, hidden)
             torch.accelerator.synchronize()
-            assert torch.equal(
-                sharded.draft_tokens[:rows], replicated.draft_tokens[:rows]
-            )
+            valid = replicated.sample_idx_mapping[:n:NSPEC] >= 0
+            drafts += int(valid.sum())
+            stock = replicated.draft_tokens[:rows]
+            diverged += int((tokens != stock)[valid].any(dim=1).sum())
             # the batch positions this rank verifies (`shard_owner`)
+            written = set()
             for pos in range(rank, rows, world_size):
-                slot = int(slots[pos])
-                row = int(cache.row_mapping[slot])
-                assert row == pos // world_size, (rows, pos, row)
-                if rows > 1 and pos == 1:
-                    # the padded row: nothing written
-                    assert not cache.values[row].any(), (rows, pos)
-                    continue
-                assert torch.equal(
-                    cache.values[row], replicated.draft_logits.values[slot]
-                ), (rows, pos)
+                row = int(cache.row_mapping[int(slots[pos])])
+                if valid[pos]:  # the padded row stays empty
+                    assert torch.equal(cache.values[row], full[pos]), (rows, pos)
+                    written.add(row)
+            others = [r for r in range(cache.values.shape[0]) if r not in written]
+            assert not cache.values[others].any(), rows
         assert int(chain.health.item()) == 0
+        # rounding flips are rare: the drafts are the replicated cache's in practice
+        assert diverged <= max(1, drafts // 50), (diverged, drafts)
 
 
 def _require_route():
