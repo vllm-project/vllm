@@ -81,7 +81,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
-from vllm.multimodal.parse import ImageSize, MultiModalDataItems
+from vllm.multimodal.parse import ImageSize, MultiModalDataItems, VideoProcessorItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
@@ -90,6 +90,7 @@ from vllm.multimodal.processing import (
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.multimodal.processing.processor import HFMultiModalInputs
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
@@ -490,6 +491,23 @@ class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessing
 class MuseGlimmerMultiModalProcessor(
     BaseMultiModalProcessor[MuseGlimmerProcessingInfo]
 ):
+    def _get_hf_mm_inputs(
+        self,
+        mm_items: MultiModalDataItems,
+        hf_kwargs: Mapping[str, object],
+    ) -> HFMultiModalInputs:
+        inputs = super()._get_hf_mm_inputs(mm_items, hf_kwargs)
+        videos = inputs.hf_data.get("videos")
+        if isinstance(videos, list):
+            # The parser keeps optional source FPS and frame indices separately.
+            metadata = mm_items.get_items("video", VideoProcessorItems).metadata
+            assert isinstance(metadata, list)
+            inputs.hf_data["videos"] = [
+                (frames, meta) if meta is not None else frames
+                for frames, meta in zip(videos, metadata, strict=True)
+            ]
+        return inputs
+
     def _call_hf_processor(
         self,
         hf_data: Mapping[str, object],
