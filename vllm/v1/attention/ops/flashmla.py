@@ -31,24 +31,20 @@ else:
 
 def _is_flashmla_available() -> tuple[bool, str | None]:
     if not _flashmla_C_AVAILABLE:
-        return (
-            False,
-            (
-                "vllm._flashmla_C is not available, likely was not "
-                "compiled due to insufficient nvcc version or a supported arch "
-                "was not in the list of target arches to compile for."
-            ),
-        )
-    if not _flashmla_extension_C_AVAILABLE:
-        return (
-            False,
-            (
-                "vllm._flashmla_extension_C is not available, likely "
-                "was not compiled due to a build error."
-            ),
-        )
+        missing = "vllm._flashmla_C"
+    elif not _flashmla_extension_C_AVAILABLE:
+        missing = "vllm._flashmla_extension_C"
+    else:
+        return True, None
 
-    return True, None
+    return (
+        False,
+        (
+            f"{missing} could not be loaded. Building FlashMLA from source requires "
+            "CUDA Toolkit 12.9 or newer and a supported GPU architecture in "
+            "TORCH_CUDA_ARCH_LIST."
+        ),
+    )
 
 
 def is_flashmla_dense_supported() -> tuple[bool, str | None]:
