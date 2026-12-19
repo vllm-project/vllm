@@ -141,6 +141,7 @@ steps:
   source_file_dependencies: &weight-reload-refit-nightly-deps
   - vllm/config/vllm.py
   - vllm/envs.py
+  - vllm/lora/
   - vllm/distributed/eplb/
   - vllm/distributed/weight_transfer/
   - vllm/model_executor/model_loader/
