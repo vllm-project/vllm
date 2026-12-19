@@ -133,6 +133,10 @@ out = llm.generate(prompt, sampling_params)[0].outputs[0].text
 print(out)
 ```
 
+For Qwen3-0.6B on one CUDA GPU, set `additional_config={"qwen3_fuse_fp8_decode": True}` with
+`dtype="bfloat16"`, `kv_cache_dtype="fp8"`, `attention_backend="TRITON_ATTN"`, and `enforce_eager=True`.
+This fuses Q/K normalization, RoPE, FP8 query quantization, and KV writes for up to 64 single-token queries. Other inputs use the standard path.
+
 ---
 
 ### 2. **[Recommended] Calibration Using a Dataset (with `llm-compressor`)**
