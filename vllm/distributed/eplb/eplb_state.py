@@ -267,6 +267,7 @@ class EplbModelState:
     The communicator for expert weight transfers; None without rebalancing.
     """
     tile_m: int | None = None
+    route_copies: tuple[int, ...] = ()
     window_snapshot: torch.Tensor | None = None
     host_window: torch.Tensor | None = None
     pending_result: AsyncEplbLayerResult | None = None
@@ -765,10 +766,15 @@ class EplbState:
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
         )
-        if self.policy.window_planner is not None and eplb_config.rebalance:
-            layer = model.moe_layers[0] if model.moe_layers else None
-            if layer is not None:
-                model_state.tile_m = layer.eplb_tile_m_hint
+        if (
+            self.policy.window_planner is not None
+            and eplb_config.rebalance
+            and model.moe_layers
+        ):
+            model_state.tile_m = model.moe_layers[0].eplb_tile_m_hint
+            model_state.route_copies = tuple(
+                layer.eplb_route_copies for layer in model.moe_layers
+            )
         self.model_states[hash_config_cached(model_config)] = model_state
 
     def prepare_forward(
@@ -949,7 +955,6 @@ class EplbState:
                             for ms in self.model_states.values():
                                 if isinstance(ms.eplb_stats, WindowContext):
                                     ms.expert_load_window.zero_()
-                            self.expert_load_window_step = 0
                         # Start the next interval after the final commit, allowing
                         # the load window to fill under the new placement.
                         self.expert_rearrangement_step = 0
@@ -1152,6 +1157,7 @@ class EplbState:
                     num_gpus=ep_group.size(),
                     num_logical=ms.model.num_logical_experts,
                     tile_m=ms.tile_m,
+                    route_copies=ms.route_copies,
                     single_nvlink_domain=ms.communicator.single_nvlink_domain,
                     is_async=self.is_async,
                     fault_tolerant=self.parallel_config.enable_fault_tolerance,
@@ -1373,8 +1379,6 @@ class EplbState:
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
 
-        if contexts and not self.is_async:
-            self.expert_load_window_step = 0
         # Signal async thread to start transferring layers
         if self.is_async and (not is_profile) and self.async_worker_fatal_error is None:
             # Preserve the rearrangement epoch and group until the worker has

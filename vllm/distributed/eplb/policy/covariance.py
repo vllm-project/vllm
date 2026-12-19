@@ -58,15 +58,23 @@ def gather_layer_shards(
 
 
 def _load_gram(
-    window: torch.Tensor, num_gpus: int, tile_m: int, num_layers: int, owned: slice
+    window: torch.Tensor,
+    num_gpus: int,
+    tile_m: int,
+    num_layers: int,
+    owned: slice,
+    route_copies: tuple[int, ...] = (),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Encode step-weighted variance for any placement as a single Gram per layer."""
-    # A nonempty expert pays a launch cost plus the number of occupied tiles.
-    cost = (
-        window.float()
-        if tile_m == 1
-        else torch.where(window > 0, 1 + (window + tile_m - 1) // tile_m, 0).float()
+    # Deduplicate TP observations before rounding to occupied tiles.
+    copies = (
+        window.new_tensor(route_copies[owned]).view(1, -1, 1) if route_copies else 1
     )
+    if tile_m == 1:
+        cost = window.float() / copies
+    else:
+        tile = tile_m * copies
+        cost = torch.where(window > 0, 1 + (window + tile - 1) // tile, 0).float()
     step_tot = cost.sum(dim=-1)
     if window.size(1) == num_layers:
         layer_tot = step_tot.sum(dim=0)
@@ -134,6 +142,7 @@ class CovarianceWindowPlanner:
             ctx.tile_m or _DEFAULT_TILE_M,
             len(old_map_cpu),
             owned,
+            ctx.route_copies,
         )
         del logical
 

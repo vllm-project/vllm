@@ -62,6 +62,7 @@ class WindowContext:
     fault_tolerant: bool
     elastic: bool
     policy_type: type["AbstractEplbPolicy"]
+    route_copies: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)

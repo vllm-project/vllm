@@ -151,6 +151,17 @@ def _check_layer_shards(rank: int, init_method: str) -> None:
                 plan(layers=1, solve=stopped)
         else:
             assert plan(layers=1, solve=stopped) is None
+
+        # Identical TP observations and disjoint shards have the same raw totals.
+        old = torch.arange(4).repeat(2, 1)
+        local = torch.tensor([32, 32, 1, 1], dtype=torch.int32).repeat(256, 2, 1)
+        ctx = replace(
+            _CTX, num_replicas=4, num_logical=4, tile_m=32, route_copies=(2, 1)
+        )
+        for result in (plan(replace(ctx, is_async=False)), plan(ctx)):
+            assert result is not None
+            assert result.new_map.tolist() == [[0, 1, 2, 3], [2, 1, 0, 3]]
+            torch.testing.assert_close(result.logical_load, 2 * local.sum(0))
     finally:
         dist.destroy_process_group()
 
