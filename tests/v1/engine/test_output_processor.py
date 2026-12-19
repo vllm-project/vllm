@@ -2042,9 +2042,23 @@ def test_execution_failure_finishes_running_lora_request(
 
 
 @pytest.mark.parametrize(
-    "produced_token", [False, True], ids=["before_token", "after_token"]
+    "produced_token, queued_ts, scheduled_ts, expected_queue",
+    [
+        (False, 100.0, 107.0, 7.0),
+        (False, 100.0, None, 0.0),
+        (False, None, 107.0, 0.0),
+        (False, None, None, 0.0),
+        (True, 100.0, 107.0, 7.0),
+    ],
+    ids=["before_token", "queued_only", "scheduled_only", "no_events", "after_token"],
 )
-def test_cache_failure_trace_first_token_latency(produced_token: bool, monkeypatch):
+def test_cache_failure_trace_first_token_latency(
+    produced_token: bool,
+    queued_ts: float | None,
+    scheduled_ts: float | None,
+    expected_queue: float,
+    monkeypatch: pytest.MonkeyPatch,
+):
     from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -2074,29 +2088,67 @@ def test_cache_failure_trace_first_token_latency(produced_token: bool, monkeypat
     )
     queue = RequestOutputCollector(RequestOutputKind.DELTA, request.request_id)
     processor.add_request(request, None, queue=queue)
+    events = []
+    if queued_ts is not None:
+        events.append(EngineCoreEvent(EngineCoreEventType.QUEUED, queued_ts))
+    if scheduled_ts is not None:
+        events.append(EngineCoreEvent(EngineCoreEventType.SCHEDULED, scheduled_ts))
     if produced_token:
         stats = IterationStats()
-        stats.iteration_timestamp = 3.0
+        stats.iteration_timestamp = 11.0
         processor.process_outputs(
-            [EngineCoreOutput(request.request_id, [2])], 3.0, stats
+            [EngineCoreOutput(request.request_id, [2], events=events)], 109.0, stats
         )
+        processor.process_outputs(
+            [EngineCoreOutput(request.request_id, [3])], 112.0, IterationStats()
+        )
+        events = [EngineCoreEvent(EngineCoreEventType.PREEMPTED, 113.0)]
 
     failure = EngineCoreOutput(
         request.request_id,
         [],
         finish_reason=FinishReason.ERROR,
         error=RequestError.from_cache_errors({"KV_LOAD_FAILED"}),
+        events=events or None,
     )
-    processor.process_outputs([failure], 4.0, IterationStats())
+    stats = IterationStats()
+    stats.iteration_timestamp = 17.0
+    processor.process_outputs([failure], 115.0, stats)
 
+    (finished,) = stats.finished_requests
     (span,) = exporter.get_finished_spans()
     assert span.name == "llm_request"
-    assert span.attributes is not None
+    attrs = span.attributes
+    assert attrs is not None
+    assert not stats.time_to_first_tokens_iter
+    assert not stats.inter_token_latencies_iter
+    assert finished.num_preemptions == (1 if produced_token else 0)
+    assert finished.e2e_latency == attrs[SpanAttributes.GEN_AI_LATENCY_E2E] == 16.0
+    assert (
+        finished.queued_time
+        == attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_QUEUE]
+        == expected_queue
+    )
+    assert (
+        finished.prefill_time
+        == attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_PREFILL]
+        == (2.0 if produced_token else 0.0)
+    )
+    assert (
+        finished.decode_time
+        == attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_DECODE]
+        == (3.0 if produced_token else 0.0)
+    )
+    assert (
+        finished.inference_time
+        == attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE]
+        == (5.0 if produced_token else 0.0)
+    )
     latency = SpanAttributes.GEN_AI_LATENCY_TIME_TO_FIRST_TOKEN
     if produced_token:
-        assert span.attributes[latency] == 2.0
+        assert attrs[latency] == 10.0
     else:
-        assert latency not in span.attributes
+        assert latency not in attrs
 
 
 @pytest.mark.parametrize("output_kind", list(RequestOutputKind))

@@ -37,6 +37,7 @@ from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import (
+    FinishedRequestStats,
     IterationStats,
     LoRARequestStates,
     RequestSpecDecodeMetrics,
@@ -810,15 +811,20 @@ class OutputProcessor:
                 if req_state.streaming_input:
                     # Input chunks sent since may re-create the session.
                     reqs_to_abort.append(req_id)
-                # Every error handled here is already queued for the caller.
-                # Skip completion stats and tracing for requests rejected before
-                # execution. A cache load failure counts even before the first token.
+                # Only skip stats and tracing for pre-execution rejections.
                 if error.code not in ("engine_paused", "validation_error"):
-                    self._update_stats_from_finished(
-                        req_state, engine_core_output.finish_reason, iteration_stats
+                    self._update_stats_from_output(
+                        req_state,
+                        engine_core_output,
+                        engine_core_timestamp,
+                        iteration_stats,
                     )
-                    if self.tracing_enabled:
-                        self.do_tracing(engine_core_output, req_state, iteration_stats)
+                    self._update_stats_from_finished(
+                        req_state,
+                        engine_core_output,
+                        engine_core_output.finish_reason,
+                        iteration_stats,
+                    )
                 continue
 
             # 1) Compute stats for this iteration.
@@ -929,10 +935,8 @@ class OutputProcessor:
 
                     # Track per-request stats
                     self._update_stats_from_finished(
-                        req_state, finish_reason, iteration_stats
+                        req_state, engine_core_output, finish_reason, iteration_stats
                     )
-                    if self.tracing_enabled:
-                        self.do_tracing(engine_core_output, req_state, iteration_stats)
 
         return OutputProcessorOutput(
             request_outputs=request_outputs,
@@ -986,36 +990,25 @@ class OutputProcessor:
         self,
         engine_core_output: EngineCoreOutput,
         req_state: RequestState,
-        iteration_stats: IterationStats | None,
+        finished: FinishedRequestStats,
     ) -> None:
         assert req_state.stats is not None
-        assert iteration_stats is not None
-
         metrics = req_state.stats
         arrival_time_ns = int(metrics.arrival_time * 1e9)
         trace_context = extract_trace_context(engine_core_output.trace_headers)
-        prompt_length = length_from_prompt_token_ids_or_embeds(
-            req_state.prompt_token_ids, req_state.prompt_embeds
-        )
 
-        # Calculate timing metrics
-        e2e_time = iteration_stats.iteration_timestamp - metrics.arrival_time
-        queued_time = metrics.scheduled_ts - metrics.queued_ts
-        prefill_time = metrics.first_token_ts - metrics.scheduled_ts
-        decode_time = metrics.last_token_ts - metrics.first_token_ts
-        inference_time = metrics.last_token_ts - metrics.scheduled_ts
-
-        # Build attributes dict
         attributes: dict[str, Any] = {
-            SpanAttributes.GEN_AI_LATENCY_E2E: e2e_time,
-            SpanAttributes.GEN_AI_LATENCY_TIME_IN_QUEUE: queued_time,
-            SpanAttributes.GEN_AI_USAGE_PROMPT_TOKENS: prompt_length,
+            SpanAttributes.GEN_AI_LATENCY_E2E: finished.e2e_latency,
+            SpanAttributes.GEN_AI_LATENCY_TIME_IN_QUEUE: finished.queued_time,
+            SpanAttributes.GEN_AI_USAGE_PROMPT_TOKENS: finished.num_prompt_tokens,
             SpanAttributes.GEN_AI_USAGE_COMPLETION_TOKENS: (
-                metrics.num_generation_tokens
+                finished.num_generation_tokens
             ),
-            SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_PREFILL: prefill_time,
-            SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_DECODE: decode_time,
-            SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE: inference_time,
+            SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_PREFILL: finished.prefill_time,
+            SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_DECODE: finished.decode_time,
+            SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE: (
+                finished.inference_time
+            ),
             SpanAttributes.GEN_AI_REQUEST_ID: req_state.external_req_id,
         }
 
@@ -1058,7 +1051,6 @@ class OutputProcessor:
         if iteration_stats is None:
             return
 
-        assert engine_core_timestamp is not None
         assert req_state.stats is not None
         iteration_stats.update_from_output(
             engine_core_output,
@@ -1072,6 +1064,7 @@ class OutputProcessor:
     def _update_stats_from_finished(
         self,
         req_state: RequestState,
+        engine_core_output: EngineCoreOutput,
         finish_reason: FinishReason | None,
         iteration_stats: IterationStats | None,
     ):
@@ -1080,7 +1073,7 @@ class OutputProcessor:
 
         assert finish_reason is not None
         assert req_state.stats is not None
-        iteration_stats.update_from_finished_request(
+        finished = iteration_stats.update_from_finished_request(
             finish_reason=finish_reason,
             request_id=req_state.external_req_id,
             num_prompt_tokens=req_state.prompt_len,
@@ -1093,3 +1086,5 @@ class OutputProcessor:
         ParentRequest.observe_finished_request(
             req_state.parent_req, iteration_stats, req_state.stats.num_generation_tokens
         )
+        if self.tracing_enabled:
+            self.do_tracing(engine_core_output, req_state, finished)
