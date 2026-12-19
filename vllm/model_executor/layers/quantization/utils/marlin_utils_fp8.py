@@ -8,6 +8,7 @@ import vllm._custom_ops as ops
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     USE_FP32_REDUCE_DEFAULT,
+    get_scale_perms,
     marlin_moe_padded_intermediate,
     marlin_pad_dim,
     marlin_pad_qweight,
@@ -265,7 +266,6 @@ def prepare_fp8_moe_layer_for_marlin(
     # Permute scales (convert at the original size, then pad to the tile).
     def permute_scales(scales: torch.Tensor, name: str) -> torch.Tensor:
         scales = scales.to(layer.orig_dtype)
-        tensor_list = []
         if "w13" in name:
             size_n, size_k = w13_n, k
         else:
@@ -314,13 +314,22 @@ def prepare_fp8_moe_layer_for_marlin(
                     scales = torch.nn.functional.pad(scales, (0, 0, 0, pad_groups))
                 size_k = padded_n
 
-        for i in range(e):
-            marlin_scales = marlin_permute_scales(
-                s=scales[i], size_k=size_k, size_n=size_n, group_size=group_size
-            )
-            tensor_list.append(marlin_scales)
-
-        scales = torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
+        scale_perm, scale_perm_single = get_scale_perms()
+        perm = (
+            scale_perm
+            if (group_size < size_k and group_size != -1)
+            else scale_perm_single
+        )
+        perm_t = torch.tensor(perm, dtype=torch.long, device=scales.device)
+        perm_len = len(perm)
+        num_groups = scales.size(1)
+        scales = (
+            scales.contiguous()
+            .reshape(e, (num_groups * size_n) // perm_len, perm_len)
+            .index_select(-1, perm_t)
+            .reshape(e, num_groups, size_n)
+            .contiguous()
+        )
         scales = fp8_fused_exponent_bias_into_scales(scales)
         return scales
 
@@ -348,9 +357,8 @@ def pack_fp8_to_int32(
 def mxfp8_marlin_process_scales(marlin_scales: torch.Tensor) -> torch.Tensor:
     """Reorder scales for e8m0 kernel layout and convert to float8_e8m0fnu."""
     # fit the layout of fp8 dequantization
-    marlin_scales = marlin_scales.view(-1, 4)[:, [0, 2, 1, 3]].view(
-        marlin_scales.size(0), -1
-    )
+    orig_shape = marlin_scales.shape
+    marlin_scales = marlin_scales.reshape(-1, 4)[:, [0, 2, 1, 3]].reshape(orig_shape)
     marlin_scales = marlin_scales.to(torch.float8_e8m0fnu)
     return marlin_scales
 
@@ -523,20 +531,29 @@ def prepare_mxfp8_moe_layer_for_marlin(
         else:
             size_n, size_k = k, n
 
-        tensor_list = []
-        for i in range(e):
-            s = scales[i][:size_n, : size_k // group_size].contiguous()
-            s = s.view(torch.float8_e8m0fnu).to(param_dtype)
-            s = s.T.contiguous()
-            marlin_s = marlin_permute_scales(
-                s=s,
-                size_k=size_k,
-                size_n=size_n,
-                group_size=group_size,
-            )
-            marlin_s = mxfp8_marlin_process_scales(marlin_s)
-            tensor_list.append(marlin_s)
-        return torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
+        num_groups = size_k // group_size
+        s = scales[:, :size_n, :num_groups].contiguous().view(torch.float8_e8m0fnu)
+        # e8m0fnu -> bfloat16/float32 -> e8m0fnu is a bit-exact identity for
+        # all 256 byte values; only narrower dtypes (e.g. float16) clamp exponents.
+        if param_dtype not in (torch.bfloat16, torch.float32):
+            s = s.to(param_dtype).to(torch.float8_e8m0fnu)
+
+        scale_perm, scale_perm_single = get_scale_perms()
+        base_perm = scale_perm if group_size < size_k else scale_perm_single
+        fused_perm = [
+            base_perm[(i & ~3) | ((i & 1) << 1) | ((i & 2) >> 1)]
+            for i in range(len(base_perm))
+        ]
+        perm_t = torch.tensor(fused_perm, dtype=torch.long, device=s.device)
+        perm_len = len(fused_perm)
+        s_u8 = s.view(torch.uint8).transpose(1, 2).contiguous()
+        s_u8 = (
+            s_u8.reshape(e, (num_groups * size_n) // perm_len, perm_len)
+            .index_select(-1, perm_t)
+            .reshape(e, num_groups, size_n)
+            .contiguous()
+        )
+        return s_u8.view(torch.float8_e8m0fnu)
 
     w13_scale = permute_scales(w13_scale, "w13")
     w2_scale = permute_scales(w2_scale, "w2")
