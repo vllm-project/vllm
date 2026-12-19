@@ -9,7 +9,9 @@ before binding HTTP. The controller repeats the check through the public API
 before returning.
 
 This path is intended for repeatedly activating the same model and engine
-configuration on the same machine. It is not a portable model artifact.
+configuration on the same machine. It is not a portable model artifact. A
+restore can land on another GPU of the same model with `--device-map auto` or
+`--device-map OLD_UUID=NEW_UUID`.
 
 A snapshot is in-place by default: the artifact stays where it was created, the
 host keeps the generated caches the engine depends on, and restore refuses to
@@ -49,6 +51,7 @@ The `vllm snapshot create/restore` CLI currently requires:
   [Security guide](../usage/security.md).
 - [CRIU](https://github.com/checkpoint-restore/criu), its CUDA plugin, a
   `cuda-checkpoint`-compatible helper, and `nvidia-smi` on `PATH`.
+  `--device-map` requires CRIU 4.3 or newer with the matching CUDA plugin.
 - Root or passwordless `sudo` for CRIU.
 - `io_uring` disabled before launch because CRIU cannot dump it. Use
   `kernel.io_uring_disabled=1` for an unprivileged process. A process running
@@ -161,18 +164,55 @@ secrets, so treat it as sensitive data. Restore reloads model files and KV
 cache, then validates the canary before binding HTTP. The inspect command
 prints that identity and canary without executing the saved process.
 
+## Restoring onto another GPU
+
+Pass `--device-map auto` or explicit `OLD_UUID=NEW_UUID` pairs to restore onto
+another GPU of the same model. `vllm snapshot inspect` prints the captured
+`gpu_uuid` and `gpu_inventory`; `nvidia-smi -L` lists local UUIDs:
+
+```bash
+vllm snapshot restore /snapshots/qwen3-0.6b \
+  --device-map auto \
+  --host 0.0.0.0 --port 8000
+```
+
+- `--device-map auto` builds a full bijection from `gpu_inventory` and the
+  restore host's visible GPUs in PCI bus order. When `CUDA_VISIBLE_DEVICES`
+  names a single GPU UUID, the captured GPU maps to it; otherwise GPUs pair by
+  PCI bus slot. If the captured GPU and visible GPU set are unchanged, `auto`
+  skips remapping and does not require CRIU 4.3.
+- Explicit `--device-map OLD_UUID=NEW_UUID[,...]` must cover every GPU visible
+  to the CUDA checkpoint helper (one pair in a single-GPU container, or a full
+  bijection on a multi-GPU host):
+
+  ```bash
+  vllm snapshot restore /snapshots/qwen3-0.6b \
+    --device-map "GPU-<captured>=GPU-<target>,GPU-<target>=GPU-<captured>" \
+    --host 0.0.0.0 --port 8000
+  ```
+
+- Remapping requires CRIU 4.3+ (current official images ship CRIU 4.2.1). After
+  restore, the server and workers update GPU UUID entries in
+  `CUDA_VISIBLE_DEVICES` and `NVIDIA_VISIBLE_DEVICES`.
+- Set `CUDA_VISIBLE_DEVICES` on the restore host the same way as create (with
+  the target UUID in place of the captured one, or unset if create left it
+  unset). On multi-GPU hosts, prefer UUID entries if later child processes may
+  open new CUDA contexts. All other identity checks (machine-id, kernel,
+  driver, GPU model, versions, environment) remain enforced.
+
 ## Restore behavior
 
 Restore fails before CRIU runs if the saved identity does not match the current
-host. It does not silently fall back to ordinary startup. Before CRIU runs, the
-paths the artifact carries are reproduced from it: a missing file is written
-back, a file that exists with the captured content is left alone, and a file
-whose content differs fails the restore instead of being overwritten. Anything
-that step wrote is removed again when the restore later fails. After CRIU
-restores the process tree, vLLM completes communicator and memory recovery and
-checks the snapshot canary on the private engine. Only then does it bind the
-requested HTTP address. The command returns after a second canary check through
-HTTP. The restored API server continues to run as a detached process.
+host (with `--device-map`, only the captured GPU UUID is replaced). It does not
+silently fall back to ordinary startup. Before CRIU runs, the paths the
+artifact carries are reproduced from it: a missing file is written back, a file
+that exists with the captured content is left alone, and a file whose content
+differs fails the restore instead of being overwritten. Anything that step
+wrote is removed again when the restore later fails. After CRIU restores the
+process tree, vLLM completes communicator and memory recovery and checks the
+snapshot canary on the private engine. Only then does it bind the requested
+HTTP address. The command returns after a second canary check through HTTP. The
+restored API server continues to run as a detached process.
 
 A failed engine preparation or recovery terminates the attempt without opening
 HTTP. The artifact's `error.json` records the phase and error before worker
@@ -213,11 +253,12 @@ engine checkpoint lifecycle, but differ in what they release and allow:
 - Artifacts are not guaranteed to survive a power loss. The manifest is
   fsynced, but publication does not explicitly flush all captured payload files
   and directories. Recreate the artifact after an unclean host shutdown.
-- Restore currently requires the same host, GPU, driver, kernel, Python,
-  PyTorch, installed vLLM version, model revision, engine arguments,
-  selected effective environment variables, and CRIU plugin binaries. An unset
-  `NCCL_IB_DISABLE` therefore matches the snapshot donor default of `1`, while
-  an explicit different value does not.
+- Restore currently requires the same host identity, driver, kernel, Python,
+  PyTorch, installed vLLM version, model revision, engine arguments, selected
+  effective environment variables, and CRIU plugin binaries. The GPU must be
+  the same model; `--device-map` selects a different unit automatically or by
+  UUID. An unset `NCCL_IB_DISABLE` therefore matches the snapshot donor default
+  of `1`, while an explicit different value does not.
 - Only dense float16 TP1 has been validated. Other model formats depend on their
   existing sleep level 2 reload support; distributed and RDMA snapshots are not
   supported. The snapshot-only NCCL default does not change ordinary serve or
