@@ -478,6 +478,10 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
 
+    def get_num_finished_retained_tokens(self, request: "Request") -> int:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_num_finished_retained_tokens(request)
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -827,6 +831,7 @@ class MoRIIOConnectorScheduler:
         self._group_window_reach = [
             g.sliding_window_reach for g in kv_cache_config.transfer_groups
         ]
+        self._has_sliding_window = any(self._group_window_reach)
         # Without Mamba, a WRITE decode of a sliding-window model loads one
         # prompt token less and computes the last one itself, as the Mamba
         # path does. Loading all N tokens would make its allocation retire the
@@ -1088,6 +1093,23 @@ class MoRIIOConnectorScheduler:
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode"):
             self._truncate_mamba_request_for_prefill(request)
+
+    def get_num_finished_retained_tokens(self, request: "Request") -> int:
+        """Keep the window of the last prompt token on a READ sliding-window
+        producer: the decoder loads N - 1 tokens and recomputes token N - 1,
+        which reads back to position N - WINDOW."""
+        params = request.kv_transfer_params
+        if (
+            self.is_producer
+            and self.mode == MoRIIOMode.READ
+            and self._has_sliding_window
+            and not self._has_mamba
+            and params is not None
+            and params.get("do_remote_decode")
+            and request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        ):
+            return 1
+        return 0
 
     def _truncate_mamba_request_for_prefill(self, request: "Request") -> None:
         """P-side only: drop the last prompt token so the prefiller computes
@@ -1387,7 +1409,9 @@ class MoRIIOConnectorScheduler:
                                 # for attention-only hybrid models while
                                 # accounting for the locally recomputed tail.
                                 local_block_ids = self.get_exchange_clipped_blocks(
-                                    blocks.get_block_ids()
+                                    self._clamp_sliding_window_to_prompt(
+                                        request, blocks.get_block_ids()
+                                    )
                                 )
                                 adjusted_remote_block_ids = []
                                 aligned_local_block_ids: list[list[int]] = []
@@ -1576,6 +1600,29 @@ class MoRIIOConnectorScheduler:
             # Only trigger 1 KV transfer per request.
 
             params["do_remote_prefill"] = False
+
+    def _clamp_sliding_window_to_prompt(
+        self, request: "Request", block_ids: BlockIds
+    ) -> BlockIds:
+        """Drop decode sliding-window blocks past the N prompt tokens.
+
+        The producer publishes the window clip of its N-token table, while the
+        decoder may hold speculative-lookahead blocks past it; clipping those
+        would shift the decode window ahead of the prefill's. Full-attention
+        groups keep their tail for `_align_read_blocks`.
+        """
+        if not (self._is_hma_required and self._has_sliding_window):
+            return block_ids
+        if len(block_ids) == len(self.kv_cache_config.kv_cache_groups):
+            block_ids = self.kv_cache_config.select_transfer_block_ids(block_ids)
+        return [
+            list(blocks[: cdiv(request.num_prompt_tokens, block_size)])
+            if blocks_per_sw
+            else list(blocks)
+            for blocks, blocks_per_sw, block_size in zip(
+                block_ids, self.blocks_per_sw, self._group_block_sizes, strict=True
+            )
+        ]
 
     def _local_hit_skip_blocks(
         self,
