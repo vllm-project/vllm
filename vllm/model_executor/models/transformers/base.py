@@ -437,8 +437,8 @@ class Base(
         - Checkpoints saved with no base model prefix
         """
         orig_to_new_renaming: list[WeightRenaming] = []
+        orig_to_new_converters: list[WeightConverter] = []
         orig_to_new_regex: dict[re.Pattern, str | None] = {}
-        self.weight_converters: list[WeightConverter] = []
 
         for mapping in self._weight_conversions():
             # Handle weights which have been renamed in Transformers
@@ -452,7 +452,7 @@ class Base(
                 and getattr(op, "num_shards_attribute", None) is None
                 for op in mapping.operations
             ):
-                self.weight_converters.append(mapping)
+                orig_to_new_converters.append(mapping)
 
         # Standardise base model prefix
         bmp = self.model.base_model_prefix
@@ -485,6 +485,7 @@ class Base(
         self.hf_to_vllm_mapper = WeightsMapper(
             weights_transforms=weights_transforms,
             orig_to_new_renaming=orig_to_new_renaming,
+            orig_to_new_converters=orig_to_new_converters,
             orig_to_new_regex=orig_to_new_regex,
         )
 
@@ -1074,7 +1075,7 @@ class Base(
     ) -> Iterable[tuple[str, torch.Tensor]]:
         """Apply the supported Transformers renamings and conversions to the weights."""
         renamings = self.hf_to_vllm_mapper.orig_to_new_renaming
-        converters = self.weight_converters
+        converters = self.hf_to_vllm_mapper.orig_to_new_converters
         mapper = replace(self.hf_to_vllm_mapper, orig_to_new_renaming=[])
         pattern_to_converter = {p: c for c in converters for p in c.source_patterns}
 
