@@ -871,6 +871,29 @@ def test_guidance_ignore_eos_with_speculative_decoding(vllm_runner):
         )
 
 
+def test_outlines_choice_listed_after_its_prefix(vllm_runner):
+    """A choice listed after its own prefix must stay reachable: greedy
+    decoding continues " the" with " capital"."""
+    with vllm_runner(
+        "facebook/opt-125m",
+        enforce_eager=True,
+        max_model_len=128,
+        structured_outputs_config={"backend": "outlines"},
+        **platform_args,
+    ) as runner:
+        output = runner.llm.generate(
+            "The capital of France is",
+            SamplingParams(
+                temperature=0,
+                max_tokens=8,
+                structured_outputs=StructuredOutputsParams(
+                    choice=[" the", " the capital"]
+                ),
+            ),
+        )[0].outputs[0]
+        assert output.text == " the capital"
+
+
 def test_guidance_no_additional_properties(vllm_runner):
     with vllm_runner(
         "Qwen/Qwen2.5-1.5B-Instruct",
