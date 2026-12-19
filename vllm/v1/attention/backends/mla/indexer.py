@@ -101,13 +101,15 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "aiter with VLLM_ROCM_USE_AITER=1."
             )
         return True
+    # DeepGEMM's SM100 and SM120 MQA logits kernels both take MXFP4 Q and K.
     if use_fp4 and not (
-        current_platform.is_device_capability_family(100) or current_platform.is_xpu()
+        current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(120)
+        or current_platform.is_xpu()
     ):
         raise ValueError(
-            "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
-            "(sm_10x, e.g. B200/GB200) or XPU; sm_120 (consumer Blackwell) and "
-            "earlier architectures are not supported."
+            "indexer_kv_dtype='mxfp4' requires Blackwell GPUs (sm_10x or "
+            "sm_12x) or XPU; earlier architectures are not supported."
         )
     return use_fp4
 
