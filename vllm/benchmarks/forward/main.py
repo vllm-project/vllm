@@ -97,7 +97,8 @@ def add_cli_args(parser: FlexibleArgumentParser) -> None:
         "--profile-dir",
         help="After timing, trace a few replays of each case and write "
         "`<case>.rank<r>.trace.json.gz` (Perfetto) and `<case>.rank<r>.kernels.json` "
-        "(GPU time per kernel per forward) here. Summarize or compare with "
+        "(GPU time per kernel per forward) here. Case names must be unique "
+        "across --case and --shapes when profiling. Summarize or compare with "
         "`python -m vllm.benchmarks.forward.profile A.kernels.json [B.kernels.json]`.",
     )
     EngineArgs.add_cli_args(parser)
@@ -254,12 +255,26 @@ def run_case(
     }
 
 
-def main(args: argparse.Namespace) -> None:
+def _get_cases(args: argparse.Namespace) -> list[BenchCase]:
     cases = [parse_case(c) for c in args.case]
     if args.shapes:
         cases += load_cases(args.shapes)
     if not cases:
         raise ValueError("Pass at least one --case or --shapes.")
+    if args.profile_dir:
+        seen: set[str] = set()
+        for case in cases:
+            if case.name in seen:
+                raise ValueError(
+                    f"Duplicate case name {case.name!r} with --profile-dir. "
+                    "Use a unique name for each profiled case."
+                )
+            seen.add(case.name)
+    return cases
+
+
+def main(args: argparse.Namespace) -> None:
+    cases = _get_cases(args)
     if not 0 <= args.kv_len_jitter < 1:
         raise ValueError("--kv-len-jitter must be in [0, 1).")
     _setup_env()
