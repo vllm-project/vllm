@@ -69,6 +69,42 @@ def test_off_routes_without_amd_kernels_package(monkeypatch):
         amd_kernels_routes.available.cache_clear()
 
 
+def test_akr_gemm_binds_locally_without_global_registry(routes, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.kernels.linear import _POSSIBLE_MXFP8_KERNELS
+    from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (
+        Mxfp8LinearLayerConfig,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
+        RocmDotScaledMxfp8LinearKernel,
+    )
+    from vllm.models.minimax_m3.amd import akr_gemm
+    from vllm.platforms import PlatformEnum
+
+    assert (
+        akr_gemm.AkrMxfp8LinearKernel not in _POSSIBLE_MXFP8_KERNELS[PlatformEnum.ROCM]
+    )
+    routes(enabled=True)
+    cfg = Mxfp8LinearLayerConfig(weight_shape=(2048, 6144))
+    monkeypatch.setattr(
+        akr_gemm.AkrMxfp8LinearKernel,
+        "is_supported",
+        classmethod(lambda cls: (True, None)),
+    )
+    monkeypatch.setattr(
+        akr_gemm.AkrMxfp8LinearKernel,
+        "can_implement",
+        classmethod(lambda cls, c: (c.weight_shape == (2048, 6144), None)),
+    )
+    layer = torch.nn.Module()
+    layer.scheme = SimpleNamespace(ocp_mx_linear=RocmDotScaledMxfp8LinearKernel(cfg))
+    assert akr_gemm.mark_akr_linear(layer)
+    assert isinstance(layer.scheme.ocp_mx_linear, akr_gemm.AkrMxfp8LinearKernel)
+    assert akr_gemm.is_akr_layer(layer)
+    assert not layer.scheme.ocp_mx_linear.supports_quantized_input(layer)
+
+
 @pytest.mark.skipif(
     not (
         current_platform.is_rocm()

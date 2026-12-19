@@ -38,7 +38,6 @@ from vllm.config import (
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mxfp8 import rocm_akr
 from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
@@ -114,6 +113,7 @@ from vllm.models.minimax_m3.amd import (
     akr_arnorm,
     akr_attn,
     akr_config,
+    akr_gemm,
     akr_moe,
     top_p_akr,  # amd_kernels top-p
 )
@@ -1637,8 +1637,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.post_attention_layernorm = MiniMAXGemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self.akr_qkv = rocm_akr.mark_akr_linear(self.self_attn.qkv_proj)
-        rocm_akr.mark_akr_linear(self.self_attn.o_proj)
+        self.akr_qkv = akr_gemm.mark_akr_linear(self.self_attn.qkv_proj)
+        akr_gemm.mark_akr_linear(self.self_attn.o_proj)
         self.fuse_input_norm_mxfp8 = not self.akr_qkv and _can_fuse_input_norm_mxfp8(
             self.self_attn.qkv_proj
         )
@@ -1652,8 +1652,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if self.is_moe_layer and self.block_sparse_moe.use_akr_moe:
             ffn_mlp = None  # the amd_kernels MoE block runs its shared expert itself
         elif ffn_mlp is not None:
-            rocm_akr.mark_akr_linear(ffn_mlp.gate_up_proj)
-            rocm_akr.mark_akr_linear(ffn_mlp.down_proj)
+            akr_gemm.mark_akr_linear(ffn_mlp.gate_up_proj)
+            akr_gemm.mark_akr_linear(ffn_mlp.down_proj)
         self.fuse_post_norm_mxfp8 = ffn_mlp is not None and _can_fuse_input_norm_mxfp8(
             ffn_mlp.gate_up_proj
         )

@@ -1,19 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MiniMax-M3.1's dense MXFP8 linears on `amd_kernels.gemm.mxfp8_common` (the
-`gemm` route): the layers the model marks, preshuffled and compiled at load."""
+`gemm` route): locally binds `AkrMxfp8LinearKernel` onto marked model layers
+without registering in vLLM's global MXFP8 kernel table."""
 
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (
+    Mxfp8LinearKernel,
+    Mxfp8LinearLayerConfig,
+)
+from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
+    RocmDotScaledMxfp8LinearKernel,
+)
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     as_quantized_activation,
+    expose_input_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-
-from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
-from .rocm_native import RocmDotScaledMxfp8LinearKernel
+from vllm.models.minimax_m3.amd import akr_config
 
 logger = init_logger(__name__)
 
@@ -37,22 +44,37 @@ def akr_codes(q: torch.Tensor, s: torch.Tensor, rows: int, k: int):
 
 
 def mark_akr_linear(layer: torch.nn.Module | None) -> bool:
-    """Switch `layer` (one of the M3 model's own linears, before the weights load)
-    if its kernel is this class; returns whether it switched."""
-    if layer is None:
+    """Switch `layer` (one of the M3 model's own MXFP8 linears, before weights
+    load) to `AkrMxfp8LinearKernel`; returns whether it switched."""
+    if layer is None or not akr_config.on("gemm"):
         return False
     # Quark keeps the kernel on the layer's scheme, ModelOpt on the method.
-    kernel = getattr(getattr(layer, "scheme", None), "ocp_mx_linear", None)
-    if kernel is None:
-        kernel = getattr(getattr(layer, "quant_method", None), "kernel", None)
-    if not isinstance(kernel, AkrMxfp8LinearKernel):
+    scheme = getattr(layer, "scheme", None)
+    if scheme is not None and hasattr(scheme, "ocp_mx_linear"):
+        holder, attr = scheme, "ocp_mx_linear"
+    else:
+        qm = getattr(layer, "quant_method", None)
+        if qm is None or not hasattr(qm, "kernel"):
+            return False
+        holder, attr = qm, "kernel"
+    prev = getattr(holder, attr, None)
+    if not isinstance(prev, Mxfp8LinearKernel):
         return False
+    ok, _ = AkrMxfp8LinearKernel.is_supported()
+    if not ok:
+        return False
+    ok, _ = AkrMxfp8LinearKernel.can_implement(prev.config)
+    if not ok:
+        return False
+    kernel = AkrMxfp8LinearKernel(prev.config)
+    setattr(holder, attr, kernel)
+    expose_input_quant_key(layer, kernel)
     layer._akr_mxfp8 = True
     return True
 
 
 class AkrMxfp8LinearKernel(RocmDotScaledMxfp8LinearKernel):
-    """The stock ROCm kernel, except that marked layers run amd_kernels."""
+    """Model-local ROCm MXFP8 linear kernel backed by `amd_kernels`."""
 
     # the weights are shuffled at load; already-processed weights must not be
     supports_pre_processed_weights = False
@@ -61,8 +83,6 @@ class AkrMxfp8LinearKernel(RocmDotScaledMxfp8LinearKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        from vllm.models.minimax_m3.amd import akr_config
-
         if not akr_config.on("gemm"):
             return False, "the amd_kernels gemm route is off"
         return super().is_supported(compute_capability)
@@ -90,7 +110,7 @@ class AkrMxfp8LinearKernel(RocmDotScaledMxfp8LinearKernel):
         logger.info_once(
             "Using amd_kernels MXFP8 GEMMs for the M3 dense linears (amd_kernels gemm)"
         )
-        # compile at load (amd_kernels' compile watch arms when start-up ends)
+        # compile at load
         G.warmup_mxfp8_gemm_weight(
             layer.weight, layer.weight_scale, _max_num_tokens(), torch.bfloat16
         )

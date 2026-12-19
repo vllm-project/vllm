@@ -9,7 +9,6 @@ module passes tensors."""
 
 import functools
 import threading
-import time
 from typing import Any
 
 import torch
@@ -17,10 +16,9 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mxfp8 import rocm_akr
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.models.minimax_m3.amd import akr_config
+from vllm.models.minimax_m3.amd import akr_config, akr_gemm
 from vllm.v1.worker.ubatching import dbo_enabled
 
 logger = init_logger(__name__)
@@ -89,7 +87,7 @@ def qkv_norm_rope_nvfp4_insert(
         eps=attn.q_norm.variance_epsilon,
         index_q_dtype=attn.indexer.index_cache.query_dtype,
     )
-    if isinstance(x, QuantizedActivation) and rocm_akr.is_akr_layer(proj):
+    if isinstance(x, QuantizedActivation) and akr_gemm.is_akr_layer(proj):
         return kernels().mxfp8_gemm_qkv_norm_rope_nvfp4_insert(
             x.data,
             x.scale,
@@ -134,7 +132,7 @@ def oproj_quant(attn: torch.nn.Module, num_tokens: int):
     decode step; None: bf16 output and o_proj's quantizer."""
     if not (
         akr_config.on("attention")
-        and rocm_akr.is_akr_layer(attn.o_proj)
+        and akr_gemm.is_akr_layer(attn.o_proj)
         and oproj_mxfp8_mode_ok()
     ):
         return None
@@ -259,7 +257,6 @@ def init_and_warm_up(
     global _IDX
     if not any(akr_config.on(r) for r in ("qkv", "attention", "indexer")):
         return
-    t0 = time.perf_counter()
     rank = group = None
     if akr_config.on("indexer") and vllm_config.attention_config.indexer_decode_cp:
         from vllm.distributed import get_tp_group
@@ -285,11 +282,10 @@ def init_and_warm_up(
     )
     logger.info(
         "amd_kernels qkv / attention / indexer = %d%d%d (decode rows per request %d, "
-        "four-GPU decode indexer: %s); warm-up %.1f s",
+        "four-GPU decode indexer: %s)",
         akr_config.on("qkv"),
         akr_config.on("attention"),
         akr_config.on("indexer"),
         ql,
         "off" if _IDX is None else (_IDX.split_off or "on"),
-        time.perf_counter() - t0,
     )

@@ -5,14 +5,13 @@ route) and the TP4 all-reduce + add + Gemma RMSNorm at both sites (`norm` route)
 
 import contextlib
 import dataclasses
-import time
 import types
 from typing import Any
 
 import torch
 
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mxfp8 import rocm_akr
+from vllm.models.minimax_m3.amd import akr_gemm
 
 logger = init_logger(__name__)
 
@@ -56,7 +55,7 @@ def init(model: torch.nn.Module) -> None:
     layers = model.layers[model.start_layer : model.end_layer]
     for layer in layers:
         # every input norm but the first writes the qkv GEMM's codes
-        if not rocm_akr.is_akr_layer(layer.self_attn.qkv_proj):
+        if not akr_gemm.is_akr_layer(layer.self_attn.qkv_proj):
             raise ValueError(
                 f"amd_kernels norm: layer {layer.layer_id} qkv is not on amd_kernels"
             )
@@ -81,7 +80,6 @@ def init(model: torch.nn.Module) -> None:
     tp = get_tp_group()
     norm = layers[0].post_attention_layernorm
     dev = torch.device("cuda", torch.accelerator.current_device_index())
-    t0 = time.time()
     eps = float(norm.variance_epsilon)
     comms = L.DecoderArNorm(
         tp.rank_in_group, tp.cpu_group, dev, norm.weight.data, eps, moe=moe
@@ -98,8 +96,7 @@ def init(model: torch.nn.Module) -> None:
     _comms = comms
     logger.info(
         "amd_kernels norm: TP4 all-reduce + add + Gemma RMSNorm on "
-        "amd_kernels at both decoder-layer sites (start-up %.1f s)",
-        time.time() - t0,
+        "amd_kernels at both decoder-layer sites"
     )
 
 
@@ -128,7 +125,7 @@ def layer_tail(layer: torch.nn.Module, hidden_states, residual):
         return None
     x, residual = out
     if isinstance(x, tuple):  # above the library MLP's rows: gate_up's codes
-        return layer.mlp(rocm_akr.akr_codes(*x, *residual.shape)), residual
+        return layer.mlp(akr_gemm.akr_codes(*x, *residual.shape)), residual
     return DeferredFfn(x), residual
 
 
@@ -143,7 +140,7 @@ def deferred_norm(deferred: DeferredFfn, residual, norm, gemm=None):
         gemm_weight=None if gemm is None else gemm.weight,
     )
     if gemm is not None:
-        out = rocm_akr.akr_codes(*out, *residual.shape)
+        out = akr_gemm.akr_codes(*out, *residual.shape)
     if deferred.taps is not None:
         deferred.taps.append(residual)
     return out, residual
@@ -161,4 +158,4 @@ def input_norm(x, residual, norm, qkv_proj):
     q, s, residual = gemma_add_rmsnorm_mxfp8_for(
         x, residual, norm.weight, norm.variance_epsilon, qkv_proj.weight
     )
-    return rocm_akr.akr_codes(q, s, *x.shape), residual
+    return akr_gemm.akr_codes(q, s, *x.shape), residual
