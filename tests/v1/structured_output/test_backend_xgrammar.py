@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-
+import json
 from typing import ClassVar
 
 import pytest
@@ -545,11 +545,17 @@ class TestXgrammarBackend:
             cls.tokenizer = AutoTokenizer.from_pretrained(cls._TOKENIZER)
 
         @classmethod
-        def _backend(cls, *, disable_any_whitespace: bool) -> XgrammarBackend:
+        def _backend(
+            cls,
+            *,
+            disable_any_whitespace: bool,
+            json_separators: tuple[str, str] | None = None,
+        ) -> XgrammarBackend:
             vllm_config = VllmConfig(
                 structured_outputs_config=StructuredOutputsConfig(
                     backend="xgrammar",
                     disable_any_whitespace=disable_any_whitespace,
+                    json_separators=json_separators,
                 )
             )
             return XgrammarBackend(
@@ -557,8 +563,17 @@ class TestXgrammarBackend:
             )
 
         @classmethod
-        def _accepts_json(cls, backend: XgrammarBackend, json_text: str) -> bool:
-            grammar = backend.compile_grammar(StructuredOutputOptions.JSON_OBJECT, "")
+        def _accepts_json(
+            cls, backend: XgrammarBackend, json_text: str, schema: dict | None = None
+        ) -> bool:
+            if schema is None:
+                grammar = backend.compile_grammar(
+                    StructuredOutputOptions.JSON_OBJECT, ""
+                )
+            else:
+                grammar = backend.compile_grammar(
+                    StructuredOutputOptions.JSON, json.dumps(schema)
+                )
             return grammar.accept_tokens("req", cls.tokenizer.encode(json_text))
 
         def test_disable_any_whitespace_is_false(self):
@@ -604,3 +619,36 @@ class TestXgrammarBackend:
                 backend,
                 '{"where_space_after_comma":42, "wow_thats_cool":4242}',
             )
+
+        @pytest.mark.parametrize(
+            "schema",
+            [
+                pytest.param(None, id="json_object"),
+                pytest.param(
+                    {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "boolean"},
+                            "y": {"type": "array", "items": {"type": "integer"}},
+                        },
+                        "required": ["x"],
+                    },
+                    id="json_schema",
+                ),
+            ],
+        )
+        def test_spaced_json_separators(self, schema: dict | None):
+            """Verify json_separators=(", ", ": ") with disable_any_whitespace"""
+            backend = self._backend(
+                disable_any_whitespace=True, json_separators=(", ", ": ")
+            )
+
+            # Exactly one space after colon and comma
+            assert self._accepts_json(backend, '{"x": true}', schema)
+            assert self._accepts_json(backend, '{"x": true, "y": [1, 2]}', schema)
+
+            # No space, or more than one space, is rejected
+            assert not self._accepts_json(backend, '{"x":true}', schema)
+            assert not self._accepts_json(backend, '{"x":  true}', schema)
+            assert not self._accepts_json(backend, '{"x": true,"y": [1, 2]}', schema)
+            assert not self._accepts_json(backend, '{"x": true, "y": [1,2]}', schema)

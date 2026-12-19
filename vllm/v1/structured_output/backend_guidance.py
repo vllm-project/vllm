@@ -176,6 +176,9 @@ class GuidanceBackend(StructuredOutputBackend):
         self.disable_additional_properties = (
             self.vllm_config.structured_outputs_config.disable_additional_properties
         )
+        self.json_separators = (
+            self.vllm_config.structured_outputs_config.json_separators or (",", ":")
+        )
 
         if not self.is_tokenizer_supported(self.tokenizer):
             raise ValueError(
@@ -196,6 +199,7 @@ class GuidanceBackend(StructuredOutputBackend):
             grammar_spec,
             self.disable_any_whitespace,
             self.disable_additional_properties,
+            self.json_separators,
         )
 
         ll_matcher = llguidance.LLMatcher(
@@ -330,7 +334,14 @@ def serialize_guidance_grammar(
     grammar_spec: str | dict[str, Any],
     disable_any_whitespace: bool = False,
     disable_additional_properties: bool = False,
+    json_separators: tuple[str, str] | None = None,
 ) -> str:
+    json_options: dict[str, Any] = {
+        "whitespace_flexible": not disable_any_whitespace,
+    }
+    if disable_any_whitespace and json_separators is not None:
+        json_options["item_separator"], json_options["key_separator"] = json_separators
+
     def _process_schema(
         grammar_spec: str | dict[str, Any],
     ) -> str:
@@ -338,9 +349,7 @@ def serialize_guidance_grammar(
             grammar_spec = process_for_additional_properties(grammar_spec)
         return llguidance.LLMatcher.grammar_from_json_schema(
             grammar_spec,
-            defaults={
-                "whitespace_flexible": not disable_any_whitespace,
-            },
+            defaults=json_options,
         )
 
     if request_type == StructuredOutputOptions.JSON:
@@ -348,9 +357,7 @@ def serialize_guidance_grammar(
     elif request_type == StructuredOutputOptions.JSON_OBJECT:
         return llguidance.LLMatcher.grammar_from_json_schema(
             '{"type": "object"}',
-            defaults={
-                "whitespace_flexible": not disable_any_whitespace,
-            },
+            defaults=json_options,
         )
     else:
         if request_type == StructuredOutputOptions.REGEX:
