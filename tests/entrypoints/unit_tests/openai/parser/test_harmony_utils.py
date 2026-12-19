@@ -6,12 +6,15 @@ from openai.types.responses import FunctionTool
 from openai_harmony import DeveloperContent, Message, Role
 
 from tests.entrypoints.unit_tests.openai.utils import verify_harmony_messages
+from vllm import envs
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
 from vllm.entrypoints.openai.parser.harmony_utils import (
     auto_drop_analysis_messages,
+    build_harmony_preamble,
     create_tool_definition,
     extract_function_from_recipient,
     get_system_message,
+    get_system_or_developer_message,
     has_custom_tools,
     is_function_recipient,
     parse_chat_input_to_harmony_message,
@@ -982,6 +985,40 @@ class TestGetSystemMessage:
         ) as exc_info:
             get_system_message(reasoning_effort="max")
         assert exc_info.value.parameter == "reasoning_effort"
+
+
+class TestHarmonySystemInstructionsMode:
+    """Explicit developer instructions must survive system-instructions mode.
+
+    `VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS` only decides where preamble
+    (top-level) instructions go; a message explicitly routed to the developer
+    role must keep its instructions either way.
+    """
+
+    @pytest.mark.parametrize("system_instructions", [True, False])
+    def test_explicit_developer_instructions_preserved(
+        self, monkeypatch, system_instructions
+    ) -> None:
+        monkeypatch.setattr(
+            envs, "VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS", system_instructions
+        )
+
+        msg = get_system_or_developer_message("developer", "Mention COBALT.")
+
+        assert msg.author.role == Role.DEVELOPER
+        assert isinstance(msg.content[0], DeveloperContent)
+        assert msg.content[0].instructions == "Mention COBALT."
+
+    def test_preamble_instructions_not_duplicated_in_developer(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(envs, "VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS", True)
+
+        messages = build_harmony_preamble(instructions="Be brief.")
+
+        assert len(messages) == 1
+        assert messages[0].author.role == Role.SYSTEM
+        assert "Be brief." in messages[0].content[0].model_identity
 
 
 class TestResponseInputToHarmonyReasoningItem:
