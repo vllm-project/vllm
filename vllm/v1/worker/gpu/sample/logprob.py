@@ -188,7 +188,7 @@ def compute_topk_scores(
             logprob_token_ids_state.num_token_ids.gpu,
             logprob_token_ids_state.token_ids.gpu,
             logprob_token_ids_state.token_ids.gpu.stride(0),
-            NUM_TOPK=num_logprobs,
+            num_topk=num_logprobs,
             PADDED_COLS=triton.next_power_of_2(num_cols),
         )
         if logits_mode:
@@ -216,7 +216,7 @@ def compute_topk_scores(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_topk", "topk_indices_stride"])
 def _fill_logprob_token_ids_kernel(
     # [batch_size, 1 + num_cols]
     out_token_ids_ptr,
@@ -225,13 +225,13 @@ def _fill_logprob_token_ids_kernel(
     out_valid_mask_ptr,
     out_valid_mask_stride,
     sampled_token_ids_ptr,  # [batch_size]
-    topk_indices_ptr,  # [batch_size, NUM_TOPK] (unused when NUM_TOPK == 0)
+    topk_indices_ptr,  # [batch_size, num_topk] (unused when num_topk == 0)
     topk_indices_stride,
     expanded_idx_mapping_ptr,  # [batch_size] -> req_state_idx
     num_per_req_token_ids_ptr,  # [max_num_reqs]
     per_req_token_ids_ptr,  # [max_num_reqs, MAX_LOGPROB_TOKEN_IDS]
     per_req_token_ids_stride,
-    NUM_TOPK: tl.constexpr,
+    num_topk,
     PADDED_COLS: tl.constexpr,
 ):
     batch_idx = tl.program_id(0)
@@ -253,9 +253,9 @@ def _fill_logprob_token_ids_kernel(
         src = per_req_token_ids_ptr + req_state_idx * per_req_token_ids_stride
         valid = col < num_custom
     else:
-        # Fill with topk indices (no-op when NUM_TOPK == 0).
+        # Fill with topk indices (no-op when num_topk == 0).
         src = topk_indices_ptr + batch_idx * topk_indices_stride
-        valid = col < NUM_TOPK
+        valid = col < num_topk
 
     tokens = tl.load(src + col, mask=valid, other=0).to(tl.int64)
     tl.store(tid_base + col, tokens, mask=valid)

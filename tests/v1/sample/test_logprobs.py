@@ -1587,6 +1587,50 @@ def test_prompt_logprob_token_ids_preserve_scores_with_prefix_cache(monkeypatch)
         assert second.prompt_logprobs == first.prompt_logprobs
 
 
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Requires Triton")
+def test_mixed_logprob_token_ids_reuse_kernel(monkeypatch):
+    """Changing the top-k count within a fixed output width should not recompile."""
+    from vllm.triton_utils import triton
+    from vllm.v1.worker.gpu.sample.logprob import (
+        LogprobTokenIdsState,
+        compute_topk_scores,
+    )
+
+    device = torch.device("cuda")
+    ids = list(range(1, 18))
+    state = LogprobTokenIdsState(2, device)
+    state.add_request(0, SamplingParams(logprob_token_ids=ids))
+    state.add_request(1, SamplingParams())
+    state.apply_staged_writes()
+    logits = torch.arange(64, dtype=torch.float32, device=device).view(2, 32)
+    sampled = torch.zeros(2, dtype=torch.int64, device=device)
+    mapping = torch.arange(2, dtype=torch.int32, device=device)
+
+    def score(k):
+        return compute_topk_scores(
+            logits,
+            k,
+            sampled,
+            logprob_token_ids_state=state,
+            expanded_idx_mapping=mapping,
+            max_per_req_token_ids=len(ids),
+        )
+
+    score(2)
+
+    def fail_compile(**kwargs):
+        pytest.fail(f"Unexpected Triton compilation: {kwargs['fn'].name}")
+
+    monkeypatch.setattr(triton.knobs.runtime, "jit_post_compile_hook", fail_compile)
+    for k in (3, 0, 1, 16):
+        result = score(k)
+        assert result.logprob_token_ids[0, 1:].tolist() == ids
+        assert result.logprob_token_ids[1, 1 : k + 1].tolist() == list(
+            range(31, 31 - k, -1)
+        )
+        assert result.logprobs[1, k + 1 :].isneginf().all()
+
+
 @large_gpu_mark(min_gb=24)
 def test_token_logprobs_large_batch_int64_row_offset():
     """Regression: logprob kernel row offset (row * vocab_size) must use int64.
