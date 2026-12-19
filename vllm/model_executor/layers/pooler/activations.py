@@ -107,6 +107,9 @@ class PoolerIdentity(PoolerActivation):
 
 class PoolerNormalize(PoolerActivation):
     def forward_chunk(self, pooled_data: torch.Tensor) -> torch.Tensor:
+        if pooled_data.dtype == torch.float16:
+            # The default eps underflows in FP16 and large norms can overflow.
+            return F.normalize(pooled_data.float(), p=2, dim=-1).to(pooled_data.dtype)
         return F.normalize(pooled_data, p=2, dim=-1)
 
 
