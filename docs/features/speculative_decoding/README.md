@@ -266,6 +266,12 @@ vllm serve <target-model> \
   }'
 ```
 
+#### DSpark
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `dspark_draft_topk` | `integer >= 1` | `None` | Qwen3 DSpark only: apply the Markov head to the top-k base-logit candidates instead of the full vocabulary. Unset uses the draft checkpoint's value, if any. The sequential Markov walk over the candidates runs in one kernel, except with a quantized Markov head, a reduced draft vocabulary, draft watermarking, the online acceptance estimator, or `dspark_draft_topk` × Markov rank above 128 × 256. |
+
 ### Notes
 
 To scale probabilistic draft temperatures relative to each request's target
