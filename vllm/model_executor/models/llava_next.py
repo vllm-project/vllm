@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import abstractmethod
-from collections.abc import Iterable, Mapping
-from typing import Annotated, Literal, Protocol, TypeAlias, TypeVar
+from collections.abc import Hashable, Iterable, Mapping
+from typing import Annotated, Any, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
 import torch.nn as nn
@@ -20,10 +20,18 @@ from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
 from vllm.multimodal.parse import ImageSize
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .clip import CLIPVisionModel
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -40,6 +48,7 @@ from .module_mapping import MultiModelKeys
 from .siglip import SiglipVisionModel
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -144,8 +153,8 @@ class LlavaNextProcessingInfo(BaseLlavaProcessingInfo):
         return unpadded_feature_size + newline_feature_size + base_feature_size
 
     # Based on: https://github.com/huggingface/text-generation-inference/blob/v3.0.1/server/text_generation_server/models/vlm_causal_lm.py#L86
+    @staticmethod
     def _get_num_unpadded_features(
-        self,
         *,
         original_height: int,
         original_width: int,
@@ -231,7 +240,11 @@ class LlavaNextMultiModalProcessor(BaseLlavaNextMultiModalProcessor[_I]):
     dummy_inputs=LlavaDummyInputsBuilder,
 )
 class LlavaNextForConditionalGeneration(
-    nn.Module, SupportsLoRA, SupportsMultiModal, SupportsPP
+    nn.Module,
+    SupportsLoRA,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsEncoderCudaGraph,
 ):
     supports_tower_connector_lora = True
     supports_mm_device_do_normalize = True
@@ -638,3 +651,246 @@ model_executor.models.llava_next.LlavaNextProcessingInfo.get_num_image_tokens].
             tokens_per_tile, self.config.vision_feature_select_strategy
         )
         return num_tiles * tokens_per_tile, num_tiles * selected_per_tile
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    @property
+    def _tokens_per_tile(self) -> int:
+        encoder_info = get_vision_encoder_info(self.config)
+        tile_size = encoder_info.get_image_size()
+        tokens_per_tile = encoder_info.get_num_image_tokens(
+            image_width=tile_size, image_height=tile_size
+        )
+        return get_num_selected_vision_tokens(
+            tokens_per_tile, self.config.vision_feature_select_strategy
+        )
+
+    @staticmethod
+    def _get_num_tiles_per_image(
+        pixel_values: torch.Tensor | list[torch.Tensor],
+    ) -> list[int]:
+        if isinstance(pixel_values, torch.Tensor):
+            return [int(pixel_values.shape[1])] * int(pixel_values.shape[0])
+        return [int(v.shape[0]) for v in pixel_values]
+
+    @staticmethod
+    def _stack_pixel_values(
+        pixel_values: torch.Tensor | list[torch.Tensor],
+    ) -> torch.Tensor:
+        if isinstance(pixel_values, torch.Tensor):
+            b, num_patches, c, h, w = pixel_values.shape
+            return pixel_values.reshape(b * num_patches, c, h, w)
+        return torch.cat(pixel_values, dim=0)
+
+    def _resolve_image_sizes(
+        self,
+        image_sizes: torch.Tensor | list[torch.Tensor] | None,
+        batch_size: int,
+    ) -> torch.Tensor | list[torch.Tensor]:
+        if image_sizes is not None:
+            return image_sizes
+        default_size = self.config.vision_config.image_size
+        return torch.as_tensor([[default_size, default_size]] * batch_size)
+
+    def _get_output_tokens_for_image(
+        self, image_size: torch.Tensor, num_tiles: int
+    ) -> int:
+        vision_config = self.config.vision_config
+        npatches = vision_config.image_size // vision_config.patch_size
+        base_tokens = npatches * npatches
+        if num_tiles <= 1:
+            return base_tokens + 1
+
+        orig_height, orig_width = image_size.tolist()
+        num_patch_height, num_patch_width = get_anyres_image_grid_shape(
+            (orig_height, orig_width),
+            self.config.image_grid_pinpoints,
+            vision_config.image_size,
+        )
+        unpadded_features, newline_features = (
+            LlavaNextProcessingInfo._get_num_unpadded_features(
+                original_height=orig_height,
+                original_width=orig_width,
+                npatches=npatches,
+                num_patch_height=num_patch_height,
+                num_patch_width=num_patch_width,
+            )
+        )
+        return base_tokens + unpadded_features + newline_features
+
+    def _encode_stacked_tiles(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        image_features = self._image_pixels_to_features(self.vision_tower, pixel_values)
+        return self.multi_modal_projector(image_features)
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        out_hidden_size = self.config.text_config.hidden_size
+        if isinstance(self.vision_tower, StageMissingLayer) or isinstance(
+            self.multi_modal_projector, StageMissingLayer
+        ):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        weights_on_accelerator = all(
+            p.device.type != "cpu"
+            for module in (self.vision_tower, self.multi_modal_projector)
+            for p in module.parameters()
+        )
+        if not weights_on_accelerator:
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        return EncoderCudaGraphConfig(
+            modalities=["image"],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._tokens_per_tile,
+                ),
+            },
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        min_budget = self._tokens_per_tile
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (min_budget, max(min_budget, max_budget))
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        tiles_per_image = self._get_num_tiles_per_image(mm_kwargs["pixel_values"])
+        image_sizes = self._resolve_image_sizes(
+            mm_kwargs.get("image_sizes"), len(tiles_per_image)
+        )
+        tokens_per_tile = self._tokens_per_tile
+        return [
+            EncoderItemSpec(
+                input_size=num_tiles,
+                output_tokens=self._get_output_tokens_for_image(
+                    image_sizes[i], num_tiles
+                ),
+                path_output_tokens={"default": num_tiles * tokens_per_tile},
+            )
+            for i, num_tiles in enumerate(tiles_per_image)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        if isinstance(pixel_values, torch.Tensor):
+            selected_pv: torch.Tensor | list[torch.Tensor] = (
+                pixel_values[indices] if indices else pixel_values[:0]
+            )
+        else:
+            selected_pv = [pixel_values[i] for i in indices]
+
+        selected: dict[str, Any] = {"pixel_values": selected_pv}
+        if "image_sizes" in mm_kwargs:
+            image_sizes = mm_kwargs["image_sizes"]
+            if image_sizes is None:
+                selected["image_sizes"] = None
+            elif isinstance(image_sizes, torch.Tensor):
+                selected["image_sizes"] = (
+                    image_sizes[indices] if indices else image_sizes[:0]
+                )
+            else:
+                selected["image_sizes"] = [image_sizes[i] for i in indices]
+        return selected
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        num_tiles = max(token_budget // self._tokens_per_tile, 1)
+        image_size = self.config.vision_config.image_size
+        dummy_pixel_values = torch.zeros(
+            num_tiles,
+            3,
+            image_size,
+            image_size,
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values": dummy_pixel_values}
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": self._stack_pixel_values(mm_kwargs["pixel_values"])}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self._encode_stacked_tiles(values["pixel_values"])
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self._encode_stacked_tiles(
+            self._stack_pixel_values(mm_kwargs["pixel_values"])
+        )
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        assert batch_mm_kwargs is not None
+        output = outputs["default"]
+        tiles_per_image = self._get_num_tiles_per_image(batch_mm_kwargs["pixel_values"])
+        image_sizes = self._resolve_image_sizes(
+            batch_mm_kwargs.get("image_sizes"), len(tiles_per_image)
+        )
+
+        tile_offset = 0
+        for rank, (orig_idx, num_tiles) in enumerate(zip(indices, tiles_per_image)):
+            patch_embeds = output[tile_offset : tile_offset + num_tiles]
+            tile_offset += num_tiles
+            merged = self._merge_image_patch_embeddings(
+                image_sizes[rank], patch_embeds, strategy="spatial_unpad"
+            )
+            if (
+                clone
+                and merged.untyped_storage().data_ptr()
+                == output.untyped_storage().data_ptr()
+            ):
+                merged = merged.clone()
+            dest[orig_idx] = merged
