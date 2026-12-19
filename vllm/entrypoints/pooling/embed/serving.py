@@ -24,6 +24,7 @@ from ..utils import (
 from .io_processor import EmbedIOProcessor
 from .protocol import (
     CohereBilledUnits,
+    CohereEmbedByTypeEmbeddings,
     CohereEmbedRequest,
     CohereEmbedResponse,
     CohereMeta,
@@ -197,9 +198,7 @@ class ServingEmbedding(PoolingServing):
         input_tokens = total_tokens - image_tokens
         response = CohereEmbedResponse(
             id=ctx.request_id,
-            embeddings=build_typed_embeddings(
-                ctx.final_res_batch, request.embedding_types or ["float"]
-            ),
+            embeddings=CohereEmbedByTypeEmbeddings(),
             texts=texts_echo,
             meta=CohereMeta(
                 billed_units=CohereBilledUnits(
@@ -207,5 +206,9 @@ class ServingEmbedding(PoolingServing):
                     image_tokens=image_tokens,
                 ),
             ),
+        ).model_dump(exclude_none=True)
+        # Keep numeric embeddings out of Pydantic's list conversion.
+        response["embeddings"] = build_typed_embeddings(
+            ctx.final_res_batch, request.embedding_types or ["float"]
         )
-        return create_json_response(response.model_dump(exclude_none=True))
+        return create_json_response(response)

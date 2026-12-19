@@ -30,7 +30,6 @@ logger = init_logger(__name__)
 
 JsonEncodingFormat = Literal["float", "base64"]
 BytesEncodingFormat = Literal["bytes", "bytes_only"]
-FloatEncodedPoolingOutput = list[float] | list[list[float]]
 
 
 @dataclass
@@ -63,12 +62,6 @@ def build_metadata_items(
         )
         for i in range(n_request)
     ]
-
-
-def encode_pooling_output_float(
-    output: PoolingRequestOutput,
-) -> FloatEncodedPoolingOutput:
-    return output.outputs.data.tolist()
 
 
 def encode_pooling_output_float_or_ndarray(output: PoolingRequestOutput) -> Any:

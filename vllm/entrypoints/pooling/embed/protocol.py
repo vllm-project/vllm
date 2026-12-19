@@ -9,7 +9,7 @@ Cohere: https://docs.cohere.com/reference/embed
 import builtins
 import time
 from collections.abc import Sequence
-from typing import Annotated, Any, Literal, TypeAlias, cast
+from typing import Annotated, Any, Literal, TypeAlias
 
 import numpy as np
 from pydantic import (
@@ -38,7 +38,10 @@ from ..base.protocol import (
     PoolingBasicRequestMixin,
     reject_removed_pooling_parameters,
 )
-from ..utils import encode_pooling_output_base64, encode_pooling_output_float
+from ..utils import (
+    encode_pooling_output_base64,
+    encode_pooling_output_float_or_ndarray,
+)
 
 
 class EmbeddingCompletionRequest(
@@ -345,18 +348,11 @@ class CohereEmbedResponse(BaseModel):
 _UNSIGNED_TO_SIGNED_DIFF = 1 << 7  # 128
 
 
-def _pack_binary_embeddings(
-    float_embeddings: list[list[float]],
-    signed: bool,
-) -> list[list[int]]:
+def _pack_binary_embeddings(array: np.ndarray, signed: bool) -> np.ndarray:
     """Bit-pack float embeddings: positive -> 1, negative -> 0.
 
     Bits are packed MSB-first, eight per byte.
     """
-    if not float_embeddings:
-        return []
-
-    array = np.asarray(float_embeddings, dtype=np.float64)
     if array.ndim != 2:
         raise ValueError(
             f"Expected a 2D batch of embeddings, but got {array.ndim}D input."
@@ -372,29 +368,32 @@ def _pack_binary_embeddings(
     packed = np.packbits(array >= 0, axis=-1)
     if signed:
         packed = packed.astype(np.int16) - _UNSIGNED_TO_SIGNED_DIFF
-    return packed.tolist()
+    return packed
 
 
 def build_typed_embeddings(
     outputs: Sequence[PoolingRequestOutput],
     embedding_types: Sequence[str],
-) -> CohereEmbedByTypeEmbeddings:
-    """Encode a batch of pooling outputs in the requested Cohere formats."""
-    result = CohereEmbedByTypeEmbeddings()
+) -> dict[str, Any]:
+    """Encode a batch of pooling outputs in the requested Cohere formats.
+
+    Numeric formats are NumPy arrays for `create_json_response` to serialize.
+    """
+    result: dict[str, Any] = {}
+    numeric = {"float", "binary", "ubinary"}.intersection(embedding_types)
+    if numeric:
+        floats = [encode_pooling_output_float_or_ndarray(out) for out in outputs]
+        if "float" in numeric:
+            result["float"] = floats
+        if numeric != {"float"}:
+            array = np.stack(floats) if floats else np.empty((0, 0))
+            for name in ("binary", "ubinary"):
+                if name in numeric:
+                    result[name] = _pack_binary_embeddings(array, name == "binary")
+
     if "base64" in embedding_types:
-        result.base64 = [
+        result["base64"] = [
             encode_pooling_output_base64(out, "float32", "little") for out in outputs
         ]
-
-    if {"float", "binary", "ubinary"}.intersection(embedding_types):
-        floats = [
-            cast(list[float], encode_pooling_output_float(out)) for out in outputs
-        ]
-        if "float" in embedding_types:
-            result.float = floats
-        if "binary" in embedding_types:
-            result.binary = _pack_binary_embeddings(floats, signed=True)
-        if "ubinary" in embedding_types:
-            result.ubinary = _pack_binary_embeddings(floats, signed=False)
 
     return result
