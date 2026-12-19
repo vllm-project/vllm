@@ -23,7 +23,15 @@ from vllm.config.structured_outputs import StructuredOutputsBackend
 from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
 from vllm.parser.engine.parser_engine import ReasoningEnd
 from vllm.reasoning import ReasoningParser
+from vllm.reasoning.cohere_command_reasoning_parser import (
+    CohereCommand3ReasoningParser,
+    CohereCommand4ReasoningParser,
+)
 from vllm.reasoning.kimi_k3_reasoning_parser import KimiK3ReasoningParser
+from vllm.reasoning.minimax_m2_reasoning_parser import (
+    MiniMaxM2AppendThinkReasoningParser,
+)
+from vllm.reasoning.olmo3_reasoning_parser import Olmo3ReasoningParser
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
@@ -118,6 +126,171 @@ def _to_token_ids(tokenizer, texts: tuple[str | int, ...]) -> list[int]:
     ]
 
 
+@pytest.mark.parametrize("close", ["</think>", " </think>"])
+def test_olmo3_split_reasoning_end(tokenizer, close):
+    manager, request = _build_harness(tokenizer, "xgrammar", reasoning_ended=False)
+    manager.reasoner_cls = Olmo3ReasoningParser
+    try:
+        start, middle, end = tokenizer.encode(close)
+        for token in (end, start, middle):
+            request.append_output_token_ids(token)
+            assert manager.accept_tokens(request, [token])
+            assert request.structured_output_request.reasoning_ended is False
+
+        draft = [end] + tokenizer.encode("{}")
+        assert manager._get_constraint_bounds(request, draft) == (1, 1)
+        request.append_output_token_ids(draft)
+        assert manager.accept_tokens(request, draft)
+        assert request.structured_output_request.reasoning_ended is True
+    finally:
+        manager.clear_backend()
+
+
+def test_olmo3_first_output_checks_prompt_despite_false_latch(tokenizer):
+    manager, request = _build_harness(
+        tokenizer,
+        "xgrammar",
+        prefix="</think>",
+        reasoning_ended=False,
+        structured_outputs=StructuredOutputsParams(regex=".*"),
+    )
+    manager.reasoner_cls = Olmo3ReasoningParser
+    try:
+        token = tokenizer.encode(".")
+        assert manager._get_constraint_bounds(request, token) == (1, 1)
+        request.append_output_token_ids(token)
+        assert manager.accept_tokens(request, token)
+        assert request.structured_output_request.reasoning_ended is True
+    finally:
+        manager.clear_backend()
+
+
+ALT_END = "<|alt_end|>"
+
+
+class _AltEnd(ReasoningParser):
+    """Extension that also ends reasoning on `ALT_END`."""
+
+    def is_reasoning_end(self, input_ids):
+        return self.vocab[ALT_END] in input_ids or super().is_reasoning_end(input_ids)
+
+
+class _AltEndStreaming(ReasoningParser):
+    """Extension that also ends reasoning on `ALT_END`, only while decoding."""
+
+    def is_reasoning_end_streaming(self, input_ids, delta_ids):
+        return self.vocab[ALT_END] in delta_ids or super().is_reasoning_end_streaming(
+            input_ids, delta_ids
+        )
+
+
+class _AltEndCommand3(_AltEnd, CohereCommand3ReasoningParser):
+    pass
+
+
+class _AltEndStreamingCommand4(_AltEndStreaming, CohereCommand4ReasoningParser):
+    pass
+
+
+class _AltEndStreamingMiniMax(_AltEndStreaming, MiniMaxM2AppendThinkReasoningParser):
+    pass
+
+
+class _AltEndOlmo3(_AltEnd, Olmo3ReasoningParser):
+    pass
+
+
+class _AltEndStreamingOlmo3(_AltEndStreaming, Olmo3ReasoningParser):
+    pass
+
+
+class _AtomicOlmo3(Olmo3ReasoningParser):
+    """OLMo3 configured for a single-token close."""
+
+    think_end_first_split = ["</think>"]
+    think_end_rest_split: list[str] = []
+
+
+def _allows(row, token_id: int) -> bool:
+    return bool(row.view(np.uint32)[token_id >> 5] & np.uint32(1 << (token_id & 31)))
+
+
+@pytest.mark.parametrize("boundary_parser_model", ["gpt2"], indirect=True)
+@pytest.mark.parametrize(
+    ("reasoner_cls", "end", "skips_scans"),
+    [
+        (CohereCommand3ReasoningParser, "<|END_THINKING|>", True),
+        (CohereCommand4ReasoningParser, "<|END_THINKING|>", True),
+        (MiniMaxM2AppendThinkReasoningParser, "</think>", True),
+        (_AltEndCommand3, ALT_END, False),
+        (_AltEndStreamingCommand4, ALT_END, False),
+        (_AltEndStreamingMiniMax, ALT_END, False),
+        (_AltEndOlmo3, ALT_END, False),
+        (_AltEndStreamingOlmo3, ALT_END, False),
+        (_AtomicOlmo3, "</think>", False),
+    ],
+)
+def test_parser_extensions_keep_their_reasoning_end(
+    boundary_parser_model, monkeypatch, reasoner_cls, end, skips_scans
+):
+    """Only exact built-in parsers may skip end scans; subclasses can change
+    which tokens end reasoning, so they must keep the full check."""
+    tokenizer = AutoTokenizer.from_pretrained(boundary_parser_model)
+    manager, request = _build_harness(
+        tokenizer,
+        "xgrammar",
+        reasoning_ended=False,
+        num_spec_tokens=4,
+        tokenizer_name=boundary_parser_model,
+    )
+    manager.reasoner_cls = reasoner_cls
+    rid = request.request_id
+    structured_req = request.structured_output_request
+    assert structured_req is not None
+    grammar = structured_req.grammar
+    assert grammar is not None and not isinstance(grammar, Exception)
+    end_id = tokenizer.convert_tokens_to_ids(end)
+    dot, bad, brace = (_single_token(tokenizer, t) for t in (".", "z", "{"))
+    try:
+        reasoner = manager._get_reasoner(request)
+        assert type(reasoner) is reasoner_cls
+        scans = 0
+        check = reasoner.is_reasoning_end_streaming
+
+        def count_scans(input_ids, delta_ids):
+            nonlocal scans
+            scans += 1
+            return check(input_ids, delta_ids)
+
+        monkeypatch.setattr(reasoner, "is_reasoning_end_streaming", count_scans)
+
+        request.append_output_token_ids(dot)
+        assert manager.accept_tokens(request, [dot])
+        assert structured_req.reasoning_ended is False
+        scans = 0
+        assert manager._get_constraint_bounds(request, [dot]) == (2, 2)
+        assert (scans == 0) is skips_scans
+
+        draft = [end_id, bad, bad, bad]
+        assert manager._get_constraint_bounds(request, draft) == (1, 1)
+        assert manager.trim_spec_tokens(request, draft) == [end_id, bad]
+        bitmask = manager.grammar_bitmask({rid: request}, [rid], {rid: draft})
+        assert bitmask is not None
+        assert _row_pattern(bitmask[:2]) == "UC"
+        assert not _allows(bitmask[1], bad) and _allows(bitmask[1], brace)
+
+        commit = [end_id, brace]
+        request.append_output_token_ids(commit)
+        assert manager.accept_tokens(request, commit)
+        assert structured_req.reasoning_ended is True
+        assert grammar.num_processed_tokens == 1
+        bitmask = manager.grammar_bitmask({rid: request}, [rid], {})
+        assert bitmask is not None
+        assert not _allows(bitmask[0], bad) and not _allows(bitmask[0], brace)
+    finally:
+        manager.clear_backend()
+
+
 @pytest.mark.parametrize("mode", ["uncommitted", "committed", "mask"])
 @pytest.mark.parametrize("close_tail", [None, 1, 2, 3])
 def test_kimi_reopened_draft_keeps_first_constraint(tokenizer, mode, close_tail):
@@ -200,6 +373,7 @@ def boundary_parser_model(request, tmp_path_factory):
                 "<ifm|think>",
                 "</ifm|think>",
                 "<ifm|tool_calls>",
+                ALT_END,
             ]
         }
     )
@@ -316,9 +490,10 @@ def _create_manager(
     num_spec_tokens: int = NUM_SPEC_TOKENS,
     skip_verification: bool = False,
     use_reasoner: bool = True,
+    tokenizer_name: str = TOKENIZER,
 ) -> StructuredOutputManager:
     vllm_config = VllmConfig(
-        model_config=ModelConfig(tokenizer=TOKENIZER),
+        model_config=ModelConfig(tokenizer=tokenizer_name),
         device_config=DeviceConfig(device="cpu"),
         structured_outputs_config=StructuredOutputsConfig(
             backend="auto",
@@ -400,12 +575,14 @@ def _build_harness(
     structured_outputs: StructuredOutputsParams | None = None,
     num_spec_tokens: int = NUM_SPEC_TOKENS,
     skip_verification: bool = False,
+    tokenizer_name: str = TOKENIZER,
 ) -> tuple[StructuredOutputManager, Request]:
     manager = _create_manager(
         enable_in_reasoning=enable_in_reasoning,
         num_spec_tokens=num_spec_tokens,
         skip_verification=skip_verification,
         use_reasoner=use_reasoner,
+        tokenizer_name=tokenizer_name,
     )
     request = _build_request(
         manager,

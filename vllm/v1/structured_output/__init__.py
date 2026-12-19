@@ -313,6 +313,17 @@ class StructuredOutputManager:
                 return ConstraintBounds(end.offset, constraint_start)
             return ConstraintBounds(constraint_start, constraint_start)
 
+        # Some exact built-in parser classes (not subclasses) set the only ids
+        # that can newly end reasoning. Skip the scan only after a committed
+        # output checked this turn's prefix. A supplied latch can disagree
+        # with the prompt, and a streaming input update can extend it and
+        # reset the output length.
+        end_ids = getattr(reasoner, "_reasoning_end_last_token_ids", None)
+        if end_ids is not None and end_ids.isdisjoint(spec_tokens):
+            committed = num_spec_tokens if spec_tokens_committed else 0
+            if request.num_output_tokens > committed:
+                return ConstraintBounds(num_spec_tokens + 1, num_spec_tokens + 1)
+
         # Keep the earliest ended prefix even if a later draft reopens reasoning.
         # Check each token with its preceding context, without copying prefixes.
         input_ids = TokenIdsView(
