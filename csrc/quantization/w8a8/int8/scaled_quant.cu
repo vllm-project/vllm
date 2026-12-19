@@ -1,4 +1,5 @@
 #include <torch/csrc/stable/tensor.h>
+#include <torch/csrc/stable/macros.h>
 
 #include <cmath>
 
@@ -272,6 +273,10 @@ void static_scaled_int8_quant(
   STD_TORCH_CHECK(scale.numel() == 1);
   STD_TORCH_CHECK(!azp || azp->numel() == 1);
 
+  if (input.numel() == 0) {
+    return;
+  }
+
   int const hidden_size = input.size(-1);
   int const num_tokens = input.numel() / hidden_size;
   dim3 const grid(num_tokens);
@@ -295,6 +300,7 @@ void static_scaled_int8_quant(
                   azp->const_data_ptr<int32_t>(), hidden_size);
         }
       });
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void dynamic_scaled_int8_quant(
@@ -306,6 +312,10 @@ void dynamic_scaled_int8_quant(
   STD_TORCH_CHECK(out.is_contiguous());
   STD_TORCH_CHECK(scales.is_contiguous());
   STD_TORCH_CHECK(!azp || azp->is_contiguous());
+
+  if (input.numel() == 0) {
+    return;
+  }
 
   int const hidden_size = input.size(-1);
   int const num_tokens = input.numel() / hidden_size;
@@ -331,4 +341,5 @@ void dynamic_scaled_int8_quant(
                                            hidden_size);
         }
       });
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
