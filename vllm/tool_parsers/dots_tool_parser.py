@@ -4,6 +4,7 @@
 import json
 from collections.abc import Sequence
 from typing import Any
+from urllib.parse import unquote
 
 import regex as re
 
@@ -113,7 +114,7 @@ class DotsToolParser(ToolParser):
     def _resolve_param_type(
         self,
         schema: Any,
-        defs: dict[str, Any],
+        root: dict[str, Any],
         depth: int = 0,
     ) -> Any | None:
         if not isinstance(schema, dict) or depth > 10:
@@ -122,9 +123,9 @@ class DotsToolParser(ToolParser):
             return schema["type"]
 
         ref = schema.get("$ref")
-        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        if isinstance(ref, str) and ref.startswith("#"):
             return self._resolve_param_type(
-                defs.get(ref.rsplit("/", 1)[-1]), defs, depth + 1
+                self._resolve_local_ref(root, ref), root, depth + 1
             )
 
         for keyword in ("anyOf", "oneOf", "allOf"):
@@ -134,16 +135,34 @@ class DotsToolParser(ToolParser):
             for alternative in alternatives:
                 if isinstance(alternative, dict) and alternative.get("type") == "null":
                     continue
-                resolved = self._resolve_param_type(alternative, defs, depth + 1)
+                resolved = self._resolve_param_type(alternative, root, depth + 1)
                 if resolved is not None:
                     return resolved
         return None
+
+    @staticmethod
+    def _resolve_local_ref(root: dict[str, Any], ref: str) -> Any:
+        """Follow a local JSON pointer (RFC 6901): `#`, `#/$defs/Name`, `#/anyOf/0`."""
+        pointer = unquote(ref[1:])
+        if pointer and not pointer.startswith("/"):
+            return None
+        node: Any = root
+        for part in pointer.split("/")[1:]:
+            part = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(node, dict):
+                node = node.get(part)
+            elif isinstance(node, list) and part in map(str, range(len(node))):
+                node = node[int(part)]
+            else:
+                return None
+        return node
 
     @staticmethod
     def _tool_schema(
         name: str,
         tools: list[ChatCompletionToolsParam] | None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Return a tool's `properties` and its whole parameters schema."""
         for tool in tools or []:
             if tool.function.name != name:
                 continue
@@ -151,11 +170,7 @@ class DotsToolParser(ToolParser):
             if not isinstance(schema, dict):
                 break
             properties = schema.get("properties", {})
-            defs = schema.get("$defs", {})
-            return (
-                properties if isinstance(properties, dict) else {},
-                defs if isinstance(defs, dict) else {},
-            )
+            return (properties if isinstance(properties, dict) else {}, schema)
         return {}, {}
 
     def _parse_xml_invoke(
@@ -164,7 +179,7 @@ class DotsToolParser(ToolParser):
         tools: list[ChatCompletionToolsParam] | None,
     ) -> dict[str, Any]:
         name = self._extract_name(match.group("name"))
-        properties, defs = self._tool_schema(name, tools)
+        properties, schema = self._tool_schema(name, tools)
         arguments: dict[str, Any] = {}
 
         for parameter in self._parameter_regex.finditer(match.group("body")):
@@ -173,7 +188,7 @@ class DotsToolParser(ToolParser):
             param_type: Any = "string"
             if param_name in properties:
                 param_type = (
-                    self._resolve_param_type(properties[param_name], defs) or "string"
+                    self._resolve_param_type(properties[param_name], schema) or "string"
                 )
             arguments[param_name] = self._convert_param_value(value, param_type)
 

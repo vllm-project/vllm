@@ -118,6 +118,66 @@ def test_non_stream_xml_converts_schema_types_and_resolves_ref(
     }
 
 
+@pytest.mark.parametrize(
+    ("schema", "raw", "expected"),
+    [
+        # pydantic v1 keeps its definitions under `definitions`.
+        ({"$ref": "#/definitions/Count"}, "7", 7),
+        ({"anyOf": [{"$ref": "#/definitions/Count"}, {"type": "null"}]}, "7", 7),
+        # A pointer into a definition.
+        ({"$ref": "#/$defs/Location/properties/floor"}, "7", 7),
+        ({"$ref": "#/$defs/Location"}, '{"city": "Shanghai"}', {"city": "Shanghai"}),
+        # A pointer through an array index.
+        ({"$ref": "#/$defs/CountOrLabel/anyOf/0"}, "7", 7),
+        # The whole schema, and a percent-encoded definition name.
+        ({"$ref": "#"}, '{"arg": null}', {"arg": None}),
+        ({"$ref": "#/$defs/A%20B"}, "7", 7),
+        # An unknown pointer falls back to a string.
+        ({"$ref": "#/$defs/Missing"}, "7", "7"),
+        ({"$ref": "#/$defs/CountOrLabel/anyOf/2"}, "7", "7"),
+    ],
+)
+def test_non_stream_xml_resolves_local_ref_pointers(
+    parser: DotsToolParser, schema: dict, raw: str, expected: object
+) -> None:
+    tool = ChatCompletionToolsParam(
+        type="function",
+        function={
+            "name": "send",
+            "parameters": {
+                "type": "object",
+                "properties": {"arg": schema},
+                "$defs": {
+                    "Location": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "floor": {"type": "integer"},
+                        },
+                    },
+                    "CountOrLabel": {
+                        "anyOf": [{"type": "integer"}, {"type": "string"}]
+                    },
+                    "A B": {"type": "integer"},
+                },
+                "definitions": {"Count": {"type": "integer"}},
+            },
+        },
+    )
+    text = (
+        "<dots_function_call>"
+        '<invoke name="send">'
+        f'<parameter name="arg">{raw}</parameter>'
+        "</invoke>"
+        "</dots_function_call>"
+    )
+
+    result = parser.extract_tool_calls(text, _request([tool]))
+
+    assert result.tools_called
+    assert json.loads(result.tool_calls[0].function.arguments) == {"arg": expected}
+
+
 def test_non_stream_supports_multiple_invokes_and_json_fallback(
     parser: DotsToolParser,
 ) -> None:
