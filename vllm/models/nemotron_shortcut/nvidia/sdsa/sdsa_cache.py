@@ -91,15 +91,17 @@ def packed_sdsa_block_size(
     GDP layers.
 
     A row holds `cdiv(num_gdp, cdiv(num_gdp, num_sdsa))` states of this TP
-    rank's size. An MTP head's core may have its own KV cache dtype, and each
-    built indexer counts at its own format.
+    rank's size. An MTP head's core may have its own KV cache dtype, and so may
+    its indexer cache (`sdsa_mtp_indexer_dtype`).
     """
-    from vllm.config.vllm import get_layers_from_vllm_config
-    from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import SdsaIndexerCache
     from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
         SdsaAttentionBackend,
     )
-    from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import INDEXER_FORMATS
+    from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
+        INDEXER_FORMATS,
+        indexer_cache_dtype,
+        mtp_indexer_cache_dtype,
+    )
 
     num_sdsa, num_gdp = num_sdsa_and_gdp_layers(vllm_config)
     if not (num_sdsa and num_gdp):
@@ -116,15 +118,18 @@ def packed_sdsa_block_size(
             kv_quant_mode=get_kv_quant_mode(dtypes[1]),
         )
         mtp_core = SdsaAttentionBackend.customize_spec(spec).page_size_bytes
-    # The indexers' bytes per token: each built layer's own format, and the
-    # config's (the smallest format if "auto") for any not built in this
-    # process.
-    indexers = get_layers_from_vllm_config(vllm_config, SdsaIndexerCache).values()
-    dtype = getattr(model_config.hf_text_config, "sdsa_indexer_dtype", "auto")
-    formats = list(INDEXER_FORMATS) if dtype == "auto" else [dtype]
-    indexer_bytes = sum(layer.head_dim for layer in indexers) + max(
-        num_sdsa - len(indexers), 0
-    ) * min(sum(INDEXER_FORMATS[f][1:]) for f in formats)
+    # The indexers' bytes per token, in the formats the layers resolve: each
+    # follows its own core's KV cache dtype unless its config field is set.
+    text_config = model_config.hf_text_config
+    main_format = indexer_cache_dtype(
+        getattr(text_config, "sdsa_indexer_dtype", "auto"), dtypes[0]
+    )
+    indexer_bytes = (num_sdsa - num_mtp) * sum(INDEXER_FORMATS[main_format][1:])
+    if num_mtp:
+        mtp_format = indexer_cache_dtype(
+            mtp_indexer_cache_dtype(text_config), dtypes[-1]
+        )
+        indexer_bytes += num_mtp * sum(INDEXER_FORMATS[mtp_format][1:])
     row = (
         indexer_bytes
         + num_sdsa * core_bytes_per_token
