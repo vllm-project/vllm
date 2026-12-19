@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import inspect
-from collections.abc import Iterable, Mapping, Sequence, Sized
-from typing import Annotated, Any, Literal
+from collections.abc import Hashable, Iterable, Mapping, Sequence, Sized
+from functools import cached_property
+from typing import Annotated, Any, Literal, cast
 
 import torch
 from torch import nn
@@ -42,6 +43,7 @@ from vllm.multimodal.parse import (
     MultiModalDataParser,
 )
 from vllm.multimodal.processing import BaseDummyInputsBuilder
+from vllm.multimodal.processing.context import InputProcessingContext
 from vllm.multimodal.processing.processor import (
     BaseMultiModalProcessor,
     BaseProcessingInfo,
@@ -55,12 +57,27 @@ from vllm.multimodal.processing.processor import (
     replace_token_matches,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.processor import cached_get_image_processor
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
-from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsTranscription
+from .interfaces import (
+    MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
+    SupportsMultiModal,
+    SupportsTranscription,
+)
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -564,7 +581,7 @@ class Gemma3nMultimodalEmbedder(nn.Module):
     dummy_inputs=Gemma3nDummyInputsBuilder,
 )
 class Gemma3nForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsTranscription
+    nn.Module, SupportsMultiModal, SupportsTranscription, SupportsEncoderCudaGraph
 ):
     supported_languages = ISO639_1_SUPPORTED_LANGS
 
@@ -600,6 +617,7 @@ class Gemma3nForConditionalGeneration(
         quant_config = vllm_config.quant_config
         multimodal_config = vllm_config.model_config.multimodal_config
         self.config = config
+        self.vllm_config = vllm_config
         self.quant_config = quant_config
         self.multimodal_config = multimodal_config
         self.vocab_size = config.text_config.vocab_size
@@ -686,15 +704,13 @@ class Gemma3nForConditionalGeneration(
                 )
         return mm_input_by_modality
 
-    def _process_image_input(
-        self,
-        image_input: Gemma3nImageInputs,
-    ) -> list[torch.Tensor]:
-        pixel_values = image_input["pixel_values"]
+    def _encode_image_pixels(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        vision_param = next(self.vision_tower.parameters(), None)
+        if vision_param is not None and pixel_values.dtype != vision_param.dtype:
+            pixel_values = pixel_values.to(dtype=vision_param.dtype)
         vision_outputs = self.vision_tower(
             pixel_values=pixel_values, do_pooling=False, return_dict=True
         ).last_hidden_state
-        # TODO try to avoid copy here
         # (batch, channels, height, width) to (batch, height * width, channels)
         vision_outputs = (
             vision_outputs.reshape(
@@ -707,8 +723,272 @@ class Gemma3nForConditionalGeneration(
         )
         # Normalize and embed the soft tokens into language model space.
         vision_outputs *= self.config.vision_config.hidden_size**0.5
-        # Return a list of embeddings instead of a batched tensor
-        return self.embed_vision(inputs_embeds=vision_outputs).unbind(0)
+        return self.embed_vision(inputs_embeds=vision_outputs)
+
+    def _process_image_input(
+        self, image_input: Gemma3nImageInputs
+    ) -> tuple[torch.Tensor, ...]:
+        return self._encode_image_pixels(image_input["pixel_values"]).unbind(0)
+
+    @cached_property
+    def _encoder_cudagraph_image_size(self) -> tuple[int, int]:
+        def parse_positive_int(value: Any) -> int | None:
+            if isinstance(value, bool) or value is None:
+                return None
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError):
+                return None
+            return parsed if parsed > 0 else None
+
+        def parse_size(size: Any) -> tuple[int, int] | None:
+            if isinstance(size, int):
+                edge = parse_positive_int(size)
+                return (edge, edge) if edge is not None else None
+            if isinstance(size, Mapping):
+                h = parse_positive_int(size.get("height"))
+                w = parse_positive_int(size.get("width"))
+                if h is not None and w is not None:
+                    return (h, w)
+                edge = parse_positive_int(size.get("shortest_edge"))
+                return (edge, edge) if edge is not None else None
+            # Transformers 5.x image processors expose size as SizeDict
+            # (an attribute object, not a Mapping).
+            h = parse_positive_int(getattr(size, "height", None))
+            w = parse_positive_int(getattr(size, "width", None))
+            if h is not None and w is not None:
+                return (h, w)
+            edge = parse_positive_int(getattr(size, "shortest_edge", None))
+            return (edge, edge) if edge is not None else None
+
+        if (
+            self.multimodal_config is not None
+            and self.vllm_config.model_config.multimodal_config is not None
+        ):
+            resolved_kwargs = InputProcessingContext(
+                self.vllm_config.model_config, tokenizer=None
+            ).get_merged_mm_kwargs({})
+            images_kwargs = resolved_kwargs.get("images_kwargs")
+            raw_size = (
+                images_kwargs.get("size")
+                if isinstance(images_kwargs, Mapping) and "size" in images_kwargs
+                else resolved_kwargs.get("size")
+            )
+            size = parse_size(raw_size)
+            if size is not None:
+                return size
+        try:
+            model_config = self.vllm_config.model_config
+            processor = cached_get_image_processor(
+                model_config.model,
+                revision=model_config.revision,
+                trust_remote_code=model_config.trust_remote_code,
+            )
+            size = parse_size(getattr(processor, "size", None))
+            if size is not None:
+                return size
+        except Exception:
+            # Synthetic and offline configurations may not have processor files.
+            pass
+        if not isinstance(self.vision_tower, StageMissingLayer):
+            timm_model = getattr(self.vision_tower, "timm_model", None)
+            default_cfg = getattr(timm_model, "default_cfg", None)
+            input_size = (
+                default_cfg.get("input_size")
+                if isinstance(default_cfg, Mapping)
+                else None
+            )
+            if isinstance(input_size, Sequence) and len(input_size) >= 2:
+                size = parse_size({"height": input_size[-2], "width": input_size[-1]})
+                if size is not None:
+                    return size
+        return (768, 768)
+
+    def _encoder_cudagraph_image_enabled(self) -> bool:
+        return not isinstance(self.vision_tower, StageMissingLayer) and not isinstance(
+            self.embed_vision, StageMissingLayer
+        )
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        enabled = self._encoder_cudagraph_image_enabled()
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if enabled else [],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=self.config.text_config.hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self.config.vision_soft_tokens_per_image
+                )
+                if enabled
+                else EncoderCudaGraphPathConfig()
+            },
+            capture_axes=((self._encoder_cudagraph_image_size,),) if enabled else (),
+        )
+
+    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
+        if "input_features_padded" in mm_kwargs and "pixel_values" not in mm_kwargs:
+            return "audio"
+        return "image"
+
+    def get_max_frames_per_video(self) -> int:
+        return 0
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        minimum = self.config.vision_soft_tokens_per_image
+        maximum = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        max_items = (
+            vllm_config.compilation_config.encoder_cudagraph_max_vision_items_per_batch
+        )
+        if max_items > 0:
+            maximum = min(maximum, max_items * minimum)
+        return minimum, max(minimum, maximum)
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]:
+        pixels = mm_kwargs["pixel_values"]
+        tokens_per_image = self.config.vision_soft_tokens_per_image
+        if isinstance(pixels, torch.Tensor):
+            h, w = int(pixels.shape[-2]), int(pixels.shape[-1])
+            return [
+                EncoderItemSpec(input_size=h * w, output_tokens=tokens_per_image)
+            ] * pixels.shape[0]
+        return [
+            EncoderItemSpec(
+                input_size=int(item.shape[-2] * item.shape[-1]),
+                output_tokens=tokens_per_image,
+            )
+            for item in pixels
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        pixels = mm_kwargs["pixel_values"]
+        selected: torch.Tensor | list[torch.Tensor]
+        if not indices:
+            h, w = self._encoder_cudagraph_image_size
+            if isinstance(pixels, torch.Tensor):
+                selected = pixels.new_empty((0, 3, h, w))
+            elif pixels:
+                selected = pixels[0].new_empty((0, 3, h, w))
+            else:
+                param = next(self.vision_tower.parameters(), None)
+                selected = (
+                    torch.empty((0, 3, h, w), device=param.device, dtype=param.dtype)
+                    if param is not None
+                    else torch.empty((0, 3, h, w))
+                )
+            axis_key = (h, w)
+        elif isinstance(pixels, torch.Tensor):
+            if len(indices) == pixels.shape[0] and all(
+                idx == i for i, idx in enumerate(indices)
+            ):
+                selected = pixels
+            else:
+                selected = pixels[indices]
+            axis_key = (
+                (int(selected.shape[2]), int(selected.shape[3]))
+                if selected.ndim == 4 and selected.shape[1] == 3
+                else (-1, -1)
+            )
+        else:
+            items = [pixels[i] for i in indices]
+            items = [item.unsqueeze(0) if item.ndim == 3 else item for item in items]
+            if all(
+                item.ndim == 4
+                and item.shape[0] == 1
+                and item.shape[1] == 3
+                and item.shape[1:] == items[0].shape[1:]
+                for item in items
+            ):
+                selected = torch.cat(items, dim=0)
+                axis_key = (int(selected.shape[2]), int(selected.shape[3]))
+            else:
+                selected = items
+                axis_key = (-1, -1)
+        result: dict[str, Any] = {"pixel_values": selected}
+        if self._encoder_cudagraph_image_enabled():
+            result[ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG] = (axis_key,)
+        return result
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        h, w = (
+            cast(tuple[int, int], axis_keys[0])
+            if axis_keys
+            else self._encoder_cudagraph_image_size
+        )
+        num_images = max(
+            1,
+            min(
+                token_budget // self.config.vision_soft_tokens_per_image, max_batch_size
+            ),
+        )
+        param = next(self.vision_tower.parameters(), None)
+        tower_dtype = param.dtype if param is not None else dtype
+        pixels = torch.zeros(num_images, 3, h, w, device=device, dtype=tower_dtype)
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixels})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": mm_kwargs["pixel_values"]}
+        )
+
+    def encoder_cudagraph_forward(
+        self, values: dict[str, torch.Tensor], path: str = "default"
+    ) -> torch.Tensor:
+        return self._encode_image_pixels(values["pixel_values"]).flatten(end_dim=1)
+
+    def encoder_eager_forward(
+        self, mm_kwargs: dict[str, Any], path: str = "default"
+    ) -> torch.Tensor:
+        pixels = mm_kwargs["pixel_values"]
+        if len(pixels) == 0:
+            param = next(self.embed_vision.parameters(), None)
+            if param is None:
+                param = next(self.vision_tower.parameters(), None)
+            return torch.empty(
+                (0, self.config.text_config.hidden_size),
+                device=pixels.device
+                if isinstance(pixels, torch.Tensor)
+                else (param.device if param is not None else None),
+                dtype=param.dtype
+                if param is not None
+                else (pixels.dtype if isinstance(pixels, torch.Tensor) else None),
+            )
+        if not isinstance(pixels, torch.Tensor):
+            return torch.cat(
+                [
+                    self._encode_image_pixels(
+                        item.unsqueeze(0) if item.ndim == 3 else item
+                    ).flatten(end_dim=1)
+                    for item in pixels
+                ],
+                dim=0,
+            )
+        image_input = self._parse_and_validate_image_input(**mm_kwargs)
+        assert image_input is not None
+        return self._encode_image_pixels(image_input["pixel_values"]).flatten(end_dim=1)
 
     def _process_audio_input(
         self,
