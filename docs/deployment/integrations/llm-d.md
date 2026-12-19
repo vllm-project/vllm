@@ -26,6 +26,47 @@ Representative benchmarked results across accelerators:
 
 See the [full list](https://github.com/llm-d/llm-d#performance-highlights) and reproducible benchmarks on [Prism](https://prism.llm-d.ai/).
 
+## When to adopt llm-d
+
+llm-d is a cluster layer, not a replacement for a single vLLM server. It earns its operational cost when you run **multiple vLLM replicas on Kubernetes** and one of these symptoms shows up in production:
+
+| Symptom | Capability to add first |
+| --- | --- |
+| Requests share long prefixes (system prompts, RAG context, multi-turn history) but prefix-cache hit rate stays low under round-robin balancing | Prefix-aware routing |
+| KV cache evictions / preemptions at concurrency you need, while CPU RAM or local SSD sits idle | Distributed KV-cache management with tiered offloading |
+| Long prompts inflate TTFT and disturb decode latency for in-flight requests | Prefill/decode disaggregation |
+| A large MoE model does not fit, or fits with too little KV-cache room, on one node | Wide expert-parallelism |
+| GPU utilization looks fine while requests queue, or tenants interfere with each other | SLO-aware autoscaling and flow control |
+
+Stay with plain vLLM (behind your existing load balancer) when a single replica — or a small pool with no shared prefixes — already meets your latency SLO. In that case llm-d adds a router, a KV-cache index, and Kubernetes machinery with nothing to optimize. Adopt one capability at a time, starting from the Optimized Baseline, and keep it only if the metrics below move.
+
+## Metrics to verify
+
+Benchmark numbers above are workload- and hardware-specific; verify on your own traffic before and after each capability, holding model, replica count, and load constant. Both vLLM and the llm-d router (Endpoint Picker, EPP) expose Prometheus metrics:
+
+| Question | Metric | Healthy direction |
+| --- | --- | --- |
+| Is prefix reuse actually happening? | `vllm:prefix_cache_hits_total / vllm:prefix_cache_queries_total` per replica; `llm_d_epp_request_cached_tokens` at the router | Hit rate and cached tokens rise vs. round-robin baseline |
+| Did users feel it? | p50/p95 `vllm:time_to_first_token_seconds` and `llm_d_epp_request_ttft_seconds`; `vllm:inter_token_latency_seconds` for decode smoothness | TTFT percentiles fall; inter-token latency does not regress |
+| Is the pool balanced or saturated? | `vllm:num_requests_running` / `vllm:num_requests_waiting` and `vllm:kv_cache_usage_perc` per replica | Waiting stays near zero; no replica pinned near 1.0 KV usage while others idle |
+| Is disaggregation transferring, not recomputing? | NIXL KV-transfer metrics on the vLLM pods (transfer duration, bytes, failed/expired transfers) | Transfers succeed; failures/expired requests stay at zero |
+| Is the router itself healthy? | `llm_d_epp_request_total` vs. `llm_d_epp_request_error_total`; `llm_d_epp_request_duration_seconds` | Error rate flat or falling as capabilities are added |
+
+Two PromQL starting points:
+
+```promql
+# Prefix-cache hit rate across the pool
+sum(rate(vllm:prefix_cache_hits_total[5m]))
+  / sum(rate(vllm:prefix_cache_queries_total[5m]))
+
+# p95 time to first token
+histogram_quantile(0.95,
+  sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
+```
+
+See llm-d's [model-server metrics](https://llm-d.ai/docs/operations/observability/model-server-metrics) and [router metrics](https://llm-d.ai/docs/operations/observability/router-metrics) references for the full lists and scrape setup. If hit rate does not rise after enabling prefix-aware routing, check that requests actually share prefixes and that the router's view of the KV cache is current before tuning further.
+
+
 ## Get started
 
 1. Deploy the [Optimized Baseline](https://llm-d.ai/docs/well-lit-paths/foundations/optimized-baseline) with the [Quickstart](https://llm-d.ai/docs/getting-started/quickstart). It stands up an intelligent router over a vLLM pool on Kubernetes in a tested configuration.
