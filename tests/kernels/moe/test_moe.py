@@ -3155,3 +3155,616 @@ def test_static_int8_modular_matches_legacy(
                 captured = modular(x, router, ids)
             graph.replay()
             torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+
+
+def _torch_int8_moe_reference(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    a1_scale: torch.Tensor | None,
+    a2_scale: torch.Tensor | None,
+    per_act_token_quant: bool,
+    per_out_ch_quant: bool,
+    block_shape: list[int] | None,
+    w1_bias: torch.Tensor | None,
+    w2_bias: torch.Tensor | None,
+    apply_router_weight_on_input: bool,
+) -> torch.Tensor:
+    m_tokens, hidden = x.shape
+    num_experts, two_inter, _ = w1.shape
+    inter = two_inter // 2
+    topk = topk_ids.shape[1]
+
+    qx, a1q_s = moe_kernel_quantize_input(
+        A=x,
+        A_scale=a1_scale,
+        quant_dtype=torch.int8,
+        per_act_token_quant=per_act_token_quant,
+        block_shape=block_shape,
+    )
+
+    def _dequant_a(qa: torch.Tensor, sa: torch.Tensor) -> torch.Tensor:
+        qa_d = qa.to(torch.float64)
+        if block_shape is not None:
+            bk = block_shape[1]
+            sa_rep = sa.to(torch.float64).repeat_interleave(bk, dim=-1)
+            return qa_d * sa_rep[:, : qa.shape[-1]]
+        if per_act_token_quant:
+            return qa_d * sa.to(torch.float64).reshape(-1, 1)
+        return qa_d * sa.to(torch.float64).reshape(1, 1)
+
+    def _dequant_w(qw: torch.Tensor, sw: torch.Tensor) -> torch.Tensor:
+        qw_d = qw.to(torch.float64)
+        if block_shape is not None:
+            bn, bk = block_shape[0], block_shape[1]
+            sw_rep = sw.to(torch.float64).repeat_interleave(bn, dim=0)
+            sw_rep = sw_rep.repeat_interleave(bk, dim=1)
+            return qw_d * sw_rep[: qw.shape[0], : qw.shape[1]]
+        if per_out_ch_quant:
+            return qw_d * sw.to(torch.float64).reshape(-1, 1)
+        return qw_d * sw.to(torch.float64).reshape(1, 1)
+
+    assert a1q_s is not None
+    a1_dq = _dequant_a(qx, a1q_s) if block_shape is not None else None
+    c1_out = torch.zeros(
+        (m_tokens * topk, two_inter), dtype=torch.float32, device=x.device
+    )
+    flat_ids = topk_ids.reshape(-1)
+    flat_weights = topk_weights.reshape(-1, 1).float()
+
+    for exp_idx in range(num_experts):
+        idx = (flat_ids == exp_idx).nonzero(as_tuple=True)[0]
+        if idx.numel() == 0:
+            continue
+        tok_idx = idx // topk
+        if block_shape is not None:
+            assert a1_dq is not None
+            w1_dq = _dequant_w(w1[exp_idx], w1_scale[exp_idx])
+            val = (a1_dq[tok_idx] @ w1_dq.t()).float()
+        else:
+            int_acc = qx[tok_idx].to(torch.float64) @ w1[exp_idx].to(torch.float64).t()
+            a_s = (
+                a1q_s[tok_idx].float().reshape(-1, 1)
+                if per_act_token_quant
+                else a1q_s.float().reshape(1, 1)
+            )
+            w_s = (
+                w1_scale[exp_idx].float().reshape(1, -1)
+                if per_out_ch_quant
+                else w1_scale[exp_idx].float().reshape(1, 1)
+            )
+            val = (int_acc.float() * a_s) * w_s
+        if w1_bias is not None:
+            val = val + w1_bias[exp_idx].float()
+        if apply_router_weight_on_input:
+            val = val * flat_weights[idx]
+        c1_out[idx] = val
+
+    c1_bf16 = c1_out.to(x.dtype)
+    act = torch.empty((m_tokens * topk, inter), dtype=x.dtype, device=x.device)
+    apply_moe_activation(MoEActivation.SILU, act, c1_bf16)
+
+    qa2, a2q_s = moe_kernel_quantize_input(
+        A=act,
+        A_scale=a2_scale,
+        quant_dtype=torch.int8,
+        per_act_token_quant=per_act_token_quant,
+        block_shape=block_shape,
+    )
+    assert a2q_s is not None
+    a2_dq = _dequant_a(qa2, a2q_s) if block_shape is not None else None
+
+    out_flat = torch.zeros(
+        (m_tokens * topk, hidden), dtype=torch.float32, device=x.device
+    )
+    for exp_idx in range(num_experts):
+        idx = (flat_ids == exp_idx).nonzero(as_tuple=True)[0]
+        if idx.numel() == 0:
+            continue
+        if block_shape is not None:
+            assert a2_dq is not None
+            w2_dq = _dequant_w(w2[exp_idx], w2_scale[exp_idx])
+            val = (a2_dq[idx] @ w2_dq.t()).float()
+        else:
+            int_acc = qa2[idx].to(torch.float64) @ w2[exp_idx].to(torch.float64).t()
+            a2_s = (
+                a2q_s[idx].float().reshape(-1, 1)
+                if per_act_token_quant
+                else a2q_s.float().reshape(1, 1)
+            )
+            w2_s = (
+                w2_scale[exp_idx].float().reshape(1, -1)
+                if per_out_ch_quant
+                else w2_scale[exp_idx].float().reshape(1, 1)
+            )
+            val = (int_acc.float() * a2_s) * w2_s
+        if w2_bias is not None:
+            val = val + w2_bias[exp_idx].float()
+        if not apply_router_weight_on_input:
+            val = val * flat_weights[idx]
+        out_flat[idx] = val
+
+    return (
+        out_flat.to(x.dtype).view(m_tokens, topk, hidden).float().sum(dim=1).to(x.dtype)
+    )
+
+
+@pytest.mark.parametrize("m", [1, 32, 128])
+@pytest.mark.parametrize(
+    "per_act_token_quant,per_out_ch_quant",
+    [(True, True), (False, False), (False, True)],
+)
+@pytest.mark.parametrize(
+    "has_bias,apply_router_weight_on_input",
+    [(False, False), (True, True)],
+)
+@pytest.mark.parametrize("h,inter", [(1024, 512), (1088, 576)])
+def test_fused_moe_int8_w8a8_non_block(
+    m: int,
+    per_act_token_quant: bool,
+    per_out_ch_quant: bool,
+    has_bias: bool,
+    apply_router_weight_on_input: bool,
+    h: int,
+    inter: int,
+) -> None:
+    set_random_seed(42)
+    e, topk = 8, 2
+
+    x = torch.randn((m, h), device=DEVICE_TYPE, dtype=torch.bfloat16) * 0.25
+    x = x.contiguous()
+    w1 = torch.randint(-64, 65, (e, 2 * inter, h), device=DEVICE_TYPE, dtype=torch.int8)
+    w2 = torch.randint(-64, 65, (e, h, inter), device=DEVICE_TYPE, dtype=torch.int8)
+
+    scores = torch.randn((m, e), device=DEVICE_TYPE, dtype=torch.float32)
+    tvals, tids = torch.topk(scores, topk, dim=-1)
+    topk_weights = F.softmax(tvals, dim=-1).to(torch.float32)
+    topk_ids = tids.to(torch.int32)
+
+    if per_out_ch_quant:
+        w1_scale = (
+            torch.rand((e, 2 * inter, 1), device=DEVICE_TYPE, dtype=torch.float32)
+            * 0.006
+            + 0.002
+        )
+        w2_scale = (
+            torch.rand((e, h, 1), device=DEVICE_TYPE, dtype=torch.float32) * 0.006
+            + 0.002
+        )
+    else:
+        w1_scale = (
+            torch.rand((e, 1, 1), device=DEVICE_TYPE, dtype=torch.float32) * 0.006
+            + 0.002
+        )
+        w2_scale = (
+            torch.rand((e, 1, 1), device=DEVICE_TYPE, dtype=torch.float32) * 0.006
+            + 0.002
+        )
+
+    a1_scale = (
+        None
+        if per_act_token_quant
+        else torch.tensor([0.025], device=DEVICE_TYPE, dtype=torch.float32)
+    )
+    a2_scale = (
+        None
+        if per_act_token_quant
+        else torch.tensor([0.020], device=DEVICE_TYPE, dtype=torch.float32)
+    )
+    w1_bias = (
+        torch.randn((e, 2 * inter), device=DEVICE_TYPE, dtype=torch.float32) * 0.05
+        if has_bias
+        else None
+    )
+    w2_bias = (
+        torch.randn((e, h), device=DEVICE_TYPE, dtype=torch.float32) * 0.05
+        if has_bias
+        else None
+    )
+
+    qc = FusedMoEQuantConfig.make(
+        torch.int8,
+        per_act_token_quant=per_act_token_quant,
+        per_out_ch_quant=per_out_ch_quant,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        a1_scale=a1_scale,
+        a2_scale=a2_scale,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
+    )
+
+    with set_current_vllm_config(VllmConfig()):
+        actual = fused_moe_module.fused_experts(
+            x,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            quant_config=qc,
+        )
+    ref = _torch_int8_moe_reference(
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+        a1_scale,
+        a2_scale,
+        per_act_token_quant,
+        per_out_ch_quant,
+        None,
+        w1_bias,
+        w2_bias,
+        apply_router_weight_on_input,
+    )
+
+    assert torch.isfinite(actual).all()
+    cos = F.cosine_similarity(
+        actual.float().flatten().unsqueeze(0),
+        ref.float().flatten().unsqueeze(0),
+    ).item()
+    assert cos >= 0.999
+    torch.testing.assert_close(actual, ref, rtol=3e-2, atol=3e-2)
+
+
+def test_fused_moe_int8_w8a8_blockwise_regression() -> None:
+    set_random_seed(123)
+    m, e, topk, h, inter = 64, 8, 2, 1024, 512
+    block_shape = [128, 128]
+    bn, bk = block_shape
+
+    x = torch.randn((m, h), device=DEVICE_TYPE, dtype=torch.bfloat16) * 0.25
+    x = x.contiguous()
+    w1 = torch.randint(-32, 33, (e, 2 * inter, h), device=DEVICE_TYPE, dtype=torch.int8)
+    w2 = torch.randint(-32, 33, (e, h, inter), device=DEVICE_TYPE, dtype=torch.int8)
+
+    scores = torch.randn((m, e), device=DEVICE_TYPE, dtype=torch.float32)
+    tvals, tids = torch.topk(scores, topk, dim=-1)
+    topk_weights = F.softmax(tvals, dim=-1).to(torch.float32)
+    topk_ids = tids.to(torch.int32)
+
+    w1_scale = (
+        torch.rand(
+            (e, (2 * inter + bn - 1) // bn, (h + bk - 1) // bk),
+            device=DEVICE_TYPE,
+            dtype=torch.float32,
+        )
+        * 0.004
+        + 0.001
+    )
+    w2_scale = (
+        torch.rand(
+            (e, (h + bn - 1) // bn, (inter + bk - 1) // bk),
+            device=DEVICE_TYPE,
+            dtype=torch.float32,
+        )
+        * 0.004
+        + 0.001
+    )
+
+    qc = FusedMoEQuantConfig.make(
+        torch.int8,
+        per_act_token_quant=False,
+        per_out_ch_quant=False,
+        block_shape=block_shape,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+    )
+
+    with set_current_vllm_config(VllmConfig()):
+        actual = fused_moe_module.fused_experts(
+            x, w1, w2, topk_weights, topk_ids, quant_config=qc
+        )
+    ref = _torch_int8_moe_reference(
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+        None,
+        None,
+        False,
+        False,
+        block_shape,
+        None,
+        None,
+        False,
+    )
+
+    assert torch.isfinite(actual).all()
+    cos = F.cosine_similarity(
+        actual.float().flatten().unsqueeze(0),
+        ref.float().flatten().unsqueeze(0),
+    ).item()
+    assert cos >= 0.999
+    torch.testing.assert_close(actual, ref, rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.parametrize("case", ["all_neg128_pos127", "alternating_extremes"])
+def test_fused_moe_int8_w8a8_extreme_values(case: str) -> None:
+    set_random_seed(77)
+    m, e, topk, h, inter = 32, 4, 2, 4096, 2048
+
+    if case == "all_neg128_pos127":
+        x = torch.full((m, h), 1.0, device=DEVICE_TYPE, dtype=torch.bfloat16)
+        w1 = torch.full((e, 2 * inter, h), -128, device=DEVICE_TYPE, dtype=torch.int8)
+        w2 = torch.full((e, h, inter), -128, device=DEVICE_TYPE, dtype=torch.int8)
+        scale_val = 1e-5
+    else:
+        k_h = torch.arange(h, device=DEVICE_TYPE)
+        sign_h = torch.where(k_h % 2 == 0, -1.0, 1.0).to(torch.bfloat16)
+        x = sign_h.unsqueeze(0).expand(m, h).contiguous()
+
+        n1 = torch.arange(2 * inter, device=DEVICE_TYPE).unsqueeze(1)
+        w1_pat = torch.where((n1 + k_h.unsqueeze(0)) % 2 == 0, -128, 127).to(torch.int8)
+        w1 = w1_pat.unsqueeze(0).expand(e, 2 * inter, h).contiguous()
+
+        n2 = torch.arange(h, device=DEVICE_TYPE).unsqueeze(1)
+        k_i = torch.arange(inter, device=DEVICE_TYPE).unsqueeze(0)
+        w2_pat = torch.where((n2 + k_i) % 2 == 0, -128, 127).to(torch.int8)
+        w2 = w2_pat.unsqueeze(0).expand(e, h, inter).contiguous()
+        scale_val = 5e-6
+
+    scores = torch.randn((m, e), device=DEVICE_TYPE, dtype=torch.float32)
+    tvals, tids = torch.topk(scores, topk, dim=-1)
+    topk_weights = F.softmax(tvals, dim=-1).to(torch.float32)
+    topk_ids = tids.to(torch.int32)
+
+    w1_scale = torch.full(
+        (e, 2 * inter, 1), scale_val, device=DEVICE_TYPE, dtype=torch.float32
+    )
+    w2_scale = torch.full((e, h, 1), scale_val, device=DEVICE_TYPE, dtype=torch.float32)
+
+    qc = FusedMoEQuantConfig.make(
+        torch.int8,
+        per_act_token_quant=True,
+        per_out_ch_quant=True,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+    )
+
+    with set_current_vllm_config(VllmConfig()):
+        actual = fused_moe_module.fused_experts(
+            x, w1, w2, topk_weights, topk_ids, quant_config=qc
+        )
+    ref = _torch_int8_moe_reference(
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+        None,
+        None,
+        True,
+        True,
+        None,
+        None,
+        None,
+        False,
+    )
+
+    assert torch.isfinite(actual).all()
+    cos = F.cosine_similarity(
+        actual.float().flatten().unsqueeze(0),
+        ref.float().flatten().unsqueeze(0),
+    ).item()
+    assert cos >= 0.999
+    torch.testing.assert_close(actual, ref, rtol=3e-2, atol=3e-2)
+
+
+def test_fused_moe_int8_w8a8_register_pressure_fallback_runtime(
+    monkeypatch,
+) -> None:
+    set_random_seed(99)
+    m, e, topk, h, inter = 128, 8, 2, 1024, 512
+
+    x = torch.randn((m, h), device=DEVICE_TYPE, dtype=torch.bfloat16) * 0.25
+    x = x.contiguous()
+    w1 = torch.randint(-64, 65, (e, 2 * inter, h), device=DEVICE_TYPE, dtype=torch.int8)
+    w2 = torch.randint(-64, 65, (e, h, inter), device=DEVICE_TYPE, dtype=torch.int8)
+
+    scores = torch.randn((m, e), device=DEVICE_TYPE, dtype=torch.float32)
+    tvals, tids = torch.topk(scores, topk, dim=-1)
+    topk_weights = F.softmax(tvals, dim=-1).to(torch.float32)
+    topk_ids = tids.to(torch.int32)
+
+    w1_scale = (
+        torch.rand((e, 2 * inter, 1), device=DEVICE_TYPE, dtype=torch.float32) * 0.006
+        + 0.002
+    )
+    w2_scale = (
+        torch.rand((e, h, 1), device=DEVICE_TYPE, dtype=torch.float32) * 0.006 + 0.002
+    )
+
+    qc = FusedMoEQuantConfig.make(
+        torch.int8,
+        per_act_token_quant=True,
+        per_out_ch_quant=True,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+    )
+
+    orig_kernel = fused_moe_module.fused_moe_kernel
+    seen_flags: list[bool] = []
+
+    class SpyKernel:
+        def __getitem__(self, grid):
+            launcher = orig_kernel[grid]
+
+            def launch(*args, **kwargs):
+                seen_flags.append(bool(kwargs["USE_INT32_ACC"]))
+                return launcher(*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(fused_moe_module, "fused_moe_kernel", SpyKernel())
+
+    fallback_cfg = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 1,
+        "num_warps": 4,
+        "num_stages": 3,
+    }
+    with set_current_vllm_config(VllmConfig()), override_config(fallback_cfg):
+        actual = fused_moe_module.fused_experts(
+            x, w1, w2, topk_weights, topk_ids, quant_config=qc
+        )
+
+    assert len(seen_flags) == 2
+    assert all(flag is False for flag in seen_flags)
+
+    ref = _torch_int8_moe_reference(
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+        None,
+        None,
+        True,
+        True,
+        None,
+        None,
+        None,
+        False,
+    )
+
+    assert torch.isfinite(actual).all()
+    cos = F.cosine_similarity(
+        actual.float().flatten().unsqueeze(0),
+        ref.float().flatten().unsqueeze(0),
+    ).item()
+    assert cos >= 0.999
+    torch.testing.assert_close(actual, ref, rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.parametrize(
+    "config,block_shape,k_dim,expected",
+    [
+        (
+            {
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": 128,
+                "BLOCK_SIZE_K": 128,
+                "num_warps": 4,
+            },
+            None,
+            1024,
+            True,
+        ),
+        (
+            {
+                "BLOCK_SIZE_M": 128,
+                "BLOCK_SIZE_N": 128,
+                "BLOCK_SIZE_K": 64,
+                "num_warps": 8,
+            },
+            None,
+            1024,
+            True,
+        ),
+        (
+            {
+                "BLOCK_SIZE_M": 128,
+                "BLOCK_SIZE_N": 128,
+                "BLOCK_SIZE_K": 64,
+                "num_warps": 4,
+            },
+            None,
+            1024,
+            False,
+        ),
+        (
+            {
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": 128,
+                "BLOCK_SIZE_K": 128,
+                "num_warps": 4,
+            },
+            [128, 128],
+            1024,
+            False,
+        ),
+        (
+            {
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": 128,
+                "BLOCK_SIZE_K": 128,
+                "num_warps": 4,
+            },
+            None,
+            131071,
+            True,
+        ),
+        (
+            {
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": 128,
+                "BLOCK_SIZE_K": 128,
+                "num_warps": 4,
+            },
+            None,
+            131072,
+            False,
+        ),
+    ],
+)
+def test_triton_moe_launcher_int32_acc_guard(
+    monkeypatch,
+    config: dict[str, int],
+    block_shape: list[int] | None,
+    k_dim: int,
+    expected: bool,
+) -> None:
+    """Guard USE_INT32_ACC by block_shape, K overflow bound, and acc/thread."""
+    captured: dict[str, bool] = {}
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs) -> None:
+                captured["USE_INT32_ACC"] = kwargs["USE_INT32_ACC"]
+
+            return launch
+
+    monkeypatch.setattr(fused_moe_module, "fused_moe_kernel", FakeKernel())
+
+    scale_k = (k_dim + block_shape[1] - 1) // block_shape[1] if block_shape else 1
+    fused_moe_module.invoke_fused_moe_triton_kernel(
+        A=torch.empty((1, k_dim), dtype=torch.int8),
+        B=torch.empty((1, 1, k_dim), dtype=torch.int8),
+        C=torch.empty((1, 1, 1)),
+        A_scale=torch.tensor([0.5]),
+        B_scale=torch.ones((1, 1, scale_k)),
+        topk_weights=torch.ones((1, 1)),
+        sorted_token_ids=None,
+        expert_ids=torch.zeros(1, dtype=torch.int32),
+        num_tokens_post_padded=torch.ones(1, dtype=torch.int32),
+        mul_routed_weight=True,
+        top_k=1,
+        config=config,
+        compute_type=tl.float32,
+        use_fp8_w8a8=False,
+        use_int8_w8a8=True,
+        use_int8_w8a16=False,
+        use_int4_w4a16=False,
+        per_channel_quant=block_shape is None,
+        block_shape=block_shape,
+    )
+
+    assert captured["USE_INT32_ACC"] is (expected and current_platform.is_cuda())

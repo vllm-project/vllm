@@ -446,6 +446,7 @@ def fused_moe_kernel(
     USE_TMA_B: tl.constexpr = False,
     USE_TMA_A: tl.constexpr = False,
     C_IS_SORTED: tl.constexpr = False,
+    USE_INT32_ACC: tl.constexpr = False,
 ):
     """Implements the fused computation for a Mixture of Experts (MOE) using
     token and expert matrices.
@@ -536,6 +537,8 @@ def fused_moe_kernel(
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     # TD gather and the SWAP_AB accumulator layout are mutually exclusive.
     tl.static_assert(not (USE_TD and SWAP_AB))
+    tl.static_assert(not (use_fp8_w8a8 and use_int8_w8a8))
+    tl.static_assert(not (USE_INT32_ACC and (group_k > 0 and group_n > 0)))
     tl.static_assert(not (USE_TD and USE_TMA_B))
     tl.static_assert(not (USE_TMA_A and USE_TD))
     tl.static_assert(not USE_TMA_A or USE_TMA_B)
@@ -616,10 +619,14 @@ def fused_moe_kernel(
         bias = tl.load(bias_ptrs, mask=(offs_bn < N), other=0.0)
     # -----------------------------------------------------------
     # Iterate to compute a block of the C matrix.
-    # We accumulate into a `[BLOCK_SIZE_M, BLOCK_SIZE_N]` block
-    # of fp32 values for higher accuracy.
-    # `accumulator` will be converted back to fp16 after the loop.
-    if SWAP_AB:
+    # Accumulate into int32 when USE_INT32_ACC is enabled (dequantized after
+    # the K loop) or fp32 otherwise.
+    if USE_INT32_ACC:
+        if SWAP_AB:
+            accumulator = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.int32)
+        else:
+            accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.int32)
+    elif SWAP_AB:
         accumulator = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
     else:
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
@@ -683,7 +690,17 @@ def fused_moe_kernel(
                     else:
                         accumulator = tl.dot(a, b, acc=accumulator)
                 else:
-                    accumulator += tl.dot(a, b)
+                    if USE_INT32_ACC:
+                        if SWAP_AB:
+                            accumulator = tl.dot(
+                                b, a, acc=accumulator, out_dtype=tl.int32
+                            )
+                        else:
+                            accumulator = tl.dot(
+                                a, b, acc=accumulator, out_dtype=tl.int32
+                            )
+                    else:
+                        accumulator += tl.dot(a, b)
         else:
             accumulator += tl.dot(a, b)
         if not USE_TD:
@@ -703,6 +720,8 @@ def fused_moe_kernel(
     if use_int8_w8a16:
         accumulator = accumulator * b_scale
     elif (use_fp8_w8a8 or use_int8_w8a8) and not (group_k > 0 and group_n > 0):
+        if USE_INT32_ACC:
+            accumulator = accumulator.to(tl.float32)
         accumulator = accumulator * a_scale * b_scale
 
     # Bias addition:
@@ -1168,6 +1187,23 @@ def invoke_fused_moe_triton_kernel(
     if A_scale is not None and A_scale.ndim == 0:
         A_scale = A_scale.reshape(1)
 
+    # Accumulate non-block INT8 W8A8 in int32 when register pressure fits
+    # (<=64 accumulators/thread) and K cannot overflow signed int32
+    # ((2**31 - 1) // (128 * 128) = 131071). Legacy BF16-tuned tiles with
+    # >64 accumulators/thread (e.g. 128x128 with num_warps=4) can trigger
+    # severe ptxas register spilling under pipelined int32 accumulation +
+    # INT8 operand unpacking.
+    use_int32_acc = (
+        use_int8_w8a8
+        and current_platform.is_cuda()
+        and block_shape is None
+        and B.size(2) <= 131071
+        and (
+            config["BLOCK_SIZE_M"] * config["BLOCK_SIZE_N"]
+            <= config.get("num_warps", 4) * 32 * 64
+        )
+    )
+
     fused_moe_kernel[grid](
         A,
         B,
@@ -1219,6 +1255,7 @@ def invoke_fused_moe_triton_kernel(
         USE_TMA_B=use_tma_b,
         USE_TMA_A=use_tma_a,
         C_IS_SORTED=C_is_sorted,
+        USE_INT32_ACC=use_int32_acc,
         **config,
     )
 
