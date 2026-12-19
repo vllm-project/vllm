@@ -532,18 +532,26 @@ class KimiK3ReasoningParser(ReasoningParser):
         """Return the content prefix that is safe to stream now.
 
         Mirrors `_reasoning_text_ready_to_emit` but for the post-reasoning
-        content phase.  Strips the `<|open|>response<|sep|>` prefix, holds back
-        any partial marker suffix, and removes complete
-        `<|close|>response<|sep|>` / `<|close|>message<|sep|>` markers.
+        content phase.  Strips the `<|open|>response<|sep|>` prefix, ends the
+        content at the first complete `<|close|>response<|sep|>` /
+        `<|close|>message<|sep|>` marker, and otherwise holds back any partial
+        marker suffix.
         """
         # Strip response-open prefix
         m_open = self._response_open_re.search(text)
         if m_open is not None:
             text = text[m_open.end() :]
 
-        # Remove complete close/message markers
-        text = self._response_close_re.sub("", text)
-        text = self._message_close_re.sub("", text)
+        closes = [
+            m.start()
+            for m in (
+                self._response_close_re.search(text),
+                self._message_close_re.search(text),
+            )
+            if m is not None
+        ]
+        if closes:
+            return text[: min(closes)]
 
         # Hold back partial markers at the end
         overlap = 0
