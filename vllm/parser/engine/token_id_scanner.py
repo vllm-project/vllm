@@ -88,19 +88,27 @@ class TokenIDScanner:
 
         if self._deferred_terminals:
             prefix_items, effective_text, deferred_trailing_count = (
-                self._resolve_deferred(delta_text, len(delta_token_ids))
+                self._resolve_deferred(delta_text)
             )
 
         if not self.token_id_to_terminal:
+            if self._deferred_terminals:
+                self._deferred_trailing_token_count += deferred_trailing_count + len(
+                    delta_token_ids
+                )
+                return prefix_items
+            total_count = deferred_trailing_count + len(delta_token_ids)
             if effective_text:
                 token_texts = self._decode_tokens(delta_token_ids)
                 prefix_items.append(
                     TextChunk(
                         effective_text,
                         token_texts,
-                        deferred_trailing_count + len(token_texts),
+                        total_count,
                     )
                 )
+            elif total_count:
+                prefix_items.append(TextChunk("", token_count=total_count))
             return prefix_items
 
         has_special = False
@@ -111,18 +119,29 @@ class TokenIDScanner:
                 break
 
         if not has_special:
+            if self._deferred_terminals:
+                # Current tokens arrived after still-deferred terminals; hold
+                # their count until those terminals resolve so they stay in
+                # the post-terminal state.
+                self._deferred_trailing_token_count += deferred_trailing_count + len(
+                    delta_token_ids
+                )
+                return prefix_items or self._EMPTY
+            total_count = deferred_trailing_count + len(delta_token_ids)
             if effective_text:
                 if not prefix_items:
                     token_texts = self._decode_tokens(delta_token_ids)
-                    return [TextChunk(effective_text, token_texts, len(token_texts))]
+                    return [TextChunk(effective_text, token_texts, total_count)]
                 token_texts = self._decode_tokens(delta_token_ids)
                 prefix_items.append(
                     TextChunk(
                         effective_text,
                         token_texts,
-                        deferred_trailing_count + len(token_texts),
+                        total_count,
                     )
                 )
+            elif total_count:
+                prefix_items.append(TextChunk("", token_count=total_count))
             return prefix_items or self._EMPTY
 
         decoded_token_texts = [self._decode_token(tid) for tid in delta_token_ids]
@@ -136,14 +155,13 @@ class TokenIDScanner:
             if terminal is not None:
                 if text_accum:
                     joined = "".join(text_accum)
-                    if joined:
-                        results.append(
-                            TextChunk(
-                                joined,
-                                tuple(token_text_accum),
-                                len(token_text_accum),
-                            )
+                    results.append(
+                        TextChunk(
+                            joined,
+                            tuple(token_text_accum) if joined else (),
+                            len(token_text_accum),
                         )
+                    )
                     text_accum.clear()
                     token_text_accum.clear()
                 results.append(
@@ -155,10 +173,13 @@ class TokenIDScanner:
 
         if text_accum:
             joined = "".join(text_accum)
-            if joined:
-                results.append(
-                    TextChunk(joined, tuple(token_text_accum), len(token_text_accum))
+            results.append(
+                TextChunk(
+                    joined,
+                    tuple(token_text_accum) if joined else (),
+                    len(token_text_accum),
                 )
+            )
 
         if deferred_trailing_count:
             results.insert(0, TextChunk("", token_count=deferred_trailing_count))
@@ -172,7 +193,8 @@ class TokenIDScanner:
             # transition before the preceding text has arrived.  The
             # deferred terminals will be resolved against the actual
             # delta_text in a subsequent scan() or flushed by finish().
-            prefix_token_count = 0
+            prefix_token_count = self._deferred_trailing_token_count
+            self._deferred_trailing_token_count = 0
             for r in results:
                 if isinstance(r, TextChunk):
                     prefix_token_count += r.token_count
@@ -186,20 +208,37 @@ class TokenIDScanner:
         return prefix_items + results
 
     def flush_pending(self) -> list[LexerInput]:
-        if not self._deferred_terminals and not self._deferred_post_text:
+        if (
+            not self._deferred_terminals
+            and not self._deferred_post_text
+            and not self._deferred_trailing_token_count
+        ):
             return []
         results: list[LexerInput] = []
-        if self._deferred_post_text:
-            prefix_count = (
-                self._deferred_prefix_token_counts[0]
-                if self._deferred_prefix_token_counts
-                else 0
-            )
+        if not self._deferred_terminals:
             results.append(
-                TextChunk(self._deferred_post_text, token_count=prefix_count)
+                TextChunk(
+                    self._deferred_post_text,
+                    token_count=self._deferred_trailing_token_count,
+                )
             )
             self._deferred_post_text = ""
-        results.extend(self._deferred_terminals)
+            self._deferred_trailing_token_count = 0
+            return results
+        for idx, terminal in enumerate(self._deferred_terminals):
+            prefix_count = (
+                self._deferred_prefix_token_counts[idx]
+                if idx < len(self._deferred_prefix_token_counts)
+                else 0
+            )
+            if idx == 0 and self._deferred_post_text:
+                results.append(
+                    TextChunk(self._deferred_post_text, token_count=prefix_count)
+                )
+                self._deferred_post_text = ""
+            elif prefix_count:
+                results.append(TextChunk("", token_count=prefix_count))
+            results.append(terminal)
         if self._deferred_trailing_token_count:
             results.append(
                 TextChunk("", token_count=self._deferred_trailing_token_count)
@@ -212,7 +251,6 @@ class TokenIDScanner:
     def _resolve_deferred(
         self,
         delta_text: str,
-        current_token_count: int = 0,
     ) -> tuple[list[LexerInput], str, int]:
         """Resolve deferred terminals against new delta_text.
 
@@ -222,10 +260,12 @@ class TokenIDScanner:
         belongs to the previous parser state, the terminal triggers the
         state transition, and text after belongs to the new state.
 
-        Returns `(prefix_items, remaining_text)` where prefix_items
-        are the resolved deferred terminals (with any preceding text)
-        and remaining_text is the unconsumed portion of delta_text that
-        should be scanned with the current delta's token IDs.
+        Returns `(prefix_items, remaining_text, trailing_token_count)` where
+        prefix_items are the resolved deferred terminals (with any preceding
+        text), remaining_text is the unconsumed portion of delta_text that
+        should be scanned with the current delta's token IDs, and
+        trailing_token_count is the count of previously deferred tokens after
+        the final resolved terminal.
         """
         deferred = self._deferred_terminals
         prefix_token_counts = self._deferred_prefix_token_counts
@@ -253,6 +293,8 @@ class TokenIDScanner:
                 results.append(terminal)
                 remaining = remaining[pos + len(terminal.text) :]
             elif pos == 0:
+                if prefix_token_count:
+                    results.append(TextChunk("", token_count=prefix_token_count))
                 results.append(terminal)
                 remaining = remaining[len(terminal.text) :]
             else:
@@ -260,7 +302,6 @@ class TokenIDScanner:
                 # only the terminal provides a reliable split point.
                 if remaining:
                     self._deferred_post_text += remaining
-                    prefix_token_count += current_token_count
                     remaining = ""
                 self._deferred_terminals.append(terminal)
                 self._deferred_prefix_token_counts.append(prefix_token_count)
