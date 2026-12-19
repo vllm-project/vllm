@@ -187,11 +187,18 @@ def _make_model_state_cls():
 
     class ErgoRocmModelState(DefaultModelState):
         """DefaultModelState plus the warm-up and health check of the DSpark
-        drafter routes (`attach_drafter`)."""
+        drafter routes (`attach_drafter`) and the health check of the TP fused
+        experts (route `tp_fused`), every step on every rank."""
 
         def initialize_kv_cache(self, kv_cache_config, block_tables) -> None:
             super().initialize_kv_cache(kv_cache_config, block_tables)
             warm_up_drafters()
+
+        def prepare_inputs(self, input_batch, req_states):
+            from vllm.models.ergo.amd.tp_experts import poll_tp_fused
+
+            poll_tp_fused()
+            return super().prepare_inputs(input_batch, req_states)
 
         def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
             poll_drafters()

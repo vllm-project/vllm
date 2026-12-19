@@ -188,14 +188,18 @@ def scratch_bytes(layout: dict) -> int:
 
 
 PEER_REGIONS = ("ar1", "ar2", "ar3", "st1", "st2")
-# TPX: the SSQE mailbox, INTER / INTERS every rank pushes its part of
-TPX_REGIONS = ("tssqe", "tinter", "tinters")
+# TPX: the SSQE mailbox, INTER / INTERS and the shared HS (HSX) every rank
+# pushes its part of
+TPX_REGIONS = ("tssqe", "tinter", "tinters", "tshs")
 
 
 def peer_layout(tp: int = L.TP):
     """One parity's peer regions at the widest width: every rank's wo, shared
     and routed partials, `[src rank][token][hidden]` bf16 pairs; the column
-    owners' row sums (`B.push_stats`, tagged pairs); then TPX's."""
+    owners' row sums (`B.push_stats`, or the owner units' `B._push_stat_entry`;
+    tagged pairs); then TPX's."""
+    # ar2 / ar3 also hold the own-column sums at slot [TP] (`AR.owner_shot`):
+    # (tp + 1) S_MAX H / 2 words, within these tp S_MAX H / 2 pairs
     ar = tp * S_MAX * H // 2
     st = NRED * S_MAX * B.STAT_SLOTS
     picks = S_MAX * L.TOPK
@@ -205,6 +209,7 @@ def peer_layout(tp: int = L.TP):
             ("tssqe", picks * BLOCKS),
             ("tinter", picks * L.INTER // 8),
             ("tinters", picks * E.INTERS_WORDS * 4 // 8),
+            ("tshs", S_MAX * L.SHARED_INTER * 2 // 8),
         ],
         start=guard.FLAG_BYTES,
     )
@@ -305,7 +310,7 @@ def build_layer(key: LayerBuild):
             route: fx.Array[fx.Int32, sp * 2 * L.TOPK, 16]
             flag: fx.Array[fx.Int32, nexp, 16]
             expert: fx.Array[fx.Int32, nslot, 16]
-            kof: fx.Array[fx.Int32, nslot * sp, 16]
+            kof: fx.Array[fx.Int8, nslot * sp, 16]
             scan: fx.Array[fx.Int32, WAVES, 16]
             ssq: fx.Array[fx.Float32, ylocal * sp, 16]
             rstd: fx.Array[fx.Float32, sp * L.TOPK, 16]
@@ -423,6 +428,7 @@ def build_layer(key: LayerBuild):
                 "y_lds": st_lds.y.peek().y.ptr,
                 "ssq_lds": lds.ssq.ptr,
                 "rstd_lds": lds.rstd.ptr,
+                "tpx": tpx,
                 "stats": lds.stats.ptr,
                 "rt": {
                     "route": lds.route.ptr,
@@ -487,6 +493,7 @@ def build_layer(key: LayerBuild):
                     "ssqe": pr["tssqe_own"],
                     "inter": pr["tinter_own"].value,
                     "inters": pr["tinters_own"].value,
+                    "hsx": pr["tshs_own"].value,
                     "peers_tab": peers,
                     "par_half": pr["par_half"],
                     "tpx_offs": pr["offs"],
@@ -523,22 +530,23 @@ def build_layer(key: LayerBuild):
             nu = R.load_union(c, tpx)
             X = TX if tpx else E
             w0 = X.run_ug(c, nu)
-            # the shared down's weights (EP: in flight under the last
-            # slot; TPX: after the SSQE pushes)
-            dops = X.run_down(
-                c,
-                nu,
-                w0,
-                lambda: [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)],
-            )
-            # TPX: the enorm on the CTAs that finish down first, after
-            # their shared down
-            if const_expr(not tpx):
-                X.stage_enorm(c)
-            SH.wait_hs(c)
-            SH.stage_down_pair(c, bid, bid + BLOCKS, dops)
             if const_expr(tpx):
+                # the shared down's weights after the SSQE pushes; the enorm
+                # on the CTAs that finish down first, after their shared down
+                dops = TX.run_down(c, nu, w0, lambda: TX.shared_down_loads(c))
+                TX.stage_shared_down(c, dops)
+                TX.stage_enorm(c)
+            else:
+                # the shared down's weights in flight under the last slot
+                dops = X.run_down(
+                    c,
+                    nu,
+                    w0,
+                    lambda: [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)],
+                )
                 X.stage_enorm(c)
+                SH.wait_hs(c)
+                SH.stage_down_pair(c, bid, bid + BLOCKS, dops)
             X.stage_combine(c)
             if bid < NRED:
                 B.stage_ffn_boundary(c, bid)

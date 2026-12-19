@@ -102,6 +102,16 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 `vllm/models/ergo/amd/akr_attention.py`, `akr_glue.py`, `akr_spec.py` and
 `ops/moe.py`.
 
+Without `--enable-expert-parallel` the routed experts are TP-sharded (w1 by
+intermediate rows, w2 by hidden rows) and run AITER's MXFP4 stages, with the
+MXFP8 intermediate and the routed rows all-gathered on the SDMA engines on
+eager steps of 3072+ tokens. The shared expert's down projection is split by
+hidden rows too, and rides the routed experts' chain. `moe_experts` (and with
+it `moe_router` and `shared_overlap`) and `shared_ffn` then take the stock
+path; the other routes, and `--monokernel` on the same weights, apply as above.
+TP-sharded experts decode faster at one or two requests, and prefill runs at
+about expert parallelism's speed.
+
 | Route | Replaces | Rows | Needs |
 | --- | --- | --- | --- |
 | `attn_qkv_fused` | `wqkv` GEMM, q/k RMSNorm, RoPE and KV insert in one launch | 1-512 | |
@@ -113,7 +123,10 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 | `moe_router` | gate GEMM, sigmoid top-8, expert sort and MXFP8 rows in one launch | 1-288 | `moe_experts` |
 | `shared_ffn` / `dense_ffn` | shared expert / layer-0 dense ReLU² MLP | 1-72 | `ergo_ffn_packed_weights` |
 | `shared_overlap` | shared expert GEMMs on the aux stream beside the routed experts | | `moe_experts` |
-| `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 1-16384 (without a shared-expert term: 4-112, 4096-16384) | |
+| `tp_stage1` | the TP-sharded experts' BF16-activation stage 1 + intermediate quant on copy-engine steps, on MXFP8 hidden rows | 1024-16384 a chunk | TP-sharded experts, MXFP8 activations, copy-engine gathers |
+| `tp_stage2` | the TP-sharded experts' intermediate gather into rows, sorts and stage 2 on copy-engine steps: stage 2 reads every rank's intermediate where it landed | 1024-16384 a chunk | TP-sharded experts, MXFP8 activations, copy-engine gathers |
+| `tp_fused` | the TP-sharded experts' chain (stage 1, intermediate exchange, stage 2, combine with the shared expert's normed rows) in one cross-rank launch after a sort launch, on the no-sort router's MXFP8 rows and its own gate copy (+4 MiB per layer) | TP8 1-56, TP4 21-56 (the entry's rows) | TP-sharded experts, MXFP8 activations, a TP4 / TP8 group on one node |
+| `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 1-16384, larger steps in 16384-row slices (without a shared-expert term: 4-112, 4096-16384 a slice) | |
 | `ergo_vocab_embed` | vocab-parallel embedding + all-reduce + layer-0 input norm | all | `ergo_replicated_vocab_table` |
 | `ergo_aux_staging` | concatenation of DSpark aux hidden states and DBO micro-batch outputs | all | |
 | `ergo_lm_head` | TP8 `lm_head` shard GEMM (weight permuted in place at load, so every caller uses it) | all | |

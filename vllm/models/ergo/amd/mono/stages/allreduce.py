@@ -8,7 +8,9 @@ above (`two_shot`): a rank pushes each column only to the column's owner
 (rank col / (H / TP)), which sums the ranks' partials in rank order and pushes
 the bf16 sum to every other rank's slot [owner] (free there: the owner pushes
 its partial of its own columns only to itself); 2 / 8 of the one-shot's
-bytes a link, one hop more. Every rank reads the same bits either way."""
+bytes a link, one hop more. The FFN boundary's TPX second shot runs as units
+over every boundary task instead (`owner_shot`), each also writing its sum to
+the rank's own slot [TP]. Every rank reads the same bits either way."""
 
 import flydsl.expr as fx
 from flydsl.expr import range_constexpr
@@ -59,13 +61,15 @@ def push(c, region, t, col, vs, src=None):
 
 
 @traced
-def reduce_many(c, items):
+def reduce_many(c, items, own_sums=False):
     """The fp32 sum (rank order) of every rank's pair of (token t, columns
     col, col + 1) for every item (region, t, col, live) of this thread's
     column pair `col` (one col), in one wait: no poll waits behind another's
     re-arm or pushes. A sentinel word has one reader: an item whose `t`
     repeats another thread's (a padding pass) passes `live` False and gets
-    garbage. Returns [(lo, hi)]."""
+    garbage. Returns [(lo, hi)]. `own_sums` (two-shot): every column's sum is
+    already one word, at slot [owner], or at slot [TP] for this rank's own
+    columns (`owner_shot`), so each item polls a single word."""
     s, tp, rank = c["S"], c["tp"], c["rank"]
     col = items[0][2]
     own = {r: c["peer"][r + "_own"] for r, _, _, _ in items}
@@ -81,6 +85,14 @@ def reduce_many(c, items):
         return [_rank_sum(ws[i * tp : (i + 1) * tp]) for i in range(len(items))]
     owner = col // (H // tp)
     n = len(items)
+    if fx.const_expr(own_sums):
+        slot = (owner == rank).select(fx.Int32(tp), owner)
+        wsum = poll_sent_many(
+            [(own[r], _word(slot, s, t, col), lv) for r, t, _, lv in items]
+        )
+        for r, t, _, lv in items:
+            rearm_sent(own[r], [_word(slot, s, t, col)], [lv])
+        return [bf2_f32(x) for x in wsum]
     out = fx.Vector.filled(2 * n, 0.0, fx.Float32)
     if owner == rank:
         wo = poll_sent_many(
@@ -109,6 +121,30 @@ def reduce_many(c, items):
             rearm_sent(own[r], [_word(owner, s, t, col)], [lv])
         out = fx.Vector.from_elements([x for w in wn for x in bf2_f32(w)], fx.Float32)
     return [(out[2 * i], out[2 * i + 1]) for i in range(n)]
+
+
+@traced
+def owner_shot(c, regions, t, col, rot):
+    """The second shot of (token t, columns col, col + 1), one of this rank's
+    own columns, in `regions`: the TP slots' partials summed in rank order ->
+    the bf16 pair on every peer's slot [rank] (peer order rotated by `rot`)
+    and on this rank's slot [TP] (`reduce_many`'s `own_sums`). Returns the
+    fp32 sums [(lo, hi)]."""
+    s, tp, rank = c["S"], c["tp"], c["rank"]
+    own = {r: c["peer"][r + "_own"] for r in regions}
+    wo = poll_sent_many(
+        [(own[r], _word(src, s, t, col), True) for r in regions for src in range(tp)]
+    )
+    sums = [_rank_sum(wo[i * tp : (i + 1) * tp]) for i in range(len(regions))]
+    for i in range_constexpr(len(regions)):
+        r = regions[i]
+        w = sent_word(bf16_pair(sums[i][0], sums[i][1]))
+        put_sent(own[r], _word(tp, s, t, col), w)
+        for k in range_constexpr(tp - 1):
+            p = (rank + 1 + (rot + k) % (tp - 1)) % tp
+            put_sent(_peer_at(c["peer"][r], p, tp), _word(rank, s, t, col), w)
+        rearm_sent(own[r], [_word(src, s, t, col) for src in range(tp)])
+    return sums
 
 
 def _rank_sum(ws):
