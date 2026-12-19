@@ -214,6 +214,9 @@ class EngineCoreReadyResponse:
     # Pooling task the frontend serves by default (`get_pooling_task`), which
     # selects the `/v1/embeddings` handler, for the same frontends.
     pooling_task: PoolingTask | None = None
+    # A local hit may require alignment to a multiple of the hash block size.
+    hash_block_size: int | None = None
+    cache_hit_alignment_tokens: int | None = None
 
 
 class EngineCoreRequest(
