@@ -12,6 +12,10 @@ import torch
 
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM
+from vllm.device_allocator.sleep_mode_backend import (
+    CuMemBackend,
+    SleepModeBackendFactory,
+)
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -1254,6 +1258,111 @@ def test_shutdown_frees_a_model_whose_loader_references_it():
     gc.collect()
 
     assert model_ref() is None
+
+
+_native_cuda = pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not torch.accelerator.is_available()
+    or torch.cuda.memory.get_allocator_backend() != "native",
+    reason="requires the native CUDA allocator",
+)
+
+
+def _embedding_engine(monkeypatch, **kwargs):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    return LLM(
+        "sentence-transformers/all-MiniLM-L6-v2",
+        runner="pooling",
+        enforce_eager=True,
+        **kwargs,
+    )
+
+
+@_native_cuda
+@pytest.mark.parametrize(
+    ("prior", "kv_cache_memory_bytes"),
+    [(0.5, None), (0.125, None), (0.5, GiB_bytes)],
+)
+@create_new_process_for_each_test("spawn")
+def test_no_kv_cache_memory_limit(monkeypatch, prior, kv_cache_memory_bytes):
+    """Explicit KV bytes must not bypass the budget when there is no cache."""
+    torch.cuda.set_per_process_memory_fraction(prior)
+    llm = _embedding_engine(
+        monkeypatch,
+        gpu_memory_utilization=0.25,
+        kv_cache_memory_bytes=kv_cache_memory_bytes,
+    )
+    try:
+        llm.embed(["hello"])
+        expected = min(prior, 0.25)
+        actual = torch.cuda.get_per_process_memory_fraction()
+        assert actual == pytest.approx(expected), (actual, expected)
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+    assert torch.cuda.get_per_process_memory_fraction() == pytest.approx(prior)
+
+
+@_native_cuda
+@create_new_process_for_each_test("spawn")
+def test_no_kv_cache_memory_limit_after_failed_startup(monkeypatch):
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    class FailingScheduler(Scheduler):
+        def __init__(self, **kwargs):
+            raise RuntimeError("scheduler failed after warmup")
+
+    torch.cuda.set_per_process_memory_fraction(0.5)
+    with pytest.raises(RuntimeError, match="scheduler failed after warmup"):
+        _embedding_engine(
+            monkeypatch, gpu_memory_utilization=0.25, scheduler_cls=FailingScheduler
+        )
+    assert torch.cuda.get_per_process_memory_fraction() == pytest.approx(0.5)
+
+
+@_native_cuda
+@create_new_process_for_each_test("spawn")
+def test_no_kv_cache_memory_limit_rejects_live_reservations(monkeypatch):
+    # A limit cannot reclaim a live tensor owned by the caller.
+    total = torch.cuda.get_device_properties(0).total_memory
+    tensor = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
+    with pytest.raises(ValueError, match="exceeding the GPU memory budget"):
+        _embedding_engine(monkeypatch, gpu_memory_utilization=(128 << 20) / total)
+    del tensor
+
+
+class _FailPartialWake(CuMemBackend):
+    def resume(self, tags=None):
+        if tags == ["weights"]:
+            raise RuntimeError("failed to resume weights")
+        super().resume(tags)
+
+
+@_native_cuda
+@create_new_process_for_each_test("spawn")
+def test_no_kv_cache_memory_limit_across_sleep(monkeypatch):
+    """Only an awake worker owns the limit, until the caller changes it."""
+    SleepModeBackendFactory.register_backend(
+        "fail_partial", __name__, "_FailPartialWake"
+    )
+    torch.cuda.set_per_process_memory_fraction(0.5)
+    llm = _embedding_engine(
+        monkeypatch,
+        gpu_memory_utilization=0.25,
+        enable_sleep_mode=True,
+        sleep_mode_backend="fail_partial",
+    )
+    try:
+        llm.sleep()
+        assert torch.cuda.get_per_process_memory_fraction() == pytest.approx(0.5)
+        with pytest.raises(RuntimeError, match="failed to resume weights"):
+            llm.wake_up(tags=["weights"])
+        assert torch.cuda.get_per_process_memory_fraction() == pytest.approx(0.5)
+        llm.wake_up()
+        assert torch.cuda.get_per_process_memory_fraction() == pytest.approx(0.25)
+        torch.cuda.set_per_process_memory_fraction(0.125)
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+    assert torch.cuda.get_per_process_memory_fraction() == pytest.approx(0.125)
 
 
 @create_new_process_for_each_test("spawn")

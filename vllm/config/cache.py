@@ -236,9 +236,9 @@ class CacheConfig:
     gpu_memory_utilization: float | None = Field(default=None, gt=0, le=1)
     """The fraction of GPU memory to be used for the model executor, which can
     range from 0 to 1. For example, a value of 0.5 would imply 50% GPU memory
-    utilization. This is a per-instance limit, and only applies to the current
-    vLLM instance. It does not matter if you have another vLLM instance running
-    on the same GPU. For example, if you have two vLLM instances running on the
+    utilization. For CUDA models without a KV cache, all code using PyTorch's
+    native CUDA allocator in the same process on that GPU shares the limit.
+    For example, if you have two vLLM instances in separate processes on the
     same GPU, you can set the GPU memory utilization to 0.5 for each instance.
     On non-GPU installs, this value controls the corresponding device memory
     utilization.
@@ -415,7 +415,7 @@ class CacheConfig:
     the kv cache memory size. kv_cache_memory_bytes allows more fine-grain
     control of how much memory gets used when compared with using
     gpu_memory_utilization. Note that kv_cache_memory_bytes
-    (when not-None) ignores gpu_memory_utilization"""
+    (when not-None) overrides gpu_memory_utilization only for KV cache sizing."""
 
     enable_extensible_kv_cache: bool = Field(default=None)  # type: ignore[assignment]
     """Reserve the KV cache address range with device virtual memory and commit

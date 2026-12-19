@@ -607,7 +607,8 @@ def test_engine_core_invalid_request_id_type():
 @pytest.mark.parametrize(
     ("ec_role", "gpu_memory_utilization", "enable_prefix_caching"),
     [
-        ("ec_producer", 0.01, False),
+        # The vision encoder still needs memory for weights and activations.
+        ("ec_producer", 0.1, False),
         # NOTE: ec_producer never allows prefix caching
         ("ec_consumer", 0.7, True),
         ("ec_consumer", 0.7, False),

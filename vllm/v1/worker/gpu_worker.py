@@ -222,6 +222,9 @@ _MAX_SPLIT_SIZE_MB = 21
 
 
 class Worker(WorkerBase):
+    _cuda_memory_fractions: tuple[float, float] | None = None
+    _no_kv_cache = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -366,6 +369,7 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(discardable)
+        self._restore_cuda_memory_fraction()
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
 
@@ -387,21 +391,34 @@ class Worker(WorkerBase):
         )
 
     def wake_up(self, tags: list[str] | None = None) -> None:
-        self.sleep_mode_backend.resume(tags)
-        wake_kv_cache = tags is None or "kv_cache" in tags
-        # Back the extensible KV cache before the connector re-registers it.
-        extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
-        if extensible_kv_cache is not None and wake_kv_cache:
-            extensible_kv_cache.recommit()
-        if has_kv_transfer_group() and wake_kv_cache:
-            get_kv_transfer_group().restore_kv_caches()
-        if self.vllm_config.model_config.enable_nccl_comm_suspend:
-            resume_device_comms()
+        with ExitStack() as rollback:
+            if (
+                (tags is None or "weights" in tags)
+                and self._no_kv_cache
+                and self._cuda_memory_fractions is None
+            ):
+                self._limit_memory_without_kv_cache()
+                rollback.callback(self._restore_cuda_memory_fraction)
 
-        self.synchronize_device()
+            self.sleep_mode_backend.resume(tags)
+            wake_kv_cache = tags is None or "kv_cache" in tags
+            # Back the extensible KV cache before the connector re-registers it.
+            extensible_kv_cache = getattr(
+                self.model_runner, "extensible_kv_cache", None
+            )
+            if extensible_kv_cache is not None and wake_kv_cache:
+                extensible_kv_cache.recommit()
+            if has_kv_transfer_group() and wake_kv_cache:
+                get_kv_transfer_group().restore_kv_caches()
+            if self.vllm_config.model_config.enable_nccl_comm_suspend:
+                resume_device_comms()
 
-        if loader := _bound_model_loader(self.model_runner):
-            loader.on_wake_up(tags)
+            self.synchronize_device()
+
+            if loader := _bound_model_loader(self.model_runner):
+                loader.on_wake_up(tags)
+
+            rollback.pop_all()
 
     def discard(self, tags: tuple[str, ...]) -> None:
         if has_kv_transfer_group() and "kv_cache" in tags:
@@ -1048,6 +1065,45 @@ class Worker(WorkerBase):
             self.model_runner.update_max_model_len(max_model_len)
         logger.debug("Updated max_model_len to %d", max_model_len)
 
+    def _limit_memory_without_kv_cache(self) -> None:
+        """Bound PyTorch reservations before warmup on workers that skip KV sizing."""
+        if (
+            not current_platform.is_cuda()
+            or torch.cuda.memory.get_allocator_backend() != "native"
+        ):
+            return
+
+        # The allocator can reuse segments cached during loading even above
+        # a new limit. Release idle segments before checking what must stay.
+        reserved = torch.accelerator.memory_reserved(self.device)
+        if reserved > self.requested_memory:
+            torch.accelerator.empty_cache()
+            reserved = torch.accelerator.memory_reserved(self.device)
+        if reserved > self.requested_memory:
+            raise ValueError(
+                f"PyTorch already reserves {format_gib(reserved)} GiB on "
+                f"{self.device}, exceeding the GPU memory budget of "
+                f"{format_gib(self.requested_memory)} GiB. "
+                "Increase gpu_memory_utilization or reduce model memory."
+            )
+
+        fraction = self.requested_memory / self.init_snapshot.total_memory
+        prior = torch.cuda.get_per_process_memory_fraction(self.device)
+        if fraction < prior:
+            torch.cuda.set_per_process_memory_fraction(fraction, self.device)
+            # PyTorch rounds the limit to whole bytes.
+            installed = torch.cuda.get_per_process_memory_fraction(self.device)
+            self._cuda_memory_fractions = prior, installed
+
+    def _restore_cuda_memory_fraction(self) -> None:
+        if self._cuda_memory_fractions is None:
+            return
+        previous, installed = self._cuda_memory_fractions
+        self._cuda_memory_fractions = None
+        # The caller may have changed this process-wide setting in the meantime.
+        if torch.cuda.get_per_process_memory_fraction(self.device) == installed:
+            torch.cuda.set_per_process_memory_fraction(previous, self.device)
+
     @instrument(span_name="Allocate KV cache")
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
@@ -1082,6 +1138,9 @@ class Worker(WorkerBase):
             # memory it registers is final.
             self._kv_cache_config = kv_cache_config
         else:
+            self._no_kv_cache = not kv_cache_config.kv_cache_groups
+            if self._no_kv_cache:
+                self._limit_memory_without_kv_cache()
             ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
             # If the connector provides a custom memory pool (e.g. Mooncake
             # NVLink/BAREX), use it for KV cache allocation; otherwise fall
@@ -2054,6 +2113,7 @@ class Worker(WorkerBase):
             self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:
+        self._restore_cuda_memory_fraction()
         if (model_runner := getattr(self, "model_runner", None)) is not None and (
             eplb_state := getattr(model_runner, "eplb_state", None)
         ) is not None:
