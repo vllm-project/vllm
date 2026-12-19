@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import io
+from fractions import Fraction
 
 import cv2
 import numpy as np
@@ -155,6 +156,39 @@ def create_raw_h264_video(
             img = np.zeros((height, width, 3), dtype=np.uint8)
             img[:, :, 1] = i % 256
             frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return buf.getvalue()
+
+
+def create_vfr_video(
+    timestamps_ms: tuple[int, ...] = (0, 30, 60, 130, 160, 260, 290, 390, 420, 520),
+    *,
+    rate: int = 30,
+    width: int = 64,
+    height: int = 64,
+) -> bytes:
+    """Encode an H.264 clip with explicit variable frame timestamps."""
+    import av
+
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="mp4") as container:
+        stream = container.add_stream("h264", rate=rate)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuv420p"
+        stream.codec_context.max_b_frames = 0
+        stream.codec_context.options = {
+            "x264-params": "scenecut=0:keyint=1:min-keyint=1"
+        }
+        stream.codec_context.time_base = Fraction(1, 1000)
+        for i, timestamp_ms in enumerate(timestamps_ms):
+            img = np.zeros((height, width, 3), dtype=np.uint8)
+            img[:, :, 1] = i % 256
+            frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            frame.pts = timestamp_ms
             for packet in stream.encode(frame):
                 container.mux(packet)
         for packet in stream.encode():

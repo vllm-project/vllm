@@ -58,6 +58,7 @@ from .utils import (
     create_live_webm_video,
     create_long_gop_video,
     create_raw_h264_video,
+    create_vfr_video,
     create_video_from_image,
 )
 
@@ -1395,6 +1396,7 @@ def test_qwen3_vl_unknown_source_fps_matches_hf(
     monkeypatch.setattr(
         OpenCVVideoBackendMixin, "get_video_metadata", staticmethod(unknown_fps)
     )
+    monkeypatch.setattr(opencv_decoders, "_uses_sequential_reader", lambda _: False)
     target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
     _, metadata = _decode_instrumented_opencv(
         Qwen3VLVideoBackend, dummy_video_path.read_bytes(), target
@@ -1743,6 +1745,165 @@ def test_opencv_demux_counts_frames_when_video_header_lacks_metadata(
         qwen_frames, qwen_metadata = Qwen2VLVideoBackend.load_bytes(webm_data)
         assert qwen_metadata["total_num_frames"] == 20
         assert qwen_frames.shape[0] >= 4
+
+
+# ============================================================================
+# OpenCV single-pass decode tests
+# ============================================================================
+
+
+class _OpenCVSequentialLoader(VideoLoader):
+    @classmethod
+    def compute_frames_index_to_sample(
+        cls,
+        source: VideoSourceMetadata,
+        target: VideoTargetMetadata,
+        **kwargs,
+    ) -> list[int]:
+        total = source.total_frames_num
+        return sorted({0, total // 2, total - 1})
+
+    @classmethod
+    def load_bytes(cls, data: bytes, **kwargs):
+        raise NotImplementedError
+
+
+class _OpenCVNonTerminalLoader(_OpenCVSequentialLoader):
+    @classmethod
+    def compute_frames_index_to_sample(
+        cls,
+        source: VideoSourceMetadata,
+        target: VideoTargetMetadata,
+        **kwargs,
+    ) -> list[int]:
+        return sorted({0, source.total_frames_num // 2})
+
+
+def _decode_opencv_worker(
+    loader_cls,
+    data: bytes,
+    target: VideoTargetMetadata,
+):
+    return opencv_decoders._decode_opencv_worker(loader_cls, data, target, {})
+
+
+def _decode_opencv_worker_legacy(
+    monkeypatch: pytest.MonkeyPatch,
+    loader_cls,
+    data: bytes,
+    target: VideoTargetMetadata,
+):
+    with monkeypatch.context() as m:
+        if hasattr(opencv_decoders, "_uses_sequential_reader"):
+            m.setattr(opencv_decoders, "_uses_sequential_reader", lambda _: False)
+        return _decode_opencv_worker(loader_cls, data, target)
+
+
+def _assert_same_decode(actual, expected) -> None:
+    actual_frames, actual_source, actual_idx, actual_valid = actual
+    expected_frames, expected_source, expected_idx, expected_valid = expected
+    assert actual_source == expected_source
+    assert actual_idx == expected_idx
+    assert actual_valid == expected_valid
+    np.testing.assert_array_equal(actual_frames, expected_frames)
+
+
+def test_opencv_decode_cfr_skips_end_seek(monkeypatch: pytest.MonkeyPatch):
+    video = create_long_gop_video(num_frames=61, fps=24)
+    target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
+    expected = _decode_opencv_worker_legacy(
+        monkeypatch, _OpenCVSequentialLoader, video, target
+    )
+
+    def fail_metadata(*args, **kwargs):
+        raise AssertionError("get_video_metadata should be skipped for CFR video")
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            OpenCVVideoBackendMixin,
+            "get_video_metadata",
+            staticmethod(fail_metadata),
+        )
+        actual = _decode_opencv_worker(_OpenCVSequentialLoader, video, target)
+
+    assert actual[1].total_frames_num == 61
+    assert actual[2] == [0, 30, 60]
+    assert actual[3] == [0, 30, 60]
+    _assert_same_decode(actual, expected)
+
+
+def test_opencv_decode_nonterminal_sampling_uses_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    video = create_long_gop_video(num_frames=61, fps=24)
+    target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
+    expected = _decode_opencv_worker_legacy(
+        monkeypatch, _OpenCVNonTerminalLoader, video, target
+    )
+    calls = 0
+    get_video_metadata = OpenCVVideoBackendMixin.get_video_metadata
+
+    def spy_metadata(data, **kwargs) -> VideoSourceMetadata:
+        nonlocal calls
+        calls += 1
+        return get_video_metadata(data, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            OpenCVVideoBackendMixin,
+            "get_video_metadata",
+            staticmethod(spy_metadata),
+        )
+        actual = _decode_opencv_worker(_OpenCVNonTerminalLoader, video, target)
+
+    assert calls == 1
+    _assert_same_decode(actual, expected)
+
+
+def test_opencv_decode_edit_list_trim_matches_metadata_path(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    video, visible_frames = create_edit_list_trimmed_video(
+        num_frames=90, trim_start_frame=60, fps=30
+    )
+    target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
+    expected = _decode_opencv_worker_legacy(
+        monkeypatch, _OpenCVSequentialLoader, video, target
+    )
+
+    actual = _decode_opencv_worker(_OpenCVSequentialLoader, video, target)
+
+    assert actual[1].total_frames_num == visible_frames
+    assert actual[3] == [0, visible_frames // 2, visible_frames - 1]
+    _assert_same_decode(actual, expected)
+
+
+def test_opencv_decode_vfr_matches_metadata_path(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    video = create_vfr_video()
+    target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
+    expected = _decode_opencv_worker_legacy(
+        monkeypatch, _OpenCVSequentialLoader, video, target
+    )
+    calls = 0
+    get_video_metadata = OpenCVVideoBackendMixin.get_video_metadata
+
+    def spy_metadata(data, **kwargs) -> VideoSourceMetadata:
+        nonlocal calls
+        calls += 1
+        return get_video_metadata(data, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            OpenCVVideoBackendMixin,
+            "get_video_metadata",
+            staticmethod(spy_metadata),
+        )
+        actual = _decode_opencv_worker(_OpenCVSequentialLoader, video, target)
+
+    assert calls == 1
+    _assert_same_decode(actual, expected)
 
 
 # ============================================================================
