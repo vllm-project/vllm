@@ -155,3 +155,26 @@ void rdna35_gdn_chunked(torch::stable::Tensor& q, torch::stable::Tensor& k,
                         torch::stable::Tensor& cu_seqlens,
                         torch::stable::Tensor& out,
                         torch::stable::Tensor& final_state, double scale);
+
+// INT8/INT6 codec of the quantized RCCL all-reduce (rccl_quant_ar.cu).
+int64_t rccl_qar_int8_chunk_bytes(int64_t S);
+void rccl_qar_int8_quant(const torch::stable::Tensor& x,
+                         torch::stable::Tensor& send, int64_t world_size);
+void rccl_qar_int8_reduce(const torch::stable::Tensor& x,
+                          const torch::stable::Tensor& recv,
+                          torch::stable::Tensor& seg, int64_t rank,
+                          int64_t world_size);
+void rccl_qar_int8_dequant(const torch::stable::Tensor& gathered,
+                           torch::stable::Tensor& out, int64_t world_size);
+int64_t rccl_qar_int6_chunk_bytes(int64_t S);
+void rccl_qar_int6_quant(const torch::stable::Tensor& x,
+                         torch::stable::Tensor& send,
+                         torch::stable::Tensor& carry, bool read_carry,
+                         int64_t rank, int64_t world_size);
+void rccl_qar_int6_reduce(const torch::stable::Tensor& x,
+                          const torch::stable::Tensor& recv,
+                          torch::stable::Tensor& seg,
+                          torch::stable::Tensor& carry, bool read_carry,
+                          int64_t rank, int64_t world_size);
+void rccl_qar_int6_dequant(const torch::stable::Tensor& gathered,
+                           torch::stable::Tensor& out, int64_t world_size);

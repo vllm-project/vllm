@@ -8,6 +8,25 @@
 #include "ops_stable.h"
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
+  rocm_ops.def("rccl_qar_int8_chunk_bytes(int S) -> int");
+  rocm_ops.def(
+      "rccl_qar_int8_quant(Tensor x, Tensor(a!) send, int world_size) -> ()");
+  rocm_ops.def(
+      "rccl_qar_int8_reduce(Tensor x, Tensor recv, Tensor(a!) seg, int rank, "
+      "int world_size) -> ()");
+  rocm_ops.def(
+      "rccl_qar_int8_dequant(Tensor gathered, Tensor(a!) out, int world_size) "
+      "-> ()");
+  rocm_ops.def("rccl_qar_int6_chunk_bytes(int S) -> int");
+  rocm_ops.def(
+      "rccl_qar_int6_quant(Tensor x, Tensor(a!) send, Tensor(b!) carry, "
+      "bool read_carry, int rank, int world_size) -> ()");
+  rocm_ops.def(
+      "rccl_qar_int6_reduce(Tensor x, Tensor recv, Tensor(a!) seg, "
+      "Tensor(b!) carry, bool read_carry, int rank, int world_size) -> ()");
+  rocm_ops.def(
+      "rccl_qar_int6_dequant(Tensor gathered, Tensor(a!) out, int world_size) "
+      "-> ()");
 // The skinny GEMM sources (csrc/rocm/skinny_gemms*.cu) are excluded on gfx1250
 // (gfx9/gfx11 ISA, unsupported there); skip these registrations to avoid
 // undefined symbols. vLLM uses default/Triton GEMM for these ops on gfx1250.
@@ -147,6 +166,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
+  rocm_ops.impl("rccl_qar_int8_quant", TORCH_BOX(&rccl_qar_int8_quant));
+  rocm_ops.impl("rccl_qar_int8_reduce", TORCH_BOX(&rccl_qar_int8_reduce));
+  rocm_ops.impl("rccl_qar_int8_dequant", TORCH_BOX(&rccl_qar_int8_dequant));
+  rocm_ops.impl("rccl_qar_int6_quant", TORCH_BOX(&rccl_qar_int6_quant));
+  rocm_ops.impl("rccl_qar_int6_reduce", TORCH_BOX(&rccl_qar_int6_reduce));
+  rocm_ops.impl("rccl_qar_int6_dequant", TORCH_BOX(&rccl_qar_int6_dequant));
 #ifndef VLLM_SKIP_SKINNY_GEMMS
   rocm_ops.impl("LLMM1", TORCH_BOX(&LLMM1));
   rocm_ops.impl("wvSplitK", TORCH_BOX(&wvSplitK));
@@ -176,6 +201,14 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
 #ifdef VLLM_ROCM_GFX115X
   rocm_ops.impl("rdna35_gdn_chunked", TORCH_BOX(&rdna35_gdn_chunked));
 #endif
+}
+
+// Ops without tensor arguments have no device to dispatch on.
+STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CompositeExplicitAutograd, rocm_ops) {
+  rocm_ops.impl("rccl_qar_int8_chunk_bytes",
+                TORCH_BOX(&rccl_qar_int8_chunk_bytes));
+  rocm_ops.impl("rccl_qar_int6_chunk_bytes",
+                TORCH_BOX(&rccl_qar_int6_chunk_bytes));
 }
 
 #ifdef VLLM_ROCM_RDNA_ATTN

@@ -995,6 +995,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/rocm/attention_dispatch.cu"
+      "csrc/rocm/rccl_quant_ar.cu"
       ${VLLM_ATTENTION_PAGED_ATTN_SRC})
 
     # RDNA kernels. The VLLM_ROCM_GFX* and VLLM_ROCM_RDNA_ATTN definitions set
