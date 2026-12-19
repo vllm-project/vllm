@@ -58,7 +58,7 @@ class TestStep3ToolParser(ToolParserTests):
                 "</steptml:invoke><｜tool_call_end｜><｜tool_calls_end｜>"
             ),
             empty_arguments_output=(
-                "<｜tool_calls_begin｜><｜tool_call_begin｜>"
+                "<｜tool_calls_begin｜><｜tool_call_begin｜>function<｜tool_sep｜>"
                 '<steptml:invoke name="refresh"></steptml:invoke>'
                 "<｜tool_call_end｜><｜tool_calls_end｜>"
             ),
@@ -100,7 +100,6 @@ class TestStep3ToolParser(ToolParserTests):
                 ),
                 "test_parallel_tool_calls": ("Step3 parser non-streaming has bugs"),
                 "test_various_data_types": "Step3 parser non-streaming has bugs",
-                "test_empty_arguments": "Step3 parser non-streaming has bugs",
                 "test_surrounding_text": "Step3 parser non-streaming has bugs",
                 "test_escaped_strings": "Step3 parser non-streaming has bugs",
             },
@@ -114,6 +113,7 @@ class TestStep3ToolParser(ToolParserTests):
                     "doesn't match non-streaming"
                 ),
             },
+            allow_empty_or_json_empty_args=False,
             supports_typed_arguments=False,
         )
 

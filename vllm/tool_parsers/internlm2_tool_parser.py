@@ -48,11 +48,7 @@ class Internlm2ToolParser(ToolParser):
         return request
 
     def get_arguments(self, obj):
-        if "parameters" in obj:
-            return obj.get("parameters")
-        elif "arguments" in obj:
-            return obj.get("arguments")
-        return None
+        return obj.get("parameters", obj.get("arguments", {}))
 
     def extract_tool_calls_streaming(
         self,
@@ -133,21 +129,21 @@ class Internlm2ToolParser(ToolParser):
                 )
                 cur_arguments = self.get_arguments(tool_call_arr)
 
-                # not arguments generated
-                if not cur_arguments and not prev_arguments:
-                    delta = None
-                # will never happen
-                elif not cur_arguments and prev_arguments:
+                if not cur_arguments and prev_arguments:
                     logger.error(
                         "INVARIANT - impossible to have arguments reset mid-arguments"
                     )
                     delta = None
-                # first time to get parameters
-                elif cur_arguments and not prev_arguments:
+                elif not prev_arguments:
+                    if not cur_arguments and (
+                        cur_arguments != {}
+                        or self.streamed_args_for_tool[self.current_tool_id]
+                    ):
+                        return None
                     cur_arguments_json = json.dumps(cur_arguments, ensure_ascii=False)
-
                     match_start = cur_arguments_json.find(delta_text)
-                    if match_start != -1:
+                    # A partial parse can synthesize {} before the first key.
+                    if cur_arguments and match_start != -1:
                         arguments_delta = cur_arguments_json[
                             : match_start + len(delta_text)
                         ]
@@ -169,7 +165,7 @@ class Internlm2ToolParser(ToolParser):
                     )
                     self.streamed_args_for_tool[self.current_tool_id] += arguments_delta
                 # both prev and cur parameters, send the increase parameters
-                elif cur_arguments and prev_arguments:
+                else:
                     cur_args_json = json.dumps(cur_arguments, ensure_ascii=False)
                     prev_args_json = json.dumps(prev_arguments, ensure_ascii=False)
                     sent = len(self.streamed_args_for_tool[self.current_tool_id])
@@ -196,9 +192,6 @@ class Internlm2ToolParser(ToolParser):
                     )
                     self.streamed_args_for_tool[self.current_tool_id] += argument_diff
 
-            # check to see if the name is defined and has been sent. if so,
-            # stream the name - otherwise keep waiting
-            # finish by setting old and returning None as base case
             tool_call_arr["arguments"] = self.get_arguments(tool_call_arr)
             self.prev_tool_call_arr = [tool_call_arr]
             return delta
@@ -223,10 +216,7 @@ class Internlm2ToolParser(ToolParser):
             action_dict = json.loads(action)
             name, parameters = (
                 action_dict["name"],
-                json.dumps(
-                    action_dict.get("parameters", action_dict.get("arguments", {})),
-                    ensure_ascii=False,
-                ),
+                json.dumps(self.get_arguments(action_dict), ensure_ascii=False),
             )
 
             if not tools or name not in [t.function.name for t in tools]:
