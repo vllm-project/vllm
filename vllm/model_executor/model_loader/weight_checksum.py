@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-parameter weight digests, snapshots, and reset for verifying weight updates."""
+"""Per-parameter weight digests and reset for verifying weight updates."""
 
-import contextlib
 import hashlib
-import math
-import mmap
 import threading
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +16,6 @@ from vllm.model_executor.model_loader.weight_comparator import (
     ComparableWeight,
     build_check_entries,
     build_quantized_plan,
-    compare_weights,
 )
 from vllm.model_executor.parameter import SharedWeightParameter
 from vllm.utils.platform_utils import is_pin_memory_available
@@ -28,7 +24,6 @@ logger = init_logger(__name__)
 
 _NUM_THREADS = 16
 _CHUNK_BYTES = 16 << 20
-_SNAPSHOT_ALIGN = 64
 
 
 def _tensors(name: str, tensor: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
@@ -200,124 +195,3 @@ def compute_tensor_digests(
 def zero_weights(model: nn.Module) -> None:
     for _, weight in _weights(model):
         weight.data.zero_()
-
-
-def _json_float(value: float) -> float | None:
-    return value if math.isfinite(value) else None
-
-
-def _padded(nbytes: int, align: int = _SNAPSHOT_ALIGN) -> int:
-    return (nbytes + align - 1) // align * align
-
-
-class WeightSnapshot:
-    """Host mmap-backed snapshot for quantization-aware numeric comparison.
-
-    Copies all parameters into one 64-byte-aligned anonymous mmap arena so the
-    entire snapshot is released cleanly via one `munmap` once comparison passes
-    or `clear()` is called.
-    """
-
-    def __init__(self) -> None:
-        self._mmap: mmap.mmap | None = None
-        self._arena: torch.Tensor | None = None
-        self._tensors: dict[str, torch.Tensor] | None = None
-
-    @property
-    def active(self) -> bool:
-        return self._tensors is not None
-
-    def clear(self) -> None:
-        mm = self._mmap
-        self._tensors = None
-        self._arena = None
-        self._mmap = None
-        if mm is not None:
-            mm.close()
-
-    def __del__(self) -> None:
-        with contextlib.suppress(Exception):
-            self.clear()
-
-    def capture(self, model: nn.Module) -> None:
-        """Capture all model parameters into a fresh host mmap arena."""
-        named_tensors = [(name, t.detach()) for name, t in _weights(model)]
-        if len({name for name, _ in named_tensors}) != len(named_tensors):
-            raise ValueError("Duplicate parameter names encountered during snapshot")
-
-        total_bytes = max(
-            sum(_padded(t.nbytes) for _, t in named_tensors), _SNAPSHOT_ALIGN
-        )
-        new_mmap = mmap.mmap(-1, total_bytes)
-        new_arena: torch.Tensor | None = None
-        new_tensors: dict[str, torch.Tensor] = {}
-        try:
-            new_arena = torch.frombuffer(new_mmap, dtype=torch.uint8)
-            offset = 0
-            for name, tensor in named_tensors:
-                nbytes = tensor.nbytes
-                if nbytes == 0:
-                    view = torch.empty(tensor.shape, dtype=tensor.dtype)
-                else:
-                    raw_view = new_arena[offset : offset + nbytes]
-                    view = raw_view.view(tensor.dtype).view(tensor.shape)
-                    view.copy_(tensor)
-                    offset += _padded(nbytes)
-                new_tensors[name] = view
-        except BaseException:
-            new_tensors.clear()
-            new_arena = None
-            new_mmap.close()
-            raise
-
-        # Publish atomically only after every copy succeeded.
-        self.clear()
-        self._mmap = new_mmap
-        self._arena = new_arena
-        self._tensors = new_tensors
-
-    def compare(
-        self, model: nn.Module, *, allow_quant_error: bool = False
-    ) -> dict[str, dict[str, float | int | None]]:
-        """Compare `model` against the captured snapshot.
-
-        Returns a mapping of mismatched parameter names to error diagnostics
-        (`max_abs_err`, `mean_abs_err`, `num_exceed`). Non-finite errors are
-        encoded as `None` for strict JSON compatibility. Automatically releases
-        the snapshot arena when comparison succeeds with no mismatches.
-        """
-        if self._tensors is None:
-            raise RuntimeError("No weight snapshot captured; call action='snapshot'")
-
-        quantized_plan = build_quantized_plan(model)
-        actual_weights = dict(_weights(model))
-        expect_entries = list(build_check_entries(self._tensors, quantized_plan))
-        actual_entries = list(build_check_entries(actual_weights, quantized_plan))
-
-        mismatches: dict[str, dict[str, float | int | None]] = {}
-        if [e.name for e in expect_entries] != [a.name for a in actual_entries]:
-            expect_names = {e.name for e in expect_entries}
-            actual_names = {a.name for a in actual_entries}
-            for missing in sorted(expect_names ^ actual_names):
-                mismatches[missing] = {
-                    "max_abs_err": None,
-                    "mean_abs_err": None,
-                    "num_exceed": -1,
-                }
-            return mismatches
-
-        for expect_entry, actual_entry in zip(
-            expect_entries, actual_entries, strict=True
-        ):
-            res = compare_weights(expect_entry.comparable, actual_entry.comparable)
-            if res.equal or (allow_quant_error and res.num_exceed == 0):
-                continue
-            mismatches[expect_entry.name] = {
-                "max_abs_err": _json_float(res.max_abs_err),
-                "mean_abs_err": _json_float(res.mean_abs_err),
-                "num_exceed": res.num_exceed,
-            }
-
-        if not mismatches:
-            self.clear()
-        return mismatches

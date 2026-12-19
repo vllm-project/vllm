@@ -12,7 +12,6 @@ from vllm.config import ParallelConfig
 from vllm.model_executor import parameter
 from vllm.model_executor.model_loader import weight_checksum
 from vllm.model_executor.model_loader.weight_checksum import (
-    WeightSnapshot,
     compute_tensor_digests,
     zero_weights,
 )
@@ -261,51 +260,3 @@ def test_canonical_digests_match_across_fp8_scale_encodings():
     assert d_fp32 == d_e8m0 == d_packed
     # Raw digests still see distinct scale encodings.
     assert compute_tensor_digests(m_fp32) != compute_tensor_digests(m_packed)
-
-
-def test_weight_snapshot_ulp_tolerance_and_auto_release():
-    torch.manual_seed(0)
-    ref_w = torch.randn(128, 128) * 0.02
-    s1 = (ref_w.abs().amax() / 448.0).reshape(1, 1)
-    s2 = s1 * 1.001
-    q1 = (ref_w / s1).to(torch.float8_e4m3fn)
-    q2 = (ref_w / s2).to(torch.float8_e4m3fn)
-    bias = torch.ones(128, dtype=torch.bfloat16)
-
-    model = _make_fp8_block_model(q1, s1, bias)
-    snap = WeightSnapshot()
-    with pytest.raises(RuntimeError, match="No weight snapshot captured"):
-        snap.compare(model)
-
-    snap.capture(model)
-    assert snap.active
-
-    # Re-quantized weight differs bitwise, so strict compare fails and keeps snapshot.
-    model.proj.weight.data.copy_(q2)
-    model.proj.weight_scale_inv.data.copy_(s2)
-    strict_diff = snap.compare(model, allow_quant_error=False)
-    assert set(strict_diff) == {"proj.weight"}
-    assert strict_diff["proj.weight"]["num_exceed"] == 0
-    assert snap.active
-
-    # With allow_quant_error=True, ULP-bounded diff passes and releases snapshot.
-    assert snap.compare(model, allow_quant_error=True) == {}
-    assert not snap.active
-
-    # Unquantized tensors are never relaxed even when allow_quant_error=True.
-    snap.capture(model)
-    model.proj.bias.data.add_(1.0)
-    bias_diff = snap.compare(model, allow_quant_error=True)
-    assert set(bias_diff) == {"proj.bias"}
-    assert bias_diff["proj.bias"]["num_exceed"] == 128
-
-    # FP8 NaN corruption exceeds tolerance and stays JSON-safe (None for non-finite).
-    model.proj.bias.data.copy_(bias)
-    bad_q = q2.clone().view(torch.uint8)
-    bad_q[0, 0] = 0x7F  # float8_e4m3fn NaN
-    model.proj.weight.data.copy_(bad_q.view(torch.float8_e4m3fn))
-    nan_diff = snap.compare(model, allow_quant_error=True)
-    assert set(nan_diff) == {"proj.weight"}
-    assert nan_diff["proj.weight"]["num_exceed"] >= 1
-    assert nan_diff["proj.weight"]["max_abs_err"] is None
-    snap.clear()

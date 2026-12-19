@@ -458,8 +458,9 @@ def test_mtp_draft_lm_head_quantization(
     greedy outputs match stock MTP and acceptance stays within 10%."""
     prompts = get_test_prompts(mm_enabled=False)
     results = {}
-    # NVFP4 needs a CUDA W4A16 kernel.
-    quants = (None, "fp8", "nvfp4") if current_platform.is_cuda() else (None, "fp8")
+    quants = [None, "fp8_per_channel"]
+    if current_platform.is_cuda():  # NVFP4 needs a CUDA W4A16 kernel.
+        quants.append("nvfp4_weight_only")
     for quant in quants:
         with vllm_runner(
             "Qwen/Qwen3.5-0.8B-Base",
@@ -467,11 +468,8 @@ def test_mtp_draft_lm_head_quantization(
             enable_chunked_prefill=None,
             max_model_len=2048,
             limit_mm_per_prompt={"image": 0, "video": 0},
-            speculative_config={
-                "method": "mtp",
-                "num_speculative_tokens": 3,
-                "draft_lm_head_quantization": quant,
-            },
+            speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+            quantization_config={"draft_lm_head": quant} if quant else None,
             disable_log_stats=False,
         ) as runner:
             outputs = runner.llm.chat(prompts, sampling_config)
@@ -485,7 +483,7 @@ def test_mtp_draft_lm_head_quantization(
             # Not bit-exact: a different acceptance length changes the target's
             # verify batch shapes, which can flip a near-tied greedy token.
             required_matches=int(0.8 * len(ref_outputs)) + 1,
-            context=f"draft_lm_head_quantization={quant}",
+            context=f"draft_lm_head={quant}",
         )
         assert al >= 0.9 * ref_al, (
             f"{quant}: acceptance length {al:.3f} vs {ref_al:.3f}"

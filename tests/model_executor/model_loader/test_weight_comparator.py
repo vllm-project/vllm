@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for quantization-aware weight comparison."""
+"""Unit tests for quantization-aware canonical weight dequantization."""
 
 from types import SimpleNamespace
 
@@ -10,12 +10,10 @@ import torch.nn as nn
 
 from vllm.model_executor.model_loader import weight_comparator
 from vllm.model_executor.model_loader.weight_comparator import (
-    ComparableWeight,
     Fp8BlockComparable,
     RawComparable,
     build_check_entries,
     build_quantized_plan,
-    compare_weights,
     select_comparable_weight,
 )
 
@@ -76,18 +74,12 @@ def _pack_ue8m0_int32(
     return fp32_exact, packed
 
 
-def test_quant_ulp_matches_bruteforce_fp8_spacing():
-    for dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-        all_bits = torch.arange(256, dtype=torch.uint8).view(dtype)
-        vals = all_bits.to(torch.float32)
-        magnitudes = torch.unique(vals[torch.isfinite(vals) & (vals >= 0)])
-        spacing = magnitudes[1:] - magnitudes[:-1]
-        expected = torch.cat([spacing, spacing[-1:]])
-        got = ComparableWeight._quant_ulp(magnitudes.to(dtype))
-        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+def _materialize_canonical(comp: weight_comparator.ComparableWeight) -> torch.Tensor:
+    chunks = [chunk.reshape(-1) for chunk in comp.iter_canonical_chunks(comp.device)]
+    return torch.cat(chunks)
 
 
-def test_fp8_block_identical_and_ue8m0_encodings_compare_equal():
+def test_fp8_block_canonical_chunks_match_across_scale_encodings():
     torch.manual_seed(0)
     weight = torch.randn(256, 256) * 0.02
     q, s_raw = _quantize_block_fp8(weight)
@@ -99,88 +91,68 @@ def test_fp8_block_identical_and_ue8m0_encodings_compare_equal():
         .view(torch.float8_e8m0fnu)
     )
 
-    ref = Fp8BlockComparable(q, s_fp32, block_size=(128, 128))
+    ref = _materialize_canonical(Fp8BlockComparable(q, s_fp32, block_size=(128, 128)))
     for alt_scale in (s_fp32.clone(), s_e8m0, s_packed, s_packed_repeated):
-        res = compare_weights(
-            ref, Fp8BlockComparable(q.clone(), alt_scale, block_size=(128, 128))
+        got = _materialize_canonical(
+            Fp8BlockComparable(q.clone(), alt_scale, block_size=(128, 128))
         )
-        assert res.equal
-        assert (res.max_abs_err, res.mean_abs_err, res.num_exceed) == (0.0, 0.0, 0)
+        assert torch.equal(got, ref)
 
 
-def test_fp8_block_ulp_tolerance_accepts_requant_and_rejects_corruption_or_nan():
+def test_unpack_deepgemm_ue8m0_rejects_non_uniform_rows():
     torch.manual_seed(0)
     weight = torch.randn(256, 256) * 0.02
-    e_q, e_s = _quantize_block_fp8(weight, scale_margin=1.0)
-    a_q, a_s = _quantize_block_fp8(weight, scale_margin=1.001)
+    q, s_raw = _quantize_block_fp8(weight)
+    _, s_packed_repeated = _pack_ue8m0_int32(s_raw, repeat_rows_to=256)
 
-    res = compare_weights(Fp8BlockComparable(e_q, e_s), Fp8BlockComparable(a_q, a_s))
-    assert not res.equal
-    assert res.max_abs_err > 0.0
-    assert res.num_exceed == 0
-
-    bad_q = a_q.clone().view(torch.uint8)
-    bad_q[::50] += 8  # jumps a binade and introduces FP8 NaNs
-    bad_res = compare_weights(
-        Fp8BlockComparable(e_q, e_s),
-        Fp8BlockComparable(bad_q.view(torch.float8_e4m3fn), a_s),
-    )
-    assert not bad_res.equal
-    assert bad_res.num_exceed > 0
+    corrupted = s_packed_repeated.clone().view(torch.uint8)
+    corrupted[1, 0] ^= 1  # differs from row 0 within the same 128-row block
+    comp = Fp8BlockComparable(q, corrupted.view(torch.int32), block_size=(128, 128))
+    with pytest.raises(ValueError, match="not constant within 128-row blocks"):
+        list(comp.iter_canonical_chunks(q.device))
 
 
-def test_fp8_block_partial_trailing_block_and_3d_experts(monkeypatch):
+def test_fp8_block_partial_trailing_block_chunked_and_3d_experts(monkeypatch):
     torch.manual_seed(1)
     # 3 * 128 + 64 rows: partial last row-block (like fused_qkv_a_proj_with_mqa).
     weight = torch.randn(3 * 128 + 64, 256) * 0.02
-    e_q, e_s = _quantize_block_fp8(weight, scale_margin=1.0)
-    a_q, a_s = _quantize_block_fp8(weight, scale_margin=1.001)
-    s_fp32, s_packed = _pack_ue8m0_int32(e_s, repeat_rows_to=3 * 128 + 64)
+    q, s_raw = _quantize_block_fp8(weight)
+    s_fp32, s_packed = _pack_ue8m0_int32(s_raw, repeat_rows_to=3 * 128 + 64)
 
-    res_packed = compare_weights(
-        Fp8BlockComparable(e_q, s_fp32),
-        Fp8BlockComparable(e_q.clone(), s_packed, block_size=(128, 128)),
+    ref = _materialize_canonical(Fp8BlockComparable(q, s_fp32))
+    packed_got = _materialize_canonical(
+        Fp8BlockComparable(q.clone(), s_packed, block_size=(128, 128))
     )
-    assert res_packed.equal
-
-    reference = compare_weights(
-        Fp8BlockComparable(e_q, e_s), Fp8BlockComparable(a_q, a_s)
-    )
-    assert not reference.equal
-    assert reference.num_exceed == 0
+    assert torch.equal(packed_got, ref)
 
     monkeypatch.setattr(weight_comparator, "CHUNK_NUMEL", 128 * 128)
-    chunked = compare_weights(
-        Fp8BlockComparable(e_q, e_s), Fp8BlockComparable(a_q, a_s)
-    )
-    assert (chunked.equal, chunked.max_abs_err, chunked.num_exceed) == (
-        reference.equal,
-        reference.max_abs_err,
-        reference.num_exceed,
-    )
-    assert chunked.mean_abs_err == pytest.approx(reference.mean_abs_err, abs=1e-7)
+    chunked_got = _materialize_canonical(Fp8BlockComparable(q, s_fp32))
+    assert torch.equal(chunked_got, ref)
 
     # 3D MoE expert tensor shape [E, N, K].
     w3 = torch.randn(256, 256) * 0.02
     q2, s2 = _quantize_block_fp8(w3)
     q3 = q2.reshape(2, 128, 256).contiguous()
-    s3 = s2.reshape(2, 1, 2).contiguous()
-    res3 = compare_weights(
-        Fp8BlockComparable(q3, s3, block_size=(128, 128)),
-        Fp8BlockComparable(q3.clone(), s3.clone(), block_size=(128, 128)),
+    s3_fp32, s3_packed = _pack_ue8m0_int32(s2.reshape(2, 1, 2).contiguous())
+    moe_fp32 = _materialize_canonical(
+        Fp8BlockComparable(q3, s3_fp32, block_size=(128, 128))
     )
-    assert res3.equal
+    moe_packed = _materialize_canonical(
+        Fp8BlockComparable(q3.clone(), s3_packed, block_size=(128, 128))
+    )
+    assert torch.equal(moe_fp32, moe_packed)
 
 
-def test_raw_comparable_chunked_matches_unchunked(monkeypatch):
-    expect = RawComparable(torch.zeros(10))
-    actual = RawComparable(torch.arange(10.0))
+def test_raw_comparable_chunked_matches_tensor(monkeypatch):
+    tensor = torch.arange(10.0)
     monkeypatch.setattr(weight_comparator, "CHUNK_NUMEL", 3)
-    res = compare_weights(expect, actual)
-    assert not res.equal
-    assert res.max_abs_err == 9.0
-    assert res.mean_abs_err == 4.5
-    assert res.num_exceed == 9
+    got = _materialize_canonical(RawComparable(tensor))
+    assert torch.equal(got, tensor)
+
+    empty = torch.empty((0, 4), dtype=torch.bfloat16)
+    got_empty = _materialize_canonical(RawComparable(empty))
+    assert got_empty.numel() == 0
+    assert got_empty.dtype == torch.bfloat16
 
 
 def test_select_comparable_weight_and_build_plan():

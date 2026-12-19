@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Quantization-aware weight comparison and canonical dequantization."""
+"""Quantization-aware canonical dequantization for weight checksums."""
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import NamedTuple
@@ -17,14 +17,6 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 CHUNK_NUMEL = 64 * 1024 * 1024
 
 
-class CompareResult(NamedTuple):
-    equal: bool
-    max_abs_err: float
-    mean_abs_err: float
-    # Count of elements exceeding combined per-side tolerance (including NaN).
-    num_exceed: int
-
-
 class QuantizedWeight(NamedTuple):
     comparable_cls: type["ComparableWeight"]
     scale_name: str
@@ -39,18 +31,6 @@ class CheckEntry(NamedTuple):
 class ComparableWeight:
     """Base comparable weight; one subclass per precision or raw tensor."""
 
-    @staticmethod
-    def _quant_ulp(w_q: torch.Tensor) -> torch.Tensor:
-        """Per-element ULP of `w_q` in its own floating-point dtype."""
-        finfo = torch.finfo(w_q.dtype)
-        x = w_q.to(torch.float32).abs()
-        # frexp: x = m * 2^e with m in [0.5, 1), so 2^(e - 1) is the binade base.
-        _, exponent = torch.frexp(x)
-        binade = torch.exp2((exponent - 1).to(torch.float32))
-        # Zeros and subnormals share the spacing of the smallest normal binade.
-        binade = binade.masked_fill(x < finfo.smallest_normal, finfo.smallest_normal)
-        return binade * finfo.eps
-
     @classmethod
     def from_quantized(
         cls,
@@ -62,12 +42,6 @@ class ComparableWeight:
 
     @property
     def device(self) -> torch.device:
-        raise NotImplementedError
-
-    def iter_chunks(
-        self, device: torch.device
-    ) -> Iterator[tuple[torch.Tensor, torch.Tensor | None]]:
-        """Yield `(dequantized_chunk, tol_chunk_or_none)` on `device`."""
         raise NotImplementedError
 
     def iter_canonical_chunks(
@@ -199,20 +173,6 @@ class Fp8BlockComparable(ComparableWeight):
                 r1 = min(r0 + rows, n)
                 yield q3[b, r0:r1], s3[b, r0 // block_n : -(-r1 // block_n)]
 
-    def iter_chunks(
-        self, device: torch.device
-    ) -> Iterator[tuple[torch.Tensor, torch.Tensor | None]]:
-        scale, block_size = self._resolve_scale_and_block_size()
-        for q, s_chunk in self._iter_quant_chunks(self.w_q, scale, block_size[0]):
-            q_dev = q.to(device)
-            s_dev = s_chunk.to(device)
-            yield (
-                dequant_block_fp8(q_dev, s_dev, block_size, out_dtype=torch.bfloat16),
-                dequant_block_fp8(
-                    self._quant_ulp(q_dev), s_dev, block_size, out_dtype=torch.float32
-                ),
-            )
-
     def iter_canonical_chunks(
         self, device: torch.device, dtype: torch.dtype = torch.bfloat16
     ) -> Iterator[torch.Tensor]:
@@ -224,7 +184,7 @@ class Fp8BlockComparable(ComparableWeight):
 
 
 class RawComparable(ComparableWeight):
-    """Bitwise-equal comparison on a raw tensor."""
+    """Raw tensor pass-through for unquantized parameters."""
 
     def __init__(self, tensor: torch.Tensor):
         self.tensor = tensor
@@ -236,71 +196,16 @@ class RawComparable(ComparableWeight):
     def device(self) -> torch.device:
         return self.tensor.device
 
-    def iter_chunks(
-        self, device: torch.device
-    ) -> Iterator[tuple[torch.Tensor, torch.Tensor | None]]:
-        flat = self.tensor.reshape(-1)
-        if flat.numel() == 0:
-            yield flat.to(device), None
-            return
-        for start in range(0, flat.numel(), CHUNK_NUMEL):
-            yield flat[start : start + CHUNK_NUMEL].to(device), None
-
     def iter_canonical_chunks(
         self, device: torch.device, dtype: torch.dtype = torch.bfloat16
     ) -> Iterator[torch.Tensor]:
         del dtype
-        for chunk, _ in self.iter_chunks(device):
-            yield chunk
-
-
-def compare_weights(
-    expect: ComparableWeight, actual: ComparableWeight
-) -> CompareResult:
-    """Chunked element-wise comparison in `ComparableWeight` space."""
-    equal = True
-    max_abs_err = torch.zeros((), dtype=torch.float32)
-    sum_abs_err = 0.0
-    num_exceed = 0
-    numel = 0
-    device = actual.device
-
-    for (expect_dq, expect_tol), (actual_dq, actual_tol) in zip(
-        expect.iter_chunks(device), actual.iter_chunks(device), strict=True
-    ):
-        if expect_dq.shape != actual_dq.shape:
-            raise ValueError(
-                f"Shape mismatch: expect={tuple(expect_dq.shape)} "
-                f"actual={tuple(actual_dq.shape)}"
-            )
-        chunk_numel = expect_dq.numel()
-        if chunk_numel == 0:
-            continue
-        numel += chunk_numel
-        abs_diff = (actual_dq.float() - expect_dq.float()).abs()
-        if torch.all(abs_diff == 0):
-            continue
-        equal = False
-        # |actual_dq - expect_dq| <= |actual_dq - w| + |expect_dq - w|
-        #                         <= actual_tol + expect_tol
-        tol: float | torch.Tensor = (
-            0.0 if expect_tol is None or actual_tol is None else expect_tol + actual_tol
-        )
-        chunk_max = abs_diff.max().cpu()
-        if torch.isnan(chunk_max):
-            max_abs_err = chunk_max
-        elif not torch.isnan(max_abs_err):
-            max_abs_err = torch.maximum(max_abs_err, chunk_max)
-        sum_abs_err += abs_diff.sum().item()
-        # `~(abs_diff <= tol)` rather than `abs_diff > tol` so NaN counts as exceeding.
-        num_exceed += int((~(abs_diff <= tol)).sum().item())
-
-    return CompareResult(
-        equal=equal,
-        max_abs_err=max_abs_err.item(),
-        mean_abs_err=sum_abs_err / max(numel, 1),
-        num_exceed=num_exceed,
-    )
+        flat = self.tensor.reshape(-1)
+        if flat.numel() == 0:
+            yield flat.to(device)
+            return
+        for start in range(0, flat.numel(), CHUNK_NUMEL):
+            yield flat[start : start + CHUNK_NUMEL].to(device)
 
 
 def select_comparable_weight(

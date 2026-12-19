@@ -319,16 +319,6 @@ class EngineClient(ABC):
         """Return rank-qualified weight digests from every worker of every engine."""
         raise NotImplementedError
 
-    async def snapshot_weights(self) -> None:
-        """Capture a host weight snapshot on every worker of every engine."""
-        raise NotImplementedError
-
-    async def compare_weight_snapshot(
-        self, *, allow_quant_error: bool = False
-    ) -> list[dict[str, dict[str, float | int | None]]]:
-        """Compare current weights against the captured snapshot on every worker."""
-        raise NotImplementedError
-
     async def handle_fault(
         self, fault_tolerance_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
@@ -355,6 +345,10 @@ class EngineClient(ABC):
 
     async def shutdown_weight_transfer_engine(self) -> None:
         """Release the trainer connection without shutting down inference."""
+        raise NotImplementedError
+
+    async def stage_weights(self, request: WeightTransferUpdateRequest) -> None:
+        """Stage the next version while serving; returns when staging is done."""
         raise NotImplementedError
 
     async def start_weight_update(self) -> None:

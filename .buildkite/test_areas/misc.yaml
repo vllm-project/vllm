@@ -714,6 +714,8 @@ steps:
   commands:
   - pytest -v -s tests/detokenizer
   - pytest -v -s -m 'not cpu_test' tests/multimodal
+  # test_video.py marks every test cpu_test, including its CUDA decoder tests.
+  - pytest -v -s tests/multimodal/test_video.py -k pynvvideocodec
   - pytest -v -s tests/utils_
   mirror:
     amd:

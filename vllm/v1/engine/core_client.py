@@ -393,6 +393,12 @@ class EngineCoreClient(ABC):
     ) -> list[_R]:
         raise NotImplementedError
 
+    async def stage_weights_async(self, update_info: Any) -> None:
+        raise NotImplementedError
+
+    async def staging_status_async(self) -> list[tuple[bool, str | None]]:
+        raise NotImplementedError
+
     async def handle_fault(
         self, fault_tolerance_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
@@ -801,17 +807,22 @@ class MPClient(EngineCoreClient):
             ]
 
             # Wait for ready messages from each engine on the input socket.
+            # There is no deadline unless one is set explicitly: the launcher
+            # already aborts startup if a local engine exits.
+            ready_timeout_ms = (
+                envs.VLLM_ENGINE_READY_TIMEOUT_S * 1000
+                if envs.is_set("VLLM_ENGINE_READY_TIMEOUT_S")
+                else None
+            )
             identities = set(self.core_engines)
             sync_input_socket = zmq.Socket.shadow(self.input_socket)
             while identities:
-                if not sync_input_socket.poll(
-                    timeout=VLLM_ENGINE_READY_TIMEOUT_S * 1000  # convert to ms
-                ):
+                if not sync_input_socket.poll(timeout=ready_timeout_ms):
                     raise TimeoutError(
                         f"Timed out waiting for engine core processes to "
                         f"start. This is often caused by slow weight loading "
                         f"for large models. Waited "
-                        f"{VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
+                        f"{envs.VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
                         f"VLLM_ENGINE_READY_TIMEOUT_S). To increase the "
                         f"timeout, set the environment variable: "
                         f"VLLM_ENGINE_READY_TIMEOUT_S=<seconds>"
@@ -1526,6 +1537,19 @@ class AsyncMPClient(MPClient):
             "collective_rpc", method, timeout, args, kwargs
         )
 
+    async def stage_weights_async(self, update_info: Any) -> None:
+        # Every engine, as the status poll checks every engine.
+        await self.call_utility_all_async(
+            "collective_rpc", "stage_weights", None, (), {"update_info": update_info}
+        )
+
+    async def staging_status_async(self) -> list[tuple[bool, str | None]]:
+        """`staging_status` of every worker of every engine."""
+        per_engine = await self.call_utility_all_async(
+            "collective_rpc", "staging_status", None, (), None
+        )
+        return [status for workers in per_engine for status in workers]
+
     async def compute_weight_checksums_async(
         self, *, canonical: bool = False
     ) -> list[dict[str, str]]:
@@ -1535,17 +1559,6 @@ class AsyncMPClient(MPClient):
             per_engine = await self.call_utility_all_async(
                 "compute_weight_checksums", True
             )
-        return [worker for workers in per_engine for worker in workers]
-
-    async def snapshot_weights_async(self) -> None:
-        await self.call_utility_all_async("snapshot_weights")
-
-    async def compare_weight_snapshot_async(
-        self, *, allow_quant_error: bool = False
-    ) -> list[dict[str, dict[str, float | int | None]]]:
-        per_engine = await self.call_utility_all_async(
-            "compare_weight_snapshot", allow_quant_error
-        )
         return [worker for workers in per_engine for worker in workers]
 
     async def handle_fault(
