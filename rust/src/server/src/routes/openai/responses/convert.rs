@@ -27,11 +27,11 @@ use vllm_text::{EffectiveSampling, SamplingParams};
 use super::tools::{ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, hoist_additional_tools};
 use super::types::{
     AgentMessageContentPart, InputTokensDetails, OutputTokensDetails, ResponseEchoFields,
-    ResponseInputAgentMessage, ResponseInputContentPart, ResponseInputItem, ResponseInputReasoning,
-    ResponseInputRole, ResponseItemStatus, ResponseMessageContent, ResponseObject,
-    ResponseTextConfig, ResponseTextFormat, ResponseToolChoice, ResponseToolChoiceObject,
-    ResponseTruncation, ResponseUsage, ResponsesInput, ResponsesReasoning, ResponsesRequest,
-    ResponsesResponse, ResponsesTool, ServiceTier,
+    ResponseInclude, ResponseInputAgentMessage, ResponseInputContentPart, ResponseInputItem,
+    ResponseInputReasoning, ResponseInputRole, ResponseItemStatus, ResponseMessageContent,
+    ResponseObject, ResponseTextConfig, ResponseTextFormat, ResponseToolChoice,
+    ResponseToolChoiceObject, ResponseTruncation, ResponseUsage, ResponsesInput,
+    ResponsesReasoning, ResponsesRequest, ResponsesResponse, ResponsesTool, ServiceTier,
 };
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error};
@@ -62,7 +62,7 @@ pub(crate) struct ResponseMeta {
     pub previous_response_id: Option<String>,
     pub reasoning: Option<ResponsesReasoning>,
     pub service_tier: ServiceTier,
-    pub top_logprobs: Option<i32>,
+    pub top_logprobs: i32,
     pub text: Option<ResponseTextConfig>,
     pub truncation: ResponseTruncation,
 }
@@ -75,6 +75,9 @@ pub(crate) struct PreparedResponsesRequest {
     pub meta: ResponseMeta,
     /// Whether reasoning items appear in the output.
     pub include_reasoning: bool,
+    /// The ranked candidates per sampled token of the answer's `output_text`
+    /// parts, when `include` selects their logprobs.
+    pub output_text_top_logprobs: Option<usize>,
     /// Maps called tool names back to namespaced functions in the output.
     pub tool_names: ResponsesToolNames,
     pub chat_request: ChatRequest,
@@ -117,7 +120,7 @@ pub(crate) fn prepare_responses_request(
         top_logprobs,
         text,
         truncation,
-        include: _,
+        include,
         presence_penalty,
         frequency_penalty,
         repetition_penalty,
@@ -225,6 +228,14 @@ pub(crate) fn prepare_responses_request(
     let truncation = truncation.unwrap_or_default();
     let prompt_truncation = response_prompt_truncation(truncation)?;
 
+    // Validated to 0–20. The engine scores tokens only for a selected part,
+    // which is always visible: `include_reasoning` hides reasoning only.
+    let top_logprobs = top_logprobs.unwrap_or(0);
+    let output_text_logprobs = include
+        .iter()
+        .flatten()
+        .any(|value| *value == ResponseInclude::OutputTextLogprobs);
+
     let chat_request = ChatRequest {
         request_id: request_id.clone(),
         messages,
@@ -237,7 +248,7 @@ pub(crate) fn prepare_responses_request(
             max_tokens: max_output_tokens,
             min_tokens,
             thinking_token_budget,
-            logprobs: None,
+            logprobs: output_text_logprobs.then_some(top_logprobs),
             prompt_logprobs: None,
             prompt_logprob_token_ids: None,
             prompt_logprob_start: None,
@@ -288,6 +299,7 @@ pub(crate) fn prepare_responses_request(
         session_id,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: false,
+        attach_logprobs_to_blocks: output_text_logprobs,
     };
 
     let meta = ResponseMeta {
@@ -309,6 +321,7 @@ pub(crate) fn prepare_responses_request(
         request_id,
         meta,
         include_reasoning,
+        output_text_top_logprobs: output_text_logprobs.then_some(top_logprobs as usize),
         tool_names,
         chat_request,
     })

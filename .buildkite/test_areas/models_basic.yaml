@@ -459,7 +459,8 @@ steps:
   - vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/
   - vllm/distributed/mooncake_store.py
   - vllm/v1/simple_kv_offload/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/model_executor/layers/mamba/
   - tests/models/kimi_k3/test_prefix_cache.py
   - .buildkite/scripts/check-kv-connectors.sh
@@ -554,14 +555,17 @@ steps:
   timeout_in_minutes: 20
   device: h200_35gb
   source_file_dependencies:
+  - vllm/models/deepseek_v32/nvidia/glm53_decode/
   - vllm/models/glm5next/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/model_executor/model_loader/reload/
+  - tests/models/deepseek_v32/test_glm53_decode_kernels.py
   - tests/models/glm5next/
   - vllm/model_executor/layers/mamba/checkpoint.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/glm5next
+    - pytest -v -s tests/models/deepseek_v32/test_glm53_decode_kernels.py -m 'not distributed'
   mirror:
     amd:
       automatic_shard: true
@@ -904,17 +908,20 @@ steps:
   device: h100
   num_devices: 4
   source_file_dependencies:
+  - vllm/models/deepseek_v32/nvidia/glm53_decode/
   - vllm/models/glm5next/nvidia/specialized_decode/
   - vllm/models/glm5next/common/mtp.py
   - vllm/models/glm5next/nvidia/sparse_indexer.py
   - vllm/models/common/ops/moe_tail_fusion/
   - vllm/model_executor/layers/fused_moe/experts/triton_moe.py
   - vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py
+  - tests/models/deepseek_v32/test_glm53_decode_kernels.py
   - tests/models/glm5next/
   working_dir: "/vllm-workspace/"
   commands:
   # Single-GPU specialized_decode tests already run in glm5next-unit-tests on h200_35gb.
   - pytest -v -s tests/models/glm5next -k specialized_decode -m distributed
+  - pytest -v -s tests/models/deepseek_v32/test_glm53_decode_kernels.py -m distributed
 
 - label: ":nvidia: (4xB200) GLM-5.3-Flash Specialized Decode"
   key: glm5next-nvidia-specialized-decode-4xb200
@@ -977,11 +984,14 @@ steps:
   source_file_dependencies:
   - vllm/models/mistral/
   - tests/models/mistral/
+  - tests/models/test_initialization.py
+  - tests/models/registry.py
   working_dir: "/vllm-workspace/"
   commands:
   - >-
     pytest -v -s tests/models/mistral
     --ignore=tests/models/mistral/mistral_large4/amd_specialized_decode
+  - pytest -v -s tests/models/test_initialization.py -k Mistral5
   mirror:
     amd:
       automatic_shard: true
