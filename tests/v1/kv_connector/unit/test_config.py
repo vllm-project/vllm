@@ -113,6 +113,7 @@ def _build_config(
     enable_sleep_mode: bool = False,
     enable_cumem_allocator: bool = False,
     checkpoint_prepare_on_startup: bool = False,
+    indexer_cache_sharding: str = "off",
 ) -> VllmConfig:
     """Build a VllmConfig that exercises _verify_kv_transfer_compat without
     requiring a real model (avoids HF downloads in CI)."""
@@ -129,6 +130,9 @@ def _build_config(
     )
     cfg = VllmConfig.__new__(VllmConfig)
     cfg.kv_transfer_config = kv_transfer_config
+    cfg.attention_config = SimpleNamespace(
+        indexer_cache_sharding=indexer_cache_sharding
+    )
     cfg.model_config = SimpleNamespace(
         enable_sleep_mode=enable_sleep_mode,
         enable_cumem_allocator=(enable_cumem_allocator or enable_sleep_mode),
@@ -218,6 +222,20 @@ def test_kv_connectors_opt_in_to_process_checkpoints(
     )
     connector_cls = KVConnectorFactory.get_connector_class(config.kv_transfer_config)
     assert connector_cls.supports_checkpoint(config) == supported
+
+
+@pytest.mark.parametrize(
+    ("kv_connector", "roles"),
+    [("NixlConnector", None), ("MultiConnector", ["kv_consumer"])],
+)
+def test_block_owned_index_cache_refuses_kv_connector(kv_connector, roles):
+    children = [{"kv_connector": "NixlConnector", "kv_role": r} for r in roles or []]
+    with pytest.raises(ValueError, match=f"^{kv_connector} as kv_both cannot load"):
+        _build_config(
+            kv_connector=kv_connector,
+            kv_connector_extra_config={"connectors": children} if roles else {},
+            indexer_cache_sharding="block",
+        )
 
 
 def test_mooncake_store_supports_sleep_with_explicit_rdma(monkeypatch, tmp_path):

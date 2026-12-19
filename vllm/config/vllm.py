@@ -1527,6 +1527,24 @@ class VllmConfig:
                     "sleep mode."
                 )
 
+        if (
+            self.attention_config.indexer_cache_sharding == "block"
+            and self.kv_transfer_config.is_kv_consumer
+        ):
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
+            )
+
+            connector_cls = KVConnectorFactory.get_connector_class(
+                self.kv_transfer_config
+            )
+            if not connector_cls.supports_block_owned_cache(self.kv_transfer_config):
+                raise ValueError(
+                    f"{self.kv_transfer_config.kv_connector} as "
+                    f"{self.kv_transfer_config.kv_role} cannot load KV into a "
+                    "block-owned index cache (indexer_cache_sharding='block')."
+                )
+
         # PyTorch's expandable_segments allocator uses CUDA VMM, which can
         # remap a virtual address range to different physical pages over the
         # engine's lifetime. KV connectors that pin KV cache memory (e.g.

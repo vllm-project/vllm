@@ -142,6 +142,11 @@ class KVBlockZeroer:
         self._meta: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None
         ) = None
+        # Layers whose blocks are split across TP ranks: (world, rank, meta)
+        # over this rank's pages, one per slot.
+        self._owned: tuple[int, int, tuple] | None = None
+        owned_segs: list[tuple[int, int]] = []
+        owned_world = 1
 
         if runner_only_attn_layers is None:
             runner_only_attn_layers = set()
@@ -173,6 +178,10 @@ class KVBlockZeroer:
                 if kv.device.type != self.device.type:
                     continue
                 dp = kv.data_ptr()
+                if spec.owned_block_world > 1:
+                    owned_world = spec.owned_block_world
+                    owned_segs.append((dp, kv.stride(0) * kv.element_size()))
+                    continue
 
                 assert kv.shape[0] % num_blocks == 0, (
                     f"{layer_name}: {kv.shape[0]} kernel blocks is not a "
@@ -215,13 +224,28 @@ class KVBlockZeroer:
                         seg_block_strides.append(logical_block_stride_bytes // 4)
                         seg_page_sizes.append(kernel_page_bytes // 4)
 
-        if not seg_addrs:
-            self._meta = None
-            return
+        if seg_addrs:
+            self._meta = self._build_meta(seg_addrs, seg_block_strides, seg_page_sizes)
+        if owned_segs:
+            from vllm.distributed import get_tensor_model_parallel_rank
 
+            addrs, pages = zip(*owned_segs)
+            words = [page // 4 for page in pages]
+            self._owned = (
+                owned_world,
+                get_tensor_model_parallel_rank(),
+                self._build_meta(list(addrs), words, words),
+            )
+
+    def _build_meta(
+        self,
+        seg_addrs: list[int],
+        seg_block_strides: list[int],
+        seg_page_sizes: list[int],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int]:
         max_page_size_el = max(seg_page_sizes)
         blk_size = min(1 << (max_page_size_el - 1).bit_length(), 1024)
-        self._meta = (
+        return (
             torch.tensor(seg_addrs, dtype=torch.uint64, device=self.device),
             torch.tensor(seg_block_strides, dtype=torch.int64, device=self.device),
             torch.tensor(seg_page_sizes, dtype=torch.int64, device=self.device),
@@ -232,7 +256,14 @@ class KVBlockZeroer:
 
     def zero_block_ids(self, block_ids: list[int]) -> None:
         """Zero the KV cache memory for the given block IDs."""
-        if not block_ids or self._meta is None:
+        if self._owned is not None:
+            world, rank, meta = self._owned
+            self._zero(meta, [b // world for b in block_ids if b % world == rank])
+        if self._meta is not None:
+            self._zero(self._meta, block_ids)
+
+    def _zero(self, meta: tuple, block_ids: list[int]) -> None:
+        if not block_ids:
             return
         (
             seg_addrs,
@@ -241,7 +272,7 @@ class KVBlockZeroer:
             max_chunks,
             blk_size,
             n_segs,
-        ) = self._meta
+        ) = meta
         n_blocks = len(block_ids)
         idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
         grid = (n_blocks, n_segs, max_chunks)

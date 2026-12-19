@@ -351,6 +351,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     @classmethod
+    def supports_block_owned_cache(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        child_args: list[dict[str, Any]] = [
+            {"engine_id": kv_transfer_config.engine_id, **c}
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        children = [KVTransferConfig(**c) for c in child_args]
+        return bool(children) and all(
+            KVConnectorFactory.get_connector_class(c).supports_block_owned_cache(c)
+            for c in children
+        )
+
+    @classmethod
     def requests_sliding_window_replay(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:

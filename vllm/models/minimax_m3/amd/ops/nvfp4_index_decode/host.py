@@ -8,6 +8,7 @@ import torch
 
 from vllm.models.minimax_m3.amd.ops.flydsl_utils import run_compiled
 from vllm.models.minimax_m3.amd.ops.nvfp4_index_prefill.host import nvfp4_e4m3_lut
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 
 from . import kernel as _kernel
@@ -156,10 +157,10 @@ def minimax_m3_nvfp4_index_score_decode(
 
 
 @functools.cache
-def _get_kernel_cp_push(query_len: int, ch: int):
+def _get_kernel_cp_push(query_len: int, ch: int, owned: bool):
     from . import kernel_cp_push
 
-    return kernel_cp_push.compile_score_push(query_len, ch)
+    return kernel_cp_push.compile_score_push(query_len, ch, owned)
 
 
 # 8-row (DSpark 7) requests: runs of 8 blocks on 512 workgroups. Half the
@@ -167,6 +168,89 @@ def _get_kernel_cp_push(query_len: int, ch: int):
 # 512 workgroups keep two a CU at the build's 3-waves-a-SIMD occupancy.
 CP8_CH = 8
 CP8_GRID = 512
+
+
+def _cp_ch(query_len: int) -> int:
+    from . import kernel_cp_push
+
+    return CP8_CH if query_len == 8 else kernel_cp_push.CP_CH
+
+
+@triton.jit(do_not_specialize=["width", "table_stride", "cols_stride"])
+def _owned_blocks_kernel(
+    table_ptr,
+    table_stride,
+    seq_lens_ptr,
+    width,
+    rank,
+    cols_ptr,
+    cols_stride,
+    ncols_ptr,
+    span_ptr,
+    BLK: tl.constexpr,
+    WORLD: tl.constexpr,
+    RUN: tl.constexpr,
+    CHUNK: tl.constexpr,
+):
+    q = tl.program_id(0)
+    nblk = tl.minimum(tl.cdiv(tl.load(seq_lens_ptr + q), BLK), width)
+    row = cols_ptr + q * cols_stride
+    first = nblk * 0
+    for r in tl.static_range(WORLD):
+        cnt = nblk * 0
+        for start in range(0, nblk, CHUNK):
+            j = start + tl.arange(0, CHUNK)
+            page = tl.load(table_ptr + q * table_stride + j, mask=j < nblk, other=0)
+            mine = (j < nblk) & (page % WORLD == r)
+            e = cnt + tl.cumsum(mine.to(tl.int32), 0) - 1
+            tl.store(row + first + e, j, mask=mine)
+            cnt += tl.sum(mine.to(tl.int32), 0)
+        span = tl.cdiv(cnt, RUN) * RUN
+        pad = tl.arange(0, RUN)
+        tl.store(row + first + cnt + pad, 0x7FFFFFFF, mask=pad < span - cnt)
+        tl.store(span_ptr + q, cnt | (first << 16), mask=rank == r)
+        first += span
+    tl.store(ncols_ptr + q, first)
+
+
+def minimax_m3_nvfp4_owned_blocks(
+    block_table: torch.Tensor,  # [num_reqs, >= width] int32
+    seq_lens: torch.Tensor,  # [>= num_reqs] int32
+    rank: int,
+    width: int,
+    query_len: int,
+    cols: torch.Tensor,  # [>= num_reqs, >= width + OWNED_PAD] int32
+    ncols: torch.Tensor,  # [>= num_reqs] int32
+    span: torch.Tensor,  # [>= num_reqs] int32
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Score columns of a block-owned cache (page % 4 == r on rank r): per
+    request, rank 0's blocks ascending, padded to whole runs of the push
+    scorer, then rank 1's, ... Returns each column's block (int32 max where
+    padding), the columns per request, and rank `rank`'s count | first column
+    << 16, the push scorer's `owned` with the columns."""
+    from . import kernel_cp_push as cp
+
+    n = block_table.shape[0]
+    assert block_table.dtype == seq_lens.dtype == torch.int32
+    assert cols.dtype == ncols.dtype == span.dtype == torch.int32
+    assert cols.shape[1] >= width + cp.OWNED_PAD and width + cp.OWNED_PAD < 1 << 16
+    if n:
+        _owned_blocks_kernel[(n,)](
+            block_table,
+            block_table.stride(0),
+            seq_lens,
+            width,
+            rank,
+            cols,
+            cols.stride(0),
+            ncols,
+            span,
+            BLK=cp.BLK,
+            WORLD=cp.WORLD,
+            RUN=_cp_ch(query_len),
+            CHUNK=1024,
+        )
+    return cols[:n], ncols[:n], span[:n]
 
 
 def minimax_m3_nvfp4_index_score_push_cp(
@@ -186,10 +270,14 @@ def minimax_m3_nvfp4_index_score_push_cp(
     iq_rows: int,
     grid: int = 0,
     query_len: int = 4,
+    owned: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """This rank's share of all four heads' decode scores, pushed to the heads'
     ranks; returns once every rank's scores have arrived. `query_len` rows a
-    request (4 or 8): an 8-row request scores both 4-row groups per page read."""
+    request (4 or 8): an 8-row request scores both 4-row groups per page read.
+    `owned` (columns, span from `minimax_m3_nvfp4_owned_blocks`): `index_cache`
+    holds only this rank's pages of a block-owned cache, and the scores land
+    in those columns."""
     from . import kernel_cp_push
 
     rows = iq.shape[0]
@@ -199,7 +287,7 @@ def minimax_m3_nvfp4_index_score_push_cp(
     assert iq.stride(1) == 1 and iq.stride(0) == kernel_cp_push.D
     num_reqs = rows // query_len
     assert num_reqs <= kernel_cp_push.MAX_REQS
-    ch = CP8_CH if query_len == 8 else kernel_cp_push.CP_CH
+    ch = _cp_ch(query_len)
     if not grid:
         if query_len == 8:
             grid = CP8_GRID
@@ -210,8 +298,14 @@ def minimax_m3_nvfp4_index_score_push_cp(
     if num_reqs == 0:
         return
     assert dest_bytes < 2**31 * 4, "score offsets must fit in int32 elements"
+    own_args = (0, 0, 0)
+    if owned is not None:
+        cols, span = owned
+        assert cols.dtype == span.dtype == torch.int32 and cols.stride(1) == 1
+        assert cols.shape[0] >= num_reqs and span.shape[0] >= num_reqs
+        own_args = (cols.data_ptr(), span.data_ptr(), int(cols.stride(0)))
     run_compiled(
-        _get_kernel_cp_push(query_len, ch),
+        _get_kernel_cp_push(query_len, ch, owned is not None),
         iq.data_ptr(),
         index_cache.data_ptr(),
         nvfp4_e4m3_lut(iq.device).data_ptr(),
@@ -232,5 +326,6 @@ def minimax_m3_nvfp4_index_score_push_cp(
         int(local_blocks),
         int(rank),
         int(grid),
+        *own_args,
         torch.cuda.current_stream(),
     )

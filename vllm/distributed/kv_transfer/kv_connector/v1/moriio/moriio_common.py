@@ -172,6 +172,9 @@ class MoRIIOAgentMetadata(
     # sliding-window group). WRITE peers cut sliding-window prompt spans from
     # it, so they must agree. None: a peer that does not advertise it.
     sliding_window_reaches: list[int] | None = None
+    # Layer name -> OwnedBlockLayout wire form: the peer keeps only its own
+    # blocks of these layers, so a producer writes those pages and no others.
+    owned_block_layouts: dict[str, list[int]] = {}
 
 
 def validate_peer_window_reaches(
@@ -536,6 +539,10 @@ class MoRIIOConstants:
 
     # ZMQ message types
     GET_META_MSG = b"get_meta_msg"
+    # Prefix of a metadata request's ZMQ routing id. A consumer with block-owned
+    # layers serves only requests that carry it: an older producer would write
+    # every page at its block id instead of its owner's slot.
+    HANDSHAKE_VERSION = b"moriio-handshake/2:"
     POP_DONE_RECV = b"pop_done_recv"
     OVER = b"OVER"
     COMPLETION_PREFIX = "cmpl"
@@ -799,7 +806,9 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
 
 
 @contextlib.contextmanager
-def zmq_ctx(socket_type: Any, addr: str) -> Generator[zmq.Socket]:
+def zmq_ctx(
+    socket_type: Any, addr: str, identity: bytes | None = None
+) -> Generator[zmq.Socket]:
     """Context manager for a ZMQ socket."""
     if socket_type not in (zmq.ROUTER, zmq.REQ, zmq.DEALER):
         raise ValueError(f"Unexpected socket type: {socket_type}")
@@ -808,7 +817,11 @@ def zmq_ctx(socket_type: Any, addr: str) -> Generator[zmq.Socket]:
     try:
         ctx = zmq.Context()  # type: ignore[attr-defined]
         yield make_zmq_socket(
-            ctx=ctx, path=addr, socket_type=socket_type, bind=socket_type == zmq.ROUTER
+            ctx=ctx,
+            path=addr,
+            socket_type=socket_type,
+            bind=socket_type == zmq.ROUTER,
+            identity=identity,
         )
     finally:
         if ctx is not None:

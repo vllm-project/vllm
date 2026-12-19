@@ -128,7 +128,23 @@ KINDS = [
 ]
 
 
-def _check_decode(kind, shape, pad=False):
+def _mapped(score, ql, gen):
+    """`mapped` operands for the rows' columns shuffled per request among 64
+    dead ones, then 16 past ncols naming block 0; those all score 1e30."""
+    heads, rows, width = score.shape
+    perm = torch.stack(
+        [torch.randperm(width + 64, generator=gen) for _ in range(rows // ql)]
+    )
+    cmap = torch.cat([perm.where(perm < width, 2**31 - 1), 0 * perm[:, :16]], 1)
+    live = (cmap < width) & (torch.arange(cmap.shape[1]) < width + 64)
+    idx = cmap.clamp(max=width - 1).repeat_interleave(ql, 0).cuda()
+    moved = score.gather(2, idx.expand(heads, -1, -1))
+    moved = moved.where(live.repeat_interleave(ql, 0).cuda(), 1e30)
+    ncols = torch.full((rows // ql,), width + 64, dtype=torch.int32, device="cuda")
+    return moved, (cmap.int().cuda(), ncols)
+
+
+def _check_decode(kind, shape, pad=False, mapped=False):
     reqs, ql, msl, (lo, hi), nkv, heads = shape
     gen = torch.Generator().manual_seed(100 * KINDS.index(kind) + SHAPES.index(shape))
     seq = torch.randint(lo, hi + 1, (reqs,), generator=gen)
@@ -143,8 +159,11 @@ def _check_decode(kind, shape, pad=False):
     score, seq = score.cuda(), seq.int().cuda()
     ref = _aiter_topk(score, bt, seq, msl, nkv, pad, query_len=ql)
     topk, got = _topk_out(heads, reqs * ql, pad)
+    cols = None
+    if mapped:
+        score, cols = _mapped(score, ql, gen)
     minimax_m3_index_topk_decode_indices(
-        score, topk, seq, max_seq_len=msl, query_len=ql
+        score, topk, seq, max_seq_len=msl, query_len=ql, mapped=cols
     )
     torch.testing.assert_close(got, ref, rtol=0, atol=0)
 
@@ -159,6 +178,13 @@ def test_index_topk_decode_matches_aiter(kind, shape):
 @pytest.mark.parametrize("shape", [SHAPES[0], SHAPES[5]])
 def test_index_topk_decode_padded_output(kind, shape):
     _check_decode(kind, shape, pad=True)
+
+
+@pytest.mark.parametrize("kind", ["real", "ties", "equal", "neginf", "nan"])
+@pytest.mark.parametrize("shape", [SHAPES[0], SHAPES[2], SHAPES[6], SHAPES[12]])
+def test_index_topk_decode_mapped(kind, shape):
+    """Columns in any order through a map: the same ids, ties included."""
+    _check_decode(kind, shape, mapped=True)
 
 
 def test_index_topk_decode_all_padding():

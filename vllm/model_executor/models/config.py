@@ -127,6 +127,14 @@ class MiniMaxM3SparseConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.v1.kv_cache_interface import get_kv_quant_mode
 
+        if (
+            vllm_config.attention_config.indexer_cache_sharding == "block"
+            and not current_platform.is_rocm()
+        ):
+            raise ValueError(
+                "indexer_cache_sharding='block' is implemented only for the "
+                "MiniMax M3 NVFP4 indexer on ROCm."
+            )
         if not get_kv_quant_mode(vllm_config.cache_config.cache_dtype).is_nvfp4:
             return
         # The NVFP4 KV attention kernels (MSA's CUTLASS Q8KV4 prefill) need 16
