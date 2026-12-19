@@ -144,7 +144,7 @@ class HarmonyParser(DelegatingParser):
         if len(messages) <= self._num_processed_messages:
             return None
         msg = messages[self._num_processed_messages]
-        msg.recipient = self._normalize_recipient(msg.recipient)
+        msg.recipient = self._normalize_recipient(msg.recipient, msg.channel)
         self._num_processed_messages += 1
         return msg
 
@@ -259,7 +259,8 @@ class HarmonyParser(DelegatingParser):
         finished: bool,
     ) -> DeltaMessage | None:
         prev_recipient = self._normalize_recipient(
-            self._harmony_parser.current_recipient
+            self._harmony_parser.current_recipient,
+            self._harmony_parser.current_channel,
         )
         result = self.process_chunk(delta_token_ids)
         if finished:
@@ -356,7 +357,7 @@ class HarmonyParser(DelegatingParser):
                 continue
             channel = self._harmony_parser.current_channel
             recipient = self._normalize_recipient(
-                self._harmony_parser.current_recipient
+                self._harmony_parser.current_recipient, channel
             )
             delta = self._harmony_parser.last_content_delta or ""
             completed_message = self._poll_completed_message()
@@ -399,7 +400,9 @@ class HarmonyParser(DelegatingParser):
                 parser.process(token_id)
             except HarmonyError:
                 continue
-            recipient = self._normalize_recipient(parser.current_recipient)
+            recipient = self._normalize_recipient(
+                parser.current_recipient, parser.current_channel
+            )
             if self._is_reasoning_token(token_id, parser.current_channel, recipient):
                 count += 1
         return count
@@ -420,18 +423,25 @@ class HarmonyParser(DelegatingParser):
         return super().adjust_request(request)
 
     @staticmethod
-    def _normalize_recipient(recipient: str | None) -> str | None:
-        """Remove constrained formats misparsed into recipients by older Harmony."""
+    def _normalize_recipient(
+        recipient: str | None, channel: str | None = None
+    ) -> str | None:
+        """Drop misparsed constrained formats and final-channel content types."""
         if recipient is None:
             return None
 
         constrain_index = recipient.find("<|constrain|>")
-        if constrain_index == -1:
-            return recipient
-        return recipient[:constrain_index].rstrip() or None
+        if constrain_index != -1:
+            recipient = recipient[:constrain_index].rstrip() or None
+        if channel == "final" and recipient in _FINAL_CONTENT_TYPES:
+            return None
+        return recipient
 
 
 _JSON_CONSTRAINS = [" json", " <|constrain|>json"]
+# The final channel header must use the canonical ``<|constrain|>`` form.
+_FINAL_JSON_CONSTRAINS = [" <|constrain|>json"]
+_FINAL_CONTENT_TYPES = frozenset({"json"})
 # Harmomy's stop tokens are <|return|>, <|call|>, <|endoftext|>
 # They are represented as "" since xgrammar disallows stop tokens while
 # under constraints, leading to bad or infinite generations.
@@ -540,7 +550,7 @@ def get_harmony_structural_tag(
                 content=_ANY_CONTENT,
                 end=_END_TAG,
             )
-            for constrain in _JSON_CONSTRAINS + [""]
+            for constrain in _FINAL_JSON_CONSTRAINS + [""]
         )
 
     return _assemble_tag(
@@ -568,7 +578,7 @@ def _adjust_output_format(
                     content=final_content,
                     end=_END_TAG,
                 )
-                for constrain in _JSON_CONSTRAINS
+                for constrain in _FINAL_JSON_CONSTRAINS
             ]
         )
     else:
