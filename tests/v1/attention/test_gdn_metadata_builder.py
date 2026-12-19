@@ -236,6 +236,11 @@ def test_gdn_build_classification(test_case: GDNBuildTestCase):
     assert meta.num_prefills == test_case.expected_num_prefills
     assert meta.num_prefill_tokens == test_case.expected_num_prefill_tokens
     assert meta.num_spec_decodes == test_case.expected_num_spec_decodes
+    if meta.num_prefills:
+        assert meta.non_spec_query_start_loc_cpu is not None
+        torch.testing.assert_close(
+            meta.non_spec_query_start_loc_cpu, meta.non_spec_query_start_loc
+        )
     if meta.spec_state_indices_tensor is not None:
         assert len(meta.spec_state_indices_tensor) == meta.num_spec_decodes
 
