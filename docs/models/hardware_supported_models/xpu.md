@@ -47,6 +47,7 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 | Qwen/QwQ-32B                                    | QwenForCausalLM                                  | BF16/Online FP8       |
 | deepseek-ai/DeepSeek-V2-Lite                    | DeepSeekForCausalLM                              | BF16/Online FP8       |
 | deepseek-ai/DeepSeek-V4-Flash                   | DeepseekV4ForCausalLM                            | BF16/Online FP8       |
+| RecursiveSI/flint                               | FlintForCausalLM                                 | BF16                  |
 | meta-llama/Llama-3.1-8B-Instruct                | LlamaForCausalLM                                 | BF16/Online FP8       |
 | microsoft/Phi-3.5-mini-instruct                 | Phi3ForCausalLM                                  | BF16/Online FP8       |
 | THUDM/GLM-4-9B-chat                             | GLMForCausalLM                                   | BF16/Online FP8       |
@@ -58,6 +59,13 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 | Qwen/Qwen1.5-14B-Chat                           | QwenForCausalLM                                  | BF16/Online FP8       |
 | Qwen/Qwen1.5-32B-Chat                           | QwenForCausalLM                                  | BF16/Online FP8       |
 | RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic | LlamaForCausalLM                                 | FP8                   |
+
+Note: RecursiveSI/flint runs with the BF16 checkpoint and a BF16 KV cache on the
+FLASH_ATTN backend only (no quantization, FP8 KV cache or `VLLM_BATCH_INVARIANT=1`).
+The full checkpoint needs `--tensor-parallel-size 4` or more on 32 GB cards.
+Pipeline parallelism on XPU needs `--enforce-eager` (with XPU graphs the engine hangs at
+start-up, [#74632](https://github.com/vllm-project/vllm/issues/74632)); decode context
+parallelism is not supported because Flint uses sliding-window attention.
 
 ### Multimodal Language Models
 
