@@ -60,6 +60,7 @@ _ALPHANUMERIC = ascii_letters + digits
 # Special token strings as emitted/decoded by MistralTokenizer.
 _TOOL_CALLS = SpecialTokens.tool_calls.value
 _ARGS = SpecialTokens.args.value
+_CALL_ID = SpecialTokens.call_id.value
 _THINK_START_SPECIAL = SpecialTokens.begin_think.value
 _THINK_END_SPECIAL = SpecialTokens.end_think.value
 
@@ -255,12 +256,14 @@ def mistral_config(
             **reasoning_terminals,
             "TOOL_CALLS": _TOOL_CALLS,
             "ARGS": _ARGS,
+            "CALL_ID": _CALL_ID,
             "OPEN_BRACE": _OPEN_BRACE,
         },
         token_id_terminals={
             **reasoning_token_id_terminals,
             "TOOL_CALLS": _TOOL_CALLS,
             "ARGS": _ARGS,
+            "CALL_ID": _CALL_ID,
         },
         transitions={
             **reasoning_transitions,
@@ -273,6 +276,18 @@ def mistral_config(
             ),
             # NAME→ARGS via explicit [ARGS] separator (v11+): consumed, no events.
             (ParserState.TOOL_NAME, "ARGS"): Transition(
+                ParserState.TOOL_ARGS,
+                (),
+            ),
+            # v11 can write a call ID between the name and [ARGS]:
+            # `name[CALL_ID]id[ARGS]{...}`. TOOL_PREAMBLE emits no events, so
+            # the ID text is dropped instead of being appended to the name;
+            # the call gets a generated ID as usual.
+            (ParserState.TOOL_NAME, "CALL_ID"): Transition(
+                ParserState.TOOL_PREAMBLE,
+                (),
+            ),
+            (ParserState.TOOL_PREAMBLE, "ARGS"): Transition(
                 ParserState.TOOL_ARGS,
                 (),
             ),

@@ -841,6 +841,152 @@ def test_extract_tool_calls_v11_without_args_skipped(mistral_tool_parser):
     assert result.content is None
 
 
+def _encode_v11_calls_with_ids(
+    tokenizer: MistralTokenizer, calls: list[tuple[str, str, str]]
+) -> list[int]:
+    """Encode `(name, arguments, call_id)` calls as the v11 encoder does.
+
+    With a call ID the v11 encoder writes `[TOOL_CALLS]name[CALL_ID]id[ARGS]{...}`.
+    """
+    assistant_msg = AssistantMessage(
+        tool_calls=[
+            ToolCall(id=call_id, function=FunctionCall(name=name, arguments=args))
+            for name, args, call_id in calls
+        ],
+    )
+    token_ids = tokenizer.instruct.encode_instruct(
+        InstructRequest(messages=[assistant_msg])
+    ).tokens
+    # Real serving only streams generated tokens, without BOS/EOS framing.
+    if token_ids and token_ids[0] == tokenizer.bos_token_id:
+        token_ids = token_ids[1:]
+    if token_ids and token_ids[-1] == tokenizer.eos_token_id:
+        token_ids = token_ids[:-1]
+    return token_ids
+
+
+_V11_CALL_ID_CASES = [
+    pytest.param(
+        [("get_weather", '{"city": "San Francisco"}', "abc123XYZ")],
+        id="single",
+    ),
+    pytest.param(
+        [
+            ("get_weather", '{"city": "Paris"}', "abc123XYZ"),
+            ("add", '{"a": 3.5, "b": 4}', "Zz9Yy8Xx7"),
+        ],
+        id="parallel",
+    ),
+]
+
+
+@pytest.mark.parametrize("calls", _V11_CALL_ID_CASES)
+def test_extract_tool_calls_v11_call_id(mistral_tokenizer, calls):
+    """A v11 call ID must not be glued onto the function name."""
+    if not isinstance(mistral_tokenizer, MistralTokenizer):
+        pytest.skip("Requires MistralTokenizer")
+    token_ids = _encode_v11_calls_with_ids(mistral_tokenizer, calls)
+    assert mistral_tokenizer.get_vocab()["[CALL_ID]"] in token_ids
+
+    parser = MistralParser(mistral_tokenizer)
+    request = parser.adjust_request(
+        ChatCompletionRequest(
+            messages=[], model="test", tools=SAMPLE_TOOLS_DICTS, tool_choice="auto"
+        )
+    )
+    model_output = mistral_tokenizer.convert_tokens_to_string(
+        mistral_tokenizer.convert_ids_to_tokens(
+            token_ids, skip_special_tokens=request.skip_special_tokens
+        )
+    )
+    assert "[CALL_ID]" in model_output
+
+    _, content, tool_calls = parser.parse(
+        model_output,
+        request,
+        enable_auto_tools=True,
+        model_output_token_ids=token_ids,
+    )
+
+    assert not content
+    assert tool_calls is not None
+    assert [(tc.name, json.loads(tc.arguments)) for tc in tool_calls] == [
+        (name, json.loads(args)) for name, args, _ in calls
+    ]
+
+
+@pytest.mark.parametrize("chunk_size", [1, 3])
+@pytest.mark.parametrize("calls", _V11_CALL_ID_CASES)
+def test_extract_tool_calls_streaming_v11_call_id(mistral_tokenizer, calls, chunk_size):
+    """Streaming must also drop the v11 call ID from the name and arguments."""
+    if not isinstance(mistral_tokenizer, MistralTokenizer):
+        pytest.skip("Requires MistralTokenizer")
+    token_ids = _encode_v11_calls_with_ids(mistral_tokenizer, calls)
+
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="mistral", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    parser = parser_cls(mistral_tokenizer, None)
+    request = parser.adjust_request(
+        ChatCompletionRequest(
+            messages=[], model="test", tools=SAMPLE_TOOLS_DICTS, tool_choice="auto"
+        )
+    )
+
+    names: dict[int, str] = {}
+    arguments: dict[int, str] = {}
+    content = ""
+    previous_tokens = None
+    prefix_offset = 0
+    read_offset = 0
+    pending_text = ""
+    pending_ids: list[int] = []
+    for i in range(len(token_ids)):
+        new_tokens, delta_text, prefix_offset, read_offset = detokenize_incrementally(
+            tokenizer=mistral_tokenizer,
+            all_input_ids=token_ids[: i + 1],
+            prev_tokens=previous_tokens,
+            prefix_offset=prefix_offset,
+            read_offset=read_offset,
+            skip_special_tokens=request.skip_special_tokens,
+            spaces_between_special_tokens=True,
+        )
+        previous_tokens = (
+            previous_tokens + new_tokens if previous_tokens else new_tokens
+        )
+        pending_text += delta_text
+        pending_ids.append(token_ids[i])
+        finished = i == len(token_ids) - 1
+        if len(pending_ids) < chunk_size and not finished:
+            continue
+        delta = parser.parse_delta(
+            delta_text=pending_text,
+            delta_token_ids=pending_ids,
+            request=request,
+            prompt_token_ids=[1],
+            finished=finished,
+        )
+        pending_text = ""
+        pending_ids = []
+        if delta is None:
+            continue
+        content += delta.content or ""
+        for tool_call in delta.tool_calls or []:
+            if tool_call.function is None:
+                continue
+            idx = tool_call.index
+            names[idx] = names.get(idx, "") + (tool_call.function.name or "")
+            arguments[idx] = arguments.get(idx, "") + (
+                tool_call.function.arguments or ""
+            )
+
+    assert not content
+    assert [(names[i], json.loads(arguments[i])) for i in sorted(names)] == [
+        (name, json.loads(args)) for name, args, _ in calls
+    ]
+
+
 def test_extract_tool_calls_malformed_name_before_marker_emits_empty_name(
     mistral_tool_parser,
 ):
