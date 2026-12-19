@@ -2812,6 +2812,61 @@ def test_schedule_concurrent_batches(
     scheduler.update_from_output(scheduler_output1, model_runner_output)
 
 
+def test_full_sequence_admission_covers_the_first_decode_step():
+    """Admission counts the first spec decode step, so a request whose step
+    needs a block the pool lacks waits instead of being preempted after its
+    prefill runs."""
+    scheduler = create_scheduler(
+        block_size=16,
+        num_blocks=7,  # Six usable blocks after the null block.
+        max_num_batched_tokens=64,
+        max_model_len=96,
+        enable_prefix_caching=False,
+        num_speculative_tokens=3,
+    )
+
+    def step():
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        sampled = [
+            scheduler.requests[req_id].num_computed_tokens
+            >= scheduler.requests[req_id].num_tokens
+            for req_id in req_ids
+        ]
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[7] if s else [] for s in sampled],
+            ),
+        )
+        scheduler.update_draft_token_ids(
+            DraftTokenIds(req_ids, [[7, 7, 7] if s else [] for s in sampled])
+        )
+
+    # Two decodes take two blocks each and keep room in their last block.
+    for request in create_requests(
+        num_requests=2, num_tokens=17, max_tokens=12, req_ids=["d0", "d1"]
+    ):
+        scheduler.add_request(request)
+    while any(
+        r.num_computed_tokens < r.num_prompt_tokens for r in scheduler.requests.values()
+    ):
+        step()
+
+    [request] = create_requests(
+        num_requests=1, num_tokens=30, max_tokens=4, req_ids=["v"]
+    )
+    scheduler.add_request(request)
+    for _ in range(100):
+        if not scheduler.requests:
+            break
+        step()
+
+    assert not scheduler.requests
+    assert request.num_preemptions == 0
+
+
 @pytest.mark.parametrize("enable_chunked_prefill", [True, False])
 def test_schedule_order(enable_chunked_prefill: bool):
     scheduler = create_scheduler(

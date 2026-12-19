@@ -1538,6 +1538,30 @@ def test_hisparse_admitted_async_loads_can_finish_with_nothing_running(
     assert output.num_scheduled_tokens.get("first", 0) > 0
 
 
+@pytest.mark.parametrize(
+    ("host_num_blocks", "num_tokens"),
+    # 40 tokens + a 5-token step fill 3 pages; 124 + 5 is capped at
+    # max_model_len (128), filling 8.
+    [(4, 40), (9, 124)],
+    ids=["room-in-last-page", "capped-at-max-model-len"],
+)
+def test_hisparse_import_counts_the_decode_step_once(
+    tmp_path, host_num_blocks, num_tokens
+):
+    """An import whose prompt and first spec decode step exactly fill the host
+    pool is admitted: the step is counted once, within max_model_len."""
+    matched_tokens = num_tokens - num_tokens % HISPARSE_BLOCK_SIZE
+    scheduler, _ = _make_hisparse_scheduler(
+        tmp_path, host_num_blocks, matched_tokens, num_speculative_tokens=4
+    )
+    request = make_request(
+        "import", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
 def test_hisparse_import_reservation_does_not_gate_local_admissions(tmp_path):
     """Like the GPU pool's, the host reservation only gates async loads; a
     local admission runs and can be preempted, so it cannot strand an import."""
@@ -6355,11 +6379,13 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
     assert (blocks is not None) is fits
 
 
-@pytest.mark.parametrize(("reserved_blocks", "fits"), [(4, True), (10, False)])
-def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
+@pytest.mark.parametrize(
+    ("reserved_blocks", "fits"), [(2, True), (3, False), (10, False)]
+)
+def test_full_sequence_admission_preserves_reserved_device_blocks(
     reserved_blocks, fits
 ):
-    """Reservations constrain the current allocation, not the entire prompt."""
+    """The full prompt must fit beside other requests' reserved blocks."""
     block_size = 16
     config = KVCacheConfig(
         num_blocks=11,  # Ten usable blocks after the null block.
