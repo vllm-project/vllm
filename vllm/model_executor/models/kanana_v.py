@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 from collections.abc import Iterable, Mapping, Sequence
 from functools import partial
 from typing import Annotated, Any, Literal, TypeAlias, cast
@@ -15,12 +16,17 @@ from timm.models.regnet import RegStage
 from torch import nn
 from transformers import BatchFeature
 from transformers.image_transforms import to_pil_image
+from transformers.image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD
 from transformers.modeling_outputs import BaseModelOutput
 from transformers.models.qwen2_vl.configuration_qwen2_vl import Qwen2VLVisionConfig
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -259,6 +265,21 @@ class DynamicCAbstractor(nn.Module):
         return x
 
 
+def build_kanana_v_input_norm(
+    enabled: bool | None,
+) -> FusedMMInputNorm | IdentityInputNorm:
+    # Kanana-V's preprocessor_config.json has no normalization params; the
+    # remote image processor uses the OpenAI CLIP defaults in code.
+    if not enabled:
+        return IdentityInputNorm()
+    return FusedMMInputNorm(
+        image_mean=list(OPENAI_CLIP_MEAN),
+        image_std=list(OPENAI_CLIP_STD),
+        rescale_factor=1 / 255,
+        layout="pcl",
+    )
+
+
 class CustomQwen2VLVE(Qwen2VisionTransformer):
     """Thin wrapper around the Qwen2-VL used as a vision encoder.
 
@@ -266,11 +287,14 @@ class CustomQwen2VLVE(Qwen2VisionTransformer):
     reuses vLLM's optimized `Qwen2VisionTransformer` building blocks.
     """
 
-    def __init__(self, config: Qwen2VLVisionConfig) -> None:
+    def __init__(
+        self, config: Qwen2VLVisionConfig, input_norm: nn.Module | None = None
+    ) -> None:
         super().__init__(
             vision_config=config,
             norm_eps=getattr(config, "rms_norm_eps", 1e-6),
             quant_config=None,
+            input_norm=input_norm,
             prefix="",
         )
 
@@ -281,9 +305,13 @@ class CustomQwen2VLVE(Qwen2VisionTransformer):
             del self.merger
 
     @classmethod
-    def _from_config(cls, config: Qwen2VLVisionConfig) -> "CustomQwen2VLVE":
+    def _from_config(
+        cls,
+        config: Qwen2VLVisionConfig,
+        input_norm: nn.Module | None = None,
+    ) -> "CustomQwen2VLVE":
         """Drop-in replacement for the HF `_from_config` constructor."""
-        return cls(config)
+        return cls(config, input_norm=input_norm)
 
     def forward(  # type: ignore[override]
         self,
@@ -301,7 +329,7 @@ class CustomQwen2VLVE(Qwen2VisionTransformer):
         assert return_dict, "Only return_dict=True is supported."
 
         # Patchify
-        x = pixel_values.to(device=self.device, dtype=self.dtype)
+        x = self.input_norm(pixel_values.to(device=self.device), self.dtype)
         x = self.patch_embed(x)  # (num_patches, embed_dim)
 
         # Prepare grid and rotary embeddings – mirror base implementation.
@@ -491,6 +519,12 @@ class KananaVMultiModalProcessor(BaseMultiModalProcessor[KananaVProcessingInfo])
         image_inputs = [_to_pil_image(image) for image in image_inputs]
 
         image_processor = self.info.get_hf_processor().image_processor
+        if self.info.ctx.get_mm_config().mm_device_do_normalize:
+            # The remote processor's __call__ takes no kwargs, so override
+            # on a copy to avoid mutating the cached processor.
+            image_processor = copy.copy(image_processor)
+            image_processor.do_rescale = False
+            image_processor.do_normalize = False
         processor_output = [image_processor(image) for image in image_inputs]
         pixel_values = [o["pixel_values"] for o in processor_output]
         image_meta_list = [o["image_meta"] for o in processor_output]
@@ -588,6 +622,8 @@ class KananaVMultiModalProcessor(BaseMultiModalProcessor[KananaVProcessingInfo])
     dummy_inputs=KananaVDummyInputsBuilder,
 )
 class KananaVForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP):
+    supports_mm_device_do_normalize = True
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("image"):
@@ -602,7 +638,12 @@ class KananaVForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP)
         self.config = config
 
         with self._mark_tower_model(vllm_config, "image"):
-            self.vision_model = CustomQwen2VLVE._from_config(config.vision_config)
+            self.vision_model = CustomQwen2VLVE._from_config(
+                config.vision_config,
+                input_norm=build_kanana_v_input_norm(
+                    vllm_config.model_config.get_multimodal_config().mm_device_do_normalize
+                ),
+            )
             self.abstractor = DynamicCAbstractor(
                 config.projector_config,
                 num_input_tokens=self.vision_model.get_num_tokens(),
