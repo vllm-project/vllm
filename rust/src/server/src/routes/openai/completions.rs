@@ -166,14 +166,18 @@ pub async fn completions(
         .await?;
         return Ok(Json(merge_batch_choice_responses(responses)).into_response());
     }
-    // A failed submission drops the streams of the earlier prompts, which
-    // aborts them.
+    // Admit every prompt's samples before tokenizing any, so that a full queue
+    // rejects the request whole. A failed submission drops the streams of the
+    // earlier prompts, which aborts them, and frees the slots not handed out.
+    let text = state.chat.text();
+    let n = prepared.n.get() as usize;
+    let mut permit = (text.llm().admit(prepared.prompts.len() * n))
+        .map_err(|error| text_request_error("failed to admit completion request", error.into()))?;
     let mut streams_by_prompt = Vec::with_capacity(prepared.prompts.len());
     for PreparedPrompt { text_request, echo } in prepared.prompts {
-        let text_streams = state
-            .chat
-            .text()
-            .generate_n(text_request, prepared.n)
+        let permit = permit.split(n).expect("n slots per prompt");
+        let text_streams = text
+            .generate_n(text_request, prepared.n, permit)
             .instrument(request_span.clone())
             .await
             .map_err(|error| text_request_error("failed to submit completion request", error))?;

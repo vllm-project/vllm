@@ -128,6 +128,10 @@ impl NextTokenReads {
         }
         let template_kwargs = thinking_off(options.chat_template_kwargs.clone());
         let text = chat.text();
+        // Admit every read before rendering any, so that a full queue rejects
+        // the decision whole and before its prompts are rendered.
+        let mut permit = (text.llm().admit(questions.len()))
+            .map_err(|error| text_request_error("failed to admit decision reads", error.into()))?;
 
         // Prepare every read before submitting any, so a request that fails
         // validation leaves nothing in flight.
@@ -174,14 +178,19 @@ impl NextTokenReads {
         // Python's `NextTokenStrategy._warm_shared_prefix`. Reads that start
         // together cannot reuse each other's recurrent state, so each read
         // prefills it again and reports fewer `cached_tokens` than Python.
-        let outputs = future::try_join_all(prepared.into_iter().map(|prepared| async {
-            let mut streams = (text.generate_prepared_n(prepared, NonZeroU32::MIN).await)
-                .map_err(|error| text_request_error("failed to submit a decision read", error))?;
-            let stream = streams.pop().expect("one output stream per sample");
-            stream
-                .collect_output()
-                .await
-                .map_err(|error| text_request_error("failed to collect a decision read", error))
+        let outputs = future::try_join_all(prepared.into_iter().map(|prepared| {
+            let permit = permit.split(1).expect("one slot per read");
+            async {
+                let mut streams =
+                    (text.generate_prepared_n(prepared, NonZeroU32::MIN, permit).await).map_err(
+                        |error| text_request_error("failed to submit a decision read", error),
+                    )?;
+                let stream = streams.pop().expect("one output stream per sample");
+                stream
+                    .collect_output()
+                    .await
+                    .map_err(|error| text_request_error("failed to collect a decision read", error))
+            }
         }))
         .await?;
 
