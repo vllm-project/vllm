@@ -4,7 +4,7 @@ meta:
   provider: "NVIDIA"
   description: "NVIDIA Nemotron 3.5 Lightning hybrid Mamba-MoE (30B total / 3B active) with NVFP4 and BF16 checkpoints, 1M context, and MTP / DSpark / DFlash speculative decoding"
   date_added: 2026-08-03
-  date_updated: 2026-10-08
+  date_updated: 2026-12-13
   tasks:
     - text
   related_recipes:
@@ -178,6 +178,10 @@ variants:
     extra_env:
       VLLM_USE_FASTOKENS: "1"
 
+kv_offload_support:
+  offloading_cpu: verified
+  offloading_fs: verified
+
 compatible_strategies:
   - single_node_tp
   - single_node_tep
@@ -247,3 +251,49 @@ guide: |
     loading, served from `vllm/vllm-openai:nightly`. On SPEED-Bench at 8K input / 256
     output, concurrency 1, it reached 7,252 prefill tok/s and 93.3 decode tok/s at a
     3.98 s mean end-to-end latency.
+
+  ## KV cache offloading
+
+  KV offloading requires vLLM 0.31.0+, the first release containing
+  [vllm-project/vllm#57145](https://github.com/vllm-project/vllm/pull/57145)
+  (the recipe's pinned v0.28.0 image predates it; validation used v0.34.0).
+  Both tiers were validated with the BF16 reference checkpoint
+  (`--moe-backend flashinfer_cutlass`, `VLLM_USE_FASTOKENS=1` with
+  `fastokens>=0.3.6` installed) on 1×H100 (TP1), the Python frontend,
+  `--enforce-eager`, `--max-model-len 16384`, `--max-num-seqs 16` and
+  `--max-num-batched-tokens 8192`. The model is chat-tuned and emits EOS
+  immediately on raw `/v1/completions` prompts, so the validation drove it
+  through `/v1/chat/completions`.
+  A ~8.4K-token prompt was evicted from the GPU prefix cache by ~3.2M tokens
+  of distinct traffic — the effective prefix-cache capacity of the hybrid
+  layout is `num_gpu_blocks` × 2112 ≈ 2.9M tokens (1383 blocks), larger than
+  the startup log's "GPU KV cache size" figure — and re-sent.
+
+  **CPU tier:** `TieringOffloadingSpec` with a 48 GiB total CPU tier,
+  `blocks_per_chunk: 1`, LRU eviction. The CPU tier must exceed the GPU KV
+  cache (~11 GiB at TP1 after the ~59 GiB of BF16 weights), or the tier only
+  mirrors what the GPU already holds and evicted prefixes cannot be reloaded.
+  The re-sent request reloaded a 4,224-token aligned prefix — two of the
+  prompt's three full 2,112-token blocks; the load boundary is an aligned
+  prefix of roughly two thirds of the prompt's full blocks (an 8,448-token
+  prefix for a 13.9K-token prompt) — and re-prefilled the remainder
+  (`vllm:external_prefix_cache_hits_total` = 4,224 tokens,
+  `vllm:kv_offload_total_bytes{CPU_to_GPU}` ≈ 75 MB). Reloaded responses
+  matched the cold output at temperature 0.
+
+  **Filesystem tier:** `TieringOffloadingSpec` with an 8 GiB CPU staging tier
+  and a filesystem secondary tier (`secondary_tiers` of type `fs` with a
+  persistent `root_dir` and eight read/write threads), `PYTHONHASHSEED=0` —
+  without it the on-disk block filenames reseed per process and the cache
+  never hits after a restart. Under the same eviction pressure the CPU
+  staging tier churns and the re-sent prompt was served by promotion from
+  the filesystem tier; after restarting the server (empty GPU and CPU
+  tiers) three further re-sends again reloaded the 4,224-token prefix from
+  the filesystem, with outputs matching the pre-restart cold output at
+  temperature 0.
+
+  The five-shot GSM8K diagnostic (3,072-token completion budget — the model's
+  reasoning chains overflow shorter budgets before reaching the final
+  answer) scored 30/32; this is a small sample, not the full benchmark.
+  These results cover the BF16 checkpoint in this text-only configuration,
+  not the builder's larger tier/chunk defaults or the NVFP4 variant.
