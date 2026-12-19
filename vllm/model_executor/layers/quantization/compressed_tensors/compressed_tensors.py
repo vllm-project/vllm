@@ -1140,6 +1140,21 @@ class CompressedTensorsConfig(QuantizationConfig):
         logger.debug("Using scheme: %s for %s", scheme.__class__.__name__, layer_name)
         return scheme
 
+    def _fused_scheme_key(self, target: str) -> tuple:
+        """Compare the checkpoint layout and runtime quantization settings."""
+        scheme = self.target_scheme_map[target]
+        fmt = scheme.get("format")
+        key = [fmt if fmt is not None else self.quant_format]
+        for name in ("weights", "input_activations", "output_activations"):
+            args = scheme.get(name)
+            if isinstance(args, QuantizationArgs):
+                # These settings affect calibration only.
+                args = args.model_copy(
+                    update={"observer": None, "observer_kwargs": {}, "actorder": None}
+                )
+            key.append(args)
+        return tuple(key)
+
     def get_scheme_dict(
         self, layer: torch.nn.Module, layer_name: str | None = None
     ) -> dict[str, QuantizationArgs | str | None] | None:
@@ -1166,6 +1181,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 module=layer,
                 targets=self.target_scheme_map.keys(),
                 fused_mapping=self.packed_modules_mapping,
+                scheme_key=self._fused_scheme_key,
             )
             if matched_target is not None:
                 scheme_dict = self.target_scheme_map[matched_target]
