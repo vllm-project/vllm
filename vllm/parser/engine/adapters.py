@@ -210,6 +210,14 @@ class ParserEngineToolAdapter(ToolParser):
     def skip_reasoning_parsing(self, value: bool) -> None:
         self._parser_engine.skip_reasoning_parsing = value
 
+    @property
+    def skip_tool_parsing(self) -> bool:
+        return self._parser_engine.skip_tool_parsing
+
+    @skip_tool_parsing.setter
+    def skip_tool_parsing(self, value: bool) -> None:
+        self._parser_engine.skip_tool_parsing = value
+
     def adjust_request(
         self,
         request: ChatCompletionRequest | ResponsesRequest,

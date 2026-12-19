@@ -64,6 +64,10 @@ class ToolParser:
     # ``VLLM_ENFORCE_STRICT_TOOL_CALLING=0`` still disables structural tags.
     default_tool_strict_level: ToolStrictLevel = ToolStrictLevel.AUTO
     engine_based_streaming: bool = False
+    # Engine-based adapters forward this to the parser engine: when True,
+    # tool-call markup is preserved as content instead of being parsed.
+    # Legacy parsers never skip tool parsing.
+    skip_tool_parsing: bool = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
