@@ -191,8 +191,18 @@ def test_fused_clear_unused_rows_matches_torch(rows, recv, hidden):
         assert torch.equal(got, ref)
 
 
-@pytest.mark.parametrize("world_size,lsa_size", [(8, 8), (8, 4)])
-def test_manager_requires_one_lsa_team(monkeypatch, world_size, lsa_size):
+@pytest.mark.parametrize(
+    "world_size,lsa_size,opt_in,gpu_per_node",
+    [
+        (8, 8, False, None),
+        # EP over two hosts: internode, with equal LSA teams, when opted in.
+        (16, 8, True, 8),
+        # Not opted in: fails as on main, whatever the guess before startup.
+        (16, 8, False, "opt-in"),
+        (8, 3, True, "error"),
+    ],
+)
+def test_manager_lsa_teams(monkeypatch, world_size, lsa_size, opt_in, gpu_per_node):
     from vllm.distributed.device_communicators import all2all
     from vllm.distributed.device_communicators.base_device_communicator import (
         All2AllManagerBase,
@@ -210,10 +220,11 @@ def test_manager_requires_one_lsa_team(monkeypatch, world_size, lsa_size):
     )
     monkeypatch.setattr(all2all, "CudaRTLibrary", Mock)
     device_comm = Mock(lsa_size=lsa_size)
-    calls = Mock()  # records the order of op.close and comm.destroy
+    calls = Mock()  # records the order of the calls below
+    monkeypatch.setattr(torch.distributed, "barrier", calls.barrier)
     comm = calls.comm
     comm.create_dev_comm.return_value = device_comm
-    communicator = Mock()
+    communicator = calls.cco
     communicator.init.return_value = comm
     monkeypatch.setitem(
         sys.modules,
@@ -224,8 +235,14 @@ def test_manager_requires_one_lsa_team(monkeypatch, world_size, lsa_size):
             GDA_CONNECTION_NONE=0,
         ),
     )
-    if lsa_size != world_size:
-        with pytest.raises(ValueError, match="one LSA team"):
+    monkeypatch.delenv("VLLM_MORI_EP_V2", raising=False)
+    if opt_in:
+        monkeypatch.setenv("VLLM_MORI_EP_V2", "1")
+    if gpu_per_node == "opt-in":
+        with pytest.raises(ValueError, match="opt-in: set VLLM_MORI_EP_V2=1"):
+            all2all.MoriEPv2All2AllManager(object())
+    elif gpu_per_node == "error":
+        with pytest.raises(ValueError, match="equal LSA teams"):
             all2all.MoriEPv2All2AllManager(object())
     else:
         cfg = dict(
@@ -239,22 +256,42 @@ def test_manager_requires_one_lsa_team(monkeypatch, world_size, lsa_size):
             combine_dtype=None,
             schedule=None,
         )
+        configs = []
+
+        def make_config(**kw):
+            config = SimpleNamespace(**(cfg | kw))
+            config.is_internode = config.__dict__.get("gpu_per_node") is not None
+            configs.append(config)
+            return config
+
         monkeypatch.setitem(
             sys.modules,
             "mori.ops.dispatch_combine_v2",
             SimpleNamespace(
-                EpDispatchCombineConfig=lambda **kw: SimpleNamespace(**(cfg | kw)),
+                EpDispatchCombineConfig=make_config,
                 EpDispatchCombineOp=lambda config, comm: calls.op,
             ),
         )
+        monkeypatch.setitem(
+            sys.modules,
+            "mori.ops.dispatch_combine_v2.internode_regions",
+            SimpleNamespace(internode_regions=lambda config: [("a", 1), ("b", 300)]),
+        )
         manager = all2all.MoriEPv2All2AllManager(object())
         assert manager.get_handle({}) is calls.op
+        (config,) = configs
+        assert config.__dict__.get("gpu_per_node") == gpu_per_node
+        assert config.__dict__.get("kernel_backend") == (
+            "hip" if gpu_per_node else None
+        )
         # The cache holds ops weakly; the manager keeps them alive itself.
         manager.handle_cache._cache.clear()
         manager.destroy()
         # Ops live in the communicator's window: they must go first.
         order = [c[0] for c in calls.mock_calls]
         assert order.index("op.close") < order.index("comm.destroy")
+        # The ranks line up before a cco window opens.
+        assert order.index("barrier") < order.index("cco.init")
     device_comm.close.assert_called_once()
     comm.destroy.assert_called_once()
 
@@ -400,8 +437,10 @@ def _quark(qscheme):
     "parallel,model,moe_backend,env,ep_v2",
     [
         ({}, {}, "aiter", {}, True),
-        # EP across hosts: DP over two nodes, even with ep_size <= 8.
+        # EP across hosts: DP over two nodes, even with ep_size <= 8. MORI's
+        # internode path is opt-in.
         ({"data_parallel_size": 16}, {}, "aiter", {}, False),
+        ({"data_parallel_size": 16}, {}, "aiter", {"VLLM_MORI_EP_V2": "1"}, True),
         ({"data_parallel_size_local": 4}, {}, "aiter", {}, False),
         # A DP replica (TP/PP) spanning nodes.
         ({"nnodes_within_dp": 2}, {}, "aiter", {}, False),
