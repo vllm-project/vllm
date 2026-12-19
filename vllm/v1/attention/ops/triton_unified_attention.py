@@ -37,14 +37,15 @@ float8_info = torch.finfo(current_platform.fp8_dtype())
 # Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
 MAX_3D_QUERY_LEN = 8
 
-# RDNA launch tuning: TRITON_ATTN's launch configs for gfx1201 (RDNA4) and gfx1100
-# (RDNA3).
-is_gfx1201 = is_gfx1100 = False
+# RDNA launch tuning: TRITON_ATTN's launch configs for gfx1201 (RDNA4), gfx1100
+# (RDNA3), and gfx1151 (RDNA3.5).
+is_gfx1201 = is_gfx1100 = is_gfx1151 = False
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx1100, on_gfx1201
+    from vllm.platforms.rocm import on_gfx1100, on_gfx1151, on_gfx1201
 
     is_gfx1201 = on_gfx1201()
     is_gfx1100 = on_gfx1100()
+    is_gfx1151 = on_gfx1151()
 
 # The tables are keyed by the padded head size (next power of 2), which the kernel's
 # tiles use: head_size 96 runs as 128, 192 as 256.
@@ -56,12 +57,12 @@ _GFX1201_2D_CONFIGS = {
     64: (None, (64, 64, 4, 1), (128, 64, 8, 1)),
     128: (None, (64, 32, 4, 1), (128, 32, 8, 2)),
     256: (None, (32, 32, 4, 1), (128, 32, 8, 1)),
-    512: (None, (64, 16, 8, 1), (64, 16, 8, 1)),
+    512: (None, (64, 64, 8, 1), (64, 64, 8, 1)),
 }
 _GFX1100_2D_CONFIGS = {
     64: ((16, 32, 2, 1), (32, 32, 2, 1), (128, 64, 8, 1)),
     128: (None, (64, 32, 4, 1), (128, 32, 8, 1)),
-    256: ((32, 32, 8, 1), (64, 32, 8, 1), (128, 64, 8, 1)),
+    256: ((32, 32, 8, 1), (64, 32, 8, 1), (64, 32, 8, 1)),
     512: ((64, 32, 8, 1), (64, 32, 8, 1), (64, 32, 8, 1)),
 }
 # 2D decode (decode batches above the split-KV threshold): padded head size ->
@@ -153,8 +154,10 @@ def _gfx1100_split_kv_segments(head_size_padded, grid_fill, sliding_window):
 
 
 @triton.jit
-def _cast_kv_tile(data, Q, tensor_scale, KV_QUANT_MODE: tl.constexpr):
-    """Cast a loaded KV tile to Q's dtype, dequantizing if needed.
+def _cast_kv_tile(
+    data, target_dtype: tl.constexpr, tensor_scale, KV_QUANT_MODE: tl.constexpr
+):
+    """Cast a loaded KV tile to `target_dtype`, dequantizing if needed.
 
     Modes handled inside the core kernel:
 
@@ -166,10 +169,77 @@ def _cast_kv_tile(data, Q, tensor_scale, KV_QUANT_MODE: tl.constexpr):
       into the attention score and output accumulator.
     """
     if KV_QUANT_MODE == 1:
-        if Q.dtype.is_fp8():
-            return data.to(Q.dtype)
-        return (data.to(tl.float32) * tl.load(tensor_scale)).to(Q.dtype)
-    return data.to(Q.dtype)
+        if target_dtype.is_fp8():
+            return data.to(target_dtype)
+        return (data.to(tl.float32) * tl.load(tensor_scale)).to(target_dtype)
+    return data.to(target_dtype)
+
+
+@triton.jit
+def _pv_chunk_update(
+    acc_chunk,
+    alpha,
+    P_cast,
+    p_scale: tl.constexpr,
+    value_cache_ptr,
+    v_tile_base,
+    v_tile_mask,
+    sw_mask_v,
+    v_scale,
+    d_start: tl.constexpr,
+    V_CHUNK: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    stride_v_cache_3: tl.constexpr,
+    KV_QUANT_MODE: tl.constexpr,
+    Q_DTYPE: tl.constexpr,
+    APPLY_SW_MASK: tl.constexpr,
+):
+    offs_vc = d_start + tl.arange(0, V_CHUNK)
+    vc_mask = offs_vc < HEAD_SIZE
+    V_load = tl.load(
+        value_cache_ptr + v_tile_base + offs_vc[None, :] * stride_v_cache_3,
+        mask=vc_mask[None, :] & v_tile_mask[:, None],
+        other=0.0,
+    )
+    V = _cast_kv_tile(V_load, Q_DTYPE, v_scale, KV_QUANT_MODE)
+    if APPLY_SW_MASK:
+        V = tl.where(sw_mask_v, V, 0.0)
+    acc_chunk = acc_chunk * alpha[:, None]
+    if p_scale == 1.0:
+        return tl.dot(P_cast, V, acc_chunk)
+    return acc_chunk + tl.dot(P_cast, V) / p_scale
+
+
+@triton.jit
+def _store_2d_chunk(
+    output_ptr,
+    out_row_base,
+    acc_chunk,
+    inv_L,
+    value_scale,
+    out_scale,
+    q_mask_2d,
+    d_start: tl.constexpr,
+    V_CHUNK: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    USE_FP8_Q_DESCALE: tl.constexpr,
+    USE_FP8: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    acc_chunk = acc_chunk * inv_L
+    if USE_FP8_Q_DESCALE:
+        acc_chunk *= value_scale
+    if USE_FP8:
+        acc_chunk = acc_chunk * tl.load(out_scale)
+        acc_chunk = tl.clamp(acc_chunk, FP8_MIN, FP8_MAX)
+    offs_vc = d_start + tl.arange(0, V_CHUNK)
+    vc_mask = offs_vc < HEAD_SIZE
+    tl.store(
+        output_ptr + out_row_base + offs_vc[None, :],
+        acc_chunk,
+        mask=vc_mask[None, :] & q_mask_2d,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +485,14 @@ def kernel_unified_attention(
     v_cache_delta: tl.int64 = 0,
     K_ALIGN: tl.constexpr = 1,
     V_ALIGN: tl.constexpr = 1,
+    # Large-head register-pressure controls (for Wave32 GPUs with 256 VGPRs/lane):
+    # - Q_HEAD_CHUNK > 0 streams Q @ K^T in non-unrolled D chunks.
+    # - V_HEAD_SPLITS in {2, 4} splits P @ V and acc along D with live-range
+    #   barriers between chunks (2D path only).
+    # - REVERSE_Q_BLOCKS dispatches long causal tail blocks first for L2 reuse.
+    Q_HEAD_CHUNK: tl.constexpr = 0,
+    V_HEAD_SPLITS: tl.constexpr = 1,
+    REVERSE_Q_BLOCKS: tl.constexpr = False,
 ):
     # Strides as visible multiples of the alignment found by kv_tile_alignment,
     # and V addressed from K, let the K/V tile loads compile to vector loads.
@@ -450,7 +528,11 @@ def kernel_unified_attention(
             "USE_TD requires BLOCK_SIZE to be a multiple of TILE_SIZE",
         )
 
-    q_block_global_idx = tl.program_id(0)
+    q_block_global_idx = (
+        tl.num_programs(0) - 1 - tl.program_id(0)
+        if REVERSE_Q_BLOCKS
+        else tl.program_id(0)
+    )
     kv_head_idx = tl.program_id(1)
     segm_idx = tl.program_id(2) if IS_3D else 0
 
@@ -484,44 +566,48 @@ def kernel_unified_attention(
     )
 
     offs_m = tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, HEAD_SIZE_PADDED)
     offs_t = tl.arange(0, TILE_SIZE)
     query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
 
     query_offset_0 = cur_batch_in_all_start_index + query_pos
     query_offset_1 = kv_head_idx * num_queries_per_kv + offs_m % num_queries_per_kv
-    query_offset = (
+    q_row_base = (
         query_offset_0[:, None] * query_stride_0
         + query_offset_1[:, None] * query_stride_1
-        + offs_d[None, :]
     )
+    Q_DTYPE: tl.constexpr = query_ptr.dtype.element_ty
 
-    dim_mask = tl.where(offs_d < HEAD_SIZE, 1, 0).to(tl.int1)
     query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
     query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
 
-    # Q : (BLOCK_M, HEAD_SIZE_PADDED)
-    if USE_TD_QO:
-        Q = _load_q_td(
-            query_ptr,
-            q_block_local_len,
-            query_stride_0,
-            query_stride_1,
-            cur_batch_in_all_start_index,
-            q_block_local_idx,
-            kv_head_idx,
-            num_queries_per_kv,
-            BLOCK_Q,
-            BLOCK_M,
-            HEAD_SIZE,
-            HEAD_SIZE_PADDED,
-        )
-    else:
-        Q = tl.load(
-            query_ptr + query_offset,
-            mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
-            other=0.0,
-        )
+    if Q_HEAD_CHUNK == 0 or V_HEAD_SPLITS == 1:
+        offs_d = tl.arange(0, HEAD_SIZE_PADDED)
+        dim_mask = tl.where(offs_d < HEAD_SIZE, 1, 0).to(tl.int1)
+
+    if Q_HEAD_CHUNK == 0:
+        query_offset = q_row_base + offs_d[None, :]
+        # Q : (BLOCK_M, HEAD_SIZE_PADDED)
+        if USE_TD_QO:
+            Q = _load_q_td(
+                query_ptr,
+                q_block_local_len,
+                query_stride_0,
+                query_stride_1,
+                cur_batch_in_all_start_index,
+                q_block_local_idx,
+                kv_head_idx,
+                num_queries_per_kv,
+                BLOCK_Q,
+                BLOCK_M,
+                HEAD_SIZE,
+                HEAD_SIZE_PADDED,
+            )
+        else:
+            Q = tl.load(
+                query_ptr + query_offset,
+                mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
+                other=0.0,
+            )
 
     block_table_offset = seq_idx * block_table_stride
 
@@ -529,8 +615,19 @@ def kernel_unified_attention(
         sink_ptr, query_offset_1, query_mask_1, segm_idx, BLOCK_M, USE_SINKS, IS_3D
     )
     L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
-    # acc : (BLOCK_M, HEAD_SIZE_PADDED)
-    acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)
+    # acc : (BLOCK_M, HEAD_SIZE_PADDED), optionally split across D chunks.
+    if V_HEAD_SPLITS == 1:
+        acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)
+    elif V_HEAD_SPLITS == 2:
+        V_CHUNK: tl.constexpr = HEAD_SIZE_PADDED // 2
+        acc0 = tl.zeros([BLOCK_M, V_CHUNK], dtype=tl.float32)
+        acc1 = tl.zeros([BLOCK_M, V_CHUNK], dtype=tl.float32)
+    else:
+        V_CHUNK: tl.constexpr = HEAD_SIZE_PADDED // 4
+        acc0 = tl.zeros([BLOCK_M, V_CHUNK], dtype=tl.float32)
+        acc1 = tl.zeros([BLOCK_M, V_CHUNK], dtype=tl.float32)
+        acc2 = tl.zeros([BLOCK_M, V_CHUNK], dtype=tl.float32)
+        acc3 = tl.zeros([BLOCK_M, V_CHUNK], dtype=tl.float32)
     score_scale = scale
     value_scale = 1.0
     if USE_FP8_Q_DESCALE:
@@ -578,83 +675,26 @@ def kernel_unified_attention(
         seq_offset = j * TILE_SIZE + offs_t
         tile_mask = seq_offset < max_seq_prefix_len
 
-        physical_block_idx = tl.load(
-            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
-        ).to(tl.int64)
-
-        if USE_TD:
-            # All TILE_SIZE slots within a single KV tile map to one
-            # physical block (guaranteed by ``BLOCK_SIZE % TILE_SIZE == 0``
-            # from the static_assert above), so load the block index as
-            # a scalar instead of a broadcast reduction.
-            offset_in_block = (j * TILE_SIZE) % BLOCK_SIZE
+        if BLOCK_SIZE % TILE_SIZE == 0 and (
+            USE_TD or Q_HEAD_CHUNK > 0 or V_HEAD_SPLITS > 1
+        ):
             physical_block_scalar = tl.load(
                 block_tables_ptr + block_table_offset + (j * TILE_SIZE) // BLOCK_SIZE
             ).to(tl.int64)
-            # K : (HEAD_SIZE, TILE_SIZE)
-            K_load = _load_kv_tile_td(
-                key_cache_ptr,
-                physical_block_scalar,
-                kv_head_idx,
-                offset_in_block,
-                stride_k_cache_0,
-                stride_k_cache_1,
-                stride_k_cache_2,
-                stride_k_cache_3,
-                BLOCK_SIZE,
-                TILE_SIZE,
-                HEAD_SIZE,
-                HEAD_SIZE_PADDED,
-            ).T
-            # V : (TILE_SIZE, HEAD_SIZE)
-            V_load = _load_kv_tile_td(
-                value_cache_ptr,
-                physical_block_scalar,
-                kv_head_idx,
-                offset_in_block,
-                stride_v_cache_0,
-                stride_v_cache_1,
-                stride_v_cache_2,
-                stride_v_cache_3,
-                BLOCK_SIZE,
-                TILE_SIZE,
-                HEAD_SIZE,
-                HEAD_SIZE_PADDED,
+            physical_block_idx = physical_block_scalar + tl.full(
+                [TILE_SIZE], 0, tl.int64
             )
         else:
-            v_offset = (
-                physical_block_idx[:, None] * stride_v_cache_0
-                + kv_head_idx * stride_v_cache_2
-                + offs_d[None, :] * stride_v_cache_3
-                + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+            physical_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+            ).to(tl.int64)
+
+        v_tile_mask = tile_mask
+        if MASK_V_IN_LOAD:
+            # P is 0 outside the window, but stale blocks may hold inf/NaN.
+            v_tile_mask = v_tile_mask & (
+                context_len + q_block_local_idx * BLOCK_Q - seq_offset < SLIDING_WINDOW
             )
-            k_offset = (
-                physical_block_idx[None, :] * stride_k_cache_0
-                + kv_head_idx * stride_k_cache_2
-                + offs_d[:, None] * stride_k_cache_3
-                + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
-            )
-            # K : (HEAD_SIZE, TILE_SIZE)
-            K_load = tl.load(
-                key_cache_ptr + k_offset,
-                mask=dim_mask[:, None] & tile_mask[None, :],
-                other=0.0,
-            )
-            # V : (TILE_SIZE, HEAD_SIZE)
-            v_tile_mask = tile_mask
-            if MASK_V_IN_LOAD:
-                # P is 0 outside the window, but stale blocks may hold inf/NaN.
-                v_tile_mask = v_tile_mask & (
-                    context_len + q_block_local_idx * BLOCK_Q - seq_offset
-                    < SLIDING_WINDOW
-                )
-            V_load = tl.load(
-                value_cache_ptr + v_offset,
-                mask=dim_mask[None, :] & v_tile_mask[:, None],
-                other=0.0,
-            )
-        K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
-        V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
 
         # Per-(token, head) scales for INT8 / FP8 per-token-head modes.
         if USE_PER_TOKEN_HEAD_SCALES:
@@ -697,13 +737,78 @@ def kernel_unified_attention(
         )
 
         # S : (BLOCK_M, TILE_SIZE)
-        S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
-        if USE_PER_TOKEN_HEAD_SCALES:
-            # Per-token-head quant: fuse softmax_scale with per-head k_scale
-            # to avoid a separate BLOCK_M × TILE_SIZE multiply on S.
-            S += tl.dot(Q, K) * (score_scale * k_token_head_scales[None, :])
+        if Q_HEAD_CHUNK > 0:
+            offs_qc = tl.arange(0, Q_HEAD_CHUNK)
+            q_mask_2d = query_mask_0[:, None] & query_mask_1[:, None]
+            if BLOCK_SIZE % TILE_SIZE == 0:
+                k_tile_base = (
+                    physical_block_scalar * stride_k_cache_0
+                    + kv_head_idx * stride_k_cache_2
+                    + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+                )
+            else:
+                k_tile_base = (
+                    physical_block_idx[None, :] * stride_k_cache_0
+                    + kv_head_idx * stride_k_cache_2
+                    + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+                )
+            S_dot = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
+            for d_start in tl.range(
+                0, HEAD_SIZE_PADDED, Q_HEAD_CHUNK, loop_unroll_factor=1
+            ):
+                d_c = d_start + offs_qc
+                d_c_mask = d_c < HEAD_SIZE
+                Q_c = tl.load(
+                    query_ptr + q_row_base + d_c[None, :],
+                    mask=d_c_mask[None, :] & q_mask_2d,
+                    other=0.0,
+                )
+                K_c_load = tl.load(
+                    key_cache_ptr + k_tile_base + d_c[:, None] * stride_k_cache_3,
+                    mask=d_c_mask[:, None] & tile_mask[None, :],
+                    other=0.0,
+                )
+                K_c = _cast_kv_tile(K_c_load, Q_DTYPE, k_scale, KV_QUANT_MODE)
+                S_dot = tl.dot(Q_c, K_c, S_dot)
+            if USE_PER_TOKEN_HEAD_SCALES:
+                S = S_dot * (score_scale * k_token_head_scales[None, :])
+            else:
+                S = score_scale * S_dot
         else:
-            S += score_scale * tl.dot(Q, K)
+            if USE_TD:
+                offset_in_block = (j * TILE_SIZE) % BLOCK_SIZE
+                K_load = _load_kv_tile_td(
+                    key_cache_ptr,
+                    physical_block_scalar,
+                    kv_head_idx,
+                    offset_in_block,
+                    stride_k_cache_0,
+                    stride_k_cache_1,
+                    stride_k_cache_2,
+                    stride_k_cache_3,
+                    BLOCK_SIZE,
+                    TILE_SIZE,
+                    HEAD_SIZE,
+                    HEAD_SIZE_PADDED,
+                ).T
+            else:
+                k_offset = (
+                    physical_block_idx[None, :] * stride_k_cache_0
+                    + kv_head_idx * stride_k_cache_2
+                    + offs_d[:, None] * stride_k_cache_3
+                    + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+                )
+                K_load = tl.load(
+                    key_cache_ptr + k_offset,
+                    mask=dim_mask[:, None] & tile_mask[None, :],
+                    other=0.0,
+                )
+            K = _cast_kv_tile(K_load, Q_DTYPE, k_scale, KV_QUANT_MODE)
+            S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
+            if USE_PER_TOKEN_HEAD_SCALES:
+                S += tl.dot(Q, K) * (score_scale * k_token_head_scales[None, :])
+            else:
+                S += score_scale * tl.dot(Q, K)
 
         if USE_SOFTCAP:
             S = apply_softcap(S, softcap)
@@ -723,9 +828,9 @@ def kernel_unified_attention(
             )
 
         M, L, P, alpha = softmax_step(S, M, L)
-        acc = acc * alpha[:, None]
 
-        if SLIDING_WINDOW and not MASK_V_IN_LOAD:
+        APPLY_SW_MASK: tl.constexpr = SLIDING_WINDOW and not MASK_V_IN_LOAD
+        if APPLY_SW_MASK:
             qpos_lo = q_block_local_idx * BLOCK_Q
             dist = context_len + qpos_lo - seq_offset[:, None]
             if USE_PER_SEQ_CAUSAL:
@@ -739,21 +844,104 @@ def kernel_unified_attention(
                 sw_mask_v = dist < SLIDING_WINDOW
             else:
                 sw_mask_v = (dist < SLIDING_WINDOW) & (dist > -SLIDING_WINDOW)
-            V = tl.where(sw_mask_v, V, 0.0)
-        if USE_PER_TOKEN_HEAD_SCALES:
-            # Per-token-head quant: apply v_scale to P instead of V.
-            P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
-            acc += tl.dot(P_v, V)
         else:
-            # Keep softmax weights representable when the P @ V dot uses FP8
-            # tensor cores. Undo the power-of-two scale after the dot.
-            if V.dtype == tl.float8e4nv:
-                p_scale = 256.0
-            elif V.dtype.is_fp8():
-                p_scale = 128.0
+            sw_mask_v = None
+
+        if V_HEAD_SPLITS == 1:
+            acc = acc * alpha[:, None]
+            if USE_TD:
+                offset_in_block = (j * TILE_SIZE) % BLOCK_SIZE
+                V_load = _load_kv_tile_td(
+                    value_cache_ptr,
+                    physical_block_scalar,
+                    kv_head_idx,
+                    offset_in_block,
+                    stride_v_cache_0,
+                    stride_v_cache_1,
+                    stride_v_cache_2,
+                    stride_v_cache_3,
+                    BLOCK_SIZE,
+                    TILE_SIZE,
+                    HEAD_SIZE,
+                    HEAD_SIZE_PADDED,
+                )
             else:
-                p_scale = 1.0
-            acc += tl.dot((P * p_scale).to(V.dtype), V) / p_scale
+                v_offset = (
+                    physical_block_idx[:, None] * stride_v_cache_0
+                    + kv_head_idx * stride_v_cache_2
+                    + offs_d[None, :] * stride_v_cache_3
+                    + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+                )
+                V_load = tl.load(
+                    value_cache_ptr + v_offset,
+                    mask=dim_mask[None, :] & v_tile_mask[:, None],
+                    other=0.0,
+                )
+            V = _cast_kv_tile(V_load, Q_DTYPE, v_scale, KV_QUANT_MODE)
+            if APPLY_SW_MASK:
+                V = tl.where(sw_mask_v, V, 0.0)
+            if USE_PER_TOKEN_HEAD_SCALES:
+                P_v = (P * v_token_head_scales[None, :]).to(Q_DTYPE)
+                acc += tl.dot(P_v, V)
+            else:
+                if Q_DTYPE == tl.float8e4nv:
+                    p_scale = 256.0
+                elif Q_DTYPE.is_fp8():
+                    p_scale = 128.0
+                else:
+                    p_scale = 1.0
+                acc += tl.dot((P * p_scale).to(Q_DTYPE), V) / p_scale
+        else:
+            if BLOCK_SIZE % TILE_SIZE == 0:
+                v_tile_base = (
+                    physical_block_scalar * stride_v_cache_0
+                    + kv_head_idx * stride_v_cache_2
+                    + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+                )
+            else:
+                v_tile_base = (
+                    physical_block_idx[:, None] * stride_v_cache_0
+                    + kv_head_idx * stride_v_cache_2
+                    + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+                )
+            if USE_PER_TOKEN_HEAD_SCALES:
+                P_cast = (P * v_token_head_scales[None, :]).to(Q_DTYPE)
+                p_scale: tl.constexpr = 1.0
+            else:
+                if Q_DTYPE == tl.float8e4nv:
+                    p_scale: tl.constexpr = 256.0
+                elif Q_DTYPE.is_fp8():
+                    p_scale: tl.constexpr = 128.0
+                else:
+                    p_scale: tl.constexpr = 1.0
+                P_cast = (P * p_scale).to(Q_DTYPE) if p_scale != 1.0 else P.to(Q_DTYPE)
+
+            acc0 = _pv_chunk_update(
+                acc0, alpha, P_cast, p_scale, value_cache_ptr, v_tile_base,
+                v_tile_mask, sw_mask_v, v_scale, 0, V_CHUNK, HEAD_SIZE,
+                stride_v_cache_3, KV_QUANT_MODE, Q_DTYPE, APPLY_SW_MASK,
+            )
+            tl.debug_barrier()
+            acc1 = _pv_chunk_update(
+                acc1, alpha, P_cast, p_scale, value_cache_ptr, v_tile_base,
+                v_tile_mask, sw_mask_v, v_scale, V_CHUNK, V_CHUNK, HEAD_SIZE,
+                stride_v_cache_3, KV_QUANT_MODE, Q_DTYPE, APPLY_SW_MASK,
+            )
+            if V_HEAD_SPLITS == 4:
+                tl.debug_barrier()
+                acc2 = _pv_chunk_update(
+                    acc2, alpha, P_cast, p_scale, value_cache_ptr, v_tile_base,
+                    v_tile_mask, sw_mask_v, v_scale, 2 * V_CHUNK, V_CHUNK,
+                    HEAD_SIZE, stride_v_cache_3, KV_QUANT_MODE, Q_DTYPE,
+                    APPLY_SW_MASK,
+                )
+                tl.debug_barrier()
+                acc3 = _pv_chunk_update(
+                    acc3, alpha, P_cast, p_scale, value_cache_ptr, v_tile_base,
+                    v_tile_mask, sw_mask_v, v_scale, 3 * V_CHUNK, V_CHUNK,
+                    HEAD_SIZE, stride_v_cache_3, KV_QUANT_MODE, Q_DTYPE,
+                    APPLY_SW_MASK,
+                )
 
     # ---- Epilogue ---------------------------------------------------------
     if IS_3D:
@@ -813,44 +1001,75 @@ def kernel_unified_attention(
             NUM_SEGMENTS_PER_SEQ,
         )
     else:
-        acc = acc / L[:, None]
-        if USE_FP8_Q_DESCALE:
-            acc *= value_scale
-        if USE_FP8:
-            acc = acc * tl.load(out_scale)
-            acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
-        if USE_TD_QO:
-            # 2D target: flat output[token, head, :].  Strides come
-            # straight from the caller (``output_stride_0`` per token,
-            # ``output_stride_1`` per head).
-            output_base = (
-                output_ptr
-                + (cur_batch_in_all_start_index + q_block_local_idx * BLOCK_Q)
-                * output_stride_0
-                + (kv_head_idx * num_queries_per_kv) * output_stride_1
-            )
-            _store_output_td(
-                output_base,
-                acc,
-                q_block_local_len,
-                output_stride_0,
-                output_stride_1,
-                num_queries_per_kv,
-                BLOCK_Q,
-                HEAD_SIZE,
-                HEAD_SIZE_PADDED,
-            )
-        else:
-            output_offset = (
+        if V_HEAD_SPLITS > 1:
+            inv_L = 1.0 / L[:, None]
+            q_mask_2d = query_mask_0[:, None] & query_mask_1[:, None]
+            out_row_base = (
                 query_offset_0[:, None] * output_stride_0
                 + query_offset_1[:, None] * output_stride_1
-                + offs_d[None, :]
             )
-            tl.store(
-                output_ptr + output_offset,
-                acc,
-                mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
+            _store_2d_chunk(
+                output_ptr, out_row_base, acc0, inv_L, value_scale, out_scale,
+                q_mask_2d, 0, V_CHUNK, HEAD_SIZE, USE_FP8_Q_DESCALE, USE_FP8,
+                FP8_MIN, FP8_MAX,
             )
+            _store_2d_chunk(
+                output_ptr, out_row_base, acc1, inv_L, value_scale, out_scale,
+                q_mask_2d, V_CHUNK, V_CHUNK, HEAD_SIZE, USE_FP8_Q_DESCALE,
+                USE_FP8, FP8_MIN, FP8_MAX,
+            )
+            if V_HEAD_SPLITS == 4:
+                _store_2d_chunk(
+                    output_ptr, out_row_base, acc2, inv_L, value_scale,
+                    out_scale, q_mask_2d, 2 * V_CHUNK, V_CHUNK, HEAD_SIZE,
+                    USE_FP8_Q_DESCALE, USE_FP8, FP8_MIN, FP8_MAX,
+                )
+                _store_2d_chunk(
+                    output_ptr, out_row_base, acc3, inv_L, value_scale,
+                    out_scale, q_mask_2d, 3 * V_CHUNK, V_CHUNK, HEAD_SIZE,
+                    USE_FP8_Q_DESCALE, USE_FP8, FP8_MIN, FP8_MAX,
+                )
+        else:
+            acc = acc / L[:, None]
+            if USE_FP8_Q_DESCALE:
+                acc *= value_scale
+            if USE_FP8:
+                acc = acc * tl.load(out_scale)
+                acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
+            if USE_TD_QO:
+                # 2D target: flat output[token, head, :].  Strides come
+                # straight from the caller (``output_stride_0`` per token,
+                # ``output_stride_1`` per head).
+                output_base = (
+                    output_ptr
+                    + (cur_batch_in_all_start_index + q_block_local_idx * BLOCK_Q)
+                    * output_stride_0
+                    + (kv_head_idx * num_queries_per_kv) * output_stride_1
+                )
+                _store_output_td(
+                    output_base,
+                    acc,
+                    q_block_local_len,
+                    output_stride_0,
+                    output_stride_1,
+                    num_queries_per_kv,
+                    BLOCK_Q,
+                    HEAD_SIZE,
+                    HEAD_SIZE_PADDED,
+                )
+            else:
+                output_offset = (
+                    query_offset_0[:, None] * output_stride_0
+                    + query_offset_1[:, None] * output_stride_1
+                    + offs_d[None, :]
+                )
+                tl.store(
+                    output_ptr + output_offset,
+                    acc,
+                    mask=dim_mask[None, :]
+                    & query_mask_0[:, None]
+                    & query_mask_1[:, None],
+                )
 
 
 @triton.jit
@@ -1357,6 +1576,27 @@ def unified_attention(
 
     BLOCK_Q = BLOCK_M // num_queries_per_kv
 
+    # gfx1151 (RDNA3.5, Wave32, 256 VGPRs/lane): full-D WMMA operands for
+    # head_size_padded >= 256 spill heavily to scratch memory. Chunking Q@K^T
+    # into 64-wide loops and splitting P@V + acc into 128-wide slices keeps
+    # VGPR usage <= 256 (zero scratch spills).
+    gfx1151_large_head = (
+        is_gfx1151
+        and head_size_padded in (256, 512)
+        and max_seqlen_q >= 32
+        and num_queries_per_kv <= 64
+        and q.element_size() == 2
+        and not use_td
+        and not tuned_large_head
+        and not is_batch_invariant
+    )
+    if gfx1151_large_head:
+        BLOCK_M = max(64, triton.next_power_of_2(num_queries_per_kv))
+        BLOCK_Q = BLOCK_M // num_queries_per_kv
+        tuned_prefill_tile = 32 if head_size_padded == 512 else 64
+        launch_num_warps = 8
+        launch_num_stages = 1
+
     # gfx1201: prefill / chunked-prefill / mixed launch. It sets BLOCK_Q, so it comes
     # before the grid size and the 2D/3D choice. The default launch is kept for
     # batches with BLOCK_Q > 16 and an average query below 16 tokens, and for configs
@@ -1710,6 +1950,38 @@ def unified_attention(
     if k_scale_cache is not None and not use_td:
         k_align, v_align, v_cache_delta = kv_tile_alignment(k, v)
 
+    # RDNA Wave32 GPUs (256 VGPRs/lane): full-D WMMA operands spill heavily on
+    # large head dims (D=256/512 on RDNA3/3.5 WMMA v1; D=512 on RDNA4 WMMA v2,
+    # where D=256 already fits without spills).
+    use_rdna_chunked_large_head = (
+        not use_3d
+        and not use_td
+        and not is_batch_invariant
+        and q.element_size() == 2
+        and max_seqlen_q >= 32
+        and BLOCK_M >= 64
+        and (
+            ((is_gfx1151 or is_gfx1100) and head_size_padded in (256, 512))
+            or (is_gfx1201 and head_size_padded == 512)
+        )
+    )
+    if use_rdna_chunked_large_head:
+        q_head_chunk = 64
+        v_head_splits = head_size_padded // 128
+        reverse_q_blocks = (
+            _is_pow2_nq
+            and use_causal
+            and not use_per_seq_causal
+            and sliding_window_val == 0
+            and chunk_lookback < 0
+            and not use_rswa
+            and not use_mm_prefix
+        )
+    else:
+        q_head_chunk = 0
+        v_head_splits = 1
+        reverse_q_blocks = False
+
     kernel_unified_attention[grid](
         output_ptr=out,
         segm_output_ptr=segm_output_ptr,
@@ -1790,6 +2062,9 @@ def unified_attention(
         v_cache_delta=v_cache_delta,
         K_ALIGN=k_align,
         V_ALIGN=v_align,
+        Q_HEAD_CHUNK=q_head_chunk,
+        V_HEAD_SPLITS=v_head_splits,
+        REVERSE_Q_BLOCKS=reverse_q_blocks,
         **launch_kwargs,
     )
 
