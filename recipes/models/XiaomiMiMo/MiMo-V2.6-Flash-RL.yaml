@@ -4,7 +4,7 @@ meta:
   provider: "MiMo (Xiaomi)"
   description: "Xiaomi's efficiency-balanced omnimodal MoE (309B total / 15B active) with hybrid attention, FP8-compute/mxfp4-stored weights, 1M context, and a DFlash speculative decoder — the default MOPD checkpoint fixes the RL release's tool-call repetition"
   date_added: 2026-09-22
-  date_updated: 2026-11-11
+  date_updated: 2026-12-15
   tasks:
     - text
     - multimodal
@@ -131,6 +131,10 @@ variants:
           - "ROCM_AITER_UNIFIED_ATTN"
           - "--block-size"
           - "16"
+
+kv_offload_support:
+  offloading_cpu: verified
+  offloading_fs: verified
 
 compatible_strategies:
   - single_node_tp
@@ -338,6 +342,13 @@ guide: |
 
   Recommended sampling: `temperature=1.0`, `top_p=0.95`.
   Set `"enable_thinking": false` (or omit the kwargs) to disable thinking mode.
+
+  ## KV cache offloading
+
+  KV offloading requires vLLM 0.31.0+ (validation used v0.34.0 on the
+  default MOPD checkpoint, 4×H100 TP4, text-only requests). Sizing
+  observations from the validation runs are in
+  [#74653](https://github.com/vllm-project/vllm/pull/74653).
 
   ## References
 
