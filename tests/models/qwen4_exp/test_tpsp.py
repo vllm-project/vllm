@@ -367,8 +367,12 @@ def test_qsa_grouped_prefill_equivalence() -> None:
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda() or not current_platform.is_device_capability(90),
-    reason="Four-way KV replication on SM90",
+    not current_platform.is_cuda()
+    or not (
+        current_platform.is_device_capability(89)
+        or current_platform.is_device_capability(90)
+    ),
+    reason="Four-way KV replication on SM89 and SM90",
 )
 @multi_gpu_test(num_gpus=8)
 def test_qsa_grouped_prefill_tp8_equivalence() -> None:
@@ -470,8 +474,12 @@ def test_qsa_tp_prefill_preserves_selection() -> None:
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda() or not current_platform.is_device_capability(90),
-    reason="SM90 TP8 QSA indexer",
+    not current_platform.is_cuda()
+    or not (
+        current_platform.is_device_capability(89)
+        or current_platform.is_device_capability(90)
+    ),
+    reason="SM89 and SM90 TP8 QSA indexer",
 )
 @multi_gpu_test(num_gpus=8)
 def test_qsa_tp_prefill_tp8_equivalence() -> None:
