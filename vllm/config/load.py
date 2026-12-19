@@ -41,6 +41,8 @@ class LoadConfig:
       daemon via CUDA IPC for fast engine restarts. Launch the daemon with
       `vllm preload` first.
     - "model_share" copies weights from a peer engine over Mooncake RDMA.
+    - "fastsafetensors_sharded" will load rank-local pre-sharded checkpoint
+      files with FastSafetensors.
     - "npcache" will load the weights in pytorch format and store a numpy cache
       to speed up the loading.
     - "dummy" will initialize the weights with random values, which is mainly

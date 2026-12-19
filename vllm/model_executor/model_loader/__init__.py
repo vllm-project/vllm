@@ -26,7 +26,10 @@ from vllm.model_executor.model_loader.modelexpress_loader import (
 from vllm.model_executor.model_loader.runai_streamer_loader import (
     RunaiModelStreamerLoader,
 )
-from vllm.model_executor.model_loader.sharded_state_loader import ShardedStateLoader
+from vllm.model_executor.model_loader.sharded_state_loader import (
+    FastSafetensorsShardedStateLoader,
+    ShardedStateLoader,
+)
 from vllm.model_executor.model_loader.tensorizer_loader import TensorizerLoader
 from vllm.model_executor.model_loader.utils import (
     get_architecture_class_name,
@@ -46,6 +49,7 @@ LoadFormats = Literal[
     "hf",
     "dummy",
     "fastsafetensors",
+    "fastsafetensors_sharded",
     "instanttensor",
     "ipc_cache",
     "mistral",
@@ -64,6 +68,7 @@ _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "hf": DefaultModelLoader,
     "dummy": DummyModelLoader,
     "fastsafetensors": DefaultModelLoader,
+    "fastsafetensors_sharded": FastSafetensorsShardedStateLoader,
     "instanttensor": DefaultModelLoader,
     "ipc_cache": IpcWeightCacheLoader,
     "mistral": DefaultModelLoader,
@@ -177,6 +182,7 @@ __all__ = [
     "IpcModelLoader",
     "IpcWeightCacheLoader",
     "ModelShareLoader",
+    "FastSafetensorsShardedStateLoader",
     "RunaiModelStreamerLoader",
     "ShardedStateLoader",
     "TensorizerLoader",
