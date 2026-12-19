@@ -33,6 +33,9 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExpert
 from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
     TrtLlmMxfp4ExpertsModularBase,
 )
+from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
+    TrtLlmNvFp4ExpertsModular,
+)
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
@@ -44,6 +47,9 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
@@ -180,6 +186,12 @@ class ErgoMoE(nn.Module):
         is_prequant_experts = isinstance(
             vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
         )
+        # Compressed-tensors checkpoints (RedHatAI/Ergo-NVFP4) also store
+        # pre-quantized stacked experts, in the same [E, out, in] layout as the
+        # ModelOpt ones, so they take no load-time transposition either.
+        is_stacked_prequant_experts = is_prequant_experts or isinstance(
+            vllm_config.quant_config, CompressedTensorsConfig
+        )
 
         self.gate = GateLinear(
             hidden_size,
@@ -213,7 +225,11 @@ class ErgoMoE(nn.Module):
             # activations.
             qat_activation_key=kMxfp8Dynamic if is_prequant_experts else None,
             # Pre-quantized experts are stored `[E, out, in]`, others `[E, in, out]`.
-            is_fused_checkpoint_transposed=not is_prequant_experts,
+            is_fused_checkpoint_transposed=not is_stacked_prequant_experts,
+            # The post-gemm2 hook re-finalizes every route (per-expert output
+            # norms, round_routes), which monolithic router-fused kernels
+            # cannot express; the oracle then picks the modular variants.
+            require_decomposed_backend=True,
         )
         routed_experts = self.experts.routed_experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
@@ -289,6 +305,12 @@ class ErgoMoE(nn.Module):
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         for name, weight in weights:
+            if name.startswith(("experts.up_proj", "experts.down_proj")):
+                # Stacked checkpoints may address the routed experts through
+                # the `experts.` submodule (compressed-tensors MoEExpertPacker
+                # output); RoutedExperts.load_weights rebuilds that prefix from
+                # its own layer_name.
+                name = name.removeprefix("experts.")
             if name.startswith(("up_proj", "down_proj")):
                 # Stacked `[E, ...]` routed experts and their scales.
                 experts_loaded = self.experts.load_weights([(name, weight)])
@@ -310,12 +332,14 @@ class ErgoMoE(nn.Module):
             MarlinExperts,
             TritonExperts,
             TrtLlmMxfp4ExpertsModularBase,
+            TrtLlmNvFp4ExpertsModular,
         )
         if not isinstance(experts, hookable):
             raise NotImplementedError(
                 "Ergo normalizes every route before the top-k sum, which needs "
-                "DeepGEMM, Humming, Marlin, Triton or TRTLLM-Gen MXFP4 experts; got "
-                f"{type(experts).__name__} from {type(quant_method).__name__}."
+                "DeepGEMM, Humming, Marlin, Triton or TRTLLM-Gen MXFP4/NVFP4 "
+                f"experts; got {type(experts).__name__} from "
+                f"{type(quant_method).__name__}."
             )
         experts.post_gemm2_hook = self._finalize_routes
 

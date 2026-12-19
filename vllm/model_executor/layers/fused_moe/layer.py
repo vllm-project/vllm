@@ -150,6 +150,7 @@ def FusedMoEFactory(
     routed_experts_args: dict[str, Any] | None = None,
     skip_padding: bool = False,
     intermediate_size_unpadded: int | None = None,
+    require_decomposed_backend: bool = False,
 ) -> MoERunner:
     """Factory function for creating MoE execution pipeline.
 
@@ -237,6 +238,9 @@ def FusedMoEFactory(
             VLLM_MOE_SKIP_PADDING.
         intermediate_size_unpadded: Global intermediate size the checkpoint
             holds, when `intermediate_size` is padded (None = not padded)
+        require_decomposed_backend: Force decomposed (modular) MoE kernels:
+            set when the model adjusts routes after routing (post_gemm2_hook),
+            which monolithic router-fused kernels cannot express.
 
     Returns:
         MoERunner: Configured MoE execution pipeline ready for forward passes
@@ -411,6 +415,7 @@ def FusedMoEFactory(
         has_hash_routing=hash_indices_table is not None,
         require_decomposed_backend=(
             not router.supports_monolithic_kernels
+            or require_decomposed_backend
             or (
                 expert_substitution is not None
                 and not expert_substitution.supports_monolithic_routing(

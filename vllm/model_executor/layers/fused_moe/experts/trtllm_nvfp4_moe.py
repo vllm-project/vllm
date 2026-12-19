@@ -422,15 +422,17 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
             ),
         )
         if defer:
-            self._run_post_gemm2_hook(
-                convert_flashinfer_moe_output(
-                    flashinfer_output,
-                    do_finalize=False,
-                    num_tokens=topk_ids.shape[0],
-                    top_k=self.topk,
-                ),
-                output,
+            unfinalized = convert_flashinfer_moe_output(
+                flashinfer_output,
+                do_finalize=False,
+                num_tokens=topk_ids.shape[0],
+                top_k=self.topk,
             )
+            # The route-adjusting hook (e.g. Ergo's per-expert output norms)
+            # needs the routing table alongside the unfinalized GEMM2 rows;
+            # the kernel output alone does not carry it.
+            unfinalized.topk_ids = topk_ids
+            self._run_post_gemm2_hook(unfinalized, output)
             return None
         if output is not None:
             return None
