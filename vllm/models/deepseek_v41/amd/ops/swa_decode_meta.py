@@ -20,9 +20,9 @@ does both. Neither writes the ragged entries past indptr[-1]:
 _copy_ragged_to_graph_buffers copies them from an uninitialized tensor, and
 the attention kernels read only up to indptr.
 
-On gfx950, decode batches, causal or the draft block, use it; on gfx942 with
---monokernel (`ops.monokernel_cdna3_or_4()`), those of up to GFX942_MAX_ROWS
-rows, in one program. Other batches take the rest of
+On gfx950, decode batches, causal or the draft block, use it; on gfx942
+(`ops.on_gfx942()`), those of up to GFX942_MAX_ROWS rows, in one program.
+Other batches take the rest of
 DeepseekV41ROCMAiterSparseSWAMetadataBuilder.build.
 tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py compares it with the
 vLLM ops that it replaces.
@@ -32,7 +32,7 @@ import sys
 
 import torch
 
-from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4
+from vllm.models.deepseek_v41.amd.ops import on_gfx942
 from vllm.platforms.rocm import _ON_GFX950
 from vllm.triton_utils import tl, triton
 
@@ -52,7 +52,7 @@ def _max_rows() -> int:
     """Rows of the largest decode batch that this file builds (0: none)."""
     if _ON_GFX950:
         return sys.maxsize
-    return GFX942_MAX_ROWS if monokernel_cdna3_or_4() else 0
+    return GFX942_MAX_ROWS if on_gfx942() else 0
 
 
 @triton.jit(do_not_specialize=["num_tokens", "lens_size"])
