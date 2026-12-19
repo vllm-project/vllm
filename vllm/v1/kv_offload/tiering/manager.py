@@ -1875,15 +1875,21 @@ class TieringOffloadingManager(OffloadingManager):
     def _cancel_request_promotions(self, req_id: str) -> None:
         """Stop a finished request's promotions before they materialize.
 
-        Drops queued (not yet submitted) promotions and cancels
+        Drops queued (not yet submitted) promotions and cancels unshared
         unmaterialized in-flight promotion jobs.
         """
         self._drop_queued_promotions(req_id)
 
-        # Cancel submitted promotions, that are still unmaterialized
-        # for the request.
+        # Cancel submitted promotions that are still unmaterialized and not
+        # waited on by another request's committed plan.
         state = self._req_state[req_id]
         for job_id in state.promotion_job_ids:
+            transfer_job = self._jobs[job_id].transfer_job
+            if any(
+                other.req_context.req_id != req_id
+                for other, _ in self._plans_containing(transfer_job.requested_keys)
+            ):
+                continue
             self._maybe_cancel_promotion(job_id)
 
     def _maybe_finalize_request(
