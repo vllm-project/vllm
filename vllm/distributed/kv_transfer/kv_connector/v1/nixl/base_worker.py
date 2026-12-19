@@ -1071,6 +1071,10 @@ class NixlBaseConnectorWorker:
         self.enforce_compat_hash = self.kv_transfer_config.get_from_extra_config(
             "enforce_handshake_compat", True
         )
+        if kv_cache_config.private_pool_num_blocks and self.use_host_buffer:
+            raise NotImplementedError(
+                "NIXL with --draft-kv-pool does not support a host transfer buffer."
+            )
 
     def _sync_block_size_with_kernel(self) -> None:
         backends, specs, layer_names = get_current_attn_backends_and_specs(
@@ -1676,7 +1680,11 @@ class NixlBaseConnectorWorker:
             pools = dict.fromkeys(
                 memory.layer_spans[names[0]][0].pool for names in region_layers
             )
-            backed = [t for pool in pools for t in memory.registration_tensors[pool]]
+            backed = list(
+                dict.fromkeys(
+                    t for pool in pools for t in memory.registration_tensors[pool]
+                )
+            )
         registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
         for tensor in backed:
             mem_type = "DRAM" if tensor.device.type == "cpu" else self.nixl_memory_type

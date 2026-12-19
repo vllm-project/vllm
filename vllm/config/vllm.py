@@ -3704,6 +3704,12 @@ class VllmConfig:
             unsupported = (
                 "kv_cache_host_pinned backs its KV cache with registered host memory"
             )
+        elif cache_config.draft_kv_pool and self.kv_transfer_config is not None:
+            unsupported = (
+                "with --draft-kv-pool, a KV connector expects the drafter's pool "
+                "in the shared pool's allocation, which the extensible KV cache "
+                "keeps apart"
+            )
         elif self.parallel_config.enable_elastic_ep:
             unsupported = (
                 "elastic EP scale-up skips warmup and reuses the profiled KV "

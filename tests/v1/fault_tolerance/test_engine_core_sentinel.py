@@ -81,7 +81,7 @@ def test_drain_batch_queue_clears_deferred_step():
 
 
 def test_clear_contaminated_blocks_evicts_in_flight_range():
-    """Contaminated non-null in-flight blocks are evicted via KVCacheManager."""
+    """Contaminated in-flight blocks are evicted per group via KVCacheManager."""
     kv_cache_manager = MagicMock()
     kv_cache_manager.get_block_ids.return_value = ([1, 2, 3, 4], [0, 5])
     kv_cache_manager.group_block_sizes = (16, 32)
@@ -98,4 +98,4 @@ def test_clear_contaminated_blocks_evicts_in_flight_range():
     sentinel._clear_contaminated_blocks()
 
     kv_cache_manager.get_block_ids.assert_called_once_with("req1")
-    kv_cache_manager.evict_blocks.assert_called_once_with({3, 5})
+    kv_cache_manager.evict_blocks_by_group.assert_called_once_with([{3}, {5}])

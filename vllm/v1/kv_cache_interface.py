@@ -765,6 +765,7 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    pool_id: int = 0  # the device block pool whose block IDs index this tensor
 
 
 class KVCacheGroupRole(StrEnum):
@@ -818,6 +819,10 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    # Device block pool of this group: 0 is the shared pool, whose blocks are
+    # as large as its widest group's; others are private pools of their own
+    # groups' blocks, sized by `KVCacheConfig.private_pool_num_blocks`.
+    pool_id: int = 0
 
     @classmethod
     def from_layers(
@@ -996,6 +1001,16 @@ class KVCacheConfig:
     """The KV cache of every pipeline stage, by PP rank, set by planning so that
     both halves of a KV connector see every stage."""
 
+    private_pool_num_blocks: dict[int, int] = field(default_factory=dict)
+    """Block counts of the private device pools, by `KVCacheGroup.pool_id`."""
+
+    separate_pool_backings: bool = False
+    """Whether each private pool has its own backing allocation, its tensors'
+    offsets and size relative to it, instead of following the shared pool in
+    one allocation. Set under the extensible KV cache, which grows the shared
+    pool's allocation after warmup; a private pool's size is fixed at
+    planning."""
+
     needs_kv_cache_zeroing: bool = False
     """Whether newly allocated attention blocks must be zeroed before use,
     resolved by planning across every pipeline stage."""
@@ -1073,16 +1088,23 @@ class KVCacheConfig:
 
     @cached_property
     def block_pool_ids(self) -> tuple[int, ...]:
-        """Block pool each cache group indexes; pool 0 holds `num_blocks`.
+        """Block pool each cache group indexes; pool 0 holds `num_blocks`, a
+        host-resident group indexes HiSparse's host pool (1), and any other
+        group its `pool_id`. HiSparse and private pools are never combined.
 
         Block IDs are unique within a pool, not across pools.
         """
-        return tuple(int(group.host_resident) for group in self.kv_cache_groups)
+        return tuple(
+            1 if group.host_resident else group.pool_id
+            for group in self.kv_cache_groups
+        )
 
     def pool_num_blocks(self, pool_id: int) -> int:
         """Number of blocks in pool `pool_id`, null block included."""
         if pool_id == 0:
             return self.num_blocks
+        if pool_id in self.private_pool_num_blocks:
+            return self.private_pool_num_blocks[pool_id]
         assert self.hisparse_host_num_blocks is not None
         return self.hisparse_host_num_blocks
 
@@ -1094,9 +1116,14 @@ class KVCacheConfig:
             for pool_id in self.block_pool_ids
         )
 
+    def backing_of(self, tensor: KVCacheTensor) -> int:
+        """Key of the device allocation backing `tensor`: its pool with
+        `separate_pool_backings`, else 0 (one allocation)."""
+        return tensor.pool_id if self.separate_pool_backings else 0
+
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing `tensor`."""
-        return self.pool_num_blocks(int(tensor.host_resident))
+        return self.pool_num_blocks(1 if tensor.host_resident else tensor.pool_id)
 
     @cached_property
     def group_id_by_layer(self) -> dict[str, int]:
@@ -1152,16 +1179,26 @@ class KVCacheConfig:
         this on their `KVCacheConfig`.
         """
         spans_by_layer = self.layer_spans(layout)
+        pool_starts: dict[int, int] = {}
+        for tensor in self.kv_cache_tensors:
+            pool_id = 1 if tensor.host_resident else tensor.pool_id
+            if pool_id not in pool_starts or tensor.offset < pool_starts[pool_id]:
+                pool_starts[pool_id] = tensor.offset
         segs: set[KVCacheBlockSpan] = set()
         for tensor in self.kv_cache_tensors:
             stride = tensor.block_stride
+            pool_id = 1 if tensor.host_resident else tensor.pool_id
             # Block-outermost tensors (including HiSparse's device pool, while
             # its host pool is layer-outermost) pack layers inside one segment
-            # starting at offset 0; otherwise each layer span starts its own.
+            # starting at the pool's base offset; otherwise each layer span
+            # starts its own.
             in_block = stride > tensor.layer_stride
             for layer_name in tensor.layers:
                 segs.update(
-                    span._replace(offset=0 if in_block else span.offset, length=stride)
+                    span._replace(
+                        offset=pool_starts[pool_id] if in_block else span.offset,
+                        length=stride,
+                    )
                     for span in spans_by_layer[layer_name]
                 )
         return tuple(sorted(segs))
@@ -1179,7 +1216,8 @@ class KVCacheConfig:
         """Whether device attention caches use more than one precision."""
         kv_cache_precisions: set[tuple[torch.dtype, KVQuantMode]] = set()
         for group in self.kv_cache_groups:
-            if group.host_resident:
+            # A private pool's blocks are never reused by another group.
+            if group.host_resident or group.pool_id:
                 continue
             kv_cache_precisions.update(
                 (spec.dtype, spec.kv_quant_mode)
