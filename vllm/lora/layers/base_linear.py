@@ -266,6 +266,12 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             apply = partial(quant_method.apply, self.base_layer, bias=bias)
             return apply_flattened(apply, x)
 
+        meta = getattr(self.punica_wrapper, "token_mapping_meta", None)
+        if meta is not None and bool(meta.no_lora_flag_cpu.item()):
+            # No token in the batch uses an adapter: skip the zero buffer, the
+            # aux stream and the add, as lora_shrink/lora_expand do.
+            return base_fn()
+
         def lora_fn() -> torch.Tensor:
             # Must be zeros, not empty: _lora_expand_kernel exits early (without
             # writing) when lora_id == -1 (no active LoRA). If uninitialized,
