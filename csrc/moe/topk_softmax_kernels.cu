@@ -1084,6 +1084,7 @@ void topk_softmax(
     STD_TORCH_CHECK(gating_output.dim() == 2,
                     "gating_output must be a 2D tensor");
     const int num_experts = gating_output.size(-1);
+    STD_TORCH_CHECK(num_experts > 0, "num_experts must be positive");
     STD_TORCH_CHECK(num_experts == 1 || gating_output.stride(1) == 1,
                     "gating_output's last dimension must be contiguous");
     const auto num_tokens = gating_output.numel() / num_experts;
@@ -1129,6 +1130,7 @@ void topk_sigmoid(
     STD_TORCH_CHECK(gating_output.dim() == 2,
                     "gating_output must be a 2D tensor");
     const int num_experts = gating_output.size(-1);
+    STD_TORCH_CHECK(num_experts > 0, "num_experts must be positive");
     STD_TORCH_CHECK(num_experts == 1 || gating_output.stride(1) == 1,
                     "gating_output's last dimension must be contiguous");
     const auto num_tokens = gating_output.numel() / num_experts;
