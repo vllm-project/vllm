@@ -314,6 +314,7 @@ LinearBackend = Literal[
     "aiter",
     "flydsl",
     "machete",
+    "quack",
     "fbgemm",
     "conch",
     "emulation",
@@ -636,6 +637,7 @@ class KernelConfig:
     - "flydsl": Use FlyDSL MXFP4 weights with static or per-token FP8 activations on
       ROCm RDNA4 (gfx1200/gfx1201)
     - "machete": Use Machete kernels (mixed-precision)
+    - "quack": Use QuACK kernels (W4A16 AWQ on SM90)
     - "fbgemm": Use FBGEMM kernels
     - "conch": Use Conch mixed-precision kernels
     - "emulation": Use slow dequant-to-BF16 emulation (for testing only)
