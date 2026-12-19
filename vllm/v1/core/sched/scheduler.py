@@ -3312,13 +3312,33 @@ class Scheduler(SchedulerInterface):
         request.num_output_placeholders = 0
         request.num_output_placeholder_steps = 0
 
+        # Mamba/GDN/linear-attention recurrent state blocks are mutated in
+        # place by an already-dispatched async step, so rewinding
+        # num_computed_tokens alone cannot undo that mutation (and keeping
+        # the dirty block risks publishing it into the global prefix cache
+        # on the next turn). Reset before freeing so
+        # MambaManager.cache_blocks_on_free() does not cache unverified tail
+        # state, and let _free_request_blocks() defer returning the blocks
+        # until the in-flight GPU step completes.
+        mamba_state_dirty = self.has_mamba_layers and request.num_in_flight_tokens > 0
+
         while request.streaming_queue:
             update = request.streaming_queue.popleft()
             if update is None:
                 # Streaming request finished.
                 return True
             if self._update_request_as_session(request, update):
+                if mamba_state_dirty:
+                    request.num_computed_tokens = 0
+                    self._free_request_blocks(request)
+                    self.reset_preempted_req_ids.add(request.request_id)
+                    self._refresh_queued_workload(request)
                 return False
+
+        if mamba_state_dirty:
+            request.num_computed_tokens = 0
+            self._free_request_blocks(request)
+            self.reset_preempted_req_ids.add(request.request_id)
 
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1
