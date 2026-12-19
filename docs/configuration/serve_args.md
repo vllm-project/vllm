@@ -23,6 +23,8 @@ port: 6379
 uvicorn-log-level: "info"
 ```
 
+Boolean flags take `true` or `false`. `false` turns a flag off, like `--no-<flag>` on the command line.
+
 To use the above config file:
 
 ```bash

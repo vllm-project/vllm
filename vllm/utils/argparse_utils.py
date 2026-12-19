@@ -153,6 +153,19 @@ def _register_action(action: Action, deprecated: bool, deprecated_actions: set):
         deprecated_actions.add(action)
 
 
+def _subcommand_parser(parser: ArgumentParser, args: list[str]) -> ArgumentParser:
+    """The parser of the (nested) subcommand that `args` starts with."""
+    for arg in args:
+        subparsers = next(
+            (a for a in parser._actions if isinstance(a, argparse._SubParsersAction)),
+            None,
+        )
+        if subparsers is None or arg not in subparsers.choices:
+            break
+        parser = subparsers.choices[arg]
+    return parser
+
+
 class FlexibleArgumentParser(ArgumentParser):
     """ArgumentParser that allows both underscore and dash in names."""
 
@@ -558,7 +571,9 @@ class FlexibleArgumentParser(ArgumentParser):
 
         file_path = args[index + 1]
 
-        config_args = self.load_config_file(file_path)
+        config_args = self.load_config_file(
+            file_path, _subcommand_parser(self, args[:index])
+        )
 
         # 0th index might be the sub command {serve,chat,complete,...}
         # optionally followed by model_tag (serve or snapshot create)
@@ -603,11 +618,14 @@ class FlexibleArgumentParser(ArgumentParser):
 
         return args
 
-    def load_config_file(self, file_path: str) -> list[str]:
+    def load_config_file(
+        self, file_path: str, parser: ArgumentParser | None = None
+    ) -> list[str]:
         """Loads a yaml file and returns the key value pairs as a
         flattened list with argparse like pattern.
 
-        Supports both flat configs and nested YAML structures.
+        Supports both flat configs and nested YAML structures. A `false` value
+        becomes `--no-<key>` if `parser` (default: this parser) defines it.
 
         Flat config example:
         ```yaml
@@ -650,11 +668,12 @@ class FlexibleArgumentParser(ArgumentParser):
             )
             raise ex
 
+        option_strings = (parser or self)._option_string_actions
         for key, value in config.items():
             if isinstance(value, bool):
                 if value:
                     processed_args.append("--" + key)
-                elif (no_key := f"--no-{key}") in self._option_string_actions:
+                elif (no_key := f"--no-{key}".replace("_", "-")) in option_strings:
                     processed_args.append(no_key)
             elif isinstance(value, list):
                 if value:
