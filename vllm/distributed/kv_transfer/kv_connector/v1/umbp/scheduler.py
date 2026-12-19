@@ -320,9 +320,6 @@ class UMBPStoreConnectorScheduler:
         )
         self._local_cache_lookup: Callable[[int, bytes], bool] | None = None
         if self._lookup_coordinator is not None:
-            self._lookup_pool.use_legacy_cache = (
-                not vllm_config.cache_config.enable_snapshot_cache
-            )
             self._lookup_coordinator.block_pool = self._lookup_pool
             for manager in self._lookup_coordinator.single_type_managers:
                 manager.block_pool = self._lookup_pool

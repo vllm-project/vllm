@@ -39,30 +39,26 @@ class SnapshotBlockPool(BlockPool):
         self.snapshot_cache = snapshot_cache
         self.num_available_blocks = self.free_block_queue.num_free_blocks
 
-    @staticmethod
-    def retain_for_snapshot(block: KVCacheBlock) -> None:
-        """Keep the block off the free queue while it belongs to a snapshot."""
-        # A block found by hash may already be on the free queue.
-        if block.prev_free_block is not None:
-            pool = block.pool() if block.pool else None
-            assert pool is not None
-            pool.free_block_queue.remove(block)
-        block.cache_ref_cnt += 1
+    def retain_for_snapshot(self, blocks: Sequence[KVCacheBlock]) -> None:
+        """Keep snapshot blocks off the free queue without pinning them for readers."""
+        for block in blocks:
+            # A block found by hash may already be on the free queue.
+            if block.prev_free_block is not None:
+                self.free_block_queue.remove(block)
+            block.cache_ref_cnt += 1
 
-    @staticmethod
-    def release_from_snapshot(block: KVCacheBlock) -> None:
-        """Return idle blocks to their own pool, keeping hashes until reuse."""
-        assert block.cache_ref_cnt > 0
-        block.cache_ref_cnt -= 1
-        # Copied or invalidated blocks already lost their hashes.
-        if (
-            not block.cache_ref_cnt
-            and not block.ref_cnt
-            and block.block_hash is not None
-        ):
-            pool = block.pool() if block.pool else None
-            assert pool is not None
-            pool.free_block_queue.append(block)
+    def release_from_snapshot(self, blocks: Sequence[KVCacheBlock]) -> None:
+        """Return idle blocks to the free queue, keeping hashes until reuse."""
+        for block in blocks:
+            assert block.cache_ref_cnt > 0
+            block.cache_ref_cnt -= 1
+            # Copied or invalidated blocks already lost their hashes.
+            if (
+                not block.cache_ref_cnt
+                and not block.ref_cnt
+                and block.block_hash is not None
+            ):
+                self.free_block_queue.append(block)
 
     @property
     def max_snapshot_tokens(self) -> int:
@@ -93,8 +89,11 @@ class SnapshotBlockPool(BlockPool):
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
         for idx, blk in enumerate(new_full_blocks, num_cached_blocks):
             # Each gap in sparse retention starts a new BlockStored event.
-            if blk.is_null or (
-                block_mask is not None and not block_mask[idx - num_cached_blocks]
+            # A completed window can overlap a previous one or a connector hit.
+            if (
+                blk.is_null
+                or (materialized and blk.block_hash is not None)
+                or (block_mask is not None and not block_mask[idx - num_cached_blocks])
             ):
                 if event_ranges is not None:
                     if start < idx:

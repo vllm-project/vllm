@@ -593,26 +593,9 @@ class SingleTypeKVCacheManager(ABC):
         self._pending_cow_copies = []
         return pending_copies
 
-    def cache_missing_blocks(
-        self, request: Request, start_block: int, end_block: int
-    ) -> None:
-        """Fill gaps in an already computed range without advancing num_cached_block."""
-        if end_block > self.num_cached_block.get(request.request_id, 0):
-            return
-        blocks = self.req_to_blocks[request.request_id]
-        missing = [b.block_hash is None for b in blocks[start_block:end_block]]
-        if not any(missing):
-            return
-        self.block_pool.cache_full_blocks(
-            request=request,
-            blocks=blocks,
-            num_cached_blocks=start_block,
-            num_full_blocks=end_block,
-            block_size=self.block_size,
-            kv_cache_group_id=self.kv_cache_group_id,
-            block_mask=missing,
-            materialized=True,
-        )
+    def has_computed_block(self, request_id: str, index: int) -> bool:
+        """Exclude pending connector loads even if the request counts their tokens."""
+        return index < self.num_cached_block.get(request_id, 0)
 
     def estimate_cached_tokens(self, request_id: str) -> int:
         """Estimate the longest hashed token prefix for `request_id`."""
@@ -2360,7 +2343,7 @@ class MambaManager(SingleTypeKVCacheManager):
         any cross-request shared-prefix junction, Marconi-style APC); their
         boundary state is always kept so sparse retention does not defeat reuse.
         The block cache handles decode states in `cache_blocks_on_free`.
-        Snapshots fill in skipped states with `cache_missing_blocks`.
+        Snapshots cache each completed decode window directly.
         """
         if retention_interval not in (0, None):
             raise ValueError(
@@ -2757,7 +2740,7 @@ class MambaManager(SingleTypeKVCacheManager):
         ):
             # This chunk reads the mid-block input state in `start_idx` and
             # jumps past its block end, so `start_idx` never holds block-end
-            # state. Skip it even when filling in missing blocks.
+            # state; skip it in `cache_blocks` and `cache_blocks_on_free`.
             start_idx = total_computed_tokens // self.block_size
             self.num_cached_block[request.request_id] = max(
                 self.num_cached_block.get(request.request_id, 0), start_idx + 1
@@ -2908,11 +2891,11 @@ class MambaManager(SingleTypeKVCacheManager):
                         continue
                     self._record_cached_boundary(request.request_id, block)
 
-    def cache_missing_blocks(
-        self, request: Request, start_block: int, end_block: int
-    ) -> None:
-        if start_block not in self._mid_block_states.get(request.request_id, ()):
-            super().cache_missing_blocks(request, start_block, end_block)
+    def has_computed_block(self, request_id: str, index: int) -> bool:
+        # A resumed prefill can skip the block end and leave its input state here.
+        return super().has_computed_block(request_id, index) and (
+            index not in self._mid_block_states.get(request_id, ())
+        )
 
     def _acquire_retained_state(self, request: Request) -> None:
         # Decode may have released the last complete snapshot from the table.

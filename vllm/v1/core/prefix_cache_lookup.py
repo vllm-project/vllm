@@ -15,19 +15,6 @@ if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
 
 
-def split_lookup_groups(
-    groups: list[PrefixLookupGroup],
-) -> tuple[list[PrefixLookupGroup], list[PrefixLookupGroup]]:
-    """Only limited-context groups need rechecking when the hit shrinks."""
-    full_context, limited_context = [], []
-    for group in groups:
-        if group.manager_cls.requires_full_context:
-            full_context.append(group)
-        else:
-            limited_context.append(group)
-    return full_context, limited_context
-
-
 def _find_partial_block(
     group: PrefixLookupGroup,
     pool: BlockPool,
@@ -102,98 +89,6 @@ def extend_full_context_hit(
         for j, gid in enumerate(group_ids):
             blocks_by_group[gid][first:] = matches[j:stop:width]
     return hit
-
-
-def lookup_cached_blocks(
-    full: list[PrefixLookupGroup],
-    limited: list[PrefixLookupGroup],
-    block_hashes: Sequence[BlockHash],
-    max_length: int,
-    alignment: int,
-    num_request_tokens: int,
-    pools: Sequence[BlockPool],
-    *,
-    local: bool = False,
-) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-    """Look up the longest common prefix by block hash for external KV stores.
-
-    The GPU cache uses SnapshotCache for prefix lookup when enabled and
-    falls back to this function for configurations without snapshot indexing.
-
-    Full attention gives an upper bound in one forward scan. A shorter
-    hit can reuse the same attention blocks, but it may require a different
-    sliding window or Mamba state. Check those groups at the same boundary.
-
-    Returns:
-        Blocks by group, the common hit length and the number of additional
-        shared tokens. Sparse retention can use the latter to place a
-        snapshot where two prompts diverge.
-
-    """
-    if not pools:
-        return (), max_length, 0
-    hash_block_size = pools[0].hash_block_size
-    hit = round_down(min(max_length, len(block_hashes) * hash_block_size), alignment)
-    blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in pools]
-    shared = 0
-
-    for group in full:
-        pool = pools[group.group_ids[0]]
-        hit = extend_full_context_hit(
-            group, pool, block_hashes, 0, hit, alignment, blocks_by_group
-        )
-        shared = max(shared, hit)
-
-    if len(pools) == 1 and full:
-        return tuple(blocks_by_group), hit, 0
-
-    # A shorter hit may need older window blocks. Recheck earlier groups
-    # whenever a later group moves the boundary back.
-    group_idx = 0
-    while group_idx < len(limited):
-        group = limited[group_idx]
-        previous = hit
-        hit = lookup_limited_context(
-            group,
-            pools[group.group_ids[0]],
-            block_hashes,
-            0,
-            hit,
-            alignment,
-            num_request_tokens,
-            blocks_by_group,
-        )
-        shared = max(shared, hit)
-        if group_idx > 0 and hit < previous:
-            group_idx = 0
-        else:
-            group_idx += 1
-
-    # Truncate all full-context groups to the common prefix, keeping the
-    # last physical block for a partial hit. HiSparse keeps its longer host
-    # hit until external cache lookup completes.
-    for group in full:
-        if local and group.manager_cls.retains_longer_hit:
-            continue
-        count = cdiv(hit, group.block_size)
-        for gid in group.group_ids:
-            blocks = blocks_by_group[gid]
-            del blocks[count:]
-            if not local or hit % group.block_size == 0:
-                continue
-            pool = pools[gid]
-            if not pool.is_block_unmaterialized(blocks[-1]):
-                continue
-            # A partial hit requires a copy before the forward pass. A block
-            # scheduled this step has no data to copy yet, but a materialized
-            # copy may already exist under the shorter prefix's hash.
-            key = block_hashes[hit // pool.hash_block_size - 1]
-            cached = pool.get_cached_block(key, [gid])
-            if cached and not pool.is_block_unmaterialized(cached[0]):
-                blocks[-1] = cached[0]
-
-    extra = shared - hit if limited else 0
-    return tuple(blocks_by_group), hit, extra
 
 
 def lookup_limited_context(

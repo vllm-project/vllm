@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from functools import partial
 
@@ -10,13 +11,12 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
     partial_hash_hits_enabled,
+    resolve_dcp_kv_block_size,
 )
 from vllm.v1.core.prefix_cache_lookup import (
     extend_full_context_hit,
     find_shared_prefix,
-    lookup_cached_blocks,
     lookup_limited_context,
-    split_lookup_groups,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -99,7 +99,7 @@ def replay_boundaries(
     return resend, num_prompt_tokens
 
 
-class KVCacheCoordinator:
+class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
     def __init__(
@@ -139,17 +139,31 @@ class KVCacheCoordinator:
             retention, scheduler_block_size, kv_cache_config
         )
         groups = kv_cache_config.kv_cache_groups
-        # The deprecated lookup methods apply DCP scaling themselves.
-        self.attention_groups = prefix_lookup_groups(
-            groups, dcp_world_size=dcp_world_size if enable_snapshot_cache else 1
-        )
+        full, limited = [], []
+        for group in prefix_lookup_groups(groups):
+            if group.manager_cls.requires_full_context:
+                full.append(group)
+            else:
+                limited.append(group)
+        # Put full attention first to bound the search for other groups.
+        self.attention_groups = full + limited
         if enable_snapshot_cache and not any(
             g.manager_cls.supports_sparse_retention for g in self.attention_groups
         ):
             retention = None
         self.retention_interval = retention
 
-        full, limited = split_lookup_groups(self.attention_groups)
+        # Block lookup applies DCP scaling in the managers. Snapshots need
+        # the effective block size when they record their dependencies.
+        if index_snapshots and dcp_world_size > 1:
+            full = [
+                g._replace(
+                    block_size=resolve_dcp_kv_block_size(
+                        groups[g.group_ids[0]], dcp_world_size
+                    )
+                )
+                for g in full
+            ]
         self.full_context_groups = full
         self.limited_context_groups = limited
         self.snapshot_cache: SnapshotCache | None = None
@@ -169,9 +183,6 @@ class KVCacheCoordinator:
             pool_cls = partial(SnapshotBlockPool, snapshot_cache=self.snapshot_cache)
         else:
             pool_cls = BlockPool
-            # Put full attention first: its efficient left-to-right scan provides
-            # a tighter initial bound, reducing work for subsequent groups.
-            self.attention_groups = full + limited
         self.block_pool = pool_cls(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
@@ -537,12 +548,21 @@ class KVCacheCoordinator:
                 self._cache_snapshot(request, pos)
 
     def _cache_window(self, request: Request, pos: int) -> None:
-        # Sparse retention can skip blocks in the last complete window.
-        # Save them even when the target uses direct lookup.
+        # The last window may include blocks skipped by sparse retention.
         for group in self.limited_context_groups:
             first, end = group.get_required_context_block_range(pos, pos)
             for gid in group.group_ids:
-                self.single_type_managers[gid].cache_missing_blocks(request, first, end)
+                manager = self.single_type_managers[gid]
+                if manager.has_computed_block(request.request_id, end - 1):
+                    manager.block_pool.cache_full_blocks(
+                        request,
+                        manager.req_to_blocks[request.request_id],
+                        first,
+                        end,
+                        group.block_size,
+                        gid,
+                        materialized=True,
+                    )
         if self.snapshot_cache is not None:
             self._cache_snapshot(request, pos)
 
@@ -807,6 +827,7 @@ class KVCacheCoordinator:
             for manager in self.single_type_managers
         )
 
+    @abstractmethod
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
@@ -822,31 +843,16 @@ class KVCacheCoordinator:
         at most the request length: an underestimate only asks for more blocks,
         while an overestimate could skip blocks a draft reads.
         """
-        if num_request_tokens is None:
-            num_request_tokens = max_cache_hit_length + 1
-        if self.snapshot_cache is not None:
-            return self._find_snapshot_hit(
-                block_hashes, max_cache_hit_length, num_request_tokens
-            )
-
-        # External stores and layouts without a snapshot index use block hashes.
-        return lookup_cached_blocks(
-            self.full_context_groups,
-            self.limited_context_groups,
-            block_hashes,
-            max_cache_hit_length,
-            self._cache_hit_alignment_tokens,
-            num_request_tokens,
-            [manager.block_pool for manager in self.single_type_managers],
-            local=True,
-        )
+        pass
 
     def _find_snapshot_hit(
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
-        num_request_tokens: int,
+        num_request_tokens: int | None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        if num_request_tokens is None:
+            num_request_tokens = max_cache_hit_length + 1
         cache = self.snapshot_cache
         assert cache is not None
         alignment = self._cache_hit_alignment_tokens
@@ -950,15 +956,14 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
     full attention or all attention layers use sliding window attention.
     """
 
-    # Deprecated override. Snapshots use the base implementation.
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-        if not self.block_pool.use_legacy_cache:
-            return super().find_longest_cache_hit(
+        if self.snapshot_cache is not None:
+            return self._find_snapshot_hit(
                 block_hashes, max_cache_hit_length, num_request_tokens
             )
 
@@ -990,69 +995,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             return num_computed_tokens
         return round_down(num_computed_tokens, self.scheduler_block_size)
 
-    def find_connector_cache_hits(
-        self,
-        block_hashes: list[BlockHash],
-        max_cache_hit_length: int,
-        num_request_tokens: int | None = None,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
-        """Find how much of each group a connector can skip transferring.
-
-        All groups can reuse the matching snapshot. Beyond it, keep each
-        group's longest hit so the connector can supply missing state.
-        The longest of these hits may be unsafe to resume from locally.
-
-        Returns:
-            Blocks and hit lengths in tokens, both indexed by KV cache group
-            ID. Groups that opt out of prefix caching have no blocks and a
-            hit length of zero.
-
-        """
-        if self.block_pool.use_legacy_cache:
-            return self.find_longest_cache_hit_per_group(
-                block_hashes, max_cache_hit_length, num_request_tokens
-            )
-        if num_request_tokens is None:
-            num_request_tokens = max_cache_hit_length + 1
-        alignment = self._cache_hit_alignment_tokens
-        end = round_down(
-            min(max_cache_hit_length, len(block_hashes) * self.hash_block_size),
-            alignment,
-        )
-        managers = self.single_type_managers
-        blocks: list[list[KVCacheBlock]] = [[] for _ in managers]
-        start = 0
-        cache = self.snapshot_cache
-        if cache is not None:
-            key = cache.find_snapshot(block_hashes, end, alignment)
-            if key is not None:
-                start = cache.get_snapshot_blocks(
-                    cache.nodes[key], blocks, self.block_pool.null_block
-                )
-        hit_lengths = [0] * len(managers)
-        for group in self.full_context_groups:
-            pool = managers[group.group_ids[0]].block_pool
-            hit = extend_full_context_hit(
-                group, pool, block_hashes, start, end, alignment, blocks
-            )
-            for gid in group.group_ids:
-                hit_lengths[gid] = hit
-        for group in self.limited_context_groups:
-            hit = lookup_limited_context(
-                group,
-                managers[group.group_ids[0]].block_pool,
-                block_hashes,
-                0 if group.manager_cls.can_refill_context else start,
-                end,
-                alignment,
-                num_request_tokens,
-                blocks,
-            )
-            for gid in group.group_ids:
-                hit_lengths[gid] = hit
-        return tuple(blocks), tuple(hit_lengths)
-
-    # Deprecated override. Snapshots use the base implementation.
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
@@ -1079,8 +1021,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                   sparse-retention group has not cached yet (0 unless hybrid).
 
         """
-        if not self.block_pool.use_legacy_cache:
-            return super().find_longest_cache_hit(
+        if self.snapshot_cache is not None:
+            return self._find_snapshot_hit(
                 block_hashes, max_cache_hit_length, num_request_tokens
             )
 
@@ -1186,7 +1128,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
-        """Deprecated. The block cache evaluates each group independently.
+        """Like find_longest_cache_hit but evaluates each group independently.
 
         Returns:
             (blocks_per_group, hit_lengths_per_group)
@@ -1194,6 +1136,10 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         """
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
+        if self.snapshot_cache is not None:
+            return self._find_snapshot_hits_per_group(
+                block_hashes, max_cache_hit_length, num_request_tokens
+            )
         num_groups = len(self.kv_cache_config.kv_cache_groups)
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
         hit_lengths: list[int] = [0] * num_groups
@@ -1217,6 +1163,62 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 hit_lengths[gid] = group_hit
 
         return tuple(hit_blocks), tuple(hit_lengths)
+
+    def _find_snapshot_hits_per_group(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
+        """Find how much of each group a connector can skip transferring.
+
+        All groups can reuse the matching snapshot. Beyond it, keep each
+        group's longest hit so the connector can supply missing state.
+        The longest of these hits may be unsafe to resume from locally.
+
+        Returns:
+            Blocks and hit lengths in tokens, both indexed by KV cache group
+            ID. Groups that opt out of prefix caching have no blocks and a
+            hit length of zero.
+
+        """
+        cache = self.snapshot_cache
+        assert cache is not None
+        alignment = self._cache_hit_alignment_tokens
+        end = round_down(
+            min(max_cache_hit_length, len(block_hashes) * self.hash_block_size),
+            alignment,
+        )
+        managers = self.single_type_managers
+        blocks: list[list[KVCacheBlock]] = [[] for _ in managers]
+        start = 0
+        key = cache.find_snapshot(block_hashes, end, alignment)
+        if key is not None:
+            start = cache.get_snapshot_blocks(
+                cache.nodes[key], blocks, self.block_pool.null_block
+            )
+        hit_lengths = [0] * len(managers)
+        for group in self.full_context_groups:
+            pool = managers[group.group_ids[0]].block_pool
+            hit = extend_full_context_hit(
+                group, pool, block_hashes, start, end, alignment, blocks
+            )
+            for gid in group.group_ids:
+                hit_lengths[gid] = hit
+        for group in self.limited_context_groups:
+            hit = lookup_limited_context(
+                group,
+                managers[group.group_ids[0]].block_pool,
+                block_hashes,
+                0 if group.manager_cls.can_refill_context else start,
+                end,
+                alignment,
+                num_request_tokens,
+                blocks,
+            )
+            for gid in group.group_ids:
+                hit_lengths[gid] = hit
+        return tuple(blocks), tuple(hit_lengths)
 
 
 def get_kv_cache_coordinator(

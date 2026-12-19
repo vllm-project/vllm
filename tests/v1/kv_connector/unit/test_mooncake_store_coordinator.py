@@ -201,12 +201,13 @@ def test_load_mask_matches_lookup_when_prefill_refills_draft_window():
     coord = _make_coord(groups, hash_block_size=16, retention_interval=0)
     hashes = _hashes(5)
     keys = {(0, h) for h in hashes[:4]} | {(1, hashes[3])}
-    masks, hit = coord.find_longest_cache_hit(
-        hashes, 80, ExternalCachedBlockPool(16, keys), num_request_tokens=81
-    )
+    pool = ExternalCachedBlockPool(16, keys)
+    masks, hit = coord.find_longest_cache_hit(hashes, 80, pool, num_request_tokens=81)
     assert hit == 64
     assert masks[1] == [False, False, False, True]
     assert coord.load_mask(hashes, hit, num_request_tokens=81) == masks
+    # The default request length stays at 80 even when the hit shrinks to 64.
+    assert coord.find_longest_cache_hit(hashes, 80, pool) == (masks, hit)
 
 
 def test_coordinator_hybrid_hole_in_full_clips_both():

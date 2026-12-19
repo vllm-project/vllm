@@ -367,7 +367,7 @@ class KVCacheManager:
             return (0,) * self.num_kv_cache_groups
         coordinator = self.coordinator
         if isinstance(coordinator, HybridKVCacheCoordinator):
-            _, per_group_hits = coordinator.find_connector_cache_hits(
+            _, per_group_hits = coordinator.find_longest_cache_hit_per_group(
                 request.block_hashes, request.num_tokens - 1
             )
             return per_group_hits
@@ -526,7 +526,7 @@ class KVCacheManager:
             return self.empty_kv_cache_blocks, 0, 0, False
 
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        computed, per_group_hits = coordinator.find_connector_cache_hits(
+        computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
         num_local = per_group_hits[full_context_groups[0].group_ids[0]]
