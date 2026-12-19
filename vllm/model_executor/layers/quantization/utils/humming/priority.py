@@ -28,7 +28,7 @@ def prioritize_humming(
     compute_capability: int | None = None,
     ahead_of: str = "marlin",
 ) -> list[_KernelT]:
-    """Move Humming directly ahead of the first ``ahead_of`` kernel (Marlin
+    """Move Humming directly ahead of the first `ahead_of` kernel (Marlin
     by default) where Humming is preferred.
 
     Every other entry keeps its relative order and the input list is not

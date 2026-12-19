@@ -61,8 +61,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
 
         if params is not None and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
-            token_ids = request.prompt_token_ids or []
-            actual = self._get_remote_prefill_token_count(len(token_ids))
+            actual = self._get_remote_prefill_token_count(request)
             count = actual - num_computed_tokens
             if count > 0:
                 return count, True
@@ -160,16 +159,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                     # Blocks covered by the local prefix cache, per KV cache group.
                     # Each count fixes where that group's DCP slice starts, which the
                     # worker needs to line up with the remote's slice.
-                    local_num_computed_blocks = tuple(
-                        len(
-                            [
-                                block
-                                for block in group
-                                if block.block_hash is not None and not block.is_null
-                            ]
-                        )
-                        for group in blocks.blocks
-                    )
+                    local_num_computed_blocks = blocks.get_num_hashed_blocks_per_group()
 
                     # Get unhashed blocks to pull from remote. Mind that a full prefix
                     # cache hit is indicated with an empty list.

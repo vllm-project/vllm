@@ -93,8 +93,15 @@ def test_matches_a_per_expert_reference(dtype, top_k, shared_size, bias_space):
     )
 
 
-def test_loads_packed_experts_and_router_bias():
+@pytest.mark.parametrize("layerwise", [False, True], ids=["cold", "layerwise"])
+def test_loads_packed_experts_and_router_bias(layerwise):
     """Loading overwrites every declared checkpoint tensor, experts included."""
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+
     moe = build(lambda: NemotronShortcutMoE(make_config()))
     weights = {name: torch.randn_like(param) for name, param in moe.named_parameters()}
     wrapper = nn.Module()
@@ -107,9 +114,16 @@ def test_loads_packed_experts_and_router_bias():
         for name, value in weights.items()
     }
 
+    experts = moe.experts.routed_experts
+    if layerwise:
+        with torch.device(current_platform.device_type):
+            record_metadata_for_reloading(experts)
+        initialize_layerwise_reload(experts)
     assert AutoWeightsLoader(wrapper).load_weights(checkpoint.items()) == {
         "moe." + name for name in weights
     }
+    if layerwise:
+        finalize_layerwise_reload(experts, get_current_vllm_config().model_config)
     for name, param in moe.named_parameters():
         torch.testing.assert_close(param, weights[name], atol=0, rtol=0)
 
@@ -184,6 +198,27 @@ def test_loads_nvfp4_expert_scales_without_folding_twice():
         torch.testing.assert_close(
             alphas.flatten(), expected[weight].flatten() * expected[activation].max()
         )
+
+
+def test_padding_rows_get_no_experts():
+    """Rows the runner marks as CUDA graph or DP padding run no experts; the
+    other rows come out exactly as without the mask."""
+    config = make_config(
+        moe_router_bias_space="logit", moe_shared_expert_intermediate_size=None
+    )
+    with set_default_torch_dtype(torch.bfloat16):
+        moe = build(lambda: NemotronShortcutMoE(config))
+    routed = torch.randn(40, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    shared = torch.randn_like(routed)
+    unmasked = moe(routed, shared)
+    is_padding = torch.zeros(routed.size(0), dtype=torch.bool, device="cuda")
+    is_padding[29:] = True
+    is_padding[3] = True
+    with set_forward_context(None, get_current_vllm_config(), is_padding=is_padding):
+        masked = moe(routed, shared)
+    real = ~is_padding
+    assert torch.equal(masked[real], unmasked[real])
+    assert not torch.equal(masked[is_padding], unmasked[is_padding])
 
 
 @pytest.mark.parametrize("compiled", [False, True])
