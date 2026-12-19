@@ -288,6 +288,11 @@ class KVCacheManager:
         return self.block_pool.hash_block_size
 
     @property
+    def num_hash_lookahead_tokens(self) -> int:
+        """Number of tokens after a block covered by its hash."""
+        return self.block_pool.num_hash_lookahead_tokens
+
+    @property
     def enable_partial_hash_hits(self) -> bool:
         """Whether fine-grained sub-block partial hash hits are enabled."""
         return self.coordinator.enable_partial_hash_hits
