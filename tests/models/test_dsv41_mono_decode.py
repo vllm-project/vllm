@@ -1321,15 +1321,18 @@ def test_gfx942_indexer_runs_vllm_op_off_decode_steps(monkeypatch, case, gfx942_
 
 @pytest.mark.parametrize(
     "monokernel, gfx942, takes_gfx942_indexer",
-    [(True, True, True), (True, False, False), (False, True, False)],
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, True, True),
+        (False, False, False),
+    ],
 )
-def test_rocm_attention_takes_the_gfx942_indexer_with_the_flag(
+def test_rocm_attention_takes_the_gfx942_indexer_on_gfx942(
     monkeypatch, monokernel, gfx942, takes_gfx942_indexer
 ):
-    """The attention builds its indexer before the mono decode layer records
-    the flag for ops.enabled(), so it reads --monokernel from the config of
-    the model that is being built. Without the flag, and on gfx950, the layer
-    keeps vLLM's indexer."""
+    """On gfx942 the attention takes the gfx942 indexer with or without
+    --monokernel. On gfx950 the layer keeps vLLM's indexer."""
     import vllm.platforms.rocm as rocm_platform
     from vllm.models.deepseek_v41.amd import rocm
     from vllm.models.deepseek_v41.amd.ops.sparse_indexer import (

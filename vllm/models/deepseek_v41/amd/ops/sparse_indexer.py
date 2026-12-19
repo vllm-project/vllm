@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The sparse indexer layer of DeepSeek-V4.1 with --monokernel on gfx942.
+"""The sparse indexer layer of DeepSeek-V4.1 on gfx942.
 
 The layer runs vLLM's ROCm indexer op, rocm_aiter_sparse_attn_indexer, on
 every step except a step of only decode rows. Such a step runs the decode path
 of that op here, with the gfx942 launches of topk.py in front of vLLM's
 logits, candidate selection, candidate mask and top-k. Each launch returns
 False for a call that it cannot take, and then vLLM's op at that place runs.
-The model takes this layer only with --monokernel on gfx942
+The model takes this layer on gfx942
 (DeepseekV41ROCMAiterMLAAttention._indexer_cls in rocm.py).
 """
 
@@ -20,7 +20,7 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
     _select_candidate_blocks,
 )
-from vllm.models.deepseek_v41.amd.ops import enabled, topk
+from vllm.models.deepseek_v41.amd.ops import on_gfx942, topk
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
@@ -97,8 +97,8 @@ def gfx942_sparse_attn_indexer(
 ) -> torch.Tensor:
     """rocm_aiter_sparse_attn_indexer with the same arguments, whose steps of
     only decode rows run _decode_step. The profiling run, prefill and mixed
-    steps, a layer that writes its own K cache and a process without
-    --monokernel on gfx942 run vLLM's op unchanged.
+    steps, a layer that writes its own K cache and a process off
+    gfx942 run vLLM's op unchanged.
 
     Like vLLM's op, this is a break of a breakable CUDA graph capture. Its
     Python runs again at every replay, so the choice between the two paths
@@ -112,7 +112,7 @@ def gfx942_sparse_attn_indexer(
         or meta.num_prefills > 0
         or meta.num_decodes == 0
         or not skip_k_cache_insert
-        or not enabled()
+        or not on_gfx942()
     ):
         return rocm_aiter_sparse_attn_indexer(
             hidden_states,
