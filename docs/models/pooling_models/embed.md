@@ -48,6 +48,7 @@ You can compute pairwise similarity scores to build a similarity matrix using th
 | `LlamaModel`<sup>C</sup>, `LlamaForCausalLM`<sup>C</sup>, `MistralModel`<sup>C</sup>, etc. | Llama-based | `intfloat/e5-mistral-7b-instruct`, etc. | ✅︎ | ✅︎ |
 | `ModernBertModel` | ModernBERT-based | `Alibaba-NLP/gte-modernbert-base`, etc. | ✅︎ | |
 | `NomicBertModel` | Nomic BERT | `nomic-ai/nomic-embed-text-v1` (see note), `nomic-ai/nomic-embed-text-v2-moe`, `Snowflake/snowflake-arctic-embed-m-long`, etc. | ✅︎ | |
+| `Param2EmbeddingModel` | Param2-Embedding (see note) | `bharatgenai/Param2-Embedding-1.4B` | | |
 | `Qwen2Model`<sup>C</sup>, `Qwen2ForCausalLM`<sup>C</sup> | Qwen2-based | `ssmits/Qwen2-7B-Instruct-embed-base` (see note), `Alibaba-NLP/gte-Qwen2-7B-instruct` (see note), etc. | ✅︎ | ✅︎ |
 | `Qwen3Model`<sup>C</sup>, `Qwen3ForCausalLM`<sup>C</sup> | Qwen3-based | `Qwen/Qwen3-Embedding-0.6B`, `ai-sage/Giga-Embeddings-instruct-480M-0826`<sup>^</sup>, `jinaai/jina-embeddings-v5-text-small-retrieval` (see note), etc. | ✅︎ | ✅︎ |
 | `RobertaModel`, `RobertaForMaskedLM` | RoBERTa-based | `sentence-transformers/all-roberta-large-v1`, etc. | ✅︎ | |
@@ -67,6 +68,15 @@ Some models are supported only via the [Transformers modeling backend](../suppor
 
 !!! note
     LoRA for `NomicBertModel` takes adapters trained on Transformers' native `nomic_bert` model, which names the projections `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` and `down_proj`. Adapters trained on the remote-code model's fused `Wqkv` are not supported. `nomic-ai/nomic-embed-text-v2-moe` has no native Transformers implementation.
+
+!!! note
+    `Param2EmbeddingModel` pools only the text that follows its instruction. Queries
+    are encoded as `BOS + "<instruction>: " + text`; pass the index of the first text token as
+    `PoolingParams(extra_kwargs={"pool_start": ...})`. Without it, everything after BOS is
+    pooled, which is correct for documents encoded without an instruction. The OpenAI-compatible
+    `/v1/embeddings` endpoint has no field for `pool_start`, so an instruction typed in front of a
+    query is pooled with it; on MTEB(Indic, v1) this costs about 0.2 points (79.75 vs 79.92).
+    The model also supports `dimensions` of 256, 512 or 1024.
 
 !!! note
     `ssmits/Qwen2-7B-Instruct-embed-base` has an improperly defined Sentence Transformers config.
