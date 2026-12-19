@@ -372,7 +372,7 @@ def maybe_create_kv_integrity_checker(
             and name not in shared_layers
             and not getattr(forward_context[name], "is_draft_layer", False)
         ]
-        # Exact classes: subclasses (R-SWA, HiSparse, DFlash) free or move
+        # Exact classes: subclasses (R-SWA, HiSparse) free or move
         # blocks the gathered block tables still reference.
         if (
             not layers
