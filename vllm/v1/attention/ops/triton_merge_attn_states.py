@@ -94,9 +94,18 @@ def merge_attn_states_kernel(
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
+    # A step can hold past 2^31 output elements, where token_idx * num_heads
+    # * head_stride wraps as int32, but not past 2^31 rows: token_idx *
+    # num_heads stays 32-bit and is widened here, before the head stride
+    # multiplies it. Every other offset is below 2^31 as well.
     token_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
     num_heads = tl.num_programs(1)
+    token_head_idx = (token_idx * num_heads).to(tl.int64)
+
+    prefix_output_base = prefix_output + token_head_idx * prefix_head_stride
+    suffix_output_base = suffix_output + token_head_idx * prefix_head_stride
+    output_base = output + token_head_idx * output_head_stride
 
     prefix_mask = token_idx < prefill_tokens_with_context
 
@@ -120,10 +129,7 @@ def merge_attn_states_kernel(
             )
 
         s_out = tl.load(
-            suffix_output
-            + token_idx * num_heads * prefix_head_stride
-            + head_idx * prefix_head_stride
-            + head_arange,
+            suffix_output_base + head_idx * prefix_head_stride + head_arange,
             mask=head_mask,
         )
 
@@ -133,10 +139,7 @@ def merge_attn_states_kernel(
             s_out = s_out.to(output.dtype.element_ty)
 
         tl.store(
-            output
-            + token_idx * num_heads * output_head_stride
-            + head_idx * output_head_stride
-            + head_arange,
+            output_base + head_idx * output_head_stride + head_arange,
             s_out,
             mask=head_mask,
         )
@@ -184,17 +187,11 @@ def merge_attn_states_kernel(
         )
 
     p_out = tl.load(
-        prefix_output
-        + token_idx * num_heads * prefix_head_stride
-        + head_idx * prefix_head_stride
-        + head_arange,
+        prefix_output_base + head_idx * prefix_head_stride + head_arange,
         mask=head_mask,
     )
     s_out = tl.load(
-        suffix_output
-        + token_idx * num_heads * prefix_head_stride
-        + head_idx * prefix_head_stride
-        + head_arange,
+        suffix_output_base + head_idx * prefix_head_stride + head_arange,
         mask=head_mask,
     )
 
@@ -214,10 +211,7 @@ def merge_attn_states_kernel(
         out = out.to(output.dtype.element_ty)
 
     tl.store(
-        output
-        + token_idx * num_heads * output_head_stride
-        + head_idx * output_head_stride
-        + head_arange,
+        output_base + head_idx * output_head_stride + head_arange,
         out,
         mask=head_mask,
     )
