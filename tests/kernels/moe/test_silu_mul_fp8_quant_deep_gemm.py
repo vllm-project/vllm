@@ -437,3 +437,135 @@ def test_silu_mul_fp8_quant_deep_gemm(
                     y_s[e, :nt],
                     ref_y_s[e, :nt],
                 )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(80),
+    reason="Requires the native SM80+ masked activation kernel",
+)
+@pytest.mark.parametrize("H", [768, 2048, 4096])
+@pytest.mark.parametrize("scale_fmt", list(DeepGemmQuantScaleFMT))
+@torch.inference_mode()
+def test_native_masked_strided_input_and_counts_views(H, scale_fmt):
+    """Non-contiguous input views (stride_i_t > 2*stride_yq_t) and strided counts."""
+    E, T = 40, 8
+    set_random_seed(123)
+    counts_backing = torch.zeros(2 * E, dtype=torch.int32, device=DEVICE)
+    counts = counts_backing[::2]
+    counts.copy_(torch.randint(2, T + 1, (E,), dtype=torch.int32, device=DEVICE))
+    counts[0] = 0
+    counts[33] = T  # E > 32 exercises second warp-scan iteration with stride_counts_e=2
+
+    full_workspace = (
+        torch.randn(E, T, 2 * H + 256, dtype=torch.bfloat16, device=DEVICE) * 5.0
+    )
+    strided_y = full_workspace[:, :, : 2 * H]
+    contig_y = strided_y.contiguous()
+
+    q_strided, s_strided = persistent_masked_m_silu_mul_quant(
+        strided_y, counts, group_size=128, quant_scale_fmt=scale_fmt
+    )
+    q_contig, s_contig = persistent_masked_m_silu_mul_quant(
+        contig_y, counts.contiguous(), group_size=128, quant_scale_fmt=scale_fmt
+    )
+
+    for e in range(E):
+        nt = int(counts[e].item())
+        torch.testing.assert_close(
+            q_strided[e, :nt].float(), q_contig[e, :nt].float(), atol=0, rtol=0
+        )
+        if scale_fmt == DeepGemmQuantScaleFMT.UE8M0:
+            torch.testing.assert_close(
+                as_uint8(s_strided[e, :nt]),
+                as_uint8(s_contig[e, :nt]),
+                atol=0,
+                rtol=0,
+            )
+        else:
+            torch.testing.assert_close(
+                s_strided[e, :nt], s_contig[e, :nt], atol=0, rtol=0
+            )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(80),
+    reason="Requires the native SM80+ masked activation kernel",
+)
+@pytest.mark.parametrize("scale_fmt", list(DeepGemmQuantScaleFMT))
+@torch.inference_mode()
+def test_native_masked_cudagraph_dynamic_counts_and_boundaries(scale_fmt):
+    """CUDA Graph replay with varying counts + E=0/T=0/single-expert edges."""
+    E, T, H = 32, 16, 2048
+    set_random_seed(7)
+    y = torch.randn(E, T, 2 * H, dtype=torch.bfloat16, device=DEVICE) * 4.0
+    counts_buf = torch.zeros(E, dtype=torch.int32, device=DEVICE)
+    shape, strides, scale_dtype = scales_shape_stride_dtype(E, T, H // 128, scale_fmt)
+    q_buf = torch.full((E, T, H), 1.0, dtype=fp8_dtype, device=DEVICE)
+    s_buf = torch.empty_strided(shape, strides, dtype=scale_dtype, device=DEVICE)
+    s_buf.fill_(1)
+    cast_ue8m0 = scale_fmt != DeepGemmQuantScaleFMT.FLOAT32
+
+    # Warmup & capture CUDA Graph once
+    torch.ops._C.persistent_masked_m_silu_mul_quant(
+        y, counts_buf, q_buf, s_buf, cast_ue8m0, None
+    )
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        torch.ops._C.persistent_masked_m_silu_mul_quant(
+            y, counts_buf, q_buf, s_buf, cast_ue8m0, None
+        )
+
+    # Dynamic counts: all-0 -> single non-zero expert -> sparse -> full -> all-0
+    single_nonzero = torch.zeros(E, dtype=torch.int32, device=DEVICE)
+    single_nonzero[19] = 5
+    sparse = torch.zeros(E, dtype=torch.int32, device=DEVICE)
+    sparse[0], sparse[7], sparse[31] = 1, 9, T
+    patterns = [
+        torch.zeros(E, dtype=torch.int32, device=DEVICE),
+        single_nonzero,
+        sparse,
+        torch.full((E,), T, dtype=torch.int32, device=DEVICE),
+        torch.zeros(E, dtype=torch.int32, device=DEVICE),
+    ]
+    for pat in patterns:
+        q_buf.fill_(1.0)
+        s_buf.fill_(1)
+        counts_buf.copy_(pat)
+        graph.replay()
+        torch.accelerator.synchronize()
+
+        ref_q, ref_s = ref_with_scale_fmt(
+            E, T, H, 128, pat, y[..., :H], y[..., H:], scale_fmt=scale_fmt
+        )
+        valid = torch.arange(T, device=DEVICE)[None, :] < pat[:, None]
+        if (~valid).any():
+            assert torch.all(q_buf.float()[~valid] == 1.0)
+            assert torch.all(s_buf[~valid] == 1)
+        for e in range(E):
+            nt = int(pat[e].item())
+            if nt == 0:
+                continue
+            torch.testing.assert_close(
+                q_buf[e, :nt].float(), ref_q[e, :nt].float(), atol=0, rtol=0
+            )
+            if scale_fmt == DeepGemmQuantScaleFMT.UE8M0:
+                torch.testing.assert_close(
+                    as_uint8(s_buf[e, :nt]), as_uint8(ref_s[e, :nt]), atol=0, rtol=0
+                )
+            else:
+                torch.testing.assert_close(s_buf[e, :nt], ref_s[e, :nt], atol=0, rtol=0)
+
+    # Empty E=0 and T=0 boundaries must return cleanly without launch error.
+    for e_dim, t_dim in [(0, 4), (4, 0)]:
+        y_empty = torch.empty(e_dim, t_dim, 2 * H, dtype=torch.bfloat16, device=DEVICE)
+        c_empty = torch.zeros(e_dim, dtype=torch.int32, device=DEVICE)
+        q_empty = torch.empty(e_dim, t_dim, H, dtype=fp8_dtype, device=DEVICE)
+        s_shape, s_strides, s_dtype = scales_shape_stride_dtype(
+            e_dim, t_dim, H // 128, scale_fmt
+        )
+        s_empty = torch.empty_strided(s_shape, s_strides, dtype=s_dtype, device=DEVICE)
+        torch.ops._C.persistent_masked_m_silu_mul_quant(
+            y_empty, c_empty, q_empty, s_empty, cast_ue8m0, None
+        )
+    torch.accelerator.synchronize()
