@@ -2203,3 +2203,28 @@ def test_dcp_varlen_right_aligns_rows_and_keeps_lengths(monkeypatch):
     real_rows = [4, 5, 6, 7, 8, 9, 12, 13, 14]
     assert metadata.varlen_o_rows[:9].tolist() == real_rows
     assert metadata.varlen_q_rows[real_rows].tolist() == list(range(9))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_merge_mla_segments_triton_all_neginf_max():
+    """All-`-inf` segment maxima must not produce `(-inf) - (-inf) = NaN` weights."""
+    from vllm.v1.attention.ops.rocm_aiter_mla_merge import merge_mla_segments_triton
+
+    num_tokens, num_heads, num_seg, kv_rank = 2, 4, 4, 64
+    segm_output = torch.zeros(
+        (num_tokens, num_heads, num_seg, kv_rank), dtype=torch.float32, device="cuda"
+    )
+    segm_max = torch.full(
+        (num_tokens, num_heads, num_seg), float("-inf"), dtype=torch.float32, device="cuda"
+    )
+    segm_expsum = torch.zeros(
+        (num_tokens, num_heads, num_seg), dtype=torch.float32, device="cuda"
+    )
+    seq_lens = torch.tensor([16, 16], dtype=torch.int32, device="cuda")
+
+    out, lse = merge_mla_segments_triton(
+        segm_output, segm_max, segm_expsum, seq_lens, tile_size=4, out_dtype=torch.float32
+    )
+    assert torch.isfinite(out).all()
+    assert torch.equal(out, torch.zeros_like(out))
+    assert torch.isneginf(lse).all()
