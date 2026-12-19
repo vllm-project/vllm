@@ -36,7 +36,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import (
@@ -917,10 +917,14 @@ def _run_decoder_layers(
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
     per_layer_inputs: torch.Tensor | None = None,
+    capture: EagleModelMixin | None = None,
     **kwargs,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
     """Run a slice of decoder layers with PLE extraction."""
     residual = None
+    aux: list[torch.Tensor] = []
+    if capture is not None:
+        capture._maybe_add_hidden_state(aux, layer_idx_start, hidden_states, residual)
     for idx, layer in enumerate(decoder_layers):
         layer_idx = idx + layer_idx_start
         layer_per_input = (
@@ -933,14 +937,16 @@ def _run_decoder_layers(
             per_layer_input=layer_per_input,
             **kwargs,
         )
-    return hidden_states
+        if capture is not None:
+            capture._maybe_add_hidden_state(aux, layer_idx + 1, hidden_states, residual)
+    return hidden_states, aux
 
 
 @support_torch_compile(
     enable_if=lambda vllm_config: vllm_config.cache_config.kv_sharing_fast_prefill
 )
-class Gemma4SelfDecoderLayers(nn.Module):
-    """Compiled wrapper: embedding + non-KV-shared layers (YOCO first half).
+class Gemma4SelfDecoderLayers(nn.Module, EagleModelMixin):
+    """Compiled wrapper: embeddings and layers that need all prompt rows.
 
     Owns the embedding and PLE modules so they are inside the compiled
     graph. Gemma4Model delegates embedding methods here.
@@ -1061,7 +1067,9 @@ class Gemma4SelfDecoderLayers(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         per_layer_inputs: torch.Tensor | None = None,
         **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor, torch.Tensor | None, torch.Tensor | None, list[torch.Tensor]
+    ]:
         if inputs_embeds is not None:
             hidden_states = inputs_embeds
             per_layer_inputs = self.project_per_layer_inputs(
@@ -1074,12 +1082,13 @@ class Gemma4SelfDecoderLayers(nn.Module):
                 hidden_states, per_layer_embeds
             )
 
-        hidden_states = _run_decoder_layers(
+        hidden_states, aux = _run_decoder_layers(
             self.decoder_layers,
             self.layer_idx_start,
             positions,
             hidden_states,
             per_layer_inputs,
+            capture=self if self.aux_hidden_state_layers else None,
             **kwargs,
         )
         kv_cache_dep = None
@@ -1087,7 +1096,7 @@ class Gemma4SelfDecoderLayers(nn.Module):
             kv_cache_dep = self.kv_only_layer.self_attn.forward_kv_only(
                 positions, self.kv_only_layer.input_layernorm(hidden_states)
             )
-        return hidden_states, per_layer_inputs, kv_cache_dep
+        return hidden_states, per_layer_inputs, kv_cache_dep, aux
 
 
 @support_torch_compile(
@@ -1119,7 +1128,7 @@ class Gemma4CrossDecoderLayers(nn.Module):
         per_layer_inputs: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        return _run_decoder_layers(
+        hidden_states, _ = _run_decoder_layers(
             self.decoder_layers,
             self.layer_idx_start,
             positions,
@@ -1127,6 +1136,7 @@ class Gemma4CrossDecoderLayers(nn.Module):
             per_layer_inputs,
             **kwargs,
         )
+        return hidden_states
 
 
 def _get_kv_reader(
@@ -1147,6 +1157,11 @@ def _get_kv_reader(
         or first_kv_shared_layer_idx == 0
         or vllm_config.lora_config is not None
         or vllm_config.parallel_config.pipeline_parallel_size > 1
+        # The last producer may be an auxiliary capture, resolved after loading.
+        or (
+            vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.uses_aux_hidden_states
+        )
     ):
         return None
     # Breakable piecewise graphs capture the whole model before the gathered
@@ -1298,7 +1313,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         )
 
         # --- You Only Cache Once (YOCO) split for fast prefill ---
-        first_kv_shared_layer_idx = config.num_hidden_layers - getattr(
+        self.first_kv_shared_layer_idx = config.num_hidden_layers - getattr(
             config, "num_kv_shared_layers", 0
         )
 
@@ -1306,7 +1321,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
 
         # Under fast prefill, the last self-decoder layer only needs to cache
         # K/V for all tokens: the rest of it runs in the cross-decoder.
-        split_idx = first_kv_shared_layer_idx
+        split_idx = self.first_kv_shared_layer_idx
         kv_only_layer = None
         kv_reader = _get_kv_reader(vllm_config, self.layers, split_idx)
         if kv_reader is not None:
@@ -1412,6 +1427,32 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
 
         self.make_empty_intermediate_tensors = _make_empty_intermediate_tensors
 
+    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if not self.fast_prefill_enabled:
+            super()._set_aux_hidden_state_layers(layers)
+            return
+
+        if self.start_layer != 0 or self.end_layer != len(self.layers):
+            raise ValueError(
+                "Gemma 4 fast prefill does not support pipeline parallelism"
+            )
+        if self.self_decoder.kv_only_layer is not None:
+            raise ValueError("Auxiliary captures require an unsplit KV producer")
+        if len(set(layers)) != len(layers) or any(
+            type(i) is not int or not 0 <= i <= len(self.layers) for i in layers
+        ):
+            raise ValueError(f"Invalid auxiliary hidden state layers: {layers}")
+
+        # Keep every prompt row through the last capture, including shared layers.
+        super()._set_aux_hidden_state_layers(layers)
+        self.self_decoder.aux_hidden_state_layers = self.aux_hidden_state_layers
+        split = max(self.first_kv_shared_layer_idx, max(layers, default=0))
+        for i in range(self.first_kv_shared_layer_idx, len(self.layers)):
+            self.layers[i].self_attn.attn.requires_full_prefill = i < split
+        self.self_decoder.decoder_layers = self.layers[:split]
+        self.cross_decoder.decoder_layers = self.layers[split:]
+        self.cross_decoder.layer_idx_start = split
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.self_decoder.embed_input_ids(input_ids)
 
@@ -1450,7 +1491,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         inputs_embeds: torch.Tensor | None = None,
         per_layer_inputs: torch.Tensor | None = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         logits_indices_padded, num_logits_indices = None, None
         attn_metadata = get_forward_context().attn_metadata
 
@@ -1465,13 +1506,16 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
 
         batch_size = positions.size(0)
         self.positions[:batch_size].copy_(positions)
-        self_decoder_hidden_states, per_layer_inputs, _ = self.self_decoder(
+        self_decoder_hidden_states, per_layer_inputs, _, aux = self.self_decoder(
             input_ids=input_ids,
             positions=self.positions[:batch_size],
             inputs_embeds=inputs_embeds,
             per_layer_inputs=per_layer_inputs,
             **kwargs,
         )
+
+        if not self.cross_decoder.decoder_layers:
+            return self_decoder_hidden_states, aux
 
         if logits_indices_padded is None:
             logits_indices_padded = torch.arange(
@@ -1483,6 +1527,9 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         # NOTE: Keep .clone() until fix in
         # https://github.com/vllm-project/vllm/pull/22282
         hidden_states = self_decoder_hidden_states.clone()
+        if aux and in_piecewise_cudagraph():
+            # The cross-decoder can reuse the self-decoder's graph pool.
+            aux = [state.clone() for state in aux]
 
         num_padded = logits_indices_padded.size(0)
         self.positions[:num_padded].copy_(positions[logits_indices_padded])
@@ -1526,7 +1573,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         else:
             hidden_states = cross_hidden_states
 
-        return hidden_states
+        return hidden_states, aux
 
     def forward(
         self,
@@ -1538,7 +1585,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if self.fast_prefill_enabled:
-            hidden_states = self.fast_prefill_forward(
+            hidden_states, aux_hidden_states = self.fast_prefill_forward(
                 input_ids,
                 positions,
                 inputs_embeds,
@@ -1546,6 +1593,8 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                 **kwargs,
             )
             hidden_states = self.norm(hidden_states)
+            if aux_hidden_states:
+                return hidden_states, aux_hidden_states
             return hidden_states
 
         # Normal (non-fast-prefill) path with PP support

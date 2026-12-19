@@ -25,6 +25,8 @@ class AttentionLayerBase(ABC):
     is_draft_layer: bool = False
     # Name of the layer whose KV cache this layer reads instead of owning one.
     kv_sharing_target_layer_name: str | None = None
+    # A shared layer may still need every query to produce auxiliary states.
+    requires_full_prefill: bool = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """Bind the allocated KV cache tensor to this layer.

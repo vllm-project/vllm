@@ -825,14 +825,13 @@ class SpeculativeConfig:
             factors["resolved_draft_num_redundant_experts"] = (
                 self.resolved_draft_num_redundant_experts
             )
-        if self.draft_model_config is not None:
-            # The specific layers used also affect the computation graph.
-            layer_ids = getattr(
-                self.draft_model_config.hf_config,
-                "eagle_aux_hidden_state_layer_ids",
-                None,
+        if self.uses_aux_hidden_states:
+            from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+                get_eagle3_aux_layers_from_config,
             )
-            if layer_ids is not None and self.uses_aux_hidden_states:
+
+            # The captures also determine where fast prefill can skip rows.
+            if layer_ids := get_eagle3_aux_layers_from_config(self):
                 factors["aux_hidden_state_layer_ids"] = list(layer_ids)
         return factors
 

@@ -108,6 +108,11 @@ class FastPrefillHelper:
         if (
             not has_prefill
             or batch_desc.cg_mode == CUDAGraphMode.FULL
+            # A breakable graph captures the whole model before rows are gathered.
+            or (
+                batch_desc.cg_mode == CUDAGraphMode.PIECEWISE
+                and self.cudagraph_manager.use_breakable_cg
+            )
             or batch_desc.num_ubatches > 1
             # LoRA metadata describes the full batch, not the logits-only batch.
             or num_active_loras > 0
@@ -211,15 +216,14 @@ def get_kv_sharing_fast_prefill_eligible_layers(
     """
     if not vllm_config.cache_config.kv_sharing_fast_prefill:
         return set()
-    shared_kv_cache_layers = get_shared_kv_cache_layers(vllm_config)
-    if not shared_kv_cache_layers:
-        return set()
     eligible_layers: set[str] = set()
     attn_layers = get_layers_from_vllm_config(vllm_config, Attention)
-    for layer_name in reversed(attn_layers):
-        if draft_layer_names is not None and layer_name in draft_layer_names:
+    for layer_name, layer in reversed(attn_layers.items()):
+        if layer.is_draft_layer or (
+            draft_layer_names is not None and layer_name in draft_layer_names
+        ):
             continue
-        if layer_name not in shared_kv_cache_layers:
+        if not layer.kv_sharing_target_layer_name or layer.requires_full_prefill:
             break
         eligible_layers.add(layer_name)
     return eligible_layers
@@ -562,7 +566,12 @@ def build_attn_metadata(
         group_is_prefilling = common_attn_metadata_extra_kwargs.pop(
             "is_prefilling", is_prefilling
         )
-        if fast_prefill is not None:
+        # Reduced metadata cannot describe sharded context or multimodal ranges.
+        if (
+            fast_prefill is not None
+            and dcp_local_seq_lens is None
+            and not mm_req_doc_ranges
+        ):
             common_attn_metadata_extra_kwargs.update(
                 logits_indices_padded=fast_prefill.logits_indices_padded,
                 num_logits_indices=fast_prefill.num_logits_indices,
