@@ -675,15 +675,21 @@ def warmup_kernels(
     We must call the provided worker's execute_model for pipeline parallel
     coordination.
     """
-    with _fixed_draft_counts(model_runner):
-        _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
-        # All PP ranks must run the same forwards to match sends and receives.
-        if model_runner.speculative_config is not None:
-            # Greedy batches skip logits processing, so rejection kernels
-            # also see model-dtype logits instead of FP32.
-            _warmup_kernels(
-                model_runner, worker_execute_model, worker_sample_tokens, greedy=True
-            )
+    try:
+        with _fixed_draft_counts(model_runner):
+            _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
+            # All PP ranks must run the same forwards to match sends and receives.
+            if model_runner.speculative_config is not None:
+                # Greedy batches skip logits processing, so rejection kernels
+                # also see model-dtype logits instead of FP32.
+                _warmup_kernels(
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                    greedy=True,
+                )
+    finally:
+        model_runner.kv_connector.set_disabled(False)
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
         adaptive_verification.warmup_budget_kernel()
