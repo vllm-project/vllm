@@ -32,7 +32,10 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -1106,3 +1109,98 @@ def test_encoder_cap_keeps_the_alignment():
 def test_configs_that_would_stall_an_aligned_prefill_are_rejected(kwargs, message):
     with pytest.raises(ValueError, match=message):
         _aligned_scheduler(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_blocks", "retention_interval"),
+    [(0, 0), (1, None)],
+)
+def test_mamba_align_with_wider_scheduler_block_size(
+    checkpoint_blocks: int,
+    retention_interval: int | None,
+    _opt_model_config: ModelConfig,
+) -> None:
+    """When a wider group forces scheduler_block_size > mamba block_size
+    without partial hash hits, Mamba splits, checkpoints, and junctions
+    must align to scheduler_block_size so the next request hits."""
+    mamba_bs, sched_bs, prompt_len = 64, 128, 200
+    cache_config = CacheConfig(block_size=mamba_bs, enable_prefix_caching=True)
+    cache_config.num_gpu_blocks = 64
+    vllm_config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=4,
+            max_num_batched_tokens=512,
+            max_model_len=2048,
+            enable_chunked_prefill=True,
+            is_encoder_decoder=_opt_model_config.is_encoder_decoder,
+            watermark=0.0,
+        ),
+        model_config=_opt_model_config,
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["attn"],
+                AttentionSpec(
+                    block_size=mamba_bs,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaManager.layer_config(
+                    MambaSpec(
+                        block_size=mamba_bs,
+                        shapes=((1, 1),),
+                        dtypes=(torch.float32,),
+                    ),
+                    enable_prefix_caching=True,
+                    num_speculative_blocks=0,
+                    num_prefill_checkpoint_blocks=checkpoint_blocks,
+                    prefill_checkpoint_alignment=16 if checkpoint_blocks else None,
+                ),
+            ),
+            new_kv_cache_group(
+                ["swa"],
+                AttentionSpec(
+                    block_size=sched_bs,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                SlidingWindowManager.config(sliding_window=256),
+            ),
+        ],
+        prefix_cache_retention_interval=retention_interval,
+    )
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=sched_bs,
+        hash_block_size=mamba_bs,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+    assert not scheduler.mamba_partial_cache_hit
+
+    init_none_hash(sha256)
+    tokens = list(range(100, 100 + prompt_len))
+    cold = make_request("cold", list(tokens), mamba_bs, sha256)
+    warm = make_request("warm", list(tokens), mamba_bs, sha256)
+    expected_cold = (
+        [(0, prompt_len)]
+        if checkpoint_blocks
+        else [(0, sched_bs), (sched_bs, prompt_len)]
+    )
+    assert _prefill_chunks(scheduler, cold) == [expected_cold]
+    assert _prefill_chunks(scheduler, warm) == [[(sched_bs, prompt_len)]]
+
+    if checkpoint_blocks == 0:
+        jreq = make_request("j", list(range(260)), mamba_bs, sha256)
+        jreq.shared_prefix_boundary = 3 * mamba_bs
+        assert scheduler._mamba_block_aligned_split(jreq, 260) == sched_bs

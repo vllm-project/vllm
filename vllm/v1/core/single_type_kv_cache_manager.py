@@ -2440,7 +2440,11 @@ class MambaManager(SingleTypeKVCacheManager):
         ]
         if retention_interval is None:
             candidates.append(
-                get_reusable_prefix_length(query_end, lookahead, self.block_size)
+                get_reusable_prefix_length(
+                    query_end,
+                    lookahead,
+                    max(self.block_size, self.cache_hit_alignment_tokens),
+                )
             )
         return max(
             (
