@@ -15,6 +15,7 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers
+from packaging.version import Version
 from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
@@ -26,6 +27,8 @@ from transformers import (
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 
+from vllm import SamplingParams
+from vllm.assets.image import ImageAsset
 from vllm.compilation.counter import compilation_counter
 from vllm.config import (
     ModelConfig,
@@ -333,6 +336,45 @@ def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
         },
     ) as llm:
         llm.generate_greedy(["Hello"], max_tokens=8)
+
+
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.27.0"),
+    reason="Granite Docling's processor takes `fine_route` from Transformers 5.27",
+)
+def test_processor_kwarg_reaches_the_image_encoder(
+    vllm_runner: type[VllmRunner],
+) -> None:
+    """Granite Docling's `fine_route` processor kwarg gives each tile four times as
+    many image tokens, so the encoder has to take the fine route too. The batch
+    mixes both routes."""
+    model = "ibm-granite/granite-docling-v2-500m"
+    image = ImageAsset("stop_sign").pil_image
+    with vllm_runner(
+        model,
+        model_impl="transformers",
+        load_format="dummy",
+        max_model_len=8192,
+        max_num_batched_tokens=8192,
+        limit_mm_per_prompt={"image": 1},
+        gpu_memory_utilization=0.5,
+    ) as vllm_model:
+        image_token_id = vllm_model.llm.get_tokenizer().convert_tokens_to_ids("<image>")
+        outputs = vllm_model.llm.generate(
+            [
+                {
+                    "prompt": "<image>",
+                    "multi_modal_data": {"image": image},
+                    "mm_processor_kwargs": {"fine_route": fine_route},
+                }
+                for fine_route in (False, True)
+            ],
+            SamplingParams(temperature=0.0, max_tokens=4, ignore_eos=True),
+        )
+
+    coarse, fine = (output.prompt_token_ids.count(image_token_id) for output in outputs)
+    assert fine == 4 * coarse > 0
+    assert [len(output.outputs[0].token_ids) for output in outputs] == [4, 4]
 
 
 def test_infer_dynamic_arg_dims():
