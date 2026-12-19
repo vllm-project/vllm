@@ -340,6 +340,25 @@ def _device_backend_str(torch_distributed_backend: str | Backend) -> str:
     return f"{_platform_device_type()}:{backend_str}"
 
 
+def _single_rank_pg_options(
+    num_ranks: int, backend: str | Backend
+) -> "torch.distributed.ProcessGroupNCCL.Options | None":
+    """NCCL options for a one-rank group: one channel, since the group never
+    moves data between GPUs."""
+    from vllm.platforms import current_platform
+
+    if (
+        num_ranks != 1
+        or str(backend) != "nccl"
+        or not current_platform.is_cuda()
+        or not torch.distributed.is_nccl_available()
+    ):
+        return None
+    options = torch.distributed.ProcessGroupNCCL.Options()
+    options.config.min_ctas = options.config.max_ctas = 1
+    return options
+
+
 def _create_subgroups_split_group(
     group_ranks: list[list[int]],
     group_name: str,
@@ -535,6 +554,9 @@ class GroupCoordinator:
                     ranks,
                     backend=torch_distributed_backend,
                     timeout=device_timeout,
+                    pg_options=_single_rank_pg_options(
+                        len(ranks), torch_distributed_backend
+                    ),
                 )
                 # a group with `gloo` backend, to allow direct coordination between
                 # processes through the CPU.
@@ -2075,6 +2097,7 @@ def init_distributed_environment(
                 world_size=world_size,
                 rank=rank,
                 timeout=timeout,
+                pg_options=_single_rank_pg_options(world_size, backend),
             )
         if enable_elastic_ep:
             tp_pp_cpu_group = torch.distributed.new_group(
