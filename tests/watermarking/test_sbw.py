@@ -207,9 +207,14 @@ def test_sample_context_width_1_selfhash_does_not_crash():
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="requires CUDA")
 @pytest.mark.parametrize("scheme", ["selfhash", "lefthash"])
-@pytest.mark.parametrize("key", [42, 2**32 + 7, 15485863])
+@pytest.mark.parametrize("key", [42, 2**32 + 7, 15485863, 2**63, 2**64 - 1])
 def test_cuda_matches_cpu(scheme: str, key: int):
-    """CUDA and CPU must produce bit-identical biased logits."""
+    """CUDA and CPU must produce bit-identical biased logits.
+
+    The key range includes the sign boundary: keys with the top bit set
+    wrap into signed int64 for tensor creation, and both devices must
+    agree on the wrapped bit pattern.
+    """
     cw = 4 if scheme == "selfhash" else 1
     wm = _make_watermarker(key=key, scheme=scheme, context_width=cw)
     torch.manual_seed(0)
