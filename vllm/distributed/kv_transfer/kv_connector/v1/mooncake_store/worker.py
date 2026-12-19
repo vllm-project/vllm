@@ -116,6 +116,7 @@ from .metrics import MooncakeStoreConnectorStats
 logger = init_logger(__name__)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
+_TRANSFER_DRAIN_TIMEOUT_S = 5.0
 _T = TypeVar("_T")
 
 
@@ -2520,7 +2521,22 @@ class MooncakeStoreWorker:
         )
 
     def unregister_kv_caches(self) -> None:
-        """Unregister device KV buffers after the engine has drained transfers."""
+        """Unregister device KV buffers after in-flight transfers drain."""
+        deadline = time.monotonic() + _TRANSFER_DRAIN_TIMEOUT_S
+        for thread in (self.kv_send_thread, *self.kv_recv_threads):
+            if thread is None:
+                continue
+            # Queue.join() has no timeout. Wait on the same task_done() signal.
+            requests = thread.request_queue
+            with requests.all_tasks_done:
+                if not requests.all_tasks_done.wait_for(
+                    lambda q=requests: q.unfinished_tasks == 0,
+                    timeout=deadline - time.monotonic(),
+                ):
+                    raise TimeoutError(
+                        f"Mooncake {thread.name} still has {requests.unfinished_tasks} "
+                        "pending transfers. KV buffers remain registered."
+                    )
         for addr in self._device_regions.keys() - self._released_regions:
             if self.store.unregister_buffer(addr) != 0:
                 raise RuntimeError(f"Mooncake unregister_buffer failed for {addr:#x}")
@@ -2926,7 +2942,7 @@ class MooncakeStoreWorker:
         if store is None:
             return
         self.store = None
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + _TRANSFER_DRAIN_TIMEOUT_S
         for thread in (self.kv_send_thread, *self.kv_recv_threads):
             if thread is None:
                 continue

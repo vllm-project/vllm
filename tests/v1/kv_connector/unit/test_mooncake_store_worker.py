@@ -6261,6 +6261,65 @@ def test_sleep_cycle_releases_and_restores_device_regions(kind: str):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("op", ["send", "load"])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_unregister_kv_caches_with_inflight_transfer(op: str, timeout: bool):
+    """A stalled transfer must leave every region registered until a safe retry."""
+    worker, device, _ = _registered_worker()
+    entered, release = threading.Event(), threading.Event()
+    store = MagicMock()
+
+    def blocked_io(keys, *args):
+        entered.set()
+        assert release.wait(10)
+        return [256] * len(keys)
+
+    if op == "send":
+        store.batch_is_exist.return_value = [0, 0]
+        store.batch_put_from_multi_buffers.side_effect = blocked_io
+        thread = _make_store_sending_thread(store)
+        worker.kv_send_thread = thread
+        req = _make_store_req("send", [b"a0", b"a1"])
+        req.store_job_id = next(_TEST_SAVE_SEQ)
+    else:
+        store.batch_get_into_multi_buffers.side_effect = blocked_io
+        thread = _make_store_recving_thread(store)
+        thread.request_queue = worker.store_service.load_queue
+        worker.kv_send_thread = None
+        worker.kv_recv_threads = [thread]
+        req = _make_load_req("load", [b"a0", b"a1", b"a2"], token_len=48)
+
+    thread.add_request(req)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        transfer = pool.submit(
+            thread._handle_request, thread.request_queue.get_nowait()
+        )
+        try:
+            assert entered.wait(5)
+            if timeout:
+                with (
+                    patch.object(
+                        mooncake_store_worker, "_TRANSFER_DRAIN_TIMEOUT_S", 0.05
+                    ),
+                    pytest.raises(TimeoutError, match="Mooncake"),
+                ):
+                    worker.unregister_kv_caches()
+            else:
+                unregister = pool.submit(worker.unregister_kv_caches)
+                with pytest.raises(TimeoutError):
+                    unregister.result(timeout=0.5)
+            assert worker.store.registered == device
+        finally:
+            release.set()
+        transfer.result(timeout=5)
+        if timeout:
+            worker.unregister_kv_caches()
+        else:
+            unregister.result(timeout=5)
+    assert worker.store.registered == {}
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("op", ["unregister", "register"])
 def test_failed_store_call_raises_and_retry_converges(op: str):
     """A failed region keeps its state and is the only one a retry touches."""
