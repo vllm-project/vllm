@@ -15,6 +15,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
     _merge_multimodal_embeddings,
+    check_draft_vocab_map,
 )
 from vllm.platforms import current_platform
 
@@ -379,3 +380,196 @@ def test_cache_scale_rules_run_before_stacked_rules(quant_config, name, expected
     assert mapper.map_name("h.0.self_attn.k_proj.weight") == (
         "h.0.self_attn.qkv_proj.weight"
     )
+
+
+TARGET_VOCAB, DRAFT_VOCAB = 4096, 512
+
+
+def make_vocab_maps(seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    """An EAGLE-3 `d2t` (ascending, offsets up to ~3.5k) and its `t2d`."""
+    generator = torch.Generator().manual_seed(seed)
+    draft_vocab = torch.randperm(TARGET_VOCAB, generator=generator)[:DRAFT_VOCAB]
+    draft_vocab = draft_vocab.sort().values
+    t2d = torch.zeros(TARGET_VOCAB, dtype=torch.bool)
+    t2d[draft_vocab] = True
+    return draft_vocab - torch.arange(DRAFT_VOCAB), t2d
+
+
+def bf16_rounded(d2t: torch.Tensor) -> torch.Tensor:
+    """`d2t` as shipped by checkpoints that stored it through bfloat16."""
+    return d2t.to(torch.bfloat16).to(torch.int64)
+
+
+@pytest.fixture
+def d2t_caplog(
+    caplog_vllm: pytest.LogCaptureFixture, disable_log_dedup
+) -> pytest.LogCaptureFixture:
+    return caplog_vllm
+
+
+def load_d2t(
+    weights: list[tuple[str, torch.Tensor]], caplog: pytest.LogCaptureFixture
+) -> tuple[list[str], torch.Tensor, list[str]]:
+    with caplog.at_level("WARNING", logger="vllm"):
+        out = list(check_draft_vocab_map(iter(weights)))
+    warnings = [r.getMessage() for r in caplog.records if "d2t" in r.message]
+    return [name for name, _ in out], dict(out)["d2t"], warnings
+
+
+def permuted(d2t: torch.Tensor) -> torch.Tensor:
+    targets = d2t + torch.arange(DRAFT_VOCAB)
+    perm = torch.randperm(DRAFT_VOCAB, generator=torch.Generator().manual_seed(1))
+    return targets[perm] - torch.arange(DRAFT_VOCAB)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("permute", [False, True])
+def test_valid_d2t_is_kept(d2t_caplog, permute):
+    """Any valid map, ascending or not, is passed through as is."""
+    d2t, t2d = make_vocab_maps()
+    if permute:
+        d2t = permuted(d2t)
+
+    _, loaded, warnings = load_d2t([("d2t", d2t), ("t2d", t2d)], d2t_caplog)
+
+    assert loaded is d2t
+    assert warnings == []
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("t2d_first", [False, True])
+def test_bf16_rounded_d2t_is_rebuilt_from_t2d(d2t_caplog, t2d_first):
+    d2t, t2d = make_vocab_maps()
+    other = ("fc.weight", torch.ones(2, 2))
+    weights = [("t2d", t2d), other, ("d2t", bf16_rounded(d2t))]
+    if not t2d_first:
+        weights.reverse()
+
+    names, loaded, warnings = load_d2t(weights, d2t_caplog)
+
+    assert names == [name for name, _ in weights if name != "d2t"] + ["d2t"]
+    torch.testing.assert_close(loaded, d2t, rtol=0, atol=0)
+    assert len(warnings) == 1 and "rebuilt d2t from t2d" in warnings[0]
+
+
+@pytest.mark.cpu_test
+def test_bf16_d2t_and_t2d_are_rebuilt_as_long(d2t_caplog):
+    d2t, t2d = make_vocab_maps()
+    weights = [("d2t", d2t.to(torch.bfloat16)), ("t2d", t2d.to(torch.bfloat16))]
+
+    _, loaded, _ = load_d2t(weights, d2t_caplog)
+
+    torch.testing.assert_close(loaded, d2t, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_test
+def test_d2t_past_the_target_vocab_is_invalid(d2t_caplog):
+    """An entry past the end is invalid even when `t2d` marks the last id."""
+    d2t, t2d = make_vocab_maps()
+    # Move the last draft id to the last target id, then push it one past it.
+    t2d[d2t[-1] + DRAFT_VOCAB - 1] = False
+    t2d[-1] = True
+    d2t[-1] = TARGET_VOCAB - DRAFT_VOCAB
+    past_end = d2t.clone()
+    past_end[-1] += 1
+
+    _, loaded, warnings = load_d2t([("d2t", past_end), ("t2d", t2d)], d2t_caplog)
+
+    assert loaded is past_end
+    assert len(warnings) == 1 and warnings[0].startswith("1 of 512")
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("corruption", ["t2d_count", "non_ascending", "shifted_t2d"])
+def test_invalid_d2t_is_kept_when_not_rebuildable(d2t_caplog, corruption):
+    """Only a `d2t` that is `t2d`'s map rounded to bfloat16 is replaced."""
+    d2t, t2d = make_vocab_maps()
+    if corruption == "t2d_count":
+        d2t = bf16_rounded(d2t)
+        t2d[(~t2d).nonzero()[0]] = True
+    elif corruption == "non_ascending":
+        d2t = permuted(d2t)
+        d2t[1] = d2t[0] - 1
+    else:  # an exact `d2t` whose `t2d` moved one marked id up by one
+        marked = t2d[:-1].nonzero().squeeze(1)
+        moved = marked[(~t2d[marked + 1]).nonzero()[-1]]
+        t2d[moved], t2d[moved + 1] = False, True
+
+    _, loaded, warnings = load_d2t([("d2t", d2t), ("t2d", t2d)], d2t_caplog)
+
+    assert loaded is d2t
+    assert len(warnings) == 1 and "cannot be rebuilt" in warnings[0]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "kind", [None, "index_array", "two_dim", "empty", "two_dim_d2t"]
+)
+def test_d2t_without_1d_maps_is_kept(d2t_caplog, kind):
+    d2t, t2d = make_vocab_maps()
+    rounded = bf16_rounded(d2t)
+    if kind == "two_dim_d2t":
+        rounded = rounded.unsqueeze(1)
+    weights = [("d2t", rounded)]
+    if kind is not None:
+        t2d = {
+            "index_array": t2d.nonzero().squeeze(1),
+            "two_dim": t2d.unsqueeze(0),
+            "empty": t2d[:0],
+        }.get(kind, t2d)
+        weights.append(("t2d", t2d))
+
+    _, loaded, warnings = load_d2t(weights, d2t_caplog)
+
+    assert loaded is rounded
+    assert warnings == []
+
+
+@pytest.mark.cpu_test
+@pytest.mark.usefixtures("dist_init")
+def test_eagle3_load_weights_rebuilds_bf16_rounded_d2t(tmp_path):
+    """The Eagle-3 Llama drafter loads the true map from a bf16-rounded `d2t`."""
+    from transformers import LlamaConfig
+
+    from vllm.config import (
+        ModelConfig,
+        ParallelConfig,
+        SpeculativeConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
+
+    config = LlamaConfig(
+        vocab_size=TARGET_VOCAB,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        architectures=["LlamaForCausalLM"],
+    )
+    config.save_pretrained(tmp_path / "target")
+    config.draft_vocab_size = DRAFT_VOCAB
+    config.architectures = ["Eagle3LlamaForCausalLM"]
+    config.save_pretrained(tmp_path / "draft")
+    model_config = ModelConfig(
+        model=str(tmp_path / "target"), skip_tokenizer_init=True, dtype="float32"
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        speculative_config=SpeculativeConfig(
+            model=str(tmp_path / "draft"),
+            method="eagle3",
+            num_speculative_tokens=1,
+            target_model_config=model_config,
+            target_parallel_config=ParallelConfig(),
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        model = Eagle3LlamaForCausalLM(vllm_config=vllm_config)
+    d2t, t2d = make_vocab_maps()
+
+    model.load_weights([("d2t", bf16_rounded(d2t)), ("t2d", t2d)])
+
+    torch.testing.assert_close(model.draft_id_to_target_id.data, d2t, rtol=0, atol=0)
