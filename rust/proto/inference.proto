@@ -73,6 +73,11 @@ message GenerateRequest {
   // server's stream interval. A positive value can raise that minimum, and
   // the final output flushes any remaining tokens.
   optional uint32 stream_interval = 20;
+
+  // Custom sampling arguments encoded as a JSON object. Transfer parameters set
+  // in the request's kv field override the corresponding kv_transfer_params or
+  // ec_transfer_params entry in this object.
+  optional string extra_args_json = 21;
 }
 
 // Inputs to the engine's reasoning gate, which keeps a structured-output

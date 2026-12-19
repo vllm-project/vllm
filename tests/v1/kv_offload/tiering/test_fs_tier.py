@@ -104,6 +104,7 @@ def _make_offloading_spec(
             is_parallelism_agnostic=is_parallelism_agnostic,
         ),
         replicated_layout=replicated_layout,
+        kv_cache_layout="LBNHC",
     )
     spec.blocks_per_chunk = 1
     spec.kv_events_config = OffloadingKVEventsConfig(
@@ -693,7 +694,7 @@ def test_store_reports_only_newly_written_blocks(fs_tier, monkeypatch, use_c_ext
     assert len(results) == 1
     assert results[0].success
     assert results[0].transfer_bytes == 0
-    assert tier._job_block_counts == {}
+    assert tier._job_records == {}
 
 
 def test_tmp_suffix_ignores_global_seed():
@@ -1260,7 +1261,7 @@ def test_partially_failed_store_emits_no_event(fs_tier_with_events, monkeypatch)
     assert len(results) == 1
     assert not results[0].success
     assert list(tier.take_events()) == []
-    assert tier._store_jobs == {}
+    assert tier._job_records == {}
 
 
 def test_events_disabled_by_default(fs_tier):
@@ -1270,7 +1271,7 @@ def test_events_disabled_by_default(fs_tier):
     assert len(results) == 1
     assert results[0].success
     assert tier.events is None
-    assert tier._store_jobs == {}
+    assert tier._job_records == {}
     assert list(tier.take_events()) == []
 
 
@@ -1291,7 +1292,7 @@ def test_events_require_global_kv_events_flag(tmp_path):
         assert len(results) == 1
         assert results[0].success
         assert list(tier.take_events()) == []
-        assert tier._store_jobs == {}
+        assert tier._job_records == {}
     finally:
         tier.shutdown()
 
@@ -1641,6 +1642,115 @@ def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_
         evict_keys=[key(32), key(33)],
         expected=expected,
     )
+
+
+@pytest.mark.parametrize(
+    "already_stored, expected_blocks",
+    [
+        pytest.param(False, 2, id="write-new-blocks"),
+        pytest.param(True, 0, id="skip-existing-blocks"),
+    ],
+)
+def test_fs_finished_store_results(fs_tier, already_stored, expected_blocks):
+    tier, _ = fs_tier
+    keys = [key(1), key(2)]
+    if already_stored:
+        tier.submit_store(make_job(1, keys))
+        (seed_result,) = drain(tier)
+        assert seed_result.success
+        assert all(os.path.isfile(tier.file_mapper.get_file_name(k)) for k in keys)
+
+    tier.submit_store(make_job(2, keys))
+    (result,) = drain(tier)
+    assert result.job_id == 2
+    assert result.success is True
+    assert result.successful_keys is None
+    assert result.transfer_bytes == expected_blocks * tier._block_size
+    assert list(tier.get_finished_jobs()) == []
+
+
+@pytest.mark.parametrize(
+    "allocated_ids, success, successful_ids, expected_blocks",
+    [
+        pytest.param([1, 2], True, None, 2, id="read-all-blocks"),
+        pytest.param([], True, None, 0, id="all-blocks-in-primary"),
+        pytest.param(None, True, None, None, id="allocation-failed"),
+        pytest.param([3], False, None, 0, id="failed-load"),
+        pytest.param([1, 2, 3], False, (1, 2), 2, id="partial-read"),
+    ],
+)
+def test_fs_finished_load_results(
+    fs_tier, allocated_ids, success, successful_ids, expected_blocks
+):
+    tier, _ = fs_tier
+    tier.submit_store(make_job(1, [key(1), key(2)]))
+    (seed_result,) = drain(tier)
+    assert seed_result.success
+
+    allocation = None
+    if allocated_ids is not None:
+        allocation = (
+            [key(i) for i in allocated_ids],
+            np.arange(len(allocated_ids), dtype=np.int32),
+        )
+    job = TieringTransferJob(
+        job_id=2,
+        req_context=_CTX,
+        is_promotion=True,
+        keys=[key(i) for i in (allocated_ids or [1, 2])],
+        alloc_fn=lambda _keys, _ctx: allocation,
+    )
+    tier.submit_load(job)
+    (result,) = drain(tier)
+    assert result.job_id == 2
+    assert result.success is success
+    expected_keys = None if successful_ids is None else tuple(map(key, successful_ids))
+    assert result.successful_keys == expected_keys
+    expected_transfer_bytes = (
+        expected_blocks * tier._block_size if expected_blocks is not None else None
+    )
+    assert result.transfer_bytes == expected_transfer_bytes
+    assert list(tier.get_finished_jobs()) == []
+
+
+def test_load_materialize_raises_surfaces_original_error(fs_tier):
+    tier, _ = fs_tier
+    go = threading.Event()
+
+    def alloc_fn(_keys, _ctx):
+        go.wait(5)
+        raise RuntimeError("alloc fail")
+
+    tier.submit_load(
+        TieringTransferJob(
+            job_id=7,
+            req_context=_CTX,
+            is_promotion=True,
+            keys=[key(1)],
+            alloc_fn=alloc_fn,
+        )
+    )
+
+    # Force the interleaving: let the worker fail and finish the job after
+    # get_finished_jobs() has checked _job_errors, before it polls the pool.
+    orig_get_finished = tier._pool.get_finished
+
+    def get_finished_after_job_done():
+        go.set()
+        tier._pool.wait_idle()
+        return orig_get_finished()
+
+    tier._pool.get_finished = get_finished_after_job_done
+    try:
+        results = list(tier.get_finished_jobs())
+    finally:
+        tier._pool.get_finished = orig_get_finished
+
+    assert [(r.job_id, r.success) for r in results] == [(7, False)]
+    assert tier._job_records == {}
+    # The original allocation error surfaces on the next poll.
+    with pytest.raises(RuntimeError, match="alloc fail"):
+        tier.get_finished_jobs()
 
 
 class TestFSPromotion:

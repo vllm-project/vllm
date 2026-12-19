@@ -149,6 +149,7 @@ fn delimited_zero_width_only_piece_is_attributed_to_current_state() {
         text: String::new(),
         attributions: [TokenAttribution {
             token_id: 42,
+            position: 0,
             anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
         }]
         .into_iter()
@@ -524,6 +525,7 @@ pub(crate) fn attributed_chunks(pieces: &[Option<&str>]) -> Vec<DecodedText> {
                     text: (*text).to_string(),
                     attributions: [TokenAttribution {
                         token_id,
+                        position: 0,
                         anchor: TokenAnchor::Visible { byte_offset: 0 },
                     }]
                     .into_iter()
@@ -533,6 +535,7 @@ pub(crate) fn attributed_chunks(pieces: &[Option<&str>]) -> Vec<DecodedText> {
                     text: String::new(),
                     attributions: [TokenAttribution {
                         token_id,
+                        position: 0,
                         anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
                     }]
                     .into_iter()

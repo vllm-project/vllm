@@ -111,12 +111,15 @@ class TieringMetricsTracker:
         result: LookupResult,
         lookup_duration: float,
         now: float | None = None,
+        *,
+        record_sync: bool = True,
     ) -> None:
         counters = self._lookup_counters[slot]
-        # Every sync lookup call counts, whatever its result.
-        counters.sync_time += lookup_duration
-        counters.keys_queried += 1
-        self._has_lookup_counters = True
+        # Every scheduler-blocking lookup call counts, whatever its result.
+        if record_sync:
+            counters.sync_time += lookup_duration
+            counters.keys_queried += 1
+            self._has_lookup_counters = True
 
         state = self._request_states.get(req_id)
         if state is None:
@@ -137,6 +140,7 @@ class TieringMetricsTracker:
                 if result is LookupResult.HIT:
                     counters.chunk_hits += 1
                 counters.sync_delays.append(lookup_duration)
+                self._has_lookup_counters = True
             else:
                 start_time = observed.get(key)
                 if start_time is not None or key not in observed:
@@ -148,6 +152,7 @@ class TieringMetricsTracker:
                     if start_time is not None:
                         ts = time.monotonic() if now is None else now
                         counters.async_delays.append(ts - start_time)
+                    self._has_lookup_counters = True
         elif result is LookupResult.RETRY:
             observed = observed_by_slot[slot]
             if observed is None:
@@ -164,6 +169,8 @@ class TieringMetricsTracker:
         tier_label: TierLabel,
         result: LookupResult,
         lookup_duration: float,
+        *,
+        record_sync: bool = True,
     ) -> None:
         self.on_lookup_tier(
             req_context.req_id,
@@ -171,6 +178,7 @@ class TieringMetricsTracker:
             self._label_to_slot[tier_label],
             result,
             lookup_duration,
+            record_sync=record_sync,
         )
 
     def on_job_registered(self, job_metadata: _JobMetadataLike) -> None:
@@ -181,6 +189,19 @@ class TieringMetricsTracker:
         else:
             state.active_cascade_count += 1
             state.primary_read_chunk_count += len(transfer_job.chunk_ids)
+
+    def on_job_unregistered(self, job_metadata: _JobMetadataLike) -> None:
+        """Undo `on_job_registered` for a job that was never submitted."""
+        transfer_job = job_metadata.transfer_job
+        state = self._tier_states[job_metadata.tier_idx]
+        if transfer_job.is_promotion:
+            state.active_promotion_count -= 1
+            if transfer_job.is_materialized():
+                state.primary_write_chunk_count -= len(transfer_job.chunk_ids)
+                assert state.primary_write_chunk_count >= 0
+        else:
+            state.active_cascade_count -= 1
+            state.primary_read_chunk_count -= len(transfer_job.chunk_ids)
 
     def on_job_finished(
         self, job_metadata: _JobMetadataLike, result: JobResult
@@ -279,21 +300,27 @@ class TieringMetricsTracker:
             return
         self._has_lookup_counters = False
         for counters in self._lookup_counters:
-            if not counters.keys_queried:
+            if (
+                not counters.keys_queried
+                and not counters.chunk_queries
+                and not counters.sync_delays
+                and not counters.async_delays
+            ):
                 continue
             label = counters.label
-            stats.increase_counter(
-                TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
-                counters.sync_time,
-                labelvalues=label,
-            )
-            stats.increase_counter(
-                TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
-                counters.keys_queried,
-                labelvalues=label,
-            )
-            counters.sync_time = 0.0
-            counters.keys_queried = 0
+            if counters.keys_queried:
+                stats.increase_counter(
+                    TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
+                    counters.sync_time,
+                    labelvalues=label,
+                )
+                stats.increase_counter(
+                    TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
+                    counters.keys_queried,
+                    labelvalues=label,
+                )
+                counters.sync_time = 0.0
+                counters.keys_queried = 0
             if counters.chunk_queries:
                 stats.increase_counter(
                     TieringOffloadingMetrics.CHUNK_QUERIES,
@@ -322,6 +349,17 @@ class TieringMetricsTracker:
                     labelvalues=label,
                 )
                 counters.async_delays.clear()
+
+    def add_tier_label(
+        self, tier_idx: int, tier_stats: OffloadingConnectorStats
+    ) -> None:
+        tier_label = self.tier_label(tier_idx)
+        _, values = tier_stats.metric_sections()
+        for name, label_values in values.items():
+            values[name] = {
+                tier_label + labelvalues: value
+                for labelvalues, value in label_values.items()
+            }
 
     def flush_into(self, stats: OffloadingConnectorStats) -> None:
         """Write active gauges and accumulated stats directly into `stats`."""
