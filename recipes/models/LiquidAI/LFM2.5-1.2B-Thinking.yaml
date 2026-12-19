@@ -18,6 +18,7 @@ meta:
 
 model:
   model_id: "LiquidAI/LFM2.5-1.2B-Thinking"
+  rust_frontend: unsupported
   min_vllm_version: "0.23.0"
   architecture: dense
   parameter_count: "1.2B"
@@ -171,6 +172,8 @@ guide: |
   - Give reasoning room: leave `max_tokens` unset so the `<think>` block and answer aren't truncated.
   - Set `--max-model-len` to match your workload (up to 32K).
   - Sampling presets are per-request client defaults — don't bake them into `vllm serve`.
+
+  The Rust frontend has no registration for the recipe's `--tool-call-parser lfm2`.
 
   ## References
   - [Model card](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Thinking)

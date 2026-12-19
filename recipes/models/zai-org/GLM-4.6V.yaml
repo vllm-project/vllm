@@ -18,6 +18,7 @@ meta:
 
 model:
   model_id: "zai-org/GLM-4.6V"
+  rust_frontend: unsupported
   min_vllm_version: "0.12.0"
   architecture: moe
   parameter_count: "107B"
@@ -208,6 +209,8 @@ guide: |
   - **Vision encoder overhead:** Prefer `--mm-encoder-tp-mode data` over TP for the encoder.
   - **Long-context memory:** At 128K context, tune `--max-num-batched-tokens` and
     `--max-num-seqs` to prevent OOM.
+
+  The Rust frontend rejects the recipe's `--allowed-local-media-path` flag.
 
   ## References
 

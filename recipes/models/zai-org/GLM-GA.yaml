@@ -13,6 +13,7 @@ meta:
 
 model:
   model_id: "zai-org/GLM-GA"
+  rust_frontend: unsupported
   min_vllm_version: "0.21.0"
   architecture: dense
   parameter_count: "10B"
@@ -153,6 +154,8 @@ guide: |
   - **Long-context memory:** At 128K context, tune `--max-num-batched-tokens` and
     `--max-num-seqs` to prevent OOM.
   - **Video loading errors:** Ensure OpenCV or PyAV is installed for video decoding.
+
+  The Rust frontend rejects the recipe's `--allowed-local-media-path` flag.
 
   ## References
 
