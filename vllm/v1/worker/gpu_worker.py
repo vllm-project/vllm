@@ -78,10 +78,6 @@ from vllm.model_executor.model_loader.base_loader import (
     unbind_model_loader,
 )
 from vllm.model_executor.model_loader.reload.staging import mark_staging_thread
-from vllm.model_executor.model_loader.weight_checksum import (
-    compute_tensor_digests,
-    zero_weights,
-)
 from vllm.model_executor.model_loader.weight_utils import (
     release_checkpoint_page_cache,
 )
@@ -124,6 +120,11 @@ from vllm.utils.torch_utils import (
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.engine import (
+    WeightCheckerModel,
+    WeightChecksumsResult,
+    WeightResetResult,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
@@ -149,6 +150,10 @@ from vllm.v1.worker.sentinel.gpu_worker_sentinel import WorkerSentinel
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
+)
+from vllm.v1.worker.weight_checker import (
+    compute_worker_weight_checksums,
+    reset_worker_weights,
 )
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
@@ -426,21 +431,33 @@ class Worker(WorkerBase):
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_restore()
 
-    def _weight_checksum_prefix(self) -> str:
-        # data_parallel_rank is 0 in dense workers; only the index is unique.
-        dp = self.parallel_config.data_parallel_index
-        pp = get_pp_group().rank_in_group
-        pcp = get_pcp_group().rank_in_group
-        tp = get_tp_group().rank_in_group
-        return f"dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:"
+    def compute_weight_checksums(
+        self, model: WeightCheckerModel = "target"
+    ) -> WeightChecksumsResult:
+        return compute_worker_weight_checksums(
+            model,
+            self.parallel_config,
+            self.speculative_config,
+            self.get_model,
+            self.get_draft_model,
+            weight_update_active=self._weight_update_active,
+            has_incomplete_weight_update=self.has_incomplete_weight_update(),
+        )
 
-    def compute_weight_checksums(self) -> dict[str, str]:
-        prefix = self._weight_checksum_prefix()
-        digests = compute_tensor_digests(self.model_runner.get_model())
-        return {prefix + name: digest for name, digest in digests.items()}
-
-    def reset_weights(self) -> None:
-        zero_weights(self.model_runner.get_model())
+    def reset_weights(self, model: WeightCheckerModel = "target") -> WeightResetResult:
+        result = reset_worker_weights(
+            model,
+            self.parallel_config,
+            self.speculative_config,
+            self.get_model,
+            self.get_draft_model,
+            self.supports_draft_weight_updates,
+            weight_update_active=self._weight_update_active,
+            has_incomplete_weight_update=self.has_incomplete_weight_update(),
+        )
+        if result["status"] == "ok":
+            self.synchronize_device()
+        return result
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if tag == "kv_cache" and self.vllm_config.cache_config.kv_cache_host_pinned:

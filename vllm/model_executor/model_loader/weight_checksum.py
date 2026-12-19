@@ -140,3 +140,7 @@ def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
 def zero_weights(model: nn.Module) -> None:
     for _, weight in _weights(model):
         weight.data.zero_()
+
+
+def has_weight_data(model: nn.Module) -> bool:
+    return any(weight.numel() for _, weight in _weights(model))

@@ -55,6 +55,9 @@ from vllm.v1.engine import (
     ReconfigureDistributedRequest,
     ReconfigureRankType,
     UtilityOutput,
+    WeightCheckerModel,
+    WeightChecksumsResult,
+    WeightResetResult,
 )
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
@@ -1550,9 +1553,24 @@ class AsyncMPClient(MPClient):
         )
         return [status for workers in per_engine for status in workers]
 
-    async def compute_weight_checksums_async(self) -> list[dict[str, str]]:
-        per_engine = await self.call_utility_all_async("compute_weight_checksums")
+    async def compute_weight_checksums_async(
+        self, model: WeightCheckerModel = "target"
+    ) -> list[WeightChecksumsResult]:
+        per_engine = await self.call_utility_all_async(
+            "compute_weight_checksums", model
+        )
         return [worker for workers in per_engine for worker in workers]
+
+    async def reset_weights_async(
+        self, model: WeightCheckerModel = "target"
+    ) -> WeightResetResult:
+        results: list[WeightResetResult] = await self.call_utility_all_async(
+            "reset_weights", model
+        )
+        for result in results:
+            if result["status"] == "conflict":
+                return result
+        return {"status": "ok"}
 
     async def handle_fault(
         self, ft_request: FaultToleranceRequest

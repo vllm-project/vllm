@@ -99,6 +99,9 @@ from vllm.v1.engine import (
     ReconfigureRankType,
     UtilityOutput,
     UtilityResult,
+    WeightCheckerModel,
+    WeightChecksumsResult,
+    WeightResetResult,
     checkpoint_resources,
 )
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
@@ -1242,8 +1245,39 @@ class EngineCore:
     def execute_dummy_batch(self):
         self.model_executor.execute_dummy_batch()
 
-    def compute_weight_checksums(self) -> list[dict[str, str]]:
-        return self.collective_rpc("compute_weight_checksums")
+    def compute_weight_checksums(
+        self, model: WeightCheckerModel = "target"
+    ) -> list[WeightChecksumsResult]:
+        if "weights" in self.model_executor.sleeping_tags:
+            return [
+                {
+                    "status": "conflict",
+                    "error": (
+                        "Cannot compute weight checksums while weight memory is asleep."
+                    ),
+                }
+            ]
+        return self.collective_rpc("compute_weight_checksums", args=(model,))
+
+    def reset_weights(self, model: WeightCheckerModel = "target") -> WeightResetResult:
+        if "weights" in self.model_executor.sleeping_tags:
+            return {
+                "status": "conflict",
+                "error": "Cannot reset weights while weight memory is asleep.",
+            }
+        results: list[WeightResetResult] = self.collective_rpc(
+            "reset_weights", args=(model,)
+        )
+        for result in results:
+            if result["status"] == "conflict":
+                return {
+                    "status": "conflict",
+                    "error": (
+                        f"{result['error']} In distributed runs, other workers "
+                        "may have reset."
+                    ),
+                }
+        return {"status": "ok"}
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.model_executor.add_lora(lora_request)
