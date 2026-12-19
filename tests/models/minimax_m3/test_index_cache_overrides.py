@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MiniMax-M3 index-cache configuration and layer registration."""
 
+from contextlib import contextmanager
+
 import pytest
 import regex as re
 import torch
 from transformers import MiniMaxM3VLConfig
 
+from tests.utils import multi_gpu_test
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
@@ -176,17 +179,16 @@ def test_index_cache_registration(
         layer.load_state_dict(original.state_dict(), strict=True)
 
 
-@pytest.fixture(params=[False, True], ids=["default", "sharing"])
-def index_cache_engine(request, tmp_path, vllm_runner, enable_pickle):
-    sharing = request.param
+@contextmanager
+def index_cache_runner(vllm_runner, path, overrides, tp=1, **engine_args):
     MiniMaxM3VLConfig(
         architectures=["MiniMaxM3SparseForCausalLM"],
         text_config={
             "num_hidden_layers": 5,
             "hidden_size": 128,
             "dense_intermediate_size": 256,
-            "num_attention_heads": 1,
-            "num_key_value_heads": 1,
+            "num_attention_heads": tp,
+            "num_key_value_heads": tp,
             "head_dim": 128,
             "vocab_size": 256,
             "bos_token_id": 1,
@@ -194,12 +196,11 @@ def index_cache_engine(request, tmp_path, vllm_runner, enable_pickle):
             "max_position_embeddings": 4096,
             "mlp_layer_types": ["dense"] * 5,
             "layer_types": ["full_attention"] * 3 + ["minimax_m3_sparse"] * 2,
-            "index_n_heads": 1,
+            "index_n_heads": tp,
         },
-    ).save_pretrained(tmp_path)
-    overrides = {"use_index_cache": True, "index_topk_freq": 4} if sharing else {}
+    ).save_pretrained(path)
     with vllm_runner(
-        str(tmp_path),
+        str(path),
         load_format="dummy",
         skip_tokenizer_init=True,
         dtype="bfloat16",
@@ -213,7 +214,17 @@ def index_cache_engine(request, tmp_path, vllm_runner, enable_pickle):
         attention_config={"indexer_kv_dtype": "bf16"},
         hf_overrides={"text_config": overrides},
         generation_config="vllm",
+        tensor_parallel_size=tp,
+        **engine_args,
     ) as runner:
+        yield runner
+
+
+@pytest.fixture(params=[False, True], ids=["default", "sharing"])
+def index_cache_engine(request, tmp_path, vllm_runner, enable_pickle):
+    sharing = request.param
+    overrides = {"use_index_cache": True, "index_topk_freq": 4} if sharing else {}
+    with index_cache_runner(vllm_runner, tmp_path, overrides) as runner:
         yield runner, sharing
 
 
@@ -255,3 +266,20 @@ def test_index_cache_engine(index_cache_engine):
     if not sharing:
         expected.append("model.layers.4.self_attn.attn.index_cache")
     assert registered == expected
+
+
+@multi_gpu_test(num_gpus=2)
+def test_index_cache_with_dbo(tmp_path, vllm_runner):
+    """A prefill step that DBO splits into microbatches, in a model whose first
+    sharing layer feeds a second."""
+    overrides = {
+        "use_index_cache": True,
+        "index_topk_freq": 4,
+        "num_hidden_layers": 6,
+        "mlp_layer_types": ["dense"] * 6,
+        "layer_types": ["full_attention"] * 3 + ["minimax_m3_sparse"] * 3,
+    }
+    with index_cache_runner(
+        vllm_runner, tmp_path, overrides, tp=2, enable_dbo=True
+    ) as runner:
+        generate_index_cache_requests(runner)
