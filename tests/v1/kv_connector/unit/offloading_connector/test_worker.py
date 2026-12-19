@@ -141,16 +141,25 @@ def _make_worker(
     return worker, spec
 
 
-def _store_metadata(job_id: int) -> OffloadingConnectorMetadata:
+def _store_metadata(
+    job_id: int,
+    *,
+    src_block_id: int = 0,
+    dst_spec: LoadStoreSpec | None = None,
+    jobs_to_flush: set[int] | None = None,
+) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={},
         store_jobs={
             job_id: TransferJob(
                 req_id="req",
-                src_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
-                dst_spec=LoadStoreSpec(),
+                src_spec=GPULoadStoreSpec(
+                    [src_block_id], group_sizes=(1,), block_indices=(0,)
+                ),
+                dst_spec=dst_spec if dst_spec is not None else LoadStoreSpec(),
             )
         },
+        jobs_to_flush=jobs_to_flush,
     )
 
 
@@ -1075,6 +1084,76 @@ def test_make_compute_wait_covers_only_the_flush_jobs():
 
     assert worker.worker is not None
     worker.worker.make_compute_wait.assert_called_once_with({51})
+
+
+def test_prior_flushes_are_submitted_and_fenced_before_current_flushed_stores():
+    """Prior-step flushes (loads and deferred stores) are fenced before
+    current-step flushed stores, while background stores still go last."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    events: list[tuple[str, object]] = []
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+        events.append(("submit", job_id)) or True
+    )
+    worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
+        ("wait", set(job_ids))
+    )
+
+    worker.start_kv_transfers(_load_metadata(59))
+    worker.prepare_store_kv(_store_metadata(60))
+    worker.prepare_store_kv(_store_metadata(61))
+    worker.handle_preemptions(_store_metadata(62, jobs_to_flush={59, 60, 62}))
+
+    assert events == [
+        ("submit", 60),
+        ("wait", {59, 60}),
+        ("submit", 62),
+        ("wait", {62}),
+        ("submit", 61),
+    ]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_reset_flushed_store_is_not_overwritten_by_stale_deferred_store():
+    """A pre-reset deferred store must not overwrite a post-reset flushed store
+    that reuses the same CPU chunk."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker)
+    connector_worker.worker = worker
+    try:
+        kv_tensor = connector_worker._kv_caches.tensors[0].tensor
+        kv_tensor[1].fill_(11)  # stale pre-reset KV
+        kv_tensor[2].fill_(22)  # fresh post-reset KV
+        kv_tensor[3].zero_()
+
+        connector_worker.prepare_store_kv(
+            _store_metadata(1, src_block_id=1, dst_spec=CPULoadStoreSpec([0]))
+        )
+        connector_worker.handle_preemptions(
+            _store_metadata(
+                2,
+                src_block_id=2,
+                dst_spec=CPULoadStoreSpec([0]),
+                jobs_to_flush={1, 2},
+            )
+        )
+        torch.accelerator.current_stream().synchronize()
+
+        finished = worker.get_finished()
+        assert {(r.job_id, r.success) for r in finished} == {(1, True), (2, True)}
+
+        load_ptrs = resolve_device_pointers(
+            GPULoadStoreSpec([3], group_sizes=(1,), block_indices=(0,)),
+            connector_worker._kv_caches,
+        )
+        assert worker.submit_load(3, CPULoadStoreSpec([0]), load_ptrs)
+        worker.wait({3})
+        assert torch.equal(kv_tensor[3], torch.full_like(kv_tensor[3], 22))
+    finally:
+        worker.shutdown()
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")

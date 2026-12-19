@@ -189,8 +189,8 @@ class OffloadingConnectorWorker:
         assert self.worker is not None
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
-        # Pop the flushed jobs out of store_jobs: their copies come first, and
-        # prepare_store_kv must not defer them to a later step.
+        # Pop the flushed jobs out of store_jobs so they run in this step
+        # ahead of background stores, and prepare_store_kv must not defer them.
         flushed: list[_StoreJob] = []
         for job_id in jobs_to_flush:
             entry = kv_connector_metadata.store_jobs.pop(job_id, None)
@@ -204,21 +204,23 @@ class OffloadingConnectorWorker:
 
         deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
         if jobs_to_flush:
-            flushed_deferred: list[_StoreJob] = []
             unflushed_deferred: list[_StoreJob] = []
             for job in deferred:
                 if job.job_id in jobs_to_flush:
-                    flushed_deferred.append(job)
+                    self._submit_store(job)
                 else:
                     unflushed_deferred.append(job)
 
-            # Submit the flush copies before the unflushed ones, so they do not
-            # queue behind transfers that may overlap this step's forward.
-            for job in flushed + flushed_deferred:
-                self._submit_store(job)
-            # This step's forward waits for the copies on the device, so the
-            # host does not sleep here.
-            self.worker.make_compute_wait(jobs_to_flush)
+            # A reset can reuse chunks while prior transfers still access them.
+            # Fence those transfers before submitting this step's flushed stores.
+            flushed_ids = {job.job_id for job in flushed}
+            prior_ids = jobs_to_flush - flushed_ids
+            if prior_ids:
+                self.worker.make_compute_wait(prior_ids)
+            if flushed:
+                for job in flushed:
+                    self._submit_store(job)
+                self.worker.make_compute_wait(flushed_ids)
             for job in unflushed_deferred:
                 self._submit_store(job)
         else:
