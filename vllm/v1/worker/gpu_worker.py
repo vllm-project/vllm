@@ -67,6 +67,7 @@ from vllm.distributed.weight_transfer import (
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.model_executor import kernel_packages
 from vllm.model_executor.layers.quantization.online.lm_head import (
     restore_quantized_lm_heads,
     share_source_lm_heads,
@@ -440,6 +441,7 @@ class Worker(WorkerBase):
         return {prefix + name: digest for name, digest in digests.items()}
 
     def reset_weights(self) -> None:
+        kernel_packages.refuse_weight_rewrites("reset_weights")
         zero_weights(self.model_runner.get_model())
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
@@ -710,6 +712,7 @@ class Worker(WorkerBase):
                     tag="runtime"
                 ),
             )
+        kernel_packages.activate(self.vllm_config)
 
         if (
             self.vllm_config.load_config.release_weight_page_cache
@@ -787,6 +790,7 @@ class Worker(WorkerBase):
         weights_path: str | None = None,
         is_checkpoint_format: bool = True,
     ) -> None:
+        kernel_packages.refuse_weight_rewrites("reload_weights")
         # Kernel-format weights are copied into place, needing no room.
         kv_cache_loan = (
             kv_cache_lent_for_weight_update(
