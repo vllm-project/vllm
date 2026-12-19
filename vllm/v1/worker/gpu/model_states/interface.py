@@ -226,7 +226,9 @@ class ModelState(ABC):
                 if has_ec_transfer()
                 else nullcontext(),
             ):
-                encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
+                encoder_outputs = self.encoder_runner.execute_mm_encoder(
+                    mm_kwargs, mm_hashes
+                )
             self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
 
     def gather_mm_embeddings(
