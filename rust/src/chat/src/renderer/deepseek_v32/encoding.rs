@@ -128,7 +128,7 @@ fn render_message(
     // V3.2 has no form of a tool reference: it is written as the tool's
     // schema line.
     match message {
-        ChatMessage::System { content } => render_system_message(
+        ChatMessage::System { content, .. } => render_system_message(
             out,
             Some(&content.tool_references_as_schema_lines(tool_context)),
             &[],

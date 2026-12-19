@@ -43,6 +43,7 @@ impl Qwen4ChatRenderer {
 
 impl ChatRenderer for Qwen4ChatRenderer {
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
+        super::reject_system_tools(request)?;
         request.validate()?;
         let controls = encoding::Qwen4Controls::resolve(request, &self.default_template_kwargs)?;
         let (token_ids, media_order) =
