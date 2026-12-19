@@ -1380,6 +1380,9 @@ class Worker(WorkerBase):
         wait_for_async_model_load(self.model_runner.model)
         startup_timing.dump()
 
+        if self.model_runner.kv_integrity is not None:
+            self.model_runner.kv_integrity.warmup_and_enable()
+
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()

@@ -978,3 +978,42 @@ def test_flashinfer_dcp_fp8_kv_cache(vllm_runner, num_gpus_available):
             name_0="tp",
             name_1=name,
         )
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize(
+    ("model", "kwargs"),
+    [
+        # One KV head, held by both TP ranks, which split its tokens.
+        (
+            "Qwen/Qwen3-0.6B",
+            {
+                "tensor_parallel_size": 2,
+                "decode_context_parallel_size": 2,
+                "hf_overrides": {"num_key_value_heads": 1},
+            },
+        ),
+        # Hits half of a block, which is copied: the original must be evicted too.
+        (
+            "Qwen/Qwen3.5-0.8B",
+            {
+                "tensor_parallel_size": 2,
+                "decode_context_parallel_size": 2,
+                "hf_overrides": {"text_config": {"num_key_value_heads": 1}},
+            },
+        ),
+        (
+            "vllm-project/tiny-random-DeepseekV2ForCausalLM",
+            {"prefill_context_parallel_size": 2},
+        ),
+    ],
+    ids=["dcp", "dcp_hybrid", "pcp"],
+)
+def test_kv_integrity_check(monkeypatch, model: str, kwargs: dict):
+    from tests.v1.e2e.general.test_kv_integrity_check import (
+        check_fails_only_requests_reading_corrupted_kv,
+    )
+
+    check_fails_only_requests_reading_corrupted_kv(
+        monkeypatch, model, load_format="dummy", **kwargs
+    )

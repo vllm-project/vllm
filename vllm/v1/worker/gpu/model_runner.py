@@ -162,6 +162,10 @@ from vllm.v1.worker.gpu.kv_connector import (
     KVConnector,
     get_kv_connector,
 )
+from vllm.v1.worker.gpu.kv_integrity import (
+    KVIntegrityChecker,
+    maybe_create_kv_integrity_checker,
+)
 from vllm.v1.worker.gpu.lora_utils import (
     LoraState,
     create_lora_capture_hook,
@@ -402,6 +406,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # KV Connector if configured.
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
+        self.kv_integrity: KVIntegrityChecker | None = None
 
         # For transferring state from execute_model to subsequent sample_tokens call.
         self.execute_model_state: ExecuteModelState | None = None
@@ -944,11 +949,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_caches_by_layer = kv_caches_dict
+            self.kv_integrity = maybe_create_kv_integrity_checker(self)
             self.kv_connector = get_kv_connector(
                 self.vllm_config,
                 self.kv_cache_config,
                 kv_caches_dict,
                 self.output_copy_stream,
+                self.kv_integrity,
             )
 
             # AuxOutput connector requires resolved kv_cache_config.
@@ -2345,6 +2352,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if self.kv_integrity is not None and not dummy_run:
+            self.kv_integrity.check(
+                scheduler_output, input_batch, block_tables, slot_mappings
+            )
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2504,6 +2515,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
             self._get_num_drafted_and_verified(input_batch)
         )
+        take_results = self.kv_connector.transfer_results_taker()
+        if self.kv_integrity is not None:
+            take_results = self.kv_integrity.add_results_taker(take_results)
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -2515,7 +2529,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
-            take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            take_results=take_results,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

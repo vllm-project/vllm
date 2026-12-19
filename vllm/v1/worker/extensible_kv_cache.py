@@ -611,6 +611,7 @@ def extend_kv_cache(
         runner.kv_cache_config,
         runner.kv_caches_by_layer,
         runner.output_copy_stream,
+        runner.kv_integrity,
     )
 
 

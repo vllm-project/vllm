@@ -276,7 +276,7 @@ def test_failed_output_keeps_polled_checksums(monkeypatch: pytest.MonkeyPatch):
     failed_output = object.__new__(AsyncOutput)
     failed_output.copy_event = Mock()
     failed_output.copy_event.synchronize.side_effect = RuntimeError("bad step")
-    failed_output.take_kv_transfer_results = connector.transfer_results_taker()
+    failed_output.take_results = connector.transfer_results_taker()
     failed_output.model_runner_output = _empty_output()
     failed_output.model_runner_output.kv_connector_output = connector.post_forward(
         set()

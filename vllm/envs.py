@@ -290,6 +290,7 @@ if TYPE_CHECKING:
     VLLM_SSM_CONV_STATE_LAYOUT: Literal["SD", "DS"] | None = None
     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
     VLLM_RAISE_ON_LOGIT_NANS: bool = False
+    VLLM_KV_INTEGRITY_CHECK_SAMPLES: int = 0
     VLLM_CONFIDENTIAL_COMPUTE: str | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: Literal[
         "FP", "INT8", "INT6", "INT4", "INT3", "NONE"
@@ -2159,6 +2160,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # also enables the NaN computation required to detect them.
     "VLLM_RAISE_ON_LOGIT_NANS": lambda: bool(
         int(os.getenv("VLLM_RAISE_ON_LOGIT_NANS", "0"))
+    ),
+    # Debug check for KV cache contents changing after they were written (e.g.
+    # stray RDMA writes): the number of 4-byte samples of each token's KV kept
+    # in a device-side mirror and verified after each step. Mismatches are
+    # logged, the requests that read changed KV are failed, and that KV is
+    # evicted from the prefix cache. 0 disables it.
+    "VLLM_KV_INTEGRITY_CHECK_SAMPLES": lambda: int(
+        os.getenv("VLLM_KV_INTEGRITY_CHECK_SAMPLES", "0")
     ),
     # Override NVIDIA Confidential Computing detection. Unset (default)
     # auto-detects via NVML; "1" forces it on, "0" forces it off. Gates the
