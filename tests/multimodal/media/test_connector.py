@@ -80,11 +80,15 @@ async def test_configured_media_fetch_timeout(monkeypatch, modality, is_async):
     method = getattr(connector, f"fetch_{modality}" + ("_async" if is_async else ""))
     url = f"http://127.0.0.1:{server.server_port}/media"
     try:
-        with pytest.raises(VLLMUnprocessableEntityError):
+        with pytest.raises(VLLMUnprocessableEntityError) as exc_info:
             if is_async:
                 await method(url)
             else:
                 await asyncio.to_thread(method, url)
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, (TimeoutError, requests.exceptions.Timeout)) or (
+            "timed out" in str(cause).lower()
+        )
         assert received.is_set()
     finally:
         release.set()

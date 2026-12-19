@@ -2618,9 +2618,16 @@ def enable_envs_cache() -> None:
     global __getattr__
     __getattr__ = functools.cache(__getattr__)
 
-    # Cache all environment variables
+    # Keep deprecated timeout getters lazy: explicit per-engine overrides must
+    # not parse legacy values during cache warmup.
+    lazy_envs = {
+        "VLLM_IMAGE_FETCH_TIMEOUT",
+        "VLLM_AUDIO_FETCH_TIMEOUT",
+        "VLLM_VIDEO_FETCH_TIMEOUT",
+    }
     for key in environment_variables:
-        __getattr__(key)
+        if key not in lazy_envs:
+            __getattr__(key)
 
 
 def disable_envs_cache() -> None:

@@ -8,6 +8,7 @@ import pytest
 import torch
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from tests.models.utils import build_model_context
 from vllm.config.ec_transfer import ECRole, ECTransferConfig
 from vllm.config.kv_transfer import KVTransferConfig
@@ -54,6 +55,22 @@ def test_media_fetch_timeout_precedence(monkeypatch, overrides, legacy, expected
 def test_media_fetch_timeout_rejects_unknown_modality():
     with pytest.raises(ValueError, match="unexpected"):
         MultiModalConfig(media_fetch_timeout={"imag": 10})
+
+
+def test_media_fetch_timeout_precedence_after_env_cache(monkeypatch):
+    for modality in ("IMAGE", "AUDIO", "VIDEO"):
+        monkeypatch.setenv(f"VLLM_{modality}_FETCH_TIMEOUT", "invalid")
+    try:
+        envs.enable_envs_cache()
+        config = MultiModalConfig(
+            media_fetch_timeout={"image": 11, "audio": 12, "video": 13}
+        )
+        timeout = config.media_fetch_timeout
+        assert (timeout.image, timeout.audio, timeout.video) == (11, 12, 13)
+        with pytest.raises(ValueError, match="invalid"):
+            _ = envs.VLLM_IMAGE_FETCH_TIMEOUT
+    finally:
+        envs.disable_envs_cache()
 
 
 @pytest.mark.parametrize(
