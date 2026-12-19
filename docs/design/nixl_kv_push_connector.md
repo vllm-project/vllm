@@ -161,8 +161,10 @@ Every D child ``i > 0`` needs a P child ``i``, so the router must send the same
 ``n`` to both; otherwise those D children wait like any unpaired registration.
 ``NIXL_CONNECTOR_VERSION`` 21 marks this rule, so the compatibility check
 refuses P and D on older versions.
-With ``enforce_handshake_compat`` off that check is skipped, and mixed versions
-leave children ``i > 0`` unpaired.
+With ``enforce_handshake_compat`` off that check is skipped, and push mode
+does not support mixed versions.
+The escaping changes the key of any request whose ``transfer_id`` holds ``%``
+or ``#``, and children ``i > 0`` stay unpaired.
 A request without a ``transfer_id`` skips the KV transfer: P frees its
 blocks right away while D prefills locally.
 
