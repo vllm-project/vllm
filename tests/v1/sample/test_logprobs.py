@@ -1738,6 +1738,39 @@ def test_token_logprobs_padded_unaligned_vocab_under_batch_invariance(
             )
 
 
+@pytest.mark.parametrize("logits_mode", [False, True])
+def test_compute_topk_scores_fused_online_edge_cases(logits_mode: bool):
+    """Verify fused online log-softmax + rank on non-aligned vocab, strided
+    inputs, ties, -inf sampled tokens (tail masking), and all--inf rows."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernels are Triton")
+    from vllm.v1.worker.gpu.sample.logprob import (
+        compute_token_logprobs,
+        compute_topk_scores,
+    )
+
+    device = torch.device(current_platform.device_type)
+    V, B = 65_537, 8
+    torch.manual_seed(42)
+    logits = torch.randn(B, V + 7, device=device, dtype=torch.bfloat16)[:, :V]
+    sampled_ids = torch.randint(V, (B, 2), device=device)[:, 0]
+    logits[0, sampled_ids[0]] = float("-inf")  # padded tail must not inflate rank
+    logits[1, :16], sampled_ids[1] = 3.5, 5  # exact ties
+    logits[2].fill_(float("-inf"))  # all -inf row
+
+    res = compute_topk_scores(logits, 5, sampled_ids, logits_mode=logits_mode)
+    ref = logits.float() if logits_mode else torch.log_softmax(logits.float(), -1)
+    ref_scores = ref.gather(-1, res.logprob_token_ids)
+    ref_ranks = (logits >= logits.gather(-1, sampled_ids[:, None])).sum(-1)
+    assert torch.equal(res.selected_token_ranks, ref_ranks)
+    assert res.selected_token_ranks[0].item() == V
+    tol = dict(atol=1e-4, rtol=1e-4, equal_nan=True)
+    torch.testing.assert_close(res.logprobs, ref_scores, **tol)
+    if not logits_mode:
+        lps = compute_token_logprobs(logits, res.logprob_token_ids)
+        torch.testing.assert_close(lps, ref_scores, **tol)
+
+
 @pytest.mark.parametrize("split_topk", [False, True])
 @pytest.mark.parametrize("num_prompt_logprobs", [-1, 3])
 def test_chunked_prompt_logprobs_match_unchunked(
