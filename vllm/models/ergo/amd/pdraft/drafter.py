@@ -161,11 +161,18 @@ class ErgoDraftLayers:
         torch.distributed.barrier(group=group)
 
     def load_weights(self) -> None:
-        """The weight table from the model's weights: again after a reload."""
+        """The weight table from the model's weights: again after a reload. The
+        launches read gate_up_proj / down_proj from shuffled copies; the stock
+        layers keep the originals."""
+        from aiter.ops.shuffle import shuffle_weight
+
         model = self.model
 
         def f32(w):
             return w.detach().float().contiguous()
+
+        def shuffled(w):
+            return shuffle_weight(w.detach(), layout=(16, 16)).contiguous()
 
         norms = [f32(ly.input_layernorm.weight) for ly in model.layers]
         norms.append(f32(model.norm.weight))
@@ -177,8 +184,8 @@ class ErgoDraftLayers:
                     at.qkv_proj.weight,
                     at.o_proj.weight,
                     f32(ly.post_attention_layernorm.weight),
-                    mlp.gate_up_proj.weight,
-                    mlp.down_proj.weight,
+                    shuffled(mlp.gate_up_proj.weight),
+                    shuffled(mlp.down_proj.weight),
                     f32(at.q_norm.weight),
                     f32(at.k_norm.weight),
                 )

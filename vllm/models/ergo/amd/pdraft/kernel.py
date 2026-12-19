@@ -29,6 +29,11 @@ hidden state; the other C0 stream CTAs stream weights.
           sixteenths and finishes the head: q / k RMSNorm (weights), neox RoPE
           -> q into q_out (bf16 [S][1024]); k / v into the layer's KV cache
 
+The table's gate_up_proj and down_proj weights come in AITER's (16, 16)
+shuffle (`shuffle_weight`): each 16-row x 32-K block is one 1 KB run in MFMA
+lane order, the blocks of a 16-row block contiguous, so every weight load is
+lane-linear.
+
 Hand-offs are tagged pairs (`sync.Mailbox`); peer regions are double-buffered
 by the tag's parity. Tags are epoch * 64 + layer + 1 / + 2; POST's CTA 0 bumps
 the epoch at the end of a step. Every wait runs under the mono's guard. The
@@ -673,11 +678,17 @@ def build(key: Build):
             )
 
     def dn_loads(w_dn, bid, lane, wave):
+        """16 x 128 tiles of the shuffled down_proj: 4 1 KB blocks each."""
         ops = []
         for i in range_constexpr(2):
             for ci in range_constexpr(CD):
-                c = wave + WAVES * ci
-                ops.append(bf_tile_load_mma(w_dn, bid * 32 + 16 * i, FF, c * KCH, lane))
+                kb = (bid * 2 + i) * (FF // 32) + (wave + WAVES * ci) * (KCH // 32)
+                ops.append(
+                    [
+                        ld(w_dn, ((kb + qq) * 512 + 8 * lane) // 2, n=4, cm=CM_NT)
+                        for qq in range(4)
+                    ]
+                )
         return ops
 
     # ------------------------------------------------------------ GU
@@ -691,13 +702,14 @@ def build(key: Build):
         return grp, kp, k0, k1 - k0
 
     def gu_loads(w_gu, bid, lane, wave):
-        """Wave w: tile w (gate tiles 0..3, up tiles 4..7) over the K part."""
+        """Wave w: tile w (gate tiles 0..3, up tiles 4..7) over the K part, one
+        1 KB block of the shuffled gate_up a 32-K unit."""
         grp, _, k0, n = gu_ids(bid)
         row = grp * 64 + (wave < 4).select(16 * wave, FF + 16 * (wave - 4))
-        k = (row + lane % 16) * HID + k0 * KSUB + 8 * (lane // 16)
+        e0 = ((row // 16) * (HID // KSUB) + k0) * 512 + 8 * lane
         nbytes = 2 * FF * HID * 2
         return [
-            ld(w_gu, (k + j * KSUB) // 2, n=4, cm=CM_NT, nbytes=nbytes, mask=j < n)
+            ld(w_gu, (e0 + j * 512) // 2, n=4, cm=CM_NT, nbytes=nbytes, mask=j < n)
             for j in range(NSUBM)
         ]
 
@@ -717,6 +729,7 @@ def build(key: Build):
             poll(tag, [(sreg(scratch, "xf"), b0_ + tid, 1)], [tid < nb_])
         gpu.barrier()
         NV = S * XK // 8
+        xs = []  # every x load before any LDS store: one round trip
         for it in range_constexpr((NV + THREADS - 1) // THREADS):
             e = tid + THREADS * it
             tt = e // (XK // 8)
@@ -729,6 +742,8 @@ def build(key: Build):
                 nbytes=S * HID * 2,
                 mask=(e < NV) & (cc < kcn),
             )
+            xs.append((e, tt, cc, v))
+        for e, tt, cc, v in xs:
             if e < NV:
                 fx.ptr_store(v, xl + (tt * XROW + cc) // 2)
         gpu.barrier()
@@ -752,6 +767,9 @@ def build(key: Build):
                     P + 2 * h,
                     [acc[2 * h].bitcast(fx.Int32), acc[2 * h + 1].bitcast(fx.Int32)],
                 )
+        # acknowledge the puts before the down_proj loads, which would delay
+        # their visibility
+        rocdl.s_waitcnt(vmcnt=0)
         return dn_loads(w_dn, sfresh(bid), lane, wave)
 
     @traced
