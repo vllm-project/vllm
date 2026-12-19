@@ -1057,7 +1057,8 @@ mod tests {
         ]);
     }
 
-    /// Its tools are listed up front, so the message itself writes no turn.
+    /// Its tools are listed up front, so the message itself writes no turn,
+    /// also when it opens the conversation.
     #[test]
     fn developer_messages_with_only_tools_render_no_turn() {
         let tool = ChatTool {
@@ -1075,15 +1076,21 @@ mod tests {
         let mut up_front = sample_request(history.to_vec());
         up_front.tool_context =
             ResolvedToolContext::new(&up_front.messages, vec![tool.clone()], None, true).unwrap();
-        let mut messages = history.to_vec();
-        messages.push(ChatMessage::developer("", Some(vec![tool])));
-        let added = sample_request(messages);
-
-        for template in [QWEN3_0_6B_TEMPLATE, QWEN3_5_0_8B_TEMPLATE] {
-            assert_eq!(
-                render(Some(template), &added).unwrap(),
-                render(Some(template), &up_front).unwrap()
+        for position in [0, history.len()] {
+            let mut messages = history.to_vec();
+            messages.insert(
+                position,
+                ChatMessage::developer("", Some(vec![tool.clone()])),
             );
+            let added = sample_request(messages);
+
+            for template in [QWEN3_0_6B_TEMPLATE, QWEN3_5_0_8B_TEMPLATE] {
+                assert_eq!(
+                    render(Some(template), &added).unwrap(),
+                    render(Some(template), &up_front).unwrap(),
+                    "position {position}"
+                );
+            }
         }
     }
 
