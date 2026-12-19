@@ -169,9 +169,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         self,
         audio_data: bytes,
     ) -> tuple[list[np.ndarray], float]:
-        # Decode audio bytes.  For container formats (MP4, M4A, WebM) that
-        # soundfile cannot detect from a BytesIO stream, _load_audio_bytes
-        # transparently falls back to ffmpeg via an in-memory fd.
+        # Simple PCM WAV uploads can skip setting up a TorchCodec decoder;
+        # other formats keep the normal automatic decoder order.
         # NOTE resample to model SR here for efficiency. This is also a
         # pre-requisite for chunking, as it assumes Whisper SR.
         try:
@@ -183,6 +182,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     mono=True,
                     max_duration_s=self.max_audio_decode_duration_s,
                     max_decode_bytes=self.max_audio_decode_bytes,
+                    prefer_pcm_wav=True,
                 )
             if resample_method:
                 y = AudioResampler(

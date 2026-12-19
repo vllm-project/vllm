@@ -1326,6 +1326,10 @@ vLLM decodes audio bytes into waveforms using a selectable decoding backend:
 | `pyav` | PyAV (FFmpeg) only, no fallback |
 | `torchcodec` | TorchCodec (PyTorch-native) only, no fallback |
 
+Speech-to-text uploads can use a soundfile fast path for simple mono PCM16 WAV
+files that do not need resampling in the decoder. Other inputs and chat audio
+keep the normal automatic backend order.
+
 Select the backend per server via `--media-io-kwargs`:
 
 ```bash
