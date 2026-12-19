@@ -13,6 +13,7 @@ Scenarios:
 - top_p only (whole batch, partial batch)
 - mix of top_k and top_p
 - top_k of 1000 with fewer finite logits than k (a grammar mask) or a forced logit
+- top_p with one flat BF16 row (over 4096 exact ties at its cut)
 - optional sparse inputs via --num-finite-logits
 """
 
@@ -282,6 +283,23 @@ def create_benchmark_configs(
                     )
                 )
 
+            # 8. Top-p with one flat row of BF16 logits: steps of 1/16 nat around -12,
+            # so thousands of exact ties per value. --check reports a difference: the
+            # PyTorch reference keeps other indices among the ties at the cut.
+            configs.append(
+                BenchmarkConfig(
+                    name=f"topp_flat_row_b{batch_size}_v{vocab_size // 1000}k",
+                    batch_size=batch_size,
+                    vocab_size=vocab_size,
+                    k_values=None,
+                    p_values=p_all,
+                    description=f"Top-p (p=0.9) with one flat BF16 row, "
+                    f"batch={batch_size}, vocab={vocab_size}",
+                    ops_pct=calculate_ops_pct(None, p_all, vocab_size, batch_size),
+                    modify=flatten_first_row,
+                )
+            )
+
     return configs
 
 
@@ -292,6 +310,12 @@ def mask_all_but_500(logits: torch.Tensor) -> torch.Tensor:
 
 def force(logits: torch.Tensor) -> torch.Tensor:
     logits[:, 0] = 1e9
+    return logits
+
+
+def flatten_first_row(logits: torch.Tensor) -> torch.Tensor:
+    flat = (torch.randn_like(logits[0]) * 0.1 - 12).bfloat16().float()
+    logits[0] = flat.where(logits[0].isfinite(), logits[0])
     return logits
 
 
@@ -491,6 +515,7 @@ def main():
             "mixed_partial",
             "topk_grammar",
             "topk_forced",
+            "topp_flat_row",
         ],
         help="Run only the selected scenarios (default: all)",
     )
