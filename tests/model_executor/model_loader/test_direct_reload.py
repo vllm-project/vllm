@@ -788,7 +788,7 @@ def _config(**overrides) -> SimpleNamespace:
                 "weight_transfer_config": SimpleNamespace(backend="sharded_nixl"),
                 "lora_config": object(),
             },
-            "sharded_nixl.*LoRA",
+            None,
         ),
     ],
     ids=[
