@@ -2193,10 +2193,10 @@ def test_no_mm_input_chunking_after_prefix_cache_hit_inside_item():
         max_model_len=2048,
     )
 
-    def image_request(req_id: str) -> Request:
+    def image_request(req_id: str, num_tokens: int = 590) -> Request:
         return create_requests(
             num_requests=1,
-            num_tokens=590,
+            num_tokens=num_tokens,
             mm_hashes_list=[["image"]],
             mm_positions=[[PlaceholderRange(offset=0, length=576)]],
             block_size=block_size,
@@ -2208,22 +2208,23 @@ def test_no_mm_input_chunking_after_prefix_cache_hit_inside_item():
         scheduler.update_from_output(output, make_output(scheduler))
         return output.num_scheduled_tokens
 
-    # Caches the first two blocks, 512 of the 576 image tokens.
+    # Caches the first two full blocks (512 tokens) and the image end at 576.
     scheduler.add_request(image_request("primer"))
     assert step() == {"primer": 590}
 
     # The text prefill leaves 600 - 560 - 1 = 39 tokens of budget, less than the
-    # 64 image tokens left after the hit.
+    # 64 image tokens left after the hit. With num_tokens=576, the last token
+    # must be recomputed, so the prefix hit still stops at 512 inside the image.
     scheduler.add_request(
         create_requests(
             num_requests=1, num_tokens=560, block_size=block_size, req_ids=["text"]
         )[0]
     )
-    scheduler.add_request(image_request("hit"))
+    scheduler.add_request(image_request("hit", num_tokens=576))
     assert step() == {"primer": 1, "text": 560}
 
-    # The 64 image tokens and the 14 text tokens after them, in one chunk.
-    assert step() == {"primer": 1, "text": 1, "hit": 78}
+    # The remaining 64 image tokens are scheduled together in one chunk.
+    assert step() == {"primer": 1, "text": 1, "hit": 64}
 
 
 @pytest.mark.parametrize("enable_prefix_caching", [True, False])

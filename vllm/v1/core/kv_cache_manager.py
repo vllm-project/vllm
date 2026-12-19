@@ -9,6 +9,7 @@ from typing import Literal, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
@@ -20,6 +21,8 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
     KVCacheBlockCopy,
+    hash_partial_block_tokens,
+    resolve_block_hashes,
     trim_null_head,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -268,6 +271,37 @@ class KVCacheManager:
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
 
+        # Sub-block prefix hits at multimodal item endings require full-attention
+        # groups with uncompressed, non-DCP-sharded blocks sharing one block size.
+        cacheable_groups = [
+            (group, mgr)
+            for group, mgr in zip(
+                kv_cache_config.kv_cache_groups,
+                self.coordinator.single_type_managers,
+            )
+            if group.prefix_cacheable
+        ]
+        self._mm_partial_group_ids: tuple[int, ...] = (
+            tuple(mgr.kv_cache_group_id for _, mgr in cacheable_groups)
+            if (
+                self.enable_caching
+                and dcp_world_size == 1
+                and scheduler_block_size > 1
+                and cacheable_groups
+                and all(
+                    type(mgr) is FullAttentionManager
+                    and mgr.block_size == scheduler_block_size
+                    and all(
+                        getattr(s, "tokens_per_state", 1) == 1
+                        for s in group.kv_cache_specs.values()
+                    )
+                    for group, mgr in cacheable_groups
+                )
+            )
+            else ()
+        )
+        self._cached_mm_count: dict[str, int] = {}
+
     @property
     def usage(self) -> float:
         """Get the KV cache usage.
@@ -353,10 +387,19 @@ class KVCacheManager:
         if not self.prefix_cache_lookup_enabled(request):
             return 0
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
-        _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+        max_hit_length = request.num_tokens - 1
+        computed_blocks, num_computed_tokens, _ = (
+            self.coordinator.find_longest_cache_hit(
+                request.block_hashes, max_hit_length
+            )
         )
-        return num_computed_tokens
+        return self._extend_mm_partial_cache_hit(
+            request,
+            computed_blocks,
+            num_computed_tokens,
+            max_hit_length,
+            check_free_blocks=False,
+        )
 
     def get_num_cached_tokens_per_group(self, request: Request) -> tuple[int, ...]:
         """Return the prefix-cached token count for each KV cache group without
@@ -445,6 +488,12 @@ class KVCacheManager:
                 request.block_hashes, max_cache_hit_length, request.num_tokens
             )
         )
+        num_new_computed_tokens = self._extend_mm_partial_cache_hit(
+            request,
+            computed_blocks,
+            num_new_computed_tokens,
+            max_cache_hit_length,
+        )
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
@@ -454,7 +503,9 @@ class KVCacheManager:
             and self.enable_kv_cache_events
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
         ):
-            self.coordinator.emit_cached_block_events(request, computed_blocks)
+            self.coordinator.emit_cached_block_events(
+                request, computed_blocks, num_new_computed_tokens
+            )
 
         # The junction to pin is where the lagging sparse-retention group stops
         # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.
@@ -802,7 +853,7 @@ class KVCacheManager:
             total_computed_tokens + num_new_tokens,
             request.num_tokens,
         )
-        self.coordinator.cache_blocks(request, num_tokens_to_cache)
+        self.cache_blocks(request, num_tokens_to_cache)
 
         return self.create_kv_cache_blocks(new_blocks)
 
@@ -818,6 +869,7 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
+        self._cached_mm_count.pop(request.request_id, None)
         self.coordinator.free(request)
 
     def remove_skipped_blocks(
@@ -845,6 +897,7 @@ class KVCacheManager:
 
         Pass the result to `block_pool.free_blocks` in the returned order.
         """
+        self._cached_mm_count.pop(request.request_id, None)
         return self.coordinator.pop_blocks_for_free(request)
 
     def free_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
@@ -888,6 +941,7 @@ class KVCacheManager:
         """
         if not self.coordinator.reset_prefix_cache():
             return False
+        self._cached_mm_count.clear()
         if self.collect_stats:
             assert self.prefix_cache_stats is not None
             self.prefix_cache_stats.reset = True
@@ -1036,6 +1090,127 @@ class KVCacheManager:
         """
         if self.enable_caching:
             self.coordinator.cache_blocks(request, num_computed_tokens)
+            self._cache_mm_partial_blocks(request, num_computed_tokens)
+
+    def _hash_mm_partial_boundary(
+        self, request: Request, mm_end: int
+    ) -> BlockHash | None:
+        hash_fn = getattr(request._block_hasher, "hash_fn", None)
+        if hash_fn is None:
+            return None
+        block_size = self.coordinator.scheduler_block_size
+        block_idx = mm_end // block_size
+        full_hashes = resolve_block_hashes(
+            request.block_hashes, self.block_pool.hash_block_size, block_size
+        )
+        if block_idx > len(full_hashes):
+            return None
+        parent_hash = full_hashes[block_idx - 1] if block_idx > 0 else None
+        return hash_partial_block_tokens(
+            request,
+            block_idx * block_size,
+            mm_end,
+            parent_hash,
+            hash_fn,
+            self.block_pool.num_hash_lookahead_tokens,
+        )
+
+    def _extend_mm_partial_cache_hit(
+        self,
+        request: Request,
+        computed_blocks: tuple[list[KVCacheBlock], ...],
+        hit_length: int,
+        max_cache_hit_length: int,
+        *,
+        check_free_blocks: bool = True,
+    ) -> int:
+        block_size = self.coordinator.scheduler_block_size
+        if (
+            not self._mm_partial_group_ids
+            or not request.mm_features
+            or hit_length >= max_cache_hit_length
+            or hit_length % block_size != 0
+            or not self.block_pool._mm_partial_keys_by_block
+        ):
+            return hit_length
+
+        upper = min(
+            max_cache_hit_length,
+            hit_length + block_size - 1,
+            request.num_tokens - self.block_pool.num_hash_lookahead_tokens,
+        )
+        if upper <= hit_length:
+            return hit_length
+
+        lo, hi = get_mm_features_in_window(
+            request.mm_features, start=hit_length, end=upper
+        )
+        for idx in range(hi - 1, lo - 1, -1):
+            pos = request.mm_features[idx].mm_position
+            mm_end = pos.offset + pos.length
+            if pos.length <= 0 or not (hit_length < mm_end <= upper):
+                continue
+            partial_hash = self._hash_mm_partial_boundary(request, mm_end)
+            if partial_hash is None:
+                continue
+            cached = self.block_pool.get_mm_partial_block(
+                partial_hash, self._mm_partial_group_ids
+            )
+            if cached is None:
+                continue
+            if check_free_blocks:
+                # Partial hits need one CoW block per group; fall back to the
+                # full-block hit if the pool cannot fit the extra blocks.
+                num_groups = len(self._mm_partial_group_ids)
+                req_blocks = cdiv(
+                    min(request.num_tokens, self.max_model_len), block_size
+                )
+                evictable = sum(
+                    blk.ref_cnt == 0 and not blk.is_null
+                    for gid in self._mm_partial_group_ids
+                    for blk in computed_blocks[gid]
+                ) + sum(blk.ref_cnt == 0 and not blk.is_null for blk in cached)
+                needed = evictable + num_groups * (
+                    max(req_blocks - (hit_length // block_size + 1), 0) + 1
+                )
+                if needed > self.block_pool.get_num_free_blocks():
+                    return hit_length
+            for gid, blk in zip(self._mm_partial_group_ids, cached):
+                computed_blocks[gid].append(blk)
+            return mm_end
+        return hit_length
+
+    def _cache_mm_partial_blocks(self, request: Request, num_tokens: int) -> None:
+        if not self._mm_partial_group_ids or not request.mm_features:
+            return
+        req_id = request.request_id
+        mm_features = request.mm_features
+        start_idx = self._cached_mm_count.get(req_id, 0)
+        if start_idx >= len(mm_features):
+            return
+        block_size = self.coordinator.scheduler_block_size
+        lookahead = self.block_pool.num_hash_lookahead_tokens
+        idx = start_idx
+        while idx < len(mm_features):
+            pos = mm_features[idx].mm_position
+            mm_end = pos.offset + pos.length
+            if mm_end + lookahead > num_tokens:
+                break
+            if pos.length > 0 and mm_end % block_size != 0:
+                partial_hash = self._hash_mm_partial_boundary(request, mm_end)
+                if partial_hash is not None:
+                    block_idx = mm_end // block_size
+                    for gid in self._mm_partial_group_ids:
+                        blocks = self.coordinator.single_type_managers[
+                            gid
+                        ].req_to_blocks.get(req_id)
+                        if blocks and block_idx < len(blocks):
+                            self.block_pool.cache_mm_partial_block(
+                                blocks[block_idx], partial_hash, gid
+                            )
+            idx += 1
+        if idx > start_idx:
+            self._cached_mm_count[req_id] = idx
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]

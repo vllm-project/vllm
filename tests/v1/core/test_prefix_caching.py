@@ -7994,6 +7994,349 @@ def test_mamba_sync_external_hit_fits_its_prediction(
     pool.free_blocks(filler)
 
 
+@pytest.mark.parametrize("same_question", [True, False])
+def test_mm_partial_block_hit_avoids_redundant_encoder_runs_block64(
+    tmp_path, same_question: bool
+):
+    """Repeated image prompts with short trailing text at block_size=64 extend
+    prefix hits to the image end so the vision encoder does not re-run."""
+    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+
+    from .utils import create_scheduler
+
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt", '
+        '"max_position_embeddings": 8192}'
+    )
+    block_size = 64
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_num_seqs=16,
+        max_num_batched_tokens=8192,
+        max_model_len=8192,
+        enable_prefix_caching=True,
+        block_size=block_size,
+        num_blocks=2000,
+    )
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=8192)
+    scheduler.max_num_encoder_input_tokens = 8192
+
+    prefix = [10, 11, 12, 13]
+    mm_len = 1564  # mm_end = 1568, inside block 24 [1536, 1600)
+    image_tokens = [999] * mm_len
+    suffix_1 = [20, 21, 22, 23, 24, 25, 26, 27]
+    suffix_2 = suffix_1 if same_question else [30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
+
+    def run_pass(pass_id: int, suffix: list[int]) -> tuple[int, int, int]:
+        for i in range(32):
+            req = make_request(
+                f"p{pass_id}_req{i}",
+                prefix + image_tokens + suffix,
+                block_size,
+                sha256,
+                mm_positions=[PlaceholderRange(offset=4, length=mm_len)],
+                mm_hashes=[f"img_{i}"],
+                sampling_params=SamplingParams(max_tokens=1),
+            )
+            scheduler.add_request(req)
+        encoder_runs = 0
+        cached_tokens = 0
+        cow_copies = 0
+        while scheduler.has_unfinished_requests():
+            out = scheduler.schedule()
+            encoder_runs += sum(len(v) for v in out.scheduled_encoder_inputs.values())
+            cached_tokens += sum(r.num_computed_tokens for r in out.scheduled_new_reqs)
+            if out.kv_cache_block_copies:
+                cow_copies += len(out.kv_cache_block_copies)
+            req_ids = [r.request_id for r in scheduler.running]
+            sampled = [
+                [100]
+                if r.num_computed_tokens + out.num_scheduled_tokens.get(r.request_id, 0)
+                >= r.num_tokens
+                else []
+                for r in scheduler.running
+            ]
+            scheduler.update_from_output(
+                out, ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled)
+            )
+        return encoder_runs, cached_tokens, cow_copies
+
+    p1_enc, p1_cached, p1_cow = run_pass(1, suffix_1)
+    assert p1_enc == 32
+    assert p1_cached == 0
+    assert p1_cow == 0
+
+    p2_enc, p2_cached, p2_cow = run_pass(2, suffix_2)
+    assert p2_enc == 0
+    assert p2_cached == 32 * (4 + mm_len)
+    assert p2_cow == 32
+
+
+def test_mm_partial_block_hit_multi_image_promotion_and_boundaries():
+    """Verify multi-image partial hits, full-block promotion retention,
+    same-step materialization guard, and exact-boundary behavior."""
+    block_size = 64
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size, 32),
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+
+    # img1 ends at 80 (inside block 1 [64, 128)), img2 ends at 160 (inside block 2).
+    tokens_p1 = list(range(170))
+    mm_pos_p1 = [
+        PlaceholderRange(offset=4, length=76),
+        PlaceholderRange(offset=100, length=60),
+    ]
+    mm_hashes_p1 = ["img1", "img2"]
+    req0 = make_request(
+        "r0",
+        tokens_p1,
+        block_size,
+        sha256,
+        mm_positions=mm_pos_p1,
+        mm_hashes=mm_hashes_p1,
+    )
+    assert manager.allocate_slots(req0, len(tokens_p1)) is not None
+    req0.num_computed_tokens = len(tokens_p1)
+
+    # Same-step sibling must skip unmaterialized partial block and hit only full blocks.
+    req_same_step = make_request(
+        "r_same",
+        tokens_p1,
+        block_size,
+        sha256,
+        mm_positions=mm_pos_p1,
+        mm_hashes=mm_hashes_p1,
+    )
+    _, same_step_hit, _ = manager.get_computed_blocks(req_same_step)
+    assert same_step_hit == 128
+
+    # After step completes, partial entries are materialized.
+    manager.new_step_starts()
+
+    # Request diverging right after img1 hits 80 even though block 1 is full (128).
+    tokens_after_img1 = list(range(80)) + [900] * 10
+    req1 = make_request(
+        "r1",
+        tokens_after_img1,
+        block_size,
+        sha256,
+        mm_positions=[PlaceholderRange(offset=4, length=76)],
+        mm_hashes=["img1"],
+    )
+    blocks1, hit1, _ = manager.get_computed_blocks(req1)
+    assert hit1 == 80
+    assert manager.get_num_cached_tokens(req1) == 80
+    assert manager.allocate_slots(req1, 10, hit1, blocks1) is not None
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert len(copies) == 1
+    manager.block_pool.free_blocks(retained)
+
+    # Request matching both images with a different tail hits 160 via CoW.
+    tokens_after_img2 = list(range(160)) + [901] * 8
+    req2 = make_request(
+        "r2",
+        tokens_after_img2,
+        block_size,
+        sha256,
+        mm_positions=mm_pos_p1,
+        mm_hashes=mm_hashes_p1,
+    )
+    blocks2, hit2, _ = manager.get_computed_blocks(req2)
+    assert hit2 == 160
+    assert manager.allocate_slots(req2, 8, hit2, blocks2) is not None
+    copies2, retained2 = manager.take_kv_cache_block_copies()
+    assert len(copies2) == 1
+    manager.block_pool.free_blocks(retained2)
+
+    # Image ending at prompt end (no trailing token) must not exceed num_tokens - 1.
+    req_no_tail = make_request(
+        "r_no_tail",
+        list(range(160)),
+        block_size,
+        sha256,
+        mm_positions=mm_pos_p1,
+        mm_hashes=mm_hashes_p1,
+    )
+    _, hit_no_tail, _ = manager.get_computed_blocks(req_no_tail)
+    assert hit_no_tail == 128
+
+    # Block-aligned image end uses regular full-block hit with zero CoW copies.
+    tokens_aligned = list(range(140))
+    req_aligned_0 = make_request(
+        "r_aln0",
+        tokens_aligned,
+        block_size,
+        sha256,
+        mm_positions=[PlaceholderRange(offset=4, length=124)],  # mm_end = 128
+        mm_hashes=["img_aligned"],
+    )
+    assert manager.allocate_slots(req_aligned_0, len(tokens_aligned)) is not None
+    manager.new_step_starts()
+    req_aligned_1 = make_request(
+        "r_aln1",
+        tokens_aligned[:128] + [888] * 8,
+        block_size,
+        sha256,
+        mm_positions=[PlaceholderRange(offset=4, length=124)],
+        mm_hashes=["img_aligned"],
+    )
+    blocks_aln, hit_aln, _ = manager.get_computed_blocks(req_aligned_1)
+    assert hit_aln == 128
+    assert manager.allocate_slots(req_aligned_1, 8, hit_aln, blocks_aln) is not None
+    assert manager.take_kv_cache_block_copies() == ([], [])
+
+
+def test_mm_partial_block_hit_isolation_tight_pool_events_and_hybrid():
+    """Verify hash isolation, tight-pool fallback, KV events, eviction/reset,
+    and hybrid SWA safety for MM partial hits."""
+    block_size = 64
+    # 4 blocks total = 3 usable blocks (1 null) -> fits 140 tokens (3 blocks),
+    # leaving 0 spare blocks for CoW.
+    tight_mgr = make_kv_cache_manager(
+        make_kv_cache_config(block_size, 4),
+        max_model_len=4096,
+        enable_caching=True,
+        enable_kv_cache_events=True,
+        hash_block_size=block_size,
+    )
+    tokens = list(range(140))
+    mm_pos = [PlaceholderRange(offset=4, length=130)]  # mm_end = 134
+    r0 = make_request(
+        "t0", tokens, block_size, sha256, mm_positions=mm_pos, mm_hashes=["imgA"]
+    )
+    assert tight_mgr.allocate_slots(r0, len(tokens)) is not None
+    tight_mgr.free(r0)
+    tight_mgr.new_step_starts()
+
+    # Tight pool falls back to full-block hit (128) instead of stalling on +1 CoW.
+    r1 = make_request(
+        "t1", tokens, block_size, sha256, mm_positions=mm_pos, mm_hashes=["imgA"]
+    )
+    blocks_t1, hit_t1, _ = tight_mgr.get_computed_blocks(r1)
+    assert hit_t1 == 128
+    assert tight_mgr.allocate_slots(r1, 12, hit_t1, blocks_t1) is not None
+    tight_mgr.free(r1)
+
+    # Isolation, full-report KV events, and reset on a roomy pool.
+    mgr = make_kv_cache_manager(
+        make_kv_cache_config(block_size, 16),
+        max_model_len=4096,
+        enable_caching=True,
+        enable_kv_cache_events=True,
+        hash_block_size=block_size,
+    )
+    r_a = make_request(
+        "a",
+        tokens,
+        block_size,
+        sha256,
+        mm_positions=mm_pos,
+        mm_hashes=["imgA"],
+        cache_salt="s1",
+    )
+    assert mgr.allocate_slots(r_a, len(tokens)) is not None
+    mgr.free(r_a)
+    mgr.new_step_starts()
+    mgr.take_events()
+
+    # Different mm_hash or cache_salt must not hit the MM partial block.
+    r_diff_img = make_request(
+        "diff_img",
+        tokens,
+        block_size,
+        sha256,
+        mm_positions=mm_pos,
+        mm_hashes=["imgB"],
+        cache_salt="s1",
+    )
+    assert mgr.get_computed_blocks(r_diff_img)[1] == 0
+    r_diff_salt = make_request(
+        "diff_salt",
+        tokens,
+        block_size,
+        sha256,
+        mm_positions=mm_pos,
+        mm_hashes=["imgA"],
+        cache_salt="s2",
+    )
+    assert mgr.get_computed_blocks(r_diff_salt)[1] == 0
+
+    # Full-report mode emits only full blocks (no IndexError on partial hit).
+    r_hit = make_request(
+        "hit",
+        tokens,
+        block_size,
+        sha256,
+        mm_positions=mm_pos,
+        mm_hashes=["imgA"],
+        cache_salt="s1",
+    )
+    r_hit.kv_cache_report_mode = "full"  # type: ignore[attr-defined]
+    _, hit_len, _ = mgr.get_computed_blocks(r_hit)
+    assert hit_len == 134
+    stored = [e for e in mgr.take_events() if isinstance(e, BlockStored)]
+    assert len(stored) == 1
+    assert len(stored[0].block_hashes) == 2
+
+    # Reset clears MM partial entries cleanly.
+    assert mgr.reset_prefix_cache()
+    assert not mgr.block_pool._mm_partial_keys_by_block
+    assert mgr.get_computed_blocks(r_hit)[1] == 0
+
+    # Hybrid FullAttention + SlidingWindow must stay block-aligned.
+    hybrid_cfg = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["swa"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                _swa_layer(
+                    sliding_window=128,
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ).manager_config,
+            ),
+        ],
+    )
+    hybrid_mgr = make_kv_cache_manager(
+        hybrid_cfg,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    rh0 = make_request(
+        "h0", tokens, block_size, sha256, mm_positions=mm_pos, mm_hashes=["imgA"]
+    )
+    assert hybrid_mgr.allocate_slots(rh0, len(tokens)) is not None
+    hybrid_mgr.free(rh0)
+    hybrid_mgr.new_step_starts()
+    rh1 = make_request(
+        "h1", tokens, block_size, sha256, mm_positions=mm_pos, mm_hashes=["imgA"]
+    )
+    assert hybrid_mgr.get_computed_blocks(rh1)[1] == 128
+
+
 def _sparse_swa_kv_cache_manager(num_blocks: int = 200) -> KVCacheManager:
     spec = {"num_kv_heads": 1, "head_size": 1, "dtype": torch.float32}
     kv_cache_config = KVCacheConfig(

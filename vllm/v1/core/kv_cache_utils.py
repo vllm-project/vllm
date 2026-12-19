@@ -1009,27 +1009,22 @@ def resolve_cache_hit_alignment_tokens(
     return scheduler_block_size
 
 
-def get_request_block_hasher(
-    hash_block_size: int,
-    caching_hash_fn: Callable[[Any], bytes],
-    num_hash_lookahead_tokens: int = 0,
-) -> Callable[[Request], list[BlockHash]]:
-    """Returns a function which computes the list of un-computed block hashes
-    of a request.
+class _RequestBlockHasher:
+    __slots__ = ("hash_block_size", "hash_fn", "num_hash_lookahead_tokens")
 
-    Hashes are computed at `hash_block_size` granularity and chained over the
-    full prefix, so each hash uniquely fingerprints the prefix ending at its
-    boundary. Coarser group block sizes and partial-cache boundaries reuse
-    these hashes directly (see `BlockHashListWithBlockSize`).
+    def __init__(
+        self,
+        hash_block_size: int,
+        hash_fn: Callable[[Any], bytes],
+        num_hash_lookahead_tokens: int = 0,
+    ) -> None:
+        self.hash_block_size = hash_block_size
+        self.hash_fn = hash_fn
+        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
 
-    With `num_hash_lookahead_tokens` (L) > 0, each hash also covers the L
-    tokens after its block, which the drafter's KV at the block's last position
-    depends on, so it is emitted only once those tokens exist. The block tokens
-    stay the hashed tokens; the extra keys become `(E, *tokens)`, where `E`
-    covers the block and those tokens.
-    """
-
-    def request_block_hasher(request: Request) -> list[BlockHash]:
+    def __call__(self, request: Request) -> list[BlockHash]:
+        hash_block_size = self.hash_block_size
+        num_hash_lookahead_tokens = self.num_hash_lookahead_tokens
         start_token_idx = len(request.block_hashes) * hash_block_size
         num_tokens = request.num_tokens - num_hash_lookahead_tokens
 
@@ -1085,7 +1080,7 @@ def get_request_block_hasher(
                 request._all_token_ids, start_token_idx, end_token_idx
             )
             block_hash = hash_block_tokens(
-                caching_hash_fn, prev_block_hash_value, block_tokens, extra_keys
+                self.hash_fn, prev_block_hash_value, block_tokens, extra_keys
             )
 
             new_block_hashes.append(block_hash)
@@ -1094,7 +1089,72 @@ def get_request_block_hasher(
 
         return new_block_hashes
 
-    return request_block_hasher
+
+def get_request_block_hasher(
+    hash_block_size: int,
+    caching_hash_fn: Callable[[Any], bytes],
+    num_hash_lookahead_tokens: int = 0,
+) -> Callable[[Request], list[BlockHash]]:
+    """Returns a function which computes the list of un-computed block hashes
+    of a request.
+
+    Hashes are computed at `hash_block_size` granularity and chained over the
+    full prefix, so each hash uniquely fingerprints the prefix ending at its
+    boundary. Coarser group block sizes and partial-cache boundaries reuse
+    these hashes directly (see `BlockHashListWithBlockSize`).
+
+    With `num_hash_lookahead_tokens` (L) > 0, each hash also covers the L
+    tokens after its block, which the drafter's KV at the block's last position
+    depends on, so it is emitted only once those tokens exist. The block tokens
+    stay the hashed tokens; the extra keys become `(E, *tokens)`, where `E`
+    covers the block and those tokens.
+    """
+    return _RequestBlockHasher(
+        hash_block_size, caching_hash_fn, num_hash_lookahead_tokens
+    )
+
+
+def hash_partial_block_tokens(
+    request: Request,
+    start_token_idx: int,
+    end_token_idx: int,
+    parent_block_hash: BlockHash | None,
+    caching_hash_fn: Callable[[Any], bytes],
+    num_hash_lookahead_tokens: int = 0,
+) -> BlockHash:
+    """Compute the chained prefix hash for a partial block `[start, end)`."""
+    curr_mm_idx = 0
+    mm_features = request.mm_features
+    hash_end_token_idx = end_token_idx + num_hash_lookahead_tokens
+    if start_token_idx > 0 and mm_features:
+        last_mm_pos = mm_features[-1].mm_position
+        if last_mm_pos.offset + last_mm_pos.length > start_token_idx:
+            curr_mm_idx, _ = get_mm_features_in_window(
+                mm_features, start_token_idx, hash_end_token_idx
+            )
+    if num_hash_lookahead_tokens:
+        extra_keys, _ = generate_lookahead_block_hash_extra_keys(
+            request,
+            start_token_idx,
+            end_token_idx,
+            hash_end_token_idx,
+            curr_mm_idx,
+        )
+        if num_hash_lookahead_tokens == 1:
+            extra_keys = (extra_keys, request.all_token_ids[end_token_idx])
+        else:
+            extra_keys = (
+                extra_keys,
+                *request.all_token_ids[end_token_idx:hash_end_token_idx],
+            )
+    else:
+        extra_keys, _ = generate_block_hash_extra_keys(
+            request, start_token_idx, end_token_idx, curr_mm_idx
+        )
+    block_tokens = token_slice(request._all_token_ids, start_token_idx, end_token_idx)
+    return hash_block_tokens(
+        caching_hash_fn, parent_block_hash, block_tokens, extra_keys
+    )
 
 
 def frontend_block_hashes(
