@@ -3,10 +3,18 @@
 
 import pytest
 import torch
-from transformers import GPT2Config
+from PIL import Image
+from transformers import DeepseekV4Config, GPT2Config
 
 from vllm import LLM, SamplingParams
+from vllm.config import ModelConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.inputs import EmbedsPrompt
+from vllm.inputs.engine import embeds_input
+from vllm.models.deepseek_v4.common.mm_preprocess import IMAGE_PLACEHOLDER
+from vllm.v1.engine.input_processor import InputProcessor
+
+_V4_VISION = "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp"
 
 
 def test_empty_prompt(vllm_runner):
@@ -52,6 +60,81 @@ def test_out_of_vocab_token_skip_tokenizer_init(vllm_runner):
         pytest.raises(VLLMValidationError, match="out of vocabulary"),
     ):
         runner.llm.generate({"prompt_token_ids": [999999]})
+
+
+def test_deepseek_v4_prompt_embeds_language_model_only(tmp_path, vllm_runner):
+    # Shrink the model before Transformers derives the per-layer routing types.
+    config, _ = DeepseekV4Config.get_config_dict(_V4_VISION)
+    config.update(num_hidden_layers=1, n_routed_experts=8, quantization_config=None)
+    DeepseekV4Config(**config).save_pretrained(tmp_path)
+    with vllm_runner(
+        str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        language_model_only=True,
+        enable_prompt_embeds=True,
+        enforce_eager=True,
+        block_size=256,
+        max_num_seqs=1,
+    ) as runner:
+        model = runner.llm.model_config
+        embeds = torch.zeros(3, model.get_hidden_size(), dtype=model.dtype)
+        with pytest.raises(VLLMValidationError, match="Hash-MoE") as exc:
+            runner.llm.enqueue(EmbedsPrompt(prompt_embeds=embeds), use_tqdm=False)
+        assert exc.value.parameter == "prompt_embeds"
+
+
+@pytest.mark.parametrize("num_hash_layers", [0, 1])
+def test_deepseek_v4_prompt_embeds_routing_ids(tmp_path, num_hash_layers):
+    config = DeepseekV4Config(
+        architectures=["DeepseekV4ForCausalLM"], num_hash_layers=num_hash_layers
+    )
+    config.save_pretrained(tmp_path)
+    model = ModelConfig(
+        model=str(tmp_path), skip_tokenizer_init=True, enable_prompt_embeds=True
+    )
+    processor = InputProcessor(VllmConfig(model_config=model))
+    embeds = torch.zeros(3, config.hidden_size, dtype=model.dtype)
+
+    def submit(ids=None, mask=None):
+        prompt = embeds_input(embeds, prompt_token_ids=ids, is_token_ids=mask)
+        return processor.process_inputs("test", prompt, SamplingParams(), ("generate",))
+
+    mixed = [True, False, True]
+    if num_hash_layers == 0:
+        assert submit().prompt_embeds is embeds
+        assert submit([0, 1, 2], mixed).prompt_is_token_ids == mixed
+        return
+
+    for ids, mask in ((None, None), ([0, 1], None), ([0, 1, 2], mixed)):
+        with pytest.raises(VLLMValidationError, match="Hash-MoE"):
+            submit(ids, mask)
+    for token_id in (-1, config.vocab_size):
+        with pytest.raises(VLLMValidationError, match="out of vocabulary"):
+            submit([0, 1, token_id])
+    for mask in (None, [True] * 3):
+        request = submit([0, 1, 2], mask)
+        assert request.prompt_token_ids == [0, 1, 2]
+        assert request.prompt_embeds is embeds
+
+
+def test_deepseek_v4_vision_prompt_embeds():
+    model = ModelConfig(model=_V4_VISION, enable_prompt_embeds=True, max_model_len=2048)
+    processor = InputProcessor(VllmConfig(model_config=model))
+    params = SamplingParams(max_tokens=1)
+    embeds = torch.zeros(3, model.get_hidden_size(), dtype=model.dtype)
+    with pytest.raises(VLLMValidationError, match="Hash-MoE"):
+        processor.process_inputs("embeds", embeds_input(embeds), params, ("generate",))
+
+    image = {
+        "prompt": IMAGE_PLACEHOLDER + "Describe this image.",
+        "multi_modal_data": {"image": Image.new("RGB", (224, 224))},
+    }
+    (prompt,) = processor.renderer.render_cmpl([image])
+    request = processor.process_inputs("image", prompt, params, ("generate",))
+    assert request.prompt_token_ids == prompt["prompt_token_ids"]
+    assert request.mm_features is not None
+    assert [f.modality for f in request.mm_features] == ["image"]
 
 
 def test_require_mm_embeds(vllm_runner):
