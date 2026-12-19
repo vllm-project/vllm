@@ -98,3 +98,25 @@ def test_count_reasoning_tokens_delegates(tokenizer, thinking, expected):
     token_ids = [think[0], 11, 12, 13, think[1], 14]
 
     assert parser.count_reasoning_tokens(token_ids) == expected
+
+
+@pytest.mark.parametrize(
+    "thinking,include_end_token,expected",
+    [
+        pytest.param(True, True, 3, id="thinking-closed"),
+        pytest.param(True, False, 3, id="thinking-truncated"),
+        pytest.param(False, True, 0, id="non-thinking"),
+    ],
+)
+def test_count_reasoning_tokens_prompt_opened_thinking(
+    tokenizer, thinking, include_end_token, expected
+):
+    """The V3.1 thinking template ends the prompt with <think>."""
+    parser = DeepSeekV3ReasoningParser(
+        tokenizer, chat_template_kwargs={"thinking": thinking}
+    )
+    think = tokenizer.convert_tokens_to_ids(["<think>", "</think>"])
+    parser.set_prompt_token_ids([10, think[0]])
+
+    token_ids = [11, 12, 13, think[1], 14] if include_end_token else [11, 12, 13]
+    assert parser.count_reasoning_tokens(token_ids) == expected

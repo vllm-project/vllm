@@ -55,6 +55,9 @@ class DeepSeekV3ReasoningParser(ReasoningParser):
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         return self._parser.extract_content_ids(input_ids)
 
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
+        self._parser.set_prompt_token_ids(prompt_token_ids)
+
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
         return self._parser.count_reasoning_tokens(token_ids)
 
