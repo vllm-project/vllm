@@ -780,7 +780,7 @@ def test_qsa_fp8_few_cus_profile(
     "kv_dtype,num_cus", [("bf16", 256), ("fp16", 256), ("fp8", 128), ("fp8", 256)]
 )
 @pytest.mark.parametrize(
-    "num_rows,num_query_heads,num_kv_heads,page_size",
+    "num_rows,num_query_heads,num_kv_heads,page_size,first_chunk",
     [
         # Ids give programs (rows x KV heads). BF16 on CDNA3/4 pads the head
         # group to 16 rows. From 32 programs it takes its splits from the
@@ -790,19 +790,25 @@ def test_qsa_fp8_few_cus_profile(
         # under 32 programs, then 64-wide on CDNA3, and on CDNA4 32-wide up
         # to 128 programs and 64-wide past them. CDNA3 widens K/V instead for
         # a full head group under 32 programs (tp1_p2, tp2_p16).
-        pytest.param(1, 24, 2, 1792, id="tp1_p2"),
-        pytest.param(257, 24, 2, 1792, id="tp1_p514"),
-        pytest.param(16, 12, 1, 1792, id="tp2_p16"),
-        pytest.param(513, 12, 1, 1792, id="tp2_p513"),
-        pytest.param(8, 6, 1, 1024, id="tp4_p8"),
-        pytest.param(32, 6, 1, 1024, id="tp4_p32"),
-        pytest.param(128, 6, 1, 1024, id="tp4_p128"),
-        pytest.param(129, 6, 1, 1024, id="tp4_p129"),
-        pytest.param(257, 6, 1, 1024, id="tp4_p257"),
-        pytest.param(513, 6, 1, 1024, id="tp4_p513"),
-        pytest.param(2048, 6, 1, 1024, id="tp4_p2048"),
-        pytest.param(1, 3, 1, 1024, id="tp8_p1"),
-        pytest.param(513, 3, 1, 1024, id="tp8_p513"),
+        pytest.param(1, 24, 2, 1792, False, id="tp1_p2"),
+        pytest.param(257, 24, 2, 1792, False, id="tp1_p514"),
+        pytest.param(16, 12, 1, 1792, False, id="tp2_p16"),
+        pytest.param(513, 12, 1, 1792, False, id="tp2_p513"),
+        pytest.param(8, 6, 1, 1024, False, id="tp4_p8"),
+        pytest.param(32, 6, 1, 1024, False, id="tp4_p32"),
+        pytest.param(128, 6, 1, 1024, False, id="tp4_p128"),
+        pytest.param(129, 6, 1, 1024, False, id="tp4_p129"),
+        pytest.param(257, 6, 1, 1024, False, id="tp4_p257"),
+        pytest.param(513, 6, 1, 1024, False, id="tp4_p513"),
+        pytest.param(2048, 6, 1, 1024, False, id="tp4_p2048"),
+        pytest.param(1, 3, 1, 1024, False, id="tp8_p1"),
+        pytest.param(513, 3, 1, 1024, False, id="tp8_p513"),
+        # A first prefill chunk: positions start at 0, so a row selects fewer
+        # tokens than the selection width and -1 pads the rest. The kernel
+        # stops at the last valid index, in split-K and in one-split launches.
+        pytest.param(8, 16, 2, 1792, True, id="tp1_p16_first_chunk"),
+        pytest.param(300, 16, 2, 1792, True, id="tp1_p600_first_chunk"),
+        pytest.param(2100, 8, 1, 1024, True, id="tp2_p2100_first_chunk"),
     ],
 )
 def test_qsa_sparse_paged_attention_matches_reference(
@@ -812,6 +818,7 @@ def test_qsa_sparse_paged_attention_matches_reference(
     num_query_heads: int,
     num_kv_heads: int,
     page_size: int,
+    first_chunk: bool,
     kv_dtype: str,
     num_cus: int,
     query_gain: float = 1.0,
@@ -885,6 +892,15 @@ def test_qsa_sparse_paged_attention_matches_reference(
     sequence_lengths = torch.full(
         (num_requests,), context_length, device="cuda", dtype=torch.int32
     )
+    if first_chunk:
+        query_positions = rows_within_request.to(torch.int64)
+        sequence_lengths = request_row_counts
+        # Each row selects the complete blocks it sees, in a rotated order.
+        visible = ((query_positions + 1) // indexer_compress_ratio).clamp(min=1)
+        ranks = torch.arange(block_topk, device="cuda")
+        block_indices = (
+            (ranks.unsqueeze(0) + row_indices.unsqueeze(1)) % visible.unsqueeze(1)
+        ).to(torch.int32)
     logical_indices = qsa_ops.expand_qsa_block_indices_cuda(
         block_indices,
         query_positions,
@@ -947,6 +963,7 @@ def test_qsa_sparse_paged_attention_fp8_large_queries(
         num_query_heads,
         num_kv_heads,
         page_size,
+        False,
         kv_dtype="fp8",
         num_cus=num_compute_units(),
         query_gain=256.0,
