@@ -256,7 +256,8 @@ These SageMaker-compatible routes call the same handlers as the protected `/v1/l
 
 **Operational control endpoints (only when `"generate"` task is supported):**
 
-- `/scale_elastic_ep` - Trigger scaling operations
+- `/scale_elastic_ep` - Trigger scaling operations. With `blocking: false`,
+  accepted execution continues after the HTTP caller disconnects
 - `/is_scaling_elastic_ep` - Check if scaling is in progress
 - `/checkpoint/prepare` - Prepare for a process checkpoint (stops serving, needs `--enable-sleep-mode`)
 - `/checkpoint/restore` - Restore after a process checkpoint (needs `--enable-sleep-mode`)

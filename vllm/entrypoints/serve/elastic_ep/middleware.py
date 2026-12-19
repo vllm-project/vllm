@@ -53,7 +53,12 @@ class ScalingMiddleware:
         serving_paused = get_scaling_elastic_ep() or rank_retired
         # Strip root_path the same way the router does.
         url_path = get_route_path(scope)
-        if serving_paused and url_path not in _SCALING_OBSERVABILITY_PATHS:
+        scale_request = url_path == "/scale_elastic_ep"
+        if (
+            serving_paused
+            and url_path not in _SCALING_OBSERVABILITY_PATHS
+            and not scale_request
+        ):
             error = (
                 "This data-parallel rank has been retired and is awaiting shutdown."
                 if rank_retired
