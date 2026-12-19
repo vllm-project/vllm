@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from vllm.distributed import parallel_state
-from vllm.model_executor.models import interfaces
+from vllm.model_executor.models import interfaces, mimo_v2
 from vllm.model_executor.models.interfaces import EagleModelMixin
 from vllm.model_executor.models.mimo import MiMoModel
 from vllm.models.minimax_m3.nvidia import model as minimax_m3
@@ -198,6 +198,77 @@ def test_mimo_does_not_inherit_aux_hidden_state_pp_support():
     assert not inner.supports_aux_hidden_states_over_pp
     with pytest.raises(ValueError, match="does not support eagle3"):
         verify_supports_aux_hidden_states_over_pp(target, "eagle3")
+
+
+def test_mimo_v2_supports_aux_hidden_state_pp():
+    inner = mimo_v2.MiMoV2Model.__new__(mimo_v2.MiMoV2Model)
+    assert inner.supports_aux_hidden_states_over_pp
+    verify_supports_aux_hidden_states_over_pp(SimpleNamespace(model=inner), "dflash")
+
+
+class _MiMoV2ToyLayer(torch.nn.Module):
+    """Moves the whole stream into the residual and adds `index + 1`, so the
+    aux hidden state (hidden + residual) after tap t is 7 + t * (t + 1) / 2."""
+
+    def __init__(self, index):
+        super().__init__()
+        self.index = index
+
+    def forward(self, positions, hidden_states, residual):
+        stream = hidden_states if residual is None else hidden_states + residual
+        return torch.zeros_like(hidden_states), stream + self.index + 1
+
+
+class _MiMoV2ToyNorm(torch.nn.Module):
+    def forward(self, hidden_states, residual):
+        return hidden_states + residual, residual
+
+
+def _mimo_v2_stage(start, end):
+    model = mimo_v2.MiMoV2Model.__new__(mimo_v2.MiMoV2Model)
+    torch.nn.Module.__init__(model)
+    model.start_layer, model.end_layer = start, end
+    model.layers = torch.nn.ModuleList(_MiMoV2ToyLayer(i) for i in range(6))
+    model.norm = _MiMoV2ToyNorm()
+    return model
+
+
+@pytest.mark.parametrize(
+    "taps",
+    [
+        (0, 2, 4, 5),  # boundary taps 2 and 4, taps on every stage
+        (1, 3, 5),  # like the MiMo-V2 DFlash drafter: one tap inside each stage
+        (5, 6),  # only the last stage takes any
+    ],
+)
+def test_mimo_v2_pp3_relays_global_aux_taps(monkeypatch, taps):
+    """MiMo-V2's forward numbers layers globally and sends its taps on, so the
+    last stage hands the drafter every tap once, in layer order."""
+    group = SimpleNamespace(world_size=3, is_first_rank=True, is_last_rank=False)
+    monkeypatch.setattr(mimo_v2, "get_pp_group", lambda: group)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+    positions = torch.arange(2)
+    received = None
+    for rank, (start, end) in enumerate([(0, 2), (2, 4), (4, 6)]):
+        group.is_first_rank, group.is_last_rank = rank == 0, rank == 2
+        model = _mimo_v2_stage(start, end)
+        model._set_aux_hidden_state_layers(taps)
+        handler = PPHandler.__new__(PPHandler)
+        handler.configure_aux_hidden_state_relay(SimpleNamespace(model=model))
+        if rank == 0:
+            output = model.forward(None, positions, None, torch.full((2, 4), 7.0))
+        else:
+            assert set(received.tensors) - {"hidden_states", "residual"} == set(
+                handler.upstream_aux_keys
+            )
+            output = model.forward(None, positions, received)
+        if group.is_last_rank:
+            break
+        received = handler.relay_aux_hidden_states(received, output)
+
+    _, full = handler.add_upstream_aux_hidden_states(received, output)
+    assert [t[0, 0].item() for t in full] == [7 + t * (t + 1) // 2 for t in taps]
 
 
 class _PPAuxLayer(torch.nn.Module):
