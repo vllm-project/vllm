@@ -109,6 +109,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `internvl-hf`              | `InternVLForConditionalGeneration`            | `OpenGVLab/InternVL3-1B-hf`, etc.                     |
 | `kimi-k2.5`                | `KimiK25ForConditionalGeneration`             | `moonshotai/Kimi-K2.5`, etc.                          |
 | `kimi-k3`                  | `KimiK3ForConditionalGeneration`              | `moonshotai/Kimi-K3`                                  |
+| `kimi-vl`                  | `KimiVLForConditionalGeneration`              | `moonshotai/Kimi-VL-A3B-Instruct`                     |
 | `lfm2-vl`                  | `Lfm2VlForConditionalGeneration`              | `LiquidAI/LFM2-VL-450M`, etc.                         |
 | `lfm3-vl`                  | `Lfm3VlForConditionalGeneration`              | `LiquidAI/LFM3-VL-2B`                                 |
 | `llama-4`                  | `Llama4ForConditionalGeneration`              | `meta-llama/Llama-4-Scout-17B-16E-Instruct`, etc.     |
