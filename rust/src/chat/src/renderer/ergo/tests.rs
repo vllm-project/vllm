@@ -199,6 +199,59 @@ fn tools_join_the_first_system_turn() {
     .assert_eq(&render_text(&request));
 }
 
+/// A developer message that only declares tools writes no turn, so the prompt
+/// is the one for the same tools on the request: the default system prompt
+/// carries the tool block, and the tool results stay one run in call order.
+#[test]
+fn tools_only_developer_message_writes_no_turn() {
+    let tools = || {
+        vec![ChatTool {
+            name: "now".to_string(),
+            description: None,
+            parameters: json!({"type": "object"}),
+            strict: None,
+            defer_loading: None,
+        }]
+    };
+    let conversation = |declaration: Option<ChatMessage>| {
+        let mut messages = vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant_blocks(vec![
+                tool_call("alpha", "first", "{}"),
+                tool_call("beta", "second", "{}"),
+            ]),
+            ChatMessage::tool_response("result-beta", "beta"),
+        ];
+        messages.extend(declaration);
+        messages.push(ChatMessage::tool_response("result-alpha", "alpha"));
+        messages
+    };
+
+    let mut declared = request(conversation(Some(ChatMessage::developer(
+        "",
+        Some(tools()),
+    ))));
+    declared.tool_context =
+        ResolvedToolContext::new(&declared.messages, Vec::new(), None, true).unwrap();
+    let mut listed = request(conversation(None));
+    listed.tool_context = ResolvedToolContext::new(&listed.messages, tools(), None, true).unwrap();
+
+    let prompt = render_text(&declared);
+    assert_eq!(prompt, render_text(&listed));
+    expect![[r#"
+        System<ctrl0>{default system prompt}
+        The tool definition is:
+
+        ```json
+        [{"type":"function","function":{"name":"now","description":"","parameters":{"type":"object","properties":{}}}}]
+        ```<ctrl100>
+        User<ctrl0>hi<ctrl100>
+        Assistant<ctrl0><ctrl1><ctrl2><ctrl3>{"name":"first","arguments":{}}<ctrl4><ctrl3>{"name":"second","arguments":{}}<ctrl4><ctrl100>
+        CodeExecutor<ctrl0>result-alpha<ctrl100>
+        CodeExecutor<ctrl0>result-beta<ctrl100>
+        Assistant<ctrl0><ctrl1>"#]].assert_eq(&prompt.replace(DEFAULT_SYSTEM_PROMPT, "{default system prompt}"));
+}
+
 fn tool_payload(parameters: Value) -> crate::error::Result<String> {
     let mut req = request(vec![ChatMessage::system("s"), ChatMessage::user("u")]);
     let tools = vec![ChatTool {
