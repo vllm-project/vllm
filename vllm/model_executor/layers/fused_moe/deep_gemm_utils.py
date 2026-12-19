@@ -360,7 +360,8 @@ def ep_scatter(
         assert m_indices.shape == (num_experts,)
     else:
         assert m_indices.shape[0] % align_m == 0
-    assert expert_start_loc.shape[0] == num_experts
+    assert expert_start_loc.shape == (num_experts,)
+    assert expert_start_loc.is_contiguous()
 
     # pack_ue8m0: scatter packs 4 UE8M0 bytes per int32; else copies scales as-is.
     scale_hidden_size = hidden_size // BLOCK_D
@@ -538,6 +539,8 @@ def deepgemm_moe_permute(
     aq_out: torch.Tensor | None = None,
     block_size: int | None = None,
     use_psum_layout: bool = False,
+    *,
+    expert_ends_out: torch.Tensor | None = None,
 ):
     assert aq.ndim == 2
     assert topk_ids.dtype.is_signed, "The kernel uses -1 to represent invalid topk_ids"
@@ -558,9 +561,12 @@ def deepgemm_moe_permute(
         expert_tokens_meta=expert_tokens_meta,
     )
 
-    expert_start_loc = torch.empty(
-        (local_num_experts), device=device, dtype=torch.int32
-    )
+    # Scatter advances each expert's start to its exclusive end.
+    expert_start_loc = expert_ends_out
+    if expert_start_loc is None:
+        expert_start_loc = torch.empty(
+            local_num_experts, device=device, dtype=torch.int32
+        )
 
     assert aq_out is None or aq_out.shape == (M_sum, H)
     if aq_out is None:
