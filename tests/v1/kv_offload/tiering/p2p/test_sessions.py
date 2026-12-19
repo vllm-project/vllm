@@ -984,6 +984,67 @@ class TestClientFlows:
         assert all(_released(f) for f in failures)
         assert session._client.has_active_loads is False
 
+    def test_abort_loads_fails_queued_fetch_locally_once(self):
+        """A fetch still queued before handshake completes fails locally on
+        abort_loads: no AbortFetch, no deferred release, and one LoadResult."""
+        session, conn, _ = _make_session()
+        session.request_blocks(
+            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"a")], block_ids=[0]
+        )
+
+        session.abort_loads()
+        session.abort_loads()
+
+        failures = session.poll().loads
+        assert len(failures) == 1
+        assert failures[0].job_id == 1
+        assert failures[0].success is False
+        assert failures[0].deferred_release is None
+        assert session._client.has_active_loads is False
+        assert session.poll().loads == []
+
+        # Finishing the handshake later must not transmit either the cancelled
+        # data FetchMsg or a spurious AbortFetchMsg.
+        _activate(session, conn)
+        assert not [
+            m
+            for m in conn._sent
+            if m[TYPE_KEY] == FetchMsg.TYPE and m[FetchMsg.BLOCK_INDEXES]
+        ]
+        assert not [m for m in conn._sent if m[TYPE_KEY] == AbortFetchMsg.TYPE]
+
+    def test_abort_loads_queued_fetch_close_without_poll_reports_once(self):
+        """Closing immediately after abort_loads on a queued fetch reports
+        the job failed exactly once."""
+        session, _, _ = _make_session()
+        session.request_blocks(
+            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"a")], block_ids=[0]
+        )
+
+        session.abort_loads()
+        result = session.close()
+
+        assert result.failed_jobs == [1]
+
+    def test_abort_loads_queued_fetch_then_finish_sets_request_finished(self):
+        """Calling finish_request after abort_loads on a queued fetch keeps a
+        single local LoadResult with request_finished=True."""
+        session, _, _ = _make_session()
+        session.request_blocks(
+            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"a")], block_ids=[0]
+        )
+
+        session.abort_loads()
+        session.finish_request("req-1")
+
+        failures = session.poll().loads
+        assert len(failures) == 1
+        assert failures[0].job_id == 1
+        assert failures[0].success is False
+        assert failures[0].deferred_release is None
+        assert failures[0].request_finished is True
+        assert session._client.has_active_loads is False
+
     def test_late_transfer_done_after_abort_ack_is_ignored(self):
         session, conn, _ = _make_session()
         _activate(session, conn)
