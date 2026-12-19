@@ -252,3 +252,243 @@ def markov_gate(
     if rows:
         _markov_gate_kernel[(rows,)](raw, state, out, latent, rank)
     return out, latent
+
+
+@triton.jit
+def _add_softcap_argmax_partial_kernel(
+    A,
+    B,
+    PV,
+    PI,
+    stride_a,
+    stride_b,
+    softcap,
+    N,
+    valid_limit,
+    shard_offset,
+    SPLITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    part = tl.program_id(1)
+    cols = part * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < N
+    valid = cols < valid_limit
+    a = tl.load(A + row * stride_a + cols, mask, other=0).to(tl.float32)
+    b = tl.load(B + row * stride_b + cols, mask, other=0).to(tl.float32)
+    x = (a + b).to(tl.bfloat16)
+    x = x / softcap
+    x = tldevice.tanh(x)
+    x = x * softcap
+    val = x.to(tl.bfloat16).to(tl.float32)
+    val = tl.where(valid & (val == val), val, float("-inf"))
+    rel_idx = tl.argmax(val, axis=0)
+    max_val = tl.max(val, axis=0)
+    tl.store(PV + row * SPLITS + part, max_val)
+    tl.store(
+        PI + row * SPLITS + part,
+        (part * BLOCK + rel_idx + shard_offset).to(tl.int32),
+    )
+
+
+@triton.jit
+def _fused_markov_argmax_partial_kernel(
+    BaseLogits,
+    FoldBias,
+    FoldWeight,
+    Latent,
+    PV,
+    PI,
+    stride_base,
+    stride_w,
+    stride_lat,
+    softcap,
+    N,
+    valid_limit,
+    shard_offset,
+    SPLITS: tl.constexpr,
+    R: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    part = tl.program_id(0)
+    row = tl.program_id(1).to(tl.int64)
+    cols = part * BN + tl.arange(0, BN)
+    mask = cols < N
+    valid = cols < valid_limit
+
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    for k0 in tl.static_range(0, R, BK):
+        ks = k0 + tl.arange(0, BK)
+        w = tl.load(
+            FoldWeight + cols[:, None].to(tl.int64) * stride_w + ks[None, :],
+            mask=mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        lat = tl.load(Latent + row * stride_lat + ks).to(tl.float32)
+        acc += tl.sum(w * lat[None, :], axis=1)
+
+    bias = tl.load(FoldBias + cols, mask=mask, other=0.0).to(tl.float32)
+    base = tl.load(BaseLogits + row * stride_base + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    # Match torch.addmm(fold_bias, latent, fold_weight.T) -> bf16, then add_softcap.
+    bias_bf16 = (acc + bias).to(tl.bfloat16).to(tl.float32)
+    x = (base + bias_bf16).to(tl.bfloat16)
+    x = x / softcap
+    x = tldevice.tanh(x)
+    x = x * softcap
+    val = x.to(tl.bfloat16).to(tl.float32)
+    val = tl.where(valid & (val == val), val, float("-inf"))
+
+    rel_idx = tl.argmax(val, axis=0)
+    max_val = tl.max(val, axis=0)
+    tl.store(PV + row * SPLITS + part, max_val)
+    tl.store(
+        PI + row * SPLITS + part,
+        (part * BN + rel_idx + shard_offset).to(tl.int32),
+    )
+
+
+@triton.jit
+def _argmax_pack_finish_kernel(
+    PV,
+    PI,
+    OutPacked,
+    SPLITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    vals = tl.load(PV + row * SPLITS + offs, offs < SPLITS, other=float("-inf"))
+    best_part = tl.argmax(vals, axis=0)
+    best_val = tl.max(vals, axis=0)
+    best_idx = tl.load(PI + row * SPLITS + best_part)
+    tl.store(OutPacked + row * 2 + 0, best_val.to(tl.int32, bitcast=True))
+    tl.store(OutPacked + row * 2 + 1, best_idx)
+
+
+def add_softcap_local_argmax(
+    base_logits: torch.Tensor,
+    bias: torch.Tensor,
+    softcap: float,
+    vocab_size: int,
+    shard_offset: int = 0,
+) -> torch.Tensor:
+    """TP-local `add_softcap` + argmax (NaN as -inf, ties to first index).
+
+    Returns a `[rows, 2]` int32 tensor packing `(max_val_fp32_bits, global_idx)`
+    per row without materializing the `[rows, vocab_shard]` logits tensor.
+    """
+    rows, n = base_logits.shape
+    assert base_logits.stride(1) == 1 and bias.stride(1) == 1
+    packed = torch.empty((rows, 2), dtype=torch.int32, device=base_logits.device)
+    if rows == 0:
+        return packed
+    valid_limit = max(0, min(n, vocab_size - shard_offset))
+    block = 2048
+    splits = triton.cdiv(n, block)
+    pv = torch.empty((rows, splits), dtype=torch.float32, device=base_logits.device)
+    pi = torch.empty((rows, splits), dtype=torch.int32, device=base_logits.device)
+    _add_softcap_argmax_partial_kernel[(rows, splits)](
+        base_logits,
+        bias,
+        pv,
+        pi,
+        base_logits.stride(0),
+        bias.stride(0),
+        softcap,
+        n,
+        valid_limit,
+        shard_offset,
+        SPLITS=splits,
+        BLOCK=block,
+        num_warps=4,
+    )
+    _argmax_pack_finish_kernel[(rows,)](
+        pv,
+        pi,
+        packed,
+        SPLITS=splits,
+        BLOCK=triton.next_power_of_2(splits),
+        num_warps=4,
+    )
+    return packed
+
+
+def fused_markov_local_argmax(
+    base_logits: torch.Tensor,
+    fold_bias: torch.Tensor,
+    fold_weight: torch.Tensor,
+    latent: torch.Tensor,
+    softcap: float,
+    vocab_size: int,
+    shard_offset: int = 0,
+) -> torch.Tensor:
+    """Fused `base_logits + (fold_bias + latent @ fold_weight.T)` -> softcap ->
+    TP-local argmax in one HBM pass over `fold_weight`.
+
+    Returns a `[rows, 2]` int32 tensor packing `(max_val_fp32_bits, global_idx)`.
+    """
+    rows, n = base_logits.shape
+    rank = fold_weight.shape[1]
+    assert base_logits.stride(1) == 1 and fold_weight.stride(1) == 1
+    assert fold_bias.stride(0) == 1 and latent.stride(1) == 1
+    packed = torch.empty((rows, 2), dtype=torch.int32, device=base_logits.device)
+    if rows == 0:
+        return packed
+    valid_limit = max(0, min(n, vocab_size - shard_offset))
+    bn = 128
+    bk = 64 if rank >= 64 and rank % 64 == 0 else rank
+    splits = triton.cdiv(n, bn)
+    pv = torch.empty((rows, splits), dtype=torch.float32, device=base_logits.device)
+    pi = torch.empty((rows, splits), dtype=torch.int32, device=base_logits.device)
+    _fused_markov_argmax_partial_kernel[(splits, rows)](
+        base_logits,
+        fold_bias,
+        fold_weight,
+        latent,
+        pv,
+        pi,
+        base_logits.stride(0),
+        fold_weight.stride(0),
+        latent.stride(0),
+        softcap,
+        n,
+        valid_limit,
+        shard_offset,
+        SPLITS=splits,
+        R=rank,
+        BN=bn,
+        BK=bk,
+        num_warps=4,
+    )
+    _argmax_pack_finish_kernel[(rows,)](
+        pv,
+        pi,
+        packed,
+        SPLITS=splits,
+        BLOCK=triton.next_power_of_2(splits),
+        num_warps=4,
+    )
+    return packed
+
+
+def merge_tp_argmax(gathered_packed: torch.Tensor, tp_size: int) -> torch.Tensor:
+    """Reduce `[tp_size * rows, 2]` int32 packed `(max_val_fp32_bits, global_idx)`
+    pairs across TP ranks into `[rows]` int64 global argmax indices.
+
+    Ties resolve to the smallest rank (smallest global index), matching full-vocab
+    `greedy_argmax`.
+    """
+    rows = gathered_packed.shape[0] // tp_size
+    if rows == 0:
+        return torch.empty((0,), dtype=torch.int64, device=gathered_packed.device)
+    if tp_size == 1:
+        return gathered_packed[:, 1].to(torch.int64)
+    packed = gathered_packed.view(tp_size, rows, 2)
+    vals = packed[:, :, 0].view(torch.float32)
+    idxs = packed[:, :, 1]
+    best_rank = vals.argmax(dim=0)
+    row_ar = torch.arange(rows, device=idxs.device)
+    return idxs[best_rank, row_ar].to(torch.int64)
