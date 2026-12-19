@@ -17,6 +17,7 @@ meta:
     m890: bf16
     810e: bf16
     bw1100: w8a8
+    rtx_5090: radixark_nvfp4
   hardware:
     b300: verified
     b200: verified
@@ -24,6 +25,7 @@ meta:
     h200: verified
     h100: supported
     rtx_pro_6000: verified
+    rtx_5090: verified
     dgx_spark_gb10: verified
     mi350x: verified
     mi355x: verified
@@ -173,6 +175,32 @@ variants:
           pip: false
           docker:
             vllm_version: "0.34.0"
+  radixark_nvfp4:
+    model_id: "RadixArk/Qwen4-35B-A3B-NVFP4"
+    precision: nvfp4
+    label: "NVFP4 (RadixArk)"
+    vram_minimum_gb: 32
+    supported_hardware: [rtx_5090]
+    # Text only is left out: the Rust frontend rejects --mm-processor-kwargs with --language-model-only.
+    supported_features: [tool_calling, reasoning, spec_decoding]
+    description: "RadixArk NVFP4 checkpoint (ModelOpt mixed precision: NVFP4 routed experts, FP8 N-gram table, BF16 attention, MTP and vision): 26.4 GB model and 20.5 GB N-gram table"
+    hardware_overrides:
+      rtx_5090:
+        extra_args:
+          # The defaults capture CUDA graphs up to 512 tokens and leave no KV cache on 31.4 GiB.
+          - "--max-num-seqs"
+          - "16"
+          # vLLM's startup suggestion "to fit into requested memory" on a card without a display:
+          # 3.63 GiB of KV, a 498,304-token window. Profiled sizing gives 182,784 tokens.
+          - "--kv-cache-memory"
+          - "3900006400"
+          # 4 MP (4,096 image tokens): a 4096x4096 image (16,423 tokens) runs the vision
+          # encoder out of memory once the KV cache is pinned.
+          - "--mm-processor-kwargs"
+          - '{"size": {"longest_edge": 4194304, "shortest_edge": 65536}}'
+        # Docker only: the nightly build loads 1.9 GiB more and runs out of memory at this KV size.
+        install:
+          pip: false
   nvfp4:
     model_id: "RedHatAI/Qwen4-35B-A3B-NVFP4"
     precision: nvfp4
@@ -386,10 +414,14 @@ guide: |
     B300, GB200, GB300), one AMD MI350X or MI355X, one Hygon BW1100 HCU
     (96 GB, W8A8), one Zhenwu M890 PPU, or two Zhenwu 810E PPUs
     (TP2 with expert parallelism); H100 and DGX Spark (GB10) fit
-    the FP8 checkpoint.
-    GPU-resident weights take 39.7 GB (FP8) or 72.7 GB (BF16).
-  - **Host memory:** 20.5 GB (FP8) or 41 GB (BF16) for the N-gram table, which
-    is offloaded to host RAM by default, plus runtime headroom.
+    the FP8 checkpoint, and one RTX 5090 (32 GB) fits the RadixArk NVFP4
+    checkpoint. GPU-resident weights take 39.7 GB (FP8), 72.7 GB (BF16)
+    or 26.4 GB (RadixArk NVFP4).
+  - **Host memory:** the N-gram table alone uses 20.5 GB (FP8 and RadixArk
+    NVFP4) or 41 GB (BF16 and RedHatAI NVFP4) of host RAM by default.
+    For RadixArk NVFP4, `docker stats` showed 43 GiB in the initial test and
+    up to 53 GiB in follow-up tests, including the runtime. Leave room for
+    the OS and other applications.
   - **vLLM:** the `vllm/vllm-openai:qwen4` Docker image or a nightly wheel
     on NVIDIA, `vllm/vllm-openai-rocm:qwen4` on AMD MI350X and MI355X,
     the Hygon HCU image on BW1100, and the Zhenwu PPU image on M890 and 810E.
@@ -409,7 +441,31 @@ guide: |
     NVFP4 QSA support on SM121 and needs `--kv-cache-dtype fp8`. The vision
     encoder needs an R595+ driver (CUDA 13.2). GPU and CPU share memory, so
     `--gpu-memory-utilization 0.75` leaves room for the host.
-  - **RedHatAI NVFP4:** the `redhat_nvfp4` variant quantizes routed experts to
+  - **RTX 5090:** the FP8 checkpoint does not fit 32 GB, so the command serves
+    the [RadixArk NVFP4 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4).
+    With the default `--max-num-seqs`, CUDA graphs are captured up to 512
+    tokens and no memory is left for the KV cache, so the command sets
+    `--max-num-seqs 16`. On a dedicated card, `--kv-cache-memory 3900006400`
+    (3.63 GiB) gave a 498,304-token window, compared with 182,784 tokens
+    with automatic sizing. For short prompts and 1,500 output tokens per chat,
+    peak running requests were 10 with the fixed cache and 4 with automatic
+    sizing. These counts depend on the workload. Extra requests queue when
+    there are too few free KV cache blocks.
+
+    If the card drives a display, start once without `--kv-cache-memory`.
+    The startup log's "fully utilize" value can leave too little space for
+    image requests. Try setting `--kv-cache-memory` to that value minus 512 MiB
+    (536870912 bytes). To keep the larger context window, try the full suggested
+    value with `-e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in Docker.
+
+    `--mm-processor-kwargs` caps images at 4 MP (4,096 image tokens): with
+    the KV cache pinned, a 4096x4096 image (16,423 tokens) runs the vision
+    encoder out of memory. **Text only** is not offered here, because the
+    Rust frontend rejects `--mm-processor-kwargs` with `--language-model-only`.
+    Use the `qwen4` Docker image: the nightly build (tested 2026-12-08) puts
+    26.7 GiB of weights on the GPU instead of 24.8 GiB and runs out of memory
+    when it allocates this KV cache.
+  - **RedHatAI NVFP4:** the `nvfp4` variant quantizes routed experts to
     NVFP4 and other eligible linear layers to FP8. It also enables the native
     NVFP4 QSA K/V cache; DGX Spark uses the nightly image for SM121 support.
   - **RTX PRO 6000:** add `"draft_lm_head_quantization":"nvfp4"` to
@@ -464,6 +520,7 @@ guide: |
 
   - [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)
   - [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)
+  - [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
   - [RedHatAI Qwen4-35B-A3B-NVFP4](https://huggingface.co/RedHatAI/Qwen4-35B-A3B-NVFP4)
   - [Hygon SlimQuant W8A8 checkpoint (ModelScope)](https://www.modelscope.cn/models/hygon/Qwen4-35B-A3B-channel-w8a8-slimquant)
   - [HCU plugin source](https://github.com/guanyu1998/vllm-plugin-das)
