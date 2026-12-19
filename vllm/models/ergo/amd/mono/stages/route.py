@@ -185,9 +185,9 @@ def local_route(c):
 @traced
 def load_union(c, tpx=False):
     """The LDS route -> U, the union of this rank's picked experts in expert
-    order: `expert[slot]` (local id), `kof[slot][t]` (token t's pick index of
-    that expert, -1 if none). Returns |U|. `tpx`: the union of every picked
-    expert (global ids)."""
+    order: `expert[slot]` (local id), `kof[slot][t]` (int8, `pick_index`:
+    token t's pick index of that expert, -1 if none). Returns |U|. `tpx`: the
+    union of every picked expert (global ids)."""
     s, tid, lane, wave, rt, local, sp = (
         c["S"],
         c["tid"],
@@ -204,7 +204,7 @@ def load_union(c, tpx=False):
     for i in range_constexpr((slots * sp + THREADS - 1) // THREADS):
         j = tid + THREADS * i
         if j < slots * sp:
-            fx.ptr_store(fx.Int32(-1), rt["kof"] + j)
+            fx.ptr_store(fx.Int8(-1), rt["kof"] + j)
     if tid < local:
         fx.ptr_store(fx.Int32(0), rt["flag"] + tid)
     gpu.barrier()
@@ -227,9 +227,15 @@ def load_union(c, tpx=False):
         le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - off
         if (le >= 0) & (le < local):
             sl = fx.ptr_load(rt["flag"] + le)
-            fx.ptr_store(fx.Int32(k), rt["kof"] + (sl * sp + t))
+            fx.ptr_store(fx.Int32(k).to(fx.Int8), rt["kof"] + (sl * sp + t))
     gpu.barrier()
     return uniform(tot)
+
+
+def pick_index(rt, j):
+    """`load_union`'s kof entry `j` (slot `j // s_pad`, token `j % s_pad`):
+    the token's pick index of the slot's expert, -1 if none."""
+    return fx.ptr_load(rt["kof"] + j).to(fx.Int32)
 
 
 def pick_weight(c, t, k):

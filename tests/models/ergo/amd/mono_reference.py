@@ -6,7 +6,8 @@
   checkpoint's real shapes (the launch is built for nothing else), its random
   weights in the checkpoint's formats -- MXFP4 routed experts, BF16 linears,
   fp32 norms -- put through vLLM's own post-load processing (AITER's MXFP4
-  shuffle, the residual coefficients), one TP rank of it.
+  shuffle, the residual coefficients), one TP rank of it, with the routed
+  experts expert-parallel or TP-sharded.
 - `make_mono`: an `ErgoMono` of that model with launches of given widths.
 - `launch`: one `ergo_layer` launch of a `ErgoMono`, as it makes it for one
   MoE layer (`ErgoMono._layer`).
@@ -17,6 +18,7 @@
   order and its bf16 roundings separate the two.
 """
 
+import inspect
 import json
 import tempfile
 import zlib
@@ -97,10 +99,26 @@ def on_gfx950() -> bool:
     return on_gfx950()
 
 
+def w2_rows_ready() -> bool:
+    """Whether the installed amd_kernels lays w2 out in rows
+    (`ergo_relu2_row_skip`)."""
+    try:
+        from amd_kernels.moe import prepare_relu2_norm_expert_weights
+    except ImportError:
+        return False
+    return "w2_rows" in inspect.signature(prepare_relu2_norm_expert_weights).parameters
+
+
 # ---------------------------------------------------------------- the model
 
 
-def engine_config(tp: int, quant: dict | None = None):
+def engine_config(
+    tp: int,
+    quant: dict | None = None,
+    ep: bool = True,
+    max_tokens: int | None = None,
+    routes: tuple[str, ...] = (),
+):
     from vllm.engine.arg_utils import EngineArgs
 
     model_dir = Path(tempfile.mkdtemp(prefix="ergo_mono_"))
@@ -108,7 +126,7 @@ def engine_config(tp: int, quant: dict | None = None):
     vc = EngineArgs(
         model=str(model_dir),
         tensor_parallel_size=tp,
-        enable_expert_parallel=True,
+        enable_expert_parallel=ep,
         moe_backend="aiter",
         load_format="dummy",
         skip_tokenizer_init=True,
@@ -116,11 +134,21 @@ def engine_config(tp: int, quant: dict | None = None):
         block_size=KV_BLOCK,
         monokernel=True,
         quantization_config=quant,
+        max_num_batched_tokens=max_tokens,
     ).create_engine_config()
-    # The reference is vLLM's stock modules on their own weight layout: no
-    # `amd_kernels` route repacks the weights the stock layer reads.
-    vc.kernel_config.amd_kernels.enabled = False
+    # The reference is vLLM's stock modules on their own weight layout: of the
+    # `amd_kernels` routes only `routes` run, ones that read that layout as is.
+    akr = vc.kernel_config.amd_kernels
+    akr.enabled = bool(routes)
+    akr.disabled_routes = [r for r in _ergo_routes() if r not in routes]
     return vc
+
+
+def _ergo_routes() -> list[str]:
+    from vllm.models.ergo.amd import akr_attention, akr_glue, akr_spec
+    from vllm.models.ergo.amd.ops import moe
+
+    return [r for m in (akr_attention, akr_glue, akr_spec, moe) for r in m.ROUTES.names]
 
 
 def make_mono(vc, model, widths):
@@ -150,12 +178,15 @@ _SHARDED = (
 
 
 @torch.no_grad()
-def _fill(name: str, t: torch.Tensor, rank: int) -> None:
+def _fill(name: str, t: torch.Tensor, rank: int, ep: bool = True) -> None:
     """A random value for every weight, seeded by its name: alike on every
-    rank for the replicated ones (the router, every norm), per rank for the
-    shards. The MXFP4 scales (2^-10 .. 2^-6) keep every expert's ReLU²
-    intermediate and output near 1."""
-    sharded = any(s in name for s in _SHARDED)
+    rank for the replicated ones (the router, every norm, and every expert's
+    output norm scale without EP), per rank for the shards. The MXFP4 scales
+    (2^-10 .. 2^-6) keep every expert's ReLU² intermediate and output near
+    1."""
+    sharded = any(s in name for s in _SHARDED) and (
+        ep or not name.endswith("expert_output_norm_scale")
+    )
     seed = zlib.crc32(name.encode()) + (1_000_003 * rank if sharded else 0)
     g = torch.Generator(device=t.device).manual_seed(seed)
 
@@ -181,21 +212,31 @@ def _fill(name: str, t: torch.Tensor, rank: int) -> None:
         t.copy_(randn(0.02))
 
 
-def build_model(tp: int, rank: int, device):
+def build_model(
+    tp: int,
+    rank: int,
+    device,
+    ep: bool = True,
+    max_tokens: int | None = None,
+    routes: tuple[str, ...] = (),
+):
     """(vllm config, `ErgoModel`, every MoE layer's MXFP4 experts as loaded:
-    layer -> (w13, w13 scale, w2, w2 scale), `[local experts, N, K / 2]` and
-    `[local experts, N, K / 32]` uint8) on this rank. Its attention computes
-    nothing (`stand_in_attention`)."""
+    layer -> (w13, w13 scale, w2, w2 scale), `[experts, N, K / 2]` and
+    `[experts, N, K / 32]` uint8) on this rank: with `ep` its whole experts,
+    else its rows of every expert (w13 `r I / tp ..`, w2 `r H / tp ..`). Its
+    attention computes nothing (`stand_in_attention`). `max_tokens`: the
+    scheduler's batched-token cap, vLLM's default if None; `routes`: the
+    `amd_kernels` routes on (`engine_config`)."""
     from vllm.config import set_current_vllm_config
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.ergo.amd.model import ErgoModel
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    vc = engine_config(tp)
+    vc = engine_config(tp, ep=ep, max_tokens=max_tokens, routes=routes)
     with set_current_vllm_config(vc), set_default_torch_dtype(BF16), device:
         model = ErgoModel(vllm_config=vc, prefix="model")
     for name, p in model.named_parameters():
-        _fill(name, p.data, rank)
+        _fill(name, p.data, rank, ep)
     experts = {}
     for i in MOE_LAYERS:
         e = model.layers[i].feed_forward.experts.routed_experts
@@ -326,7 +367,6 @@ def launch(
         key,
         {
             **mono.tensors[i],
-            **(mono.tpx_tensors[i] if key.tpx else {}),
             **ft,
             "core": core,
             "residual": residual,

@@ -23,7 +23,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES, row_sum
 from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
@@ -159,6 +159,45 @@ def o_issue(c):
     return core, [o_loads(c, c["bid"] + 256 * j) for j in range(2)]
 
 
+# the CTAs that touch the next layer's wo: the highest ones, which poll nothing
+# between their combine and the end of the launch
+WO_TOUCH_CTAS = 32
+LINE = 128  # an L2 line: one dword a line fills it
+
+
+@traced
+def touch_next_wo(c):
+    """Load one dword of every L2 line of the next layer's wo slices that the
+    CTAs on this CTA's XCD (`bid % 8` under round-robin dispatch) stream first
+    in the next launch, so `o_issue` there reads them from L2. The XCD's
+    `WO_TOUCH_CTAS / 8` touchers share its 32 slices; slice cc is wo rows
+    16 (cc + 256 j) .., one contiguous span in the row-major and packed
+    layouts alike."""
+    bid, tid = c["bid"], c["tid"]
+    per_xcd = WO_TOUCH_CTAS // 8
+    each = BLOCKS // 8 // per_xcd
+    k = (bid - (BLOCKS - WO_TOUCH_CTAS)) // 8
+    row_bytes = c["core"] * 2
+    lines = 16 * row_bytes // LINE
+    acc = fx.Int32(0)
+    for i in range_constexpr(each):
+        cc = bid % 8 + 8 * (each * k + i)
+        for j in range_constexpr(2):
+            for q in range_constexpr(-(-lines // THREADS)):
+                at = (
+                    16 * (cc + 256 * j) * row_bytes
+                    + fx.min(tid + THREADS * q, lines - 1) * LINE
+                )
+                acc = acc + ld(c["args"]["w_o_next"], at // 4)
+    # keep the loads: a store that depends on them (to this CTA's sink word)
+    if acc == fx.Int32(0x5EED5EED):
+        ptr = fx.inttoptr(
+            fx.Pointer[fx.Int32, fx.AddressSpace.Global, 4].ir_type,
+            c["wsink"] + fx.Int64(bid) * fx.Int64(8),
+        )
+        fx.generic_store(ptr, acc)
+
+
 @traced
 def run_oproj(c, issued):
     """This CTA's wo tasks on the core rows (`o_issue`'s loads); fused on one
@@ -247,10 +286,17 @@ def _put_stats(c, region, j, t, mine, vals):
 
 
 def folds(c):
-    """At two-shot widths the column owner's task computes the row sums from
-    the sum it broadcasts and pushes them to every rank (`push_stats`): no
-    separate stats round."""
+    """At two-shot widths the row sums come from the second shot's sums and
+    go to every rank with them (`push_stats` from the column owner's task, or
+    each owner unit's own entry under `spreads`): no separate stats round."""
     return AR.two_shot(c["S"])
+
+
+def spreads(c):
+    """TPX at two-shot widths: the FFN boundary's second shot of this rank's
+    own columns runs as (token, 128-column chunk) units over every boundary
+    task (`_owner_units`), each unit pushing its own row sums."""
+    return c["tpx"] and folds(c)
 
 
 @traced
@@ -316,7 +362,7 @@ def _rsq(c, ssq):
     return hw_rsq(ssq * fx.Float32(1.0 / H) + fx.Float32(c["eps"]))
 
 
-def _reduce_passes(c, regions, col):
+def _reduce_passes(c, regions, col, own_sums=False):
     """Every token pass's `regions` words in one `AR.reduce_many` ->
     `[pass][region]` (lo, hi)."""
     s, tid = c["S"], c["tid"]
@@ -324,7 +370,7 @@ def _reduce_passes(c, regions, col):
     for p in range(token_passes(s)):
         tt = tid // 64 + WAVES * p
         items += [(r, fx.min(tt, s - 1), col, tt < s) for r in regions]
-    got = AR.reduce_many(c, items)
+    got = AR.reduce_many(c, items, own_sums)
     n = len(regions)
     return [got[p * n : (p + 1) * n] for p in range(token_passes(s))]
 
@@ -389,10 +435,13 @@ def stage_attn_boundary(c, j):
         c16 = xshfl(code, 16)
         codes = code | (c16 << 8) | (xshfl(code, 32) << 16) | (xshfl(c16, 32) << 24)
         if tt < s:
+            # device scope where other tasks' owner units read it (`_owner_unit`):
+            # XQF's publish orders it before the FFN, so before those units
             bo.buffer_store(
                 fx.Vector.from_elements([z0, z1], fx.Float32),
                 rsrc(c["res1"]),
                 t * H + col,
+                cache_modifier=CM_DEV if spreads(c) else 0,
             )
             bo.buffer_store(
                 _pair(y0, y1),
@@ -420,6 +469,84 @@ def wait_x(c):
 
 
 # ---------------------------------------------------------------- after the FFN
+def _ffn_weights(a, col):
+    """The FFN boundary's per-column weights at columns col, col + 1:
+    shared_scale, post_ffn_w, ffn_bc, ffn_rc."""
+    return [_f2(a[n], col) for n in ("shared_scale", "post_ffn_w", "ffn_bc", "ffn_rc")]
+
+
+def _ffn_terms(w, s0, s1, g0, g1, x0, x1):
+    """A lane's ten terms of the FFN boundary's row sums (`stage_ffn_boundary`)
+    from the bf16 shared and routed sums and RES1."""
+    (ss0, ss1), (pw0, pw1), (bc0, bc1), (rc0, rc1) = w
+    p0, p1 = bc0 * pw0, bc1 * pw1
+    n0, n1 = s0 * ss0, s1 * ss1
+    q0, q1 = rc0 * x0, rc1 * x1
+    pp0, pp1 = p0 * p0, p1 * p1
+    return [s0 * s0 + s1 * s1, g0 * g0 + g1 * g1, g0 * n0 + g1 * n1,
+            n0 * n0 + n1 * n1, pp0 * g0 * g0 + pp1 * g1 * g1,
+            pp0 * g0 * n0 + pp1 * g1 * n1, pp0 * n0 * n0 + pp1 * n1 * n1,
+            p0 * q0 * g0 + p1 * q1 * g1, p0 * q0 * n0 + p1 * q1 * n1,
+            q0 * q0 + q1 * q1]  # fmt: skip
+
+
+@traced
+def _push_stat_entry(c, j, t, terms, rot):
+    """A wave's row-sum entry (task j, token t) from its lanes' `terms` ->
+    every rank's ST2 pairs (j, t) (`load_stats`), in rank order rotated by
+    `rot`: one uniform descriptor a rank, a lane a pair."""
+    tot = [wave_sum(v) for v in terms]
+    q = fx.min(c["lane"], len(tot) // 2 - 1)
+    lo, hi = tot[0], tot[1]
+    for k in range_constexpr(1, len(tot) // 2):
+        lo = (q == k).select(tot[2 * k], lo)
+        hi = (q == k).select(tot[2 * k + 1], hi)
+    if c["lane"] < len(tot) // 2:
+        _put_stat_pair(c, j, t, q, lo, hi, rot)
+
+
+@traced
+def _put_stat_pair(c, j, t, q, lo, hi, rot):
+    s, tp, rank = c["S"], c["tp"], c["rank"]
+    for k in range_constexpr(tp):
+        c["put_words"](
+            AR._peer_at(c["peer"]["st2"], (rank + rot + k) % tp, tp),
+            (j * s + t) * STAT_SLOTS + 2 * q,
+            [lo.bitcast(fx.Int32), hi.bitcast(fx.Int32)],
+        )
+
+
+@traced
+def _owner_units(c):
+    """`spreads`: this rank's own columns' AR2 / AR3 second shot
+    (`AR.owner_shot`) as (token, 128-column chunk) units of a wave, dealt over
+    the boundary tasks; each unit also pushes its (task, token) row-sum entry,
+    so the norm tasks read every column's sum from one word."""
+    s, tp, wave, bid = c["S"], c["tp"], c["wave"], c["bid"]
+    units = H // tp // COLS * s
+    per = -(-units // NRED)
+    assert per <= WAVES, (s, tp)
+    for k in range_constexpr(per):
+        u = bid + NRED * k
+        if (wave == k) & (u < units):
+            _owner_unit(c, u)
+
+
+@traced
+def _owner_unit(c, u):
+    """Unit u = (token u // chunks, chunk u % chunks of this rank's columns)."""
+    tp, rank, lane = c["tp"], c["rank"], c["lane"]
+    chunks = H // tp // COLS
+    j = rank * chunks + u % chunks
+    t = u // chunks
+    col = j * COLS + 2 * lane
+    (s0, s1), (g0, g1) = AR.owner_shot(c, ("ar2", "ar3"), t, col, u)
+    s0, s1, g0, g1 = bf16_round(s0), bf16_round(s1), bf16_round(g0), bf16_round(g1)
+    v = ld(c["res1"], t * H + col, fx.Float32, 2, cm=CM_DEV)
+    terms = _ffn_terms(_ffn_weights(c["args"], col), s0, s1, g0, g1, v[0], v[1])
+    _push_stat_entry(c, j, t, terms, u)
+
+
 @traced
 def stage_ffn_boundary(c, j):
     """Columns 128 j .. (module docstring): AR2 -> shared S, AR3 -> routed R;
@@ -433,33 +560,29 @@ def stage_ffn_boundary(c, j):
     a = c["args"]
     np_ = token_passes(s)
     col = j * COLS + 2 * lane
-    ss0, ss1 = _f2(a["shared_scale"], col)
-    pw0, pw1 = _f2(a["post_ffn_w"], col)
-    bc0, bc1 = _f2(a["ffn_bc"], col)
-    rc0, rc1 = _f2(a["ffn_rc"], col)
-    p0, p1 = bc0 * pw0, bc1 * pw1
+    w = _ffn_weights(a, col)
+    (ss0, ss1), (pw0, pw1), (bc0, bc1), (rc0, rc1) = w
+    if const_expr(spreads(c)):
+        _owner_units(c)
+        # the CTA's units finish before its polls start: on one CU their
+        # memory operations would queue behind the polls
+        gpu.barrier()
     vals = []
-    got = _reduce_passes(c, ("ar2", "ar3"), col)
+    got = _reduce_passes(c, ("ar2", "ar3"), col, own_sums=spreads(c))
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
         x0, x1 = _f2(c["res1"], t * H + col)
         (s0, s1), (g0, g1) = got[p]
         s0, s1, g0, g1 = bf16_round(s0), bf16_round(s1), bf16_round(g0), bf16_round(g1)
-        n0, n1 = s0 * ss0, s1 * ss1
-        q0, q1 = rc0 * x0, rc1 * x1
         vals.append((s0, s1, g0, g1, x0, x1))
-        pp0, pp1 = p0 * p0, p1 * p1
-        sums = [s0 * s0 + s1 * s1, g0 * g0 + g1 * g1, g0 * n0 + g1 * n1,
-                n0 * n0 + n1 * n1, pp0 * g0 * g0 + pp1 * g1 * g1,
-                pp0 * g0 * n0 + pp1 * g1 * n1, pp0 * n0 * n0 + pp1 * n1 * n1,
-                p0 * q0 * g0 + p1 * q1 * g1, p0 * q0 * n0 + p1 * q1 * n1,
-                q0 * q0 + q1 * q1]  # fmt: skip
-        if const_expr(folds(c)):
-            _stage_stats(c, t, tt < s, sums)
-        else:
-            _put_stats(c, c["stat2"], j, t, tt < s, sums)
-    if const_expr(folds(c)):
+        if const_expr(not spreads(c)):
+            sums = _ffn_terms(w, s0, s1, g0, g1, x0, x1)
+            if const_expr(folds(c)):
+                _stage_stats(c, t, tt < s, sums)
+            else:
+                _put_stats(c, c["stat2"], j, t, tt < s, sums)
+    if const_expr(folds(c) and not spreads(c)):
         push_stats(c, "st2", j, 10)
     load_stats(c, c["peer"]["st2_own"] if folds(c) else c["stat2"], 10)
     nw0, nw1 = _f2(a["next_w"], col)

@@ -87,6 +87,7 @@ shared expert after the routed experts on one stream.
 | `ergo_replicated_vocab_table` | `false` | Ergo: keep the whole fp32 vocabulary table on every rank (+7.5 GiB per GPU at TP8) for `ergo_vocab_embed`. |
 | `ergo_attn_proj_dual_weights` | `false` | Ergo: keep the row-major `wqkv` / `wo` next to the packed copies of `attn_qkv_fused` / `attn_wo_skinny` (+2.4 GiB per GPU at TP8). Off: weights are packed in place; `wo` rows above the skinny kernel's range run AITER's preshuffled-weight GEMM on them, `wqkv` rows above 512 unpack into a shared scratch. |
 | `ergo_ffn_packed_weights` | `false` | Ergo: a copy of the shared-expert and layer-0 dense FFN weights for `shared_ffn` / `dense_ffn`, in the linears' own format: BF16 (+2.1 GiB per GPU), or the shared expert's online MXFP8 weights under `--quantization-config` targets. The route and the `--monokernel` decode kernel run them W8A16; the stock online MXFP8 linears are W8A8. |
+| `ergo_relu2_row_skip` | `false` | Ergo: re-lay the routed experts' down projection in place at load (no extra memory) so that decode steps skip the rows ReLU² zeroes for a whole block of tokens. Needs expert parallelism; refuses EPLB, weight transfer and `ergo_fused_ep_prefill`. `--monokernel` reads the same layout. |
 | `prefill_warmup` | `true` | Before CUDA graph capture, run every linear at each AITER GEMM bucket above the captured sizes and a few prefill-sized dummy steps, so FlyDSL does not trace kernel variants while serving (adds about 90 s to startup). |
 
 ## Ergo (TP8 + EP8)
@@ -102,6 +103,16 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 `vllm/models/ergo/amd/akr_attention.py`, `akr_glue.py`, `akr_spec.py` and
 `ops/moe.py`.
 
+Without `--enable-expert-parallel` the routed experts are TP-sharded (w1 by
+intermediate rows, w2 by hidden rows) and run AITER's MXFP4 stages, with the
+MXFP8 intermediate and the routed rows all-gathered on the SDMA engines on
+eager steps of 3072+ tokens. The shared expert's down projection is split by
+hidden rows too, and rides the routed experts' chain. `moe_experts` (and with
+it `moe_router` and `shared_overlap`) and `shared_ffn` then take the stock
+path; the other routes, and `--monokernel` on the same weights, apply as above.
+TP-sharded experts decode faster at one or two requests, and prefill runs at
+about expert parallelism's speed.
+
 | Route | Replaces | Rows | Needs |
 | --- | --- | --- | --- |
 | `attn_qkv_fused` | `wqkv` GEMM, q/k RMSNorm, RoPE and KV insert in one launch | 1-512 | |
@@ -113,7 +124,10 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 | `moe_router` | gate GEMM, sigmoid top-8, expert sort and MXFP8 rows in one launch | 1-288 | `moe_experts` |
 | `shared_ffn` / `dense_ffn` | shared expert / layer-0 dense ReLU² MLP | 1-72 | `ergo_ffn_packed_weights` |
 | `shared_overlap` | shared expert GEMMs on the aux stream beside the routed experts | | `moe_experts` |
-| `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 1-16384 (without a shared-expert term: 4-112, 4096-16384) | |
+| `tp_stage1` | the TP-sharded experts' BF16-activation stage 1 + intermediate quant on copy-engine steps, on MXFP8 hidden rows | 1024-16384 a chunk | TP-sharded experts, MXFP8 activations, copy-engine gathers |
+| `tp_stage2` | the TP-sharded experts' intermediate gather into rows, sorts and stage 2 on copy-engine steps: stage 2 reads every rank's intermediate where it landed | 1024-16384 a chunk | TP-sharded experts, MXFP8 activations, copy-engine gathers |
+| `tp_fused` | the TP-sharded experts' chain (stage 1, intermediate exchange, stage 2, combine with the shared expert's normed rows) in one cross-rank launch after a sort launch, on the no-sort router's MXFP8 rows and its own gate copy (+4 MiB per layer) | TP8 1-56, TP4 21-56 (the entry's rows) | TP-sharded experts, MXFP8 activations, a TP4 / TP8 group on one node |
+| `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 1-16384, larger steps in 16384-row slices (without a shared-expert term: 4-112, 4096-16384 a slice) | |
 | `ergo_vocab_embed` | vocab-parallel embedding + all-reduce + layer-0 input norm | all | `ergo_replicated_vocab_table` |
 | `ergo_aux_staging` | concatenation of DSpark aux hidden states and DBO micro-batch outputs | all | |
 | `ergo_lm_head` | TP8 `lm_head` shard GEMM (weight permuted in place at load, so every caller uses it) | all | |

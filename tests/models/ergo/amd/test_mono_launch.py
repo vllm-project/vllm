@@ -6,7 +6,9 @@
 - The layer launch at the Ergo checkpoint's TP4 / TP8 shapes on random
   weights, against a float64 torch reference of the same layer: wo and its
   all-reduce, the attention and FFN boundaries, the router, the shared and
-  routed experts (EP, and TP-sharded: `LayerBuild.tpx`), the next layer's
+  routed experts (EP, and TP-sharded as the layers load them without EP:
+  `LayerBuild.tpx`, with the shared down projection split by output rows
+  too), the next layer's
   q / k / v and their KV cache insert. The reference rounds where the launch
   stores (bf16 activations, MXFP8 expert inputs, fp8 KV), so the bounds only
   absorb fp32 accumulation order. A row whose top-8 sits at a near tie in the
@@ -16,6 +18,8 @@
 
 import json
 
+import msgspec
+import numpy as np
 import pytest
 import ray
 import torch
@@ -52,7 +56,7 @@ def checkpoint(tmp_path_factory):
     return path
 
 
-def _config(checkpoint, tp=8, ep=True, eager=False, tpx=False) -> VllmConfig:
+def _config(checkpoint, tp=8, ep=True, eager=False) -> VllmConfig:
     return VllmConfig(
         model_config=ModelConfig(
             model=str(checkpoint),
@@ -70,7 +74,7 @@ def _config(checkpoint, tp=8, ep=True, eager=False, tpx=False) -> VllmConfig:
         compilation_config=CompilationConfig(
             cudagraph_mode="NONE" if eager else "FULL_AND_PIECEWISE"
         ),
-        kernel_config=KernelConfig(monokernel=True, monokernel_tp_experts=tpx),
+        kernel_config=KernelConfig(monokernel=True),
     )
 
 
@@ -91,17 +95,17 @@ def test_config_refusal_lists_every_reason(tmp_path) -> None:
     (tmp_path / "config.json").write_text(json.dumps(M.CONFIG | {"num_experts": 128}))
     config = _config(tmp_path, tp=2, ep=False, eager=True)
     assert _refusals(config) == [
-        "needs TP in (4, 8) with expert parallelism",
+        "needs TP in (4, 8)",
         f"built for {dict(zip(L.SHAPE_NAMES, L.SHAPES))}",
         "needs FULL CUDA graphs for decode",
     ]
 
 
-def test_config_takes_tp_experts_at_tep8_only(checkpoint) -> None:
-    assert _refusals(_config(checkpoint, tpx=True)) == []
-    assert _refusals(_config(checkpoint, tp=4)) == []
-    got = _refusals(_config(checkpoint, tp=4, tpx=True))
-    assert len(got) == 1 and got[0].startswith("monokernel_tp_experts needs TP8"), got
+@pytest.mark.parametrize("tp", [4, 8])
+def test_config_takes_experts_without_expert_parallelism(checkpoint, tp) -> None:
+    """Without EP the routed experts are TP-sharded in the layers, which the
+    launch reads as they are."""
+    assert _refusals(_config(checkpoint, tp=tp, ep=False)) == []
 
 
 @pytest.mark.parametrize(
@@ -197,18 +201,36 @@ def test_launch_widths_are_the_captured_decode_graphs(
 # and the next layer's input alike.
 BOUNDS = {"res_out": (0.9999, 6e-3), "out": (0.999, 6e-3)}
 
-# (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3 and the
-# edges of `runtime.MAX_ROWS` (16); TP-sharded experts up to their widest (15).
+# (tp, routed experts, MXFP8 shared up / down, widths). The experts: "ep"
+# whole by rank; "tp" every expert's rows as the layers load them without EP.
+# Widths 1, 2, 3, the D1 / D2 verify steps (7, 14), the edges of
+# `runtime.MAX_ROWS` (16, one MFMA token tile) and of the two-shot widths (5),
+# and TPX's owner units at 1 to 4 a boundary task (TP8 5; TP4 7, 12, 16).
 CASES = {
-    "tp8-ep": (8, False, (False, False), (1, 2, 3, 8, 15, 16)),
-    "tp8-tpx": (8, True, (False, False), (1, 7, 15)),
-    "tp8-ep-mxfp8": (8, False, (True, True), (7,)),
-    "tp8-ep-mxfp8-down": (8, False, (False, True), (15,)),
-    "tp4-ep": (4, False, (False, False), (1, 16)),
-    "tp4-tpx": (4, True, (False, False), (7, 15)),
-    "tp8-ep-kv-past-4gib": (8, False, (False, False), (7,)),
-    "tp8-ep-packed-proj": (8, False, (False, False), (1, 16)),
+    "tp8-ep": (8, "ep", (False, False), (1, 2, 3, 8, 15, 16)),
+    "tp8-tp": (8, "tp", (False, False), (1, 2, 5, 7, 14, 16)),
+    "tp8-tp-mxfp8-down": (8, "tp", (False, True), (7,)),
+    "tp8-ep-mxfp8": (8, "ep", (True, True), (7,)),
+    "tp8-ep-mxfp8-down": (8, "ep", (False, True), (15,)),
+    "tp4-ep": (4, "ep", (False, False), (1, 16)),
+    "tp4-tp": (4, "tp", (False, False), (7, 12, 16)),
+    "tp8-ep-kv-past-4gib": (8, "ep", (False, False), (7,)),
+    "tp8-ep-packed-proj": (8, "ep", (False, False), (1, 16)),
+    "tp8-ep-ring8": (8, "ep", (False, False), (1, 2, 7, 14, 16)),
+    "tp8-ep-ring32": (8, "ep", (False, False), (1, 2, 7, 14, 16)),
+    "tp8-ep-row-skip": (8, "ep", (False, False), (1, 7, 14, 16)),
+    "tp8-ep-ring8-row-skip": (8, "ep", (False, False), (1, 7, 14)),
 }
+# cases with the ring placement (`KernelConfig.ring_expert_copies`): H copies a
+# block of the previous rank's experts, each block's first H at load
+RING = {"tp8-ep-ring8": 8, "tp8-ep-ring32": 32, "tp8-ep-ring8-row-skip": 8}
+# cases with w2 in the row layout (`AmdKernelsConfig.ergo_relu2_row_skip`): the
+# routed down reads only the rows ReLU² leaves live. Without the ring, the
+# dense build (AITER's layout) also runs on the same inputs and must agree
+# exactly: same kernel and inputs, and a dead row only adds exact zeros, so the
+# FP32 accumulation order is unchanged. The ring case has no dense run: a second
+# launch a step would move the ring's epoch-driven table switch.
+ROW_SKIP = {"tp8-ep-row-skip", "tp8-ep-ring8-row-skip"}
 # cases whose KV cache passes 4 GiB, a buffer store's 32-bit offset, with the
 # launch's slots in the blocks past it
 KV_PAST_4GIB = {"tp8-ep-kv-past-4gib"}
@@ -231,6 +253,8 @@ class _Rank:
         self.L, self.tp, self.rank, self.device = L, tp, rank, device
         self.h, self.local = L.HIDDEN, L.local(tp)
         self.qh, self.kvh = L.qh(tp), L.kvh(tp)
+        self.ids = torch.empty(0, dtype=torch.long)  # the last reference's picks
+        self.dead_rows = 0  # rows no pick of a slot reaches, over the references
 
     def randn(self, seed, shape, scale=1.0, dtype=torch.float32):
         g = torch.Generator(device=self.device).manual_seed(seed)
@@ -289,6 +313,7 @@ class _Rank:
         w["w2s"] = shuffle_scale_a16w4(w2s.reshape(-1, inter // 32), local, False)
         w["w13s"], w["w2s"] = w["w13s"].contiguous(), w["w2s"].contiguous()
         self.w_su, self.w_sd = w["w_su"], w["w_sd"]
+        self.w_sd_bf16, self.mxfp8 = w["w_sd"], mxfp8
         for mx, name in zip(mxfp8, ("w_su", "w_sd")):
             if mx:
                 codes, scales = mxfp8_e4m3_quantize(w[name].contiguous())
@@ -296,6 +321,52 @@ class _Rank:
                 w[name] = pack_mxfp8(w[name])
         self.w = w
         return w
+
+    def tp_experts(self) -> dict:
+        """The experts as the TP-sharded layers load them (no EP): this rank's
+        rows of every expert's checkpoint tensors (w1 `r I / tp ..`, w2
+        `r H / tp ..`, whole along K) in AITER's shuffle, every expert's
+        output norm scale, and the shared down projection's rows
+        `r H / tp ..` whole along its K (every rank's `w_sd` columns)."""
+        from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+
+        L, tp, e = self.L, self.tp, self.L.EXPERTS
+        rows = []
+        for t in self.experts:
+            # rank d's rows of each of this rank's experts go to rank d
+            send = [c.contiguous() for c in t.chunk(tp, dim=1)]
+            recv = [torch.empty_like(c) for c in send]
+            torch.distributed.all_to_all(recv, send)
+            rows.append(torch.cat(recv))
+        w1, w1s, w2, w2s = rows
+        enorm = [torch.empty_like(self.w["enorm"]) for _ in range(tp)]
+        torch.distributed.all_gather(enorm, self.w["enorm"])
+
+        def rows_of(t: torch.Tensor) -> torch.Tensor:
+            send = [c.contiguous() for c in t.chunk(tp, dim=0)]
+            recv = [torch.empty_like(c) for c in send]
+            torch.distributed.all_to_all(recv, send)
+            return torch.cat(recv, dim=1)
+
+        # the weight as the layer packs it (MXFP8: its 32-wide blocks lie
+        # within one rank's columns, so its values match EP's)
+        w_sd = rows_of(self.w_sd_bf16)
+        if self.mxfp8[1]:
+            from vllm.models.ergo.amd.mono.stages.shared import pack_mxfp8
+
+            w_sd = pack_mxfp8(w_sd)
+        return {
+            "w_sd": w_sd,
+            "w13": shuffle_weight_a16w4(w1, 16, False).contiguous(),
+            "w13s": shuffle_scale_a16w4(
+                w1s.reshape(-1, self.h // 32), e, False
+            ).contiguous(),
+            "w2": shuffle_weight_a16w4(w2, 16, False).contiguous(),
+            "w2s": shuffle_scale_a16w4(
+                w2s.reshape(-1, L.INTER // 32), e, False
+            ).contiguous(),
+            "enorm": torch.cat(enorm),
+        }
 
     def gather_sum(self, part: torch.Tensor) -> torch.Tensor:
         """Every rank's `part` as the bf16 partial it pushes, summed over the
@@ -315,11 +386,9 @@ class _Rank:
             if t.numel() == 0:
                 continue
             g = xq[t] @ dequant_mxfp4(w1[le], w1s[le]).t()
-            y = (
-                _mxfp8_values(torch.relu(g).square())
-                @ dequant_mxfp4(w2[le], w2s[le]).t()
-            )
-            y = bf16_rne(y)
+            a = _mxfp8_values(torch.relu(g).square())
+            self.dead_rows += int((a == 0).all(0).sum())
+            y = bf16_rne(a @ dequant_mxfp4(w2[le], w2s[le]).t())
             y = bf16_rne(y * _rstd(y) * self.w["enorm"][le].to(F64))
             part.index_add_(0, t, y * weights[t, k, None])
         return part
@@ -349,7 +418,7 @@ class _Rank:
         res_out = w["ffn_bc"] * branch * _rstd(branch) * w["post_ffn_w"]
         res_out = res_out + w["ffn_rc"] * res1
         out = bf16_rne(res_out * _rstd(res_out) * w["next_w"]).to(BF)
-        return {"res_out": res_out, "out": out, "clear": clear}
+        return {"res_out": res_out, "out": out, "clear": clear, "ids": ids}
 
     def front(self, out, positions) -> dict:
         """The next layer's q, k, v from `out` (q / k norm, then the rotary
@@ -371,6 +440,61 @@ class _Rank:
         }
 
 
+def _copies(rp, slots) -> np.ndarray:
+    """Whether each expert has a copy on the next rank, for the copied sets
+    `slots` (per block)."""
+    copies = np.zeros(rp.world * rp.block, bool)
+    for b, held in enumerate(slots):
+        copies[b * rp.block + np.array(list(held), int)] = True
+    return copies
+
+
+def _ring_moves(ids: torch.Tensor, rp, copies) -> bool:
+    """Whether the placement runs any pick of `ids` on the next rank."""
+    from vllm.models.ergo.amd.ring_policy import owners
+
+    picked = np.zeros(rp.world * rp.block, bool)
+    picked[ids.flatten().cpu().numpy()] = True
+    holder = owners(picked, copies, rp.block)
+    return bool((holder[picked] != np.flatnonzero(picked) // rp.block).any())
+
+
+def _ran(rp) -> torch.Tensor:
+    """How often this rank ran each expert of layer 0 (the launches' count)."""
+    from vllm.models.ergo.amd.ring_policy import EXPERTS, T_COUNT
+
+    return rp.tables[T_COUNT : T_COUNT + EXPERTS].cpu().long()
+
+
+def _ran_the_plan(rp, ran: torch.Tensor, copies) -> list[str]:
+    """Spy (non-vacuity of the placement): across the ranks, the experts each
+    rank ran in one launch are exactly `owners` of the experts they ran."""
+    from vllm.distributed import get_tp_group
+    from vllm.models.ergo.amd.ring_policy import owners
+
+    every = [torch.empty_like(ran) for _ in range(rp.world)]
+    torch.distributed.all_gather(every, ran, group=get_tp_group().cpu_group)
+    runs = torch.stack(every).numpy()
+    picked = runs.sum(0) > 0
+    holder = owners(picked, copies, rp.block)
+    want = np.stack([holder == r for r in range(rp.world)])
+    return [] if (runs == want).all() else [f"rank {rp.rank}: ran {runs} not {want}"]
+
+
+def _replan(rp, rank: int, k: int, step, margin: int) -> None:
+    """Re-plan k (collective): pick counts that favour a different part of
+    every block each time, so the copied sets drift off the first H experts
+    and their slots off the experts' own indices."""
+    from vllm.models.ergo.amd.ring_policy import WINDOW
+
+    plan = None
+    if rank == 0:
+        e = np.arange(rp.world * rp.block)
+        total = sum((e * 13 + 7 * j) % rp.block for j in range(k + 1))
+        plan = rp.sched.replan({0: total}, 2 * WINDOW * (k + 1), WINDOW)
+    rp.install(plan, step, margin)
+
+
 def _mxfp8_values(x: torch.Tensor) -> torch.Tensor:
     """`x` rounded to MXFP8 as the launch quantizes the experts' inputs."""
     return M.dequant_mxfp8(*M.mxfp8(x.contiguous())).to(F64)
@@ -381,15 +505,18 @@ def _rstd(x: torch.Tensor) -> torch.Tensor:
 
 
 def _check_layer(
-    tp: int, rank: int, device, tpx: bool, mxfp8, widths, kv_past_4gib: bool = False,
-    packed: bool = False,
+    tp: int, rank: int, device, experts: str, mxfp8, widths,
+    kv_past_4gib: bool = False, packed: bool = False, ring: int = 0,
+    w2_rows: bool = False,
 ) -> None:  # fmt: skip
     from vllm.distributed import get_tp_group
     from vllm.models.ergo.amd.mono import layer as K
     from vllm.models.ergo.amd.mono.common import guard
     from vllm.models.ergo.amd.mono.common.peer import PeerBuffer
     from vllm.models.ergo.amd.mono.common.precompile import compile_only
-    from vllm.models.ergo.amd.mono.runtime import _tpx_tensors
+    from vllm.models.ergo.amd.mono.ring import RingPool
+    from vllm.models.ergo.amd.mono.runtime import RING_TENSORS
+    from vllm.models.ergo.amd.ring_policy import pool_slots
 
     group = get_tp_group().cpu_group
     peer = PeerBuffer(K.peer_buffer_bytes(tp), group, rank, tp, device)
@@ -404,45 +531,110 @@ def _check_layer(
 
     me = _Rank(tp, rank, device)
     ep = me.weights(mxfp8)
-    # TP-sharded: this rank's slices of every expert, from every rank's own
-    tensors = ep | (_tpx_tensors(ep, tp) if tpx else {})
+    dense = None
+    if w2_rows:
+        from amd_kernels.moe import prepare_relu2_norm_expert_weights
+
+        if not ring:
+            dense = {n: ep[n].clone() for n in ("w2", "w2s")}
+        # w2 re-laid in place, as the experts route does at load
+        got = prepare_relu2_norm_expert_weights(
+            ep["w13"], ep["w13s"], ep["w2"], ep["w2s"], me.L.TOPK,
+            shuffled=True, tokens=max(widths), w2_rows=True,
+        )  # fmt: skip
+        assert not isinstance(got, str), got
+    # TP-sharded: this rank's slices of every expert
+    tensors = ep | (me.tp_experts() if experts == "tp" else {})
+    if ring:
+        rp = RingPool(
+            {0: {k: ep[k] for k in RING_TENSORS}}, get_tp_group(), ring, device
+        )
+        tensors |= rp.ext[0] | {"ring_tables": rp.tables}
+        if not rp.static:
+            # tables away from the load-time placement
+            for k in range(4):
+                _replan(rp, rank, k, lambda: 0, 0)
     if packed:
         from vllm.models.ergo.amd.mono.stages.gemv import pack_weight
 
         tensors |= {n: pack_weight(ep[n]).contiguous() for n in ("w_o", "w_qkv")}
     failures = []
+    moving = 0
+    before = None  # the copied sets before the switch the launches cross
     try:
         for s in widths:
             key = K.LayerBuild(
                 tokens=s,
                 tp=tp,
                 kv_block_size=KV_BLOCK,
-                tpx=tpx,
+                tpx=experts == "tp",
                 shared_up_mxfp8=mxfp8[0],
                 shared_down_mxfp8=mxfp8[1],
                 wo_packed=packed,
                 wqkv_packed=packed,
+                ring=pool_slots(ring, 32) if ring else 0,
+                w2_rows=w2_rows,
             )
             # every rank compiles before the first launch's waits start
             compile_only(K.build_layer(key))
             scratch = torch.zeros(
-                K.scratch_bytes(K.scratch_layout(s, tp)),
+                K.scratch_bytes(K.scratch_layout(s, tp, w2_rows)),
                 dtype=torch.uint8,
                 device=device,
             )
             K.arm_scratch(scratch, s, tp)
-            for step in range(STEPS):
-                failures += _check_step(
-                    me, key, tensors, scratch, peer, epoch, step, kv_past_4gib
+            other = None
+            if dense is not None:
+                dkey = msgspec.structs.replace(key, w2_rows=False)
+                compile_only(K.build_layer(dkey))
+                dscratch = torch.zeros(
+                    K.scratch_bytes(K.scratch_layout(s, tp)),
+                    dtype=torch.uint8,
+                    device=device,
                 )
+                K.arm_scratch(dscratch, s, tp)
+                other = (dkey, tensors | dense, dscratch)
+            if ring and not rp.static and s == widths[0]:
+                # a switch the launches cross: this width's first step runs on
+                # the tables in force, its second on the new ones
+                before = _copies(rp, rp.sched.slots[0])
+                _replan(rp, rank, 4, lambda: int(epoch[0]), STEPS)
+            for step in range(STEPS):
+                ran = _ran(rp) if ring and not rp.static else None
+                failures += _check_step(
+                    me, key, tensors, scratch, peer, epoch, step, kv_past_4gib,
+                    rp if ring else None, other,
+                )  # fmt: skip
+                if ring:
+                    copies = _copies(rp, rp.sched.slots[0])
+                    if not rp.static and int(epoch[0]) < rp.switch:
+                        copies = before
+                    if ran is not None:
+                        failures += _ran_the_plan(rp, _ran(rp) - ran, copies)
+                    moving += _ring_moves(me.ids, rp, copies)
     finally:
+        if ring:
+            rp.close()
         peer.close()
     assert not failures, failures
+    # non-vacuity: the row skip's inputs have dead rows; some step's routing
+    # moves picks to the next rank, and below the full ring some copy sits
+    # away from its expert's index
+    assert not w2_rows or me.dead_rows > 0
+    assert not ring or moving > 0
+    assert (
+        not ring
+        or rp.static
+        or any(e != s for slots in rp.sched.slots[0] for e, s in slots.items())
+    )
 
 
 def _check_step(
-    me, key, tensors, scratch, peer, epoch, step, kv_past_4gib=False
-) -> list[str]:
+    me, key, tensors, scratch, peer, epoch, step, kv_past_4gib=False, ring=None,
+    other=None,
+) -> list[str]:  # fmt: skip
+    """One launch against the reference; `other`: (key, tensors, scratch) of
+    another build that must give the same outputs on the same inputs."""
     from vllm.distributed import get_tp_group
     from vllm.models.ergo.amd.mono import layer as K
     from vllm.models.ergo.amd.mono.common import guard
@@ -465,38 +657,50 @@ def _check_step(
         slots += (blocks - KV_BLOCKS) * KV_BLOCK
     if s > 2:
         slots[-1] = -1  # a padding row
-    out = {
-        "out": torch.zeros(s, L.HIDDEN, dtype=BF, device=device),
-        "res_out": torch.zeros(s, L.HIDDEN, device=device),
-        "q_out": torch.zeros(s, L.qh(tp) * d, dtype=BF, device=device),
-        "k_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
-        "v_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
-        "kv_cache": torch.zeros(
-            blocks, kvh, KV_BLOCK, 2 * d, dtype=torch.uint8, device=device
-        ),
-    }
-    args = tensors | x | out
-    args |= {
-        "positions": positions,
-        "slot_mapping": slots,
-        "k_scale": torch.full((1,), K_SCALE, device=device),
-        "v_scale": torch.full((1,), V_SCALE, device=device),
-    }
-    epoch[:1].add_(1)
-    torch.accelerator.synchronize()
-    torch.distributed.barrier(group=get_tp_group().cpu_group)
-    K.run_layer(
-        key, args, scratch=scratch, peers=peer.addresses, rank=rank,
-        epoch=epoch, layer=0, front=True, rope=True, kv=2,
-    )  # fmt: skip
-    torch.accelerator.synchronize()
+
+    def launch(key, tensors, scratch) -> dict:
+        out = {
+            "out": torch.zeros(s, L.HIDDEN, dtype=BF, device=device),
+            "res_out": torch.zeros(s, L.HIDDEN, device=device),
+            "q_out": torch.zeros(s, L.qh(tp) * d, dtype=BF, device=device),
+            "k_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
+            "v_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
+            "kv_cache": torch.zeros(
+                blocks, kvh, KV_BLOCK, 2 * d, dtype=torch.uint8, device=device
+            ),
+        }
+        args = tensors | x | out
+        args |= {
+            "positions": positions,
+            "slot_mapping": slots,
+            "k_scale": torch.full((1,), K_SCALE, device=device),
+            "v_scale": torch.full((1,), V_SCALE, device=device),
+        }
+        epoch[:1].add_(1)
+        if ring is not None:
+            ring.set_phase(epoch)
+        torch.accelerator.synchronize()
+        torch.distributed.barrier(group=get_tp_group().cpu_group)
+        K.run_layer(
+            key, args, scratch=scratch, peers=peer.addresses, rank=rank,
+            epoch=epoch, layer=0, front=True, rope=True, kv=2,
+        )  # fmt: skip
+        torch.accelerator.synchronize()
+        return out
+
     where = f"rank {rank} rows {s} step {step}"
+    bad: dict = {}
+    out = launch(key, tensors, scratch)
+    if other is not None:
+        got = launch(*other)
+        if diff := [n for n in out if not torch.equal(out[n], got[n])]:
+            bad["unequal to the other build"] = diff
     errors = epoch[list(guard.ERROR_WORDS)].tolist()
     if any(errors):
         return [f"{where}: guard error words {errors}"]
     ref = me.reference(x)
+    me.ids = ref["ids"]
     rows = ref["clear"]
-    bad: dict = {}
     if int((~rows).sum()) > max(1, s // 4):
         bad["near-tie rows"] = int((~rows).sum())
     # bf16 / fp32 stores of the same values, fp32 accumulation in a different
@@ -531,10 +735,10 @@ def _worker(monkeypatch, tp_size, pp_size, rank, port, case) -> None:
         torch.accelerator.set_device_index(device)
         init_test_distributed_environment(tp_size, pp_size, rank, port)
         ensure_model_parallel_initialized(tp_size, pp_size)
-        _, tpx, mxfp8, widths = CASES[case]
+        _, experts, mxfp8, widths = CASES[case]
         _check_layer(
-            tp_size, rank, device, tpx, mxfp8, widths, case in KV_PAST_4GIB,
-            case in PACKED_PROJ,
+            tp_size, rank, device, experts, mxfp8, widths, case in KV_PAST_4GIB,
+            case in PACKED_PROJ, RING.get(case, 0), case in ROW_SKIP,
         )  # fmt: skip
 
 
@@ -555,4 +759,6 @@ def test_layer_launch_matches_the_reference(
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
+    if case in ROW_SKIP and not M.w2_rows_ready():
+        pytest.skip("needs amd_kernels with w2 rows")
     multi_process_parallel(monkeypatch, tp, 1, _remote(case))

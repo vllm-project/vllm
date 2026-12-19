@@ -23,6 +23,7 @@ from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.models.ergo.amd.ring_policy import pool_slots, ring_refusals
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 logger = init_logger(__name__)
@@ -32,6 +33,8 @@ MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
 # the widest step the launch takes (the launch builds up to `layout.MAX_TOKENS`)
 MAX_ROWS = 16
+# the routed-expert tensors the ring copies (`RingPool`)
+RING_TENSORS = ("w13", "w13s", "w2", "w2s", "enorm")
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
@@ -120,8 +123,8 @@ def config_refusals(vllm_config) -> list[str]:
     pc = vllm_config.parallel_config
     hf = vllm_config.model_config.hf_config
     reasons = _device_refusals()
-    if pc.tensor_parallel_size not in L.SUPPORTED_TPS or not pc.enable_expert_parallel:
-        reasons.append(f"needs TP in {L.SUPPORTED_TPS} with expert parallelism")
+    if pc.tensor_parallel_size not in L.SUPPORTED_TPS:
+        reasons.append(f"needs TP in {L.SUPPORTED_TPS}")
     if pc.pipeline_parallel_size != 1 or pc.data_parallel_size != 1:
         reasons.append("no pipeline or data parallelism")
     if pc.enable_eplb or pc.use_sequence_parallel_moe:
@@ -152,13 +155,7 @@ def config_refusals(vllm_config) -> list[str]:
             "is not tested with a single graph routine (cudagraph_mode=FULL); "
             "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
         )
-    if vllm_config.kernel_config.monokernel_tp_experts and pc.tensor_parallel_size < 8:
-        # the copy is the routed experts' size over the TP size, as large as the
-        # expert-parallel weights themselves
-        reasons.append(
-            "monokernel_tp_experts needs TP8: at a smaller TP size the sliced "
-            "copy of the routed experts does not fit next to the weights"
-        )
+    reasons += ring_refusals(vllm_config)
     key, is_set = user_activation_override("moe", vllm_config)
     if is_set and key is None:
         reasons.append(
@@ -175,7 +172,7 @@ def config_refusals(vllm_config) -> list[str]:
         reasons.append("no returned routed experts")
     if vllm_config.weight_transfer_config is not None:
         # the launch keeps weights it derives once after loading (the MXFP8
-        # shared expert, TP-sharded experts); an update would leave them stale
+        # shared expert); an update would leave them stale
         reasons.append("no weight transfer (weights are not updatable)")
     return reasons
 
@@ -227,8 +224,6 @@ def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
 def _layer_tensors(layer, next_norm) -> dict:
     """The launch's weights of decoder layer `layer` (vLLM's, in place)."""
     moe = layer.feed_forward
-    routed = moe.experts.routed_experts
-    experts = routed.quant_method.moe_kernel.fused_experts
     return {
         "w_o": layer.attention.wo.weight,
         "post_attn_w": layer.post_attention_norm.weight,
@@ -239,11 +234,7 @@ def _layer_tensors(layer, next_norm) -> dict:
         "router_bias": moe.router_bias,
         "w_su": moe.shared_up_proj.weight,
         "w_sd": moe.shared_down_proj.weight,
-        "w13": routed.w13_weight,
-        "w13s": experts.quant_config.w1_scale,
-        "w2": routed.w2_weight,
-        "w2s": experts.quant_config.w2_scale,
-        "enorm": routed.expert_output_norm_scale,
+        **moe.routed_expert_tensors(),
         "shared_scale": moe.shared_expert_output_norm.scale,
         "post_ffn_w": layer.post_ffn_norm.weight,
         "ffn_bc": layer.post_ffn_residual.branch_coefficient,
@@ -306,7 +297,15 @@ def _bf16_weight(linear) -> torch.Tensor:
     return linear.quant_method.apply(linear, eye).t().contiguous()
 
 
-def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
+def _weight_refusals(
+    model, tp_size: int, mx: tuple[bool, bool], w2_rows: bool = False
+) -> list[str]:
+    """Why the layers' weights cannot be read as they are. Expert-parallel:
+    this rank's `local` whole experts, in rank order. Tensor-parallel: every
+    expert's w1 rows `r I / tp ..` and w2 rows `r H / tp ..` (the output-sharded
+    down projection), which the TP-sharded build (`stages.tpx`) reads.
+    `w2_rows` (`ergo_relu2_row_skip`): the experts route re-laid every layer's
+    w2 in place (`stages.rows_down` reads it, expert-parallel only)."""
     from ..moe import ErgoAiterMxfp4Experts, ErgoMoE
     from . import layout as L
 
@@ -319,16 +318,28 @@ def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
             continue
         slots = moe.experts.routed_experts._expert_map
         first = rank * local
-        if slots is None or slots.tolist() != (
+        if moe.tp_experts:
+            if not moe.hsplit:
+                reasons.append(
+                    f"layer {i}: TP experts need the output-sharded down projection"
+                )
+        elif slots is None or slots.tolist() != (
             [-1] * first + list(range(local)) + [-1] * (len(slots) - first - local)
         ):
             reasons.append(f"layer {i}: experts not contiguous by rank")
+        akr = getattr(moe, "akr_experts", None)
+        if w2_rows and (moe.tp_experts or akr is None or not akr.w2_rows):
+            reasons.append(
+                f"layer {i}: ergo_relu2_row_skip needs expert-parallel experts "
+                "whose w2 the experts route re-laid"
+            )
         try:
             t = _layer_tensors(layer, model.norm)
         except AttributeError as err:
             reasons.append(f"layer {i}: {err}")
             break
         experts = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
+        # EP: `local` whole experts; TP: 1 / tp of every expert, as many bytes
         if (
             not isinstance(experts, ErgoAiterMxfp4Experts)
             or t["w13"].numel() != local * L.w1_expert_bytes()
@@ -344,32 +355,6 @@ def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
         if reasons:
             break
     return reasons
-
-
-def _tpx_tensors(t: dict, tp: int) -> dict:
-    """This rank's TPX slices of every expert from the ranks' EP experts (one
-    all-to-all a tensor): w1 rows r I / tp .., w2 rows r H / tp .. (row slices
-    of AITER's shuffled layouts are contiguous), every expert's enorm."""
-    from . import layout as L
-
-    group = get_tp_group().device_group
-    local = L.local(tp)
-    out = {}
-    for name, rows in (("w13", L.INTER), ("w13s", L.INTER), ("w2", L.HIDDEN),
-                       ("w2s", L.HIDDEN)):  # fmt: skip
-        src = t[name].contiguous().view(torch.uint8).reshape(local, -1)
-        chunk = src.shape[1] // tp
-        assert chunk % (src.shape[1] // rows * 32) == 0, name
-        send = torch.stack([src[:, d * chunk : (d + 1) * chunk] for d in range(tp)])
-        recv = torch.empty_like(send)
-        torch.distributed.all_to_all_single(recv, send, group=group)
-        out[name] = recv.reshape(-1)
-        del send
-    en = t["enorm"].contiguous()
-    gathered = torch.empty((tp, *en.shape), dtype=en.dtype, device=en.device)
-    torch.distributed.all_gather_into_tensor(gathered, en, group=group)
-    out["enorm"] = gathered.reshape(-1, en.shape[-1])
-    return out
 
 
 def tp_agree(ok: bool) -> bool:
@@ -404,9 +389,14 @@ class ErgoMono:
         tp = get_tp_group()
         self.tp_size = tp.world_size
         self.kvh = L.kvh(self.tp_size)
+        # the routed experts TP-sharded in the layers (no EP): every launch is a
+        # TP-sharded build on them, else an expert-parallel one
+        self.tp_experts = not vllm_config.parallel_config.enable_expert_parallel
         mx = _shared_mxfp8(model, vllm_config)
         self.mx = next(iter(mx), (False, False))
-        reasons = _weight_refusals(model, self.tp_size, self.mx)
+        # w2 re-laid to rows at load (`ergo_relu2_row_skip`): the row down
+        self.w2_rows = vllm_config.kernel_config.amd_kernels.ergo_relu2_row_skip
+        reasons = _weight_refusals(model, self.tp_size, self.mx, self.w2_rows)
         if len(mx) > 1:
             reasons.append("the shared expert's online quantization differs by layer")
         moe = [
@@ -455,30 +445,28 @@ class ErgoMono:
             )
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
-        # TP-sharded routed experts (`KernelConfig.monokernel_tp_experts`) at
-        # every width they are built for
-        tpx = (
-            {s for s in self.widths if s <= L.TPX_MAX_TOKENS}
-            if vllm_config.kernel_config.monokernel_tp_experts
-            else set()
-        )
+        # the ring placement (`ergo.amd.ring_policy`) at every width
+        hot = vllm_config.kernel_config.ring_expert_copies
+        ring = pool_slots(hot, L.local(self.tp_size)) if hot else 0
         self.keys = {
             s: LayerBuild(
                 tokens=s,
                 tp=self.tp_size,
                 kv_block_size=kv_bs,
                 eps=eps,
-                tpx=s in tpx,
+                tpx=self.tp_experts,
                 shared_up_mxfp8=self.mx[0],
                 shared_down_mxfp8=self.mx[1],
                 wo_packed=self.packed[0],
                 wqkv_packed=self.packed[1],
+                ring=ring,
+                w2_rows=self.w2_rows,
             )
             for s in self.widths
         }
         self.scratch = {
             s: torch.zeros(
-                scratch_bytes(scratch_layout(s, self.tp_size)),
+                scratch_bytes(scratch_layout(s, self.tp_size, self.w2_rows)),
                 dtype=torch.uint8,
                 device=device,
             )
@@ -503,17 +491,22 @@ class ErgoMono:
                 for m, name, lin in zip(self.mx, ("w_su", "w_sd"), linears):
                     if m:
                         t[name] = pack_mxfp8(_bf16_weight(lin))
-        self.tpx_tensors = {
-            i: _tpx_tensors(t, self.tp_size) if tpx else {}
-            for i, t in self.tensors.items()
-        }
-        if tpx:
+        # the next MoE layer's wo, which a launch with a next layer touches
+        for i, t in self.tensors.items():
+            if i + 1 in self.tensors:
+                t["w_o_next"] = self.tensors[i + 1]["w_o"]
+        # the model's ring pool (`ErgoModel.ring`), which sets each step's half
+        self.ring = model.ring if ring else None
+        if self.ring is not None:
+            for i, t in self.tensors.items():
+                t |= self.ring.ext[i] | {"ring_tables": self.ring.tables}
             logger.info(
-                "Ergo monokernel: TP-sharded experts at widths %s, %.1f GiB",
-                sorted(tpx),
-                sum(v.nbytes for t in self.tpx_tensors.values() for v in t.values())
-                / 2**30,
-            )
+                "Ergo monokernel: ring, %d copies a block of rank r - 1's routed "
+                "experts (%d slots), %.1f GiB",
+                hot, ring,
+                sum(v.nbytes * ring // (ring + L.local(self.tp_size))
+                    for d in self.ring.ext.values() for v in d.values()) / 2**30,
+            )  # fmt: skip
         # the next layer's q, k, v from the launch when that layer is a launch
         # too
         cos_sin = next(
@@ -540,10 +533,13 @@ class ErgoMono:
         for i in self.tensors:
             model.layers[i].mono = self
         logger.info_once(
-            "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s",
+            "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s, "
+            "%s routed experts%s",
             len(self.tensors),
             ", ".join(map(str, self.widths)),
             *self.packed,
+            "TP-sharded" if self.tp_experts else "expert-parallel",
+            ", w2 rows (ReLU² down-row skip)" if self.w2_rows else "",
         )
 
     def serves(self, num_tokens: int) -> bool:
@@ -628,8 +624,7 @@ class ErgoMono:
             ft = {n_: out for n_ in FRONT_ABI}  # unread
         run_layer(
             self.keys[s],
-            {**self.tensors[i], **(self.tpx_tensors[i] if self.keys[s].tpx else {}),
-             **ft, "core": core, "residual": residual, "out": out,
+            {**self.tensors[i], **ft, "core": core, "residual": residual, "out": out,
              "res_out": res_out},
             scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
             epoch=self.epoch, layer=i, front=front is not None, rope=rope, kv=kv,
@@ -637,6 +632,8 @@ class ErgoMono:
         return res_out, out
 
     def close(self) -> None:
+        if self.ring is not None:
+            self.ring.close()
         self.peer.close()
 
 
