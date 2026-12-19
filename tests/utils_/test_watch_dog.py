@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import io
+import logging
 import os
+import subprocess
+import sys
+import textwrap
+import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -259,3 +266,210 @@ def test_dump_stack_finds_main_thread_among_200_threads(tmp_path):
 
     all_tids = set(re.findall(r"--- (?:\(Main\))?thread (\d+) ---", content))
     assert len(all_tids) >= 2, "expected at least the main thread plus a worker"
+
+
+def test_start_watch_dog_with_abort_and_no_dump_dir():
+    config = WatchdogConfig(abort_on_timeout=True)
+    with patch("faulthandler.enable") as enable:
+        wd = start_watch_dog("engine_0", config, MagicMock())
+    assert isinstance(wd, ThreadedWatchDog)
+    try:
+        assert wd is get_watch_dog()
+        assert wd.thread is not None and wd.thread.is_alive()
+        enable.assert_called_once_with(all_threads=True)
+    finally:
+        wd.stop()
+
+
+def test_start_watch_dog_with_abort_when_faulthandler_unavailable(caplog):
+    config = WatchdogConfig(abort_on_timeout=True)
+    logger = logging.getLogger(__name__)
+    with patch("faulthandler.enable", side_effect=io.UnsupportedOperation("fileno")):
+        wd = start_watch_dog("engine_0", config, logger)
+
+    assert isinstance(wd, ThreadedWatchDog)
+    try:
+        assert wd is get_watch_dog()
+        assert wd.thread is not None and wd.thread.is_alive()
+        assert any(
+            record.levelno == logging.WARNING
+            and "Failed to enable faulthandler" in record.getMessage()
+            and "fileno" in record.getMessage()
+            for record in caplog.records
+        )
+    finally:
+        wd.stop()
+
+
+def test_dump_stack_without_dump_dir_uses_stderr():
+    wd = _make_watch_dog("")
+    with (
+        patch("faulthandler.dump_traceback") as dump_traceback,
+        patch("os.makedirs") as makedirs,
+        patch("builtins.open") as open_file,
+    ):
+        wd.dump_stack("feed timeout")
+
+    dump_traceback.assert_called_once_with(all_threads=True)
+    makedirs.assert_not_called()
+    open_file.assert_not_called()
+
+
+def test_disable_restarts_timeout_before_next_check(tmp_path):
+    with patch("vllm.utils.watch_dog.time.monotonic", return_value=1) as monotonic:
+        wd = _make_watch_dog(tmp_path, timeout=60)
+        monotonic.return_value += 3600
+        with wd.disable():
+            pass
+        assert _run_check_loop(wd, ticks=1) == 0
+
+
+def test_disable_prevents_fatal_timeout_during_watchdog_tick(tmp_path):
+    wd = _make_watch_dog(tmp_path, timeout=60, abort_on_timeout=True)
+    tick_ready = threading.Event()
+    run_tick = threading.Event()
+
+    def wait_for_check(_interval):
+        if run_tick.is_set():
+            return True
+        tick_ready.set()
+        run_tick.wait()
+        return False
+
+    with (
+        patch.object(wd.stop_event, "wait", side_effect=wait_for_check),
+        patch(
+            "vllm.utils.watch_dog.time.monotonic",
+            return_value=wd.last_feed_time + wd.timeout + 1,
+        ),
+        patch("os._exit") as exit_process,
+    ):
+        thread = threading.Thread(target=wd._check_loop, daemon=True)
+        thread.start()
+        try:
+            assert tick_ready.wait(timeout=5)
+            with wd.disable():
+                run_tick.set()
+                thread.join(timeout=5)
+                assert not thread.is_alive()
+                assert not wd.active
+                assert not Path(wd.dump_file).exists()
+                exit_process.assert_not_called()
+        finally:
+            run_tick.set()
+            thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("handler_error", "logger_error"),
+    [
+        (None, None),
+        (RuntimeError("handler failed"), None),
+        (None, OSError("log failed")),
+    ],
+    ids=["success", "handler-raises", "logger-raises"],
+)
+def test_check_loop_aborts_on_timeout(tmp_path, handler_error, logger_error):
+    with patch("vllm.utils.watch_dog.time.monotonic", return_value=1) as monotonic:
+        wd = _make_watch_dog(tmp_path, timeout=60, abort_on_timeout=True)
+        monotonic.return_value += 3600
+        with (
+            patch.object(wd.stop_event, "wait", side_effect=[False, True]),
+            patch.object(
+                wd, "handle_failure", side_effect=handler_error
+            ) as handle_failure,
+            patch.object(wd.logger, "error", side_effect=logger_error),
+            patch("os._exit", side_effect=SystemExit(1)) as exit_process,
+            pytest.raises(SystemExit) as exited,
+        ):
+            wd._check_loop()
+
+    handle_failure.assert_called_once_with("feed timeout")
+    exit_process.assert_called_once_with(1)
+    assert exited.value.code == 1
+
+
+def test_check_loop_aborts_while_failure_handler_is_blocked(monkeypatch):
+    wd = _make_watch_dog("", timeout=60, abort_on_timeout=True)
+    handler_entered = threading.Event()
+    release_handler = threading.Event()
+    exit_called = threading.Event()
+    thread = threading.Thread(target=wd._check_loop, daemon=True)
+
+    def handler(_reason):
+        handler_entered.set()
+        release_handler.wait()
+
+    ThreadedWatchDog.set_handler(handler)
+    monkeypatch.setattr(
+        ThreadedWatchDog, "_ABORT_DIAGNOSTICS_TIMEOUT", 0.05, raising=False
+    )
+    with (
+        patch.object(wd.stop_event, "wait", side_effect=[False, True]),
+        patch(
+            "vllm.utils.watch_dog.time.monotonic",
+            return_value=wd.last_feed_time + wd.timeout + 1,
+        ),
+        patch("faulthandler.dump_traceback"),
+        patch("os._exit", side_effect=lambda _code: exit_called.set()) as exit_process,
+    ):
+        thread.start()
+        try:
+            assert handler_entered.wait(timeout=5)
+            assert exit_called.wait(timeout=5)
+            exit_process.assert_called_once_with(1)
+        finally:
+            release_handler.set()
+            thread.join(timeout=5)
+        assert not thread.is_alive()
+
+
+def test_check_loop_keeps_running_on_nonfatal_timeout(tmp_path):
+    with (
+        patch("vllm.utils.watch_dog.time.monotonic", return_value=1) as monotonic,
+        patch("os._exit", side_effect=SystemExit(1)) as exit_process,
+    ):
+        wd = _make_watch_dog(tmp_path, timeout=60)
+        monotonic.return_value += 3600
+        assert _run_check_loop(wd, ticks=3) == 1
+
+    exit_process.assert_not_called()
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("use_dump_dir", [False, True], ids=["stderr", "file"])
+def test_watch_dog_exits_stalled_process(tmp_path, use_dump_dir):
+    script = textwrap.dedent("""\
+        import logging
+        import sys
+        import threading
+
+        from vllm.config import WatchdogConfig
+        from vllm.utils.watch_dog import start_watch_dog
+
+        logging.basicConfig(level=logging.INFO)
+        config = WatchdogConfig(
+            timeout=1, check_interval=1, dump_dir=sys.argv[1], abort_on_timeout=True
+        )
+        start_watch_dog("engine_0", config, logging.getLogger("watchdog_test"))
+        threading.Event().wait()
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path) if use_dump_dir else ""],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert "engine_0 stalled for 1 seconds; terminating pid" in result.stderr
+    if use_dump_dir:
+        dump_files = list(tmp_path.glob("VLLM_STACK_DUMP_for_engine_0_*.log"))
+        assert len(dump_files) == 1
+        content = dump_files[0].read_text()
+        assert "dump #1" in content
+        assert "due to feed timeout" in content
+    else:
+        assert "most recent call first" in result.stderr
+        assert "_check_loop" in result.stderr
