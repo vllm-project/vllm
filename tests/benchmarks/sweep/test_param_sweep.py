@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -8,6 +9,8 @@ import pytest
 
 from vllm.benchmarks.sweep import serve as sweep_serve
 from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
+from vllm.benchmarks.sweep.serve_workload import explore_comb_workloads
+from vllm.benchmarks.sweep.server import ServerProcess
 
 
 class TestParameterSweepItem:
@@ -373,3 +376,38 @@ def test_run_comb_warmup_default_is_backward_compatible(
 
     assert calls == [0]
     assert measured == [{"run_number": 0}]
+
+
+@pytest.mark.parametrize("failed, expected", [(1, 8), (8, 1)])
+def test_workload_sweep_keeps_successful_endpoint(
+    tmp_path: Path, failed: int, expected: int
+):
+    """A failed endpoint prevents interpolation but should not hide the other run."""
+    benchmark = """
+import sys
+from pathlib import Path
+
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1]
+
+if arg("--max-concurrency") == sys.argv[1]:
+    sys.exit(1)
+path = Path(arg("--result-dir")) / arg("--result-filename")
+path.write_text('{"request_throughput": 1}')
+"""
+    results = explore_comb_workloads(
+        ServerProcess([], [sys.executable, "-c", ""], show_stdout=True),
+        [sys.executable, "-c", benchmark, str(failed), "--num-prompts", "8"],
+        serve_comb=ParameterSweepItem(),
+        bench_comb=ParameterSweepItem(),
+        link_vars=[],
+        workload_var="request_rate",
+        workload_iters=3,
+        experiment_dir=tmp_path,
+        num_runs=1,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=True,
+    )
+
+    assert [run["max_concurrency"] for run in results] == [expected]
