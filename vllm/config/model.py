@@ -310,6 +310,9 @@ class ModelConfig:
     (linear, moe) and ignore patterns; see `QuantizationConfigArgs`.
     Auto-populated from the matching online shorthand when `quantization` is
     one of the values in `ONLINE_QUANT_SHORTHAND_NAMES`."""
+    allow_disaggregated_quantization: bool = False
+    """Allow compatible kernels to use NVFP4 activations for prompt-only batches
+    and BF16 for any batch with decode tokens. Requires input_quant_algo."""
     allow_deprecated_quantization: bool = False
     """Whether to allow deprecated quantization methods."""
     enforce_eager: bool = False
@@ -1506,6 +1509,12 @@ class ModelConfig:
         supported_quantization = me_quant.QUANTIZATION_METHODS
         if self.quantization is not None:
             self.quantization = cast(me_quant.QuantizationMethods, self.quantization)
+
+        if self.allow_disaggregated_quantization:
+            logger.warning(
+                "Disaggregated quantization can reduce accuracy. Kernels may use "
+                "the model provider's input_quant_algo for prefill-only batches."
+            )
 
         # Parse quantization method from the HF model config, if available.
         quant_cfg = self.model_arch_config.quantization_config

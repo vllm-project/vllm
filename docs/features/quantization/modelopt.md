@@ -47,9 +47,19 @@ following `quantization.quant_algo` values:
   Each input width per rank must divide evenly into groups of 16, 32, 64, 128,
   or 256 weights. G64, G256, and routed PRQ1/PRQ3 require
   [FlashInfer B12X native support](https://github.com/flashinfer-ai/flashinfer/pull/10844).
-  PRQ quantizes weights only: dense layers and routed ReLU2 experts run with
-  BF16 activations. Routed experts use the b12x MoE backend, which supports
-  tensor parallelism without expert parallelism.
+  PRQ defaults to BF16 activations. Dense layers and routed ReLU2 experts
+  support the prefill option below. The B12X MoE backend supports tensor
+  parallelism without expert parallelism.
+
+With `--allow-disaggregated-quantization`, compatible ModelOpt kernels can
+choose between BF16 and NVFP4 activations on the same weights. For example,
+use `{"quant_algo": "W4A16_NVFP4", "group_size": 16, "input_quant_algo": "NVFP4"}`
+with a calibrated `input_scale`. Kernels use NVFP4 for prefill-only batches and
+BF16 for the whole batch if it contains any decode tokens. Graph padding does
+not affect this decision. This optimization can reduce accuracy.
+B12X requires [FlashInfer activation overrides](https://github.com/flashinfer-ai/flashinfer/pull/11087).
+The flag preserves backend priority. Kernels without this optimization keep
+their usual precision. By default, vLLM ignores `input_quant_algo`.
 
 For per-tensor `FP8`, vLLM converts E4M3FN weights and scales to E4M3FNUZ
 when required by the GPU, for example on AMD MI300.

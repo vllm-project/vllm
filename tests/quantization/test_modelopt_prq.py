@@ -12,6 +12,7 @@ import vllm.model_executor.layers.mamba.mamba_mixer2 as mamba_mixer2
 import vllm.model_executor.layers.quantization.modelopt_prq as prq
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.model_executor.layers.fused_moe import RoutedExperts, fused_topk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import LinearBase
@@ -93,6 +94,15 @@ def test_prq_mixed_config_dispatch(b12x_stub, monkeypatch):
         )
         assert isinstance(method, prq.ModelOptPrqMoEMethod)
         assert (method.quant_algo, method.group_size) == ("PRQ3", 32)
+    for hint in ("nvfp4", "BF16"):
+        cfg = _mixed_config(
+            {
+                f"{EXPERTS}.0.up_proj": _recipe() | {"input_quant_algo": "NVFP4"},
+                f"{EXPERTS}.0.down_proj": _recipe() | {"input_quant_algo": hint},
+            }
+        )
+        cfg.allow_disaggregated_quantization = True
+        assert cfg.get_quant_method(routed, EXPERTS).hybrid == (hint == "nvfp4")
     for other in ({"quant_algo": "FP8"}, _recipe(group=32)):
         with pytest.raises(ValueError, match="need one quant_algo and group_size"):
             _mixed_config(
@@ -188,6 +198,22 @@ def _dequant(seeds, scales, algo, group):
     return vals * scales.float().repeat_interleave(group, dim=-1)
 
 
+def _a4(x, gs):
+    # Match B12X threshold comparisons. Apply the global scale after the GEMM.
+    blocks = x.float().unflatten(-1, (-1, 16))
+    mag = blocks.abs()
+    scale = (mag.amax(-1, keepdim=True) * gs / 6).clamp_max(448)
+    scale = scale.to(torch.float8_e4m3fn).float()
+    step = scale / gs
+    thresholds = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+    code = sum(
+        (mag >= step * t if i % 2 else mag > step * t).long()
+        for i, t in enumerate(thresholds)
+    )
+    values = x.new_tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32)
+    return (values[code] * blocks.sign() * scale).view_as(x)
+
+
 def _assert_rel_close(out, reference, tol=0.05):
     reference = reference.float()
     err = (out.float() - reference).norm(dim=-1) / reference.norm(dim=-1).clamp_min(
@@ -202,12 +228,15 @@ _PARITY_RECIPES = [("PRQ1", 16), ("PRQ2", 128), ("PRQ3", 32)] + [
 ]
 
 
+_CASES = [(a, g, False) for a, g in _PARITY_RECIPES] + [("PRQ2", 128, True)]
+
+
 @_GPU_SKIP
 @torch.inference_mode()
-@pytest.mark.parametrize("algo,group", _PARITY_RECIPES)
-def test_prq_dense_gpu_parity(algo, group, tp1):
+@pytest.mark.parametrize("algo,group,hybrid", _CASES)
+def test_prq_dense_gpu_parity(algo, group, hybrid, tp1):
     torch.manual_seed(0)
-    method = prq.ModelOptPrqLinearMethod(algo, group)
+    method = prq.ModelOptPrqLinearMethod(algo, group, hybrid)
     layer = torch.nn.Module()
     with torch.device("cuda"):
         method.create_weights(
@@ -217,24 +246,33 @@ def test_prq_dense_gpu_parity(algo, group, tp1):
     layer.weight.copy_(seeds)
     layer.weight_scale.copy_(scales)
     layer.weight_scale_2.fill_(2.0)
-    with set_current_vllm_config(VllmConfig()):
+    layer.input_scale.fill_(1 / 448)
+    config = VllmConfig()
+    with set_current_vllm_config(config):
         method.process_weights_after_loading(layer)
     assert layer.weight.numel() == 0
     weight = _dequant(seeds, scales, algo, group) * 2
     x = (torch.randn(300, 512, device="cuda") * 0.125).bfloat16()
-    for rows in (1, 300):
-        _assert_rel_close(method.apply(layer, x[:rows]), x[:rows].float() @ weight.T)
+    for rows, a4 in ((17, False), (17, True)) if hybrid else ((1, False), (300, False)):
+        gs = layer.input_scale[0].reciprocal()
+        ref = x[:rows].float() @ weight.T
+        if a4:
+            ref = (_a4(x[:rows], gs) @ weight.T) / gs
+        with set_forward_context(
+            None, config, batch_descriptor=BatchDescriptor(rows, prefill_only=a4)
+        ):
+            _assert_rel_close(method.apply(layer, x[:rows]), ref)
 
 
 @_GPU_SKIP
 @torch.inference_mode()
-@pytest.mark.parametrize("algo,group", _PARITY_RECIPES)
-def test_prq_moe_gpu_graph_parity(algo, group, workspace_init):
-    """Per-expert weight_scale_2 and A16 on both routed projections, eagerly
+@pytest.mark.parametrize("algo,group,hybrid", _CASES)
+def test_prq_moe_gpu_graph_parity(algo, group, hybrid, workspace_init):
+    """Per-expert weight_scale_2 on both routed projections, eagerly
     and in a replayed CUDA graph."""
     torch.manual_seed(0)
     e, h, i, top_k = 4, 512, 256, 2
-    method = prq.ModelOptPrqMoEMethod(_moe_config(h, i, e, top_k), algo, group)
+    method = prq.ModelOptPrqMoEMethod(_moe_config(h, i, e, top_k), algo, group, hybrid)
     layer = torch.nn.Module()
     with torch.device("cuda"):
         method.create_weights(layer, e, h, i, torch.bfloat16)
@@ -248,30 +286,44 @@ def test_prq_moe_gpu_graph_parity(algo, group, workspace_init):
         getattr(layer, name).copy_(value)
     layer.w13_weight_scale_2.copy_(s13[:, None])
     layer.w2_weight_scale_2.copy_(s2)
+    layer.w13_input_scale.fill_(1 / 448)
+    layer.w2_input_scale.fill_(1 / 448)
+    gs = layer.w13_input_scale[0].reciprocal()
     layer.activation = MoEActivation.RELU2_NO_MUL
     layer.apply_router_weight_on_input = False
     layer.global_num_experts, layer.expert_map = e, None
     layer._expert_routing_tables = lambda: None
-    with set_current_vllm_config(VllmConfig()):
+    config = VllmConfig()
+    with set_current_vllm_config(config):
         method.process_weights_after_loading(layer)
     up = _dequant(*w13, algo, group) * s13[:, None, None]
     down = _dequant(*w2, algo, group) * s2[:, None, None]
 
     def reference(x, weights, ids):
-        act = torch.relu(torch.einsum("tk,tjnk->tjn", x.float(), up[ids])) ** 2
-        out = torch.einsum("tjn,tjkn->tjk", act.bfloat16().float(), down[ids])
+        def project(x, weight):
+            inputs = _a4(x, gs) if a4 else x.float()
+            out = torch.einsum("tjk,tjnk->tjn", inputs, weight[ids])
+            return out / gs if a4 else out
+
+        act = torch.relu(project(x[:, None, :], up)) ** 2
+        out = project(act.bfloat16(), down)
         return (out * weights[..., None]).sum(1)
 
-    for tokens in (1, 129):
+    for tokens, a4 in (
+        ((17, False), (17, True)) if hybrid else ((1, False), (129, False))
+    ):
         x = (torch.randn(tokens, h, device="cuda") * 0.125).bfloat16()
         scores = torch.randn(tokens, e, device="cuda", dtype=torch.bfloat16)
         weights, ids, _ = fused_topk(x, scores, top_k, renormalize=False)
 
-        eager = method.apply(layer, x, weights, ids, None, None)
-        _assert_rel_close(eager, reference(x, weights, ids))
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            output = method.apply(layer, x, weights, ids, None, None)
+        with set_forward_context(
+            None, config, batch_descriptor=BatchDescriptor(tokens, prefill_only=a4)
+        ):
+            eager = method.apply(layer, x, weights, ids, None, None)
+            _assert_rel_close(eager, reference(x, weights, ids))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = method.apply(layer, x, weights, ids, None, None)
         x.normal_(std=0.125)
         new_weights, new_ids, _ = fused_topk(x, scores, top_k, renormalize=False)
         weights.copy_(new_weights)

@@ -132,6 +132,7 @@ class QuantizationConfig(ABC):
     """Suffixes of quantization parameters that may be present in the checkpoint but
     not in the model, and should be ignored if unexpected during loading. These are used
     after remapping, so should be in vLLM format (e.g. .q_scale, not .q.scale)."""
+    allow_disaggregated_quantization: bool = False
     online_quantization_config: "OnlineQuantizationConfig | None" = None
 
     def __init__(self):

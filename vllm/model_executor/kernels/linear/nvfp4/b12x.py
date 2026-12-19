@@ -7,6 +7,7 @@ import torch
 
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.config import get_current_vllm_config
+from vllm.forward_context import is_prefill_only
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
@@ -21,6 +22,55 @@ from vllm.utils.b12x import (
 from vllm.utils.b12x import get_b12x_intrinsics as _import_b12x_intrinsics
 
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
+
+
+@torch.library.custom_op("vllm::b12x_disagg_mm", mutates_args=())
+def _b12x_disagg_mm(
+    x: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    input_scale: torch.Tensor,
+    scale_kind: str,
+    handle: int,
+) -> torch.Tensor:
+    # Keep the precision decision inside the op across torch.compile traces.
+    from b12x.gemm.blockscaled._ops import _functional
+
+    return _functional(
+        x,
+        values,
+        scales,
+        global_scale,
+        input_scale,
+        scale_kind,
+        None,
+        handle,
+        "quantized" if is_prefill_only() else "a16",
+    )
+
+
+@_b12x_disagg_mm.register_fake
+def _b12x_disagg_mm_fake(
+    x, values, scales, global_scale, input_scale, scale_kind, handle
+):
+    return x.new_empty((x.shape[0], values.shape[0]))
+
+
+def b12x_disagg_mm(x, packed, plan, input_scale, bias=None):
+    from b12x.gemm.blockscaled._a16 import _weight_parts
+
+    values, scales, global_scale, _ = _weight_parts(packed)
+    out = _b12x_disagg_mm(
+        x,
+        values,
+        scales,
+        global_scale,
+        input_scale,
+        packed.global_scale_kind,
+        plan.handle,
+    )
+    return out if bias is None else out + bias
 
 
 def _apply_b12x_nvfp4_linear(
@@ -148,6 +198,10 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
     """BF16 x NVFP4 GEMM without activation quantization."""
 
     @classmethod
+    def _supports_disagg_quant(cls) -> bool:
+        return True
+
+    @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
         act_dtype = config.act_dtype if config is not None else None
         if act_dtype not in (None, torch.bfloat16):
@@ -178,7 +232,8 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
             in_features=packed.in_features,
             padded_in_features=packed.padded_in_features,
             out_features=packed.out_features,
-            activation_mode="a16",
+            activation_mode="quantized" if self.disagg_quant else "a16",
+            activation_scale_available=self.disagg_quant,
             global_scale_kind=packed.global_scale_kind,
         )
         # A weight reload keeps the prepared plan when the shapes are unchanged.
@@ -187,7 +242,10 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
             getattr(planned, name) != value for name, value in query_fields.items()
         ):
             query, plan = plan_b12x_blockscaled(
-                blockscaled, get_current_vllm_config(), query_fields
+                blockscaled,
+                get_current_vllm_config(),
+                query_fields,
+                **({"prepare_both_modes": True} if self.disagg_quant else {}),
             )
             layer.b12x_nvfp4_plan = plan
             layer.b12x_nvfp4_plan_query = query
@@ -208,6 +266,16 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                     device=layer.weight.device,
                 )
                 self.apply_weights(layer, source)
+                if self.disagg_quant:
+                    api = _import_b12x_blockscaled()
+                    assert api is not None
+                    api.mm(
+                        source,
+                        layer.b12x_nvfp4_packed_weight,
+                        plan=plan,
+                        activation_global_scale=layer.input_global_scale_inv,
+                        required_mode="quantized",
+                    )
 
         return B12xWarmupUnit(
             name="NVFP4 W4A16",
@@ -240,14 +308,16 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                 "not supported on this backend: keep them unquantized or use "
                 "another --linear-backend."
             )
-        output = blockscaled.mm(
-            x_2d,
-            layer.b12x_nvfp4_packed_weight,
-            plan=layer.b12x_nvfp4_plan,
-            required_mode="a16",
-        )
-        if bias is not None:
-            output = output + bias
+        packed = layer.b12x_nvfp4_packed_weight
+        plan = layer.b12x_nvfp4_plan
+        if self.disagg_quant:
+            output = b12x_disagg_mm(
+                x_2d, packed, plan, layer.input_global_scale_inv, bias
+            )
+        else:
+            output = blockscaled.mm(
+                x_2d, packed, plan=plan, required_mode="a16", bias=bias
+            )
         return output.view(*x.shape[:-1], layer.weight.shape[0])
 
 

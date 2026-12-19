@@ -4,6 +4,7 @@
 import torch
 
 from vllm._custom_ops import scaled_fp4_quant
+from vllm.forward_context import is_prefill_only
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
 )
@@ -29,8 +30,41 @@ from vllm.utils.flashinfer import (
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 
 
+# Read batch metadata inside the op so torch.compile cannot specialize on it.
+@torch.library.custom_op("vllm::cutedsl_dynamic_nvfp4", mutates_args=())
+def _cutedsl_dynamic_nvfp4(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    input_scale_inv: torch.Tensor,
+    alpha: torch.Tensor,
+) -> torch.Tensor:
+    if not is_prefill_only():
+        from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
+
+        return flashinfer_mm_bf16_fp4(x, weight, scale, global_scale)
+
+    packed, scales = scaled_fp4_quant(x, input_scale_inv, is_sf_swizzled_layout=True)
+    # View the SM100 W4A16 descriptor as swizzled E4M3 rows.
+    cols = weight.shape[1] // 8
+    scale = scale.as_strided((scale.numel() // cols, cols), (cols, 1))
+    return flashinfer_scaled_fp4_mm(
+        packed, weight, scales, scale, alpha, x.dtype, backend="cute-dsl"
+    )
+
+
+@_cutedsl_dynamic_nvfp4.register_fake
+def _cutedsl_dynamic_nvfp4_fake(x, weight, scale, global_scale, input_scale_inv, alpha):
+    return x.new_empty((x.shape[0], weight.shape[0]))
+
+
 class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
     """BF16 x NVFP4 GEMM via FlashInfer's CuTe-DSL backend."""
+
+    @classmethod
+    def _supports_disagg_quant(cls) -> bool:
+        return current_platform.is_device_capability_family(100)
 
     @classmethod
     def is_supported(
@@ -104,12 +138,22 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
         from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
 
-        out = flashinfer_mm_bf16_fp4(
-            x_2d,
-            layer.weight,
-            layer.weight_scale,
-            layer.weight_global_scale,
-        )
+        if self.disagg_quant:
+            out = _cutedsl_dynamic_nvfp4(
+                x_2d,
+                layer.weight,
+                layer.weight_scale,
+                layer.weight_global_scale,
+                layer.input_global_scale_inv,
+                layer.alpha,
+            )
+        else:
+            out = flashinfer_mm_bf16_fp4(
+                x_2d,
+                layer.weight,
+                layer.weight_scale,
+                layer.weight_global_scale,
+            )
         out = slice_nvfp4_output(out, output_size)
         if bias is not None:
             out = out + bias
