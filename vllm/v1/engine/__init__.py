@@ -439,6 +439,8 @@ class EngineCoreRequestType(enum.Enum):
     WAKEUP = b"\x05"
     # Enter fault recovery at a busy-loop step boundary.
     FT_PAUSE = b"\x06"
+    # Sentinel raised by the input socket thread when it cannot continue.
+    INPUT_THREAD_FAILED = b"\x07"
 
 
 class ReconfigureDistributedRequest(msgspec.Struct):

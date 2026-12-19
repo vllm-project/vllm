@@ -134,6 +134,50 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
+def _decode_add_request(
+    decoder: MsgpackDecoder, data_frames: Sequence[bytestr]
+) -> EngineCoreRequest | RequestError:
+    try:
+        return decoder.decode(data_frames)
+    except Exception as e:
+        message = "Failed to deserialize ADD request."
+        logger.exception(message)
+        if isinstance(e, msgspec.ValidationError):
+            return RequestError(code="validation_error", message=str(e))
+        return RequestError(code="internal_error", message=message)
+
+
+def _recover_add_request_metadata(
+    data_frames: Sequence[bytestr],
+    num_clients: int,
+) -> tuple[str, int] | None:
+    """Recover routing metadata from an ADD payload after typed decoding fails."""
+    if not data_frames:
+        logger.error("Cannot recover ADD request metadata: payload has no frames.")
+        return None
+
+    try:
+        payload = msgspec.msgpack.decode(data_frames[0])
+        if not isinstance(payload, list) or not payload:
+            raise ValueError("payload is not a non-empty array")
+
+        request_id = payload[0]
+        if not isinstance(request_id, str):
+            raise ValueError("request_id is not a string")
+
+        client_index = 0
+        client_index_pos = EngineCoreRequest.__struct_fields__.index("client_index")
+        if len(payload) > client_index_pos:
+            client_index = payload[client_index_pos]
+        if type(client_index) is not int or not 0 <= client_index < num_clients:
+            raise ValueError("client_index does not identify an output client")
+
+        return request_id, client_index
+    except Exception:
+        logger.exception("Failed to recover ADD request metadata; dropping it.")
+        return None
+
+
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
@@ -1367,6 +1411,7 @@ _INPUTS_HANDLED_DURING_STEP = (
     EngineCoreRequestType.ADD,
     EngineCoreRequestType.ABORT,
     EngineCoreRequestType.EXECUTOR_FAILED,
+    EngineCoreRequestType.INPUT_THREAD_FAILED,
     EngineCoreRequestType.WAKEUP,
 )
 # While waiting for a step's output, how long to busy-poll for new inputs
@@ -1487,7 +1532,7 @@ class EngineCoreProc(EngineCore):
             # Threads handle Socket <-> Queues and core_busy_loop uses Queue.
             ready_event = threading.Event()
             input_thread = threading.Thread(
-                target=self.process_input_sockets,
+                target=self._run_input_socket_thread,
                 args=(
                     addresses.inputs,
                     addresses.coordinator_input,
@@ -1529,6 +1574,23 @@ class EngineCoreProc(EngineCore):
                 refusal := self.checkpoint_prepare()
             ):
                 raise RuntimeError(refusal)
+
+    def _run_input_socket_thread(
+        self,
+        input_addresses: list[str],
+        coord_input_address: str | None,
+        identity: bytes,
+        ready_event: threading.Event,
+    ) -> None:
+        try:
+            self.process_input_sockets(
+                input_addresses, coord_input_address, identity, ready_event
+            )
+        except BaseException:
+            logger.exception("EngineCore input socket thread failed.")
+            self.input_queue.put_nowait(
+                (EngineCoreRequestType.INPUT_THREAD_FAILED, None)
+            )
 
     @contextmanager
     def _perform_handshakes(
@@ -2108,6 +2170,8 @@ class EngineCoreProc(EngineCore):
                     timeout=self.ft_sentinel.engine_recovery_timeout_sec,
                 )
                 raise FaultTolerancePause
+        elif request_type == EngineCoreRequestType.INPUT_THREAD_FAILED:
+            raise RuntimeError("Input socket thread failed.")
         else:
             logger.error(
                 "Unrecognized input request type encountered: %s", request_type
@@ -2391,7 +2455,10 @@ class EngineCoreProc(EngineCore):
                     # Deserialize the request data.
                     request: Any
                     if request_type == EngineCoreRequestType.ADD:
-                        req: EngineCoreRequest = add_request_decoder.decode(data_frames)
+                        req = _decode_add_request(add_request_decoder, data_frames)
+                        if isinstance(req, RequestError):
+                            self._handle_add_decode_error(data_frames, req)
+                            continue
                         try:
                             request = self.preprocess_add_request(req)
                         except MultiModalCacheMissError as e:
@@ -2555,6 +2622,18 @@ class EngineCoreProc(EngineCore):
             "Unexpected error pre-processing request %s", request.request_id
         )
         self._send_error_outputs_to_client([request.request_id], request.client_index)
+
+    def _handle_add_decode_error(
+        self, data_frames: Sequence[bytestr], error: RequestError
+    ) -> None:
+        """Report a decode failure when the request can still be identified."""
+        if metadata := _recover_add_request_metadata(
+            data_frames, len(self.addresses.outputs)
+        ):
+            request_id, client_index = metadata
+            self._send_finish_outputs_to_client(
+                [request_id], client_index, FinishReason.ERROR, error
+            )
 
     def _handle_request_validation_error(
         self, request: EngineCoreRequest, error: VLLMValidationError
