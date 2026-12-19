@@ -854,6 +854,12 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         return not self.connector_config.layerwise
 
     @property
+    def start_load_kv_before_forward(self) -> bool:
+        # Non-layerwise start_load_kv() only enqueues onto background loops;
+        # keep layerwise draining in post_forward().
+        return not self.connector_config.layerwise
+
+    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         # A decode pulls the unhashed blocks of every transfer group, so the
         # recurrent-state slot arrives even when the attention prefix is local.

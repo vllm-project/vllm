@@ -285,6 +285,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.supports_transfer_polling for c in self._connectors
         )
 
+    @property
+    def start_load_kv_before_forward(self) -> bool:
+        return bool(self._connectors) and all(
+            c.start_load_kv_before_forward for c in self._connectors
+        )
+
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
