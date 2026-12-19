@@ -8,6 +8,7 @@ This directory used to contain vLLM's benchmark scripts and utilities for perfor
 - **Throughput benchmarks**: Scripts for testing offline batch inference performance
 - **Specialized benchmarks**: Tools for testing specific features like structured output, prefix caching, long document QA, request prioritization, and multi-modal inference
 - **Dataset utilities**: Framework for loading and sampling from various benchmark datasets (ShareGPT, HuggingFace datasets, synthetic data, etc.)
+- [HiSparse layer-wide LRU A/B](hisparse/README.md)
 
 ## Usage
 

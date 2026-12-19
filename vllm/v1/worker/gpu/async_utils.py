@@ -128,6 +128,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        kv_step_error: torch.Tensor | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -144,6 +145,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
+        self._kv_step_error_gpu = kv_step_error
         if check_ep_fault:
             # Computed on the main stream: the copy stream only carries copies.
             self._has_fault_gpu = get_ep_all2all_manager().query_fault()
@@ -191,6 +193,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 )
             if self._has_fault_gpu is not None:
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
+            self._kv_step_error = (
+                async_copy_to_np(kv_step_error) if kv_step_error is not None else None
+            )
             self.copy_event.record(copy_stream)
 
     def wait_for_stream(self, main_stream: torch.Stream) -> None:
@@ -206,6 +211,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 # Include transfers that finished while the GPU ran this step.
                 # On failure, they are reported with the step's KV output.
                 self.take_kv_transfer_results(self.model_runner_output)
+        if self._kv_step_error is not None and self._kv_step_error.item() != 0:
+            raise RuntimeError("KV connector rejected the decode step on the GPU")
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.

@@ -619,6 +619,81 @@ def test_scheduled_prefix_hit_publishes_revived_copies():
     assert core_row[:3] == [0, 0, 0]
 
 
+@pytest.mark.cpu_test
+def test_hisparse_late_prefix_hit_tracks_only_allocated_blocks():
+    """A late prefix hit must preserve the shared host pages' epochs."""
+    from tests.v1.core.test_prefix_caching import (
+        HISPARSE_BLOCK_SIZE,
+        make_hisparse_kv_cache_manager,
+        make_request,
+        sha256,
+    )
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+
+    init_none_hash(sha256)
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    coordinator = get_hisparse_coordinator(manager)
+    scheduler = HiSparseConnectorScheduler(
+        async_speculative=False,
+        layer_lru=True,
+    )
+    scheduler.bind_coordinator(coordinator)
+
+    tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
+
+    def schedule(request, num_computed_tokens):
+        scheduler.requests[request.request_id] = request
+        request.num_computed_tokens = num_computed_tokens
+        output = SchedulerOutput.make_empty()
+        output.scheduled_new_reqs.append(
+            NewRequestData.from_request(
+                request,
+                manager.get_block_ids(request.request_id),
+                tokens,
+            )
+        )
+        num_new_tokens = len(tokens) - num_computed_tokens
+        output.num_scheduled_tokens = {request.request_id: num_new_tokens}
+        output.total_num_scheduled_tokens = num_new_tokens
+        return scheduler.build_connector_meta(output)
+
+    # A allocates four host pages.
+    a = make_request("a", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert manager.allocate_slots(a, num_new_tokens=len(tokens))
+
+    first = schedule(a, 0)
+    assert len(first.host_block_ids) == 4
+    assert set(first.allocated_host_block_ids) == set(first.host_block_ids)
+
+    # Complete the transfers so the prefix becomes available to B.
+    if first.command is not None:
+        counts = {transfer.transfer_id: 1 for transfer in first.command.page_transfers}
+        coordinator.update_transfers(counts, counts)
+
+    # B joins one step later and reuses three host pages.
+    b = make_request("b", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    blocks, num_computed, _ = manager.get_computed_blocks(b)
+    assert num_computed == 3 * HISPARSE_BLOCK_SIZE
+
+    assert manager.allocate_slots(
+        b,
+        num_new_tokens=len(tokens) - num_computed,
+        num_new_computed_tokens=num_computed,
+        new_computed_blocks=blocks,
+    )
+
+    second = schedule(b, num_computed)
+
+    shared = set(first.host_block_ids) & set(second.host_block_ids)
+    allocated = set(second.allocated_host_block_ids)
+
+    assert len(shared) == 3
+    assert len(allocated) == 1
+    assert shared.isdisjoint(allocated)
+    assert allocated == set(second.host_block_ids) - shared
+
+
 def test_residency_updates_persist_by_state_row():
     """Updates name requests by batch row but are stored by state row.
 
