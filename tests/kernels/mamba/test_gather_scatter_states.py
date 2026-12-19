@@ -130,3 +130,43 @@ def test_one_variant_for_every_batch_layout():
         now = [len(k.device_caches[dev][0]) for k in kernels]
         assert counts is None or now == counts
         counts = now
+
+
+def test_gather_and_scatter_int64_batch_offset():
+    """Row offset `batch_idx * row_size` / `batch_idx * stride_src_batch`
+    must use 64-bit arithmetic so batches exceeding 2**31 elements do not
+    overflow int32 and trigger illegal memory access."""
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    # 2048 * 1_048_576 == 2**31 (first int32 overflow index); ~4 GiB in bf16.
+    batch = 2049
+    row_size = 1 << 20
+
+    # Slot 0 is NULL_BLOCK_ID; use non-null slots 1 and 2 for scatter targets.
+    state = torch.empty((3, row_size), dtype=torch.bfloat16, device="cuda")
+    state[0].zero_()
+    state[1].fill_(1.25)
+    state[2].fill_(3.5)
+
+    # 1) gather_initial_states: output_ptr + batch_idx * row_size
+    indices = torch.ones(batch, dtype=torch.int32, device="cuda")
+    indices[-1] = 2
+    has = torch.ones(batch, dtype=torch.bool, device="cuda")
+    has[1] = False
+
+    out = gather_initial_states(state, indices, has)
+    torch.testing.assert_close(out[0], state[1], atol=0, rtol=0)
+    torch.testing.assert_close(out[1], torch.zeros_like(state[0]), atol=0, rtol=0)
+    torch.testing.assert_close(out[-1], state[2], atol=0, rtol=0)
+
+    # 2) scatter_states: src_ptr + batch_idx * stride_src_batch
+    dst = torch.zeros_like(state)
+    scatter_indices = torch.full(
+        (batch,), NULL_BLOCK_ID, dtype=torch.int32, device="cuda"
+    )
+    scatter_indices[0] = 1
+    scatter_indices[-1] = 2
+    scatter_states(dst, out, scatter_indices)
+    torch.testing.assert_close(dst[NULL_BLOCK_ID], state[0], atol=0, rtol=0)
+    torch.testing.assert_close(dst[1], state[1], atol=0, rtol=0)
+    torch.testing.assert_close(dst[2], state[2], atol=0, rtol=0)
