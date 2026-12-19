@@ -115,15 +115,10 @@ async def abort_requests(raw_request: Request) -> JSONResponse:
             status_code=400, detail="Request body must be a JSON object"
         )
 
-    request_ids = body.get("request_ids")
-    if isinstance(request_ids, str):
-        if not request_ids:
-            raise HTTPException(
-                status_code=400,
-                detail="request_ids must be a non-empty string or a list of strings",
-            )
+    request_ids = body.get("request_ids", [])
+    if isinstance(request_ids, str) and request_ids:
         request_ids = [request_ids]
-    elif request_ids is not None and not is_list_of(request_ids, str, check="all"):
+    elif not is_list_of(request_ids, str, check="all"):
         raise HTTPException(
             status_code=400,
             detail="request_ids must be a non-empty string or a list of strings",
