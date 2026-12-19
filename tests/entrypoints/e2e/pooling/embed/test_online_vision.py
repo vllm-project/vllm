@@ -15,15 +15,16 @@ import pytest
 import requests
 from transformers import AutoProcessor
 
-from tests.utils import VLLM_PATH, RemoteOpenAIServer
+from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.pooling.embed.protocol import EmbeddingResponse
 from vllm.multimodal.media import MediaWithBytes
 from vllm.multimodal.utils import encode_image_url, fetch_image
+from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
 
 MODEL_NAME = "TIGER-Lab/VLM2Vec-Full"
 MAXIMUM_IMAGES = 2
 
-vlm2vec_jinja_path = VLLM_PATH / "examples/pooling/embed/template/vlm2vec_phi3v.jinja"
+vlm2vec_jinja_path = CHAT_TEMPLATES_DIR / "vlm2vec_phi3v.jinja"
 assert vlm2vec_jinja_path.exists()
 
 # Test different image extensions (JPG/PNG) and formats (gray/RGB/RGBA)

@@ -271,7 +271,7 @@ With `--tokenizer-mode cohere`, configure custom templates with
 `--chat-template`. This mode rejects template source in HTTP requests,
 even when `--trust-request-chat-template` is enabled.
 
-vLLM community provides a set of chat templates for popular models. You can find them under the [examples](../../../examples) directory.
+vLLM community provides a set of chat templates for popular models. They ship with vLLM in [vllm/transformers_utils/chat_templates](../../../vllm/transformers_utils/chat_templates) and can be passed to `--chat-template` by file name, e.g. `--chat-template tool_chat_template_hermes.jinja`.
 
 In Hugging Face chat templates, the Rust frontend's `strftime_now` preserves
 unknown directives such as `%Q` and a trailing `%` literally. Python's handling

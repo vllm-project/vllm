@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 import vllm.entrypoints.common.cli_args as cli_args_module
-from tests.utils import VLLM_PATH
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
@@ -16,6 +15,7 @@ from vllm.entrypoints.common.cli_args import (
 )
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm.exceptions import VLLMValidationError
+from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 LORA_MODULE = {
@@ -23,7 +23,7 @@ LORA_MODULE = {
     "path": "/path/to/module2",
     "base_model_name": "llama",
 }
-CHATML_JINJA_PATH = VLLM_PATH / "examples/template_chatml.jinja"
+CHATML_JINJA_PATH = CHAT_TEMPLATES_DIR / "template_chatml.jinja"
 assert CHATML_JINJA_PATH.exists()
 
 

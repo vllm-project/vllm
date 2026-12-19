@@ -375,7 +375,7 @@ Start the server:
 ```shell
 vllm serve nvidia/llama-nemotron-embed-vl-1b-v2 \
     --trust-remote-code \
-    --chat-template examples/pooling/embed/template/nemotron_embed_vl.jinja
+    --chat-template nemotron_embed_vl.jinja
 ```
 
 !!! note
@@ -440,7 +440,7 @@ vllm serve nvidia/llama-nemotron-rerank-vl-1b-v2 \
 
 !!! note
     The checkpoint declares its score template in its Sentence Transformers config, so vLLM applies it automatically (see [Templates declared by Sentence Transformers checkpoints](scoring.md#templates-declared-by-sentence-transformers-checkpoints)).
-    Revisions older than October 2026 need `--chat-template examples/pooling/score/template/nemotron-vl-rerank.jinja`.
+    Revisions older than October 2026 need `--chat-template nemotron-vl-rerank.jinja`.
 
 Score a text query against an image document:
 
