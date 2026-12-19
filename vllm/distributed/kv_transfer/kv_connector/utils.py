@@ -946,6 +946,20 @@ class TransferTopology:
             every `shared`-th of ours  | 0                 | 1                 |
             remote DCP groups          | group 0 | group 1 | group 2 | group 3 |
         """
+        return [
+            rank
+            for dcp_group in self._handshake_target_groups(
+                remote_tp_size, remote_dcp_size
+            )
+            for rank in range(
+                dcp_group * remote_dcp_size, (dcp_group + 1) * remote_dcp_size
+            )
+            if self.shares_blocks(rank, remote_dcp_size)
+        ]
+
+    def _handshake_target_groups(
+        self, remote_tp_size: int, remote_dcp_size: int
+    ) -> range:
         if remote_tp_size % remote_dcp_size:
             raise NotImplementedError(
                 f"A remote of tensor parallel size {remote_tp_size} cannot have "
@@ -958,24 +972,35 @@ class TransferTopology:
             f"Local tensor parallel size {self.tp_size} and remote tensor "
             f"parallel size {remote_tp_size} are not divisible by one another."
         )
-        dcp_groups = range(
+        return range(
             place * num_dcp_groups // num_places,
             cdiv((place + 1) * num_dcp_groups, num_places),
         )
-        return [
-            rank
-            for dcp_group in dcp_groups
-            for rank in range(
-                dcp_group * remote_dcp_size, (dcp_group + 1) * remote_dcp_size
-            )
-            if self.shares_blocks(rank, remote_dcp_size)
-        ]
 
     def shares_blocks(self, remote_rank: int, remote_dcp_size: int) -> bool:
         """Whether a remote rank holds blocks of a request that this rank
         holds too."""
         shared = math.gcd(self.dcp_size, remote_dcp_size)
         return (remote_rank % remote_dcp_size - self.dcp_rank) % shared == 0
+
+    def is_handshake_target_rank(
+        self, remote_tp_rank: int, remote_tp_size: int, remote_dcp_size: int = 1
+    ) -> bool:
+        """Return whether a remote rank pairs with this rank, without a list."""
+        if (
+            type(remote_tp_rank) is not int
+            or type(remote_tp_size) is not int
+            or type(remote_dcp_size) is not int
+            or remote_tp_size < 1
+            or remote_dcp_size < 1
+            or not 0 <= remote_tp_rank < remote_tp_size
+        ):
+            return False
+
+        groups = self._handshake_target_groups(remote_tp_size, remote_dcp_size)
+        return remote_tp_rank // remote_dcp_size in groups and self.shares_blocks(
+            remote_tp_rank, remote_dcp_size
+        )
 
     def dcp_consumer_count(self, remote_tp_size: int, remote_dcp_size: int) -> int:
         """How many local ranks (in aggregate) read from a given remote rank.

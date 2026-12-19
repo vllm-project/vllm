@@ -323,7 +323,8 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
     ) -> None:
         """How many reader workers a set of blocks is served to."""
         expected = self._expected_peer_workers(
-            self.transfer_topo.handshake_target_ranks(reader_tp_size), reader_pp_size
+            len(self.transfer_topo.handshake_target_ranks(reader_tp_size)),
+            reader_pp_size,
         )
         if send_meta.need_send and send_meta.need_send != expected:
             raise RuntimeError(
