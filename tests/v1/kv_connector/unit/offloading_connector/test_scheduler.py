@@ -6786,11 +6786,13 @@ def test_async_load_fences_block_writes(
     )
     load_destinations = set(load.dst_spec.block_ids.tolist())
     reserved_blocks = set(reserved_group_blocks) - load_destinations - {0}
-    overlapping_stores = {
-        store_id
-        for store_id, sources in sources_by_job.items()
-        if sources & reserved_blocks
-    }
+
+    def stores_overwritten_by(blocks: set[int]) -> set[int]:
+        return {
+            store_id for store_id, sources in sources_by_job.items() if sources & blocks
+        }
+
+    overlapping_stores = stores_overwritten_by(reserved_blocks)
     assert overlapping_stores
     assert all(
         sources.isdisjoint(load_destinations) for sources in sources_by_job.values()
@@ -6799,7 +6801,10 @@ def test_async_load_fences_block_writes(
         assert layout == "gdn-mtp"
         assert load.sync
         assert consumer.request_id in output.num_scheduled_tokens
-        assert metadata.jobs_to_flush == overlapping_stores
+        consumer_blocks = scheduler.kv_cache_manager.get_block_ids(consumer.request_id)
+        assert metadata.jobs_to_flush == stores_overwritten_by(
+            set().union(*consumer_blocks)
+        )
         return
     assert not load.sync
     assert not output.num_scheduled_tokens
@@ -6833,7 +6838,9 @@ def test_async_load_fences_block_writes(
         assert new_req.replay_start == 4
         assert reserved_blocks.issubset(new_req.block_ids[1])
     assert metadata.jobs_to_flush == (
-        set() if store_finishes_during_load else overlapping_stores
+        set()
+        if store_finishes_during_load
+        else stores_overwritten_by(set().union(*new_req.block_ids))
     )
 
 
@@ -9032,11 +9039,10 @@ def test_request_finished_mixed_full_attn_and_sliding_window(
         ),
     ]
 
-    # Use 4 GPU blocks (2 per group) so run 2 reuses the same blocks,
-    # triggering a fence-based flush.
+    # One null block and one per group force both stored blocks to be reused.
     runner = request_runner(
         block_size=block_size,
-        num_gpu_blocks=4,
+        num_gpu_blocks=3,
         async_scheduling=False,
         kv_cache_groups=kv_cache_groups,
     )
@@ -9096,7 +9102,7 @@ def test_request_finished_mixed_full_attn_and_sliding_window(
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_stored=((0, 0), (1, 0)),
-        expected_flushed=((1, 0),),
+        expected_flushed=((0, 0), (1, 0)),
     )
 
     # Verify fence is empty after full lifecycle (cleanup happened).
