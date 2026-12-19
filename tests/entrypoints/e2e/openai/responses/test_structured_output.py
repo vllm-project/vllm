@@ -6,6 +6,18 @@ import openai
 import pytest
 from pydantic import BaseModel
 
+from vllm.platforms import current_platform
+
+
+@pytest.fixture(scope="module")
+def default_server_args(default_server_args):
+    # ROCM_ATTN defaults to 16-token KV blocks, so the prompt repeated across
+    # this module gets a prefix-cache hit that perturbs greedy decoding.
+    # 64 is the engine default, which the other backends use.
+    if current_platform.is_rocm():
+        return [*default_server_args, "--block-size", "64"]
+    return default_server_args
+
 
 @pytest.mark.asyncio
 async def test_structured_output(client: openai.AsyncOpenAI):
