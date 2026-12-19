@@ -10,7 +10,9 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
-from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import _sigmoid_gate_mul_kernel
+from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import (
+    _run_sigmoid_gate_mul,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -158,7 +160,12 @@ def qsa_nvfp4_workspace_size(
     device: torch.device,
     split_kv: bool,
 ) -> int:
-    """Size scratch from geometry without allocating full Q or KV tensors."""
+    """Size scratch from geometry without allocating full Q or KV tensors.
+
+    PrimTS plans NVFP4 attention with BF16 Q/out; FP16 models promote at the
+    boundary in `qsa_nvfp4_primts_attention`, so the BF16 placeholder matches
+    every planned launch.
+    """
     from flashinfer.attention.prims_ts import (
         get_q_token_kv_block_sparse_workspace_size,
     )
@@ -186,6 +193,7 @@ def qsa_nvfp4_workspace_size(
         group_size=group,
         kv_block_size=compress_ratio,
         split_kv=split_kv,
+        out_dtype=torch.bfloat16,
     )
 
 
@@ -302,6 +310,8 @@ def build_qsa_nvfp4_primts_metadata(
         num_kv_heads,
         num_compute_units(device.index),
     )
+    # PrimTS NVFP4 accepts BF16/FP8 Q and BF16 out; FP16 models promote at
+    # the attention boundary, so metadata is always sized for BF16 Q.
     group = primts_decode.suggest_q_token_kv_block_sparse_group_size(
         *group_args,
         head_dim=head_dim,
@@ -373,6 +383,22 @@ _primts_plans: OrderedDict[tuple, _QSAPrimTSPlan] = OrderedDict()
 _primts_prefill_plans: OrderedDict[tuple, _QSAPrimTSPlan] = OrderedDict()
 
 
+def _nvfp4_q_out(
+    q: torch.Tensor, out: torch.Tensor, gate: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Promote FP16 Q/out to BF16 for FlashInfer's NVFP4 backends."""
+    if q.dtype not in (torch.float16, torch.bfloat16) or not (
+        out.dtype == q.dtype == gate.dtype
+    ):
+        raise NotImplementedError("NVFP4 QSA requires matching FP16 or BF16 Q/out/gate")
+    if q.dtype == torch.bfloat16:
+        return q, out
+    return (
+        q.to(torch.bfloat16).contiguous(),
+        torch.empty(out.shape, dtype=torch.bfloat16, device=out.device),
+    )
+
+
 def qsa_nvfp4_paged_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -386,40 +412,38 @@ def qsa_nvfp4_paged_attention(
     out: torch.Tensor,
     gate: torch.Tensor,
 ) -> None:
-    """NVFP4 QSA paged attention via FlashInfer's default backend (SM80-90)."""
+    """NVFP4 QSA paged attention via FlashInfer's default backend."""
     from flashinfer.sparse import qsa_sparse_paged_attention
 
-    from ..qsa_hisparse import expand_qsa_block_indices
-    from .qsa_indexer import qsa_selection_width
+    from ..qsa_hisparse import expand_qsa_logical_indices
 
-    output_width = qsa_selection_width(block_ids.shape[1], compress_ratio)
-    logical_indices = torch.empty(
-        (q.shape[0], output_width + 1), dtype=torch.int32, device=q.device
-    )
-    expand_qsa_block_indices(
-        block_ids,
-        positions,
-        compress_ratio,
-        logical_indices[:, :-1],
-        valid_counts_out=logical_indices[:, -1],
-    )
+    logical_indices = expand_qsa_logical_indices(block_ids, positions, compress_ratio)
+    gate_view = gate.reshape_as(q).contiguous()
+    q_arg, out_arg = _nvfp4_q_out(q, out, gate)
+    # FlashInfer's default NVFP4 backend requires BF16 Q/out/gate and its gate
+    # is applied in BF16. Use sigmoid(32) == 1 (exact in FP32/BF16) for FP16
+    # models, then apply the FP32 gate after copying back the BF16 result.
+    gate_arg = gate_view if out_arg is out else torch.full_like(q_arg, 32.0)
     data_dim = q.shape[2] // 2
     qsa_sparse_paged_attention(
-        q,
+        q_arg,
         k[..., :data_dim],
         v[..., :data_dim],
         logical_indices,
         table,
         token_to_req,
         is_prefill,
-        out,
+        out_arg,
         1.0,
         1.0,
-        output_gate=gate.reshape_as(q).contiguous(),
+        output_gate=gate_arg,
         k_sf=k[..., data_dim:].view(torch.float8_e4m3fn),
         v_sf=v[..., data_dim:].view(torch.float8_e4m3fn),
         backend="default",
     )
+    if out_arg is not out:
+        out.copy_(out_arg)
+        _run_sigmoid_gate_mul(out, gate_view)
 
 
 def qsa_nvfp4_primts_attention(
@@ -438,6 +462,7 @@ def qsa_nvfp4_primts_attention(
     *,
     force_single_query: bool = False,
 ) -> None:
+    """NVFP4 QSA PrimTS attention."""
     rows, q_heads, dim = q.shape
     _, page, kv_heads, _ = k.shape
     max_seq_len = metadata.max_seq_len
@@ -446,9 +471,10 @@ def qsa_nvfp4_primts_attention(
     splits = not is_prefill
     group = 1 if force_single_query else metadata.group
     routes = rows if force_single_query else metadata.routes
-    if group == 1:
-        q = q.view(rows, 1, 1, q_heads, dim)
-    primts_out = out.view_as(q)
+    # PrimTS NVFP4 plans BF16 Q/out; FP16 models promote at the boundary.
+    q_primts, primts_out_full = _nvfp4_q_out(q, out, gate)
+    q_arg = q_primts.view(rows, 1, 1, q_heads, dim) if group == 1 else q_primts
+    primts_out = primts_out_full.view_as(q_arg)
 
     key = (
         metadata.cache_group,
@@ -468,7 +494,7 @@ def qsa_nvfp4_primts_attention(
         routes,
         rows,
         metadata.query_layout if group > 1 else (),
-        q.stride(),
+        q_arg.stride(),
         primts_out.stride(),
         block_ids.stride(),
         token_to_req.stride(),
@@ -525,9 +551,9 @@ def qsa_nvfp4_primts_attention(
             group_size=group,
             packed_query=indptr is not None,
             split_kv=splits,
-            q_dtype=q.dtype,
+            q_dtype=q_arg.dtype,
             kv_dtype=k.dtype,
-            out_dtype=out.dtype,
+            out_dtype=primts_out_full.dtype,
         )
         plan = _QSAPrimTSPlan(wrapper, indptr)
         plans[key] = plan
@@ -543,7 +569,7 @@ def qsa_nvfp4_primts_attention(
         plans.move_to_end(key)
 
     plan.wrapper.run(
-        q,
+        q_arg,
         (k_hnd, v_hnd),
         table,
         block_ids,
@@ -556,14 +582,9 @@ def qsa_nvfp4_primts_attention(
     )
     if torch.cuda.is_current_stream_capturing():
         plan.captured = True
-    _sigmoid_gate_mul_kernel[(cdiv(out.numel(), 2048),)](
-        out,
-        gate,
-        out.numel(),
-        BLOCK=2048,
-        launch_pdl=current_platform.is_arch_support_pdl(),
-        num_warps=4,
-    )
+    if primts_out_full is not out:
+        out.copy_(primts_out_full)
+    _run_sigmoid_gate_mul(out, gate)
     logger.info_once("Qwen4Exp QSA is using PrimTS with inline QAT NVFP4 KV.")
 
 

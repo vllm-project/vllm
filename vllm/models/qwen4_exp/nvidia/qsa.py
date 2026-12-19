@@ -65,7 +65,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
+from ..common.qsa_indexer import QSA_DTYPES, QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .ops.qsa_flashinfer import (
     GROUP_SIZE,
@@ -75,6 +75,7 @@ from .ops.qsa_flashinfer import (
     qsa_sparse_paged_prefill,
 )
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
+from .ops.qsa_native import has_small_shared_memory
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
     build_qsa_nvfp4_primts_metadata,
@@ -91,6 +92,15 @@ from .qsa_hisparse import (
     run_hisparse_qsa_attention,
 )
 from .qsa_indexer import QSAIndexer
+
+_QSA_CACHE_DTYPES: tuple[CacheDType, ...] = (
+    "auto",
+    "float16",
+    "bfloat16",
+    "fp8",
+    "fp8_e4m3",
+    "nvfp4",
+)
 
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
@@ -212,6 +222,12 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             vllm_config.parallel_config
         )
         self.is_nvfp4 = kv_cache_spec.kv_quant_mode.is_nvfp4
+        q_dtype = (
+            torch.float8_e4m3fn
+            if kv_cache_spec.dtype == torch.uint8
+            else vllm_config.model_config.dtype
+        )
+        out_dtype = vllm_config.model_config.dtype
         self.use_flashinfer = not self.is_nvfp4 and is_flashinfer_qsa_supported(
             kv_cache_spec.dtype,
             self.block_size,
@@ -219,6 +235,8 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             kv_cache_spec.head_size,
             num_heads,
             kv_cache_spec.num_kv_heads,
+            q_dtype=q_dtype,
+            out_dtype=out_dtype,
         )
         if not self.use_flashinfer and not self.is_nvfp4:
             return
@@ -271,6 +289,8 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             block_topk,
             kv_cache_spec.dtype,
             device,
+            q_dtype=q_dtype,
+            out_dtype=out_dtype,
         )
 
     def build(
@@ -369,17 +389,11 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
 class Qwen4ExpQSABackend(AttentionBackend):
     """Full-attention backend used by the merged QSA owner."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = list(QSA_DTYPES)
     # fp8/fp8_e4m3: e4m3 bytes in a uint8 cache, written by reshape_and_cache
     # with the layer's per-tensor scales and dequantized on load inside the QSA
     # Triton kernel.
-    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
-        "auto",
-        "bfloat16",
-        "fp8",
-        "fp8_e4m3",
-        "nvfp4",
-    ]
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = list(_QSA_CACHE_DTYPES)
 
     # The owner writes K/V before calling the sparse attention implementation.
     forward_includes_kv_cache_update: bool = False
@@ -435,9 +449,9 @@ class Qwen4ExpQSAImpl(
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
+        if kv_cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA requires an FP16/BF16, FP8-e4m3 or NVFP4 main KV cache"
             )
         self.num_heads = num_heads
         self.head_size = head_size
@@ -707,12 +721,13 @@ class Qwen4ExpQSAImpl(
             k_scale = layer._k_scale_float
             v_scale = layer._v_scale_float
         if query.dtype != layer.q_dtype or key_cache.dtype not in (
+            torch.float16,
             torch.bfloat16,
             torch.float8_e4m3fn,
             torch.uint8,
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16 Q and K/V, or FP8-e4m3 Q and K/V"
+                "Qwen4Exp QSA requires FP16/BF16 Q and K/V, or FP8-e4m3 Q and K/V"
             )
 
         from .ops.qsa import qsa_sparse_paged_attention
@@ -756,17 +771,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         model_config = vllm_config.model_config
         if cache_config is None:
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
-        if model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
-        if cache_config.cache_dtype not in (
-            "auto",
-            "bfloat16",
-            "fp8",
-            "fp8_e4m3",
-            "nvfp4",
-        ):
+        if model_config.dtype not in QSA_DTYPES:
+            raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16")
+        if cache_config.cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA requires an FP16/BF16, FP8-e4m3 or NVFP4 main KV cache"
             )
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
@@ -861,12 +870,24 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.kv_cache_dtype, model_config
         )
         # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
-        if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
+        if self.kv_cache_torch_dtype not in (
+            torch.float16,
+            torch.bfloat16,
+            torch.uint8,
+        ) or (
             self.kv_cache_torch_dtype == torch.uint8
             and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
+                "Qwen4Exp QSA requires FP16/BF16, FP8-e4m3, or NVFP4 (uint8) "
+                "cache storage"
+            )
+        if (
+            self.kv_cache_torch_dtype in (torch.float16, torch.bfloat16)
+            and self.kv_cache_torch_dtype != model_config.dtype
+        ):
+            raise NotImplementedError(
+                "Qwen4Exp QSA KV cache dtype is incompatible with the model dtype"
             )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
@@ -908,11 +929,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             prefix=f"{prefix}.indexer",
         )
         self.block_topk = self.indexer.token_topk // self.indexer.compress_ratio
-        # An FP8 cache takes FP8 Q with unit scale; BF16 and NVFP4 keep BF16 Q.
+        # An FP8 cache takes FP8 Q with unit scale; FP16/BF16 and NVFP4 keep
+        # the model activation dtype for Q.
         self.q_dtype = (
             torch.float8_e4m3fn
             if self.kv_cache_dtype in ("fp8", "fp8_e4m3")
-            else torch.bfloat16
+            else model_config.dtype
         )
         self.flashinfer_qsa_supported = (
             index_group is None
@@ -924,6 +946,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self.head_dim,
                 self.num_heads,
                 self.num_kv_heads,
+                q_dtype=self.q_dtype,
+                out_dtype=model_config.dtype,
             )
         )
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
@@ -932,6 +956,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
+            and not has_small_shared_memory()
             and (
                 self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
                 or current_platform.supports_fp8()
@@ -1052,6 +1077,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                         self.block_topk,
                         self.kv_cache_torch_dtype,
                         output.device,
+                        q_dtype=self.q_dtype,
+                        out_dtype=output.dtype,
                     )
             _ = torch.empty(
                 logits_bytes + _TOPK_WORKSPACE_BYTES,

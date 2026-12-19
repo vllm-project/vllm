@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp QSA sparse attention and cache updates."""
 
+import math
 from functools import lru_cache
 
 import torch
@@ -14,6 +15,11 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
     qsa_selected_tokens,
     qsa_selection_count,
     qsa_selection_width,
+)
+from vllm.models.qwen4_exp.nvidia.ops.qsa_native import (
+    has_small_shared_memory,
+    native_qsa_attention_routed,
+    warmup_native_qsa,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -274,8 +280,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     )
     output_mask = head_offsets[:, None] < GROUP_SIZE
     if NUM_SPLITS == 1:
-        # Preserve the unfused path's BF16 attention-output rounding before
-        # applying the gate in FP32.
+        # Preserve the unfused path's activation-dtype attention-output
+        # rounding before applying the gate in FP32.
         normalized_output = normalized_output.to(output_ptr.dtype.element_ty)
         output_gate = tl.load(
             output_gate_ptr
@@ -362,8 +368,8 @@ def _qsa_merge_splitk_kernel(
     )
     merged = tl.sum(partial_output * weights[:, None], axis=0)
     merged = tl.where(denominator > 0, merged / denominator, 0.0)
-    # Preserve the unfused path's BF16 attention-output rounding before
-    # applying the gate in FP32.
+    # Preserve the unfused path's activation-dtype attention-output rounding
+    # before applying the gate in FP32.
     merged = merged.to(output_ptr.dtype.element_ty)
     output_gate = tl.load(
         output_gate_ptr
@@ -731,10 +737,59 @@ def _select_config(
         # Wider tiles measured faster for the byte-decode path on A100;
         # unmeasured on sm_86, which keeps the table's tiles.
         BLOCK_N, num_warps = 128, 4
+    if has_small_shared_memory() and BLOCK_N > 32:
+        # HEAD_DIM=256, BLOCK_N=64 needs 72 KiB shared memory; with a 64 KiB
+        # per-block limit, the 32-column tile is the largest fit.
+        BLOCK_N = 32
     num_tiles = triton.cdiv(num_columns, BLOCK_N)
     # Never more splits than tiles, never empty.
     num_splits = min(target_splits, num_tiles)
     return BLOCK_N, num_warps, num_tiles, num_splits
+
+
+def _qsa_sparse_paged_attention_native(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    indices: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    use_prefill_config: bool,
+    out: torch.Tensor,
+    output_gate_view: torch.Tensor,
+    softmax_scale: float,
+    output_scale: float,
+    compress_ratio: int,
+) -> torch.Tensor:
+    """FlashInfer native path: expand blocks and run native MMA QSA."""
+    from flashinfer import qsa_sparse_paged_attention as fi_qsa_native
+
+    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import (
+        expand_qsa_logical_indices,
+    )
+
+    logical_indices = expand_qsa_logical_indices(indices, positions, compress_ratio)
+    if k_cache.dtype == torch.uint8:
+        k_cache = k_cache.view(torch.float8_e4m3fn)
+        v_cache = v_cache.view(torch.float8_e4m3fn)
+    # FlashInfer folds 1/sqrt(head_dim) into the score scale; softmax_scale
+    # already includes head_dim**-0.5 (and the FP8 k_scale).
+    k_scale = float(softmax_scale) * math.sqrt(q.shape[2])
+    fi_qsa_native(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        use_prefill_config,
+        out,
+        k_scale,
+        float(output_scale),
+        output_gate=output_gate_view,
+    )
+    return out
 
 
 def qsa_sparse_paged_attention(
@@ -754,7 +809,7 @@ def qsa_sparse_paged_attention(
     compress_ratio: int = 0,
     valid_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
+    """Run sparse GQA directly over paged FP16/BF16 or FP8-e4m3 K/V caches.
 
     An fp8 cache is a native e4m3 view on sm_89+ and the raw uint8 storage
     below sm_89 (no Triton fp8e4nv pointer type there); the kernel dequantizes
@@ -799,26 +854,15 @@ def qsa_sparse_paged_attention(
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
     assert k_cache.dtype == v_cache.dtype
-    is_fp8 = k_cache.dtype != torch.bfloat16
+    is_fp8 = k_cache.dtype not in (torch.bfloat16, torch.float16)
     if is_fp8:
         assert k_scale is not None and v_scale is not None
         # Host pre-multiply: fold the K dequant scale into the attention scale
         # and pass V's dequant scale as the kernel's output scale.
         softmax_scale = (head_dim**-0.5) * float(k_scale)
         output_scale = float(v_scale)
-        if k_cache.dtype == torch.uint8:
-            # Below sm_89 Triton lacks fp8e4nv pointers, so Q goes as raw bytes
-            # too. _maybe_dequant yields x * 2^-8 for Q, K and V: fold 2^16
-            # into the scores and 2^8 into the output.
-            assert q.dtype == torch.float8_e4m3fn
-            q = q.view(torch.uint8)
-            softmax_scale *= 256.0 * 256.0
-            output_scale *= 256.0
-        else:
-            assert k_cache.dtype == torch.float8_e4m3fn
-            assert q.dtype == torch.float8_e4m3fn
     else:
-        assert q.dtype == torch.bfloat16
+        assert q.dtype in (torch.bfloat16, torch.float16)
         softmax_scale = head_dim**-0.5
         output_scale = 1.0
     assert indices.dtype == block_table.dtype == torch.int32
@@ -831,15 +875,60 @@ def qsa_sparse_paged_attention(
     assert token_to_req.stride(0) == 1
 
     if out is None:
-        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+        out = torch.empty(q.shape, dtype=output_gate.dtype, device=q.device)
     if out.shape != q.shape:
         raise ValueError("QSA sparse output must match its query")
-    assert out.dtype == torch.bfloat16 and out.device == q.device
+    assert out.dtype in (torch.bfloat16, torch.float16) and out.device == q.device
+    assert out.dtype == output_gate.dtype
+    low_precision = {
+        dtype
+        for dtype in (q.dtype, k_cache.dtype, out.dtype, output_gate.dtype)
+        if dtype in (torch.bfloat16, torch.float16)
+    }
+    assert len(low_precision) <= 1, (
+        "QSA sparse attention received an unsupported dtype combination"
+    )
     assert out.stride(2) == 1
     assert output_gate.is_contiguous()
     output_gate_view = output_gate.view_as(q)
     if not q.shape[0]:
         return out
+
+    if valid_counts is None and native_qsa_attention_routed(
+        q.dtype,
+        k_cache.dtype,
+        out.dtype,
+        group_size=q.shape[1] // k_cache.shape[2],
+        head_dim=head_dim,
+    ):
+        assert positions is not None
+        return _qsa_sparse_paged_attention_native(
+            q,
+            k_cache,
+            v_cache,
+            indices,
+            positions,
+            block_table,
+            token_to_req,
+            use_prefill_config,
+            out,
+            output_gate_view,
+            softmax_scale,
+            output_scale,
+            compress_ratio,
+        )
+
+    if is_fp8 and k_cache.dtype == torch.uint8:
+        # When Triton lacks fp8e4nv pointers, Q goes as raw bytes too.
+        # _maybe_dequant yields x * 2^-8 for Q, K and V: fold 2^16 into the
+        # scores and 2^8 into the output.
+        assert q.dtype == torch.float8_e4m3fn
+        q = q.view(torch.uint8)
+        softmax_scale *= 256.0 * 256.0
+        output_scale *= 256.0
+    elif is_fp8:
+        assert k_cache.dtype == torch.float8_e4m3fn
+        assert q.dtype == torch.float8_e4m3fn
 
     if valid_counts is None and qsa_fp8.use_fp8_decode_kernel(
         q.shape[0] * k_cache.shape[2], k_cache.dtype
@@ -895,7 +984,7 @@ def _qsa_sparse_paged_splitk(
     valid_counts: torch.Tensor | None,
 ) -> torch.Tensor:
     """The split-K kernel (and merge) at _select_config's config."""
-    is_fp8 = k_cache.dtype != torch.bfloat16
+    is_fp8 = k_cache.dtype not in (torch.bfloat16, torch.float16)
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
     physical_indices = valid_counts is not None
@@ -1014,20 +1103,75 @@ def warmup_qsa_sparse_paged_attention(
     block_topk: int,
     compress_ratio: int,
     physical_indices: bool = False,
+    out_dtype: torch.dtype = torch.bfloat16,
+    max_num_reqs: int = 1,
+    max_num_batched_tokens: int = 1,
+    decode_query_len: int = 1,
 ) -> tuple[tuple[int | str, ...], ...]:
-    """Warm split-K/merge and, for logical indices, the Blackwell FP8 kernel."""
+    """Warm the active attention path: native QSA, split-K/merge, or FP8 decode."""
     selection_width = qsa_selection_width(block_topk, compress_ratio)
     head_dim = kv_cache.shape[-1] // 2
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
-    # An fp8 cache is allocated as uint8 storage; warm the dtype the impl hands
-    # over: an e4m3 view on sm_89+, the raw bytes below.
     is_fp8 = kv_cache.dtype == torch.uint8
     fp8_dtype = (
         torch.float8_e4m3fn
         if current_platform.has_device_capability(89)
         else torch.uint8
     )
+    # An fp8 cache is allocated as uint8 storage; use the dtype the impl hands
+    # over: an e4m3 view when FP8 is supported, the raw bytes otherwise.
     cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
+    num_kv_heads = key_cache.shape[2]
+    group_size = num_query_heads // num_kv_heads
+    q_dtype = torch.float8_e4m3fn if is_fp8 else out_dtype
+    if not physical_indices and native_qsa_attention_routed(
+        q_dtype,
+        cache_dtype,
+        out_dtype,
+        group_size=group_size,
+        head_dim=head_dim,
+    ):
+        warmup_native_qsa()
+        device = kv_cache.device
+        max_decode_rows = max(1, max_num_reqs * max(1, decode_query_len))
+        max_prefill_rows = max(1, max_num_batched_tokens)
+        row_profiles = {
+            (1, False),
+            (max_decode_rows, False),
+            (max_prefill_rows, True),
+        }
+        for num_rows, use_prefill_config in sorted(row_profiles):
+            # The native module allocates split-K scratch on every launch, so
+            # mirror the real decode and prefill bounds with eager launches
+            # before any CUDA graph capture.
+            q = torch.zeros(
+                (num_rows, num_query_heads, head_dim), dtype=q_dtype, device=device
+            )
+            out = torch.zeros_like(q, dtype=out_dtype)
+            gate = torch.zeros_like(out)
+            dummy_blocks = torch.zeros(
+                (num_rows, block_topk), dtype=torch.int32, device=device
+            )
+            dummy_positions = torch.zeros((num_rows,), dtype=torch.int64, device=device)
+            token_to_req = torch.zeros((num_rows,), dtype=torch.int32, device=device)
+            _qsa_sparse_paged_attention_native(
+                q,
+                key_cache,
+                value_cache,
+                dummy_blocks,
+                dummy_positions,
+                block_table,
+                token_to_req,
+                use_prefill_config,
+                out,
+                gate,
+                1.0 / math.sqrt(head_dim),
+                1.0,
+                compress_ratio,
+            )
+        if device.type == "cuda":
+            torch.accelerator.synchronize()
+        return ()
     # physical_indices=True (HiSparse) bypasses block_table and stays on split-K.
     if not physical_indices and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype):
         return qsa_fp8.warmup_qsa_fp8_decode(
@@ -1036,9 +1180,8 @@ def warmup_qsa_sparse_paged_attention(
             num_query_heads=num_query_heads,
             block_topk=block_topk,
             compress_ratio=compress_ratio,
+            out_dtype=out_dtype,
         )
-    num_kv_heads = key_cache.shape[2]
-    group_size = num_query_heads // num_kv_heads
     block_m = triton.next_power_of_2(group_size)
 
     # Every config the dispatch can pick for this group size.
@@ -1055,7 +1198,7 @@ def warmup_qsa_sparse_paged_attention(
     num_rows = 16
     num_requests = 16
     q_ptr = TritonWarmupTensor(
-        cache_dtype if is_fp8 else torch.bfloat16,
+        cache_dtype if is_fp8 else out_dtype,
         shape=(num_rows, num_query_heads, head_dim),
     )
     k_cache_ptr = TritonWarmupTensor(
@@ -1084,11 +1227,11 @@ def warmup_qsa_sparse_paged_attention(
     )
     token_to_req_ptr = TritonWarmupTensor(torch.int32)
     output_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
+        out_dtype, shape=(num_rows, num_query_heads, head_dim)
     )
     # The output gate is mandatory at runtime; warm the gated specialization.
     output_gate_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
+        out_dtype, shape=(num_rows, num_query_heads, head_dim)
     )
     head_stride = head_dim
     row_stride = num_query_heads * head_dim
