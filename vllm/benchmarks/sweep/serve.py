@@ -211,6 +211,9 @@ def _comb_is_valid(
     )
 
 
+RunsByPath = dict[Path, dict[int, dict[str, object]]]
+
+
 def run_comb(
     server: ServerProcess | None,
     bench_cmd: list[str],
@@ -223,6 +226,7 @@ def run_comb(
     dry_run: bool,
     warmup_num_prompts: int = 0,
     continue_on_error: bool = False,
+    runs_by_path: RunsByPath | None = None,
 ):
     if not _comb_is_valid(serve_comb, bench_comb, link_vars):
         return None
@@ -287,6 +291,9 @@ def run_comb(
         )
         if run_data is not None:
             comb_data.append(run_data)
+            if runs_by_path is not None:
+                # Use the cache key, since overrides can replace the run_number field.
+                runs_by_path.setdefault(base_path, {})[run_number] = run_data
 
     if dry_run:
         return None

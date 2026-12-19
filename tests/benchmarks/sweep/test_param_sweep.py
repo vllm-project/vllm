@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -8,6 +9,8 @@ import pytest
 
 from vllm.benchmarks.sweep import serve as sweep_serve
 from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
+from vllm.benchmarks.sweep.serve_workload import explore_comb_workloads
+from vllm.benchmarks.sweep.server import ServerProcess
 
 
 class TestParameterSweepItem:
@@ -373,3 +376,86 @@ def test_run_comb_warmup_default_is_backward_compatible(
 
     assert calls == [0]
     assert measured == [{"run_number": 0}]
+
+
+@pytest.mark.parametrize(
+    "num_prompts,named,override",
+    [(1, True, None), (3, True, None), (1, False, None), (1, True, 7)],
+)
+def test_concurrency_sweep_counts_each_cached_run_once(
+    tmp_path: Path, num_prompts: int, named: bool, override: int | None
+):
+    if named:
+        directories = [
+            f"BENCH--tiny-WL--max_concurrency={i}" for i in range(1, num_prompts + 1)
+        ]
+    else:
+        # An unnamed intermediate point has its own runs at the same concurrency.
+        directories = [
+            "BENCH--max_concurrency=1-WL--max_concurrency=1",
+            "WL--max_concurrency=1",
+        ]
+
+    for directory in directories:
+        path = tmp_path / directory
+        path.mkdir()
+        metrics = {
+            "request_throughput": int(directory.split("=")[-1]),
+            "mean_e2el_ms": 1000,
+        }
+        for run in range(2):
+            source = f"{directory}/run={run}.json"
+            (tmp_path / source).write_text(json.dumps(metrics | {"source": source}))
+
+    bench = ParameterSweepItem({"_benchmark_name": "tiny"} if named else {})
+    if override is not None:
+        # Custom commands may supply a parameter with the same name as the column.
+        bench["run_number"] = override
+
+    rows = explore_comb_workloads(
+        None,
+        ["--num-prompts", str(num_prompts)],
+        serve_comb=ParameterSweepItem(),
+        bench_comb=bench,
+        link_vars=[],
+        workload_var="max_concurrency",
+        workload_iters=7,
+        experiment_dir=tmp_path,
+        num_runs=2,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=False,
+    )
+    assert [row["source"] for row in rows] == [
+        f"{directory}/run={run}.json" for directory in directories for run in range(2)
+    ]
+
+
+def test_concurrency_sweep_keeps_recovered_run(tmp_path: Path):
+    # The first attempt at run 0 fails. The batch visit fills the cache gap.
+    path = tmp_path / "BENCH--tiny-WL--max_concurrency=1"
+    path.mkdir()
+    (path / "run=1.json").write_text('{"request_throughput": 1, "mean_e2el_ms": 1000}')
+    benchmark = """
+import sys
+from pathlib import Path
+directory = Path(sys.argv[1])
+if not (directory / "run=0.failure.json").exists():
+    sys.exit(1)
+(directory / "run=0.json").write_bytes((directory / "run=1.json").read_bytes())
+"""
+    rows = explore_comb_workloads(
+        ServerProcess([], [sys.executable, "-c", "pass"], show_stdout=False),
+        [sys.executable, "-c", benchmark, str(path), "--num-prompts", "1"],
+        serve_comb=ParameterSweepItem(),
+        bench_comb=ParameterSweepItem({"_benchmark_name": "tiny"}),
+        link_vars=[],
+        workload_var="max_concurrency",
+        workload_iters=2,
+        experiment_dir=tmp_path,
+        num_runs=2,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=True,
+    )
+    assert [row["run_number"] for row in rows] == [0, 1]
