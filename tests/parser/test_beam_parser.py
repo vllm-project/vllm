@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import regex as re
 from openai.types.responses import FunctionTool, ToolChoiceFunction
 from xgrammar import Grammar
 from xgrammar.testing import _is_grammar_accept_string
@@ -122,7 +123,8 @@ class BeamTokenizer:
 
     def encode(self, text, add_special_tokens=False):
         del add_special_tokens
-        return list(text.encode())
+        parts = re.split(f"({'|'.join(map(re.escape, VOCAB))})", text)
+        return [i for p in parts for i in ([VOCAB[p]] if p in VOCAB else p.encode())]
 
 
 def request(**overrides):

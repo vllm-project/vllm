@@ -60,6 +60,9 @@ class DistinctEndReasoningConfig:
 
 
 class _ReasoningTokenizer:
+    all_special_tokens: list[str] = []
+    all_special_ids: list[int] = []
+
     def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
         del add_special_tokens
         return {"<reasoning>": [START], "</reasoning>": [END]}[text]
