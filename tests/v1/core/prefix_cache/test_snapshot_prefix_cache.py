@@ -59,6 +59,7 @@ from vllm.v1.core.snapshot_prefix_cache import (
     SnapshotCache,
     SnapshotKVCacheCoordinator,
     SnapshotLayout,
+    SnapshotLRU,
     SnapshotNode,
 )
 from vllm.v1.kv_cache_interface import (
@@ -776,7 +777,7 @@ def test_superseded_turn_goes_first(layout: str):
             node = _turn(scheduler, list(range(base, base + end)))
             labels[node] = f"{name}{turn + 1}"
     if layout != "mamba":
-        assert not cache.eviction.deprioritized and not cache.tips
+        assert not cache.eviction.deprioritized and not cache.eviction.tips
     order = _eviction_order(scheduler, labels)
     assert (
         order
@@ -814,7 +815,7 @@ def test_unfinished_turn_supersedes_nothing(preempted: bool):
     a = list(range(69))
     _turn(scheduler, a[:37])
     _turn(scheduler, a[:53])
-    tips = dict(cache.tips)
+    tips = dict(cache.eviction.tips)
     request = _request(a, max_tokens=8)
     scheduler.add_request(request)
     _step(scheduler)
@@ -826,7 +827,7 @@ def test_unfinished_turn_supersedes_nothing(preempted: bool):
     else:
         scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     check_cache(cache)
-    assert cache.tips == tips and not cache.eviction.deprioritized
+    assert cache.eviction.tips == tips and not cache.eviction.deprioritized
     _drain(scheduler)
 
 
@@ -1178,25 +1179,30 @@ def test_window_hit_from_blocks_two_requests_cached(mode: str):
     assert _hit(scheduler, prompt[:48] + [1]) == 48
 
 
-def test_a_lookup_that_composes_a_window_hit_keeps_the_eviction_order():
-    """A lookup may only probe (waiting-prefill estimates): the snapshot it
-    composes from two requests' window blocks is the first eviction candidate
-    and leaves the others' order as it was."""
-    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400, mode="snapshot")
+def test_window_probe_borrows_until_allocation():
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400)
     prompt = list(range(1000, 1080))
     probe = prompt[:48] + [1]
     _run(scheduler, _request(prompt))
-    assert _hit(scheduler, probe) < 48  # The first window block is missing.
+    assert _hit(scheduler, probe) < 48
     _run(scheduler, _request(prompt[:40]))
     cache = _cache(scheduler)
     before = list(cache.eviction.lru)
+    request = _request(probe)
+    manager = scheduler.kv_cache_manager
+    hit, length, _ = manager.get_computed_blocks(request)
+    assert isinstance(hit, SnapshotHit) and length == 48
+    assert hit.snapshot and hit.snapshot.key not in cache.nodes
+    assert list(cache.eviction.lru) == before
+    check_cache(cache, quiescent=True)
+    assert manager.allocate_slots(request, 1, new_computed_blocks=hit) is not None
+    node = cache.nodes[hit.snapshot.key]
+    assert node.pins == 1 and node.state is not None
+    assert [b.block_hash_num_tokens for b in node.state] == [16, 32, 48]
+    request.num_computed_tokens = request.num_tokens
+    manager.free(request)
     assert _hit(scheduler, probe) == 48
-    (composed,) = (n for n in cache.nodes.values() if n.position == 48)
-    assert composed.state is not None
-    assert [b.block_hash_num_tokens for b in composed.state] == [16, 32, 48]
-    assert _hit(scheduler, probe) == 48  # Reuse the node without another hold.
-    assert list(cache.eviction.lru) == [composed, *before]
-    check_cache(cache)
+    check_cache(cache, quiescent=True)
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
@@ -1391,8 +1397,8 @@ def test_shared_window_blocks_are_reclaimed():
     pool.free_blocks(held)
     pool.free_blocks(readers)
     check_cache(cache, quiescent=True)
-    stray = pool.blocks[_queue(scheduler)[0]]
-    pool._cached_idle_blocks[stray.block_id] = stray
+    # Idle bookkeeping that counts a block the source does not hold.
+    pool.cached_idle_queue.num_free_blocks += 1
     with pytest.raises(RuntimeError, match="out of sync"):
         pool.get_new_blocks(pool.get_num_free_blocks())
 
@@ -1455,6 +1461,8 @@ def test_external_load_after_a_truncated_hit(hybrid: bool):
     hit_node = cache.nodes[request.block_hashes[64 // BS - 1]]
     cut_node = hit_node.parent
     blocks = manager.truncate_computed_blocks(blocks, 48)
+    assert isinstance(blocks, SnapshotHit)
+    assert blocks.snapshot is hit_node and blocks.num_tokens == 48
     held = _pop_uncached(scheduler)
     pool.free_blocks(held[:2])
     _allocate(
@@ -2531,7 +2539,6 @@ _CACHE_CALLS = (
     "finish_request",
     "match",
     "evict",
-    "evict_node",
     "on_uncached",
     "rehome",
     "clear",
@@ -2680,10 +2687,7 @@ def test_rejected_commit_adds_no_key():
 
 
 class _TwoClassPool:
-    """A pool of two block classes, full-attention KV and states, each with
-    its own free queue: `SnapshotCachePool` for an allocator other than
-    `BlockPool`. Short of a class, it evicts the first candidate holding an
-    idle block of that class (`get_eviction_candidates`, `evict_node`)."""
+    """KV and states have separate queues and share one eviction policy."""
 
     def __init__(self, num_kv: int, num_states: int, hash_block_size: int):
         self.hash_block_size = hash_block_size
@@ -2692,6 +2696,7 @@ class _TwoClassPool:
         self.null_block.is_null = True
         self.num_gpu_blocks = len(self.blocks)
         self.num_kv = num_kv
+        self.needed = 0
         self.queues = (
             FreeKVCacheBlockQueue(self.blocks[:num_kv]),
             FreeKVCacheBlockQueue(self.blocks[num_kv:]),
@@ -2729,12 +2734,8 @@ class _TwoClassPool:
         queue = self.queues[cls]
         if not queue.num_free_blocks:
             assert self.cache is not None
-            for node in self.cache.get_eviction_candidates():
-                if any(
-                    not b.ref_cnt and self._class(b) == cls for b in node.all_blocks()
-                ):
-                    self.release(self.cache.evict_node(node))
-                    break
+            self.needed = cls
+            self.release(self.cache.evict(1))
         block = queue.popleft()
         block.ref_cnt = 1
         block.set_block_hash(key, num_tokens=num_tokens)
@@ -2777,7 +2778,19 @@ def test_cache_runs_on_a_two_class_pool():
         pending_group_ids=[1],
         tail_groups={},
     )
-    cache = SnapshotCache(layout)
+
+    class ByClass(SnapshotLRU):
+        def victim(self):
+            for node in self.candidates():
+                blocks = node.state if node.children else node.all_blocks()
+                if any(
+                    not b.ref_cnt and pool._class(b) == pool.needed
+                    for b in blocks or ()
+                ):
+                    return node
+            return None
+
+    cache = SnapshotCache(layout, eviction=ByClass())
     pool.cache = cache
     request = _request(list(range(48)))
     keys = [
