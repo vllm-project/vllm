@@ -611,6 +611,26 @@ def rocm_unquantized_gemm_impl(
 
         return tgemm.mm(x, weight, bias)
 
+    # On gfx11, hipBLASLt selects a lower-bandwidth tile for large-N BF16
+    # decode GEMMs (e.g. m=32768 gate_up_proj). Splitting the output dimension
+    # into 16384-row chunks steers hipBLASLt to a higher-bandwidth tile.
+    if (
+        on_gfx11()
+        and 0 < n <= 32
+        and m >= 32768
+        and m % 16384 == 0
+        and bias is None
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+    ):
+        out = x.new_empty((*x.shape[:-1], m))
+        out_2d = out.reshape(-1, m)
+        x_2d = x.reshape(-1, k)
+        for start in range(0, m, 16384):
+            end = start + 16384
+            torch.mm(x_2d, weight[start:end].t(), out=out_2d[:, start:end])
+        return out
+
     return torch.nn.functional.linear(x, weight, bias)
 
 

@@ -435,3 +435,64 @@ def test_rocm_unquantized_gemm_gfx950_wvsplitkrc_fits_reported_cus(
     grids = [call.args[2] for call in wvsplitkrc_mock.call_args_list]
     assert grids == ([cu_count] if takes_wvsplitkrc else [])
     assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("shape", [(16, 64), (2, 8, 64)])
+def test_rocm_unquantized_gemm_gfx11_chunked_bf16_decode(monkeypatch, shape):
+    x = torch.randn(*shape, dtype=torch.bfloat16)
+    weight = torch.randn(32768, 64, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(utils, "use_aiter_triton_gemm", lambda *args: False)
+    monkeypatch.setattr(utils.rocm_aiter_ops, "is_tgemm_enabled", lambda: False)
+    monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx11", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_rdna4", lambda: False)
+
+    mm_calls: list[tuple[int, int]] = []
+    real_mm = torch.mm
+
+    def spy_mm(a, b, *, out=None):
+        mm_calls.append((a.shape[0], b.shape[1]))
+        return real_mm(a, b, out=out)
+
+    monkeypatch.setattr(torch, "mm", spy_mm)
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    ref = torch.nn.functional.linear(x, weight, None)
+
+    assert mm_calls == [(16, 16384), (16, 16384)]
+    assert out.shape == (*shape[:-1], 32768)
+    assert torch.allclose(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "gfx11,n,m,dtype,with_bias",
+    [
+        (False, 16, 32768, torch.bfloat16, False),
+        (True, 64, 32768, torch.bfloat16, False),
+        (True, 16, 16384, torch.bfloat16, False),
+        (True, 16, 32768, torch.float16, False),
+        (True, 16, 32768, torch.bfloat16, True),
+    ],
+)
+def test_rocm_unquantized_gemm_gfx11_chunked_bf16_decode_guards(
+    monkeypatch, gfx11, n, m, dtype, with_bias
+):
+    x = torch.randn(n, 32, dtype=dtype)
+    weight = torch.randn(m, 32, dtype=dtype)
+    bias = torch.randn(m, dtype=dtype) if with_bias else None
+
+    monkeypatch.setattr(utils, "use_aiter_triton_gemm", lambda *args: False)
+    monkeypatch.setattr(utils.rocm_aiter_ops, "is_tgemm_enabled", lambda: False)
+    monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx11", lambda: gfx11)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_rdna4", lambda: False)
+
+    linear_mock = MagicMock(side_effect=torch.nn.functional.linear)
+    monkeypatch.setattr(torch.nn.functional, "linear", linear_mock)
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, bias)
+    linear_mock.assert_called_once()
+    assert out.shape == (n, m)
