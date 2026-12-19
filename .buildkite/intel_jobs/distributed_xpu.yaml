@@ -474,6 +474,7 @@ steps:
     pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/attention/test_shardq.py || true &&
     pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj || true &&
+    pytest --continue-on-collection-errors -v -s tests/distributed/test_flashinfer_dcp.py || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/distributed/test_dbo.py || true &&
     VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest --continue-on-collection-errors -v -s tests/distributed/test_weight_transfer_m2n.py || true'
 - label: ':nvidia: (L4) [Nightly] Distributed Features'

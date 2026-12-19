@@ -497,7 +497,6 @@ steps:
   - pytest -v -s tests/models/deepseek_v41/nvidia/specialized_decode/test_all_gather.py
   - pytest -v -s tests/distributed/test_custom_all_reduce.py -k all_reduce_mhc
   - pytest -v -s tests/kernels/test_engram.py
-  - pytest -v -s tests/kernels/core/test_fused_q_kv_rmsnorm.py
   source_file_dependencies:
   - vllm/models/deepseek_v41/nvidia/
   - vllm/models/deepseek_v41/attention.py
@@ -514,7 +513,6 @@ steps:
   - tests/models/deepseek_v41/nvidia/specialized_decode/test_all_gather.py
   - tests/distributed/test_custom_all_reduce.py
   - tests/kernels/test_engram.py
-  - tests/kernels/core/test_fused_q_kv_rmsnorm.py
   - tests/single_rank_group.py
   commands:
   - >-
@@ -527,8 +525,7 @@ steps:
     pytest --continue-on-collection-errors -v -s tests/models/deepseek_v41/nvidia/specialized_decode/test_sparse_mla_cute.py || true &&
     pytest --continue-on-collection-errors -v -s tests/models/deepseek_v41/nvidia/specialized_decode/test_all_gather.py || true &&
     pytest --continue-on-collection-errors -v -s tests/distributed/test_custom_all_reduce.py -k all_reduce_mhc || true &&
-    pytest --continue-on-collection-errors -v -s tests/kernels/test_engram.py || true &&
-    pytest --continue-on-collection-errors -v -s tests/kernels/core/test_fused_q_kv_rmsnorm.py || true'
+    pytest --continue-on-collection-errors -v -s tests/kernels/test_engram.py || true'
 - label: ':nvidia: (4xH100) GLM-5.3-Flash Specialized Decode'
   key: glm5next-mhc-boundary-4xh100
   device: intel_gpu
