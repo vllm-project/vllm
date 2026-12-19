@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+from collections import deque
+from concurrent.futures import Future
 from dataclasses import replace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from tests.v1.core.utils import uniform_spec
+from vllm.config.lora import LoRAConfig
+from vllm.lora.request import LoRARequest
+from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.engine import CheckpointState
+from vllm.v1.engine.core import EngineCore
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.metrics.stats import KV_FETCH_STAGES
 from vllm.v1.outputs import (
@@ -426,6 +433,167 @@ def test_pending_kv_transfers_while_aborted_load_in_flight():
     )
     assert request.request_id not in scheduler.requests
     assert not scheduler.schedule().has_pending_kv_transfers
+
+
+@pytest.mark.parametrize("keep_kv", [True, False], ids=["keep-kv", "drop-kv"])
+def test_full_pause_steps_for_kv_transfers(keep_kv: bool):
+    """A full pause steps while a KV load is in flight, but only one that drops
+    the KV cache waits for it. One that keeps the KV cache also steps for queued
+    P/D requests, whose KV leases the steps renew, also without stats, until a
+    later pause drops the KV cache."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config, collect_stats=False)
+    block_size = vllm_config.cache_config.block_size
+    loading, queued = (
+        create_request(
+            block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+        )
+        for _ in range(2)
+    )
+    scheduler.add_request(loading)
+    scheduler_output = scheduler.schedule()
+    scheduler.set_pause_state(PauseState.PAUSED_ALL, keep_kv=keep_kv)
+    scheduler.add_request(queued)
+    assert scheduler.has_requests()
+    assert scheduler.has_work_to_drain() != keep_kv
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(reqs=[], finished_recving={loading.request_id}),
+    )
+    assert not scheduler.schedule().total_num_scheduled_tokens
+    assert scheduler.has_requests() == keep_kv
+    assert not scheduler.has_work_to_drain()
+
+    scheduler.set_pause_state(PauseState.PAUSED_ALL, keep_kv=True)
+    assert scheduler.has_requests() == keep_kv
+    scheduler.drop_paused_kv()
+    assert not scheduler.has_requests()
+
+    scheduler.finish_requests(queued.request_id, RequestStatus.FINISHED_ABORTED)
+    scheduler.schedule()
+    scheduler.set_pause_state(PauseState.UNPAUSED, keep_kv=True)
+    assert not scheduler._pause_keeps_kv
+    scheduler.set_pause_state(PauseState.PAUSED_ALL, keep_kv=keep_kv)
+    assert not scheduler.has_requests()
+    assert scheduler.connector is not None
+    with patch.object(scheduler.connector, "has_pending_push_work", return_value=True):
+        assert scheduler.has_requests()
+        assert scheduler.has_work_to_drain() != keep_kv
+
+
+def test_kv_cache_release_while_keep_pause_renews_kv_leases():
+    """A pause that keeps the KV cache steps for a queued P/D request, to renew
+    its KV lease, with steps that schedule no tokens. Such a step in flight
+    does not block a KV cache release, which ends the steps."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    queued = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    scheduler.add_request(queued)
+    core = object.__new__(EngineCore)
+    core._checkpoint_state = CheckpointState.RUNNING
+    core._kv_cache_reclaimable = False
+    core.scheduler = scheduler
+    core.vllm_config = vllm_config
+    core.model_executor = Mock(is_sleeping=False)
+    core.mm_receiver_cache = None
+    core.batch_queue = None
+
+    assert core.pause_scheduler(mode="keep", clear_cache=False) is None
+    assert scheduler.has_requests()
+    lease_step = scheduler.schedule()
+    assert not lease_step.total_num_scheduled_tokens
+    core.batch_queue = deque([(Future(), lease_step, Future())])
+
+    core.release_kv_cache_memory(reset_connector=False)
+    core.model_executor.discard.assert_called_once_with(("kv_cache",))
+    assert not scheduler.has_requests()
+    assert queued.status == RequestStatus.WAITING
+
+
+def test_cache_reset_recomputes_kv_loaded_while_paused():
+    """A cache reset frees the KV that a request loaded during a full pause.
+    After the resume the request recomputes its prompt, after the running
+    request that the reset preempted."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    running = create_request(block_size=block_size, num_tokens=block_size)
+    loaded = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    scheduler.add_request(running)
+    scheduler.add_request(loaded)
+    scheduler_output = scheduler.schedule()
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output([running], finished_recving={loaded.request_id}),
+    )
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    block_pool = scheduler.kv_cache_manager.block_pool
+    assert block_pool.get_num_free_blocks() == block_pool.num_gpu_blocks - 1
+    assert scheduler._parked_reserved_blocks == 0
+    assert not any(scheduler._kv_fetch_counts.values())
+    assert not scheduler.deferred_waiting
+
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    scheduler_output = scheduler.schedule()
+    assert scheduler.running == [running, loaded]
+    num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+    assert num_scheduled_tokens[loaded.request_id] == loaded.num_prompt_tokens
+
+
+def test_cache_reset_recomputes_promoted_unscheduled_kv_load():
+    """A loaded request already promoted out of WAITING_FOR_REMOTE_KVS, but
+    kept in kv_holding_waiting by an admission limit (e.g. max_loras), still has
+    its blocks freed and recomputes after a clearing reset."""
+    vllm_config = create_vllm_config()
+    vllm_config.lora_config = LoRAConfig(max_loras=1, max_lora_rank=8)
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    running = create_request(block_size=block_size, num_tokens=block_size)
+    running.lora_request = LoRARequest("lora_a", 1, "/tmp/lora_a")
+    loaded = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    loaded.lora_request = LoRARequest("lora_b", 2, "/tmp/lora_b")
+
+    # Admit `loaded` first so its async KV load starts before `running` claims
+    # the single active LoRA slot.
+    scheduler.add_request(loaded)
+    scheduler.add_request(running)
+    step1 = scheduler.schedule()
+    scheduler.update_from_output(
+        step1,
+        create_model_runner_output([running], finished_recving={loaded.request_id}),
+    )
+
+    # Step 2 promotes `loaded` (consuming finished_recving_kv_req_ids), then
+    # skips it because `running` holds the single active LoRA slot.
+    step2 = scheduler.schedule()
+    assert loaded.status == RequestStatus.WAITING
+    assert loaded.request_id not in scheduler.finished_recving_kv_req_ids
+    assert loaded in scheduler.kv_holding_waiting
+    scheduler.update_from_output(step2, create_model_runner_output([running]))
+
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    block_pool = scheduler.kv_cache_manager.block_pool
+    assert block_pool.get_num_free_blocks() == block_pool.num_gpu_blocks - 1
+    assert scheduler._parked_reserved_blocks == 0
+    assert not any(scheduler._kv_fetch_counts.values())
+    assert not scheduler.deferred_waiting
+
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    scheduler.finish_requests(running.request_id, RequestStatus.FINISHED_ABORTED)
+    step3 = scheduler.schedule()
+    assert scheduler.running == [loaded]
+    assert step3.num_scheduled_tokens[loaded.request_id] == loaded.num_prompt_tokens
 
 
 def test_interleaved_lifecycle():

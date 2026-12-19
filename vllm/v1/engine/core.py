@@ -10,9 +10,8 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence, Sized
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from enum import IntEnum
-from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
 from multiprocessing.queues import Queue
@@ -134,8 +133,21 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
+@dataclass
+class _ActivePause:
+    mode: PauseMode
+    keep_kv: bool
+    clear_cache: bool
+    reset_connector: bool
+    reset_mm_cache: bool
+    future: Future[Any] | None = None
+    error: BaseException | None = None
+
+
 class EngineCore:
     """Inner loop of vLLM's Engine."""
+
+    deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
 
     def __init__(
         self,
@@ -1012,11 +1024,16 @@ class EngineCore:
         self.reset_encoder_cache()
 
     def _finish_pause(
-        self, clear_cache: bool, reset_connector: bool, reset_mm_cache: bool
+        self,
+        clear_cache: bool,
+        reset_connector: bool,
+        reset_mm_cache: bool,
+        may_prepare: bool = True,
     ) -> None:
-        # The drain of a checkpoint prepare is complete. A failure leaves the
-        # engine FAILED instead of serving, as nothing waits on this pause.
-        preparing = self._checkpoint_state == CheckpointState.PREPARING
+        # The drain of a checkpoint prepare is complete, unless the pause began
+        # before it. A failure leaves the engine FAILED instead of serving, as
+        # nothing waits on this pause.
+        preparing = may_prepare and self._checkpoint_state == CheckpointState.PREPARING
         try:
             # A completed pause promises an idle device: nothing else waits on
             # the last dummy batch an idle DP rank launches.
@@ -1070,7 +1087,7 @@ class EngineCore:
             self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
-        self.scheduler.set_pause_state(pause_state)
+        self.scheduler.set_pause_state(pause_state, keep_kv=not clear_cache)
         if clear_cache and not reset_connector:
             # Pending connector stores still read the KV cache that a sleep
             # discards. Step until they finish, as EngineCoreProc does before
@@ -1099,6 +1116,13 @@ class EngineCore:
         self.scheduler.set_pause_state(PauseState.UNPAUSED)
         if self._checkpoint_state == CheckpointState.RESTORING:
             self._checkpoint_state = CheckpointState.RUNNING
+
+    def _steps_in_flight(self) -> bool:
+        """Whether a step with scheduled tokens is in flight. Steps without any
+        only drive KV transfers."""
+        return self.deferred_step is not None or any(
+            out.total_num_scheduled_tokens for _, out, _ in self.batch_queue or ()
+        )
 
     def _set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
         """Tell the workers whether their extensible KV cache holds nothing to
@@ -1199,24 +1223,40 @@ class EngineCore:
             self.resume_scheduler()
         return fully_awake
 
+    def _can_release_kv_cache_memory(self) -> tuple[bool, str]:
+        if not (
+            self.is_scheduler_paused()
+            and not getattr(self, "_idle_state_callbacks", None)
+            and not self.scheduler.has_work_to_drain(drop_kv=True)
+            and not self._steps_in_flight()
+        ):
+            return (
+                False,
+                (
+                    "release_kv_cache_memory() requires a completed pause "
+                    "with no KV transfers or steps in flight"
+                ),
+            )
+        if self.model_executor.is_sleeping:
+            return (
+                False,
+                "release_kv_cache_memory() requires all executor memory to be resident",
+            )
+        return True, ""
+
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         """Discard KV cache physical memory. Requires a completed pause
         and all executor memory to be resident. Kept requests are recomputed
         after wake-up. `reset_connector` is as for `sleep`.
         """
-        if not (
-            self.is_scheduler_paused()
-            and not self.scheduler.has_requests()
-            and not self.batch_queue
-        ):
-            raise RuntimeError(
-                "release_kv_cache_memory() requires a completed pause first"
-            )
-        if self.model_executor.is_sleeping:
-            raise RuntimeError(
-                "release_kv_cache_memory() requires all executor memory to be resident"
-            )
+        can_release, reason = self._can_release_kv_cache_memory()
+        if not can_release:
+            raise RuntimeError(reason)
         self._reset_caches(reset_connector=reset_connector)
+        # The pause no longer keeps the KV cache, nor the KV transfers using it.
+        self.scheduler.drop_paused_kv()
+        if (active := getattr(self, "_active_pause", None)) is not None:
+            active.keep_kv = False
         self.model_executor.discard(("kv_cache",))
 
     def checkpoint_state(self) -> tuple[CheckpointState, str | None]:
@@ -1383,6 +1423,7 @@ class EngineCoreProc(EngineCore):
     addresses: EngineZmqAddresses
     # Whether _report_idle() last reported the engine as idle.
     _reported_idle = False
+    _active_pause: _ActivePause | None = None
 
     @instrument(span_name="EngineCoreProc init")
     def __init__(
@@ -1873,6 +1914,7 @@ class EngineCoreProc(EngineCore):
             self.engines_running
             or self.scheduler.has_requests()
             or bool(self.batch_queue)
+            or self.deferred_step is not None
         )
 
     def is_running(self) -> bool:
@@ -1908,6 +1950,8 @@ class EngineCoreProc(EngineCore):
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
+        # A pause may complete while KV transfers keep the engine stepping.
+        self._maybe_complete_pause()
         # Inputs deferred during the last step precede anything still queued.
         while self._deferred_inputs:
             self._handle_client_request(*self._deferred_inputs.popleft())
@@ -1915,7 +1959,7 @@ class EngineCoreProc(EngineCore):
         waited = False
         while not self.has_work() and self.is_running():
             # Notify callbacks waiting for engine to become idle.
-            self._notify_idle_state_callbacks()
+            self._maybe_complete_pause()
             self._report_idle(True)
             if self.input_queue.empty():
                 # Drain aborts queue; all aborts are also processed via input_queue.
@@ -1976,6 +2020,7 @@ class EngineCoreProc(EngineCore):
             self.output_queue.put_nowait(output)
         # Post-step hook.
         self.post_step(model_executed)
+        self._maybe_complete_pause()
 
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
@@ -1985,9 +2030,15 @@ class EngineCoreProc(EngineCore):
 
         return model_executed
 
+    def _maybe_complete_pause(self) -> None:
+        if getattr(self, "_idle_state_callbacks", None) and self._pause_complete():
+            self._notify_idle_state_callbacks()
+
     def _notify_idle_state_callbacks(self) -> None:
-        while self._idle_state_callbacks:
-            callback = self._idle_state_callbacks.pop()
+        # Taken first: a completing pause (e.g. a checkpoint prepare releasing
+        # the KV cache) must not see the pauses completing with it in flight.
+        callbacks, self._idle_state_callbacks = self._idle_state_callbacks, []
+        for callback in callbacks:
             callback(self)
 
     def _handle_shutdown(self) -> bool:
@@ -2011,6 +2062,11 @@ class EngineCoreProc(EngineCore):
             self._shutdown_deadline = min(
                 self._shutdown_deadline, time.monotonic() + shutdown_timeout
             )
+            # Requests kept by a pause cannot drain: stop renewing their leases.
+            if self.is_scheduler_paused():
+                self.scheduler.drop_paused_kv()
+                if self._active_pause is not None:
+                    self._active_pause.keep_kv = False
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
             if (ec_connector := self.scheduler.get_ec_connector()) is not None:
                 ec_connector.request_shutdown()
@@ -2567,6 +2623,9 @@ class EngineCoreProc(EngineCore):
             RequestError(code="validation_error", message=str(error)),
         )
 
+    def _on_pause_started(self, pause_state: PauseState) -> None:
+        """Hook for subclasses once a pause request is accepted."""
+
     def pause_scheduler(
         self,
         mode: PauseMode = "abort",
@@ -2590,13 +2649,30 @@ class EngineCoreProc(EngineCore):
         if mode not in get_args(PauseMode):
             raise ValueError(f"Invalid pause mode: {mode}")
 
-        def engine_idle_callback(engine: "EngineCoreProc", future: Future[Any]) -> None:
-            try:
-                engine._finish_pause(clear_cache, reset_connector, reset_mm_cache)
-            except Exception as e:
-                future.set_exception(e)
-            else:
-                future.set_result(None)
+        self._maybe_complete_pause()
+        preparing = self._checkpoint_state == CheckpointState.PREPARING
+        active = self._active_pause
+        if active is not None and active.future is not None:
+            if mode == "keep" and active.mode == "wait":
+                raise RuntimeError(
+                    "Cannot pause with mode='keep' while a 'wait' pause is "
+                    "still draining."
+                )
+            if not preparing and (
+                mode,
+                clear_cache,
+                reset_connector,
+                reset_mm_cache,
+            ) == (
+                active.mode,
+                active.clear_cache,
+                active.reset_connector,
+                active.reset_mm_cache,
+            ):
+                return active.future
+
+        pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
+        self._on_pause_started(pause_state)
 
         if mode == "abort":
             aborted_reqs = self.scheduler.finish_requests(
@@ -2604,15 +2680,65 @@ class EngineCoreProc(EngineCore):
             )
             self._send_abort_outputs(aborted_reqs)
 
-        pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
-        self.scheduler.set_pause_state(pause_state)
+        # A checkpoint prepare releases the KV cache; once dropped, KV stays dropped.
+        keep_kv = (
+            not clear_cache and not preparing and (active is None or active.keep_kv)
+        )
+        self.scheduler.set_pause_state(pause_state, keep_kv)
+
+        next_active = _ActivePause(
+            mode=mode,
+            keep_kv=keep_kv,
+            clear_cache=clear_cache,
+            reset_connector=reset_connector,
+            reset_mm_cache=reset_mm_cache,
+            error=active.error if active is not None else None,
+        )
+        self._active_pause = next_active
 
         if self._pause_complete():
-            self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
+            # Earlier pauses complete with this one.
+            self._notify_idle_state_callbacks()
+            try:
+                self._finish_pause(
+                    clear_cache,
+                    reset_connector,
+                    reset_mm_cache,
+                    may_prepare=preparing,
+                )
+            except Exception as e:
+                next_active.error = e
+                raise
+            next_active.error = None
             return None
 
         future = Future[Any]()
-        self._idle_state_callbacks.append(partial(engine_idle_callback, future=future))
+        next_active.future = future
+
+        def engine_idle_callback(engine: "EngineCoreProc") -> None:
+            try:
+                engine._finish_pause(
+                    clear_cache,
+                    reset_connector,
+                    reset_mm_cache,
+                    may_prepare=preparing,
+                )
+            except Exception as e:
+                if engine._active_pause is not None:
+                    engine._active_pause.error = e
+                future.set_exception(e)
+            else:
+                if engine._active_pause is not None:
+                    engine._active_pause.error = None
+                future.set_result(None)
+            finally:
+                if (
+                    engine._active_pause is not None
+                    and engine._active_pause.future is future
+                ):
+                    engine._active_pause.future = None
+
+        self._idle_state_callbacks.append(engine_idle_callback)
         return future
 
     def pause_generation(
@@ -2626,13 +2752,30 @@ class EngineCoreProc(EngineCore):
         keeps may still read and which does not depend on the weights.
         `clear_cache` still clears the prefix and encoder caches."""
         future = self.pause_scheduler(mode, clear_cache, reset_mm_cache=mode != "keep")
-        self.reject_new_requests = mode != "keep"
+        self.reject_new_requests = self.reject_new_requests or mode != "keep"
         return future
 
     def resume_scheduler(self) -> None:
+        self._maybe_complete_pause()
+        if self._pause_in_flight():
+            raise RuntimeError(
+                "resume_scheduler called while pause is still in flight. Wait for "
+                "the pause future to resolve before resuming."
+            )
+        if self._active_pause is not None and self._active_pause.error is not None:
+            raise RuntimeError(
+                "Cannot resume scheduling after a failed pause: "
+                f"{self._active_pause.error}. Retry pause before resuming."
+            )
         # After the checkpoint guard, so a refused resume keeps rejecting.
         super().resume_scheduler()
         self.reject_new_requests = False
+        # Until wake_up resumes an asleep engine, its pause is still active.
+        if not self.model_executor.is_sleeping:
+            self._active_pause = None
+
+    def _pause_in_flight(self) -> bool:
+        return bool(self._idle_state_callbacks)
 
     def checkpoint_prepare(
         self, mode: PauseMode = "wait", release_weights: bool = False
@@ -2705,11 +2848,17 @@ class EngineCoreProc(EngineCore):
             raise
 
     def _pause_complete(self) -> bool:
-        """Returns True if the pause has fully completed and the caller can
-        return `None` synchronously; False if the pause is still pending
-        and the caller should register an idle-state callback to finish it.
+        """Whether a pause can complete: no step it must wait for is in flight
+        and nothing is left to drain. KV transfers that it keeps may still keep
+        the engine stepping.
         """
-        return not self.has_work()
+        if self._active_pause is not None and self._active_pause.keep_kv:
+            in_flight = self._steps_in_flight()
+        else:
+            in_flight = bool(self.batch_queue) or self.deferred_step is not None
+        return not (
+            self.engines_running or in_flight or self.scheduler.has_work_to_drain()
+        )
 
     def _send_finish_outputs_to_client(
         self,
@@ -2819,23 +2968,51 @@ class DPEngineCoreProc(EngineCoreProc):
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
 
-    def _pause_complete(self) -> bool:
+    def _on_pause_started(self, pause_state: PauseState) -> None:
         """Two-phase DP-aware pause.
 
-        Phase 1: Set local pause state and `pending_pause` flag. If the
-        engines are idle, kick-start them by setting `engines_running` to
-        True so ranks enter the stepping loop and reach the all-reduce
-        consensus checkpoint in `_has_global_unfinished_reqs`.
+        Phase 1: Set `pending_pause` and kick-start idle engines by setting
+        `engines_running` to True so ranks enter the stepping loop and reach
+        the all-reduce consensus checkpoint in `_has_global_unfinished_reqs`.
 
         Phase 2 (in `_has_global_unfinished_reqs`): Once the all-reduce
         confirms that **all** ranks have `pending_pause` set, collectively
         stop stepping and set `ignore_start_dp_wave` so that stale
         `START_DP_WAVE` messages cannot re-wake any engine.
         """
-        self.pending_pause = True
-        self.engines_running = True
+        # A new pause state (e.g. "wait" after "keep") may need steps again.
+        if (
+            not self.ignore_start_dp_wave
+            or self.engines_running
+            or pause_state != self.scheduler.pause_state
+        ):
+            self.pending_pause = True
+            self.engines_running = True
 
-        return False
+    def _pause_in_flight(self) -> bool:
+        # Unlike each rank's own drain completion, the same on all ranks.
+        return self.pending_pause or (
+            self.engines_running and self.ignore_start_dp_wave
+        )
+
+    def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
+        if self._checkpoint_state == CheckpointState.PREPARING:
+            # Each rank releases once its own checkpoint drain completes.
+            return super().release_kv_cache_memory(reset_connector=reset_connector)
+        self._maybe_complete_pause()
+        if not self.ignore_start_dp_wave or self._pause_in_flight():
+            raise RuntimeError(
+                "release_kv_cache_memory() requires a completed pause "
+                "with no KV transfers or steps in flight"
+            )
+        can_release, reason = self._can_release_kv_cache_memory()
+        if ParallelConfig.has_unfinished_dp(self.dp_group, not can_release):
+            raise RuntimeError(
+                reason
+                or "release_kv_cache_memory() requires a completed pause "
+                "with no KV transfers or steps in flight"
+            )
+        super().release_kv_cache_memory(reset_connector=reset_connector)
 
     def add_request(self, request: Request, request_wave: int = 0):
         super().add_request(request, request_wave)
@@ -2854,7 +3031,8 @@ class DPEngineCoreProc(EngineCoreProc):
                 )
 
     def resume_scheduler(self):
-        if self.pending_pause or (self.engines_running and self.ignore_start_dp_wave):
+        self._maybe_complete_pause()
+        if self._pause_in_flight():
             raise RuntimeError(
                 "resume_scheduler called while pause is still in "
                 "flight. Wait for the pause future to resolve before "
@@ -2868,6 +3046,27 @@ class DPEngineCoreProc(EngineCoreProc):
         if not self.ignore_start_dp_wave:
             logger.debug("Resume called while engines are not paused, ignoring.")
             return
+        if not self._checkpoint_state.is_restored:
+            # Refused before any collective: a peer that is already prepared
+            # is asleep and returned above.
+            raise RuntimeError(
+                f"Cannot resume scheduling while the checkpoint state is "
+                f"{self._checkpoint_state}"
+            )
+        local_blocked = super()._pause_in_flight() or (
+            self._active_pause is not None and self._active_pause.error is not None
+        )
+        if ParallelConfig.has_unfinished_dp(self.dp_group, local_blocked):
+            if self._active_pause is not None and self._active_pause.error is not None:
+                raise RuntimeError(
+                    "Cannot resume scheduling after a failed pause: "
+                    f"{self._active_pause.error}. Retry pause before resuming."
+                )
+            raise RuntimeError(
+                "resume_scheduler called while pause is still in "
+                "flight. Wait for the pause future to resolve before "
+                "resuming."
+            )
 
         super().resume_scheduler()
         self.ignore_start_dp_wave = False

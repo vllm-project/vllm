@@ -836,6 +836,7 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
     core.scheduler = MagicMock()
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
+    core._idle_state_callbacks = []
     core.enable_fault_tolerance = True
     config = core.vllm_config.parallel_config
     config.data_parallel_size = 2
@@ -845,7 +846,7 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
     monkeypatch.setattr(ParallelConfig, "has_unfinished_dp", lambda *_: False)
 
     if generation_paused:
-        core._pause_complete()
+        core._on_pause_started(PauseState.PAUSED_NEW)
     core.engines_running = core._has_global_unfinished_reqs(False)
     sentinel.on_fault(FaultTolerancePause())
     core.model_executor.collective_rpc.assert_not_called()
@@ -919,10 +920,12 @@ def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
     core._startup_kv_engine_id = None
     core._kv_cache_reclaimable = False
     core.model_executor = MagicMock()
+    core.model_executor.is_sleeping = False
     core.model_executor.vllm_config.cache_config.enable_extensible_kv_cache = False
     scheduler = MagicMock()
     core.scheduler = scheduler
     scheduler.has_requests.return_value = False
+    scheduler.has_work_to_drain.return_value = False
     scheduler.aux_output_connector.flush_metadata.return_value = None
     core.batch_queue = None
     core.engines_running = False
@@ -999,19 +1002,20 @@ def test_pause_or_shutdown_rejects_new_requests(mode, user_pause, kind, rejected
 
 
 @pytest.mark.parametrize(
-    "pause_state,has_requests,has_batches",
+    "pause_state,has_work,has_batches",
     [
         pytest.param(PauseState.UNPAUSED, False, False, id="not-paused"),
-        pytest.param(PauseState.PAUSED_ALL, True, False, id="pending-requests"),
+        pytest.param(PauseState.PAUSED_ALL, True, False, id="pending-work"),
         pytest.param(PauseState.PAUSED_ALL, False, True, id="pending-batches"),
     ],
 )
-def test_kv_cache_release_rejects_unsafe_state(pause_state, has_requests, has_batches):
+def test_kv_cache_release_rejects_unsafe_state(pause_state, has_work, has_batches):
     """Reject release before touching caches or memory if work can still use KV."""
     core, scheduler = _pausable_engine_core_proc()
     scheduler.pause_state = pause_state
-    scheduler.has_requests.return_value = has_requests
-    core.batch_queue = [object()] if has_batches else None
+    scheduler.has_work_to_drain.return_value = has_work
+    output = MagicMock(total_num_scheduled_tokens=1)
+    core.batch_queue = deque([(Future(), output, Future())]) if has_batches else None
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
 
     with pytest.raises(RuntimeError, match="requires a completed pause"):
@@ -1171,7 +1175,7 @@ def test_checkpoint_prepare_release_weights_then_restore_run_in_order():
     core._reset_caches = MagicMock(  # type: ignore[method-assign]
         side_effect=lambda **_: events.append("reset_caches")
     )
-    scheduler.set_pause_state.side_effect = lambda st: events.append(("pause", st))
+    scheduler.set_pause_state.side_effect = lambda st, *_: events.append(("pause", st))
 
     assert core.checkpoint_prepare("wait", release_weights=True) is None
     assert core.checkpoint_prepare("wait", release_weights=True) is None
@@ -1455,6 +1459,218 @@ def test_pause_synchronizes_device_before_cache_reset(deferred: bool):
     else:
         assert result is None
     assert order == ["synchronize_device", "reset_caches"]
+
+
+@pytest.mark.parametrize("clear_cache", [False, True])
+@pytest.mark.parametrize("num_scheduled_tokens", [0, 1])
+def test_pause_waits_only_for_steps_with_tokens(
+    clear_cache: bool, num_scheduled_tokens: int
+):
+    """A pause that keeps the KV cache completes while zero-token transfer steps
+    are in flight; a pause that clears the cache waits for every queued batch."""
+    core, _ = _pausable_engine_core_proc()
+    output = MagicMock(total_num_scheduled_tokens=num_scheduled_tokens)
+    core.batch_queue = deque([(Future(), output, Future())])
+
+    result = EngineCoreProc.pause_scheduler(core, mode="keep", clear_cache=clear_cache)
+    expected_complete = not clear_cache and num_scheduled_tokens == 0
+    assert (result is None) == expected_complete
+
+
+def test_pause_waits_for_deferred_step():
+    """A step awaiting deferred sampling still executes on the device, so a
+    pause waits for it even when batch_queue is temporarily empty."""
+    core, _ = _pausable_engine_core_proc()
+    core.deferred_step = (MagicMock(total_num_scheduled_tokens=1), Future())
+
+    assert core.has_work()
+    pending = EngineCoreProc.pause_scheduler(core, mode="keep", clear_cache=False)
+    assert pending is not None and not pending.done()
+    core.deferred_step = None
+    core._maybe_complete_pause()
+    assert pending.result(timeout=0) is None
+
+
+def test_resume_rejected_while_pause_in_flight():
+    """A resume while a pause is in flight raises rather than let the pause
+    complete after it. Once the work drains, either a resume or a later pause
+    settles the pending pause first."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.reject_new_requests = False
+    scheduler.has_work_to_drain.return_value = True
+    pending = core.pause_scheduler(mode="wait", clear_cache=False)
+    assert pending is not None
+    with pytest.raises(RuntimeError, match="pause is still in flight"):
+        core.resume_scheduler()
+
+    scheduler.has_work_to_drain.return_value = False
+    core.resume_scheduler()
+    assert pending.result(timeout=0) is None
+
+    scheduler.has_work_to_drain.return_value = True
+    pending = core.pause_scheduler(mode="wait", clear_cache=False)
+    assert pending is not None
+    scheduler.has_work_to_drain.return_value = False
+    assert core.pause_scheduler(mode="keep", clear_cache=False) is None
+    assert pending.result(timeout=0) is None
+    core.resume_scheduler()
+
+
+def test_overlapping_pause_transitions_and_failed_pause_blocks_resume():
+    """Idempotent retries share the pending future, a keep is rejected while a
+    wait drains, trainer keep->keep+clear upgrades keep prior admission
+    rejection, and a failed cache reset blocks resume until retried."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.reject_new_requests = False
+
+    # Draining `wait` shares its future on retry and refuses a conflicting `keep`.
+    scheduler.has_work_to_drain.return_value = True
+    wait_fut = core.pause_generation(mode="wait", clear_cache=False)
+    assert wait_fut is not None
+    assert core.pause_generation(mode="wait", clear_cache=False) is wait_fut
+    with pytest.raises(RuntimeError, match="while a 'wait' pause is still draining"):
+        core.pause_generation(mode="keep", clear_cache=False)
+
+    # Once `wait` finishes draining, trainer `keep + clear_cache=True` can upgrade
+    # without reopening new-request admission; if the reset fails, resume is blocked.
+    scheduler.has_work_to_drain.return_value = False
+    core._maybe_complete_pause()
+    assert wait_fut.result(timeout=0) is None
+    assert core.reject_new_requests
+
+    scheduler.has_work_to_drain.return_value = True
+    core._reset_caches = MagicMock(side_effect=RuntimeError("reset boom"))  # type: ignore[method-assign]
+    clear_fut = core.pause_generation(mode="keep", clear_cache=True)
+    assert clear_fut is not None
+    assert core.reject_new_requests
+
+    scheduler.has_work_to_drain.return_value = False
+    with pytest.raises(RuntimeError, match="after a failed pause"):
+        core.resume_scheduler()
+    with pytest.raises(RuntimeError, match="reset boom"):
+        clear_fut.result(timeout=0)
+
+    # A succeeding retry unblocks resume.
+    core._reset_caches = MagicMock()  # type: ignore[method-assign]
+    assert core.pause_generation(mode="keep", clear_cache=True) is None
+    core.resume_scheduler()
+    assert not core.reject_new_requests
+
+
+def _paused_dp_engine_core_proc(
+    pause_state: PauseState = PauseState.PAUSED_ALL,
+) -> tuple[DPEngineCoreProc, MagicMock]:
+    """A bare DPEngineCoreProc whose DP pause consensus stopped the wave, and
+    its executor."""
+    core = object.__new__(DPEngineCoreProc)
+    core.vllm_config = VllmConfig()
+    core._checkpoint_state = CheckpointState.RUNNING
+    core._checkpoint_error = None
+    core._checkpoint_release_weights = False
+    core._kv_cache_reclaimable = False
+    executor = MagicMock()
+    executor.is_sleeping = False
+    executor.vllm_config.cache_config.enable_extensible_kv_cache = False
+    core.model_executor = executor
+    scheduler = MagicMock()
+    scheduler.pause_state = pause_state
+    scheduler.has_requests.return_value = False
+    scheduler.has_work_to_drain.return_value = False
+    scheduler.has_unfinished_requests.return_value = False
+    core.scheduler = scheduler
+    core.batch_queue = None
+    core.engines_running = False
+    core.pending_pause = False
+    core.ignore_start_dp_wave = True
+    core.dp_group = MagicMock()
+    core._idle_state_callbacks = []
+    core.reject_new_requests = False
+    core.enable_fault_tolerance = False
+    core._reset_caches = MagicMock()  # type: ignore[method-assign]
+    return core, executor
+
+
+def test_dp_resume_and_release_wait_for_peer_rank_kv_drain():
+    """After DP pause consensus stops the wave, a peer rank still draining KV
+    transfers blocks both resume_scheduler and release_kv_cache_memory across
+    the DP group without partially resuming or partially discarding memory."""
+    core, executor = _paused_dp_engine_core_proc()
+    core._reset_caches = reset_caches = MagicMock()  # type: ignore[method-assign]
+
+    # Peer rank still draining: both resume and release reject before mutating state.
+    with patch.object(ParallelConfig, "has_unfinished_dp", return_value=True):
+        with pytest.raises(RuntimeError, match="pause is still in flight"):
+            core.resume_scheduler()
+        assert core.ignore_start_dp_wave
+
+        with pytest.raises(RuntimeError, match="requires a completed pause"):
+            core.release_kv_cache_memory()
+        reset_caches.assert_not_called()
+        executor.discard.assert_not_called()
+
+    # All ranks drained: release and resume both succeed.
+    with patch.object(ParallelConfig, "has_unfinished_dp", return_value=False):
+        core.release_kv_cache_memory()
+        executor.discard.assert_called_once_with(("kv_cache",))
+        core.resume_scheduler()
+        assert not core.ignore_start_dp_wave
+
+
+def test_dp_wait_after_keep_restarts_the_wave():
+    """A wait pause after a completed keep pause restarts the DP wave, so that
+    all ranks step the requests the keep froze. A repeated keep does not."""
+    core, _ = _paused_dp_engine_core_proc()
+    assert core.pause_generation(mode="keep", clear_cache=False) is None
+    assert not core.engines_running
+
+    assert core.pause_generation(mode="wait", clear_cache=False) is not None
+    assert core.pending_pause and core.engines_running
+
+
+@pytest.mark.parametrize("state", [CheckpointState.PREPARING, CheckpointState.FAILED])
+def test_dp_resume_refuses_unrestored_checkpoint_alone(state: CheckpointState):
+    """A DP rank whose checkpoint is not restored refuses a resume without a DP
+    collective: its prepared peers are asleep and return before any."""
+    core, _ = _paused_dp_engine_core_proc()
+    core._checkpoint_state = state
+
+    with (
+        patch.object(ParallelConfig, "has_unfinished_dp", side_effect=AssertionError),
+        pytest.raises(RuntimeError, match="checkpoint state"),
+    ):
+        core.resume_scheduler()
+    assert core.ignore_start_dp_wave
+
+
+def test_dp_checkpoint_prepare_releases_kv_cache_alone():
+    """A DP rank releases its KV cache for a checkpoint once its own drain
+    completes, without a DP collective that would block it on peers still
+    draining."""
+    core, executor = _paused_dp_engine_core_proc(PauseState.PAUSED_NEW)
+    core.vllm_config = MagicMock(kv_transfer_config=None)
+    core.vllm_config.model_config.enable_sleep_mode = True
+    core.vllm_config.aux_output_config.enabled = False
+
+    with patch.object(ParallelConfig, "has_unfinished_dp", side_effect=AssertionError):
+        assert core.checkpoint_prepare("wait") is None
+    assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
+    executor.discard.assert_called_once_with(("kv_cache",))
+
+
+def test_pause_during_checkpoint_drain_prepares_once():
+    """A pause that arrives while a checkpoint prepare drains completes with it:
+    the KV cache is released once and the engine is PREPARED."""
+    core, scheduler, executor = _checkpoint_engine_core_proc()
+    scheduler.has_work_to_drain.return_value = True
+    assert core.checkpoint_prepare("wait") is None
+    pending = core.pause_generation(mode="wait", clear_cache=False)
+    assert pending is not None
+
+    scheduler.has_work_to_drain.return_value = False
+    core._maybe_complete_pause()
+    assert pending.result(timeout=0) is None
+    assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
+    executor.discard.assert_called_once_with(("kv_cache",))
 
 
 @pytest.mark.parametrize("mode", ["abort", "wait", "keep"])
