@@ -220,12 +220,13 @@ def test_act_and_mul(
         opcheck(fn, (out, x))
 
 
-def test_swiglustep_preserves_nan() -> None:
+@pytest.mark.parametrize("masked", [False, True])
+def test_swiglustep_preserves_nan(default_vllm_config, masked: bool) -> None:
     x = torch.tensor([[torch.nan, 1.0, -torch.inf, 1.0, torch.nan, 1.0]], device="cuda")
-    gate, up = x.chunk(2, dim=-1)
-    expected = torch.nn.functional.silu(gate).clamp_max(7) * up.clamp(-7, 7)
-    out = torch.empty_like(expected)
-    swiglustep_and_mul_triton(out, x)
+    expected = SwigluStepAndMul().forward_native(x)
+    out = torch.zeros_like(expected)
+    counts = torch.tensor([1], dtype=torch.int32, device=x.device) if masked else None
+    apply_moe_activation(MoEActivation.SWIGLUSTEP, out, x, valid_token_counts=counts)
     torch.testing.assert_close(out, expected, equal_nan=True)
 
 

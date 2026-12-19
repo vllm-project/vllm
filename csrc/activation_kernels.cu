@@ -899,8 +899,9 @@ __global__ void masked_swiglustep_and_mul_kernel(
     const float gate = (float)VLLM_LDG(&gate_ptr[idx]);
     const float up = (float)VLLM_LDG(&up_ptr[idx]);
     const float gate_silu = gate / (1.0f + expf(-gate));
-    const float gate_clamped = fminf(gate_silu, limit);
-    const float up_clamped = fmaxf(fminf(up, limit), -limit);
+    // Ordered comparisons preserve NaNs, including SiLU(-inf).
+    const float gate_clamped = gate_silu > limit ? limit : gate_silu;
+    const float up_clamped = up < -limit ? -limit : (up > limit ? limit : up);
     out_ptr[idx] = (scalar_t)(gate_clamped * up_clamped);
   }
 }
