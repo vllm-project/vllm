@@ -90,6 +90,7 @@ class MockConnector(KVConnectorBase_V1):
             cls._supports_divergent_local_hybrid_hits
         )
         mock.supports_transfer_polling = False
+        mock.start_load_kv_before_forward = False
         # Override just build_kv_connector_stats
         mock.build_kv_connector_stats = cls.build_kv_connector_stats
         mock.get_kv_connector_stats.return_value = None
@@ -135,6 +136,7 @@ class MockHMAConnector(KVConnectorBase_V1, SupportsHMA):
             cls._supports_divergent_local_hybrid_hits
         )
         mock.supports_transfer_polling = False
+        mock.start_load_kv_before_forward = False
         mock.get_kv_connector_stats.return_value = None
         return mock
 
@@ -2548,6 +2550,16 @@ def test_transfer_polling_needs_every_child():
     assert multi.supports_transfer_polling is False
     second.supports_transfer_polling = True
     assert multi.supports_transfer_polling is True
+
+
+def test_start_load_kv_before_forward_needs_every_child():
+    multi = _make_multi_connector(["MockConnector", "MockConnector"])
+    assert multi.start_load_kv_before_forward is False
+    first, second = cast(list[MagicMock], multi._connectors)
+    first.start_load_kv_before_forward = True
+    assert multi.start_load_kv_before_forward is False
+    second.start_load_kv_before_forward = True
+    assert multi.start_load_kv_before_forward is True
 
 
 @pytest.mark.cpu_test
