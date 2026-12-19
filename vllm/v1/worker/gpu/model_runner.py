@@ -23,7 +23,7 @@ from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -222,11 +222,16 @@ from vllm.v1.worker.utils import (
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
+if TYPE_CHECKING:
+    from vllm.v1.attention.ops.rocm_mixed_kv.integration import MixedKVWorkerState
+
+
 logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        self.mixed_kv_state: MixedKVWorkerState | None = None
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
@@ -938,6 +943,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
+        if not is_profiling and self.vllm_config.attention_config.uses_rocm_mixed_kv():
+            from vllm.v1.attention.ops.rocm_mixed_kv.integration import (
+                MixedKVWorkerState,
+            )
+
+            self.mixed_kv_state = MixedKVWorkerState(
+                self.vllm_config,
+                self.kv_cache_config,
+                self.compilation_config.static_forward_context,
+                kv_caches_dict,
+                self.device,
+            )
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
 
         if is_profiling:
@@ -1981,6 +1998,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
+            if self.mixed_kv_state is not None:
+                self.mixed_kv_state.update(scheduler_output)
             if self.encoder_cache is not None:
                 # add_requests initializes RoPE positions from CPU metadata first.
                 for req_id, updates in scheduler_output.encoder_input_updates.items():

@@ -803,6 +803,11 @@ class RocmPlatform(Platform):
             from vllm.config import get_current_vllm_config_or_none
 
             vllm_config = get_current_vllm_config_or_none()
+            if selected_backend == AttentionBackendEnum.ROCM_MIXED_KV and (
+                vllm_config is None
+                or not vllm_config.attention_config.uses_rocm_mixed_kv()
+            ):
+                raise ValueError("Select ROCM_MIXED_KV as the global attention backend")
             is_turboquant_run = _uses_turboquant(vllm_config)
             is_ultraquant_run = _uses_ultraquant(vllm_config)
             try:
