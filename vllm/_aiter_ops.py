@@ -2370,14 +2370,23 @@ _AITER_SITUV2_ACT_ENV = {
 def _resolve_situv2_activation() -> str:
     """VLLM_ROCM_USE_AITER_MOE_SITUV2 -> a4w4 | a8w4 | a16w4.
 
-    auto (default) and the legacy 1 mean a4w4; legacy 0 means a16w4.
+    auto (default) means a8w4 on gfx1250 and MI325X, a16w4 on MI300X, MI300A
+    and MI308X (the rest of gfx942), and a4w4 elsewhere; the legacy 1 means
+    a4w4 and legacy 0 a16w4.
     """
     value = envs.VLLM_ROCM_USE_AITER_MOE_SITUV2.lower()
     if value == "auto" and current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx1250
+        from vllm.platforms.rocm import get_cdna_version
 
-        if on_gfx1250():
+        cdna = get_cdna_version()
+        if cdna == 5:
             return "a8w4"
+        if cdna == 3:
+            # gfx942 has no a4w4 SiTUv2 kernels, and AITER enables its a8w4
+            # stage 1 on MI325X only (a8w4_gfx942_supported).
+            if current_platform.get_device_name() == "AMD_Instinct_MI325X":
+                return "a8w4"
+            return "a16w4"
     if value in ("auto", "1"):
         return "a4w4"
     if value == "0":
@@ -2717,10 +2726,14 @@ class rocm_aiter_ops:
         """Whether the SiTUv2 kernels expect gate/up-interleaved w13.
 
         The a8w4 FlyDSL stage-1 kernels (_gui_) are interleaved; a16w4 and
-        a4w4 are separated. Weight shuffle (oracle/mxfp4.py) and gate_mode
-        (experts/rocm_aiter_moe.py) must both use this.
+        a4w4 are separated, as is gfx942's a8w4, which reads the separated
+        a16w4 layout relaid by shuffle_weight_a8w4_gfx942. Weight shuffle
+        (oracle/mxfp4.py) and gate_mode (experts/rocm_aiter_moe.py) must both
+        use this.
         """
-        return cls._MOE_SITUV2 == "a8w4"
+        from vllm.platforms.rocm import get_cdna_version
+
+        return cls._MOE_SITUV2 == "a8w4" and get_cdna_version() != 3
 
     @classmethod
     @if_aiter_supported

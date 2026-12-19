@@ -7,8 +7,9 @@ This file owns the ROCm-specific fused-MoE custom-op path:
 - enablement gating for `VLLM_ROCM_USE_AITER_MOE` and shared experts
 - BF16 accuracy for the fused MoE kernel on representative shapes
 - CDNA4+ 128x128 block FP8 accuracy (`AiterFp8BlockExperts`)
-- AITER MXFP4 MoE support per arch (incl. the MXFP4 experts check), and the
-  gfx950-only W4A16 accuracy and determinism
+- AITER MXFP4 MoE support per arch (incl. the MXFP4 experts check), the
+  gfx950-only W4A16 accuracy and determinism, and the gfx942 SiTU a16w4 / a8w4
+  accuracy
 - MoE-facing FP8 group-quant activation quality
 - deterministic routing and representative gfx942 / gfx950 coverage
 
@@ -187,6 +188,9 @@ def _assert_group_quant_quality(
     assert mean_rel < mean_limit, msg
 
 
+K3_SITU_BETA, K3_SITU_LINEAR_BETA = 4.0, 25.0
+
+
 def ref_moe_forward(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -236,6 +240,11 @@ def ref_moe_forward(
             gate = gate.clamp(max=7.0)
             up = up.clamp(-7.0, 7.0)
             act = gate * torch.sigmoid(1.702 * gate) * (up + 1)
+        elif activation == "situ":
+            beta, linear_beta = K3_SITU_BETA, K3_SITU_LINEAR_BETA
+            act = (beta * torch.tanh(gate / beta) * torch.sigmoid(gate)) * (
+                linear_beta * torch.tanh(up / linear_beta)
+            )
         else:
             raise ValueError(f"Unknown activation: {activation}")
         output[expert_mask] = act @ w2_f[expert_idx].T
@@ -331,6 +340,8 @@ def _make_aiter_mxfp4_moe_case(
     seed: int,
     activation: str = "SWIGLUOAI",
 ) -> AiterMxfp4MoeCase:
+    from dataclasses import replace
+
     from triton_kernels.numerics_details.mxfp import (
         downcast_to_mxfp,
         upcast_from_mxfp,
@@ -382,7 +393,13 @@ def _make_aiter_mxfp4_moe_case(
         in_dtype=torch.bfloat16,
         activation=MoEActivation[activation],
     )
-    if relu2:
+    if activation == "SITU":
+        moe_config = replace(
+            moe_config,
+            activation_situ_beta=K3_SITU_BETA,
+            activation_situ_linear_beta=K3_SITU_LINEAR_BETA,
+        )
+    if relu2 or activation == "SITU":
         layer = torch.nn.Module()
         layer.moe_config = moe_config
         (
@@ -621,6 +638,9 @@ def test_aiter_moe_situv2_activation_syncs_aiter_env(
     _assert_aiter_supported()
 
     with monkeypatch.context() as mp:
+        # auto and the gate/up layout depend on the arch; see
+        # test_aiter_moe_situv2_auto_activation_gfx942.
+        _fake_rocm_arch(mp, "gfx950")
         # Stale AITER overrides must be replaced by the vLLM selection.
         mp.setenv("AITER_SITUV2_A8W4", "1")
         mp.setenv("AITER_SITUV2_A4W4", "1")
@@ -640,6 +660,32 @@ def test_aiter_moe_situv2_activation_syncs_aiter_env(
         assert rocm_aiter_ops.is_fused_moe_situv2_enabled() is (expected_act != "a16w4")
         for name in ("AITER_SITUV2_A8W4", "AITER_SITUV2_A4W4"):
             assert os.environ.get(name) == expected_env.get(name)
+
+
+@pytest.mark.parametrize(
+    ("device_name", "expected_act"),
+    [("AMD_Instinct_MI325X", "a8w4"), ("AMD_Instinct_MI300X", "a16w4")],
+)
+def test_aiter_moe_situv2_auto_activation_gfx942(
+    device_name: str, expected_act: str, monkeypatch: pytest.MonkeyPatch
+):
+    """gfx942 has no a4w4 kernels, so auto picks a8w4 where AITER enables it
+    (MI325X) and a16w4 elsewhere; gfx942's a8w4 reads separated gate/up."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    _assert_aiter_supported()
+    _fake_rocm_arch(monkeypatch, "gfx942")
+    monkeypatch.setattr(
+        current_platform, "get_device_name", lambda device_id=0: device_name
+    )
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    monkeypatch.delenv("VLLM_ROCM_USE_AITER_MOE_SITUV2", raising=False)
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+
+    assert rocm_aiter_ops.get_fused_moe_situv2_activation() == expected_act
+    assert not rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
 
 
 def test_aiter_moe_situv2_rejects_unknown_activation(
@@ -1081,18 +1127,6 @@ def test_aiter_quant_type_matches_aiter():
 # MXFP4 kernel tests ------------------------------------------------------
 
 
-def test_aiter_mxfp4_quant_scheme_support_matches_gfx950():
-    """AITER MXFP4 MoE support should stay gfx950-only."""
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterMxfp4Experts,
-    )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kMxfp4Static,
-    )
-
-    assert AiterMxfp4Experts._supports_quant_scheme(kMxfp4Static, None) is on_gfx950()
-
-
 def _fake_rocm_arch(monkeypatch: pytest.MonkeyPatch, arch: str) -> None:
     from vllm.platforms import rocm
 
@@ -1101,13 +1135,18 @@ def _fake_rocm_arch(monkeypatch: pytest.MonkeyPatch, arch: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("arch", "mxfp4"),
-    [("gfx942", False), ("gfx950", True), ("gfx1250", False)],
+    ("arch", "bf16", "mxfp4"),
+    [
+        ("gfx942", True, False),
+        ("gfx950", True, True),
+        ("gfx1250", False, False),
+    ],
 )
 def test_aiter_mxfp4_experts_quant_scheme_support_by_arch(
-    monkeypatch: pytest.MonkeyPatch, arch: str, mxfp4: bool
+    monkeypatch: pytest.MonkeyPatch, arch: str, bf16: bool, mxfp4: bool
 ):
-    """MXFP4 on gfx950 only; int4 belongs to AiterInt4Experts."""
+    """MXFP4 weights on gfx950, and on gfx942 without MXFP4 activations; int4
+    belongs to AiterInt4Experts."""
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterMxfp4Experts,
     )
@@ -1120,8 +1159,45 @@ def test_aiter_mxfp4_experts_quant_scheme_support_by_arch(
     _fake_rocm_arch(monkeypatch, arch)
     supports = AiterMxfp4Experts._supports_quant_scheme
     assert not supports(kInt4Static32, None)
-    assert supports(kMxfp4Static, None) is mxfp4
+    assert supports(kMxfp4Static, None) is bf16
     assert supports(kMxfp4Static, kMxfp4Dynamic) is mxfp4
+
+
+@pytest.mark.parametrize(
+    ("activation", "situv2", "supported"),
+    [
+        ("SITU", "a16w4", True),
+        ("SITU", "a8w4", True),
+        ("SITU", "a4w4", False),
+        ("SILU", "a16w4", False),
+    ],
+)
+def test_aiter_mxfp4_experts_gfx942_support(
+    monkeypatch: pytest.MonkeyPatch, activation: str, situv2: str, supported: bool
+):
+    """gfx942 runs the SiTUv2 a16w4 and a8w4 kernels only."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterMxfp4Experts,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Static,
+    )
+
+    _assert_aiter_supported()
+    _fake_rocm_arch(monkeypatch, "gfx942")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE_SITUV2", situv2)
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+    config = make_dummy_moe_config(activation=MoEActivation[activation])
+    result, reason = AiterMxfp4Experts.is_supported_config(
+        AiterMxfp4Experts, config, kMxfp4Static, None, config.activation_format
+    )
+    assert result is supported, reason
 
 
 @pytest.mark.parametrize("arch", ["gfx942", "gfx950", "gfx1250"])
@@ -1148,13 +1224,20 @@ def test_aiter_int4_experts_support_gfx942_only(
 
 
 @pytest.mark.parametrize(
-    ("honours_activation", "situv2", "supported"),
-    [(True, "a16w4", True), (False, "a16w4", False), (True, "a8w4", False)],
+    ("honours_activation", "situv2", "arch", "supported"),
+    [
+        (True, "a16w4", "gfx942", True),
+        (False, "a16w4", "gfx942", False),
+        # gfx942's a8w4 keeps gate and up separated; gfx950's interleaves them.
+        (True, "a8w4", "gfx942", True),
+        (True, "a8w4", "gfx950", False),
+    ],
 )
 def test_aiter_int4_experts_situ_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
     honours_activation: bool,
     situv2: str,
+    arch: str,
     supported: bool,
 ):
     """SiTU needs an AITER build whose a16wi4 stage 1 takes the activation,
@@ -1163,6 +1246,7 @@ def test_aiter_int4_experts_situ_fails_closed(
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
 
+    _fake_rocm_arch(monkeypatch, arch)
     monkeypatch.setattr(
         rocm_aiter_moe, "_a16wi4_honours_activation", lambda: honours_activation
     )
@@ -1386,6 +1470,70 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy(activation, ref_activation):
         pass_rate=0.99,
         max_violation_factor=2.0,
     )
+
+
+@pytest.mark.skipif(get_cdna_version() != 3, reason="gfx942 ROCm only")
+@pytest.mark.parametrize("num_tokens", [16, 1024])
+@pytest.mark.parametrize(("situv2", "max_rel_err"), [("a16w4", 0.02), ("a8w4", 0.06)])
+def test_aiter_fused_moe_mi325x_mxfp4_situ_accuracy(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int, situv2: str, max_rel_err: float
+):
+    """The gfx942 AITER SiTUv2 MXFP4 MoE, a16w4 and a8w4 (MXFP8 activations),
+    on weights from AiterMxfp4Experts.prepare_mxfp4_weights should match the
+    dequantized MXFP4 reference. Kimi-K3's TP8 shape, which AITER has tuned
+    rows for; 1024 tokens reach the a8w4 one-stage asm kernel."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterQuantType,
+        mxfp4_w4a16_extra_kwargs,
+        rocm_aiter_fused_experts,
+    )
+
+    _assert_aiter_supported()
+    if situv2 == "a8w4" and current_platform.get_device_name() != (
+        "AMD_Instinct_MI325X"
+    ):
+        pytest.skip("AITER enables the gfx942 a8w4 MoE on MI325X only")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE_SITUV2", situv2)
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+
+    case = _make_aiter_mxfp4_moe_case(
+        num_tokens=num_tokens,
+        hidden_dim=3584,
+        intermediate_dim=384,
+        num_experts=896,
+        topk=16,
+        seed=17,
+        activation="SITU",
+    )
+    ref_out = ref_moe_forward(
+        case.hidden_states,
+        case.w1_ref,
+        case.w2_ref,
+        case.topk_weights,
+        case.topk_ids,
+        activation="situ",
+    )
+    out = rocm_aiter_fused_experts(
+        hidden_states=case.hidden_states,
+        w1=case.w1_kernel,
+        w2=case.w2_kernel,
+        topk_weights=case.topk_weights,
+        topk_ids=case.topk_ids,
+        activation=MoEActivation.SITU,
+        quant_config=case.quant_config,
+        moe_config=case.moe_config,
+        quant_type=AiterQuantType.BLOCK_1X32,
+        expert_mask=None,
+        **mxfp4_w4a16_extra_kwargs(case.quant_config, case.moe_config),
+    )
+
+    rel_err = (out.float() - ref_out).norm() / ref_out.norm()
+    assert rel_err < max_rel_err, f"{situv2} M={num_tokens}: rel. error {rel_err}"
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")

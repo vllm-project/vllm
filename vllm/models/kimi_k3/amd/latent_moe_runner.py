@@ -281,7 +281,7 @@ def enable_quantized_routed_input(runner) -> bool:
         or get_current_vllm_config().lora_config is not None
         or runner.routed_experts.activation != MoEActivation.SITU
         or not rocm_aiter_ops.is_fused_moe_situv2_enabled()
-        or rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
+        or rocm_aiter_ops.get_fused_moe_situv2_activation() != "a4w4"
         or runner.routed_experts.apply_router_weight_on_input
     ):
         return False
