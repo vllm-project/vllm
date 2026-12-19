@@ -26,6 +26,7 @@ Options (kv_connector_extra_config):
       false; then nothing would stall and the normal path is faster).
 """
 
+from array import array
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -41,12 +42,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    MambaSpec,
-    get_mamba_prefill_checkpoint_position,
-    iter_layer_specs,
-)
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import MambaSpec, get_reusable_prefix_length
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -95,12 +92,9 @@ class PrefillLaneConnector(KVConnectorBase_V1, SupportsHMA):
         self.min_tokens = int(extra.get("min_tokens", 2 * self.chunk_tokens))
         self.compute_units = int(extra.get("compute_units", 0))
         self.always = bool(extra.get("always", False))
-        self.mamba_align = vllm_config.cache_config.mamba_cache_mode == "align"
-        spec_config = vllm_config.speculative_config
-        self.drop_eagle_block = (
-            spec_config is not None
-            and spec_config.use_eagle_block_drop()
-            and not vllm_config.num_hash_lookahead_tokens
+        self.mamba_align = (
+            kv_cache_config.has_mamba_layers
+            and vllm_config.cache_config.enable_prefix_caching
         )
         # Scheduler side.
         self._pending: list[PrefillJob] = []
@@ -175,12 +169,13 @@ class PrefillLaneConnector(KVConnectorBase_V1, SupportsHMA):
         if self.mamba_align and request.num_tokens == request.num_prompt_tokens:
             end = min(
                 end,
-                get_mamba_prefill_checkpoint_position(
+                get_reusable_prefix_length(
                     request.num_prompt_tokens,
-                    self._kv_cache_config.hash_block_size or self.block_size,
-                    self.drop_eagle_block,
                     num_hash_lookahead_tokens=(
                         self._vllm_config.num_hash_lookahead_tokens
+                    ),
+                    alignment_tokens=(
+                        self._kv_cache_config.hash_block_size or self.block_size
                     ),
                 ),
             )
@@ -237,13 +232,13 @@ class PrefillLaneConnector(KVConnectorBase_V1, SupportsHMA):
 
     def _lane_block_ids(
         self, blocks: "KVCacheBlocks", end: int
-    ) -> tuple[list[int], ...]:
+    ) -> tuple[array[int], ...]:
         """In align mode an async load gets a real Mamba state block only where
         it ends; the slots before are null. The lane advances the state chunk by
         chunk, so it keeps the running state in that last block, as the normal
         path does, by pointing the null slots at it."""
-        block_ids = blocks.get_block_ids()
-        if self._vllm_config.cache_config.mamba_cache_mode != "align":
+        block_ids = blocks.get_block_ids(packed=True)
+        if not self.mamba_align:
             return block_ids
         lane_ids = []
         for group, group_blocks, ids in zip(
@@ -252,17 +247,24 @@ class PrefillLaneConnector(KVConnectorBase_V1, SupportsHMA):
             block_ids,
             strict=True,
         ):
-            if not isinstance(group.kv_cache_spec, MambaSpec):
+            if not any(
+                isinstance(spec, MambaSpec) for spec in group.kv_cache_specs.values()
+            ):
                 lane_ids.append(ids)
                 continue
-            last = (end - 1) // group.kv_cache_spec.block_size
+            last = (end - 1) // group.block_size
             running = group_blocks[last]
             assert not running.is_null
             lane_ids.append(
-                [
-                    running.block_id if i < last and block.is_null else block.block_id
-                    for i, block in enumerate(group_blocks)
-                ]
+                array(
+                    "i",
+                    (
+                        running.block_id
+                        if i < last and block.is_null
+                        else block.block_id
+                        for i, block in enumerate(group_blocks)
+                    ),
+                )
             )
         return tuple(lane_ids)
 
@@ -278,12 +280,9 @@ class PrefillLaneConnector(KVConnectorBase_V1, SupportsHMA):
         for group, group_blocks in zip(
             self._kv_cache_config.kv_cache_groups, blocks.blocks, strict=True
         ):
-            if any(
-                isinstance(spec, CircularBufferSpec)
-                for spec in iter_layer_specs(group.kv_cache_spec)
-            ):
+            if issubclass(group.manager_config.manager_cls, CircularBufferManager):
                 continue
-            block_size = group.kv_cache_spec.block_size
+            block_size = group.block_size
             lo, hi = cdiv(start, block_size), cdiv(end, block_size)
             ids.extend(block.block_id for block in group_blocks[lo:hi])
         return ids
