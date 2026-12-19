@@ -38,6 +38,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
 )
 from vllm.model_executor.utils import replace_parameter
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
 if TYPE_CHECKING:
@@ -387,6 +388,20 @@ def _convert_sublayer_to_humming(
     return converted_weight_schema, converted_input_schema
 
 
+def _humming_moe_padding_multiples(a_bits: int) -> tuple[int, int]:
+    """Weight-layout alignment for Humming MoE on the current device.
+
+    SM12x MXMMA tiles N in 128-wide and K in 64-wide steps. A 4-bit activation
+    still packs two 64-column K blocks per scale vector, so its K alignment
+    stays at 128. Other devices keep the 256/128 layout used by SM90/SM100.
+    """
+    if not (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+    ):
+        return 256, 128
+    return 128, 64 if a_bits >= 8 else 128
+
+
 def _prepare_and_transform_sublayer(
     layer: "RoutedExperts",
     sublayer_name: str,
@@ -407,12 +422,16 @@ def _prepare_and_transform_sublayer(
     for name in ("input_scale", "input_scale_2"):
         if name != input_schema.static_tensor_scale_name:
             source_tensors.pop(name, None)
+    a_dtype = input_schema.a_dtype
+    pad_n_to_multiple, pad_k_to_multiple = _humming_moe_padding_multiples(
+        a_dtype.num_bits if a_dtype is not None else 16
+    )
     config, tensors = prepare_and_transform_humming_tensors(
         tensors=source_tensors,
         shape_n=shape_n,
         shape_k=shape_k,
-        pad_n_to_multiple=256,
-        pad_k_to_multiple=128,
+        pad_n_to_multiple=pad_n_to_multiple,
+        pad_k_to_multiple=pad_k_to_multiple,
         input_schema=input_schema,
         weight_schema=weight_schema,
         has_bias=has_bias,
