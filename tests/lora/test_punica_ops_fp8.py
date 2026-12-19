@@ -958,3 +958,32 @@ def test_lora_expand_fp8(
         group_k=group_k,
         group_n=group_n,
     )
+
+
+@pytest.mark.parametrize(
+    "N,group_n,BLOCK_N",
+    [
+        (8, 8, 16),  # shrink: rank=8, BLOCK_N=16, b_scale has 1 N-group
+        (192, 64, 128),  # expand: hidden=192, group_n=64, BLOCK_N=128
+        (16, 16, 32),
+        (80, 32, 128),
+    ],
+)
+def test_fp8_bscale_n_group_wrap(N: int, group_n: int, BLOCK_N: int) -> None:
+    """Blockwise b_scale N-group index must wrap padded lanes into [0, N).
+
+    The shrink/expand kernels compute ``offs_ns = (n_offset + arange) //
+    group_n``.  When a partial N-tile has lanes at or beyond N (padded by
+    BLOCK_N), those lanes produce an offs_ns beyond ceil(N/group_n)-1 and read
+    out of bounds from b_scale.  Wrapping the column index modulo N before the
+    division keeps every lane within the logical b_scale extent.
+    """
+    n_groups = math.ceil(N / group_n)
+    for pid_n in range(math.ceil(N / BLOCK_N)):
+        cols = pid_n * BLOCK_N + torch.arange(BLOCK_N)
+        # Mirrors the kernel's offs_ns expression after the fix.
+        offs_ns = ((cols % N) // group_n).tolist()
+        assert all(0 <= g < n_groups for g in offs_ns), (
+            f"N={N} group_n={group_n} BLOCK_N={BLOCK_N} pid_n={pid_n}: "
+            f"offs_ns out of [0, {n_groups}): {offs_ns}"
+        )

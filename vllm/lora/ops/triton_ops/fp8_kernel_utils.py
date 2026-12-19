@@ -286,7 +286,7 @@ def do_shrink_kernel_fp8(
             # b_scale: pre-compute N-dimension offset
             # We need to bake in the N-group offset since fp8_mm_k doesn't know pid_n
             n_offset = pid_n * BLOCK_N
-            offs_ns = (n_offset + tl.arange(0, BLOCK_N)) // group_n
+            offs_ns = ((n_offset + tl.arange(0, BLOCK_N)) % N) // group_n
             # Base pointer with lora offset + N-group offset baked in, shape (BLOCK_N,)
             mm_b_scale_ptr = (
                 cur_b_scale_ptr
@@ -508,7 +508,7 @@ def do_expand_kernel_fp8(
 
             # b_scale: pre-compute N-dimension offset since fp8_mm_k doesn't know pid_n
             n_offset = pid_n * BLOCK_N
-            offs_ns = (n_offset + tl.arange(0, BLOCK_N)) // group_n
+            offs_ns = ((n_offset + tl.arange(0, BLOCK_N)) % N) // group_n
             # Base pointer with lora offset + N-group offset baked in, shape (BLOCK_N,)
             mm_b_scale_ptr = (
                 cur_b_scale_ptr
