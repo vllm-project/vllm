@@ -277,6 +277,24 @@ def load_audio_soundfile(
                     f"{max_decode_bytes / MiB_bytes:.0f} MiB limit. Set "
                     f"VLLM_MAX_AUDIO_DECODE_BYTES to increase this limit."
                 )
+        # Resampling to a higher rate grows the PCM, so the output at the
+        # target rate counts toward the limit as well. Estimate it from the
+        # header to reject an over-limit output before `f.read()` and the
+        # resampler allocate anything; the post-resample check below is
+        # authoritative because the header is attacker-controlled.
+        if max_decode_bytes is not None and sr is not None and sr != native_sr:
+            target_sr = int(round(sr))
+            out_frames = math.ceil(f.frames * target_sr / native_sr)
+            out_channels = 1 if mono else f.channels
+            resampled_bytes = out_frames * out_channels * np.dtype(np.float32).itemsize
+            if resampled_bytes > max_decode_bytes:
+                raise ValueError(
+                    f"Audio would allocate {resampled_bytes / MiB_bytes:.0f} "
+                    f"MiB of resampled PCM (~{out_frames} frames at "
+                    f"{target_sr}Hz x {out_channels}ch), exceeding the "
+                    f"{max_decode_bytes / MiB_bytes:.0f} MiB limit. Set "
+                    f"VLLM_MAX_AUDIO_DECODE_BYTES to increase this limit."
+                )
         y = f.read(dtype="float32", always_2d=False).T
 
     if mono and y.ndim > 1:
@@ -284,6 +302,13 @@ def load_audio_soundfile(
 
     if sr is not None and sr != native_sr:
         y = resample_audio_pyav(y, orig_sr=native_sr, target_sr=sr)
+        if max_decode_bytes is not None and y.nbytes > max_decode_bytes:
+            raise ValueError(
+                f"Audio decode exceeded "
+                f"{max_decode_bytes / MiB_bytes:.0f} MiB memory "
+                f"limit ({y.nbytes / MiB_bytes:.0f} MiB decoded). "
+                f"Set VLLM_MAX_AUDIO_DECODE_BYTES to increase this limit."
+            )
         return y, int(sr)
     return y, native_sr
 
