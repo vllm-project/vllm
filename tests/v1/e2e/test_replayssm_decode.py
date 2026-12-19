@@ -45,13 +45,13 @@ if os.environ.get("VLLM_TEST_REQUIRE_REPLAYSSM") == "1":
         not current_platform.is_cuda()
         or current_platform.device_count() < required_gpus
         or any(
-            current_platform.get_device_total_memory(device) < 40_000_000_000
+            current_platform.get_device_total_memory(device) < 24_000_000_000
             for device in range(required_gpus)
         )
     ):
         raise RuntimeError(
             f"Dedicated ReplaySSM CI requires {required_gpus} CUDA GPU(s) "
-            "with at least 40 GB each"
+            "with at least 24 GB each"
         )
 
 # Mamba2 (Nemotron) and GDN (Qwen3.5, Qwen4Exp) hybrids.
@@ -73,15 +73,14 @@ qwen4_exp_marks = [
 ]
 FLASHINFER_MODELS = [
     pytest.param(
-        MAMBA2_MTP_MODEL, marks=[large_gpu_mark(min_gb=40), requires_flashinfer]
+        MAMBA2_MTP_MODEL, marks=[large_gpu_mark(min_gb=24), requires_flashinfer]
     )
 ]
 MODELS = [
-    pytest.param(MAMBA2_MODEL, marks=large_gpu_mark(min_gb=40)),
+    pytest.param(MAMBA2_MODEL, marks=large_gpu_mark(min_gb=24)),
 ]
-# GDN ReplaySSM covers standard decode only.
 GDN_MODELS = [
-    pytest.param(GDN_MODEL, marks=large_gpu_mark(min_gb=40)),
+    pytest.param(GDN_MODEL, marks=large_gpu_mark(min_gb=24)),
     pytest.param(QWEN4_EXP_MODEL, marks=qwen4_exp_marks),
 ]
 
@@ -169,6 +168,57 @@ def test_replayssm_decode_matches_baseline(
 @pytest.mark.parametrize("model_name", GDN_MODELS)
 def test_replayssm_gdn_decode_matches_baseline(vllm_runner, model_name):
     _check_replayssm_parity(vllm_runner, model_name)
+
+
+_GDN_SUBJECTS = [
+    "a lighthouse keeper",
+    "a retired pilot",
+    "a young chemist",
+    "a street musician",
+    "an old librarian",
+    "a mountain guide",
+    "a ship's cook",
+    "a night-shift nurse",
+]
+_GDN_TASKS = [
+    "Write the opening paragraph of a story about {}.",
+    "Describe a typical morning of {} in detail.",
+    "List three surprising facts about the work of {}.",
+    "Explain to a child what {} does all day.",
+    "Write a short letter from {} to a friend.",
+    "Summarize the biggest challenge faced by {}.",
+]
+# 48 rows of 4 tokens reach the launch configs of larger batches, including
+# the fp32 verify kernel with an fp32 state; PROMPTS' 2 rows use small-batch
+# configs.
+GDN_BATCH_PROMPTS = [t.format(s) for t in _GDN_TASKS for s in _GDN_SUBJECTS]
+
+
+@large_gpu_mark(min_gb=24)
+@pytest.mark.parametrize("num_speculative_tokens", [3, 7], ids=["mtp3", "mtp7"])
+def test_replayssm_gdn_spec_decode_matches_baseline(
+    vllm_runner, num_speculative_tokens
+):
+    _check_replayssm_parity(
+        vllm_runner,
+        GDN_MODEL,
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": num_speculative_tokens,
+        },
+    )
+
+
+@large_gpu_mark(min_gb=24)
+@pytest.mark.parametrize("state_dtype", ["float32", "bfloat16"])
+def test_replayssm_gdn_spec_decode_batch48_matches_baseline(vllm_runner, state_dtype):
+    _check_replayssm_parity(
+        vllm_runner,
+        GDN_MODEL,
+        prompts=GDN_BATCH_PROMPTS,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+        mamba_ssm_cache_dtype=state_dtype,
+    )
 
 
 @multi_gpu_test(num_gpus=2)
@@ -571,7 +621,7 @@ def test_triton_replayssm_prefix_hit_inside_block_matches_baseline(
 
 @requires_flashinfer
 @requires_flashinfer_replayssm_materialization
-@large_gpu_mark(min_gb=40)
+@large_gpu_mark(min_gb=24)
 def test_flashinfer_replayssm_prefix_cache_mtp(vllm_runner):
     _check_replayssm_prefix_caching(
         vllm_runner,
@@ -677,7 +727,7 @@ def _generate_with_preemption(llm, block_size: int):
 
 @requires_flashinfer
 @requires_flashinfer_replayssm_materialization
-@large_gpu_mark(min_gb=40)
+@large_gpu_mark(min_gb=24)
 @pytest.mark.usefixtures("enable_pickle")
 def test_flashinfer_replayssm_mtp_preemption_and_boundary_reuse(vllm_runner):
     """Compare accepted history after preemption with a fresh uncached reference."""

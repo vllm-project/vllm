@@ -20,7 +20,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
     ep_gather,
     prepare_expanded_deepgemm_input,
 )
-from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -78,6 +78,35 @@ def _valid_deep_gemm_shape(M: int, N: int, K: int) -> bool:
     return align <= M and N % align == 0 and K % align == 0
 
 
+def _use_deep_gemm_for_shape(M: int, N: int, K: int) -> bool:
+    """N is the intermediate width after applying the activation."""
+    if not _valid_deep_gemm_shape(M, N, K):
+        align = get_mk_alignment_for_contiguous_layout()[0]
+        logger.debug_once(
+            "DeepGemm disabled due to unaligned problem size. "
+            "M: %s, N: %s, K: %s. M should >= %s "
+            "and N and K must be multiples of %s. "
+            "This is not an error and we will fall back to triton.",
+            M,
+            N,
+            K,
+            align,
+            align,
+        )
+        return False
+    if N <= 512:
+        logger.debug_once(
+            "DeepGemm disabled for N <= 512. M: %s, N: %s, K: %s. "
+            "This means we will fallback to triton "
+            "for this specific shape for further speed up.",
+            M,
+            N,
+            K,
+        )
+        return False
+    return True
+
+
 def _valid_deep_gemm(
     hidden_states: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
 ) -> bool:
@@ -91,31 +120,7 @@ def _valid_deep_gemm(
 
     M = hidden_states.size(0)
     _, K, N = w2.size()
-
-    align = get_mk_alignment_for_contiguous_layout()[0]
-
-    if not _valid_deep_gemm_shape(M, N, K):
-        logger.debug_once(
-            "DeepGemm disabled due to unaligned problem size. "
-            "M: %s, N: %s, K: %s. M should >= %s "
-            "and N and K must be multiples of %s. "
-            "This is not an error and we will fall back to triton.",
-            M,
-            N,
-            K,
-            align,
-            align,
-        )
-        return False
-    elif N <= 512:
-        logger.debug_once(
-            "DeepGemm disabled for N <= 512. M: %s, N: %s, K: %s. "
-            "This means we will fallback to triton "
-            "for this specific shape for further speed up.",
-            M,
-            N,
-            K,
-        )
+    if not _use_deep_gemm_for_shape(M, N, K):
         return False
 
     if w1.dtype != torch.float8_e4m3fn or w2.dtype != torch.float8_e4m3fn:
@@ -524,15 +529,9 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                     "support router weights on the input."
                 )
             # ep_scatter leaves the slots of remote and padding routes unset.
-            is_local = topk_ids >= 0
-            if expert_map is not None:
-                is_local &= expert_map[topk_ids.clamp(min=0)] >= 0
             self._run_post_gemm2_hook(
-                UnfinalizedMoEOutput(
-                    gemm2_permuted=mm2_out,
-                    expert_weights=topk_weights,
-                    expanded_idx_to_permuted_idx=inv_perm.masked_fill_(~is_local, -1),
-                    topk_ids=topk_ids,
+                permuted_moe_output(
+                    mm2_out, topk_weights, topk_ids, expert_map, inv_perm
                 ),
                 output,
             )

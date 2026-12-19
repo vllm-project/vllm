@@ -315,7 +315,7 @@ class KdaWS:
         fas = alloc(smem, BFloat16, (2, T, K), align=16)
         sums = alloc(smem, Float32, (2, 16, 4))
         out_sums = alloc(smem, Float32, (2, 8, 4))  # the scan's, by item parity
-        bars = smem.allocate(cutlass.Uint64, 12)
+        bars = smem.allocate_array(cutlass.Uint64, 12)
         state_full, state_empty, ops_full, done = bars, bars + 2, bars + 4, bars + 8
 
         if tid == 0:
