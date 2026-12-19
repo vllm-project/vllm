@@ -406,3 +406,273 @@ def test_num_valid_tokens_bounds_stale_padding(dtype: torch.dtype):
         topk_ids=topk_ids,
     )
     assert unbounded[num_recv:].isnan().any(), "num_valid_tokens bound is load-bearing"
+
+
+@pytest.mark.parametrize("hidden_size", [128, 1000, 4097])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_strided_outputs_preserves_adjacent_columns(
+    hidden_size: int, dtype: torch.dtype
+):
+    """Non-contiguous 2D outputs (column slices) respect outputs.stride(0)."""
+    set_random_seed(0)
+    device = "cuda"
+    num_tokens, top_k = 13, 4
+
+    inputs = torch.randn(num_tokens, top_k, hidden_size, dtype=dtype, device=device)
+    topk_weights = torch.rand(num_tokens, top_k, dtype=dtype, device=device)
+    backing = torch.full(
+        (num_tokens, hidden_size + 64), SENTINEL, dtype=dtype, device=device
+    )
+    out_view = backing[:, :hidden_size]
+
+    out = moe_fused_mul_sum(inputs=inputs, topk_weights=topk_weights, outputs=out_view)
+    assert out.data_ptr() == out_view.data_ptr()
+    assert torch.all(backing[:, hidden_size:] == SENTINEL), (
+        "writes overflowed past strided output columns"
+    )
+
+    ref = (inputs.float() * topk_weights.float().unsqueeze(-1)).sum(dim=1)
+    atol, rtol = (1e-2, 1e-2) if dtype == torch.bfloat16 else (1e-4, 1e-4)
+    torch.testing.assert_close(out.float(), ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_out_of_range_expert_ids_excluded_without_oob(ids_dtype: torch.dtype):
+    """topk_ids >= expert_map.numel() must not read past expert_map or leak NaN."""
+    set_random_seed(0)
+    device = "cuda"
+    num_tokens, top_k = 8, 4
+
+    # Place positive local ids immediately after expert_map in the same backing
+    # allocation so any OOB read at index >= NUM_EXPERTS observes a >= 0 entry.
+    # Also make NUM_EXPERTS - 1 a valid local expert to catch off-by-one bounds.
+    backing = torch.full((NUM_EXPERTS * 2,), -1, dtype=torch.int32, device=device)
+    backing[: NUM_EXPERTS // 2] = torch.arange(
+        NUM_EXPERTS // 2, dtype=torch.int32, device=device
+    )
+    backing[NUM_EXPERTS - 1] = NUM_EXPERTS // 2
+    backing[NUM_EXPERTS:] = torch.arange(NUM_EXPERTS, dtype=torch.int32, device=device)
+    expert_map = backing[:NUM_EXPERTS]
+
+    inputs = torch.randn(
+        num_tokens, top_k, HIDDEN_SIZE, dtype=torch.bfloat16, device=device
+    )
+    topk_weights = torch.rand(num_tokens, top_k, dtype=torch.bfloat16, device=device)
+    topk_ids = torch.randint(
+        0, NUM_EXPERTS // 2, (num_tokens, top_k), dtype=ids_dtype, device=device
+    )
+    # Mix valid last entry (NUM_EXPERTS - 1), out-of-range ids (including an
+    # int64 id whose low 32 bits match local expert 1), an all-OOB row, and an
+    # all -1 padding row.
+    topk_ids[:, 0] = NUM_EXPERTS - 1
+    topk_ids[:, 1] = NUM_EXPERTS
+    topk_ids[:, 3] = (1 << 32) + 1 if ids_dtype == torch.int64 else NUM_EXPERTS + 3
+    topk_ids[2, :] = NUM_EXPERTS
+    topk_ids[3, :] = -1
+    oob_or_neg = (topk_ids < 0) | (topk_ids >= NUM_EXPERTS)
+    inputs[oob_or_neg] = float("nan")
+
+    outputs = torch.full(
+        (num_tokens, HIDDEN_SIZE), SENTINEL, dtype=torch.bfloat16, device=device
+    )
+    out = moe_fused_mul_sum(
+        inputs=inputs,
+        topk_weights=topk_weights,
+        outputs=outputs,
+        topk_ids=topk_ids,
+        expert_map=expert_map,
+    )
+
+    # Row 3 is an all -1 padding row and must stay untouched.
+    assert torch.all(out[3] == SENTINEL)
+    # Row 2 has only out-of-range positive ids and must be zeroed without NaN.
+    assert not out[2].isnan().any()
+    torch.testing.assert_close(out[2].float(), torch.zeros_like(out[2].float()))
+
+    # Remaining rows match the masked reference over in-bounds local slots.
+    valid = (topk_ids >= 0) & (topk_ids < NUM_EXPERTS)
+    clamped = topk_ids.clamp(0, NUM_EXPERTS - 1)
+    valid &= expert_map[clamped] >= 0
+    weights = torch.where(valid, topk_weights, torch.zeros_like(topk_weights))
+    ref = (inputs.nan_to_num().float() * weights.float().unsqueeze(-1)).sum(dim=1)
+    live = torch.arange(num_tokens, device=device) != 3
+    assert not out[live].isnan().any()
+    torch.testing.assert_close(out[live].float(), ref[live], atol=1e-2, rtol=1e-2)
+
+    # Contiguous multi-dimensional expert_map (e.g. (1, E)) preserves flat lookup.
+    out_2d_map = moe_fused_mul_sum(
+        inputs=inputs,
+        topk_weights=topk_weights,
+        outputs=torch.full(
+            (num_tokens, HIDDEN_SIZE), SENTINEL, dtype=torch.bfloat16, device=device
+        ),
+        topk_ids=topk_ids,
+        expert_map=expert_map.view(1, NUM_EXPERTS),
+    )
+    assert torch.equal(out_2d_map, out)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_empty_singleton_and_invalid_output_strides():
+    device = "cuda"
+    # Empty token batch and zero hidden size return cleanly, including empty
+    # views with non-unit trailing strides.
+    for shape in [(0, 4, 128), (4, 4, 0)]:
+        inputs = torch.empty(shape, dtype=torch.bfloat16, device=device)
+        weights = torch.empty(shape[:2], dtype=torch.bfloat16, device=device)
+        out = moe_fused_mul_sum(inputs, weights)
+        assert out.shape == (shape[0], shape[2])
+    empty_strided_out = torch.empty((0, 128), dtype=torch.bfloat16, device=device)[
+        :, ::2
+    ]
+    out = moe_fused_mul_sum(
+        torch.empty((0, 2, 64), dtype=torch.bfloat16, device=device),
+        torch.empty((0, 2), dtype=torch.bfloat16, device=device),
+        outputs=empty_strided_out,
+    )
+    assert out.shape == (0, 64)
+
+    # Singleton inner dim with non-unit last stride (4, 1), stride (1, 9) is valid.
+    inputs_1 = torch.randn((4, 2, 1), dtype=torch.bfloat16, device=device)
+    weights_1 = torch.rand((4, 2), dtype=torch.bfloat16, device=device)
+    out_1 = torch.empty((4,), dtype=torch.bfloat16, device=device).as_strided(
+        (4, 1), (1, 9)
+    )
+    ret_1 = moe_fused_mul_sum(inputs_1, weights_1, outputs=out_1)
+    ref_1 = (inputs_1.float() * weights_1.float().unsqueeze(-1)).sum(dim=1)
+    torch.testing.assert_close(ret_1.float(), ref_1, atol=1e-2, rtol=1e-2)
+
+    # Empty expert_map masks every slot without dereferencing expert_map[0].
+    inputs = torch.full((2, 2, 64), float("nan"), dtype=torch.bfloat16, device=device)
+    weights = torch.ones((2, 2), dtype=torch.bfloat16, device=device)
+    topk_ids = torch.zeros((2, 2), dtype=torch.int32, device=device)
+    empty_map = torch.empty((0,), dtype=torch.int32, device=device)
+    out = moe_fused_mul_sum(inputs, weights, topk_ids=topk_ids, expert_map=empty_map)
+    torch.testing.assert_close(out.float(), torch.zeros_like(out.float()))
+
+    # Non-unit inner stride or overlapping output rows are rejected.
+    inputs = torch.randn((4, 2, 64), dtype=torch.bfloat16, device=device)
+    weights = torch.ones((4, 2), dtype=torch.bfloat16, device=device)
+    with pytest.raises(RuntimeError, match="last dimension"):
+        moe_fused_mul_sum(
+            inputs,
+            weights,
+            outputs=torch.empty((4, 128), dtype=torch.bfloat16, device=device)[:, ::2],
+        )
+    with pytest.raises(RuntimeError, match="overlap"):
+        moe_fused_mul_sum(
+            inputs,
+            weights,
+            outputs=torch.empty((1, 64), dtype=torch.bfloat16, device=device).expand(
+                4, 64
+            ),
+        )
+
+
+def test_symbolic_and_dynamo_tracing_with_data_dependent_shapes(monkeypatch):
+    """Wrapper checks must not guard on unbacked SymInt shapes in make_fx or Dynamo."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    import vllm.model_executor.layers.fused_moe.moe_fused_mul_sum as mod
+
+    def fn_dynamic_rows(
+        mask: torch.Tensor, one_elem_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        n = mask.nonzero().shape[0]
+        inputs = torch.zeros((n, 2, 64), dtype=torch.bfloat16)
+        weights = torch.ones((n, 2), dtype=torch.bfloat16)
+        out_contig = moe_fused_mul_sum(inputs, weights)
+        backing = torch.zeros((n, 96), dtype=torch.bfloat16)
+        out_strided = moe_fused_mul_sum(inputs, weights, outputs=backing[:, :64])
+        inputs_1 = torch.zeros((n, 2, 1), dtype=torch.bfloat16)
+        out_1 = torch.zeros((n,), dtype=torch.bfloat16).as_strided((n, 1), (1, 9))
+        out_singleton = moe_fused_mul_sum(inputs_1, weights, outputs=out_1)
+
+        n1 = one_elem_mask.nonzero().shape[0]
+        inputs_b = torch.zeros((n1, 2, 64), dtype=torch.bfloat16)
+        weights_b = torch.ones((n1, 2), dtype=torch.bfloat16)
+        out_zero_stride = torch.zeros((1, 64), dtype=torch.bfloat16).expand(n1, 64)
+        out_b = moe_fused_mul_sum(inputs_b, weights_b, outputs=out_zero_stride)
+        return out_contig, out_strided, out_singleton, out_b
+
+    def fn_dynamic_hidden(mask: torch.Tensor) -> torch.Tensor:
+        h = mask.nonzero().shape[0]
+        inputs = torch.zeros((4, 4, h), dtype=torch.bfloat16)
+        weights = torch.ones((4, 4), dtype=torch.bfloat16)
+        outputs = torch.zeros((4, h), dtype=torch.bfloat16)
+        return moe_fused_mul_sum(inputs, weights, outputs=outputs)
+
+    mask = torch.tensor([True, False, True, True])
+    one_elem_mask = torch.tensor([True])
+    assert make_fx(fn_dynamic_rows, tracing_mode="symbolic")(mask, one_elem_mask)
+    assert make_fx(fn_dynamic_hidden, tracing_mode="symbolic")(mask)
+
+    launches = 0
+
+    class _StubKernel:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                nonlocal launches
+                launches += 1
+
+            return _launch
+
+    monkeypatch.setattr(mod, "moe_fused_mul_sum_kernel", _StubKernel())
+    with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+        compiled = torch.compile(fn_dynamic_rows, backend="eager", fullgraph=True)
+        out = compiled(mask, one_elem_mask)
+        assert len(out) == 4
+
+        # Invalid output layouts must also be rejected on compiled paths before launch.
+        def fn_bad_inner_stride(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            backing = torch.zeros((x.shape[0], 128), dtype=x.dtype)
+            return moe_fused_mul_sum(x, w, outputs=backing[:, ::2])
+
+        def fn_bad_overlap(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out_b = torch.zeros((1, 64), dtype=x.dtype).expand(x.shape[0], 64)
+            return moe_fused_mul_sum(x, w, outputs=out_b)
+
+        x_static = torch.zeros((2, 2, 64), dtype=torch.bfloat16)
+        w_static = torch.ones((2, 2), dtype=torch.bfloat16)
+        launches_before = launches
+        with pytest.raises((RuntimeError, torch._dynamo.exc.Unsupported)):
+            torch.compile(fn_bad_inner_stride, backend="eager", fullgraph=True)(
+                x_static, w_static
+            )
+        with pytest.raises((RuntimeError, torch._dynamo.exc.Unsupported)):
+            torch.compile(fn_bad_overlap, backend="eager", fullgraph=True)(
+                x_static, w_static
+            )
+        assert launches == launches_before
+
+        # Data-dependent output row stride: compiles at valid stride (64, 1),
+        # then rejects replay at overlapping stride (8, 1) before launch.
+        def fn_dynamic_stride(stride_mask: torch.Tensor) -> torch.Tensor:
+            row_stride = stride_mask.nonzero().shape[0]
+            inputs = torch.zeros((2, 2, 64), dtype=torch.bfloat16)
+            weights = torch.ones((2, 2), dtype=torch.bfloat16)
+            buf = torch.zeros((256,), dtype=torch.bfloat16)
+            outputs = buf.as_strided((2, 64), (row_stride, 1))
+            return moe_fused_mul_sum(inputs, weights, outputs=outputs)
+
+        valid_stride_mask = torch.ones(64, dtype=torch.bool)
+        bad_stride_mask = torch.zeros(64, dtype=torch.bool)
+        bad_stride_mask[:8] = True
+
+        gm_dyn_stride = make_fx(fn_dynamic_stride, tracing_mode="symbolic")(
+            valid_stride_mask
+        )
+        gm_dyn_stride(valid_stride_mask)
+        with pytest.raises(RuntimeError, match="overlap"):
+            gm_dyn_stride(bad_stride_mask)
+
+        compiled_dyn_stride = torch.compile(
+            fn_dynamic_stride, backend="eager", fullgraph=True
+        )
+        compiled_dyn_stride(valid_stride_mask)
+        launches_after_valid = launches
+        with pytest.raises(RuntimeError):
+            compiled_dyn_stride(bad_stride_mask)
+        assert launches == launches_after_valid
