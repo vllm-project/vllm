@@ -55,6 +55,20 @@ CUSTOM_ALL_REDUCE_MAX_SIZES = {
     },
 }
 
+# Custom all-reduce launch config under batch invariance, where every
+# all-reduce, prefill included, takes the custom kernel in max_size chunks:
+# (block limit, max_size, 1-stage cutoff). Inputs below the cutoff take the
+# 1-stage kernel. Other configurations keep
+# 36 blocks, the max_size passed in and the kernel's rule (1-stage below 512 KB
+# up to 4 GPUs and below 256 KB up to 8). Block limits must not exceed
+# kMaxBlocks in csrc/custom_collective_common.cuh.
+CUSTOM_ALL_REDUCE_BATCH_INVARIANT_CONFIGS = {
+    "10.0": {
+        4: (148, 64 * MiB, 3 * MiB // 2),  # 1-stage below 1.5 MB
+        8: (148, 64 * MiB, 3 * MiB // 2),  # 1-stage below 1.5 MB
+    },
+}
+
 SYMM_MEM_ALL_REDUCE_MAX_SIZES = {
     "9.0": {
         2: 64 * MiB,  # 64 MB
