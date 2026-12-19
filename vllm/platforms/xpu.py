@@ -28,7 +28,7 @@ from .interface import DeviceCapability, Platform, PlatformEnum
 if TYPE_CHECKING:
     from torch.distributed import PrefixStore, ProcessGroup
 
-    from vllm.config import VllmConfig
+    from vllm.config import ParallelConfig, VllmConfig
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
@@ -396,6 +396,20 @@ class XPUPlatformBase(Platform):
     @classmethod
     def is_current_stream_capturing(cls) -> bool:
         return torch.xpu.is_current_stream_capturing()
+
+    @classmethod
+    def check_and_update_eplb_config(cls, parallel_config: "ParallelConfig") -> None:
+        super().check_and_update_eplb_config(parallel_config)
+        all2all_backend = parallel_config.all2all_backend
+        if (
+            parallel_config.eplb_config.communicator == "nixl"
+            and all2all_backend != "mooncake_ep"
+        ):
+            # NIXL EPLB on XPU is validated only with mooncake_ep.
+            raise ValueError(
+                "On XPU, the 'nixl' EPLB communicator is supported only with "
+                f"--all2all-backend mooncake_ep (got {all2all_backend!r})."
+            )
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:

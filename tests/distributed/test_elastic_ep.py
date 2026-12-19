@@ -244,8 +244,8 @@ def test_elastic_ep_scaling(
 
     if not has_nixl():
         pytest.skip("Async EPLB with elastic EP requires NIXL (not installed)")
-    if current_platform.is_xpu():
-        pytest.skip("Elastic EP with NIXL is not supported on XPU")
+    if current_platform.is_xpu() and all2all_backend != "mooncake_ep":
+        pytest.skip("Elastic EP on XPU supports only the mooncake_ep backend")
     if all2all_backend == "nixl_ep" and not has_nixl_ep():
         pytest.skip("NIXL EP is not installed")
     if all2all_backend == "mooncake_ep" and not has_mooncake_ep():
@@ -257,6 +257,9 @@ def test_elastic_ep_scaling(
     vllm_serve_args = _base_serve_args(
         initial_dp_size, target_dp_size, enforce_eager, all2all_backend
     )
+    if current_platform.is_xpu():
+        # Elastic EP on XPU is validated with the NIXL EPLB communicator.
+        vllm_serve_args += ["--eplb-config.communicator", "nixl"]
 
     with RemoteOpenAIServer(
         MODEL_NAME,
