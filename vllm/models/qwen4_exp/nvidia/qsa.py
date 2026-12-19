@@ -67,6 +67,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
+from .ops.qsa import reserve_qsa_splitk_workspace
 from .ops.qsa_flashinfer import (
     GROUP_SIZE,
     _zero_partial_tail_kernel,
@@ -74,7 +75,7 @@ from .ops.qsa_flashinfer import (
     is_flashinfer_qsa_supported,
     qsa_sparse_paged_prefill,
 )
-from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
+from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES, qsa_selection_width
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
     build_qsa_nvfp4_primts_metadata,
@@ -212,6 +213,22 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             vllm_config.parallel_config
         )
         self.is_nvfp4 = kv_cache_spec.kv_quant_mode.is_nvfp4
+        if not self.is_nvfp4:
+            max_rows = max(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                max(
+                    vllm_config.compilation_config.cudagraph_capture_sizes or (),
+                    default=0,
+                ),
+            )
+            reserve_qsa_splitk_workspace(
+                max_rows,
+                num_heads,
+                kv_cache_spec.num_kv_heads,
+                kv_cache_spec.head_size,
+                qsa_selection_width(block_topk, self.block_size),
+                is_fp8=kv_cache_spec.dtype != torch.bfloat16,
+            )
         self.use_flashinfer = not self.is_nvfp4 and is_flashinfer_qsa_supported(
             kv_cache_spec.dtype,
             self.block_size,
@@ -1039,6 +1056,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     block_size, self.indexer.compress_ratio
                 )
                 logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
+                if not self.impl.is_nvfp4:
+                    max_rows = max(
+                        cfg.scheduler_config.max_num_batched_tokens,
+                        max(
+                            cfg.compilation_config.cudagraph_capture_sizes or (),
+                            default=0,
+                        ),
+                    )
+                    reserve_qsa_splitk_workspace(
+                        max_rows,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        self.head_dim,
+                        self.indexer.output_width,
+                        is_fp8=self.kv_cache_torch_dtype != torch.bfloat16,
+                    )
                 if self.flashinfer_qsa_supported:
                     logits_bytes += get_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,

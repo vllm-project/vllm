@@ -17,6 +17,10 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 
 @lru_cache(maxsize=1)
@@ -737,6 +741,88 @@ def _select_config(
     return BLOCK_N, num_warps, num_tiles, num_splits
 
 
+# Breakpoints across all _select_*_config tables where target_splits changes.
+_SPLITK_BASE_PROGRAM_THRESHOLDS = (1, 2, 4, 8, 24, 32, 48, 64, 128, 256, 512, 2048)
+
+
+def qsa_splitk_max_workspace_shapes(
+    max_rows: int,
+    num_query_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    selection_width: int,
+    is_fp8: bool = False,
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int]] | None:
+    """Worst-case FP32 (partial_output, partial_lse) shapes across 1..max_rows.
+
+    _select_config is piecewise-constant in base_programs = num_rows * num_kv_heads,
+    so total partial rows (num_rows * num_splits) attains its maximum at an interval
+    endpoint or max_rows.
+    """
+    if max_rows <= 0 or selection_width <= 0:
+        return None
+    candidate_rows = {max_rows} | {
+        bp // num_kv_heads
+        for bp in _SPLITK_BASE_PROGRAM_THRESHOLDS
+        if num_kv_heads <= bp <= max_rows * num_kv_heads
+    }
+    best_partial_rows = 0
+    best_splits = 0
+    best_rows = 0
+    for num_rows in candidate_rows:
+        for use_prefill_config in (False, True):
+            _, _, _, num_splits = _select_config(
+                num_rows,
+                num_kv_heads,
+                use_prefill_config,
+                selection_width,
+                is_fp8,
+            )
+            if num_splits > 1 and num_rows * num_splits > best_partial_rows:
+                best_partial_rows = num_rows * num_splits
+                best_splits = num_splits
+                best_rows = num_rows
+    if best_partial_rows == 0:
+        return None
+    return (
+        (best_splits, best_rows, num_query_heads, head_dim),
+        (best_splits, best_rows, num_query_heads),
+    )
+
+
+def reserve_qsa_splitk_workspace(
+    max_rows: int,
+    num_query_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    selection_width: int,
+    is_fp8: bool = False,
+) -> None:
+    """Pre-size the shared workspace for _qsa_sparse_paged_splitk before locking.
+
+    Reserving at the worst case across 1..max_rows during profiling/builder init
+    means per-call get_simultaneous never grows at runtime (which would raise
+    once the workspace is locked) and never fragments the caching allocator.
+    """
+    if not is_workspace_manager_initialized():
+        return
+    shapes = qsa_splitk_max_workspace_shapes(
+        max_rows,
+        num_query_heads,
+        num_kv_heads,
+        head_dim,
+        selection_width,
+        is_fp8=is_fp8,
+    )
+    if shapes is None:
+        return
+    partial_output_shape, partial_lse_shape = shapes
+    current_workspace_manager().get_simultaneous(
+        (partial_output_shape, torch.float32),
+        (partial_lse_shape, torch.float32),
+    )
+
+
 def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -918,15 +1004,24 @@ def _qsa_sparse_paged_splitk(
         partial_lse = out
     else:
         # FP32 partials preserve accuracy when merging independently normalized
-        # splits.
-        partial_output = torch.empty(
-            (num_splits, *q.shape), dtype=torch.float32, device=q.device
-        )
-        partial_lse = torch.empty(
-            (num_splits, q.shape[0], q.shape[1]),
-            dtype=torch.float32,
-            device=q.device,
-        )
+        # splits. Serve them from the shared workspace (pre-sized at worst case
+        # during profiling/builder init) so growing batches reuse one stable
+        # buffer without fragmenting the caching allocator; fall back to direct
+        # allocation in standalone calls without a WorkspaceManager.
+        partial_output_shape = (num_splits, *q.shape)
+        partial_lse_shape = (num_splits, q.shape[0], q.shape[1])
+        if is_workspace_manager_initialized():
+            partial_output, partial_lse = current_workspace_manager().get_simultaneous(
+                (partial_output_shape, torch.float32),
+                (partial_lse_shape, torch.float32),
+            )
+        else:
+            partial_output = torch.empty(
+                partial_output_shape, dtype=torch.float32, device=q.device
+            )
+            partial_lse = torch.empty(
+                partial_lse_shape, dtype=torch.float32, device=q.device
+            )
 
     # Only overlap when a merge kernel follows; single-pass has no consumer to chain.
     use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
@@ -1338,6 +1433,8 @@ def qsa_compress_groups_with_ratio(
 __all__ = [
     "qsa_compress_groups_with_ratio",
     "qsa_sparse_paged_attention",
+    "qsa_splitk_max_workspace_shapes",
     "qsa_store_cache_rows",
+    "reserve_qsa_splitk_workspace",
     "warmup_qsa_sparse_paged_attention",
 ]

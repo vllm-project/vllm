@@ -26,6 +26,7 @@ from vllm.v1.hisparse.runtime import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
+from .ops.qsa import reserve_qsa_splitk_workspace
 from .ops.qsa_indexer import (
     qsa_selected_tokens,
     qsa_selection_count,
@@ -179,6 +180,28 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
             dtype=torch.int32,
             device=device,
         )
+        if not kv_cache_spec.kv_quant_mode.is_nvfp4:
+            text_config = vllm_config.model_config.hf_text_config
+            compress_ratio = text_config.indexer_compress_ratio
+            block_topk = text_config.indexer_budget // compress_ratio
+            num_heads = vllm_config.model_config.get_num_attention_heads(
+                vllm_config.parallel_config
+            )
+            max_rows = max(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                max(
+                    vllm_config.compilation_config.cudagraph_capture_sizes or (),
+                    default=0,
+                ),
+            )
+            reserve_qsa_splitk_workspace(
+                max_rows,
+                num_heads,
+                kv_cache_spec.num_kv_heads,
+                kv_cache_spec.head_size,
+                qsa_selection_width(block_topk, compress_ratio),
+                is_fp8=kv_cache_spec.dtype != torch.bfloat16,
+            )
 
     def build(
         self,
