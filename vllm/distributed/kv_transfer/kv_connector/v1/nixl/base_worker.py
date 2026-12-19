@@ -1206,6 +1206,8 @@ class NixlBaseConnectorWorker:
                         f"Remote: {handshake_payload.compatibility_hash}. "
                         f"Local factors: {local_factors}. "
                         f"Compare with the remote factors logged at DEBUG. "
+                        f"To find a KV identity mismatch, compare the components "
+                        f"of `GET /kv_identity` on both instances. "
                         f"Disable this check using "
                         f'--kv-transfer-config \'{{"kv_connector_extra_config": '
                         f'{{"enforce_handshake_compat": false}}}}\''

@@ -33,6 +33,7 @@ class FileMapper:
         dcp_size: int,
         rank: int,
         dtype: str,
+        kv_identity: str,
         kv_cache_groups: list[dict] | None = None,
         inference_engine: str = "vllm",
         parallel_agnostic: bool = False,
@@ -60,6 +61,7 @@ class FileMapper:
             "dtype": str(dtype),
             "kv_cache_groups": kv_cache_groups or [],
             "inference_engine": inference_engine,
+            "kv_identity": kv_identity,
         }
         if not parallel_agnostic:
             self.fields["parallel_agnostic"] = False
@@ -103,6 +105,8 @@ class FileMapper:
         if config.canonical_layout:
             assert config.kv_cache_layout is not None
             canonical_format = canonical_format_id(config.kv_cache_layout)
+        # The engine sets its KV identity before the KV connectors start.
+        assert config.model.kv_identity is not None
         return cls(
             root_dir=root_dir,
             model_name=config.model.name,
@@ -121,6 +125,7 @@ class FileMapper:
             ),
             replicated_layout=(parallel_agnostic and config.replicated_layout),
             canonical_format=canonical_format,
+            kv_identity=config.model.kv_identity,
             kv_cache_layout=config.kv_cache_layout,
         )
 

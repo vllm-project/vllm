@@ -78,6 +78,7 @@ def _make_vllm_config(
     config.cache_config.prefix_match_unit = None
     config.cache_config.cache_dtype = torch.float16
     config.cache_config.prefix_cache_retention_interval = None
+    config.cache_config.kv_identity = "test"
     config.model_config.model = "test-model"
     config.model_config.max_model_len = 4096
     config.model_config.use_mla = use_mla
@@ -798,6 +799,16 @@ def test_model_config_carries_the_longest_request():
     assert offloading_config.model.max_model_len == 32768
 
 
+def test_model_config_carries_kv_identity():
+    """Tiers namespace and fingerprint their KV by the engine's identity."""
+    vllm_config = _make_vllm_config()
+    vllm_config.cache_config.kv_identity = "abc"
+
+    offloading_config = build_offloading_config(vllm_config, _make_kv_cache_config())
+
+    assert offloading_config.model.kv_identity == "abc"
+
+
 def test_preserves_data_parallel_config():
     config = _make_vllm_config()
     config.parallel_config.data_parallel_index = 2
@@ -1472,6 +1483,7 @@ def _create_connector_spec(**extra_config: Any) -> OffloadingSpec:
         kv_role="kv_both",
         kv_connector_extra_config=extra_config,
     )
+    config.cache_config.kv_identity = "test"
     connector = OffloadingConnector(
         config, KVConnectorRole.WORKER, _make_kv_cache_config()
     )
