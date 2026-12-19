@@ -388,3 +388,25 @@ def test_nullable_string_keeps_raw_text(raw: str, expected: Any, stream: bool) -
     else:
         calls = parser.extract_tool_calls(output, request).tool_calls
     assert [json.loads(c.function.arguments) for c in calls] == [{"note": expected}]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["\n", "  \n  "],
+)
+def test_leading_newline_before_name_streaming(prefix: str) -> None:
+    request = _build_weather_request(tool_choice="auto")
+    parser = _make_parser(request)
+
+    model_output = (
+        f"<tool_call>{prefix}get_weather\n"
+        "<arg_key>city</arg_key><arg_value>Paris</arg_value>"
+        "</tool_call>"
+    )
+
+    calls = run_tool_extraction_streaming(
+        parser, list(model_output), request
+    ).tool_calls
+    assert len(calls) == 1
+    assert calls[0].function.name == "get_weather"
+    assert json.loads(calls[0].function.arguments) == {"city": "Paris"}
