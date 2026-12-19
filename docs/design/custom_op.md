@@ -48,15 +48,13 @@ For example:
 
 ### Worked Example: Registration and Dispatch
 
-The following example needs an installed vLLM environment, but no model weights
-or GPU. Both implementations use ordinary PyTorch operations so the example can
-also run with CPU tensors.
+This example uses CPU tensors and needs no model weights.
 
 ```python
 import torch
 
 from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
-from vllm.model_executor.custom_op import CustomOp, op_registry
+from vllm.model_executor.custom_op import CustomOp
 
 
 @CustomOp.register("example_relu")
@@ -79,35 +77,22 @@ for custom_ops in (["none"], ["none", "+example_relu"]):
     with set_current_vllm_config(config):
         op = ExampleReLU()
         torch.testing.assert_close(op(x), torch.tensor([0.0, 0.0, 2.0]))
-        print(custom_ops, op_registry["example_relu"].enabled())
+        print(custom_ops, op.enabled())
 ```
 
-The first iteration prints `False` and uses `forward_native`. The second prints
-`True` and uses the platform implementation (`forward_cpu` on CPU).
-`mode=0` disables compilation to keep this example focused on dispatch; real
-device implementations can call optimized kernels instead.
-
-Use the registered name, `example_relu`, in `custom_ops`, not the class name,
-`ExampleReLU`. Registration happens when the defining module is imported:
-adding `+example_relu` to the CLI does not import the module or insert the op
-into a model.
-
-Dispatch is selected when the op is constructed, not on each forward call.
-Construct a new instance inside the intended configuration context rather than
-mutating `custom_ops` on an existing instance. In normal model loading, vLLM
-sets this context for you.
+`mode=0` disables compilation. The loop prints `False` (native), then `True`
+(platform implementation). Use the registered name, `example_relu`, in
+`custom_ops`, not `ExampleReLU`; the defining module must already be imported.
+Construct instances under the intended `set_current_vllm_config` context:
+dispatch is bound at construction, so later config changes do not rebind it.
 
 ### Troubleshooting Dispatch
 
 | Symptom | What to check |
 | --- | --- |
-| The native implementation runs instead of the device implementation | Check the resolved `compilation_config.custom_ops` and the registered name. Inductor compilation normally defaults to `none`; explicitly enable the op with `+op_name`. |
-| A disabled op raises `NotImplementedError` | Implement `forward_native`; disabling an op selects this method, not a device fallback. |
-| An enabled op raises `NotImplementedError` | Implement the selected platform method. The base `forward_cuda` raises rather than falling back to native; the default HIP implementation delegates to it. CPU, XPU, TPU and OOT base methods delegate to native. |
-| Changing the configuration does not change an existing op | Dispatch is bound during construction. Recreate the instance under the new configuration. `enforce_enable=True` also overrides ordinary enablement. |
-| Direct construction raises “Current vLLM config is not set” | Use `set_current_vllm_config` as above, or the `default_vllm_config` fixture in vLLM tests. Do not construct ops at module import time. |
-| Registration raises “Duplicate op name” | Ensure different in-tree ops have unique registered names and the registration code is not executed twice. |
-| An OOT replacement is not instantiated | Register it before constructing the original op, using the original **class name** as the OOT registry key, as shown below. This differs from the in-tree registered name used for CLI enablement. |
+| Unexpected native dispatch | Check `compilation_config.custom_ops`; use `+op_name` to enable the registered op. |
+| `NotImplementedError` | Implement `forward_native` when disabled, or the selected platform method when enabled. The base `forward_cuda` raises; HIP delegates to CUDA. |
+| OOT replacement is not instantiated | Register it before constructing the original op, using the original **class name** as the OOT key, as shown below. |
 
 ## Types of Supported CustomOp in vLLM
 
