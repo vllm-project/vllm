@@ -287,6 +287,7 @@ steps:
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
+    UCX_TLS: "all"
   source_file_dependencies:
     - vllm/distributed/kv_transfer/kv_connector/
     - tests/v1/kv_connector/nixl_integration/

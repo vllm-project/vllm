@@ -20,6 +20,7 @@ PREFILLER_TP_SIZE=${PREFILLER_TP_SIZE:-1}
 DECODER_TP_SIZE=${DECODER_TP_SIZE:-1}
 KV_BUFFER_DEVICE=${KV_BUFFER_DEVICE:-"xpu"}
 GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.8}
+export UCX_TLS="${UCX_TLS:-^ze_ipc}"
 
 # Mask-local indices: with ZE_AFFINITY_MASK=6,7, --device-ids 0,1 -> cards 6,7.
 if [[ -n "${ZE_AFFINITY_MASK:-}" ]]; then
