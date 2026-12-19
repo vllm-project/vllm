@@ -1187,10 +1187,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # gdn_replayssm_verify, and the runner commits the ring trackers.
         self.use_replayssm = self.cache_config.use_replayssm
         self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
-        if envs.VLLM_BATCH_INVARIANT and (self.num_spec > 0 or self.use_replayssm):
+        if envs.VLLM_BATCH_INVARIANT and self.use_replayssm:
+            raise ValueError("VLLM_BATCH_INVARIANT=1 does not support GDN ReplaySSM.")
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and self.num_spec > 0
+            and (
+                not current_platform.is_cuda()
+                or not self.enable_fused_gdn_spec_decode
+                or self.num_spec + 1 > MAX_FUSED_GDN_MTP_TOKENS
+            )
+        ):
             raise ValueError(
-                "VLLM_BATCH_INVARIANT=1 does not support speculative decoding or "
-                "ReplaySSM with GDN_ATTN layers."
+                "Batch-invariant GDN speculative decoding requires the fused "
+                "CUDA kernel and a supported verification window."
             )
         if self.use_replayssm and (
             reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
@@ -2382,6 +2392,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
+        mixed_output_gate: torch.Tensor | None = None,
     ):
         """Core conv1d + recurrent attention (standard path).
 
@@ -2390,6 +2401,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             b: beta gating vector                   (num_tokens, num_heads)
             a: alpha gating vector                  (num_tokens, num_heads)
             core_attn_out: Pre-allocated output buffer for attention results.
+            mixed_output_gate: Gate for fused spec rows sharing a step with prefill.
 
         """
         forward_context = get_forward_context()
@@ -2614,7 +2626,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ReplaySSM reads q/k/v straight from the packed conv output.
         query_spec, key_spec, value_spec = (
             (None, None, None)
-            if self.use_replayssm
+            if self.use_replayssm or mixed_output_gate is not None
             else self.rearrange_mixed_qkv(mixed_qkv_spec)
         )
 
@@ -2732,7 +2744,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 2.1: Process the multi-query part
         spec_in_place = False
-        if spec_sequence_masks is not None and self.use_replayssm:
+        if mixed_output_gate is not None:
+            assert mixed_qkv_spec is not None and spec_token_indx is not None
+            gate = mixed_output_gate.index_select(0, spec_token_indx)
+            spec_out = torch.empty_like(gate)
+            self._forward_core_decode_spec_post_conv_fused_norm(
+                mixed_qkv_spec, b_spec, a_spec, gate, spec_out, attn_metadata
+            )
+            core_attn_out_spec = spec_out.unsqueeze(0)
+        elif spec_sequence_masks is not None and self.use_replayssm:
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             assert mixed_qkv_spec is not None
@@ -2993,6 +3013,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 3. Merge core attention output
         if spec_sequence_masks is not None and core_attn_out_non_spec is not None:
+            if mixed_output_gate is not None:
+                # The fused spec kernel has already normalized the decode rows.
+                prefill = core_attn_out_non_spec.squeeze(0)
+                self._rms_norm_gated_cuda(
+                    prefill,
+                    mixed_output_gate.index_select(0, non_spec_token_indx),
+                    prefill,
+                )
             core_attn_out.index_copy_(0, spec_token_indx, core_attn_out_spec.squeeze(0))
             core_attn_out.index_copy_(
                 0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
@@ -3628,10 +3656,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert isinstance(attn_metadata, GDNAttentionMetadata)
         # No zero fill in either branch: the kernels write every actual row,
         # and padding rows only feed row-wise ops (same as forward_cuda).
-        if (
-            self._can_use_fused_gdn_mtp_decode(attn_metadata)
-            and attn_metadata.num_prefills == 0
-        ):
+        fused_spec = self._can_use_fused_gdn_mtp_decode(attn_metadata)
+        if fused_spec and attn_metadata.num_prefills == 0:
             self._forward_core_decode_spec_fused_norm(
                 mixed_qkv=mixed_qkv,
                 b=b,
@@ -3641,12 +3667,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 attn_metadata=attn_metadata,
             )
             return
+        # Use the same spec kernel when prefill shares the step.
+        mixed = fused_spec and envs.VLLM_BATCH_INVARIANT
         self._forward_core(
             mixed_qkv=mixed_qkv,
             b=b,
             a=a,
             core_attn_out=core_attn_out,
+            mixed_output_gate=output_gate if mixed else None,
         )
+        if mixed:
+            return
         num_actual_tokens = attn_metadata.num_actual_tokens
         self._rms_norm_gated_cuda(
             core_attn_out[:num_actual_tokens],
