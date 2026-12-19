@@ -4727,28 +4727,6 @@
         "lineCount": 5
       }
     ],
-    "vllm/entrypoints/openai/decisions/serving.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 45,
-        "endColumn": 52,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 52,
-        "endColumn": 59,
-        "lineCount": 1
-      }
-    ],
-    "vllm/entrypoints/openai/decisions/strategies.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 12,
-        "endColumn": 85,
-        "lineCount": 1
-      }
-    ],
     "vllm/entrypoints/openai/responses/context.py": [
       {
         "rule": "incompatible-mutable-override",
@@ -4780,24 +4758,6 @@
         "rule": "invalid-argument-type",
         "startColumn": 46,
         "endColumn": 58,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 12,
-        "endColumn": 41,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 12,
-        "endColumn": 56,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 12,
-        "endColumn": 41,
         "lineCount": 1
       }
     ],
