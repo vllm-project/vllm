@@ -110,6 +110,8 @@ class Mxfp4MoeBackend(Enum):
     # FlashInfer CUTLASS backends
     FLASHINFER_CUTLASS_MXFP4_MXFP8 = "FLASHINFER_CUTLASS_MXFP4_MXFP8"
     FLASHINFER_CUTLASS_MXFP4_BF16 = "FLASHINFER_CUTLASS_MXFP4_BF16"
+    # FlashInfer CuTe-DSL backend
+    FLASHINFER_CUTEDSL_MXFP4_MXFP8 = "FLASHINFER_CUTEDSL_MXFP4_MXFP8"
     # vLLM's own CUTLASS W4A4 kernel (not the FlashInfer CUTLASS ones above)
     CUTLASS_MXFP4_MXFP4 = "CUTLASS_MXFP4_MXFP4"
     # Marlin
@@ -136,6 +138,7 @@ class Mxfp4MoeBackend(Enum):
     XPU = "XPU"
     # CPU
     CPU = "CPU"
+    ZEN_CPU = "ZEN_CPU"
     # Emulation
     EMULATION = "EMULATION"
     # Humming
@@ -225,6 +228,13 @@ def backend_to_kernel_cls(
         )
 
         return [FlashInferExperts]
+
+    elif backend == Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (  # noqa: E501
+            FlashInferCuteDSLMxfp4Experts,
+        )
+
+        return [FlashInferCuteDSLMxfp4Experts]
 
     elif backend == Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
@@ -331,6 +341,13 @@ def backend_to_kernel_cls(
 
         return [XPUExpertsMxFp4]
 
+    elif backend == Mxfp4MoeBackend.ZEN_CPU:
+        from vllm.model_executor.layers.fused_moe.experts.zentorch_moe import (
+            ZentorchExpertsMxfp4,
+        )
+
+        return [ZentorchExpertsMxfp4]
+
     elif backend == Mxfp4MoeBackend.CPU:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import CPUExpertsMxfp4
 
@@ -374,6 +391,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
         ],
         "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
+        "flashinfer_cutedsl": [Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8],
         "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
         "flashinfer_moe_ep_mega_deep_gemm": [
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM
@@ -421,6 +439,7 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_FP8,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
         Mxfp4MoeBackend.TRITON,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
@@ -432,6 +451,7 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
         Mxfp4MoeBackend.MARLIN,
         Mxfp4MoeBackend.BATCHED_MARLIN,
         Mxfp4MoeBackend.HUMMING,
+        Mxfp4MoeBackend.ZEN_CPU,
         Mxfp4MoeBackend.CPU,
         Mxfp4MoeBackend.EMULATION,
     ]
@@ -465,9 +485,10 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
     if current_platform.is_xpu():
         return [Mxfp4MoeBackend.XPU]
     if current_platform.is_cpu():
-        return [Mxfp4MoeBackend.CPU]
+        return [Mxfp4MoeBackend.ZEN_CPU, Mxfp4MoeBackend.CPU]
     _AVAILABLE_BACKENDS = [
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
         Mxfp4MoeBackend.DEEPGEMM_MXFP4,
         # TRITON_UNFUSED has bug with MTP support
         # TODO re-enable after kernel is fixed
@@ -491,6 +512,7 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
     if backend in (
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
     ):
         return kMxfp8Dynamic
     if backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
@@ -571,6 +593,10 @@ def _aiter_deferred_activation_key(
     elif config.use_mxfp4_w4a4_dsv4:
         computed_key = kMxfp4Dynamic
     elif config.activation == MoEActivation.RELU2_NO_MUL:
+        # BF16 only: the higher-precision fallback of a requested MXFP8, which
+        # VLLM_STRICT_QUANT_SCHEME forbids
+        if activation_key == kMxfp8Dynamic and not envs.VLLM_STRICT_QUANT_SCHEME:
+            return None
         computed_key = None
     elif (
         activation_key == kMxfp8Dynamic
@@ -1032,6 +1058,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     elif backend in (
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
     ):
         intermediate_size = round_up(intermediate_size, 128)
         hidden_size = round_up(hidden_size, 128)
@@ -1661,6 +1688,21 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             w13_bias,
             w2_bias,
         )
+    elif mxfp4_backend == Mxfp4MoeBackend.ZEN_CPU:
+        from vllm.model_executor.layers.fused_moe.experts.zentorch_moe import (
+            ZentorchExpertsMxfp4,
+        )
+
+        return ZentorchExpertsMxfp4.prepare_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+            activation_quant_key,
+        )
     elif mxfp4_backend == Mxfp4MoeBackend.CPU:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
             prepare_mxfp4_moe_layer_for_cpu,
@@ -1895,8 +1937,12 @@ def make_mxfp4_moe_quant_config(
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
         )
-    elif mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8:
-        # TRTLLM kernel expects non-swizzled mxfp8 activation scales.
+    elif mxfp4_backend in (
+        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+    ):
+        # These kernels expect non-swizzled mxfp8 activation scales.
+        is_trtllm = mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,
@@ -1905,7 +1951,7 @@ def make_mxfp4_moe_quant_config(
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
-            mx_alignment=256,
+            mx_alignment=256 if is_trtllm else 128,
             is_scale_swizzled=False,
         )
     elif mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8:
@@ -1960,6 +2006,7 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.CPU,
+        Mxfp4MoeBackend.ZEN_CPU,
     ) or (
         mxfp4_backend == Mxfp4MoeBackend.XPU
         and _backend_activation_key(mxfp4_backend) is None

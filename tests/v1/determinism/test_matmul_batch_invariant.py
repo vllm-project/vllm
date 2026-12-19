@@ -353,3 +353,51 @@ def test_bmm_graph_replay_preserves_tile_invariance(dtype):
         actual = out.clone()
         eager = bmm_batch_invariant(x, weights)
         assert torch.equal(actual.contiguous().view(bit_dtype), eager.view(bit_dtype))
+
+
+_SPLIT_K_SHAPES = [
+    pytest.param(family, n, k, id=f"{family}-{n}x{k}")
+    for family, table in _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS.items()
+    for (n, k), config in table.items()
+    if config.split_k > 1
+]
+
+
+@skip_unsupported
+@pytest.mark.parametrize("family,n,k", _SPLIT_K_SHAPES)
+def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
+    # M <= m_split takes the two-pass kernels, larger M the segmented persistent one.
+    capability = (
+        current_platform.get_device_capability() if current_platform.is_cuda() else None
+    )
+    if _get_tuned_matmul_arch_family(capability) != family:
+        pytest.skip(f"{family} table entry")
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
+    torch.manual_seed(0)
+    x = torch.randn(8192, k, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    w = torch.randn(n, k, dtype=torch.bfloat16, device=DEVICE_TYPE) * 0.02
+    bias = torch.randn(n, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    ms = (1, 2, 3, 7, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 2048)
+    for b in (None, bias):
+        full = bi.linear_batch_invariant(x, w, b)
+        ref = x.float() @ w.float().t() + (0 if b is None else b.float())
+        torch.testing.assert_close(full.float(), ref, rtol=2e-2, atol=2e-2)
+        for m in ms:
+            assert torch.equal(bi.linear_batch_invariant(x[:m], w, b), full[:m]), m
+        for pos in (0, 64, 299):
+            xs = x[:300].clone()
+            xs[pos] = x[5]
+            assert torch.equal(bi.linear_batch_invariant(xs, w, b)[pos], full[5])
+    if current_platform.is_cuda():
+        xs, graph = x[:16].clone(), torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = bi.linear_batch_invariant(xs, w, bias)
+        for rows in (slice(0, 16), slice(16, 32)):
+            xs.copy_(x[rows])
+            graph.replay()
+            assert torch.equal(out, full[rows])
+    # Split-K must change the bits, or the checks above could not fail.
+    table = bi_configs._TUNED_MATMUL_CONFIGS_FOR_DEVICE
+    assert table is not None
+    monkeypatch.setitem(table, (n, k), table[(n, k)]._replace(split_k=1))
+    assert not torch.equal(bi.linear_batch_invariant(x[:16], w, bias), full[:16])
