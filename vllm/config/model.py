@@ -408,8 +408,7 @@ class ModelConfig:
     sampling), e.g. the lm_head rows past the tokenizer or placeholder tokens.
     Prompt logprobs are unaffected."""
     enable_sleep_mode: bool = False
-    """Enable sleep mode for the engine (only cuda and
-    hip platforms are supported)."""
+    """Enable sleep mode for the engine on CUDA, ROCm, and XPU."""
     sleep_preserve_parameter_names: list[str] = field(default_factory=list)
     """Parameter-name globs to preserve across level-2 sleep.
     Use target globs for frozen Engram table weights and scales omitted by the
@@ -422,7 +421,8 @@ class ModelConfig:
     with prior releases. Additional backends (CUDA checkpoint, CRIU, durable
     snapshot) may be registered in-tree or by plugins (RFC #34303)."""
     sleep_mode_offload_cudagraph: bool = False
-    """Release the CUDA graph memory pool on sleep; graph executables stay resident."""
+    """Release graph pool memory on sleep. CUDA keeps graph executables
+    resident; XPU currently recaptures graphs on wake even if this is off."""
     enable_nccl_comm_suspend: bool = False
     """Enable releasing NCCL communicator memory during sleep mode
     (`ncclCommSuspend`/`ncclCommResume`). Experimental; when disabled
