@@ -827,9 +827,7 @@ class ServerRole:
                     rnd.demand_received or not rnd.lookup_supplied
                 ):
                     self._finalize_cancelled(kv_request_id, round_key)
-        results = self._pending_store_results
-        self._pending_store_results = []
-        return StoreDrainResult(results, reaped_pd_ids)
+        return StoreDrainResult(self._take_pending_store_results(), reaped_pd_ids)
 
     def collect_results(self) -> list[StoreResult]:
         """Drain timeouts, deferred results, and transport completions.
@@ -921,39 +919,50 @@ class ServerRole:
             self._check_stalled_transfers()
 
         # Finalizing transfers can queue results for supplied but unfetched blocks.
-        if self._pending_store_results:
-            results.extend(self._pending_store_results)
-            self._pending_store_results.clear()
+        results.extend(self._take_pending_store_results())
 
         return results
 
+    def _take_pending_store_results(self) -> list[StoreResult]:
+        """Return and clear all queued deferred store results."""
+        results, self._pending_store_results = self._pending_store_results, []
+        return results
+
     def collect_idle_timeouts(self) -> list[StoreResult]:
-        """Run only the store-job timeout sweep.
+        """Run the store-job timeout sweep and drain deferred store results.
 
         Used by the coordinator's no-conn poll path: a pending session
         cannot have inflight transfers (no peer registered yet), so we
-        skip the transport poll and the deferred-result drain.
+        skip the transport poll while still surfacing any queued results.
         """
-        return self._timeout_pending_store_jobs()
+        results = self._timeout_pending_store_jobs()
+        results.extend(self._take_pending_store_results())
+        return results
 
-    def drain_pending_aborts(self) -> None:
-        """Re-attempt every parked abort once per poll tick."""
+    def drain_pending_aborts(self) -> list[StoreResult]:
+        """Re-attempt every parked abort once per poll tick and drain any
+        pending store results.
+        """
         for kv_request_id, round_seq in list(self._pending_aborts):
             self._drain_abort(kv_request_id, round_seq)
+        return self._take_pending_store_results()
 
     def close(
         self,
-    ) -> tuple[list[int], list[ReqContext], dict[int, frozenset[int]]]:
+    ) -> tuple[list[StoreResult], list[ReqContext], dict[int, frozenset[int]]]:
         """Tear down. Cancels inflight, retaining what may still write.
 
-        Returns `(failed_store_job_ids, failed_serves, retained)`.
-        `failed_serves` are synthetic lookup ctxs still owing a
+        Returns `(store_results, failed_serves, retained)`.
+        `store_results` preserves each uncollected `_pending_store_results`
+        entry's `success` outcome (e.g. a no-op/duplicate job finalized by
+        `finish()` outside `_poll_once`) and marks unheld active `_store_jobs`
+        failed. `failed_serves` are synthetic lookup ctxs still owing a
         `parent.on_request_finished`. The session is going away with no
         parent handle in hand, so the manager flushes these in its next
         `serve_external_requests`. `retained` maps each transfer NIXL
         does not report terminal to the store jobs it still reads: like the
         abort drain, close never releases such a transfer, so those jobs
-        stay pinned and are left out of `failed_store_job_ids` until the
+        stay pinned and are left out of `store_results` until the
         transport reports the transfer stopped.
         """
         retained: dict[int, frozenset[int]] = {}
@@ -961,7 +970,36 @@ class ServerRole:
             still = self._transport.cancel(list(self._inflight.keys()), mode="wait")
             retained = {tid: frozenset(self._inflight[tid].job_ids) for tid in still}
         held = set().union(*retained.values())
-        failed_stores = [jid for jid in self._store_jobs if jid not in held]
+        # Results never collected still owe their job an outcome, preserving
+        # each entry's original `success` flag so teardown does not report
+        # phantom failures to back-pressure or metrics. Every site that queues
+        # into `_pending_store_results` pops the job from `_store_jobs` first;
+        # deduplicate defensively rather than asserting on the teardown path.
+        store_results: list[StoreResult] = []
+        seen_job_ids: set[int] = set()
+        for result in self._pending_store_results:
+            if result.job_id in held:
+                continue
+            if result.job_id in seen_job_ids:
+                logger.warning(
+                    "ServerRole.close(): duplicate pending store result for job_id=%d",
+                    result.job_id,
+                )
+                continue
+            seen_job_ids.add(result.job_id)
+            store_results.append(result)
+        for jid in self._store_jobs:
+            if jid in held:
+                continue
+            if jid in seen_job_ids:
+                logger.warning(
+                    "ServerRole.close(): job_id=%d present in both "
+                    "_pending_store_results and _store_jobs",
+                    jid,
+                )
+                continue
+            seen_job_ids.add(jid)
+            store_results.append(StoreResult(job_id=jid, success=False))
         self._store_jobs.clear()
         self._inflight.clear()
         self._pending_store_results.clear()
@@ -978,7 +1016,7 @@ class ServerRole:
         self._pending_aborts.clear()
         self._slow_aborts.clear()
         self._finished_lookup_ctxs.clear()
-        return failed_stores, failed_serves, retained
+        return store_results, failed_serves, retained
 
     @property
     def has_inflight_transfers(self) -> bool:
