@@ -152,8 +152,8 @@ class PleShortConvAttentionBackend(ShortConvAttentionBackend):
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
-        # The dilated PLE conv path has not been validated.
-        return False
+        # Per token: a fixed-order window sum, no cross-token reduction.
+        return True
 
 
 class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
