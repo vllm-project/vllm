@@ -15,8 +15,8 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
     SamplingMaskLists,
 )
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.sample.output import SamplingMaskTensors
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
 
 DEVICE_TYPE = current_platform.device_type
 
