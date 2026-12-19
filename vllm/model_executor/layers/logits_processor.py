@@ -8,6 +8,7 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 
+from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
@@ -33,7 +34,7 @@ def _flashinfer_topk() -> Callable[..., tuple[torch.Tensor, torch.Tensor]] | Non
     The top-k spans the vocabulary, where the radix kernel is about twice
     torch.topk.
     """
-    if not current_platform.is_cuda():
+    if not current_platform.is_cuda() or not envs.VLLM_USE_FLASHINFER_SAMPLER:
         return None
     if not has_flashinfer():
         logger.info_once(
