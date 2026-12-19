@@ -36,6 +36,11 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+    from vllm.v1.hisparse.host_mapping import (
+        HiSparseHostLayout,
+        HiSparseHostMapping,
+        HiSparseHostPoolSession,
+    )
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 HiSparseTopKResult: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -261,6 +266,29 @@ def int64_address(tensor: torch.Tensor) -> int:
     return address - (1 << 64) if address >= 1 << 63 else address
 
 
+def _dp_connector_key(config: VllmConfig) -> str:
+    from vllm.config.utils import hash_factors, normalize_value
+
+    parallel = config.parallel_config
+    if (
+        parallel.tensor_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        raise NotImplementedError("DP-shared HiSparse requires TP=PCP=PP=DCP=1")
+    transfer = config.kv_transfer_config
+    if transfer is None or transfer.kv_connector != "HiSparseConnector":
+        raise NotImplementedError("DP-shared KV requires standalone HiSparseConnector")
+    # A mutable config can select a different worker even under the same name.
+    return hash_factors(
+        {
+            "module": transfer.kv_connector_module_path,
+            "options": normalize_value(transfer.kv_connector_extra_config),
+        }
+    )
+
+
 class HiSparseHostPool:
     """Keep the single host backing and its exact registration range."""
 
@@ -271,8 +299,66 @@ class HiSparseHostPool:
         self.registered: torch.Tensor | None = None
         self.shared_region: SharedOffloadRegion | None = None
         self.pinned: list[torch.Tensor] = []
+        self.dp_mapping: HiSparseHostMapping | None = None
+        self._dp_key: tuple[HiSparseHostPoolSession, HiSparseHostLayout, str] | None = (
+            None
+        )
+
+    def allocate_dp(
+        self, session: HiSparseHostPoolSession, layout: HiSparseHostLayout
+    ) -> torch.Tensor:
+        """Reuse a profiling allocation only for the same session and layout."""
+        from vllm.v1.hisparse.host_mapping import HostMappingCleanupError
+
+        key = (session, layout, _dp_connector_key(self.vllm_config))
+        if self.backing is not None or self.dp_mapping is not None:
+            if self._dp_key != key or self.backing is None:
+                raise ValueError("Cannot reuse a different HiSparse host pool")
+            return self.backing
+
+        try:
+            mapping = get_hisparse_backend().open_dp_host_pool(
+                session=session,
+                layout=layout,
+                kv_transfer_config=self.vllm_config.kv_transfer_config,
+            )
+        except HostMappingCleanupError as error:
+            self.dp_mapping = error.mapping
+            raise
+        self.dp_mapping = mapping
+        try:
+            registered = mapping.registered
+            if (
+                registered.device.type != "cpu"
+                or registered.dtype != torch.int8
+                or registered.ndim != 1
+                or not registered.is_contiguous()
+                or registered.numel() < layout.storage_bytes
+            ):
+                raise ValueError("Invalid HiSparse host mapping")
+            backing = registered[: layout.view_bytes]
+        except BaseException:
+            mapping.close()
+            self.dp_mapping = None
+            raise
+        self._dp_key = key
+        self.registered = registered
+        self.backing = backing
+        return backing
+
+    def close_dp_mapping(self) -> None:
+        if self.dp_mapping is None:
+            return
+        # Keep ownership on a drain/unregister failure and forbid further reuse.
+        self._dp_key = None
+        self.backing = self.registered = None
+        torch.accelerator.synchronize()
+        self.dp_mapping.close()
+        self.dp_mapping = None
 
     def allocate(self, size: int) -> torch.Tensor:
+        if self.dp_mapping is not None:
+            raise ValueError("Cannot reuse a DP-shared pool without its session")
         if self.backing is not None:
             assert self.backing.numel() == size, "HiSparse host pool size changed."
             return self.backing
@@ -318,10 +404,18 @@ def get_hisparse_host_pool(
     instance_id = vllm_config.instance_id
     if instance_id not in _host_pools:
         _host_pools[instance_id] = HiSparseHostPool(vllm_config, kv_cache_config)
-    return _host_pools[instance_id]
+    pool = _host_pools[instance_id]
+    if pool.dp_mapping is not None:
+        if pool._dp_key is None:
+            raise RuntimeError("HiSparse DP host mapping teardown is incomplete")
+        if pool._dp_key[2] != _dp_connector_key(vllm_config):
+            raise ValueError("Cannot reuse a different HiSparse transfer configuration")
+    return pool
 
 
 def drop_hisparse_host_pool(vllm_config: VllmConfig) -> None:
+    if (pool := _host_pools.get(vllm_config.instance_id)) is not None:
+        pool.close_dp_mapping()
     _host_pools.pop(vllm_config.instance_id, None)
 
 

@@ -50,6 +50,7 @@ from vllm.v1.worker.utils import allocate_kv_cache, select_common_block_size
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
     from vllm.v1.attention.backend import AttentionBackend
+    from vllm.v1.hisparse.host_mapping import HiSparseHostPoolSession
     from vllm.v1.worker.gpu.block_table import BlockTables
 
 
@@ -178,6 +179,8 @@ def allocate_hisparse_kv_caches(
     kernel_block_sizes: list[int],
     host_pool: HiSparseHostPool,
     allocate: Callable[[int], torch.Tensor] | None = None,
+    *,
+    host_pool_session: "HiSparseHostPoolSession | None" = None,
 ) -> KVCacheViews:
     """Allocate the host pool separately from the shared device backing."""
     device_config = copy(kv_cache_config)
@@ -193,8 +196,23 @@ def allocate_hisparse_kv_caches(
         tensor for tensor in kv_cache_config.kv_cache_tensors if tensor.host_resident
     ]
     (host_size,) = {tensor.size for tensor in host_tensors}
-    backing = host_pool.allocate(host_size)
     (host_group_id,) = kv_cache_config.host_group_ids
+    segments = kv_cache_config.segments(layout)
+    layer_spans = kv_cache_config.layer_spans(layout)
+    if host_pool_session is None:
+        backing = host_pool.allocate(host_size)
+    else:
+        from vllm.v1.hisparse.host_mapping import HiSparseHostLayout
+
+        host_layout = HiSparseHostLayout.from_config(
+            kv_cache_config,
+            host_size,
+            segments,
+            layer_spans,
+            layout=layout,
+            kernel_block_size=kernel_block_sizes[host_group_id],
+        )
+        backing = host_pool.allocate_dp(host_pool_session, host_layout)
     host_specs = kv_cache_config.kv_cache_groups[host_group_id].kv_cache_specs
     for tensor in host_tensors:
         spec = host_specs[tensor.layers[0]]
@@ -210,12 +228,18 @@ def allocate_hisparse_kv_caches(
     (device_base,) = kv_caches.memory.base_tensors
     (device_reg,) = kv_caches.memory.registration_tensors
     assert host_pool.registered is not None
+    host_reg: tuple[torch.Tensor, ...]
+    if host_pool_session is None:
+        host_reg = (host_pool.registered,)
+    else:
+        assert host_pool.dp_mapping is not None
+        host_reg = host_pool.dp_mapping.registration_tensors
     kv_caches.memory = replace(
         kv_caches.memory,
         base_tensors=(device_base, backing),
-        registration_tensors=(device_reg, (host_pool.registered,)),
-        segments=kv_cache_config.segments(layout),
-        layer_spans=kv_cache_config.layer_spans(layout),
+        registration_tensors=(device_reg, host_reg),
+        segments=segments,
+        layer_spans=layer_spans,
     )
     return kv_caches
 
@@ -228,11 +252,17 @@ def init_hisparse_kv_cache(
     forward_context: dict[str, Any],
     block_tables: "BlockTables",
     allocate: Callable[[int], torch.Tensor] | None = None,
+    *,
+    host_pool_session: "HiSparseHostPoolSession | None" = None,
 ) -> KVCacheViews:
     """Allocate and bind HiSparse caches within the caller's allocation context."""
     backend = get_hisparse_backend()
     backend.validate_kv_cache_config(kv_cache_config)
     host_pool = get_hisparse_host_pool(vllm_config, kv_cache_config)
+    # A rejected attach must not tear down another binding of the same pool.
+    attaching = host_pool.backing is not None and (
+        host_pool_session is not None or host_pool.dp_mapping is not None
+    )
     try:
         kv_caches = allocate_hisparse_kv_caches(
             kv_cache_config,
@@ -241,7 +271,9 @@ def init_hisparse_kv_cache(
             kernel_block_sizes,
             host_pool,
             allocate=allocate,
+            host_pool_session=host_pool_session,
         )
+        attaching = False
         backend.prepare_kv_cache_views(kv_cache_config, kv_caches, forward_context)
         cache_handles = bind_hisparse_kv_caches(
             forward_context=forward_context,
@@ -256,6 +288,8 @@ def init_hisparse_kv_cache(
         )
         return kv_caches
     except Exception:
+        if attaching:
+            raise
         release_pinned_state(
             host_pool.pinned, host_pool.shared_region, abort_startup=True
         )
