@@ -202,9 +202,9 @@ pub(super) fn prepare_chat_request(
                 merge_ec_transfer_params(
                     request.vllm_xargs.map(VllmXargs::into_inner),
                     request.ec_transfer_params.as_ref(),
-                ),
+                )?,
                 request.kv_transfer_params.as_ref(),
-            ),
+            )?,
             stream_interval: request.stream_interval,
         },
         chat_options: ChatOptions {
