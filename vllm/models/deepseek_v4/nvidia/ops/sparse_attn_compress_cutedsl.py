@@ -27,6 +27,15 @@ from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
 )
 from vllm.utils.math_utils import round_up
 
+# 1D per-token metadata tensors (token_to_req_indices, positions, slot_mapping,
+# kv_slot_mapping) can be sub-16B/64B-aligned views when sliced for DBO
+# microbatches, so assume only natural element alignment (4B Int32 / 8B Int64).
+_METADATA_1D_DIVISIBILITY = 1
+
+
+def _make_fake_1d_metadata(dtype: Any, size: Any) -> Any:
+    return make_fake_tensor(dtype, (size,), divisibility=_METADATA_1D_DIVISIBILITY)
+
 
 @dsl_user_op
 def _recast_val(x, dtype, *, loc=None, ip=None):
@@ -495,13 +504,9 @@ class SparseAttnCompressNormRopeStoreC4Kernel(
             ),
             assumed_align=16,
         )
-        token_to_req_indices = make_fake_tensor(
-            Int32,
-            (num_req_indices,),
-            divisibility=4,
-        )
-        positions = make_fake_tensor(Int64, (num_positions,), divisibility=8)
-        slot_mapping = make_fake_tensor(Int64, (num_slots,), divisibility=8)
+        token_to_req_indices = _make_fake_1d_metadata(Int32, num_req_indices)
+        positions = _make_fake_1d_metadata(Int64, num_positions)
+        slot_mapping = _make_fake_1d_metadata(Int64, num_slots)
         block_table = make_fake_tensor(
             Int32,
             (cute.sym_int(), block_table_width),
@@ -524,7 +529,7 @@ class SparseAttnCompressNormRopeStoreC4Kernel(
             stride=(cute.sym_int64(divisibility=16), cute.sym_int64(divisibility=8), 1),
             assumed_align=16,
         )
-        kv_slot_mapping = make_fake_tensor(Int64, (num_kv_slots,), divisibility=8)
+        kv_slot_mapping = _make_fake_1d_metadata(Int64, num_kv_slots)
 
         return (
             state_cache,
@@ -986,13 +991,9 @@ class SparseAttnCompressNormRopeStoreFullC4Kernel(
             ),
             assumed_align=16,
         )
-        token_to_req_indices = make_fake_tensor(
-            Int32,
-            (num_req_indices,),
-            divisibility=4,
-        )
-        positions = make_fake_tensor(Int64, (num_positions,), divisibility=8)
-        slot_mapping = make_fake_tensor(Int64, (num_slots,), divisibility=8)
+        token_to_req_indices = _make_fake_1d_metadata(Int32, num_req_indices)
+        positions = _make_fake_1d_metadata(Int64, num_positions)
+        slot_mapping = _make_fake_1d_metadata(Int64, num_slots)
         block_table = make_fake_tensor(
             Int32,
             (cute.sym_int(), block_table_width),
@@ -1015,7 +1016,7 @@ class SparseAttnCompressNormRopeStoreFullC4Kernel(
             stride=(cute.sym_int64(divisibility=16), cute.sym_int64(divisibility=8), 1),
             assumed_align=16,
         )
-        kv_slot_mapping = make_fake_tensor(Int64, (num_kv_slots,), divisibility=8)
+        kv_slot_mapping = _make_fake_1d_metadata(Int64, num_kv_slots)
         fp8_scale = make_fake_tensor(Float32, (1,), divisibility=1)
         return (
             state_cache,
@@ -1390,13 +1391,9 @@ class SparseAttnCompressC128Block8Kernel(
             ),
             assumed_align=16,
         )
-        token_to_req_indices = make_fake_tensor(
-            Int32,
-            (num_req_indices,),
-            divisibility=4,
-        )
-        positions = make_fake_tensor(Int64, (num_positions,), divisibility=8)
-        slot_mapping = make_fake_tensor(Int64, (num_slots,), divisibility=8)
+        token_to_req_indices = _make_fake_1d_metadata(Int32, num_req_indices)
+        positions = _make_fake_1d_metadata(Int64, num_positions)
+        slot_mapping = _make_fake_1d_metadata(Int64, num_slots)
         block_table = make_fake_tensor(
             Int32,
             (cute.sym_int(), block_table_width),
@@ -1758,8 +1755,8 @@ class SparseAttnNormRopeStoreKernel(
             stride=(head_size, 1),
             assumed_align=4,
         )
-        positions = make_fake_tensor(Int64, (num_positions,), divisibility=8)
-        slot_mapping = make_fake_tensor(Int64, (num_slots,), divisibility=8)
+        positions = _make_fake_1d_metadata(Int64, num_positions)
+        slot_mapping = _make_fake_1d_metadata(Int64, num_slots)
         rms_norm_weight = make_fake_tensor(
             norm_weight_dtype,
             (head_size,),
@@ -1777,7 +1774,7 @@ class SparseAttnNormRopeStoreKernel(
             stride=(kv_block_stride, cute.sym_int64(divisibility=8), 1),
             assumed_align=16,
         )
-        kv_slot_mapping = make_fake_tensor(Int64, (num_kv_slots,), divisibility=8)
+        kv_slot_mapping = _make_fake_1d_metadata(Int64, num_kv_slots)
         return (
             compressed_kv,
             positions,
@@ -2070,8 +2067,8 @@ class SparseAttnNormRopeStoreFullKernel(
             stride=(cute.sym_int64(divisibility=4), 1),
             assumed_align=4,
         )
-        positions = make_fake_tensor(Int64, (num_positions,), divisibility=8)
-        slot_mapping = make_fake_tensor(Int64, (num_slots,), divisibility=8)
+        positions = _make_fake_1d_metadata(Int64, num_positions)
+        slot_mapping = _make_fake_1d_metadata(Int64, num_slots)
         rms_norm_weight = make_fake_tensor(
             norm_weight_dtype,
             (head_size,),
@@ -2089,7 +2086,7 @@ class SparseAttnNormRopeStoreFullKernel(
             stride=(cute.sym_int64(divisibility=16), cute.sym_int64(divisibility=8), 1),
             assumed_align=16,
         )
-        kv_slot_mapping = make_fake_tensor(Int64, (num_kv_slots,), divisibility=8)
+        kv_slot_mapping = _make_fake_1d_metadata(Int64, num_kv_slots)
         fp8_scale = make_fake_tensor(Float32, (1,), divisibility=1)
         return (
             compressed_kv,
