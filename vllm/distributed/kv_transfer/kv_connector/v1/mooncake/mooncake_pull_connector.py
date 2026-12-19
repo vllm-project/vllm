@@ -257,6 +257,8 @@ class MooncakePullConnector(MooncakeBaseConnector):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, role, kv_cache_config)
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.far.enabled = False
         if role == KVConnectorRole.WORKER:
             self.connector_worker = MooncakePullConnectorWorker(
                 vllm_config, self.engine_id, kv_cache_config

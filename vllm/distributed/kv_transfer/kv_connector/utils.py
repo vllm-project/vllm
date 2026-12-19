@@ -34,6 +34,9 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -1068,3 +1071,73 @@ class CircuitBreaker:
     def record_success(self) -> None:
         self._failures = 0
         self._open_until = 0.0
+
+
+class ForwardAnchoredSends:
+    """Producer sends armed on a request's last prefill step, gated on a
+    forward-completion CUDA event and reported once `request_finished()`
+    commits or cancels."""
+
+    def __init__(self, kv_cache_config: KVCacheConfig, enabled: bool):
+        self.enabled = (
+            enabled
+            and getattr(kv_cache_config, "hisparse_host_num_blocks", None) is None
+        )
+        self._pending: dict[str, Request] = {}
+        self._armed: set[str] = set()
+
+    def track(self, request: "Request") -> None:
+        if self.enabled and request.max_tokens == 1 and not request.resumable:
+            self._pending[request.request_id] = request
+
+    def arm(
+        self,
+        scheduler_output: "SchedulerOutput",
+        kv_cache_manager: "KVCacheManager | None",
+    ) -> list[tuple["Request", tuple[list[int], ...]]]:
+        """Return tracked requests finishing prefill this step with prompt blocks."""
+        if not self._pending:
+            return []
+        if scheduler_output.has_sync_kv_loads:
+            self._pending.clear()
+            return []
+        assert kv_cache_manager is not None
+        checksum_reqs = (
+            scheduler_output.kv_checksum_scheduled.reqs_to_send
+            if scheduler_output.kv_checksum_scheduled is not None
+            else None
+        )
+        managers = kv_cache_manager.coordinator.single_type_managers
+        armed: list[tuple[Request, tuple[list[int], ...]]] = []
+        for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+            req = self._pending.get(req_id)
+            if (
+                req is None
+                or req.num_computed_tokens + num_tokens < req.num_prompt_tokens
+            ):
+                continue
+            del self._pending[req_id]
+            if checksum_reqs is not None and req_id in checksum_reqs:
+                continue
+            block_ids = kv_cache_manager.get_block_ids_for_computed_tokens(
+                req_id, req.num_prompt_tokens
+            )
+            prompt_blocks = tuple(
+                blocks[
+                    mgr.get_num_skipped_tokens(req.num_prompt_tokens)
+                    // mgr.block_size :
+                ]
+                for blocks, mgr in zip(block_ids, managers, strict=True)
+            )
+            if not any(prompt_blocks):
+                continue
+            self._armed.add(req_id)
+            armed.append((req, prompt_blocks))
+        return armed
+
+    def finish(self, request: "Request") -> bool:
+        """Stop tracking `request`; return whether its send was armed."""
+        self._pending.pop(request.request_id, None)
+        was_armed = request.request_id in self._armed
+        self._armed.discard(request.request_id)
+        return was_armed
