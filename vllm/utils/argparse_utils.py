@@ -368,6 +368,17 @@ class FlexibleArgumentParser(ArgumentParser):
                     "using `vllm serve`. i.e. `vllm serve <model> --<arg> <value>`."
                 )
 
+        # Accept `--config=<path>` as well as `--config <path>`.
+        args = [
+            part
+            for arg in args
+            for part in (
+                ("--config", arg[len("--config=") :])
+                if arg.startswith("--config=")
+                else (arg,)
+            )
+        ]
+
         if "--config" in args:
             args = self._pull_args_from_config(args)
 
@@ -551,7 +562,7 @@ class FlexibleArgumentParser(ArgumentParser):
         assert args.count("--config") <= 1, "More than one config file specified!"
 
         index = args.index("--config")
-        if index == len(args) - 1:
+        if index == len(args) - 1 or not args[index + 1]:
             raise ValueError(
                 "No config file specified! Please check your command-line arguments."
             )
