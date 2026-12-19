@@ -1076,6 +1076,28 @@ def test_cache_hit_leaves_more_than_one_token(num_tokens, expected):
     assert _prefill_chunks(scheduler, warm) == [expected]
 
 
+@pytest.mark.parametrize(
+    ("salt", "length", "split", "hit"),
+    [(None, 512, 320, 320), ("other", 512, 384, 0), (None, 321, 256, 256)],
+)
+def test_waiting_sibling_reuses_cold_mamba_prefix(salt, length, split, hit):
+    """The first prefill must save the shared state before it passes the fork."""
+    scheduler = _aligned_scheduler(
+        prefix_caching=True,
+        prefix_cache_retention_interval=0,
+        max_num_batched_tokens=192,
+    )
+    init_none_hash(sha256)
+    shared = list(range(337))  # Five full 64-token pages and a partial page.
+    first = make_request("first", shared + [1] * 175, 64, sha256)
+    tokens = (shared + [2] * 175)[:length]
+    sibling = make_request("sibling", tokens, 64, sha256, cache_salt=salt)
+
+    first_chunks, sibling_chunks = _prefill_chunks(scheduler, first, sibling)
+    assert first_chunks[1] == (192, split)
+    assert sibling_chunks[0][0] == hit
+
+
 def test_encoder_cap_keeps_the_alignment():
     """The second image waits for the encoder budget, 100 tokens into "b"."""
     scheduler = _aligned_scheduler(
