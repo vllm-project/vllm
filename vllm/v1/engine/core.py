@@ -2030,13 +2030,8 @@ class EngineCoreProc(EngineCore):
     def _wait_for_kv_transfers(self) -> bool:
         """KV connector API V2: when nothing can progress until a transfer job
         reports, sleep until a report or a client request arrives, then apply
-        the reports. Not with DP, whose busy loop runs dummy batches in
-        lockstep."""
-        if (
-            self.kv_channel is None
-            or self.vllm_config.parallel_config.data_parallel_size > 1
-            or not self.scheduler.waits_only_for_kv_transfers()
-        ):
+        the reports."""
+        if self.kv_channel is None or not self.scheduler.waits_only_for_kv_transfers():
             return False
         wake = partial(
             self.input_queue.put_nowait, (EngineCoreRequestType.WAKEUP, None)

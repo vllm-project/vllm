@@ -116,6 +116,11 @@ class StoreTriggerHandler(ABC):
         """
         return
 
+    def offers_more(self, req_status: RequestOffloadState) -> bool:
+        """Whether this handler will still offer chunks of a finished request,
+        reading its GPU blocks."""
+        return False
+
     def on_request_removed(self, req_id: ReqId) -> None:
         """Called after the scheduler removes the state of a request.
 

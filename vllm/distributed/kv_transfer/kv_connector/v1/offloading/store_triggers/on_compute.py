@@ -113,6 +113,25 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._dropped_chunks.clear()
         self._drain_declines.clear()
 
+    @override
+    def offers_more(self, req_status: RequestOffloadState) -> bool:
+        # Its first step after finishing offers the rest of its KV, and a
+        # drain the tier declined is offered again.
+        if req_status.req.request_id in self._draining:
+            return True
+        if req_status.finished_signaled:
+            return False
+        if req_status.finished_boundary_state_offloads:
+            return True
+        # A finished request's candidates do not depend on the step.
+        candidates = select_store_candidates(
+            self._config,
+            SchedulerOutput.make_empty(),
+            req_status,
+            self._next_idxs(req_status),
+        )
+        return bool(candidates.keys)
+
     def _forget_drain(self, req_id: ReqId) -> None:
         self._draining.discard(req_id)
         self._dropped_chunks.pop(req_id, None)

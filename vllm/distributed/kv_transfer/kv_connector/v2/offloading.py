@@ -19,31 +19,17 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.v1 import (
-    KVConnectorBase_V1,
-    KVConnectorRole,
-)
+from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
-    build_offloading_config,
     get_offloading_group_ids,
-    validate_extra_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler as V1Scheduler,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
-    select_store_candidates,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_compute import (  # noqa: E501
-    OnComputeStoreHandler,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
-    OffloadingConnectorWorker as V1Worker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
@@ -61,19 +47,21 @@ from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     JobResult,
     TransferJob,
 )
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import GPULoadStoreSpec, StoreTrigger
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.factory import OffloadingSpecFactory
-from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from vllm.config import VllmConfig
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
+
+
+logger = init_logger(__name__)
 
 
 class _CPUEnd(msgspec.Struct, array_like=True, frozen=True):
@@ -87,43 +75,16 @@ _encode = msgspec.msgpack.Encoder().encode
 _decode_cpu_end = msgspec.msgpack.Decoder(_CPUEnd).decode
 
 
-def _create_spec(vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"):
-    offloading_config = build_offloading_config(vllm_config, kv_cache_config)
-    validate_extra_config(offloading_config)
-    spec = OffloadingSpecFactory.create_spec(offloading_config)
-    if spec.async_init or spec.store_triggers != (StoreTrigger.ON_COMPUTE,):
+def _check_supported(vllm_config: "VllmConfig", v1: V1Scheduler) -> None:
+    kv_transfer_config = vllm_config.kv_transfer_config
+    assert kv_transfer_config is not None
+    if kv_transfer_config.get_from_extra_config("async_init", False) or (
+        v1.config.store_triggers != (StoreTrigger.ON_COMPUTE,)
+    ):
         raise ValueError(
             "KV connector API V2 supports OffloadingConnector only with "
             "store_trigger='on_compute' and without async_init"
         )
-    return spec
-
-
-class _HoldingScheduler(V1Scheduler):
-    def must_hold(self, req_id: ReqId) -> bool:
-        """Whether stores still to be made read this finished request's blocks:
-        its first step after finishing offers the rest of its KV, and a drain
-        the tier declined is offered again. Stores already made pin their own
-        blocks."""
-        req_status = self._req_status.get(req_id)
-        if req_status is None:
-            return False
-        handler = self._store_handlers[StoreTrigger.ON_COMPUTE]
-        assert isinstance(handler, OnComputeStoreHandler)
-        if req_id in handler.draining_req_ids():
-            return True
-        if req_status.finished_signaled:
-            return False
-        if req_status.finished_boundary_state_offloads:
-            return True
-        # A finished request's candidates do not depend on the step.
-        candidates = select_store_candidates(
-            self.config,
-            SchedulerOutput.make_empty(),
-            req_status,
-            handler._next_idxs(req_status),
-        )
-        return bool(candidates.keys)
 
 
 # Loaded by name from the V2 connector registry.
@@ -131,19 +92,24 @@ class OffloadingConnectorScheduler(  # unref: ignore[unused-class]
     OffloadingConnector, KVConnectorScheduler
 ):
     def __init__(self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"):
-        KVConnectorBase_V1.__init__(
+        OffloadingConnector.__init__(
             self, vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
         )
-        spec = _create_spec(vllm_config, kv_cache_config)
-        self.connector_worker = None
-        self.connector_scheduler = self._v1 = _HoldingScheduler(
-            spec, vllm_config, kv_cache_config
-        )
+        assert self.connector_scheduler is not None
+        self._v1 = self.connector_scheduler
+        _check_supported(vllm_config, self._v1)
         # Index into a GPULoadStoreSpec's groups -> KV cache group id.
         self._group_ids = get_offloading_group_ids(kv_cache_config)
+        # Finished requests held until the stores that read them are made.
         self._held: set[ReqId] = set()
 
     def has_pending_push_work(self) -> bool:
+        return False
+
+    def reset_cache(self) -> bool:
+        logger.warning(
+            "KV connector API V2 does not reset the OffloadingConnector's cache yet"
+        )
         return False
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -159,13 +125,13 @@ class OffloadingConnectorScheduler(  # unref: ignore[unused-class]
         self, request: "Request", block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
         _, params = super().request_finished_all_groups(request, block_ids)
-        hold = self._v1.must_hold(request.request_id)
+        hold = self._v1.has_stores_to_make(request.request_id)
         if hold:
             self._held.add(request.request_id)
         return hold, params
 
     def take_released_requests(self) -> set[str]:
-        released = {r for r in self._held if not self._v1.must_hold(r)}
+        released = {r for r in self._held if not self._v1.has_stores_to_make(r)}
         self._held -= released
         return released
 
@@ -246,10 +212,12 @@ class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-clas
             request_poll,
         )
         # Reuse the V1 worker half's registration of the KV caches.
-        self._v1 = V1Worker(
-            _create_spec(vllm_config, kv_cache_config), vllm_config, kv_cache_config
+        self._facade = OffloadingConnector(
+            vllm_config, KVConnectorRole.WORKER, kv_cache_config
         )
-        self._v1.register_kv_caches(kv_caches)
+        self._facade.register_kv_caches(kv_caches)
+        assert self._facade.connector_worker is not None
+        self._v1 = self._facade.connector_worker
         assert self._v1.worker is not None
         self._worker = self._v1.worker
         self._loads: set[int] = set()
@@ -292,11 +260,11 @@ class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-clas
             cpu_spec = CPULoadStoreSpec(
                 _decode_cpu_end(job.connector_end.metadata).chunk_ids
             )
-            device_ptrs = resolve_device_pointers(gpu_spec, self._v1._kv_caches)
+            device_ptrs = self._v1.device_pointers(gpu_spec)
             if job.is_load:
                 submitted = self._worker.submit_load(job.job_id, cpu_spec, device_ptrs)
                 self._loads.add(job.job_id)
-            elif self._v1._is_store_writer:
+            elif self._v1.is_store_writer:
                 submitted = self._worker.submit_store(job.job_id, device_ptrs, cpu_spec)
             else:
                 results.append(JobResult(job.job_id, True))
@@ -329,4 +297,4 @@ class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-clas
             completions.put(None)
         for waiter in self._waiters:
             waiter.join(timeout=5)
-        self._v1.shutdown()
+        self._facade.shutdown()

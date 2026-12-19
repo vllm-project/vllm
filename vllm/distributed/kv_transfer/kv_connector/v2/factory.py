@@ -51,6 +51,8 @@ def create_scheduler(
 ) -> "KVConnectorBase_V1":
     """The scheduler half, a `KVConnectorScheduler` that also has the V1
     scheduler hooks the scheduler still calls for cache-hit decisions."""
+    if vllm_config.parallel_config.data_parallel_size > 1:
+        raise ValueError("KV connector API V2 does not support data parallelism yet")
     _, entry = _entry(vllm_config)
     cls = getattr(importlib.import_module(entry.module), entry.scheduler_class)
     return cls(vllm_config, kv_cache_config)
