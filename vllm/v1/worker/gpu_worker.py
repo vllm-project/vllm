@@ -19,6 +19,7 @@ import torch.nn as nn
 from torch.distributed import ReduceOp
 
 import vllm.envs as envs
+from vllm.compilation.cudagraph_hooks import maybe_register_small_memset_rewrite
 from vllm.config import (
     CUDAGraphMode,
     VllmConfig,
@@ -601,6 +602,11 @@ class Worker(WorkerBase):
             )
 
             warn_if_flashinfer_kernels_missing()
+
+            # Small zero_() calls are memset nodes in CUDA graphs since
+            # PyTorch 2.15; rewrite them into fill kernels for every graph this
+            # process captures (no-op before PyTorch 2.17).
+            maybe_register_small_memset_rewrite()
 
             # Set random seed.
             set_random_seed(self.model_config.seed)
