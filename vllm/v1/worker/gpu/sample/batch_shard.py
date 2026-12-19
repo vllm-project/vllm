@@ -59,9 +59,17 @@ def batch_sharded_sampling_enabled(
     vllm_config: VllmConfig, target_model: nn.Module
 ) -> bool:
     """Whether the target's sampling and verification are batch-sharded."""
-    return bool(
+    if not (
         vllm_config.parallel_config.enable_batch_sharded_sampling
         and hasattr(target_model, "compute_logits_local")
+    ):
+        return False
+    # VLM wrappers often delegate compute_logits_local to self.language_model.
+    language_model = getattr(target_model, "language_model", None)
+    return not (
+        isinstance(language_model, nn.Module)
+        and not hasattr(target_model, "lm_head")
+        and not hasattr(language_model, "compute_logits_local")
     )
 
 
