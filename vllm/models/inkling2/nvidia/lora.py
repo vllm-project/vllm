@@ -26,6 +26,7 @@ vLLM only wraps `LinearBase` / `MoERunner` modules; `register` adds
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterable
 
 import torch
@@ -73,6 +74,17 @@ class Inkling2QKVRWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
             lora_a, lora_b = [*lora_a, *pad], [*lora_b, *pad]
         super().set_lora(index, lora_a, lora_b)
 
+    def create_lora_weights(
+        self,
+        max_loras: int,
+        lora_config: LoRAConfig,
+        model_config=None,
+    ) -> None:
+        # `add_linear_lora` skips the TP all-gather that fully-sharded LoRA A
+        # needs, so `qkvr` always keeps full-rank LoRA A.
+        lora_config = dataclasses.replace(lora_config, fully_sharded_loras=False)
+        super().create_lora_weights(max_loras, lora_config, model_config)
+
     @classmethod
     def can_replace_layer(
         cls,
@@ -85,7 +97,6 @@ class Inkling2QKVRWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
         return (
             type(source_layer) is MergedColumnParallelLinear
             and packed_modules_list == PACKED_MODULES_MAPPING["qkvr"]
-            and not lora_config.fully_sharded_loras
         )
 
 
