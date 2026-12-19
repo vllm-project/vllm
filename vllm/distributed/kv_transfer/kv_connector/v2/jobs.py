@@ -66,6 +66,9 @@ class KVTransferJobs:
         self._connector_name = connector_name
         # By KV cache group id.
         self._block_pools = block_pools
+        self._distinct_pools = list({id(p): p for p in block_pools}.values())
+        # The number of the last step dispatched to the workers.
+        self._step = 0
         self._channel: EngineChannel | None = None
         self._last_job_id = 0
         self._jobs: dict[int, _Job] = {}
@@ -80,12 +83,13 @@ class KVTransferJobs:
         self._channel = channel
 
     def on_schedule(self, scheduler_output: "SchedulerOutput") -> None:
-        """Start the connector's transfers for a step being scheduled, and
-        record it as the last step dispatched to the workers."""
-        step = scheduler_output.kv_step
-        self.dispatch(self._connector.take_jobs(scheduler_output), step)
-        for pool in {id(p): p for p in self._block_pools}.values():
-            pool.kv_step = step
+        """Number a step being scheduled, start the connector's transfers for
+        it, and record it as the last step dispatched to the workers."""
+        self._step += 1
+        scheduler_output.kv_step = self._step
+        self.dispatch(self._connector.take_jobs(scheduler_output), self._step)
+        for pool in self._distinct_pools:
+            pool.kv_step = self._step
 
     def has_jobs(self) -> bool:
         return bool(self._jobs)
@@ -134,6 +138,11 @@ class KVTransferJobs:
         if job_ids := self._loads.pop(request_id, None):
             assert self._channel is not None
             self._channel.send(CancelJobs(sorted(job_ids)))
+
+    def take_output(self) -> KVConnectorOutput | None:
+        """Apply the reports that arrived on the channel; see `apply`."""
+        assert self._channel is not None
+        return self.apply(self._channel.take())
 
     def apply(self, reports: Sequence[tuple[int, Report]]) -> KVConnectorOutput | None:
         """Apply workers' reports. Returns the request-level outcomes for the

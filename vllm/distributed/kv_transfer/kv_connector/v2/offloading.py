@@ -11,8 +11,6 @@ connector drops it. Only the `on_compute` store trigger is supported: other
 triggers create stores from blocks core has already freed.
 """
 
-import queue
-import threading
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -47,6 +45,7 @@ from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     JobResult,
     TransferJob,
 )
+from vllm.distributed.kv_transfer.kv_connector.v2.worker import EventWaiter
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import GPULoadStoreSpec, StoreTrigger
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
@@ -221,32 +220,15 @@ class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-clas
         assert self._v1.worker is not None
         self._worker = self._v1.worker
         self._loads: set[int] = set()
-        # Transfers of one direction run in order: a thread per direction
-        # waits for their completion events in order and asks for a poll.
-        device = torch.accelerator.current_device_index()
-        self._completions = {
-            is_load: queue.SimpleQueue[torch.Event | None]()
+        # Transfers of one direction run in order: a waiter per direction asks
+        # for a poll as each completes.
+        self._waiters = {
+            is_load: EventWaiter("KVOffloadCompletions", self._on_copy_done)
             for is_load in (True, False)
         }
-        self._waiters = [
-            threading.Thread(
-                target=self._wait_for_completions,
-                args=(device, completions),
-                daemon=True,
-                name="KVOffloadCompletions",
-            )
-            for completions in self._completions.values()
-        ]
-        for waiter in self._waiters:
-            waiter.start()
 
-    def _wait_for_completions(
-        self, device: int, completions: "queue.SimpleQueue[torch.Event | None]"
-    ) -> None:
-        torch.accelerator.set_device_index(device)
-        while (event := completions.get()) is not None:
-            event.synchronize()
-            self.request_poll()
+    def _on_copy_done(self, event: torch.Event, value: None) -> None:
+        self.request_poll()
 
     def submit(self, jobs: Sequence[TransferJob]) -> None:
         results: list[JobResult] = []
@@ -272,7 +254,7 @@ class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-clas
             if submitted:
                 event = self._worker.completion_event(job.job_id)
                 assert event is not None
-                self._completions[job.is_load].put(event)
+                self._waiters[job.is_load].put(event, None)
             else:
                 self._loads.discard(job.job_id)
                 results.append(JobResult(job.job_id, False))
@@ -293,8 +275,6 @@ class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-clas
             self.complete(results)
 
     def shutdown(self) -> None:
-        for completions in self._completions.values():
-            completions.put(None)
-        for waiter in self._waiters:
-            waiter.join(timeout=5)
+        for waiter in self._waiters.values():
+            waiter.close()
         self._facade.shutdown()

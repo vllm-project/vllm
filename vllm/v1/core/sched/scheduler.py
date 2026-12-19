@@ -190,8 +190,6 @@ class Scheduler(SchedulerInterface):
         self.connector_prefix_cache_stats: PrefixCacheStats | None = None
         # KV connector API V2: core's transfer job bookkeeping.
         self.kv_transfer: KVTransferJobs | None = None
-        # The number of the last step dispatched to the workers (API V2).
-        self.kv_step = 0
         self.recompute_kv_load_failures = True
         self.defer_block_free = False
         self.defer_async_loads = False
@@ -2045,8 +2043,6 @@ class Scheduler(SchedulerInterface):
                 self.kv_checksum.on_scheduled(scheduler_output, self.requests)
             if self.kv_transfer is not None:
                 # API V2: transfers go to the workers on the connector channel.
-                self.kv_step += 1
-                scheduler_output.kv_step = self.kv_step
                 self.kv_transfer.on_schedule(scheduler_output)
             else:
                 meta = self._build_kv_connector_meta(self.connector, scheduler_output)
@@ -2717,6 +2713,9 @@ class Scheduler(SchedulerInterface):
         pooler_outputs = model_runner_output.pooler_output
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
+        if self.kv_transfer is not None:
+            # API V2: transfer results arrive on the connector channel.
+            kv_connector_output = self.kv_transfer.take_output()
         ec_connector_output = model_runner_output.ec_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
         if self.aux_output_connector is not None:

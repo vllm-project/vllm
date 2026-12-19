@@ -127,7 +127,7 @@ class KVTransferConfig:
     kv_connector_api_version: Literal[1, 2] = 1
     """KV connector API: 1 runs the connector's worker half on the model thread
     with each step's metadata; 2 runs it on its own thread, with transfer jobs
-    and results on a channel independent of model steps (prototype)."""
+    and results on a channel independent of model steps (experimental)."""
 
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.

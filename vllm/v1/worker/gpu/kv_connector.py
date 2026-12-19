@@ -150,6 +150,7 @@ class V2KVConnector(KVConnector):
         self._step = 0
 
     def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
+        # The first call of each step.
         self._step = scheduler_output.kv_step
 
     def post_forward(

@@ -10,7 +10,6 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence, Sized
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
-from copy import copy
 from dataclasses import asdict
 from enum import IntEnum
 from functools import partial
@@ -723,43 +722,13 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        engine_core_outputs = self.update_from_output(scheduler_output, model_output)
+        engine_core_outputs = self.scheduler.update_from_output(
+            scheduler_output, model_output
+        )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
-
-    def update_from_output(
-        self, scheduler_output: SchedulerOutput, model_output: ModelRunnerOutput
-    ) -> dict[int, EngineCoreOutputs]:
-        """Pass a step's output to the scheduler, with the KV transfer results
-        that arrived since the last one (KV connector API V2)."""
-        if self.kv_channel is not None:
-            model_output = self._add_kv_transfer_results(model_output)
-        return self.scheduler.update_from_output(scheduler_output, model_output)
-
-    def _add_kv_transfer_results(
-        self, model_output: ModelRunnerOutput
-    ) -> ModelRunnerOutput:
-        assert self.kv_channel is not None and self.scheduler.kv_transfer is not None
-        results = self.scheduler.kv_transfer.apply(self.kv_channel.take())
-        if results is None:
-            return model_output
-        assert model_output.kv_connector_output is None
-        model_output = copy(model_output)
-        model_output.kv_connector_output = results
-        return model_output
-
-    def apply_kv_transfer_results(self) -> dict[int, EngineCoreOutputs]:
-        """Apply the KV transfer results that arrived, outside a step."""
-        if self.kv_channel is None:
-            return {}
-        model_output = self._add_kv_transfer_results(EMPTY_MODEL_RUNNER_OUTPUT)
-        if model_output is EMPTY_MODEL_RUNNER_OUTPUT:
-            return {}
-        return self.scheduler.update_from_output(
-            SchedulerOutput.make_empty(), model_output
-        )
 
     def _wait_for_new_request(self, batch_queue: deque) -> bool:
         """PP, with a free batch slot: wait on the oldest batch, but return True
@@ -886,7 +855,9 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        engine_core_outputs = self.update_from_output(scheduler_output, model_output)
+        engine_core_outputs = self.scheduler.update_from_output(
+            scheduler_output, model_output
+        )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
@@ -2040,7 +2011,11 @@ class EngineCoreProc(EngineCore):
             with get_watch_dog().disable():
                 request = self.input_queue.get()
             self._handle_client_request(*request)
-        for output in self.apply_kv_transfer_results().items():
+        # The scheduler applies the reports as in an empty step.
+        outputs = self.scheduler.update_from_output(
+            SchedulerOutput.make_empty(), EMPTY_MODEL_RUNNER_OUTPUT
+        )
+        for output in outputs.items():
             self.output_queue.put_nowait(output)
         return True
 

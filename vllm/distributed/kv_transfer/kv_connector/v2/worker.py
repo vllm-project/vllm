@@ -19,8 +19,8 @@ import os
 import queue
 import threading
 from collections import deque
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 import torch
 import zmq
@@ -46,6 +46,34 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 
 logger = init_logger(__name__)
+
+T = TypeVar("T")
+
+
+class EventWaiter(Generic[T]):
+    """A thread that waits, in order and without spinning, for CUDA events
+    created with `blocking=True`, and calls `done(event, value)` after each."""
+
+    def __init__(self, name: str, done: Callable[[torch.Event, T], None]):
+        self._device = torch.accelerator.current_device_index()
+        self._done = done
+        self._queue = queue.SimpleQueue[tuple[torch.Event, T] | None]()
+        self._thread = threading.Thread(target=self._run, daemon=True, name=name)
+        self._thread.start()
+
+    def put(self, event: torch.Event, value: T) -> None:
+        self._queue.put((event, value))
+
+    def close(self) -> None:
+        self._queue.put(None)
+        self._thread.join(timeout=5)
+
+    def _run(self) -> None:
+        torch.accelerator.set_device_index(self._device)
+        while (item := self._queue.get()) is not None:
+            event, value = item
+            event.synchronize()
+            self._done(event, value)
 
 
 class KVConnectorWorkerRuntime:
@@ -90,8 +118,8 @@ class KVConnectorWorkerRuntime:
             request_poll=self._request_poll,
         )
         self._channel: WorkerChannel | None = None
-        self._steps = queue.SimpleQueue[tuple[int, torch.cuda.Event] | None]()
-        self._free_events: list[torch.cuda.Event] = []
+        self._step_waiter: EventWaiter[int] | None = None
+        self._free_events: list[torch.Event] = []
         # Guards the completed step and whether a held job waits for a step,
         # so that a step completing while the connector thread holds a job
         # always wakes it.
@@ -103,7 +131,7 @@ class KVConnectorWorkerRuntime:
         self._connector_thread_id: int | None = None
         self._waiting: list[TransferJob] = []
         self._stopping = False
-        self._threads: list[threading.Thread] = []
+        self._thread: threading.Thread | None = None
 
     def init_channel(
         self, engine_id: bytes, local_only: bool, command_address: str
@@ -111,40 +139,30 @@ class KVConnectorWorkerRuntime:
         """Open this worker's end of the channel and start its threads.
         Returns the report address and the command routing id."""
         self._channel = WorkerChannel(engine_id, local_only, command_address)
-        self._threads = [
-            threading.Thread(target=target, daemon=True, name=name)
-            for target, name in (
-                (self._wait_for_steps, "KVConnectorStepWaiter"),
-                (self._run, "KVConnectorWorker"),
-            )
-        ]
-        for thread in self._threads:
-            thread.start()
+        self._step_waiter = EventWaiter("KVConnectorStepWaiter", self._on_step_done)
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="KVConnectorWorker"
+        )
+        self._thread.start()
         return self._channel.report_address, self._channel.routing_id
 
     def record_step(self, step: int) -> None:
         """Called on the model thread once a step's GPU work is enqueued."""
-        if self._channel is None or step <= 0:
+        if self._step_waiter is None or step <= 0:
             return
         event = (
-            self._free_events.pop()
-            if self._free_events
-            else torch.cuda.Event(blocking=True)
+            self._free_events.pop() if self._free_events else torch.Event(blocking=True)
         )
         event.record()
-        self._steps.put((step, event))
+        self._step_waiter.put(event, step)
 
-    def _wait_for_steps(self) -> None:
-        torch.accelerator.set_device_index(self._device)
-        while (item := self._steps.get()) is not None:
-            step, event = item
-            event.synchronize()
-            self._free_events.append(event)
-            with self._step_lock:
-                self._completed_step = max(self._completed_step, step)
-                wake, self._wake_on_step = self._wake_on_step, False
-            if wake:
-                self._wake()
+    def _on_step_done(self, event: torch.Event, step: int) -> None:
+        self._free_events.append(event)
+        with self._step_lock:
+            self._completed_step = max(self._completed_step, step)
+            wake, self._wake_on_step = self._wake_on_step, False
+        if wake:
+            self._wake()
 
     def _wake(self) -> None:
         with contextlib.suppress(BlockingIOError):
@@ -230,10 +248,11 @@ class KVConnectorWorkerRuntime:
 
     def shutdown(self) -> None:
         self._stopping = True
-        self._steps.put(None)
+        if self._step_waiter is not None:
+            self._step_waiter.close()
         self._wake()
-        for thread in self._threads:
-            thread.join(timeout=5)
+        if self._thread is not None:
+            self._thread.join(timeout=5)
         self.connector.shutdown()
         os.close(self._wake_r)
         os.close(self._wake_w)
