@@ -152,26 +152,6 @@ def _gfx1100_split_kv_segments(head_size_padded, grid_fill, sliding_window):
     return min(segments, 128)
 
 
-@triton.jit
-def _cast_kv_tile(data, Q, tensor_scale, KV_QUANT_MODE: tl.constexpr):
-    """Cast a loaded KV tile to Q's dtype, dequantizing if needed.
-
-    Modes handled inside the core kernel:
-
-    - `KV_QUANT_MODE == 0` (NONE) and `2` (INT8 per-token-head) and
-      `3` (FP8 per-token-head): plain cast.  Per-token-head modes apply
-      their scales separately on S/P inside the loop.
-    - `KV_QUANT_MODE == 1` (FP8 per-tensor): dequantize using the
-      tensor-wide scale, unless Q is also FP8 and the caller folds the scales
-      into the attention score and output accumulator.
-    """
-    if KV_QUANT_MODE == 1:
-        if Q.dtype.is_fp8():
-            return data.to(Q.dtype)
-        return (data.to(tl.float32) * tl.load(tensor_scale)).to(Q.dtype)
-    return data.to(Q.dtype)
-
-
 # ---------------------------------------------------------------------------
 # Tensor-descriptor (TD) helpers
 #
@@ -432,7 +412,6 @@ def kernel_unified_attention(
     USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = (KV_QUANT_MODE >= 2) and (
         KV_QUANT_MODE <= 3
     )
-    USE_FP8_Q_DESCALE: tl.constexpr = KV_QUANT_MODE == 1 and Q_IS_FP8
     # Apply a plain causal sliding window in the V load. At head size >= 256,
     # masking the loaded V tile with tl.where keeps a second V tile in shared
     # memory and lowers occupancy.
@@ -533,8 +512,10 @@ def kernel_unified_attention(
     acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)
     score_scale = scale
     value_scale = 1.0
-    if USE_FP8_Q_DESCALE:
-        score_scale = scale * tl.load(q_scale) * tl.load(k_scale)
+    if KV_QUANT_MODE == 1:
+        score_scale = scale * tl.load(k_scale)
+        if Q_IS_FP8:
+            score_scale = score_scale * tl.load(q_scale)
         value_scale = tl.load(v_scale)
 
     context_len = seq_len - cur_batch_query_len
@@ -653,8 +634,8 @@ def kernel_unified_attention(
                 mask=dim_mask[None, :] & v_tile_mask[:, None],
                 other=0.0,
             )
-        K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
-        V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
+        K = K_load.to(Q.dtype)
+        V = V_load.to(Q.dtype)
 
         # Per-(token, head) scales for INT8 / FP8 per-token-head modes.
         if USE_PER_TOKEN_HEAD_SCALES:
@@ -757,7 +738,7 @@ def kernel_unified_attention(
 
     # ---- Epilogue ---------------------------------------------------------
     if IS_3D:
-        if USE_FP8_Q_DESCALE:
+        if KV_QUANT_MODE == 1:
             acc *= value_scale
         # Store per-segment partials; finalized by ``reduce_segments``.
         if USE_TD_QO:
@@ -814,7 +795,7 @@ def kernel_unified_attention(
         )
     else:
         acc = acc / L[:, None]
-        if USE_FP8_Q_DESCALE:
+        if KV_QUANT_MODE == 1:
             acc *= value_scale
         if USE_FP8:
             acc = acc * tl.load(out_scale)
