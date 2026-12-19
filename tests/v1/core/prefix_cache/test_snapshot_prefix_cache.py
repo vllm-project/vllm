@@ -60,7 +60,6 @@ from vllm.v1.core.snapshot_prefix_cache import (
     SnapshotKVCacheCoordinator,
     SnapshotLayout,
     SnapshotLRU,
-    SnapshotNode,
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -728,13 +727,13 @@ def test_hybrid_state_is_ranked_by_its_own_uses():
     assert order == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
 
 
-def _eviction_order(scheduler: Scheduler, labels: dict[SnapshotNode, str]) -> list[str]:
+def _eviction_order(scheduler: Scheduler, labels: dict[Snapshot, str]) -> list[str]:
     """Under pressure, the labels of the nodes in the order they lose what a
     request resumes from: their state (hybrid) or the node (full attention)."""
     pool = scheduler.kv_cache_manager.block_pool
     cache = _cache(scheduler)
 
-    def resumable(node: SnapshotNode) -> bool:
+    def resumable(node: Snapshot) -> bool:
         return node.alive and (not cache.hybrid or node.state is not None)
 
     order = []
@@ -748,7 +747,7 @@ def _eviction_order(scheduler: Scheduler, labels: dict[SnapshotNode, str]) -> li
     return order
 
 
-def _turn(scheduler: Scheduler, tokens: list[int]) -> SnapshotNode:
+def _turn(scheduler: Scheduler, tokens: list[int]) -> Snapshot:
     """Run a request to completion; return its deepest snapshot."""
     request = _request(tokens)
     _run(scheduler, request)
@@ -2676,7 +2675,7 @@ def test_rejected_commit_adds_no_key():
     (tail, state) = pool.get_new_blocks(2)
     num_keys = len(pool.cached_block_hash_to_block)
 
-    released = cache.commit(Snapshot(request, 24, ([held, tail], []), [state]))
+    released = cache.commit(request, 24, ([held, tail], []), [state])
     pool.release_cache_held(released)
     assert not cache.reqs[request.request_id].committing
     assert tail.block_hash is None
@@ -2802,7 +2801,7 @@ def test_cache_runs_on_a_two_class_pool():
         (1, (i + 1) * BS): pool.allocate(1, keys[1][i], (i + 1) * BS) for i in range(2)
     }
     for (_, pos), block in states.items():
-        pool.release(cache.commit(Snapshot(request, pos, (kv, []), [block])))
+        pool.release(cache.commit(request, pos, (kv, []), [block]))
     pool.release(cache.finish_request(request))
     pool.free([*kv, *states.values()])
     check_cache(cache, quiescent=True)

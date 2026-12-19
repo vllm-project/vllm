@@ -38,7 +38,7 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
-    from vllm.v1.core.snapshot_prefix_cache import SnapshotCache, SnapshotNode
+    from vllm.v1.core.snapshot_prefix_cache import Snapshot, SnapshotCache
 
 logger = init_logger(__name__)
 
@@ -173,7 +173,7 @@ class SnapshotHit(KVCacheBlocks):
     retaining the original snapshot as the source of the borrowed prefix.
     """
 
-    snapshot: "SnapshotNode | None"
+    snapshot: "Snapshot | None"
     num_tokens: int
     extra: int = 0
     composed: bool = False
