@@ -928,19 +928,18 @@ def _resample_kernel(
         other=float("-inf"),
     ).to(tl.float32)
 
+    # Per block, two output slots: the draw from the residual, then the draw
+    # from the target if the block's residual is empty.
+    num_blocks = tl.num_programs(1)
+    argmax_row = resampled_local_argmax_ptr + req_idx * resampled_local_argmax_stride
+    max_row = resampled_local_max_ptr + req_idx * resampled_local_max_stride
     if SKIP_MASKED_BLOCKS and tl.max(target_logits, axis=0) == float("-inf"):
         # No target token survives in this block (e.g. top-k/top-p masked it),
         # so neither does the residual: skip the draft load and the Gumbel draw.
-        tl.store(
-            resampled_local_argmax_ptr
-            + req_idx * resampled_local_argmax_stride
-            + block_idx,
-            block_idx * BLOCK_SIZE,
-        )
-        tl.store(
-            resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
-            float("-inf"),
-        )
+        tl.store(argmax_row + block_idx, block_idx * BLOCK_SIZE)
+        tl.store(argmax_row + num_blocks + block_idx, block_idx * BLOCK_SIZE)
+        tl.store(max_row + block_idx, float("-inf"))
+        tl.store(max_row + num_blocks + block_idx, float("-inf"))
         return
 
     # Compute the residual logits to resample the rejected token from.
@@ -1024,6 +1023,10 @@ def _resample_kernel(
             float("-inf"),
         ).to(tl.float32)
 
+    # A block where max(p - q, 0) holds no token draws from p instead.
+    residual_empty = tl.max(residual_logits, axis=0) == float("-inf")
+    residual_logits = tl.where(residual_empty, target_logits, residual_logits)
+
     # Resample the rejected/bonus token.
     if WATERMARK:
         # Padded and greedy rows retain the stock draw.
@@ -1067,15 +1070,15 @@ def _resample_kernel(
             USE_FP64=USE_FP64,
         )
     token_id = block_idx * BLOCK_SIZE + idx
+    tl.store(argmax_row + block_idx, token_id)
+    tl.store(argmax_row + num_blocks + block_idx, token_id)
     tl.store(
-        resampled_local_argmax_ptr
-        + req_idx * resampled_local_argmax_stride
-        + block_idx,
-        token_id,
+        max_row + block_idx + tl.where(residual_empty, num_blocks, 0),
+        value,
     )
     tl.store(
-        resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
-        value,
+        max_row + block_idx + tl.where(residual_empty, 0, num_blocks),
+        float("-inf"),
     )
 
 
@@ -1126,6 +1129,20 @@ def _insert_resampled_kernel(
         mask=mask,
         other=float("-inf"),
     )
+    first = 0
+    if tl.max(resampled_local_max, axis=0) == float("-inf"):
+        # No residual mass in any block (q covers p to FP32 precision, where the
+        # residual is undefined): take the blocks' draws from p, which keeps the
+        # token in the target's support.
+        first = resample_num_blocks
+        resampled_local_max = tl.load(
+            resampled_local_max_ptr
+            + req_idx * resampled_local_max_stride
+            + first
+            + block,
+            mask=mask,
+            other=float("-inf"),
+        )
     # NaN max values (from NaN target logits) make tl.argmax return an
     # out-of-range block index (into the padded region), causing an OOB read
     # of resampled_local_argmax. Map NaN to -inf so argmax stays in range.
@@ -1138,6 +1155,7 @@ def _insert_resampled_kernel(
     resampled = tl.load(
         resampled_local_argmax_ptr
         + req_idx * resampled_local_argmax_stride
+        + first
         + resampled_max_block_idx,
     )
     tl.store(
@@ -1435,11 +1453,11 @@ def rejection_sample(
     resample_num_blocks = triton.cdiv(vocab_size, RESAMPLE_BLOCK_SIZE)
     padded_resample_num_blocks = triton.next_power_of_2(resample_num_blocks)
     resampled_local_argmax = target_logits.new_empty(
-        num_reqs, resample_num_blocks, dtype=torch.int64
+        num_reqs, 2 * resample_num_blocks, dtype=torch.int64
     )
     resampled_local_max = target_logits.new_empty(
         num_reqs,
-        resample_num_blocks,
+        2 * resample_num_blocks,
         dtype=torch.float64 if use_fp64 else torch.float32,
     )
     _resample_kernel[(num_reqs, resample_num_blocks)](
