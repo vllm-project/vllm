@@ -1026,14 +1026,14 @@ class Qwen4ExpForConditionalGeneration(
         if self.language_model_only:
             self.use_data_parallel = False
             self.is_multimodal_pruning_enabled = False
-            self.video_pruning_method = None
-            self.video_pruning_rate = 0.0
+            self.vision_pruning_method = None
+            self.vision_pruning_rate = None
             self._tokenizer = None
             self.visual = StageMissingLayer("vision_tower")
             self._tower_model_names = ()
         else:
             self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
-            self._init_video_pruning(multimodal_config)
+            self._init_vision_pruning(multimodal_config)
             self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
 
             with self._mark_tower_model(vllm_config, {"image", "video"}):

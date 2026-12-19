@@ -246,7 +246,7 @@ class NanoNemotronVLProcessingInfo(BaseProcessingInfo):
         return IMG_CONTEXT
 
     def get_video_pruning_rate(self) -> float | None:
-        return self.ctx.get_mm_config().video_pruning_rate
+        return self.ctx.get_mm_config().get_video_pruning_rate()
 
     @property
     def sound_config(self) -> PreTrainedConfig | None:
@@ -554,7 +554,7 @@ class NanoNemotronVLMultiModalProcessor(
                 num_tubelets = num_patches
             assert num_tubelets is not None
 
-            video_pruning_rate = self.info.ctx.get_mm_config().video_pruning_rate
+            video_pruning_rate = self.info.ctx.get_mm_config().get_video_pruning_rate()
             if video_pruning_rate is not None and video_pruning_rate > 0.0:
                 # Start of EVS-specific code
                 num_tokens = compute_retained_tokens_count(
@@ -1005,7 +1005,7 @@ class NemotronH_Nano_VL_V2(
         self.downsample_ratio = config.downsample_ratio
         self.ps_version = config.ps_version
         self.image_tag_type = config.image_tag_type
-        self.video_pruning_rate = multimodal_config.video_pruning_rate
+        self.video_pruning_rate = multimodal_config.get_video_pruning_rate()
 
         vision_config = getattr(config, "vision_config", config)
         self.video_temporal_patch_size: int = getattr(

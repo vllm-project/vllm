@@ -33,7 +33,7 @@ model:
     - "131072"
     - "--media-io-kwargs"
     - '{"video": {"num_frames": 512, "fps": 1}}'
-    - "--video-pruning-rate"
+    - "--vision-pruning-rate"
     - "0.5"
   base_env: {}
 
@@ -133,7 +133,7 @@ guide: |
     --tensor-parallel-size 1 \
     --max-model-len 131072 \
     --trust-remote-code \
-    --video-pruning-rate 0.5 \
+    --vision-pruning-rate 0.5 \
     --media-io-kwargs '{"video": {"num_frames": 512, "fps": 1}}' \
     --reasoning-parser nemotron_v3 \
     --enable-auto-tool-choice \

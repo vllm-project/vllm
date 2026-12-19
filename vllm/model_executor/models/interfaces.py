@@ -48,7 +48,7 @@ if TYPE_CHECKING:
         SpeechToTextParams,
         VllmConfig,
     )
-    from vllm.config.multimodal import VideoPruningMethod
+    from vllm.config.multimodal import VisionPruningMethod
     from vllm.inputs import PromptType, TokensPrompt
     from vllm.lora.model_manager import LoRAModelManager
     from vllm.model_executor.layers.fused_moe import MoERunner
@@ -579,12 +579,18 @@ class SupportsMultiModalPruning(Protocol):
 
     supports_multimodal_pruning: ClassVar[Literal[True]] = True
 
-    supported_video_pruning_methods: ClassVar[tuple["VideoPruningMethod", ...]] = (
+    supported_video_pruning_methods: ClassVar[tuple["VisionPruningMethod", ...]] = (
         "evs",
     )
     """Video pruning methods (as reported by
-    `MultiModalConfig.get_video_pruning_spec`) implemented by this model.
+    `MultiModalConfig.get_vision_pruning_spec`) implemented by this model.
     Models supporting methods beyond EVS should override this."""
+
+    supported_image_pruning_methods: ClassVar[tuple["VisionPruningMethod", ...]] = ()
+    """Image pruning methods (as reported by
+    `MultiModalConfig.get_vision_pruning_spec`) implemented by this model.
+    Empty by default; models implementing image token pruning (RATE) should
+    override this."""
 
     def recompute_mrope_positions(
         self,

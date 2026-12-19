@@ -104,7 +104,7 @@ def processor(
             limit_mm_per_prompt={"image": 1, "video": 1},
             mm_processor_kwargs=mm_processor_kwargs,
             media_io_kwargs={"video": video_options},
-            video_pruning_rate=video_pruning_rate,
+            vision_pruning_rate=video_pruning_rate,
         )
     )
 
