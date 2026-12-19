@@ -2133,6 +2133,22 @@ class Mistral5ForCausalLMConfig(VerifyAndUpdateConfig):
             logger.info_once("Mistral5: using TORCH_SDPA for ViT on Blackwell.")
 
 
+class Qwen3VLNemotronEmbedModelConfig(VerifyAndUpdateConfig):
+    """Force bidirectional attention for NVIDIA Nemotron Colembed VL models.
+
+    Official HF `Qwen3VLNemotronEmbedTextModel` sets `is_causal=False` on every
+    text layer. The checkpoint `config.json` omits `is_causal`, so without this
+    hook vLLM would run the retrieval model as a causal decoder.
+    """
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # `hf_text_config` is the text sub-config for VL models and the config
+        # itself otherwise; set both so the check in `Qwen3DecoderLayer` sees it.
+        model_config.hf_config.is_causal = False
+        model_config.hf_text_config.is_causal = False
+
+
 class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2335,6 +2351,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
     "Qwen3ForSequenceClassification": Qwen3ForSequenceClassificationConfig,
     "Qwen3VLForSequenceClassification": Qwen3VLForSequenceClassificationConfig,
+    "Qwen3VLNemotronEmbedModel": Qwen3VLNemotronEmbedModelConfig,
     "Qwen3_5ForCausalLM": Qwen3_5ForCausalLMConfig,
     "Qwen3_5ForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen3_5ForSlotDecision": Qwen3_5ForSlotDecisionConfig,
@@ -2342,6 +2359,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen4ExpForCausalLM": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+    "Clef2ForJointSchema": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
