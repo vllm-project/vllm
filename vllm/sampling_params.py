@@ -1484,12 +1484,12 @@ class SamplingParams(
         )
 
     @staticmethod
-    def for_sampler_warmup() -> "SamplingParams":
+    def for_sampler_warmup(top_k: int = 50) -> "SamplingParams":
         """Set parameters to exercise all sampler logic."""
         return SamplingParams(
             temperature=0.9,
             top_p=0.9,
-            top_k=50,
+            top_k=top_k,
             min_p=0.1,
             frequency_penalty=0.5,
             presence_penalty=0.5,
