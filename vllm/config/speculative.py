@@ -137,6 +137,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "use_confidence_head",
     "draft_early_exit",
     "draft_lm_head_quantization",
+    "target_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
     "speculator_options",
@@ -547,6 +548,13 @@ class SpeculativeConfig:
     `fp8_per_channel` and "nvfp4" for `nvfp4_weight_only`;
     `quantization_config.draft_lm_head` sets it. The target verifies with its
     own head, so only the acceptance length can change."""
+    target_lm_head_quantization: Literal["fp8"] | None = None
+    """Compute the target's logits on the quantized lm_head copy that
+    `draft_lm_head_quantization`, which must be "fp8", gives the drafter,
+    instead of on its fp16/bf16 lm_head. Only for DeepSeek-V4.1
+    with its DSpark drafter at a target tensor_parallel_size of 2 on ROCm
+    gfx950, without Elastic EP. No weight is added. Unlike the draft option, it
+    changes the logits every token is verified and sampled with."""
     use_local_argmax_reduction: bool | None = None
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
@@ -778,6 +786,7 @@ class SpeculativeConfig:
             "code_revision",
             "index_share_for_mtp_iteration",
             "draft_lm_head_quantization",
+            "target_lm_head_quantization",
             "use_local_argmax_reduction",
             "prompt_lookup_max",
             "prompt_lookup_min",
