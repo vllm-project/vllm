@@ -153,6 +153,7 @@ class P2PSession:
         self._peer_fault_at: float | None = None
         self._abort_ack_fault: str | None = None
         self._registration_fault: str | None = None
+        self._handshake_rejection: str | None = None
 
         now = time.monotonic()
         self._connected_at: float | None = None
@@ -231,6 +232,11 @@ class P2PSession:
         if self._server.peer_fault is not None:
             return self._server.peer_fault
         return self._abort_ack_fault or self._registration_fault
+
+    @property
+    def handshake_rejection(self) -> str | None:
+        """The handshake rejection that ended this session, if any."""
+        return self._handshake_rejection
 
     @property
     def last_activity_at(self) -> float:
@@ -709,7 +715,8 @@ class P2PSession:
             )
         except ValueError as exc:
             logger.error("P2PSession %s: rejecting peer connect: %s", self.peer_id, exc)
-            self._mark_dead(f"rejected peer connect: {exc}")
+            self._handshake_rejection = f"rejected peer connect: {exc}"
+            self._mark_dead(self._handshake_rejection)
             return
 
         # ConnectAckMsg is deferred to _poll_registration once the
