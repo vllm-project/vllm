@@ -210,3 +210,37 @@ def test_parallel_tool_calls_survive_detokenizer_holdback():
         ("get_weather", {"city": "Paris"}),
         ("get_weather", {"city": "Rome"}),
     ]
+
+
+@pytest.mark.parametrize("parser_name", ["muse", "muse_glimmer"])
+def test_structured_output_start_activates_on_user_channel(parser_name):
+    prompt = _tokens(
+        f"{H} to=user{MESSAGE}Prior answer{EOT}{START}user{MESSAGE}Return JSON{EOT}{H}"
+    )
+    output = _tokens(
+        f" to=self{MESSAGE}Let me think about to=user.{EOM}{H} to=user{MESSAGE}"
+    )
+    all_tokens = prompt + output
+    reasoner_cls = ReasoningParserManager.get_reasoning_parser(parser_name)
+    reasoner = reasoner_cls(MockTokenizer(dict(VOCAB), all_tokens))
+    ids = [tid for tid, _ in all_tokens]
+
+    # Prior turn's to=user must not pre-activate constraints on the new turn.
+    assert not reasoner.is_structured_output_start(ids[: len(prompt)])
+    assert not reasoner.is_reasoning_end(ids[: len(prompt)])
+
+    # Streaming through `to=self` reasoning (even mentioning "to=user") stays False
+    # until `<|message|>` of the current turn's `to=user` header arrives.
+    started = [
+        reasoner.is_structured_output_start_streaming(
+            ids[: end + 1], ids[end : end + 1]
+        )
+        for end in range(len(prompt), len(ids))
+    ]
+    user_message = len(ids) - 1
+    assert [i for i, flag in enumerate(started) if flag] == [user_message - len(prompt)]
+
+    # Tool-only handoff semantics on `is_reasoning_end` remain unchanged.
+    assert not reasoner.is_reasoning_end(ids)
+    assert not reasoner.is_reasoning_end_streaming(ids, ids[-1:])
+    assert reasoner.is_structured_output_start(ids)
