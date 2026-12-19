@@ -17,7 +17,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.tasks import SupportedTask
 
-from .protocol import StructuredDecisionRequest
+from .protocol import StructuredDecisionRequest, StructuredDecisionResponse
 from .serving import ServingStructuredDecisions
 
 router = APIRouter()
@@ -30,6 +30,7 @@ def structured_decisions(request: Request) -> ServingStructuredDecisions | None:
 @router.post(
     "/v1/systemone",
     dependencies=[Depends(validate_json_request)],
+    response_model=StructuredDecisionResponse,
     responses={
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},

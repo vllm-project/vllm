@@ -12,7 +12,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
     with_cancellation,
 )
 
-from .protocol import CohereEmbedRequest, EmbeddingRequest
+from .protocol import CohereEmbedRequest, CohereEmbedResponse, EmbeddingRequest
 from .serving import ServingEmbedding
 
 router = APIRouter()
@@ -46,6 +46,7 @@ async def create_embedding(
 @router.post(
     "/v2/embed",
     dependencies=[Depends(validate_json_request)],
+    response_model=CohereEmbedResponse,
     responses={
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
