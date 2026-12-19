@@ -29,5 +29,6 @@ class WeightTransferConfig:
     """Let a direct-reload weight update leave out parameters, e.g. the frozen
     base weights of merged LoRA training. Only safe for parameters post-load
     processing leaves unchanged (such as bf16 weights without a kernel layout);
-    any other left-out parameter is silently corrupted. Padded parameters must
-    still be resent."""
+    any other left-out parameter is silently corrupted (e.g. Blackwell bf16 MoE
+    experts). Padded parameters must still be resent, and level-2 sleep, which
+    discards all weights, cannot be used between updates."""

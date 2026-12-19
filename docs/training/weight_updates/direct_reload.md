@@ -8,7 +8,8 @@ Each update must cover the model's own checkpoint weights. With
 leave out weights whose post-load processing does not change them (e.g. bf16
 weights without a kernel layout, such as the frozen base weights of merged
 LoRA training); padded weights must still be resent. Leaving out any other
-weight corrupts it silently.
+weight (e.g. Blackwell bf16 MoE experts) corrupts it silently. Level-2 sleep
+discards all weights, so it cannot be used between partial updates.
 A configuration
 direct reload refuses (see [Known Limitations](#known-limitations)) reloads
 layerwise instead (see [Layerwise (Re)loading](layerwise.md)) with a log
