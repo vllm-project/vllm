@@ -108,6 +108,7 @@ def support_torch_compile(
     enable_if: Callable[[VllmConfig], bool] | None = None,
     is_encoder: bool = False,
     use_aot_compile: bool = True,
+    use_module_prefix: bool = False,
 ) -> Callable[[type[_T]], type[_T]]: ...
 
 
@@ -123,6 +124,7 @@ def support_torch_compile(
     enable_if: Callable[[VllmConfig], bool] | None = None,
     is_encoder: bool = False,
     use_aot_compile: bool = True,
+    use_module_prefix: bool = False,
 ) -> Callable[[type[_T]], type[_T]] | type[_T]:
     """A decorator to add support for compiling the forward method of a class.
 
@@ -193,6 +195,13 @@ def support_torch_compile(
     max_num_batched_tokens, since encoder input shapes are unpredictable.
     This is typically used for vision encoder sub-modules in multimodal models.
 
+    `use_module_prefix` opts instances (including encoder blocks) into using
+    their own module `prefix` (when non-empty) as the `compile_prefix`
+    instead of falling back to the class name (for `is_encoder=True`) or
+    sharing the active `model_tag` cache directory. This is useful when
+    multiple instances of the same decorated class trace distinct graphs
+    (e.g. per-layer modules closing over buffers of different shapes).
+
     `shape_invariants` is a function that gets compiled right before forward.
     The function should have the torch._check calls that are needed to set
     the relationships between different input sizes. For example:
@@ -247,6 +256,7 @@ def support_torch_compile(
             enable_if,
             is_encoder,
             use_aot_compile,
+            use_module_prefix,
         )
 
     if cls is not None:
@@ -344,6 +354,24 @@ def _try_load_aot_compiled_fn(
         return None
 
 
+def _validate_compile_prefix(prefix: str) -> str:
+    """Validate that a module prefix is safe as a single cache subdir name."""
+    if (
+        any(ch.isspace() for ch in prefix)
+        or "\x00" in prefix
+        or "/" in prefix
+        or "\\" in prefix
+        or ".." in prefix
+        or prefix == "."
+    ):
+        raise ValueError(
+            f"Invalid compile prefix {prefix!r}: expected a single safe "
+            "subdirectory name without path separators, '..', NUL, or "
+            "whitespace."
+        )
+    return prefix
+
+
 def _support_torch_compile(
     cls: type[_T],
     dynamic_arg_dims: DynamicArgDims,
@@ -351,6 +379,7 @@ def _support_torch_compile(
     enable_if: Callable[[VllmConfig], bool] | None = None,
     is_encoder: bool = False,
     use_aot_compile: bool = True,
+    use_module_prefix: bool = False,
 ) -> type[_T]:
     """Internal implementation of support_torch_compile decorator."""
     if TorchCompileWithNoGuardsWrapper in cls.__bases__:
@@ -431,16 +460,28 @@ def _support_torch_compile(
         # later compilation/warmup log lines can identify which component
         # they belong to. Mirror VllmBackend's precedence rule
         # (`compile_prefix or model_tag`) so log tags line up with the
-        # cache-dir tag: encoders use the class name, everything else
-        # falls through to `model_tag`.
+        # cache-dir tag: opt-in modules with a non-empty prefix use that prefix;
+        # otherwise encoders use the class name, and everything else falls
+        # through to `model_tag`.
         from vllm.compilation.backends import model_tag as _current_model_tag
 
-        self._compile_tag = (cls.__name__ if is_encoder else "") or _current_model_tag
+        if use_module_prefix and prefix:
+            compile_prefix = _validate_compile_prefix(prefix)
+            aot_compile_prefix = compile_prefix
+        elif is_encoder:
+            compile_prefix = cls.__name__
+            aot_compile_prefix = ""
+        else:
+            compile_prefix = ""
+            aot_compile_prefix = ""
+
+        self._aot_compile_prefix = aot_compile_prefix
+        self._compile_tag = compile_prefix or _current_model_tag
 
         # Handled by monkeypatching `TorchCompileWithNoGuardsWrapper` into base class
         TorchCompileWithNoGuardsWrapper.__init__(
             self,
-            compile_prefix=cls.__name__ if is_encoder else "",
+            compile_prefix=compile_prefix,
             is_encoder=is_encoder,
         )
 
@@ -587,7 +628,9 @@ def _support_torch_compile(
             rank = self.vllm_config.parallel_config.rank
             dp_rank = self.vllm_config.parallel_config.data_parallel_index
             cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}")
-            aot_compilation_path = os.path.join(cache_dir, "model")
+            aot_prefix = self._aot_compile_prefix
+            aot_filename = f"model.{aot_prefix}" if aot_prefix else "model"
+            aot_compilation_path = os.path.join(cache_dir, aot_filename)
             if not envs.VLLM_DISABLE_COMPILE_CACHE:
                 loaded_fn = _try_load_aot_compiled_fn(self, aot_compilation_path)
                 if loaded_fn is not None:
