@@ -13,10 +13,9 @@ import regex as re
 import torch
 
 from vllm.platforms import current_platform
+from vllm.v1.attention.ops import rocm_rdna_hip as hip
 
 pytestmark = pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
-
-hip = pytest.importorskip("vllm.v1.attention.ops.rocm_rdna_hip")
 
 HQ, HKV, HEAD_DIM = 32, 16, 256
 # Relative error bound per dtype.
@@ -357,7 +356,9 @@ def _impl():
         RocmRdnaAttentionImpl as Impl,
     )
 
-    return Impl.__new__(Impl)
+    impl = Impl.__new__(Impl)
+    impl._rejected = None
+    return impl
 
 
 def test_unsupported_head_size_falls_back_to_triton():
@@ -365,7 +366,6 @@ def test_unsupported_head_size_falls_back_to_triton():
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
-    impl._rejected = None
     impl.head_size, impl.num_heads, impl.num_kv_heads = 80, HQ, HKV
 
     fits = impl._prepare(
@@ -390,7 +390,6 @@ def test_strided_query_falls_back_to_triton():
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
-    impl._rejected = None
     impl.head_size, impl.num_heads, impl.num_kv_heads = HEAD_DIM, HQ, HKV
     qkv = torch.empty(2, (HQ + 2 * HKV) * HEAD_DIM, dtype=torch.float16)
     q = qkv[:, : HQ * HEAD_DIM].view(-1, HQ, HEAD_DIM)
@@ -424,7 +423,6 @@ def test_non_decode_batches_fall_back_to_triton(nseq, tokens, max_q, reason):
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
-    impl._rejected = None
     impl.head_size, impl.num_heads, impl.num_kv_heads = HEAD_DIM, HQ, HKV
     fits = impl._prepare(
         kv_cache=torch.empty(0, dtype=torch.float16),
@@ -862,7 +860,6 @@ def _serve_batch(
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
-    impl._rejected = None
     impl.num_heads, impl.num_kv_heads = v.num_q_heads, v.num_kv_heads
     impl.head_size = v.head_size
     impl._variant, impl._built, impl._cap, impl._max_seqs = None, None, 0, 64
@@ -1110,7 +1107,6 @@ def test_prefill_batch_needs_this_steps_host_copy():
 
     v = hip.prefill_variants(32, 8, 128, 16, 0, torch.float16)[0]
     impl = _impl()
-    impl._rejected = None
     impl.num_heads, impl.num_kv_heads = v.num_q_heads, v.num_kv_heads
     impl.head_size = v.head_size
     kv = torch.empty(4, v.num_kv_heads, 16, 2 * v.head_size, dtype=v.dtype)
@@ -1738,7 +1734,6 @@ def test_mm_ranges_decode_decision(future_keys, ranges, reach, clamp, nseq, reas
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
-    impl._rejected = None
     impl.head_size, impl.num_heads, impl.num_kv_heads = HEAD_DIM, HQ, HKV
     fits = impl._prepare(
         kv_cache=torch.empty(0, dtype=torch.float16),
