@@ -3227,6 +3227,34 @@ def test_qsa_tp_prefill_early_chunk_keeps_indexer_dtype_guard(dtype, expected):
 
 
 @pytest.mark.parametrize(
+    "sm,tp,early", [(89, 4, True), (89, 8, True), (90, 4, False), (90, 8, True)]
+)
+def test_qsa_tp_prefill_early_topologies(monkeypatch, sm, tp, early) -> None:
+    """SM90 TP4 retains support at the original context threshold only."""
+    platform = SimpleNamespace(
+        is_cuda=lambda: True, is_device_capability=lambda cap: cap == sm
+    )
+    monkeypatch.setattr(qsa_indexer, "current_platform", platform)
+    assert qsa_indexer.supports_qsa_prefill_tp(tp)
+    assert qsa_indexer.supports_qsa_prefill_tp(tp, early=True) is early
+
+
+@pytest.mark.parametrize(
+    "rows,first_length",
+    [(8000, 18875), (8064, 18725), (4096, 36864)],
+)
+def test_qsa_tp_prefill_chunk_crosses_context_threshold(rows, first_length) -> None:
+    """Chunks may shard earlier when the indexer recomputes Top-K."""
+    indexer = qsa_indexer.QSAIndexer.__new__(qsa_indexer.QSAIndexer)
+    indexer.early_prefill = True
+    indexer.skip_topk = False
+    assert not indexer.should_shard_early(rows, first_length - 1)
+    assert indexer.should_shard_early(rows, first_length)
+    indexer.skip_topk = True
+    assert not indexer.should_shard_early(rows, first_length)
+
+
+@pytest.mark.parametrize(
     "tp,dcp,pcp,graph,disabled_env,opt_in",
     [
         (4, 1, 1, "PIECEWISE", None, False),

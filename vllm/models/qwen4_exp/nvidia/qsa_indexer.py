@@ -92,13 +92,16 @@ def _supports_fused_pre_indexer(
     )
 
 
-def supports_qsa_prefill_tp(tp_size: int) -> bool:
+def supports_qsa_prefill_tp(tp_size: int, *, early: bool = False) -> bool:
     return (
         current_platform.is_cuda()
         and tp_size in (4, 8)
         and (
             current_platform.is_device_capability(89)
-            or current_platform.is_device_capability(90)
+            or (
+                current_platform.is_device_capability(90)
+                and (not early or tp_size == 8)
+            )
         )
     )
 
@@ -253,7 +256,9 @@ class QSAIndexer(nn.Module):
         self.indexer_dtype = indexer_dtype
         self.early_prefill = (
             self.tp_prefill_sharding
-            and current_platform.is_device_capability(89)
+            and supports_qsa_prefill_tp(
+                vllm_config.parallel_config.tensor_parallel_size, early=True
+            )
             and grouped_prefill
             and _supports_tp_prefill_layout(
                 indexer_dtype,
