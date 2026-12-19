@@ -1029,11 +1029,8 @@ class TestRenderEmbedPrompt:
         renderer = _build_renderer(MockModelConfig())
         tensor = torch.randn(64, 768, dtype=torch.float32)
         payload = self._create_test_embed_bytes(tensor)
-        archive_bytes = len(pybase64.b64decode(payload))
         tensor_bytes = tensor.numel() * tensor.element_size()
-        monkeypatch.setenv(
-            "VLLM_MAX_EMBED_DECODE_BYTES", str(archive_bytes + tensor_bytes)
-        )
+        monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(2 * tensor_bytes - 1))
 
         with pytest.raises(VLLMValidationError, match="request limit"):
             renderer.render_prompts(
@@ -1061,17 +1058,16 @@ class TestRenderEmbedPrompt:
             renderer, "_render_messages_with_budget", reserve_prompt_embed_budget
         )
         with pytest.raises(VLLMValidationError, match="request limit"):
-            renderer.render_chat([[], []], ChatParams(), TokenizeParams())
+            renderer.render_chat(
+                [[], []], ChatParams(), TokenizeParams(max_total_tokens=100)
+            )
 
     def test_prompt_embed_budget_is_shared_across_render_calls(self, monkeypatch):
         renderer = _build_renderer(MockModelConfig())
         tensor = torch.randn(64, 768, dtype=torch.float32)
         payload = self._create_test_embed_bytes(tensor)
-        archive_bytes = len(pybase64.b64decode(payload))
         tensor_bytes = tensor.numel() * tensor.element_size()
-        monkeypatch.setenv(
-            "VLLM_MAX_EMBED_DECODE_BYTES", str(archive_bytes + tensor_bytes)
-        )
+        monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(3 * tensor_bytes - 1))
 
         with use_media_request_budgets(MediaRequestBudgets()):
             renderer.render_prompts(_preprocess_prompt(renderer.model_config, payload))

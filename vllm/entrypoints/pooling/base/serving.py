@@ -147,15 +147,20 @@ class PoolingBaseServing(ABC, BaseServing):
 
         engine_inputs: list[PoolingEngineInput | None] = [None] * len(requests)
         next_request = 0
+        failed = False
 
         async def render_requests() -> None:
-            nonlocal next_request
-            while next_request < len(requests):
+            nonlocal next_request, failed
+            while not failed and next_request < len(requests):
                 request_index = next_request
                 next_request += 1
-                engine_inputs[request_index] = await io_processor.render_async(
-                    requests[request_index], budgets
-                )
+                try:
+                    engine_inputs[request_index] = await io_processor.render_async(
+                        requests[request_index], budgets
+                    )
+                except BaseException:
+                    failed = True
+                    raise
 
         with use_media_request_budgets(budgets):
             tasks = [

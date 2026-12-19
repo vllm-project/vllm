@@ -127,9 +127,8 @@ def test_prompt_embeds_keys_registered():
 def test_prompt_embeds_decode_budget_is_shared(monkeypatch):
     tensor = torch.randn(64, _MOCK_HIDDEN_SIZE, dtype=_MOCK_DTYPE)
     payload = _encode_tensor(tensor)
-    archive_bytes = len(base64.b64decode(payload))
     tensor_bytes = tensor.numel() * tensor.element_size()
-    monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(archive_bytes + tensor_bytes))
+    monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(2 * tensor_bytes - 1))
     budget = TensorDecodeBudget()
 
     safe_load_prompt_embeds(_make_mock_model_config(), payload, budget)
@@ -160,9 +159,8 @@ async def test_chat_prompt_embeds_decode_budget_is_request_scoped(
 ):
     tensor = torch.randn(64, _MOCK_HIDDEN_SIZE, dtype=_MOCK_DTYPE)
     payload = _encode_tensor(tensor)
-    archive_bytes = len(base64.b64decode(payload))
     tensor_bytes = tensor.numel() * tensor.element_size()
-    monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(archive_bytes + tensor_bytes))
+    monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(2 * tensor_bytes - 1))
     messages = [
         {
             "role": "user",
@@ -934,3 +932,35 @@ def test_chat_prompt_embeds_are_trimmed_before_expansion(tokenizer, side):
     expected = tensor[:99] if side == "right" else tensor[-99:]
     mask = torch.tensor(prompt["prompt_is_token_ids"])
     assert torch.equal(prompt["prompt_embeds"][~mask], expected)
+
+
+def test_chat_prompt_embeds_padding_is_applied_after_expansion(tokenizer):
+    tokenizer.pad_token = tokenizer.eos_token
+    mc = _make_mock_model_config()
+    mc.renderer_num_workers = 1
+    mc.supports_multimodal_inputs = False
+    mc.hf_config = SimpleNamespace(model_type="gpt2", use_unified_vision_chunk=False)
+    renderer = HfRenderer(
+        SimpleNamespace(
+            model_config=mc,
+            parallel_config=SimpleNamespace(_api_process_rank=0),
+        ),
+        tokenizer,
+    )
+    tensor = torch.arange(120 * _MOCK_HIDDEN_SIZE, dtype=_MOCK_DTYPE).reshape(
+        120, _MOCK_HIDDEN_SIZE
+    )
+    params = TokenizeParams(max_total_tokens=128, pad_prompt_tokens=128)
+    prompt = {
+        "prompt_token_ids": [1, 0, 2],
+        "_deferred_prompt_embeds": ([tensor], 0, None),
+    }
+    try:
+        prompt = renderer._tokenize_singleton_prompt(prompt, params)
+        renderer._expand_deferred_prompt_embeds(prompt, params)
+    finally:
+        renderer.shutdown()
+
+    assert len(prompt["prompt_token_ids"]) == 128
+    assert prompt["prompt_is_token_ids"] == [True] + [False] * 120 + [True] * 7
+    assert torch.equal(prompt["prompt_embeds"][1:121], tensor)
