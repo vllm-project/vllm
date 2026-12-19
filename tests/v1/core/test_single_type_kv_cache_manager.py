@@ -183,7 +183,8 @@ def test_mamba_retirement_bounds_prefill_states(block_size, in_flight_chunks):
 def test_mamba_checkpoint_admission_matches_allocation(
     block_size, num_speculative_blocks, prompt_tokens
 ):
-    """Checkpoint admission must match the subsequent physical allocation."""
+    """Checkpoint allocation must match its estimate, and admission must cover
+    it plus the retained checkpoint."""
     spec = MambaManager.layer_config(
         MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
         enable_prefix_caching=True,
@@ -233,7 +234,10 @@ def test_mamba_checkpoint_admission_matches_allocation(
     )
     allocated = free_before - pool.get_num_free_blocks()
 
-    assert admission_estimate == allocation_estimate == allocated
+    # Admission also reserves the retained prompt checkpoint, which outlives
+    # its retired table slot until a newer checkpoint replaces it.
+    assert admission_estimate == allocation_estimate + 1
+    assert allocation_estimate == allocated
     assert ckpt is not None
     pool.free_blocks([ckpt[1]])
 

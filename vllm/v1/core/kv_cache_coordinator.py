@@ -247,6 +247,21 @@ class KVCacheCoordinator(ABC):
                 )
         return num_blocks_to_allocate
 
+    def get_num_released_cow_source_blocks(
+        self,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_local_computed_tokens: int,
+    ) -> int:
+        """Blocks the admission estimate charges for partial-hit CoW sources
+        that the scheduler releases once the copies have run."""
+        return sum(
+            manager.get_num_released_cow_source_blocks(
+                new_computed_blocks[i], num_local_computed_tokens
+            )
+            for i, manager in enumerate(self.single_type_managers)
+            if not isinstance(manager, CrossAttentionManager)
+        )
+
     def allocate_new_computed_blocks(
         self,
         request_id: str,

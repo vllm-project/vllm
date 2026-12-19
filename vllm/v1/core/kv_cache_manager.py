@@ -169,6 +169,7 @@ class KVCacheManager:
         scheduler_block_size: int,
         hash_block_size: int,
         max_in_flight_tokens: int | None = None,
+        max_num_batched_tokens: int | None = None,
         enable_caching: bool = True,
         num_hash_lookahead_tokens: int = 0,
         collect_stats: bool = False,
@@ -184,6 +185,12 @@ class KVCacheManager:
         # always supplies the real value at runtime.
         if max_in_flight_tokens is None:
             max_in_flight_tokens = max_model_len
+        # Tokens later steps can schedule before the first one's output is
+        # processed: a partial-hit CoW source stays retained until then. Without
+        # the per-step budget, assume every in-flight token can come after it.
+        self.cow_release_lag_tokens = max_in_flight_tokens - (
+            max_num_batched_tokens or 0
+        )
 
         self.enable_caching = enable_caching
         self.enable_kv_cache_events = enable_kv_cache_events
@@ -314,6 +321,72 @@ class KVCacheManager:
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
             num_prompt_tokens=request.num_prompt_tokens,
         )
+
+    def _phase_admission_blocks(
+        self,
+        request: Request,
+        full_sequence_blocks: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        num_new_computed_tokens: int,
+        num_local_computed_tokens: int,
+        total_computed_tokens: int,
+        first_chunk_end: int,
+        num_lookahead_tokens: int,
+        full_num_tokens: int,
+        prefill_end: int,
+        reachable_boundaries: Sequence[int],
+    ) -> int:
+        """Full-sequence admission estimate as the largest of its phase peaks.
+
+        A partial local hit's CoW source is held only until the scheduler has
+        processed the first chunk's step, while the late reservations (Mamba
+        working states, retained and detached checkpoints) apply only to later
+        chunks. Summing both over the whole sequence can exceed a pool that
+        every phase fits in. The phases are the first scheduled chunk (exact
+        per-step estimate, adopting the hit and its CoW), the chunks scheduled
+        while that step may still be in flight (the CoW source still held), and
+        the rest of the prefill (CoW source released)."""
+        if num_new_computed_tokens == 0:
+            return full_sequence_blocks
+        num_cow_sources = self.coordinator.get_num_released_cow_source_blocks(
+            new_computed_blocks, num_local_computed_tokens
+        )
+        if num_cow_sources == 0 or first_chunk_end >= full_num_tokens:
+            return full_sequence_blocks
+
+        def estimate(num_tokens: int, **kwargs) -> int:
+            return self.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                new_computed_blocks=new_computed_blocks,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=total_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                prefill_end=prefill_end,
+                num_prompt_tokens=request.num_prompt_tokens,
+                num_tokens=num_tokens,
+                **kwargs,
+            )
+
+        phases = [
+            estimate(
+                min(first_chunk_end + num_lookahead_tokens, self.max_model_len),
+                num_tokens_main_model=first_chunk_end,
+                reachable_boundaries=reachable_boundaries,
+            )
+        ]
+        live_end = min(first_chunk_end + self.cow_release_lag_tokens, full_num_tokens)
+        if live_end > first_chunk_end:
+            phases.append(
+                estimate(
+                    live_end, num_tokens_main_model=live_end, apply_admission_cap=True
+                )
+            )
+        phases.append(
+            full_sequence_blocks
+            - (num_cow_sources if live_end < full_num_tokens else 0)
+        )
+        return max(phases)
 
     def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
         """Return whether `block_hash` is currently prefix-cached in `group_id`."""
@@ -693,6 +766,20 @@ class KVCacheManager:
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
                 num_prompt_tokens=request.num_prompt_tokens,
+            )
+            num_blocks_to_allocate = self._phase_admission_blocks(
+                request,
+                num_blocks_to_allocate,
+                new_computed_block_list,
+                num_encoder_tokens,
+                num_new_computed_tokens,
+                num_local_computed_tokens,
+                total_computed_tokens,
+                min(total_computed_tokens + num_new_tokens, self.max_model_len),
+                num_lookahead_tokens,
+                full_num_tokens,
+                prefill_end,
+                boundaries,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
