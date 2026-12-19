@@ -25,6 +25,10 @@ logger = logging.getLogger(__name__)
 # O_DIRECT is Linux-specific and not available on macOS
 O_DIRECT = getattr(os, "O_DIRECT", 0)
 
+# Block files are padded to a multiple of this, not of the host page size, so
+# that hosts with different page sizes can share them.
+FILE_SIZE_ALIGNMENT = 4096
+
 # Thread-local storage for unique temporary file suffixes
 _thread_local = threading.local()
 
@@ -44,13 +48,13 @@ def probe_o_direct(directory: str) -> bool:
     `O_DIRECT` is unsupported on some filesystems (e.g. the overlayfs backing
     a container `/tmp`, older tmpfs, or some NFS mounts), where opening or
     writing a file with it fails with `EINVAL`. Probe once with an aligned
-    single-page write so callers can fall back to buffered I/O instead of
+    4 KiB write so callers can fall back to buffered I/O instead of
     failing on every block.
     """
     if not O_DIRECT:
         return False
     path = os.path.join(directory, f".o_direct_probe{_get_tmp_suffix()}")
-    page = mmap.mmap(-1, mmap.PAGESIZE)
+    page = mmap.mmap(-1, FILE_SIZE_ALIGNMENT)
     try:
         fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | O_DIRECT, 0o644)
         try:

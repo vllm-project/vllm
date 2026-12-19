@@ -3868,8 +3868,9 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     spec = MagicMock()
     spec.config = make_offloading_config()
     spec.blocks_per_chunk = 1
+    spec.kv_payload_bytes_per_chunk = 4096
     primary = CPUPrimaryTierOffloadingManager(
-        num_chunks=8, mmap_region=_mock_mmap_region(8)
+        num_chunks=8, mmap_region=_mock_mmap_region(8, row_bytes=4096)
     )
     detector = EMABackpressureDetector(high_water_s=1.0, low_water_s=0.5)
     tier = FileSystemTierManager(
@@ -4240,6 +4241,7 @@ class TestTieringOffloadingManagerWithFsTier:
         """Construct a FileSystemTierManager wired to the given mmap region."""
         offloading_spec = MagicMock()
         offloading_spec.blocks_per_chunk = 1
+        offloading_spec.kv_payload_bytes_per_chunk = mmap.PAGESIZE
         offloading_spec.kv_events_config = OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
             self_describing_kv_events=False,
