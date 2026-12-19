@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 from PIL import Image
@@ -20,7 +21,7 @@ from vllm.entrypoints.generate.base.protocol import (
     ResponseFormat as OpenAIResponseFormat,
 )
 from vllm.multimodal.image import normalize_image
-from vllm.multimodal.utils import encode_image_url
+from vllm.multimodal.utils import encode_audio_url, encode_image_url
 from vllm.renderers import ChatParams, TokenizeParams
 from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.renderers.mistral import MistralRenderer, safe_apply_chat_template
@@ -258,6 +259,52 @@ def test_render_chat_image_pil_matches_image_url(
 
     assert pil_prompt["prompt_token_ids"] == url_prompt["prompt_token_ids"]
     assert pil_prompt["mm_placeholders"] == url_prompt["mm_placeholders"]
+
+
+def test_render_chat_stereo_audio_matches_mono_mix() -> None:
+    """Stereo audio parts render as mistral-common renders their mono mixes,
+    which is what vLLM decodes them to."""
+    model_id = "mistralai/Voxtral-Mini-3B-2507"
+    model_config = ModelConfig(
+        model=model_id,
+        tokenizer_mode="mistral",
+        config_format="mistral",
+        max_model_len=4096,
+    )
+    renderer = MistralRenderer(
+        VllmConfig(model_config=model_config, device_config=DeviceConfig("cpu")),
+        tokenizer=MistralTokenizer.from_pretrained(model_id),
+    )
+
+    sample_rate = 16000
+
+    def stereo(duration_s: int) -> np.ndarray:
+        t = np.arange(duration_s * sample_rate) / sample_rate
+        channels = [np.sin(2 * np.pi * 440 * t), np.sin(2 * np.pi * 660 * t) / 2]
+        return np.stack(channels, axis=1).astype(np.float32)
+
+    # Voxtral encodes audio in 30 s chunks, so these take different numbers of
+    # audio tokens and a part given another part's audio changes the prompt.
+    audios = [stereo(1), stereo(31)]
+
+    def message(mix: bool) -> dict[str, Any]:
+        urls = [
+            encode_audio_url(audio.mean(axis=1) if mix else audio, sample_rate)
+            for audio in audios
+        ]
+        return {
+            "role": "user",
+            "content": [
+                {"type": "audio_url", "audio_url": {"url": urls[0]}},
+                {"type": "text", "text": "Describe"},
+                {"type": "audio_url", "audio_url": {"url": urls[1]}},
+            ],
+        }
+
+    _, prompts = renderer.render_chat([[message(mix=False)]], ChatParams())
+
+    expected = renderer.get_tokenizer().apply_chat_template([message(mix=True)])
+    assert prompts[0]["prompt_token_ids"] == expected
 
 
 @pytest.mark.parametrize("truncation_side", ["left", "right"])
