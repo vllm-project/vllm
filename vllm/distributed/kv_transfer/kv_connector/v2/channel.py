@@ -29,6 +29,7 @@ import vllm.envs as envs
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     Command,
     Report,
+    WorkerFailed,
     decode_command,
     decode_report,
     encode,
@@ -156,6 +157,8 @@ class EngineChannel:
         self._timeout_s = envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
         self.num_workers = len(workers)
         self._worker_ids = [routing_id for _, routing_id in workers]
+        # Workers a command has reached: one now unreachable has stopped.
+        self._reached = [False] * self.num_workers
         report_sockets = [
             make_zmq_socket(
                 ctx, address, zmq.DEALER, bind=False, identity=engine_id, linger=0
@@ -221,9 +224,31 @@ class EngineChannel:
     def send(self, command: Command, rank: int | None = None) -> None:
         """Send `command` to worker `rank`, or to every worker."""
         payload = encode(command)
-        worker_ids = self._worker_ids if rank is None else [self._worker_ids[rank]]
-        for routing_id in worker_ids:
-            _send_mandatory(self._commands, routing_id, payload, self._timeout_s)
+        for r in range(self.num_workers) if rank is None else (rank,):
+            routing_id = self._worker_ids[r]
+            if not self._reached[r]:
+                _send_mandatory(self._commands, routing_id, payload, self._timeout_s)
+                self._reached[r] = True
+                continue
+            try:
+                self._commands.send_multipart([routing_id, payload], copy=False)
+            except zmq.ZMQError as e:
+                if e.errno != zmq.EHOSTUNREACH:
+                    raise
+                raise self._stopped(r) from None
+
+    def _stopped(self, rank: int) -> RuntimeError:
+        """The error for worker `rank`'s end having closed, with the failures
+        workers reported."""
+        failures = [
+            f"worker {r}: {report.error}"
+            for r, report in self.take()
+            if isinstance(report, WorkerFailed)
+        ]
+        return RuntimeError(
+            f"KV connector worker {rank} stopped"
+            + (f" ({'; '.join(failures)})" if failures else "")
+        )
 
     def close(self) -> None:
         """Stop the receiver thread and close every socket."""

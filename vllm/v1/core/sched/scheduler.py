@@ -3650,6 +3650,10 @@ class Scheduler(SchedulerInterface):
                 )
                 self.finished_recving_kv_req_ids.discard(request.request_id)
                 self.failed_recving_kv_req_ids.discard(request.request_id)
+                if self.kv_transfer is not None and delay_free_blocks:
+                    # Pins keep the loads' blocks until the workers report them.
+                    self.kv_transfer.cancel_loads(request.request_id)
+                    delay_free_blocks = False
 
             request.status = finished_status
             self._free_request(request, delay_free_blocks=delay_free_blocks)

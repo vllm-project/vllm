@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v2.base import (
     KVConnectorScheduler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
+    CancelJobs,
     ConnectorMessage,
     GPUBlocks,
     GroupBlocks,
@@ -125,6 +126,15 @@ class KVTransferJobs:
             jobs.append(job)
         self._channel.send(SubmitJobs(jobs))
 
+    def cancel_loads(self, request_id: str) -> None:
+        """Cancel the loads of `request_id`, which finished before they did.
+        Their blocks stay pinned until every worker has reported them, so the
+        request can be freed at once; it gets no load outcome."""
+        self._failed_loads.discard(request_id)
+        if job_ids := self._loads.pop(request_id, None):
+            assert self._channel is not None
+            self._channel.send(CancelJobs(sorted(job_ids)))
+
     def apply(self, reports: Sequence[tuple[int, Report]]) -> KVConnectorOutput | None:
         """Apply workers' reports. Returns the request-level outcomes for the
         scheduler, if any."""
@@ -175,7 +185,10 @@ class KVTransferJobs:
         done = FinishedJob(job, state.ok, state.failed_blocks)
         if not job.is_load or job.request_id is None:
             return done
-        loads = self._loads[job.request_id]
+        loads = self._loads.get(job.request_id)
+        if loads is None:
+            # Cancelled: the request is gone.
+            return done
         loads.discard(job.job_id)
         if not state.ok:
             self._failed_loads.add(job.request_id)

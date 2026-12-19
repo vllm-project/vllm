@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v2.channel import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.jobs import KVTransferJobs
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
+    CancelJobs,
     ConnectorEnd,
     ConnectorMessage,
     GPUBlocks,
@@ -33,6 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     Report,
     SubmitJobs,
     TransferJob,
+    WorkerFailed,
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.worker import (
     KVConnectorWorkerRuntime,
@@ -176,6 +178,65 @@ def test_job_finishes_when_every_worker_reported():
         channel.close()
 
 
+def test_cancelled_load_keeps_its_blocks_until_reported():
+    """An aborted request's loads are cancelled on the workers. The request's
+    own blocks can be freed at once: the pins keep them from reuse until every
+    worker reported the load, and the request gets no load outcome."""
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=False, hash_block_size=16)
+    channel, (worker,) = _open_channel(1)
+    connector = _Scheduler()
+    jobs = KVTransferJobs(connector, "test", [pool])
+    jobs.bind(channel)
+    try:
+        [block] = pool.get_new_blocks(1)
+        jobs.dispatch([_load([block.block_id])], step=1)
+        [job] = _recv(worker).jobs
+
+        jobs.cancel_loads("req")
+        assert _recv(worker) == CancelJobs([job.job_id])
+        pool.free_blocks([block])
+        assert block.ref_cnt == 1
+
+        worker.send(JobResults([JobResult(job.job_id, False)]))
+        assert jobs.apply(_take(channel, 1)) is None
+        assert connector.events == [[(job.job_id, False)]]
+        assert block.ref_cnt == 0 and not jobs.has_jobs()
+    finally:
+        worker.close()
+        channel.close()
+
+
+def test_sending_to_a_stopped_worker_fails_at_once(monkeypatch):
+    """Once a worker's end of the channel has closed, a command to it fails at
+    once with the failure the worker reported, instead of waiting for the
+    worker to connect until the execute-model timeout."""
+    monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "60")
+    channel, (worker,) = _open_channel(1)
+    try:
+        channel.send(ConnectorMessage("test", b"first"))
+        _recv(worker)
+        reported = threading.Event()
+        channel.wake_on_report(reported.set)
+        worker.send(WorkerFailed("boom"))
+        assert reported.wait(_TIMEOUT_S)
+        worker.close()
+
+        errors: list[RuntimeError] = []
+
+        def send_fails() -> bool:
+            try:
+                channel.send(ConnectorMessage("test", b"again"))
+            except RuntimeError as e:
+                errors.append(e)
+            return bool(errors)
+
+        # The engine core learns that the worker's end closed asynchronously.
+        _wait_for(send_fails)
+        assert "worker 0: boom" in str(errors[0])
+    finally:
+        channel.close()
+
+
 class _Worker(KVConnectorWorker):
     """Records submitted jobs and completes them at once."""
 
@@ -310,7 +371,7 @@ class _ThreadedWorker(KVConnectorWorker):
 
     def _finish(self) -> None:
         type(self).release.wait()
-        # Repeated requests before the poll lead to one poll.
+        # Polls after the first find nothing and report nothing.
         for _ in range(3):
             self.request_poll()
 

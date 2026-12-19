@@ -158,7 +158,8 @@ class KVConnectorWorkerRuntime:
         self._wake()
 
     def _complete(self, results: Sequence[JobResult]) -> None:
-        self._post(JobResults(list(results)))
+        if results:
+            self._post(JobResults(list(results)))
 
     def _send_message(self, payload: bytes) -> None:
         self._post(ConnectorMessage(self._name, payload))
