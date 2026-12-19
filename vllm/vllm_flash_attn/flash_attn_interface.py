@@ -216,6 +216,8 @@ def flash_attn_varlen_func(
     dynamic_causal: "torch.Tensor | None" = None,
     gather_kv_indices=None,
     gather_kv_valid_length=None,
+    # FA3 only
+    sm_margin: int = 0,
 ):
     """dropout_p should be set to 0.0 during evaluation
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in K, V with fewer heads
@@ -295,6 +297,10 @@ def flash_attn_varlen_func(
         gather_kv_indices: (total_q, k) int32 KV rows per query token, `-1` padded,
             k a multiple of 128. Requires q_v, excludes block_table. FA4 only.
         gather_kv_valid_length: (total_q,) int32, real entries per row. FA4 only.
+        sm_margin: int. Number of SMs the kernel should leave unused, e.g. when it
+            runs in a CUDA green context that has fewer SMs than the device, or
+            next to kernels that occupy some SMs. If scheduler_metadata is passed,
+            compute it with the same sm_margin. FA3 only.
 
     Return:
         out: (total, nheads, headdim).
@@ -312,6 +318,11 @@ def flash_attn_varlen_func(
     assert block_table is None or seqused_k is not None, (
         "seqused_k must be provided if block_table is provided"
     )
+
+    if sm_margin != 0 and fa_version != 3:
+        raise NotImplementedError(
+            f"sm_margin is only supported by FA3, got fa_version={fa_version}"
+        )
 
     # custom op does not support non-tuple input
     real_window_size: tuple[int, int]
@@ -442,7 +453,7 @@ def flash_attn_varlen_func(
             scheduler_metadata,
             num_splits,
             None,  # pack_gqa
-            0,  # sm_margin
+            sm_margin,
             s_aux,  # s_aux
             cp_world_size,
             cp_rank,
