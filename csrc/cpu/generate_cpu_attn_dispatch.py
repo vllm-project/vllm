@@ -329,8 +329,18 @@ def main():
         os.path.dirname(__file__), "cpu_attn_dispatch_generated.h"
     )
 
+    content = generate_header_file()
+
+    # Avoid invalidating headers if there is no content change.
+    try:
+        with open(output_path) as f:
+            if f.read() == content:
+                return
+    except FileNotFoundError:
+        pass
+
     with open(output_path, "w") as f:
-        f.write(generate_header_file())
+        f.write(content)
 
 
 if __name__ == "__main__":
