@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+openssl-crypto = ["dep:openssl"]
 test-util = ["dep:tempfile"]
 
 [dependencies]
@@ -19,6 +20,7 @@ half.workspace = true
 hex.workspace = true
 itertools.workspace = true
 libc.workspace = true
+openssl = { workspace = true, optional = true }
 parking_lot.workspace = true
 rmp-serde.workspace = true
 rmpv.workspace = true

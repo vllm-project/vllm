@@ -114,7 +114,7 @@ impl SingleWriterShmRingBuffer {
             data_buffer_start: 0,
             data_buffer_end: 0,
         };
-        buffer.init_auth_secret();
+        buffer.init_auth_secret()?;
         tracing::debug!(name, data_buffer_size, "created new shared memory buffer");
         Ok(buffer)
     }
@@ -129,9 +129,13 @@ impl SingleWriterShmRingBuffer {
     }
 
     /// Write the random handle-signing secret at the start of the segment.
-    fn init_auth_secret(&mut self) {
-        let secret: [u8; AUTH_SECRET_BYTES] = rand::random();
-        self.map[..AUTH_SECRET_BYTES].copy_from_slice(&secret);
+    fn init_auth_secret(&mut self) -> Result<()> {
+        let secret = &mut self.map[..AUTH_SECRET_BYTES];
+        #[cfg(feature = "openssl-auth")]
+        openssl::rand::rand_priv_bytes(secret)?;
+        #[cfg(not(feature = "openssl-auth"))]
+        secret.copy_from_slice(&rand::random::<[u8; AUTH_SECRET_BYTES]>());
+        Ok(())
     }
 
     /// Return the current handle-signing secret.
