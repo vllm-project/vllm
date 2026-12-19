@@ -9,6 +9,7 @@ from typing import cast
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -47,6 +48,8 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from ..configs import Inkling2ModelConfig
 from .ops.attention import (
+    FAR_MIN_QUERY_LEN,
+    far_band_supported,
     gate_sink,
     gated_rel_attention,
     max_split_query_len,
@@ -83,6 +86,18 @@ class Inkling2AttentionMetadataBuilder(FlashAttentionMetadataBuilder):
         ) = split_decodes_and_prefills(
             common_attn_metadata, decode_threshold=self.reorder_batch_threshold
         )
+        # Host-side shape of the prefill requests (after the decodes), for
+        # the far/band split of full layers (`far_band_attention`): the
+        # longest query and the key lengths.
+        md.prefill_max_query_len = 0
+        md.prefill_seq_lens_cpu = None
+        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+        if md.num_prefill_reqs and seq_lens_cpu is not None:
+            first = md.num_decode_reqs
+            num_reqs = common_attn_metadata.num_reqs
+            qsl = common_attn_metadata.query_start_loc_cpu[first : num_reqs + 1]
+            md.prefill_max_query_len = int((qsl[1:] - qsl[:-1]).max())
+            md.prefill_seq_lens_cpu = seq_lens_cpu[first:num_reqs]
         return md
 
 
@@ -273,6 +288,16 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if vllm_config.cache_config.cache_dtype not in supported:
             raise ValueError(f"Inkling2 KV cache dtype must be one of {supported}")
         self.max_decode_query_len = max_decode_query_len(vllm_config)
+        # Full-layer prefill splits its keys into fp32 partials of at most
+        # twice the scheduler's token budget, less the batch, in all: within
+        # what the memory profile's dummy run allocates here (the sheared
+        # table and the output of a full batch). Batch-invariant runs keep one
+        # split per tile.
+        self.max_num_batched_tokens = (
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
+        self.split_prefill = not self.is_local and not envs.VLLM_BATCH_INVARIANT
+        self.far_band = self.split_prefill and far_band_supported()
         split_query_len = max_split_query_len(self.num_heads, self.num_kv_heads)
         if self.max_decode_query_len > split_query_len:
             logger.warning_once(
@@ -527,6 +552,18 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         cu_seqlens_q = md.query_start_loc[num_decodes:]
         if num_decodes:
             cu_seqlens_q = cu_seqlens_q - num_decode_tokens
+        # Long chunks run as far and band parts (`far_band_attention`), when
+        # the batch's decodes were split off above (the host-side shape
+        # covers the prefills only).
+        far_keys = 0
+        if (
+            self.far_band
+            and num_decodes == md.num_decode_reqs
+            and getattr(md, "prefill_max_query_len", 0) >= FAR_MIN_QUERY_LEN
+            and md.prefill_seq_lens_cpu is not None
+        ):
+            far = md.prefill_seq_lens_cpu - self.rel_extent
+            far_keys = int(far.clamp(min=0).sum())
         gated_rel_attention(
             clipped_q[num_decode_tokens:],
             key_cache,
@@ -542,4 +579,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             num_actual_tokens=md.num_actual_tokens - num_decode_tokens,
             softmax_scale=self.scaling,
             window=self.window,
+            max_seqlen_k=md.max_seq_len if self.split_prefill else 0,
+            max_split_tokens=2 * self.max_num_batched_tokens - clipped_q.shape[0],
+            far_keys=far_keys,
         )
