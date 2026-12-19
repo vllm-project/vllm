@@ -163,6 +163,7 @@ from .qwen2_vl import (
 from .qwen3 import Qwen3DecoderLayer, Qwen3ForCausalLM, Qwen3Model
 from .utils import (
     AutoWeightsLoader,
+    DeepStackEmbeddingMixin,
     PPMissingLayer,
     StageMissingLayer,
     WeightsMapper,
@@ -1744,6 +1745,7 @@ class Qwen3VLForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
     Qwen2VLEncoderCudaGraphMixin,
+    DeepStackEmbeddingMixin,
     SupportsLoRA,
     SupportsPP,
     SupportsMRoPE,
@@ -2686,42 +2688,6 @@ class Qwen3VLForConditionalGeneration(
 
         embeddings_tuple = tuple(multimodal_embeddings)
         return embeddings_tuple
-
-    def _compute_deepstack_embeds(
-        self,
-        inputs_embeds: torch.Tensor,
-        multimodal_embeddings: MultiModalEmbeddings,
-        is_multimodal: torch.Tensor,
-    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
-        main_embeds = []
-        multiscale_embeds = []
-        for embed in multimodal_embeddings:
-            if getattr(embed, "modality", None) == "prompt_embeds":
-                # Text occupies placeholder positions but has no visual residuals.
-                main = embed
-                multiscale = embed.new_zeros((len(embed), self.multiscale_dim))
-            else:
-                main, multiscale = embed.split(
-                    [self.visual_dim, self.multiscale_dim], dim=-1
-                )
-            main_embeds.append(main)
-            multiscale_embeds.append(multiscale)
-
-        deepstack_input_embeds = inputs_embeds.new_zeros(
-            inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
-        )
-
-        deepstack_input_embeds = _merge_multimodal_embeddings(
-            inputs_embeds=deepstack_input_embeds,
-            multimodal_embeddings=multiscale_embeds,
-            is_multimodal=is_multimodal,
-        )
-        deepstack_input_embeds = deepstack_input_embeds.view(
-            inputs_embeds.shape[0], self.deepstack_num_level, self.visual_dim
-        )
-        deepstack_input_embeds = deepstack_input_embeds.permute(1, 0, 2)
-
-        return deepstack_input_embeds, main_embeds
 
     def embed_input_ids(
         self,

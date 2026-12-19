@@ -46,11 +46,12 @@ def qwen3_vl_chat_template(*query: str) -> str:
 
 
 @pytest.mark.core_model
-def test_qwen3_vl_image_with_prompt_embeds(vllm_runner, monkeypatch):
+@pytest.mark.parametrize("model_id", [MODEL, "CohereLabs/North-Micro-Vision-Instruct"])
+def test_deepstack_image_with_prompt_embeds(vllm_runner, monkeypatch, model_id):
     """Replacing text with its embeddings must preserve the DeepStack output."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     with vllm_runner(
-        MODEL,
+        model_id,
         enable_prompt_embeds=True,
         enable_prefix_caching=False,
         enforce_eager=True,
