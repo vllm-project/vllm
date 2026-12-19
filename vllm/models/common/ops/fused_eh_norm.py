@@ -32,7 +32,7 @@ def _fused_eh_norm_kernel(
     """MTP input fusion: zero embeds at position 0, RMSNorm(embeds) with enorm
     and RMSNorm(prev_hidden) with hnorm, written side-by-side into `out`
     ([N, 2H]) ready for the eh_proj GEMM. Replaces where + 2x RMSNorm + cat."""
-    tok = tl.program_id(0)
+    tok = tl.program_id(0).to(tl.int64)
     off = tl.arange(0, BLOCK)
     mask = off < H
 
