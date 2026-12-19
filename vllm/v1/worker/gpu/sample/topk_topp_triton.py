@@ -24,10 +24,12 @@
    c. Fill (rows x splits): -inf, then the kept logits of the rows cut by a tier.
 Exactly k logits are kept, ties broken by the lowest index, then the smallest prefix
 whose mass reaches p. Runtime ints are not specialized, so one compiled variant serves
-every batch size and k/p mix.
+every batch size and k/p mix. ROCm gfx950 cuts top-p-only calls of up to 32 rows by its
+own route after the levels (topp_gfx950.py), to a mass within 1e-6 of p.
 """
 
 import functools
+from types import ModuleType
 from typing import Any
 
 import torch
@@ -133,6 +135,9 @@ def apply_top_k_top_p_triton(
         logits, k, p, has_k, has_p, b, num_sms(device)
     )
     _levels_kernel[(rows, levels_args["splits"])](**levels_args, **LEVELS_OPTS)
+    route = None if has_k else topp_route()
+    if route and route.apply(logits, p, levels_args["splits"], b["stats"]):
+        return logits
     capacity_key = (device, filter_args["SUPERGROUPS_P2"])
     programs = min(capacity(capacity_key, filter_args), rows * levels_args["splits"])
     _filter_kernel[(programs,)](**filter_args, **FILTER_OPTS)
@@ -149,10 +154,28 @@ def register_warmups() -> None:
     if _supported_device():
         _levels_warmup.register_warmup()
         _filter_warmup.register_warmup()
+        if route := topp_route():
+            route.register_warmups()
 
 
 def reset_buffer_cache() -> None:
     _BUFFERS.clear()
+    if route := topp_route():
+        route.buffers.cache_clear()
+
+
+@functools.cache
+def topp_route() -> ModuleType | None:
+    """ROCm gfx950's top-p route (topp_gfx950.py), or None."""
+    if not current_platform.is_rocm():
+        return None
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        return None
+    from vllm.v1.worker.gpu.sample import topp_gfx950
+
+    return topp_gfx950
 
 
 @functools.cache
@@ -298,6 +321,8 @@ def allocate(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Ten
     count, histogram rows per round from 2, rows to cut per round from 8), which is
     zeroed once and reset by each call."""
     empty = functools.partial(torch.empty, device=device)
+    if route := topp_route():
+        route.buffers(device)
     if device not in _SYNC:
         _SYNC[device] = torch.zeros(16, dtype=torch.int32, device=device)
     return dict(
