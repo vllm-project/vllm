@@ -46,6 +46,69 @@ For example:
 - Use `--compilation-config.custom_ops '["all", "-op1"]'` to enable all custom ops except op1 (i.e., prefixed with a `-` means "disable").
 - Use `--compilation-config.custom_ops '["none", "+op1", "+op2"]'` to only enable op1 and op2 (i.e., prefixed with a `+` means "enable").
 
+### Worked Example: Registration and Dispatch
+
+The following example needs an installed vLLM environment, but no model weights
+or GPU. Both implementations use ordinary PyTorch operations so the example can
+also run with CPU tensors.
+
+```python
+import torch
+
+from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.custom_op import CustomOp, op_registry
+
+
+@CustomOp.register("example_relu")
+class ExampleReLU(CustomOp):
+    def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.relu(x)
+
+    def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
+        return x.clamp_min(0)
+
+    def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        return x.clamp_min(0)
+
+
+x = torch.tensor([-1.0, 0.0, 2.0])
+for custom_ops in (["none"], ["none", "+example_relu"]):
+    config = VllmConfig(
+        compilation_config=CompilationConfig(mode=0, custom_ops=custom_ops),
+    )
+    with set_current_vllm_config(config):
+        op = ExampleReLU()
+        torch.testing.assert_close(op(x), torch.tensor([0.0, 0.0, 2.0]))
+        print(custom_ops, op_registry["example_relu"].enabled())
+```
+
+The first iteration prints `False` and uses `forward_native`. The second prints
+`True` and uses the platform implementation (`forward_cpu` on CPU).
+`mode=0` disables compilation to keep this example focused on dispatch; real
+device implementations can call optimized kernels instead.
+
+Use the registered name, `example_relu`, in `custom_ops`, not the class name,
+`ExampleReLU`. Registration happens when the defining module is imported:
+adding `+example_relu` to the CLI does not import the module or insert the op
+into a model.
+
+Dispatch is selected when the op is constructed, not on each forward call.
+Construct a new instance inside the intended configuration context rather than
+mutating `custom_ops` on an existing instance. In normal model loading, vLLM
+sets this context for you.
+
+### Troubleshooting Dispatch
+
+| Symptom | What to check |
+| --- | --- |
+| The native implementation runs instead of the device implementation | Check the resolved `compilation_config.custom_ops` and the registered name. Inductor compilation normally defaults to `none`; explicitly enable the op with `+op_name`. |
+| A disabled op raises `NotImplementedError` | Implement `forward_native`; disabling an op selects this method, not a device fallback. |
+| An enabled op raises `NotImplementedError` | Implement the selected platform method. The base `forward_cuda` raises rather than falling back to native; the default HIP implementation delegates to it. CPU, XPU, TPU and OOT base methods delegate to native. |
+| Changing the configuration does not change an existing op | Dispatch is bound during construction. Recreate the instance under the new configuration. `enforce_enable=True` also overrides ordinary enablement. |
+| Direct construction raises “Current vLLM config is not set” | Use `set_current_vllm_config` as above, or the `default_vllm_config` fixture in vLLM tests. Do not construct ops at module import time. |
+| Registration raises “Duplicate op name” | Ensure different in-tree ops have unique registered names and the registration code is not executed twice. |
+| An OOT replacement is not instantiated | Register it before constructing the original op, using the original **class name** as the OOT registry key, as shown below. This differs from the in-tree registered name used for CLI enablement. |
+
 ## Types of Supported CustomOp in vLLM
 
 **1. Attention:**
@@ -278,7 +341,7 @@ Taking `MMEncoderAttention` as an example:
     from vllm.model_executor.custom_op import CustomOp
 
 
-    @CustomOp.register_oot("MMEncoderAttention")
+    @CustomOp.register_oot(name="MMEncoderAttention")
     class CustomMMEncoderAttention(MMEncoderAttention):
 
         def __init__(...):
