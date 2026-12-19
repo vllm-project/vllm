@@ -7,6 +7,7 @@
 #include <torch/csrc/stable/macros.h>
 
 #include <algorithm>
+#include <optional>
 
 namespace vllm {
 
@@ -179,9 +180,13 @@ __global__ void __launch_bounds__(kFp8QuantBlockSize)
     segmented_max_reduction_strided(float* __restrict__ scale,
                                     const scalar_t* __restrict__ input,
                                     int hidden_size, int64_t in_row_stride,
-                                    int64_t num_tokens) {
+                                    int64_t num_tokens,
+                                    const bool* __restrict__ row_is_padding) {
   const int64_t token_idx = blockIdx.x;
   if (token_idx >= num_tokens) {
+    return;
+  }
+  if (row_is_padding != nullptr && row_is_padding[token_idx]) {
     return;
   }
   const scalar_t* row_ptr = input + token_idx * in_row_stride;
@@ -414,9 +419,11 @@ void static_scaled_fp8_quant(
       });
 }
 
-void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
-                              torch::stable::Tensor const& input,  // [..., d]
-                              torch::stable::Tensor& scale)        // [1]
+void dynamic_scaled_fp8_quant(
+    torch::stable::Tensor& out,                                  // [..., d]
+    torch::stable::Tensor const& input,                          // [..., d]
+    torch::stable::Tensor& scale,                                // [1]
+    std::optional<torch::stable::Tensor> const& row_is_padding)  // [num_tokens]
 {
   STD_TORCH_CHECK(input.stride(-1) == 1,
                   "last dimension of input must be contiguous");
@@ -426,6 +433,19 @@ void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
   const int hidden_size = input.size(-1);
   const int num_tokens = input.numel() / hidden_size;
   const int block_size = vllm::kFp8QuantBlockSize;
+
+  const bool* row_is_padding_ptr = nullptr;
+  if (row_is_padding.has_value()) {
+    const torch::stable::Tensor& mask = row_is_padding.value();
+    STD_TORCH_CHECK(mask.scalar_type() == torch::headeronly::ScalarType::Bool,
+                    "row_is_padding must be bool");
+    STD_TORCH_CHECK(mask.dim() == 1, "row_is_padding must be 1D");
+    STD_TORCH_CHECK(mask.size(0) == num_tokens,
+                    "row_is_padding size mismatch, expected ", num_tokens,
+                    ", got ", mask.size(0));
+    STD_TORCH_CHECK(mask.is_contiguous(), "row_is_padding must be contiguous");
+    row_is_padding_ptr = mask.const_data_ptr<bool>();
+  }
   dim3 grid(num_tokens);
   dim3 block(block_size);
 
@@ -445,7 +465,8 @@ void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
         VLLM_STABLE_DISPATCH_FP8_TYPES(
             out.scalar_type(), "scaled_fp8_quant_kernel_fp8_type", [&] {
               const scalar_t* in_ptr = input.const_data_ptr<scalar_t>();
-              const bool flat = in_row_stride == hidden_size &&
+              const bool flat = row_is_padding_ptr == nullptr &&
+                                in_row_stride == hidden_size &&
                                 hidden_size % vllm::kFp8QuantVecSize == 0 &&
                                 vllm::ptr_vec_aligned(in_ptr);
               if (flat) {
@@ -465,7 +486,8 @@ void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
                 vllm::segmented_max_reduction_strided<scalar_t, fp8_t>
                     <<<grid, block, 0, stream>>>(
                         scale.mutable_data_ptr<float>(), in_ptr, hidden_size,
-                        in_row_stride, static_cast<int64_t>(num_tokens));
+                        in_row_stride, static_cast<int64_t>(num_tokens),
+                        row_is_padding_ptr);
               }
 
               vllm::scaled_fp8_quant_kernel_strided_dynamic<scalar_t, fp8_t>

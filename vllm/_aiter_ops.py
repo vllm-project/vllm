@@ -4856,7 +4856,25 @@ class rocm_aiter_ops:
         out = torch.empty_like(x, dtype=quant_dtype)
         is_dynamic = scale is None
         if is_dynamic:
-            scale = torch.empty(1, dtype=torch.float32, device=x.device)
+            from vllm.model_executor.layers.fused_moe.router.base_router import (
+                get_moe_padding_mask,
+            )
+            from vllm.model_executor.layers.quantization.utils.quant_utils import (
+                get_fp8_min_max,
+            )
+
+            num_tokens = x.numel() // x.shape[-1]
+            row_is_padding = get_moe_padding_mask(num_tokens)
+            if row_is_padding is None:
+                scale = torch.empty(1, dtype=torch.float32, device=x.device)
+            else:
+                # masked_fill keeps the shape, so this stays on the gpu (no cpu sync).
+                rows = x.reshape(num_tokens, x.shape[-1])
+                fp8_max = get_fp8_min_max()[1]
+                amax = rows.masked_fill(row_is_padding.unsqueeze(-1), 0.0).abs().amax()
+                amax = amax.to(torch.float32)
+                scale = (amax / fp8_max).reshape(1)
+                is_dynamic = False
         torch.ops.vllm.rocm_aiter_per_tensor_quant(out, x, scale, is_dynamic)
         return out, scale
 

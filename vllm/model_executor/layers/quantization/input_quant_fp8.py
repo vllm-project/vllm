@@ -206,7 +206,26 @@ class QuantFP8(CustomOp):
                 if scale_ub is not None:
                     x_max = x_max.clamp(max=scale_ub)
             else:
-                x_max = x.abs().max().unsqueeze(-1).to(torch.float32)
+                # Max over non-padding rows only for dynamic per-tensor FP8.
+                from vllm.model_executor.layers.fused_moe.router.base_router import (
+                    get_moe_padding_mask,
+                )
+
+                num_tokens = x.numel() // x.shape[-1]
+                row_is_padding = get_moe_padding_mask(num_tokens)
+                if row_is_padding is None:
+                    x_max = x.abs().max().unsqueeze(-1).to(torch.float32)
+                else:
+                    # masked_fill keeps a static shape (torch.compile-safe)
+                    # and zeros NaN/Inf padding without NaN*0.
+                    rows = x.reshape(num_tokens, x.shape[-1])
+                    x_max = (
+                        rows.masked_fill(row_is_padding.unsqueeze(-1), 0.0)
+                        .abs()
+                        .max()
+                        .unsqueeze(-1)
+                        .to(torch.float32)
+                    )
 
             scale = (x_max / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR)
         else:
