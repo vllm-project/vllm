@@ -28,6 +28,9 @@ We currently support the following OpenAI APIs:
 ## Anthropic APIs
 
 - Anthropic messages API (`/v1/messages`, `/v1/messages/count_tokens`)
+    - Within `messages`, a system message can add a tool with `tool_addition`
+      or remove it by name with a `tool_removal` block containing a `tool_reference`.
+      A later `tool_addition` can reactivate the tool.
     - `max_tokens=0` (Anthropic's prompt-cache pre-warming request) is rejected
       with a 400. vLLM samples at least one token per request, so warm the cache
       with `max_tokens=1` instead.

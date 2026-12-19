@@ -1172,7 +1172,7 @@ async fn log_outputs_logs_messages_tool_calls_and_stream_deltas() {
 /// message with the tools it carries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn messages_attach_added_tools_to_their_system_message() {
+async fn messages_apply_tool_changes_at_their_system_message() {
     let backend = hf_chat_backend(concat!(
         "{% macro names(tools) %}{% for t in tools or [] %}{{ t.function.name }}",
         "{% if t.function.description %}({{ t.function.description }}){% endif %}",
@@ -1200,7 +1200,23 @@ async fn messages_attach_added_tools_to_their_system_message() {
         json!({"type": "tool_addition", "tool": {"type": "tool_definition", "definition":
             {"name": name, "description": description, "input_schema": {}}}})
     };
+    let removal = |name: &str| json!({"type": "tool_removal", "tool": {"type": "tool_reference", "name": name}});
     for (first, second, expected) in [
+        (
+            json!([removal("get_weather"), text("Keep.")]),
+            json!([removal("get_weather")]),
+            "search?,|user:Hi[];system:Keep.[];",
+        ),
+        (
+            json!([definition("lookup", "v1"), removal("lookup")]),
+            json!([reference("lookup")]),
+            "get_weather,search?,lookup(v1),|user:Hi[];system:[lookup(v1),];",
+        ),
+        (
+            json!([reference("search")]),
+            json!([removal("search")]),
+            "get_weather,|user:Hi[];",
+        ),
         // A deferred tool named by reference is loaded at the message.
         (
             json!([text("New."), reference("search")]),
@@ -1239,6 +1255,49 @@ async fn messages_attach_added_tools_to_their_system_message() {
             expected
         );
     }
+
+    // A search result can mention a tool that is no longer callable.
+    let mut body = json!({"model": "render-model", "max_tokens": 1, "tools": [weather_tool()],
+    "messages": [
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "search",
+            "content": [{"type": "tool_reference", "tool_name": "get_weather"}]}]},
+        {"role": "system", "content": [removal("get_weather")]},
+    ]});
+    let (status, rendered) = post_json(&mut app, "/v1/messages/render", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    let ids = serde_json::from_value::<Vec<u32>>(rendered["token_ids"].clone()).unwrap();
+    assert_eq!(
+        fake_chat_tokenizer().decode(&ids, false).unwrap(),
+        "|tool:get_weather[];"
+    );
+
+    body["tool_choice"] = json!({"type": "tool", "name": "get_weather"});
+    let (status, _) = post_json(&mut app, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_accept_identical_tools_and_client_metadata() {
+    let mut app = test_render_app();
+    let mut tool = weather_tool();
+    tool["name"] = json!("weather.lookup");
+    let mut body = json!({"model": "render-model", "max_tokens": 1, "tools": [tool],
+        "tool_choice": {"type": "none"},
+        "system": [{"type": "text", "text": "Use tools"}],
+        "messages": [{"role": "user", "content": "Hi"}]});
+    let (status, baseline) = post_json(&mut app, "/v1/messages/render", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{baseline}");
+    body["tools"] = json!([tool, tool]);
+    body["system"][0]["citations"] = json!([]);
+    body["messages"][0]["metadata"] = json!({});
+    let (status, rendered) = post_json(&mut app, "/v1/messages/render", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["token_ids"], baseline["token_ids"]);
+
+    body["tools"][1]["description"] = json!("Another definition");
+    let (status, _) = post_json(&mut app, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1261,7 +1320,12 @@ async fn messages_reject_invalid_tool_changes() {
         (
             "system",
             json!({"type": "tool_removal", "tool": reference}),
-            "unknown variant `tool_removal`",
+            "'unknown', which is not declared",
+        ),
+        (
+            "system",
+            json!({"type": "tool_removal", "tool": definition}),
+            "tool_reference",
         ),
         (
             "user",
