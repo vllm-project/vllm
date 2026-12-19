@@ -799,17 +799,21 @@ class HF3FSKVConnector(KVConnectorBase_V1):
             num_tokens_to_check = self._align_to_block_size(
                 len(request.prompt_token_ids) - 1
             )
+            num_computed_blocks = num_computed_tokens // self._block_size
 
             if num_tokens_to_check <= num_computed_tokens:
                 state.load_op = LoadBlockInfo(
-                    num_computed_blocks=num_computed_tokens // self._block_size,
+                    num_computed_blocks=num_computed_blocks,
                     num_blocks_to_load=0,
                     need_fetch_block_ids=[],
                 )
                 return 0, False
 
             token_ids_to_check = request.prompt_token_ids[:num_tokens_to_check]
-            block_hashes = self._generate_block_hashes(token_ids_to_check, 0)
+            # The local prefix contributes to the hash chain but need not be in 3FS.
+            block_hashes = self._generate_block_hashes(
+                token_ids_to_check, num_computed_blocks
+            )
 
             # Check existence
             exists_results = self._metadata_client.batch_key_exists(block_hashes)
@@ -819,27 +823,26 @@ class HF3FSKVConnector(KVConnectorBase_V1):
                 (i for i, exists in enumerate(exists_results) if not exists),
                 len(exists_results),
             )
-            matched_tokens = matched_blocks * self._block_size
-            new_hit_tokens = max(0, matched_tokens - num_computed_tokens)
+            new_hit_tokens = matched_blocks * self._block_size
 
             # Store load operation
             state.load_op = LoadBlockInfo(
-                num_computed_blocks=num_computed_tokens // self._block_size,
-                num_blocks_to_load=new_hit_tokens // self._block_size,
+                num_computed_blocks=num_computed_blocks,
+                num_blocks_to_load=matched_blocks,
                 need_fetch_block_ids=[],
             )
 
             logger.info(
                 (
                     "Token matching for %s: "
-                    "%d matched (%d blocks), "
-                    "%d new hits, "
+                    "%d local tokens, "
+                    "%d new hits (%d blocks), "
                     "prompt len %d"
                 ),
                 request.request_id,
-                matched_tokens,
-                matched_blocks,
+                num_computed_tokens,
                 new_hit_tokens,
+                matched_blocks,
                 len(request.prompt_token_ids),
             )
             return new_hit_tokens, new_hit_tokens > 0
