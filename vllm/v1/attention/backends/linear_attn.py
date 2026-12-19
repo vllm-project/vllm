@@ -124,7 +124,6 @@ class BailingLinearAttentionMetadata(LinearAttentionMetadata):
 
 
 class BailingLinearAttentionMetadataBuilder(LinearAttentionMetadataBuilder):
-    supports_spec_decode_metadata = True
     supports_update_block_table: bool = False
 
     @classmethod
