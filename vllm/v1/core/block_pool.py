@@ -174,6 +174,9 @@ class BlockPool:
         self.kv_event_queue: list[KVCacheEvent] = []
 
         self.metrics_collector = metrics_collector
+        self.on_block_cached: (
+            Callable[[KVCacheBlock, BlockHashWithGroupId, int | None], None] | None
+        ) = None
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
@@ -679,6 +682,8 @@ class BlockPool:
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        if self.on_block_cached is not None:
+            self.on_block_cached(block, block_hash_with_group_id, num_tokens)
 
     def move_block_hashes(
         self,
