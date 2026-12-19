@@ -198,6 +198,10 @@ class EngineCoreReadyResponse:
     # total, for frontends without a VllmConfig (the Rust frontend). Set
     # without chunked prefill, when they are all encoded in one step.
     max_mm_embeds_per_request: int | None = None
+    # Encoder cache tokens one multimodal item may need (the encoder cache
+    # size), for frontends without a VllmConfig (the Rust frontend). Set for
+    # multimodal models, with or without chunked prefill.
+    max_mm_embeds_per_item: int | None = None
     # `DeviceConfig.device_type` of this engine (e.g. `cuda`, `cpu`), which the
     # stat loggers of frontends without a VllmConfig (the Rust frontend) print.
     device_type: str | None = None

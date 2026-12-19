@@ -633,6 +633,15 @@ impl EngineCoreClient {
             .min()
     }
 
+    /// The tightest engine-reported limit on the encoder cache tokens one
+    /// multimodal item may need, if any engine has one.
+    pub fn max_mm_embeds_per_item(&self) -> Option<u64> {
+        self.engines
+            .iter()
+            .filter_map(|engine| engine.ready_response.max_mm_embeds_per_item)
+            .min()
+    }
+
     /// Return the engine-reported effective model dtype.
     pub fn model_dtype(&self) -> ModelDtype {
         self.engines

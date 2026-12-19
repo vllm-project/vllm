@@ -2306,6 +2306,9 @@ class EngineCoreProc(EngineCore):
             max_mm_embeds_per_request=getattr(
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
+            max_mm_embeds_per_item=getattr(
+                self.scheduler, "max_mm_embeds_per_item", None
+            ),
             device_type=self.vllm_config.device_config.device_type,
             kv_connectors=(
                 self.vllm_config.kv_transfer_config.connector_names()
