@@ -200,6 +200,43 @@ def test_config_file(parser_with_config):
         )
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "   \n  \n",
+        "# This is a comment\n# Another comment\n",
+        "null\n",
+    ],
+)
+def test_empty_config_file(parser_with_config, tmp_path, content):
+    config_file = tmp_path / "empty.yaml"
+    config_file.write_text(content)
+    args = parser_with_config.parse_args(
+        ["serve", "mymodel", "--config", str(config_file), "--port", "8000"]
+    )
+    assert args.model_tag == "mymodel"
+    assert args.port == 8000
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "- item1\n- item2\n",
+        "scalar_value\n",
+        "false\n",
+        "0\n",
+    ],
+)
+def test_invalid_yaml_config_file(parser_with_config, tmp_path, content):
+    config_file = tmp_path / "invalid.yaml"
+    config_file.write_text(content)
+    with pytest.raises(ValueError, match="expected a dictionary/mapping"):
+        parser_with_config.parse_args(
+            ["serve", "mymodel", "--config", str(config_file)]
+        )
+
+
 def test_no_model_tag(parser_with_config, cli_config_file):
     with pytest.raises(ValueError):
         parser_with_config.parse_args(["serve", "--config", cli_config_file])
