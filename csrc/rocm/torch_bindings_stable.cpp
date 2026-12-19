@@ -203,13 +203,17 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
 #endif
 }
 
-#ifdef VLLM_ROCM_RDNA_ATTN
-// The config tables take no tensors, so there is no device to dispatch on.
+// Ops without tensor arguments have no device to dispatch on.
 STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CompositeExplicitAutograd, rocm_ops) {
   rocm_ops.impl("rccl_qar_int8_chunk_bytes",
                 TORCH_BOX(&rccl_qar_int8_chunk_bytes));
   rocm_ops.impl("rccl_qar_int6_chunk_bytes",
                 TORCH_BOX(&rccl_qar_int6_chunk_bytes));
+}
+
+#ifdef VLLM_ROCM_RDNA_ATTN
+// The config tables take no tensors, so there is no device to dispatch on.
+STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CompositeExplicitAutograd, rocm_ops) {
   rocm_ops.impl("rdna_decode_configs", TORCH_BOX(&rdna_decode_configs));
   rocm_ops.impl("rdna_decode_batch_configs",
                 TORCH_BOX(&rdna_decode_batch_configs));
