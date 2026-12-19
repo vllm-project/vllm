@@ -376,6 +376,10 @@ class CutlassExpertsFp8Base(mk.FusedMoEExpertsModular):
         if expert_tokens_meta is not None:
             expert_num_tokens = expert_tokens_meta.expert_num_tokens
 
+        # The prepare step has already scaled the input by the router weights.
+        if apply_router_weight_on_input:
+            topk_weights = torch.ones_like(topk_weights)
+
         use_batched_format = self.activation_format().is_batched
 
         in_dtype = hidden_states.dtype
@@ -1493,6 +1497,10 @@ class CutlassExpertsW4A8Fp8(mk.FusedMoEExpertsModular):
         assert self.w2_zp is None, "w2_zp is not supported in CUTLASS MoE"
 
         expert_num_tokens = None
+
+        # The prepare step has already scaled the input by the router weights.
+        if apply_router_weight_on_input:
+            topk_weights = torch.ones_like(topk_weights)
 
         use_batched_format = self.activation_format().is_batched
         assert not use_batched_format, "batched format not supported"
