@@ -422,7 +422,7 @@ For multi-node deployment, add these EPLB flags to each node's command. We recom
 ### Performance Optimization
 
 - **DeepEP kernels**: The `high_throughput` and `low_latency` kernels are optimized for disaggregated serving and may show poor performance for mixed workloads
-- **Dual Batch Overlap**: Use `--enable-dbo` to overlap all-to-all communication with compute. See [Dual Batch Overlap](../design/dbo.md) for more details.
+- **Dual Batch Overlap**: Use `--enable-dbo` to overlap all-to-all communication with compute. It works with the DeepEP, `nixl_ep`, `mooncake_ep` and `moonep` backends on CUDA. See [Dual Batch Overlap](../design/dbo.md) for more details.
 - **Async scheduling (experimental)**: Try `--async-scheduling` to overlap scheduling with model execution.
 
 ### Troubleshooting

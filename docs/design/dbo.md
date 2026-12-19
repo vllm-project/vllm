@@ -34,7 +34,9 @@ To enable the DBO system pass in the `--enable-dbo` argument to your vllm serve 
 * `--dbo-decode-token-threshold` the minimum number of tokens in a decode-only batch required to enable DBO for that batch
 * `--dbo-prefill-token-threshold` the minimum number of tokens in a batch containing at least one prefill required to enable DBO for that batch
 
-Currently, DBO is only supported with DeepEP, so DeepEP must be installed and the `--all2all-backend` argument must be set to `deepep_low_latency` if your workload is primarily decode requests, or `deepep_high_throughput` if your workload is primarily prefill requests.
+The `--all2all-backend` must be one that can run under DBO: `deepep_low_latency`, `deepep_high_throughput`, `nixl_ep`, `mooncake_ep` or `moonep` on CUDA, and `deepep_low_latency`, `deepep_high_throughput`, `nixl_ep` or `allgather_reducescatter` on ROCm. With DeepEP, use `deepep_low_latency` if your workload is primarily decode requests, or `deepep_high_throughput` if your workload is primarily prefill requests.
+
+With `moonep`, each microbatch gets its own set of redundant-expert prefetch slots. Per rank and per distinct MoE layer shape, this takes an extra `(num_ubatches - 1) * (num_experts / EP) * 3 * hidden_size * moe_intermediate_size * 2` bytes, plus padding to the CUDA VMM granularity. For example, Qwen3-30B-A3B with EP=8 needs about 144 MiB more per rank.
 
 Below is a command that will spin up a two DP rank server with expert parallelism and DBO enabled.
 EX: `vllm serve deepseek-ai/DeepSeek-V2-Lite --trust-remote-code --data-parallel-size 2 --enable-expert-parallel --enable-dbo --all2all-backend deepep_low_latency`

@@ -70,6 +70,9 @@
     "DEEPEP_COMMIT_HASH": {
       "default": "a56d6156febcd9976e55adc85b5155bfac9f28f8"
     },
+    "MOONEP_COMMIT_HASH": {
+      "default": "33327eb9c4"
+    },
     "GIT_REPO_CHECK": {
       "default": "0"
     },
