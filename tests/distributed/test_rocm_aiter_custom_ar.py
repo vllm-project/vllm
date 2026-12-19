@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ctypes
+import time
 
 import pytest
 import ray
@@ -9,6 +10,8 @@ import torch
 import torch.distributed as dist
 
 from vllm._aiter_ops import is_aiter_found, rocm_aiter_ops
+from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.device_allocator import alloc_conf
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  # noqa
 from vllm.distributed.device_communicators.cuda_wrapper import find_loaded_library
@@ -19,6 +22,7 @@ from vllm.distributed.parallel_state import (
     graph_capture,
 )
 from vllm.envs import disable_envs_cache
+from vllm.forward_context import full_cudagraph_capture, set_forward_context
 from vllm.platforms import current_platform
 
 from ..utils import (
@@ -406,3 +410,144 @@ def test_rocm_aiter_custom_ag_rs(
         test_target,
         data_parallel_size=data_parallel_size,
     )
+
+
+# Substrings of the kernels that do the DP group's all-gather / reduce-scatter on
+# each path. The profiler reports AITER's bf16 instances as mangled symbols and
+# others demangled, so match a substring of the function name.
+_AITER_AG_RS_KERNELS = ("allgather_vec", "reduce_scatter_split_first_dim")
+_RCCL_KERNEL = "nccl"
+
+
+def _gpu_kernels(fn) -> list[str]:
+    """Names of the GPU kernels `fn` runs, from the profiler."""
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        fn()
+        torch.accelerator.synchronize()
+        # rocprofiler-sdk can deliver a kernel record after the kernel has
+        # finished, and Kineto drops records that arrive after it stops
+        # (ROCm/rocm-systems#14378; pytorch/pytorch#202758 proposed waiting for
+        # them in Kineto). No condition can be polled before the profiler stops,
+        # so wait; 10 ms already kept every record in 100 of 100 windows.
+        time.sleep(0.1)
+    names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    assert names, "the profiler recorded no GPU kernels"
+    return names
+
+
+def _assert_dp_path(names: list[str], expect_aiter: bool, case) -> None:
+    """Exactly one of the two paths ran: AITER's all-gather and reduce-scatter
+    kernels and no RCCL kernel, or RCCL kernels and none of AITER's."""
+    aiter = {k for k in _AITER_AG_RS_KERNELS if any(k in n for n in names)}
+    rccl = any(_RCCL_KERNEL in n.lower() for n in names)
+    if expect_aiter:
+        assert aiter == set(_AITER_AG_RS_KERNELS) and not rccl, (case, names)
+    else:
+        assert rccl and not aiter, (case, names)
+
+
+# (cudagraph mode, uniform capture, unequal per-rank sizes, expect AITER)
+_DP_GATE_CASES = [
+    (CUDAGraphMode.FULL, True, False, True),  # uniform decode graph
+    (CUDAGraphMode.FULL, False, False, False),  # mixed-batch FULL graph
+    (CUDAGraphMode.FULL, True, True, False),  # unequal per-rank sizes
+    (CUDAGraphMode.PIECEWISE, True, False, False),
+    (CUDAGraphMode.NONE, False, False, False),  # eager, no graph
+]
+
+
+def _check_dp_gate_case(device, mode, uniform, unequal, expect_aiter) -> None:
+    dp_group = get_dp_group()
+    rank, dp_world = dp_group.rank_in_group, dp_group.world_size
+    sizes = [8 + (r if unequal else 0) for r in range(dp_world)]
+    rows = sizes[rank]
+    hidden = torch.empty(rows, 7168, dtype=torch.bfloat16, device=device)
+    ids = torch.empty(rows, 8, dtype=torch.int32, device=device)
+    partial = torch.empty(sum(sizes), 7168, dtype=torch.bfloat16, device=device)
+
+    def fill(step: int) -> None:
+        hidden.fill_(step * 10 + rank)
+        ids.fill_(step * 100 + rank)
+        partial.fill_(step + rank)
+
+    outs: list[torch.Tensor] = []
+
+    def collectives() -> None:
+        outs[:] = [
+            *dp_group.all_gatherv([hidden, ids], dim=0, sizes=sizes),
+            dp_group.reduce_scatterv(partial, dim=0, sizes=sizes),
+        ]
+
+    fill(1)
+    with set_forward_context(None, VllmConfig(), cudagraph_runtime_mode=mode):
+        run = collectives
+        if mode != CUDAGraphMode.NONE:
+            with graph_capture(device=device) as capture_ctx:
+                torch.accelerator.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with (
+                    full_cudagraph_capture(uniform=uniform),
+                    torch.cuda.graph(graph, stream=capture_ctx.stream),
+                ):
+                    collectives()
+            run = graph.replay
+        # A replay reads the inputs as they are now, not as captured.
+        fill(2)
+        torch.accelerator.synchronize()
+        dist.barrier(group=dp_group.cpu_group)
+        _assert_dp_path(_gpu_kernels(run), expect_aiter, (mode, uniform, sizes))
+
+    gathered, gathered_ids, scattered = outs
+    start = 0
+    for r, n in enumerate(sizes):
+        assert torch.all(gathered[start : start + n] == 20 + r)
+        assert torch.all(gathered_ids[start : start + n] == 200 + r)
+        start += n
+    assert scattered.shape == (rows, 7168)
+    assert torch.all(scattered == sum(2 + r for r in range(dp_world)))
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def dp_ag_rs_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size,
+    pp_size,
+    rank,
+    distributed_init_port,
+    data_parallel_size,
+    data_parallel_master_port,
+) -> None:
+    """The DP group's all_gatherv / reduce_scatterv take the AITER custom kernels
+    only in the capture of a FULL graph for a uniform batch with equal per-rank
+    sizes, and RCCL otherwise; both give the exact result."""
+    with monkeypatch.context() as m:
+        _configure_aiter_custom_ar_env(m)
+
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(
+            tp_size,
+            pp_size,
+            rank,
+            distributed_init_port,
+            data_parallel_size=data_parallel_size,
+            data_parallel_master_port=data_parallel_master_port,
+        )
+        _get_aiter_ag_rs_comm()
+        # Initialize the DP communicators before the first capture.
+        data = torch.zeros(1, device=device)
+        dist.all_reduce(data, group=get_dp_group().device_group)
+        torch.accelerator.synchronize()
+
+        for case in _DP_GATE_CASES:
+            _check_dp_gate_case(device, *case)
+
+
+@pytest.mark.skipif(not is_aiter_found(), reason="AITER is not installed")
+@multi_gpu_test(num_gpus=2)
+def test_rocm_aiter_ag_rs_only_in_uniform_full_graphs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    multi_process_parallel(monkeypatch, 1, 1, dp_ag_rs_gate, data_parallel_size=2)

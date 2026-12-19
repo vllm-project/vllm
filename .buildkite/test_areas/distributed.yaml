@@ -779,6 +779,7 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/distributed/
+      - vllm/forward_context.py
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/backends/
       - vllm/v1/attention/selector.py
