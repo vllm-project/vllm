@@ -10,11 +10,15 @@ this leads to a read of neighboring requests' rows (and for the later requests, 
 the buffer entirely).
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.platforms import current_platform
+from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backends.mla.indexer import KpoolTailMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import AttentionSpec, get_block_table_width
@@ -93,3 +97,96 @@ def test_kpool_tail_group_never_position_indexes_its_block_table():
         mla_blocks[p // MLA_BLOCK_SIZE] * MLA_BLOCK_SIZE + p % MLA_BLOCK_SIZE
         for p in positions
     ]
+
+
+def test_kpool_tail_draft_decode_cudagraph_replay_refreshes_metadata():
+    """CUDA-graph replay of update_draft_decode_metadata refreshes from live buffers."""
+    device = torch.device(current_platform.device_type)
+    ring_size = 8
+    num_reqs = 4
+
+    def _make_builder() -> KpoolTailMetadataBuilder:
+        b = object.__new__(KpoolTailMetadataBuilder)
+        b.kv_cache_spec = SimpleNamespace(block_size=ring_size)
+        b.slot_mapping_buffer = torch.empty(64, dtype=torch.int64, device=device)
+        return b
+
+    def _make_cam(
+        qsl: torch.Tensor, bt: torch.Tensor, pos: torch.Tensor
+    ) -> CommonAttentionMetadata:
+        n = bt.shape[0]
+        seq_len = int(pos.numel() // n)
+        return CommonAttentionMetadata(
+            query_start_loc=qsl,
+            query_start_loc_cpu=qsl.cpu(),
+            seq_lens=torch.full((n,), seq_len, dtype=torch.int64, device=device),
+            num_reqs=n,
+            num_actual_tokens=int(pos.numel()),
+            max_query_len=seq_len,
+            max_seq_len=seq_len,
+            block_table_tensor=bt,
+            slot_mapping=torch.full(
+                (pos.numel(),), PAD_SLOT_ID, dtype=torch.int64, device=device
+            ),
+            positions=pos,
+        )
+
+    builder = _make_builder()
+    block_table = torch.zeros((num_reqs, 4), dtype=torch.int32, device=device)
+    query_start_loc = torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32, device=device)
+    positions = torch.zeros(num_reqs, dtype=torch.int64, device=device)
+    decode_cam = _make_cam(query_start_loc, block_table, positions)
+    captured_meta = builder.build(0, decode_cam)
+    orig_ptr = captured_meta.slot_mapping.data_ptr()
+    assert captured_meta.slot_mapping.tolist() == [PAD_SLOT_ID] * num_reqs
+
+    def _run_update() -> None:
+        builder.update_draft_decode_metadata(captured_meta)
+
+    if current_platform.is_cuda():
+        _run_update()
+        torch.accelerator.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _run_update()
+        replay = graph.replay
+    else:
+        replay = _run_update
+
+    # (a) Live replay with own_blocks=[5, 9, 0, 0] and padded slots.
+    block_table[:, 0].copy_(
+        torch.tensor([5, 9, 0, 0], dtype=torch.int32, device=device)
+    )
+    query_start_loc.copy_(
+        torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32, device=device)
+    )
+    positions.copy_(torch.tensor([14, 15, 99, 100], dtype=torch.int64, device=device))
+    replay()
+    torch.accelerator.synchronize()
+    assert captured_meta.slot_mapping.data_ptr() == orig_ptr
+    assert captured_meta.slot_mapping.tolist() == [46, 79, PAD_SLOT_ID, PAD_SLOT_ID]
+    fresh_meta = _make_builder().build(0, decode_cam)
+    torch.accelerator.synchronize()
+    assert torch.equal(captured_meta.slot_mapping, fresh_meta.slot_mapping)
+
+    # (b) Interleaved eager prefill build() for Request C (own_block=11) must not bleed.
+    prefill_cam = _make_cam(
+        torch.tensor([0, 4], dtype=torch.int32, device=device),
+        torch.tensor([[11, 0, 0, 0]], dtype=torch.int32, device=device),
+        torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=device),
+    )
+    assert builder.build(0, prefill_cam).slot_mapping.tolist() == [88, 89, 90, 91]
+    torch.accelerator.synchronize()
+    replay()
+    torch.accelerator.synchronize()
+    assert captured_meta.slot_mapping.tolist() == [46, 79, PAD_SLOT_ID, PAD_SLOT_ID]
+
+    # (c) DP-dummy replay (all null blocks) keeps PAD_SLOT_ID = -1.
+    block_table[:, 0].zero_()
+    query_start_loc.copy_(
+        torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32, device=device)
+    )
+    positions.copy_(torch.tensor([14, 15, 16, 17], dtype=torch.int64, device=device))
+    replay()
+    torch.accelerator.synchronize()
+    assert captured_meta.slot_mapping.tolist() == [PAD_SLOT_ID] * num_reqs
