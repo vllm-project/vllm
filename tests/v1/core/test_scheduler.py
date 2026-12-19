@@ -9622,27 +9622,11 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
         kv_cache_layer_config=spec,
         num_speculative_tokens=num_spec_tokens,
         enable_logging_iteration_details=True,
-        # Can keep a promoted load waiting while others run.
-        watermark=0.1,
     )
     s.recompute_kv_load_failures = True
     if on_demand:
-        # Sum parked loads' reservations live instead of caching them.
-        parked: set[Request] = set()
-        s._reserve_parked = parked.add  # type: ignore[method-assign]
-        s._unreserve_parked = parked.discard  # type: ignore[method-assign]
-        s.__class__ = type(
-            "OnDemandScheduler",
-            (type(s),),
-            {
-                "_parked_reservations": property(
-                    lambda self: {r: self._request_remaining_blocks(r) for r in parked}
-                ),
-                "_parked_reserved_blocks": property(
-                    lambda self: sum(self._parked_reservations.values())
-                ),
-            },
-        )
+        s._reserve_parked = s._inflight_prefills.add  # type: ignore[method-assign]
+        s._unreserve_parked = lambda _: None  # type: ignore[method-assign]
 
     def match(request, computed):
         if rng.random() < 0.1:

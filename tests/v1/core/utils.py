@@ -107,7 +107,6 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
-    watermark: float = 0.0,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -165,7 +164,8 @@ def create_scheduler(
         cache_aware_admission_threshold=cache_aware_admission_threshold,
         enable_prefill_hold=enable_prefill_hold,
         prefill_hold_max_wait=prefill_hold_max_wait,
-        watermark=watermark,
+        # Ensure admission/preemption mechanics are deterministic
+        watermark=0.0,
         policy=scheduling_policy,
     )
     # Cache config, optionally force APC

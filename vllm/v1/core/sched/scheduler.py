@@ -529,8 +529,7 @@ class Scheduler(SchedulerInterface):
 
         self._pause_state: PauseState = PauseState.UNPAUSED
 
-        # Remaining-block reservations of parked loads gate all allocations;
-        # those of running prefills also gate async loads.
+        # Remaining-block reservations of in-flight prefills gate async loads.
         # Parked async KV loads can number thousands, so theirs are cached until
         # they are scheduled; prefill chunks are few and summed on demand.
         self._inflight_prefills: set[Request] = set()
@@ -993,8 +992,6 @@ class Scheduler(SchedulerInterface):
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
-                        # Parked async loads can't be preempted.
-                        reserved_blocks=self._parked_reserved_blocks,
                     )
 
                     if new_blocks is not None:
@@ -1639,18 +1636,19 @@ class Scheduler(SchedulerInterface):
                         for i in encoder_inputs_to_schedule
                     )
 
-                # Leave other requests' remaining blocks. An async load can't be
-                # preempted, so its full sequence must also fit beside running
-                # prefills; anything else need only spare parked loads.
-                reserved_blocks = self._reserved_blocks(
-                    request, parked_only=not load_kv_async
-                )
                 # Sharing blocks another request would recycle raises its
                 # remaining blocks.
                 num_recyclable_hit_blocks = (
                     self.kv_cache_manager.num_recyclable_hit_blocks(new_computed_blocks)
                 )
-                reserved_blocks += num_recyclable_hit_blocks
+                reserved_blocks = 0
+                if load_kv_async:
+                    # An async load can't be preempted, so its full sequence
+                    # must fit beside the other in-flight prefills' reservations.
+                    reserved_blocks = (
+                        self._inflight_prefill_reserved_blocks(exclude=request)
+                        + num_recyclable_hit_blocks
+                    )
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -4062,25 +4060,16 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(self) -> int:
-        """Num blocks in-flight prefills still need to finish (their reservation)."""
-        return self._parked_reserved_blocks + sum(
-            self._request_remaining_blocks(req) for req in self._inflight_prefills
+    def _inflight_prefill_reserved_blocks(self, exclude: Request | None = None) -> int:
+        """Num blocks in-flight prefills other than `exclude` still need to finish
+        (their reservation)."""
+        parked = 0 if exclude is None else self._parked_reservations.get(exclude, 0)
+        reserved = self._parked_reserved_blocks - parked
+        return reserved + sum(
+            self._request_remaining_blocks(req)
+            for req in self._inflight_prefills
+            if req is not exclude
         )
-
-    def _reserved_blocks(self, request: Request, parked_only: bool) -> int:
-        """Remaining blocks of parked loads, plus running prefills unless
-        `parked_only`, excluding `request`'s own."""
-        reserved = self._parked_reserved_blocks - self._parked_reservations.get(
-            request, 0
-        )
-        if not parked_only:
-            reserved += sum(
-                self._request_remaining_blocks(req)
-                for req in self._inflight_prefills
-                if req is not request
-            )
-        return reserved
 
     def _reserve_parked(self, request: Request) -> None:
         """Cache a parked async KV load's reservation. Set when parked and refreshed
