@@ -889,14 +889,15 @@ async def test_dp_pause_completion_implies_device_idle(
             pass
 
         def inflate_dummy_batches(worker: Any) -> bool:
-            import torch
+            from vllm.platforms import current_platform
 
+            sleep = current_platform._sleep
             inner = worker.execute_dummy_batch
 
             def slow_dummy_batch() -> None:
                 inner()
                 # Keep the stream busy after launch, like a large-MoE forward.
-                torch.cuda._sleep(200_000_000)
+                sleep(200_000_000)
 
             worker.execute_dummy_batch = slow_dummy_batch
             return True
@@ -908,6 +909,6 @@ async def test_dp_pause_completion_implies_device_idle(
         def device_idle(worker: Any) -> bool:
             import torch
 
-            return bool(torch.cuda.current_stream().query())
+            return bool(torch.accelerator.current_stream().query())
 
         assert all(await engine.engine_core.collective_rpc_async(device_idle))
