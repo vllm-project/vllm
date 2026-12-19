@@ -53,16 +53,34 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
     partial_hash_hits_enabled,
 )
-from vllm.v1.core.single_type_kv_cache_manager import PrefixContext, supersede_tip
+from vllm.v1.core.single_type_kv_cache_manager import SnapshotStorage, supersede_tip
 from vllm.v1.core.snapshot_lookup import SnapshotLookup
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, PrefixLookupGroup
 from vllm.v1.request import Request, RequestStatus
 
 
-def prefix_context(group: KVCacheGroup) -> PrefixContext | None:
+def snapshot_storage(group: KVCacheGroup) -> SnapshotStorage | None:
     """A derived manager may have different retention or allocation rules."""
     cls = group.manager_cls
-    return cls.prefix_context if "prefix_context" in vars(cls) else None
+    return cls.snapshot_storage if "snapshot_storage" in vars(cls) else None
+
+
+def snapshot_layout_error(
+    groups: Sequence[KVCacheGroup], dcp_world_size: int
+) -> str | None:
+    """Check compatibility before constructing a pool or any group manager."""
+    has_prefix = False
+    for group in groups:
+        storage = snapshot_storage(group)
+        if group.prefix_cacheable:
+            if storage is None:
+                return f"{group.manager_cls.__name__} groups"
+            has_prefix |= storage == "prefix"
+        if dcp_world_size > 1 and group.dcp_sharded and storage != "prefix":
+            return "decode context parallelism with this layout"
+    if not has_prefix:
+        return "models without full-attention layers"
+    return None
 
 
 class Snapshot:
@@ -1065,7 +1083,7 @@ class SnapshotCache:
 
 class SnapshotKVCacheCoordinator(KVCacheCoordinator):
     """Prefix caching by snapshot: one cache over every prefix-cacheable
-    group, classified by `prefix_context`. Needs a full-attention
+    group, classified by `snapshot_storage`. Needs a full-attention
     group."""
 
     def __init__(
@@ -1102,9 +1120,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         for gid, (group, manager) in enumerate(zip(groups, self.single_type_managers)):
             if not group.prefix_cacheable:
                 continue
-            kind = prefix_context(group)
-            if kind is None:
-                self._unsupported(f"{type(manager).__name__} groups")
+            kind = snapshot_storage(group)
             if kind == "prefix":
                 kv_group_ids.append(gid)
                 continue
@@ -1116,13 +1132,6 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 if kind == "checkpoint":
                     pending_group_ids.append(gid)
                     manager.on_checkpoint = self._record_checkpoint
-        unsupported = None
-        if not kv_group_ids:
-            unsupported = "models without full-attention layers"
-        elif dcp_world_size > 1 and any(
-            group.dcp_sharded and prefix_context(group) != "prefix" for group in groups
-        ):
-            unsupported = "decode context parallelism with this layout"
         # Partial hits as `HybridKVCacheCoordinator` has them: snapshots then
         # sit on hash-block boundaries inside a block.
         self.enable_partial_hash_hits = allow_partial_hash_hits and (
@@ -1139,12 +1148,11 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = alignment
         if kv_cache_config.cache_hit_alignment_tokens not in (None, alignment):
-            unsupported = (
-                f"prefix-cache hits every {kv_cache_config.cache_hit_alignment_tokens}"
-                f" tokens (the KV cache groups land them every {alignment})"
+            raise ValueError(
+                "Expected prefix-cache hits every "
+                f"{kv_cache_config.cache_hit_alignment_tokens}"
+                f" tokens but the KV cache groups require {alignment}."
             )
-        if unsupported is not None:
-            self._unsupported(unsupported)
         self.layout = SnapshotLayout(
             self.block_pool,
             self.group_block_sizes,
@@ -1161,16 +1169,6 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         )
         # As on `HybridKVCacheCoordinator` (read by the aux output connector).
         self.full_attention_group_id = kv_group_ids[0]
-
-    def _unsupported(self, what: str) -> None:
-        layout = ", ".join(
-            f"{type(m).__name__}(block_size={m.block_size})"
-            for m in self.single_type_managers
-        )
-        raise ValueError(
-            f"--prefix-caching-mode snapshot does not support {what} yet "
-            f"(KV cache groups: {layout}); use --prefix-caching-mode block"
-        )
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
         # As `HybridKVCacheCoordinator`: sub-block Mamba tails publish only at
