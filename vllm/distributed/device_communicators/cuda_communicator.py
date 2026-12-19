@@ -123,6 +123,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
+        self.host_shm_ar_comm: HostShmAllreduce | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
@@ -224,6 +225,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # On ROCm, 'use_custom_allreduce==True' means it must currently be
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
+
+        has_rocm_p2p_ar = any(
+            comm is not None and not comm.disabled
+            for comm in (self.qr_comm, self.aiter_ar_comm, self.ca_comm)
+        )
+        if (
+            use_custom_allreduce
+            and envs.VLLM_ROCM_USE_HOST_SHM_ALLREDUCE
+            and current_platform.is_rocm()
+            and self.world_size in (2, 4, 8)
+            and not has_rocm_p2p_ar
+        ):
+            self.host_shm_ar_comm = HostShmAllreduce(
+                group=self.cpu_group, device=self.device
+            )
 
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
@@ -352,6 +368,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "AITER_CUSTOM",
             "CUSTOM",
             "SYMM_MEM",
+            "HOST_SHM",
             "PYNCCL",
         ]
         enabled_ar_backends: list[str] = []
@@ -398,6 +415,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("CUSTOM")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
             enabled_ar_backends.append("SYMM_MEM")
+        if (
+            self.host_shm_ar_comm is not None
+            and not self.host_shm_ar_comm.disabled
+        ):
+            enabled_ar_backends.append("HOST_SHM")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
             enabled_ar_backends.append("PYNCCL")
 
@@ -484,6 +506,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = symm_mem_comm.all_reduce(input_)
             assert out is not None
             return out
+        host_shm_ar_comm = self.host_shm_ar_comm
+        if (
+            host_shm_ar_comm is not None
+            and not host_shm_ar_comm.disabled
+            and host_shm_ar_comm.should_host_shm_ar(input_)
+        ):
+            return host_shm_ar_comm.host_shm_all_reduce(input_)
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             out = input_.clone()
