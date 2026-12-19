@@ -124,6 +124,9 @@ class XPUMxFp8W8A16LinearKernel(XPUMxFp8LinearKernel):
     ) -> QuantKey | None:
         return None
 
+    def input_quant_key(self) -> QuantKey | None:
+        return None
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
