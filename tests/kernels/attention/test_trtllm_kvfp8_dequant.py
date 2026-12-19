@@ -418,3 +418,33 @@ def test_cross_layer_many_layers():
     ref = ref_dequant(kv_cache, block_tables, k_scale, v_scale, torch.bfloat16)
 
     torch.testing.assert_close(mock_kv_cache[1:], ref[1:], atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.BLHNC])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_share_matching_pages(layout, dtype):
+    """Verify reused pages, independent suffixes, and zero/negative padding."""
+    from vllm.v1.attention.backends.flashinfer import (
+        trtllm_prefill_attn_kvfp8_dequant,
+    )
+
+    kv_cache, scale = make_random_kv_cache(16, 8, 32, 128, layout=layout)
+    table = torch.tensor(
+        [[3, 5, 7, 0], [3, 5, 8, -1], [7, 5, 8, 2], [3, 2, 7, 0]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    expected = torch.tensor(
+        [[1, 2, 3, 4], [1, 2, 7, 8], [9, 2, 11, 12], [1, 14, 3, 16]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    args = (kv_cache, table, scale, 2 * scale, dtype)
+    baseline, sequential = trtllm_prefill_attn_kvfp8_dequant(*args)
+    shared, actual = trtllm_prefill_attn_kvfp8_dequant(*args, share_pages=True)
+    torch.testing.assert_close(actual, expected)
+    valid = table > 0
+    torch.testing.assert_close(
+        shared[actual[valid]], baseline[sequential[valid]], rtol=0, atol=0
+    )
