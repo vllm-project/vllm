@@ -24,9 +24,11 @@ def validate_diffusion_sampling_params(
     sampling parameters are not supported. Models whose sampler ignores the
     request temperature or penalties warn about it.
     """
+    options = diffusion_config.model_options if diffusion_config else None
+    seeded = isinstance(options, DiffusionModelOptions) and options.supports_seed
     if (
         params.min_p > _SAMPLING_EPS
-        or params.seed is not None
+        or (params.seed is not None and not seeded)
         or params.min_tokens > 0
         or params.logit_bias
         or params.bad_words

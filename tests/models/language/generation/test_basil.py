@@ -23,6 +23,8 @@ from vllm.v1.attention.backends.utils import build_doc_range_segments
 
 MODEL = "Rhine-AI/basil-1b"
 
+pytestmark = pytest.mark.core_model
+
 
 def test_prompt_blocks_end_where_the_prompt_ends():
     """A 70-token prompt is prefilled as blocks [0, 6), [6, 38), [38, 70),
@@ -62,11 +64,28 @@ def eager_sampler():
         yield
 
 
+def canvas_noise(states, slots, width, dim):
+    """The loop noise of a pass over the slots' `width`-token canvases."""
+    n = len(slots) * width
+    rows, noise = torch.arange(n), torch.zeros(n, dim)
+    states.add_canvas_inputs(
+        rows,
+        torch.as_tensor(slots).repeat_interleave(width),
+        rows % width,
+        torch.zeros(n, dim),
+        torch.zeros(n),
+        torch.zeros(n, dtype=torch.int64),
+        noise,
+    )
+    return noise
+
+
 @pytest.mark.parametrize("valid", [4, 3], ids=["full", "cut_by_max_model_len"])
 def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
     """Each denoising pass freezes the open position whose top token is most
     likely, keeping noise elsewhere and handing its latent to the next pass;
-    the clean pass then emits the block and the next block starts as noise."""
+    the clean pass, drawing the loop noise a prefill of the block would after
+    preemption, then emits the block and the next block starts as noise."""
     cl, dim = 4, 8
     config = BasilConfig(vocab_size=16, dim=dim, block_size=cl)
     states = BasilDecodeStates(2, config, 1, torch.float32, torch.device("cpu"))
@@ -99,6 +118,8 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
         assert torch.equal(draft_tokens[1], expected)
         latent_kept = k < valid - 1
         assert torch.allclose(states.loophole[1, :valid], norm(latents) * latent_kept)
+    clean = states.clean_noise(states.seed[[1] * valid], torch.arange(valid))
+    assert torch.equal(canvas_noise(states, [1], valid, dim), clean)
     sampled, num_sampled = sampler.step(latents, np.array([1]), np.array([valid]))
     assert num_sampled.tolist() == [valid]
     assert sampled[0, :valid].tolist() == list(range(10, 10 + valid))
@@ -108,14 +129,48 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
     assert torch.equal(draft_tokens[1], states.canvas[1])
 
 
+def test_seeded_noise_follows_the_request_not_the_batch(eager_sampler):
+    """A request's starting tokens and loop noise come from its seed and
+    prompt, whatever slot it takes and whatever else decodes beside it;
+    another prompt or no seed draws other noise, of variance 1/dim."""
+    cl, dim = 4, 8
+    config = BasilConfig(vocab_size=1000, dim=dim, block_size=cl)
+
+    def first_pass(requests):
+        states = BasilDecodeStates(4, config, 1, torch.float32, torch.device("cpu"))
+        draft_tokens = torch.zeros(4, cl, dtype=torch.int64)
+        sampler = BasilSampler(None, None, states, draft_tokens)
+        for slot, (seed, prompt) in requests.items():
+            states.add_request(slot, seed, prompt, 0)
+        slots = np.array(list(requests))
+        sampler.step(torch.empty(0, dim), slots, np.zeros(len(slots)))
+        noise = canvas_noise(states, slots, cl, dim).view(len(slots), cl, dim)
+        return {s: (draft_tokens[s].clone(), noise[i]) for i, s in enumerate(slots)}
+
+    (alone,) = first_pass({0: (7, [1, 2, 3])}).values()
+    batched = first_pass({0: (7, [9]), 1: (None, [1, 2, 3]), 2: (7, [1, 2, 3])})
+    assert torch.equal(batched[2][0], alone[0])
+    assert torch.equal(batched[2][1], alone[1])
+    for other in (batched[0], batched[1]):
+        assert not torch.equal(other[0], alone[0])
+        assert not torch.equal(other[1], alone[1])
+
+    states = BasilDecodeStates(1, config, 1, torch.float32, torch.device("cpu"))
+    keys = torch.arange(4096)
+    noise = states.loop_noise(torch.zeros_like(keys), keys, keys % cl) * dim**0.5
+    assert noise.mean().abs() < 0.03 and (noise.std() - 1).abs() < 0.02
+
+
 @pytest.mark.parametrize(
     "num_logits", [64, 8, 5], ids=["full", "one_canvas", "cut_canvas"]
 )
 def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits):
     """Lossless decoding keeps a guess only when the canvas holding the
-    guesses before it picks it, so with a model that reads only each canvas
-    and its noise level it emits the stepwise blocks in fewer passes. Near
-    max_model_len, where a pass fits one canvas or less, it guesses nothing."""
+    guesses before it picks it, and draws each canvas the loop noise of the
+    stepwise pass that fixed as many positions, so with a model that reads
+    only each canvas, its noise level and its loop noise it emits the
+    stepwise blocks in fewer passes. Near max_model_len, where a pass fits
+    one canvas or less, it guesses nothing."""
     cl, vocab, num_reqs = 8, 16, 3
     gen = torch.Generator().manual_seed(0)
     base = 3 * torch.randn(cl, vocab, generator=gen)
@@ -136,7 +191,8 @@ def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits):
         draft_tokens = torch.zeros(num_reqs, width, dtype=torch.int64)
         norm = nn.LayerNorm(vocab, bias=False)
         sampler = BasilSampler(compute_logits, norm, states, draft_tokens)
-        torch.manual_seed(0)
+        for slot in range(num_reqs):
+            states.add_request(slot, slot, [slot], 0)
         sampler.step(torch.empty(0, vocab), np.arange(num_reqs), np.zeros(num_reqs))
         blocks: dict[int, list[int]] = {}
         num_passes = 0
@@ -146,6 +202,8 @@ def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits):
             latents = torch.cat(
                 [torch.cat([model(c) for c in cs])[:num_logits] for cs in canvases]
             )
+            # Large enough that the loop noise changes picks.
+            latents += 4 * canvas_noise(states, slots, num_logits, vocab)
             sampled, num_sampled = sampler.step(
                 latents, slots, np.full(len(slots), num_logits)
             )
@@ -208,6 +266,19 @@ def test_lossless_mode_config(mode, backend, max_num_seqs):
     assert isinstance(options, BasilDiffusionOptions) and options.mode == mode
     assert config.attention_config.backend == AttentionBackendEnum.TRITON_ATTN
     assert config.scheduler_config.max_num_seqs == (max_num_seqs or 2048 // width)
+
+
+def test_prompt_embeds_are_rejected():
+    """Basil prefills from token ids and hashes them into its noise seed, so
+    a server that took prompt embeds would crash on the first one."""
+    from vllm.config import ModelConfig, VllmConfig
+
+    with pytest.raises(ValueError, match="does not support prompt embeds"):
+        VllmConfig(
+            model_config=ModelConfig(
+                MODEL, max_model_len=1024, enable_prompt_embeds=True
+            )
+        )
 
 
 @pytest.mark.parametrize(
@@ -279,7 +350,8 @@ def test_attention_backend_choice(backend, fa_version):
 def test_generation(vllm_runner, monkeypatch, backend, mode):
     """Answers come through the diffusion runtime on each attention backend
     and in lossless mode, from a prompt within one block and one spanning
-    several, and logprob requests are rejected."""
+    several; a seeded request gives the same answer again, and logprob
+    requests are rejected."""
     from vllm.utils.flashinfer import has_flashinfer, supports_trtllm_attention
     from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
 
@@ -312,5 +384,8 @@ def test_generation(vllm_runner, monkeypatch, backend, mode):
         )
         for answer, output in zip(questions.values(), outputs):
             assert answer in output.outputs[0].text.lower(), output.outputs[0].text
+        seeded = SamplingParams(temperature=0, max_tokens=64, seed=0)
+        first, again = (llm.generate("Once upon a time", seeded) for _ in range(2))
+        assert first[0].outputs[0].text == again[0].outputs[0].text
         with pytest.raises(VLLMValidationError, match="Basil does not support"):
             llm.generate("Hello", SamplingParams(logprobs=1))

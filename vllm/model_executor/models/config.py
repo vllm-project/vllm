@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import os
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeVar
 
 from pydantic import Field
 
@@ -1062,6 +1062,8 @@ class BasilDiffusionOptions(DiffusionModelOptions):
     checks them in the same pass on seven more canvases, keeping the guesses
     the pass confirms; it runs on TRITON_ATTN."""
 
+    supports_seed: ClassVar[bool] = True
+
     def validate_request(self, params: "SamplingParams") -> None:
         unsupported = {
             "logprobs": params.logprobs is not None,
@@ -1098,6 +1100,8 @@ class BasilForBlockDiffusionConfig(VerifyAndUpdateConfig):
 
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
             raise ValueError("Basil does not support pipeline parallelism.")
+        if vllm_config.model_config.enable_prompt_embeds:
+            raise ValueError("Basil does not support prompt embeds.")
         block_size = vllm_config.model_config.hf_config.block_size
         if vllm_config.diffusion_config is None:
             vllm_config.diffusion_config = DiffusionConfig()
