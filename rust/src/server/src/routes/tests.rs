@@ -14711,6 +14711,8 @@ async fn admin_app_with_utility_replies(
 #[serial]
 async fn weight_checker_route_merges_worker_checksums_and_compares() {
     let conflict = "Missing resident draft model";
+    let sleep_conflict = "Cannot reset weights while weight memory is asleep.";
+    let recovery_note = "In distributed runs, other workers may already have reset their weights. Keep inference paused until all affected weights are restored.";
     let (mut app, engine_task) = admin_app_with_utility_replies(vec![
         (
             "compute_weight_checksums",
@@ -14737,6 +14739,11 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
             "reset_weights",
             json!(["both"]),
             json!({"status": "conflict", "error": conflict}),
+        ),
+        (
+            "reset_weights",
+            json!(["target"]),
+            json!({"status": "conflict", "error": format!("{sleep_conflict} {recovery_note}")}),
         ),
         (
             "compute_weight_checksums",
@@ -14789,15 +14796,23 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({"status": "reset"}));
     }
-    for action in ["reset", "checksum"] {
-        let (status, body) = post_json(
-            &mut app,
-            "/weight_checker",
-            json!({"action": action, "model": "both"}),
-        )
-        .await;
+    for (request, expected_error) in [
+        (
+            json!({"action": "reset", "model": "both"}),
+            format!("{conflict} {recovery_note}"),
+        ),
+        (
+            json!({"action": "reset", "model": "target"}),
+            format!("{sleep_conflict} {recovery_note}"),
+        ),
+        (
+            json!({"action": "checksum", "model": "both"}),
+            conflict.to_string(),
+        ),
+    ] {
+        let (status, body) = post_json(&mut app, "/weight_checker", request).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body["error"]["message"], conflict);
+        assert_eq!(body["error"]["message"], expected_error);
     }
     engine_task.abort_and_join().await;
 }

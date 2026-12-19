@@ -54,6 +54,18 @@ class WeightResetOk(TypedDict):
 
 WeightResetResult = WeightResetOk | WeightCheckerConflict
 
+DISTRIBUTED_RESET_CONFLICT_NOTE = (
+    "In distributed runs, other workers may already have reset their weights. "
+    "Keep inference paused until all affected weights are restored."
+)
+
+
+def format_reset_conflict(error: str) -> WeightCheckerConflict:
+    if DISTRIBUTED_RESET_CONFLICT_NOTE not in error:
+        error = f"{error} {DISTRIBUTED_RESET_CONFLICT_NOTE}"
+    return {"status": "conflict", "error": error}
+
+
 # These are possible values of RequestOutput.finish_reason,
 # so form part of the external API.
 FINISH_REASON_STRINGS = ("stop", "length", "abort", "error", "repetition")

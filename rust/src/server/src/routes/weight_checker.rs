@@ -123,11 +123,27 @@ enum WorkerChecksums {
     Conflict { error: String },
 }
 
+const DISTRIBUTED_RESET_CONFLICT_NOTE: &str = "In distributed runs, other workers may already have reset their weights. Keep inference paused until all affected weights are restored.";
+
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum WeightResetResult {
     Ok,
     Conflict { error: String },
+}
+
+fn check_reset_results(results: Vec<WeightResetResult>) -> Result<(), ApiError> {
+    for result in results {
+        if let WeightResetResult::Conflict { error } = result {
+            let message = if error.contains(DISTRIBUTED_RESET_CONFLICT_NOTE) {
+                error
+            } else {
+                format!("{error} {DISTRIBUTED_RESET_CONFLICT_NOTE}")
+            };
+            return Err(ApiError::Conflict { message });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -171,11 +187,7 @@ pub async fn weight_checker(
                 .call_utility("reset_weights", (body.model.as_str(),))
                 .await
                 .map_err(|error| utility_call_error("reset_weights", error))?;
-            for result in results {
-                if let WeightResetResult::Conflict { error } = result {
-                    return Err(ApiError::Conflict { message: error });
-                }
-            }
+            check_reset_results(results)?;
             WeightCheckerResponse::Reset { status: "reset" }
         }
     };
@@ -224,4 +236,54 @@ pub(crate) fn mismatches(
         .filter(|key| checksums.get(*key) != baseline.get(*key))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_reset_results_handles_distributed_conflicts_without_duplicating_note() {
+        assert!(check_reset_results(vec![WeightResetResult::Ok, WeightResetResult::Ok]).is_ok());
+
+        for (results, reason) in [
+            (
+                vec![
+                    WeightResetResult::Ok,
+                    WeightResetResult::Conflict {
+                        error: "Missing resident draft model".to_string(),
+                    },
+                ],
+                "Missing resident draft model",
+            ),
+            (
+                vec![
+                    WeightResetResult::Conflict {
+                        error: "Cannot reset weights while weight memory is asleep.".to_string(),
+                    },
+                    WeightResetResult::Ok,
+                ],
+                "Cannot reset weights while weight memory is asleep.",
+            ),
+            (
+                vec![WeightResetResult::Conflict {
+                    error: format!(
+                        "Cannot reset weights while weight memory is asleep. {DISTRIBUTED_RESET_CONFLICT_NOTE}"
+                    ),
+                }],
+                "Cannot reset weights while weight memory is asleep.",
+            ),
+        ] {
+            let err = check_reset_results(results).unwrap_err();
+            match err {
+                ApiError::Conflict { message } => {
+                    assert_eq!(
+                        message,
+                        format!("{reason} {DISTRIBUTED_RESET_CONFLICT_NOTE}")
+                    );
+                }
+                other => panic!("expected conflict, got {other:?}"),
+            }
+        }
+    }
 }

@@ -58,6 +58,7 @@ from vllm.v1.engine import (
     WeightCheckerModel,
     WeightChecksumsResult,
     WeightResetResult,
+    format_reset_conflict,
 )
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
@@ -1569,7 +1570,7 @@ class AsyncMPClient(MPClient):
         )
         for result in results:
             if result["status"] == "conflict":
-                return result
+                return format_reset_conflict(result["error"])
         return {"status": "ok"}
 
     async def handle_fault(

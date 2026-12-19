@@ -261,22 +261,82 @@ def test_dplb_weight_checksums_gather_every_engine(model):
     ]
 
 
-def test_dplb_reset_sends_the_selection_to_every_engine():
-    """A reset without preflight must still reach every engine, not only the first."""
+@pytest.mark.parametrize(
+    "replies, expected",
+    [
+        (
+            [{"status": "ok"}, {"status": "ok"}],
+            {"status": "ok"},
+        ),
+        (
+            [
+                {"status": "ok"},
+                {"status": "conflict", "error": "Missing resident draft model"},
+            ],
+            {
+                "status": "conflict",
+                "error": (
+                    "Missing resident draft model "
+                    "In distributed runs, other workers may already have "
+                    "reset their weights. Keep inference paused until all "
+                    "affected weights are restored."
+                ),
+            },
+        ),
+        (
+            [
+                {
+                    "status": "conflict",
+                    "error": "Cannot reset weights while weight memory is asleep.",
+                },
+                {"status": "ok"},
+            ],
+            {
+                "status": "conflict",
+                "error": (
+                    "Cannot reset weights while weight memory is asleep. "
+                    "In distributed runs, other workers may already have "
+                    "reset their weights. Keep inference paused until all "
+                    "affected weights are restored."
+                ),
+            },
+        ),
+        (
+            [
+                {
+                    "status": "conflict",
+                    "error": (
+                        "Cannot reset weights while weight memory is asleep. "
+                        "In distributed runs, other workers may already have "
+                        "reset their weights. Keep inference paused until all "
+                        "affected weights are restored."
+                    ),
+                },
+                {"status": "ok"},
+            ],
+            {
+                "status": "conflict",
+                "error": (
+                    "Cannot reset weights while weight memory is asleep. "
+                    "In distributed runs, other workers may already have "
+                    "reset their weights. Keep inference paused until all "
+                    "affected weights are restored."
+                ),
+            },
+        ),
+    ],
+)
+def test_dplb_reset_sends_the_selection_to_every_engine(replies, expected):
+    """A reset must reach every engine and preserve distributed recovery guidance."""
     client = _make_dplb_client(num_engines=2)
     calls = []
 
     async def call_utility(method, *args, engine):
         calls.append((method, args, engine))
-        if engine == client.core_engines[1]:
-            return {"status": "conflict", "error": "Missing resident draft model"}
-        return {"status": "ok"}
+        return replies[client.core_engines.index(engine)]
 
     client._call_utility_async = call_utility  # type: ignore[method-assign]
-    assert asyncio.run(client.reset_weights_async("both")) == {
-        "status": "conflict",
-        "error": "Missing resident draft model",
-    }
+    assert asyncio.run(client.reset_weights_async("both")) == expected
     assert calls == [
         ("reset_weights", ("both",), engine) for engine in client.core_engines
     ]
