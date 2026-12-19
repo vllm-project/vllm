@@ -7916,6 +7916,105 @@ def test_mamba_finish_refreshes_own_prompt_state(status, expected, deferred_free
     assert tuple(age(req, n) for req, n in states) == expected
 
 
+@pytest.mark.parametrize("deferred_free", [False, True])
+@pytest.mark.parametrize(
+    "reasoning_reuse,status,expected",
+    [
+        # First prompt state, hit, own prompt state, own output state.
+        (None, "stopped", ("aged", "fresh", "fresh", "fresh")),
+        ("always", "stopped", ("aged", "fresh", "fresh", "fresh")),
+        ("within_tool_loop", "stopped", ("aged", "fresh", "fresh", "fresh")),
+        ("never", "stopped", ("aged", "fresh", "fresh", "demoted")),
+        ("never", "length", ("aged", "fresh", "fresh", "demoted")),
+        # Aborted requests are unchanged.
+        ("never", "aborted", ("aged", "fresh", "fresh", "fresh")),
+    ],
+)
+def test_mamba_finish_applies_reasoning_reuse(
+    reasoning_reuse, status, expected, deferred_free
+):
+    """At a normal finish, the request's prompt state is refreshed and, with
+    `reasoning_reuse="never"`, its output state is deprioritized once freed.
+    The second request continues the first: its hit is the first request's
+    output state (freed by the second request, so fresh)."""
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 120, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=0,
+    )
+    older = make_request("old", [8] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40], 32) == 0
+    first = make_request("r1", [1] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
+    other = make_request("o", [9] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
+    second = make_request(
+        "r2",
+        list(first.all_token_ids) + [2] * 16,
+        16,
+        sha256,
+        sampling_params=SamplingParams(max_tokens=33, reasoning_reuse=reasoning_reuse),
+    )
+    finish_status = {
+        "stopped": RequestStatus.FINISHED_STOPPED,
+        "length": RequestStatus.FINISHED_LENGTH_CAPPED,
+        "aborted": RequestStatus.FINISHED_ABORTED,
+    }[status]
+    assert (
+        _run_mamba_finished_request(
+            manager,
+            second,
+            [80, 88],
+            32,
+            status=finish_status,
+            deferred_free=deferred_free,
+        )
+        == 64
+    )
+    manager.new_step_starts()
+
+    def age(req: Request, num_tokens: int) -> str:
+        pos = _free_position(manager, req, num_tokens)
+        if pos < _free_position(manager, older, 32):
+            return "demoted"
+        return "fresh" if pos > _free_position(manager, other, 64) else "aged"
+
+    states = ((first, 32), (first, 64), (second, 80), (second, 112))
+    assert tuple(age(req, n) for req, n in states) == expected
+
+
+def test_mamba_finish_drops_demotion_of_reused_block():
+    """A pending output-state demotion is dropped if the block was evicted and
+    reused before it was applied."""
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 120, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=0,
+    )
+    req = make_request(
+        "r",
+        [1] * 40,
+        16,
+        sha256,
+        sampling_params=SamplingParams(max_tokens=33, reasoning_reuse="never"),
+    )
+    _run_mamba_finished_request(manager, req, [32, 40], 32)
+    mamba = manager.coordinator.single_type_managers[1]
+    assert len(mamba._pending_demotions) == 1
+    block = mamba._pending_demotions[0][0]
+    # Evict and reuse every free block, the output state's included.
+    pool = manager.block_pool
+    reused = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert block.block_hash is None
+    manager.new_step_starts()
+    assert mamba._pending_demotions == []
+    pool.free_blocks(reused)
+
+
 def test_mamba_deprioritize_keeps_shared_prefix_junction():
     """Shared-prefix junction states keep normal LRU order even when multiple
     later turns advance past them."""
