@@ -415,6 +415,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
 
     def all_reduce(self, input_):
+        if input_.numel() == 0:
+            return input_.clone()
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None
