@@ -96,6 +96,11 @@ _ASR_TEXT_TAG = "<asr_text>"
 _CHATML_LIKE_TOKEN = re.compile(r"<\|[^|]+\|>")
 _LANGUAGE_PREFIX = "language "
 _MAX_STREAMING_PREFIX_CHARS = 50
+_LANGUAGE_NAME_TO_CODE: dict[str, str] = {
+    **{name.lower(): code for code, name in ISO639_1_SUPPORTED_LANGS.items()},
+    "cantonese": "yue",
+    "filipino": "fil",
+}
 
 
 def _post_process_qwen3_asr_output(text: str) -> str:
@@ -736,6 +741,22 @@ class Qwen3ASRForConditionalGeneration(
             prompt_token_ids=prompt_token_ids,
             multi_modal_data={"audio": audio},
         )
+
+    @classmethod
+    def extract_output_language(cls, text: str) -> str | None:
+        """Extract the ISO language code from Qwen3-ASR raw output, if present."""
+        if not text or _ASR_TEXT_TAG not in text:
+            return None
+
+        prefix = text.split(_ASR_TEXT_TAG, 1)[0].strip()
+        if not prefix.startswith(_LANGUAGE_PREFIX):
+            return None
+
+        lang_name = prefix.removeprefix(_LANGUAGE_PREFIX).strip().lower()
+        if not lang_name or lang_name == "none":
+            return None
+
+        return _LANGUAGE_NAME_TO_CODE.get(lang_name, lang_name)
 
     @classmethod
     def post_process_output(cls, text: str, model_config: ModelConfig) -> str:
