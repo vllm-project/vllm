@@ -197,6 +197,22 @@ class Snapshot:
                 published = True
         return published
 
+    def restore_tails(
+        self, layout: "SnapshotLayout", tables: Sequence[list[KVCacheBlock]]
+    ) -> bool:
+        """A new checkpoint at a KV-only node supplies its own partial blocks."""
+        tails = []
+        for gid in layout.kv_group_ids:
+            i, offset = divmod(self.position, layout.block_sizes[gid])
+            if offset:
+                if i >= len(tables[gid]) or tables[gid][i].is_null:
+                    return False
+                tails.append((gid, tables[gid][i]))
+        for gid, block in tails:
+            self.blocks[gid].append(block)
+            block.cache_ref_cnt += 1
+        return True
+
     def group_blocks(
         self, layout: "SnapshotLayout", gid: int
     ) -> list[KVCacheBlock] | None:
@@ -213,6 +229,7 @@ class Snapshot:
         return (
             gid in layout.kv_group_ids
             and self.position % layout.block_sizes[gid] != 0
+            and (not layout.pending_group_ids or self.state is not None)
             and self.blocks[gid][-1] is block
         )
 
@@ -243,7 +260,11 @@ class Snapshot:
             for ancestor in chain:
                 # The child supplies its own copy of a partial parent block.
                 blocks = ancestor.blocks[gid]
-                if ancestor is not self and ancestor.position % bs:
+                if (
+                    ancestor is not self
+                    and ancestor.position % bs
+                    and (not layout.pending_group_ids or ancestor.state is not None)
+                ):
                     blocks = blocks[:-1]
                 out.extend(blocks)
 
@@ -636,7 +657,11 @@ class SnapshotCache:
         if gid in self.layout.kv_group_ids:
             for key in self.pool.block_keys(block):
                 node = self.nodes.get(get_block_hash(key))
-                if node is not None and node.blocks[gid][-1] is block:
+                if (
+                    node is not None
+                    and node.blocks[gid]
+                    and node.blocks[gid][-1] is block
+                ):
                     keep[key] = node.position
         if (
             gid not in self.layout.kv_group_ids
@@ -874,6 +899,11 @@ class SnapshotCache:
                 self.eviction.touch(node)
         elif not kv_only:
             if state_blocks is not None and node.state is None:
+                if self.sub_block and self.layout.pending_group_ids:
+                    if not node.restore_tails(self.layout, block_tables):
+                        return []
+                    if node.publish_partial_blocks(self.layout, cache_partial_block):
+                        self._covered.add(prefix_hash)
                 node.attach_state(state_blocks)
                 if self.layout.composable:
                     self.window_version += 1
@@ -970,6 +1000,11 @@ class SnapshotCache:
         moved = self._reclaim(state)
         if not node.children and not node.pins:
             moved += self._remove(node)
+        elif self.sub_block and self.layout.pending_group_ids:
+            # Children inherit complete KV blocks only. Each has its own tail.
+            for gid in self.layout.kv_group_ids:
+                if node.position % self.layout.block_sizes[gid]:
+                    moved += self._reclaim((node.blocks[gid].pop(),))
         return moved
 
     def _remove(self, node: Snapshot) -> int:

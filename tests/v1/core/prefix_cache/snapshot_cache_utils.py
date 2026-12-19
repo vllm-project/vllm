@@ -33,7 +33,10 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         for gid in cache.layout.kv_group_ids:
             bs = cache.layout.block_sizes[gid]
             first = start // bs
-            assert len(node.blocks[gid]) == cdiv(node.position, bs) - first
+            # Checkpoint-less recurrent ancestors supply only complete KV.
+            trimmed = cache.layout.pending_group_ids and node.state is None
+            end = node.position // bs if trimmed else cdiv(node.position, bs)
+            assert len(node.blocks[gid]) == end - first
             for k, block in enumerate(node.blocks[gid], first):
                 holds[block.block_id] += 1
                 assert block.block_hash is not None
@@ -43,9 +46,9 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                 else:
                     tail = make_block_hash_with_group_id(node.key, gid)
                     assert tail in cache.pool.block_keys(block), "unkeyed tail"
-            last = node.blocks[gid][-1]
-            assert last.block_hash is not None
             if node.position % bs == 0:
+                last = node.blocks[gid][-1]
+                assert last.block_hash is not None
                 assert get_block_hash(last.block_hash) == node.key
         for gid in cache.layout.tail_groups:
             for block in node.blocks[gid]:

@@ -1159,6 +1159,28 @@ def test_kimi_hits_at_least_block_mode(dcp: int, budget: str):
     assert sum(h % (BS * dcp) != 0 for h in hits["block"]) > len(hits["block"]) // 2
 
 
+def test_dropped_partial_checkpoint_releases_tail_and_can_resume_again():
+    scheduler = _scheduler(_kimi_groups(), num_blocks=64, dcp=4)
+    pool = scheduler.kv_cache_manager.block_pool
+    cache = _cache(scheduler)
+    prompt = list(range(41))
+    _run(scheduler, _request(prompt, max_tokens=30))
+    parent, child = sorted(cache.nodes.values(), key=lambda n: n.position)
+    (tail,) = parent.blocks[3]
+    held = _pop_uncached(scheduler)
+    held += pool.get_new_blocks(1)
+    assert parent.state is None and not parent.blocks[3]
+    assert child.blocks[3] == [tail] and tail.cache_ref_cnt == 1
+    assert _hit(scheduler, prompt + [7] * 29 + [1]) == 64
+    assert _hit(scheduler, prompt) == 0
+    check_cache(cache)
+    pool.free_blocks(held)
+    _run(scheduler, _request(prompt))
+    assert _hit(scheduler, prompt) == 32
+    assert _hit(scheduler, prompt + [7] * 29 + [1]) == 64
+    check_cache(cache, quiescent=True)
+
+
 def test_tail_block_shared_with_a_deeper_snapshot():
     """Kimi's layout at DCP 4: a 64-token MLA block over 16-token hash and
     KDA blocks. A 41-token prompt saves states at 32 (its last hash boundary,
