@@ -409,6 +409,10 @@ class Qwen4ExpQSABackend(AttentionBackend):
     def supports_kv_connector(cls) -> bool:
         return False
 
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
 
 class Qwen4ExpQSAHiSparseBackend(Qwen4ExpQSABackend):
     @staticmethod
