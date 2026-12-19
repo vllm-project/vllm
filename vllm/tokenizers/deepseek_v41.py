@@ -49,13 +49,15 @@ _ASSISTANT_SPECIAL_TOKENS = frozenset(
 
 
 def _make_escape(
-    added_tokens_re: re.Pattern[str] | None, nonce: str
+    added_tokens_re: re.Pattern[str] | None,
+    nonce: str,
+    dialect: str = "DeepSeek V4.1",
 ) -> Callable[[Any], Any]:
     prefix = f"{_ESCAPE_OPEN}{nonce}:"
 
     def escape(text: Any) -> Any:
         if text is not None and not isinstance(text, str):
-            raise ValueError(f"DeepSeek V4.1 expects text, got {type(text).__name__}")
+            raise ValueError(f"{dialect} expects text, got {type(text).__name__}")
         if added_tokens_re is None or text is None:
             return text
         return added_tokens_re.sub(
