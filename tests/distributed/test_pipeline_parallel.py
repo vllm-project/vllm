@@ -611,3 +611,88 @@ def test_pp_tied_word_embeddings(
         name_0="pp1",
         name_1="pp2",
     )
+
+
+def _step3_head_matches_embedding(model):
+    import torch
+
+    from vllm.distributed import get_pp_group
+
+    if not get_pp_group().is_last_rank:
+        return None
+    lm = getattr(model, "language_model", model)
+    return lm.lm_head.weight is lm.model.embed_tokens.weight and torch.equal(
+        lm.lm_head.weight.cpu(), torch.eye(128)
+    )
+
+
+@multi_gpu_only(num_gpus=2)
+@pytest.mark.parametrize("pp_size", [1, 2])
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "vl"])
+@create_new_process_for_each_test()
+def test_pp_step3_tied_word_embeddings(
+    vllm_runner, tmp_path, enable_pickle, multimodal, pp_size
+):
+    """The last stage must load the checkpoint embedding as its output head."""
+    import torch
+    from safetensors.torch import save_file
+
+    text_config = {
+        "model_type": "step3_text",
+        "architectures": ["Step3TextForCausalLM"],
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "num_attention_groups": 1,
+        "head_dim": 64,
+        "share_q_dim": 128,
+        "hidden_size": 128,
+        "intermediate_size": 128,
+        "vocab_size": 128,
+        "moe_layers_enum": "-1",
+    }
+    config = text_config
+    if multimodal:
+        config = {
+            "model_type": "step3_vl",
+            "architectures": ["Step3VLForConditionalGeneration"],
+            "text_config": text_config,
+        }
+    # Only the top-level config enables tying, including for Step3 VL.
+    config["tie_word_embeddings"] = True
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    weights = {
+        "model.embed_tokens.weight": torch.eye(128),
+        "model.norm.weight": torch.ones(128),
+    }
+    for i in range(2):
+        for name in (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "self_attn.inter_norm",
+        ):
+            weights[f"model.layers.{i}.{name}.weight"] = torch.ones(128)
+        for name in (
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.wq",
+            "self_attn.o_proj",
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+        ):
+            rows = 64 if name in ("self_attn.k_proj", "self_attn.v_proj") else 128
+            weights[f"model.layers.{i}.{name}.weight"] = torch.zeros(rows, 128)
+    save_file(weights, tmp_path / "model.safetensors")
+
+    with vllm_runner(
+        str(tmp_path),
+        skip_tokenizer_init=True,
+        language_model_only=multimodal,
+        max_model_len=128,
+        enforce_eager=True,
+        pipeline_parallel_size=pp_size,
+        distributed_executor_backend="mp",
+    ) as runner:
+        assert runner.apply_model(_step3_head_matches_embedding)[-1]
