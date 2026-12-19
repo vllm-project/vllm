@@ -1238,6 +1238,9 @@ class _FakeSession:
         self._server = _FakeServerHalf()
         self._client = _FakeClientHalf()
 
+    def has_active_pd_outbound(self, kv_request_id: str) -> bool:
+        return True
+
     @property
     def has_pending_work(self) -> bool:
         return self._client.has_active_loads or self._server.has_inflight_transfers
@@ -2693,6 +2696,236 @@ class TestPollOnce:
 
         assert mgr._kv_to_session["req-fast"] is sess
         assert sess.stores_added == []
+
+    def test_prefiller_first_pd_clears_kv_to_session_after_completion(
+        self, manager_lock
+    ):
+        from tests.v1.kv_offload.tiering.p2p.test_sessions import (
+            FakeConnection,
+            FakeDataTransport,
+            _activate,
+        )
+        from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
+        from vllm.v1.kv_offload.tiering.p2p.session.protocol import FetchMsg
+
+        peer = "10.0.0.1:8000"
+        mgr = _make_manager(manager_lock)
+        _attach_fake_transports(mgr)
+        transport = FakeDataTransport()
+        conn = FakeConnection(peer_id=peer)
+        session = P2PSession(
+            peer_id=peer,
+            local_id=mgr._local_id,
+            transport=transport,
+            local_block_len=4096,
+            local_hash_seed="0",
+            conn=conn,
+        )
+        _activate(session, conn, peer_id=peer)
+        mgr._sessions[peer] = session
+
+        for i in range(10):
+            kid = f"pd-{i}"
+            key = OffloadKey(f"k-{i}".encode())
+            ctx = ReqContext(
+                req_id=f"r-{i}",
+                kv_transfer_params={"remote_decoder": {"kv_request_id": kid}},
+            )
+            mgr.on_new_request(ctx)
+            mgr.submit_store(
+                TieringTransferJob(
+                    job_id=100 + i,
+                    keys=[key],
+                    chunk_ids=np.array([0], dtype=np.int64),
+                    is_promotion=False,
+                    req_context=ctx,
+                )
+            )
+            # Prefiller finishes before decoder sends FetchMsg.
+            mgr.on_request_finished(ctx)
+            conn.enqueue(
+                {
+                    TYPE_KEY: FetchMsg.TYPE,
+                    FetchMsg.KV_REQUEST_ID: kid,
+                    FetchMsg.KEYS: [bytes(key)],
+                    FetchMsg.BLOCK_INDEXES: [0],
+                    FetchMsg.ROUND_SEQ: 0,
+                }
+            )
+            mgr.get_finished_jobs()
+            transport._poll_done.extend(list(transport._transfers))
+            transport._transfers.clear()
+            mgr.get_finished_jobs()
+
+        assert mgr._kv_to_session == {}
+
+    def test_prefiller_first_pd_immediate_failure_does_not_retain_binding(
+        self, manager_lock
+    ):
+        from tests.v1.kv_offload.tiering.p2p.test_sessions import (
+            FakeConnection,
+            FakeDataTransport,
+            _activate,
+        )
+        from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
+        from vllm.v1.kv_offload.tiering.p2p.session.protocol import FetchMsg
+
+        peer = "10.0.0.1:8000"
+        mgr = _make_manager(manager_lock)
+        _attach_fake_transports(mgr)
+        transport = FakeDataTransport()
+        transport.write_blocks = lambda *args, **kwargs: None  # type: ignore[method-assign]
+        conn = FakeConnection(peer_id=peer)
+        session = P2PSession(
+            peer_id=peer,
+            local_id=mgr._local_id,
+            transport=transport,
+            local_block_len=4096,
+            local_hash_seed="0",
+            conn=conn,
+        )
+        _activate(session, conn, peer_id=peer)
+        mgr._sessions[peer] = session
+
+        kid = "pd-fail"
+        key = OffloadKey(b"k-fail")
+        ctx = ReqContext(
+            req_id="r-fail",
+            kv_transfer_params={"remote_decoder": {"kv_request_id": kid}},
+        )
+        mgr.on_new_request(ctx)
+        mgr.submit_store(
+            TieringTransferJob(
+                job_id=200,
+                keys=[key],
+                chunk_ids=np.array([0], dtype=np.int64),
+                is_promotion=False,
+                req_context=ctx,
+            )
+        )
+        mgr.on_request_finished(ctx)
+        conn.enqueue(
+            {
+                TYPE_KEY: FetchMsg.TYPE,
+                FetchMsg.KV_REQUEST_ID: kid,
+                FetchMsg.KEYS: [bytes(key)],
+                FetchMsg.BLOCK_INDEXES: [0],
+                FetchMsg.ROUND_SEQ: 0,
+            }
+        )
+        assert mgr.get_finished_jobs() == []
+        assert mgr._kv_to_session == {}
+        assert mgr.get_finished_jobs() == [JobResult(job_id=200, success=False)]
+        assert mgr._kv_to_session == {}
+
+    def test_symmetric_p2p_fetch_never_leaks_kv_to_session(self, manager_lock):
+        from tests.v1.kv_offload.tiering.p2p.test_sessions import (
+            FakeConnection,
+            FakeDataTransport,
+            _activate,
+        )
+        from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
+        from vllm.v1.kv_offload.tiering.p2p.session.protocol import FetchMsg
+
+        peer = "10.0.0.1:8000"
+        mgr = _make_manager(manager_lock)
+        _attach_fake_transports(mgr)
+        transport = FakeDataTransport()
+        conn = FakeConnection(peer_id=peer)
+        session = P2PSession(
+            peer_id=peer,
+            local_id=mgr._local_id,
+            transport=transport,
+            local_block_len=4096,
+            local_hash_seed="0",
+            conn=conn,
+        )
+        _activate(session, conn, peer_id=peer)
+        mgr._sessions[peer] = session
+
+        for i in range(10):
+            kid = f"sym-{i}"
+            key = OffloadKey(f"sk-{i}".encode())
+            session._server.add_stored_blocks(
+                kid, [key], [0], job_id=300 + i, from_lookup=True
+            )
+            conn.enqueue(
+                {
+                    TYPE_KEY: FetchMsg.TYPE,
+                    FetchMsg.KV_REQUEST_ID: kid,
+                    FetchMsg.KEYS: [bytes(key)],
+                    FetchMsg.BLOCK_INDEXES: [0],
+                    FetchMsg.ROUND_SEQ: 0,
+                }
+            )
+            mgr.get_finished_jobs()
+            assert mgr._kv_to_session == {}
+            transport._poll_done.extend(list(transport._transfers))
+            transport._transfers.clear()
+            mgr.get_finished_jobs()
+            assert mgr._kv_to_session == {}
+
+    def test_decoder_first_pd_binds_while_open_and_clears_on_complete(
+        self, manager_lock
+    ):
+        from tests.v1.kv_offload.tiering.p2p.test_sessions import (
+            FakeConnection,
+            FakeDataTransport,
+            _activate,
+        )
+        from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
+        from vllm.v1.kv_offload.tiering.p2p.session.protocol import FetchMsg
+
+        peer = "10.0.0.1:8000"
+        mgr = _make_manager(manager_lock)
+        _attach_fake_transports(mgr)
+        transport = FakeDataTransport()
+        conn = FakeConnection(peer_id=peer)
+        session = P2PSession(
+            peer_id=peer,
+            local_id=mgr._local_id,
+            transport=transport,
+            local_block_len=4096,
+            local_hash_seed="0",
+            conn=conn,
+        )
+        _activate(session, conn, peer_id=peer)
+        mgr._sessions[peer] = session
+
+        kid = "pd-dec-first"
+        key = OffloadKey(b"k-dec")
+        conn.enqueue(
+            {
+                TYPE_KEY: FetchMsg.TYPE,
+                FetchMsg.KV_REQUEST_ID: kid,
+                FetchMsg.KEYS: [bytes(key)],
+                FetchMsg.BLOCK_INDEXES: [0],
+                FetchMsg.ROUND_SEQ: 0,
+            }
+        )
+        mgr.get_finished_jobs()
+        assert mgr._kv_to_session[kid] is session
+
+        ctx = ReqContext(
+            req_id="r-dec",
+            kv_transfer_params={"remote_decoder": {"kv_request_id": kid}},
+        )
+        mgr.on_new_request(ctx)
+        mgr.submit_store(
+            TieringTransferJob(
+                job_id=400,
+                keys=[key],
+                chunk_ids=np.array([0], dtype=np.int64),
+                is_promotion=False,
+                req_context=ctx,
+            )
+        )
+        assert mgr._unbound_stores == {}
+        transport._poll_done.extend(list(transport._transfers))
+        transport._transfers.clear()
+        results = mgr.get_finished_jobs()
+        assert results == [JobResult(job_id=400, success=True)]
+        assert mgr._kv_to_session == {}
 
     @pytest.mark.parametrize("request_finished", [False, True])
     def test_failed_load_records_kv_request_id(self, request_finished):
