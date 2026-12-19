@@ -4,11 +4,15 @@
 // x (fp16, N elements) is split into W segments of S = N / W elements. A
 // quantized segment ("chunk") is S int8 values followed by S / 32 fp16
 // scales (one per group of 32), padded to kChunkAlign bytes.
-#include <ATen/hip/HIPContext.h>
-#include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
+
+#include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
-#include <torch/all.h>
-#include <torch/library.h>
+
+#include "torch_utils.h"
 
 namespace int8ar {
 
@@ -318,118 +322,103 @@ inline int64_t grid_for(int64_t elems) {
 
 }  // namespace int6ar
 
-int64_t int8_chunk_bytes(int64_t S) { return int8ar::chunk_bytes(S); }
+namespace {
 
-void int8_quant(torch::Tensor x, torch::Tensor send, int64_t world_size) {
-  const c10::hip::OptionalHIPGuardMasqueradingAsCUDA guard(x.device());
+using torch::stable::Tensor;
+
+bool is_half(const Tensor& t) {
+  return t.scalar_type() == torch::headeronly::ScalarType::Half;
+}
+const __half* half_in(const Tensor& t) {
+  return reinterpret_cast<const __half*>(t.const_data_ptr());
+}
+__half* half_out(Tensor& t) {
+  return reinterpret_cast<__half*>(t.mutable_data_ptr());
+}
+const uint8_t* bytes_in(const Tensor& t) {
+  return reinterpret_cast<const uint8_t*>(t.const_data_ptr());
+}
+uint8_t* bytes_out(Tensor& t) {
+  return reinterpret_cast<uint8_t*>(t.mutable_data_ptr());
+}
+
+}  // namespace
+
+int64_t rccl_qar_int8_chunk_bytes(int64_t S) { return int8ar::chunk_bytes(S); }
+
+void rccl_qar_int8_quant(const Tensor& x, Tensor& send, int64_t world_size) {
+  const torch::stable::accelerator::DeviceGuard guard(x.get_device_index());
   int64_t N = x.numel(), S = N / world_size, CB = int8ar::chunk_bytes(S);
-  TORCH_CHECK(x.scalar_type() == at::kHalf && x.is_contiguous());
-  TORCH_CHECK(S % int8ar::kGroup == 0 && S * world_size == N);
-  TORCH_CHECK(send.numel() >= world_size * CB);
-  auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+  STD_TORCH_CHECK(is_half(x) && x.is_contiguous());
+  STD_TORCH_CHECK(S % int8ar::kGroup == 0 && S * world_size == N);
+  STD_TORCH_CHECK(send.numel() >= world_size * CB);
   hipLaunchKernelGGL(int8ar::quant_kernel, dim3(int8ar::grid_for(N)),
-                     dim3(int8ar::kBlock), 0, stream,
-                     reinterpret_cast<const __half*>(x.data_ptr()),
-                     send.data_ptr<uint8_t>(), N, S, CB);
+                     dim3(int8ar::kBlock), 0,
+                     get_current_cuda_stream(x.get_device_index()), half_in(x),
+                     bytes_out(send), N, S, CB);
 }
 
-void int8_reduce(torch::Tensor x, torch::Tensor recv, torch::Tensor seg,
-                 int64_t rank, int64_t world_size) {
-  const c10::hip::OptionalHIPGuardMasqueradingAsCUDA guard(x.device());
+void rccl_qar_int8_reduce(const Tensor& x, const Tensor& recv, Tensor& seg,
+                          int64_t rank, int64_t world_size) {
+  const torch::stable::accelerator::DeviceGuard guard(x.get_device_index());
   int64_t N = x.numel(), S = N / world_size, CB = int8ar::chunk_bytes(S);
-  TORCH_CHECK(recv.numel() >= world_size * CB && seg.numel() >= CB);
-  auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
-  hipLaunchKernelGGL(int8ar::reduce_kernel, dim3(int8ar::grid_for(S)),
-                     dim3(int8ar::kBlock), 0, stream,
-                     reinterpret_cast<const __half*>(x.data_ptr()),
-                     recv.data_ptr<uint8_t>(), seg.data_ptr<uint8_t>(), S, CB,
-                     (int)rank, (int)world_size);
+  STD_TORCH_CHECK(recv.numel() >= world_size * CB && seg.numel() >= CB);
+  hipLaunchKernelGGL(
+      int8ar::reduce_kernel, dim3(int8ar::grid_for(S)), dim3(int8ar::kBlock), 0,
+      get_current_cuda_stream(x.get_device_index()), half_in(x), bytes_in(recv),
+      bytes_out(seg), S, CB, (int)rank, (int)world_size);
 }
 
-void int8_dequant(torch::Tensor gathered, torch::Tensor out,
-                  int64_t world_size) {
-  const c10::hip::OptionalHIPGuardMasqueradingAsCUDA guard(out.device());
+void rccl_qar_int8_dequant(const Tensor& gathered, Tensor& out,
+                           int64_t world_size) {
+  const torch::stable::accelerator::DeviceGuard guard(out.get_device_index());
   int64_t N = out.numel(), S = N / world_size, CB = int8ar::chunk_bytes(S);
-  TORCH_CHECK(out.scalar_type() == at::kHalf && out.is_contiguous());
-  TORCH_CHECK(gathered.numel() >= world_size * CB);
-  auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+  STD_TORCH_CHECK(is_half(out) && out.is_contiguous());
+  STD_TORCH_CHECK(gathered.numel() >= world_size * CB);
   hipLaunchKernelGGL(int8ar::dequant_kernel, dim3(int8ar::grid_for(N)),
-                     dim3(int8ar::kBlock), 0, stream,
-                     gathered.data_ptr<uint8_t>(),
-                     reinterpret_cast<__half*>(out.data_ptr()), N, S, CB);
+                     dim3(int8ar::kBlock), 0,
+                     get_current_cuda_stream(out.get_device_index()),
+                     bytes_in(gathered), half_out(out), N, S, CB);
 }
 
-int64_t int6_chunk_bytes(int64_t S) { return int6ar::chunk_bytes(S); }
+int64_t rccl_qar_int6_chunk_bytes(int64_t S) { return int6ar::chunk_bytes(S); }
 
-void int6_quant(torch::Tensor x, torch::Tensor send, torch::Tensor carry,
-                bool read_carry, int64_t rank, int64_t world_size) {
-  const c10::hip::OptionalHIPGuardMasqueradingAsCUDA guard(x.device());
+void rccl_qar_int6_quant(const Tensor& x, Tensor& send, Tensor& carry,
+                         bool read_carry, int64_t rank, int64_t world_size) {
+  const torch::stable::accelerator::DeviceGuard guard(x.get_device_index());
   int64_t N = x.numel(), S = N / world_size, CB = int6ar::chunk_bytes(S);
-  TORCH_CHECK(x.scalar_type() == at::kHalf && x.is_contiguous());
-  TORCH_CHECK(carry.scalar_type() == at::kHalf && carry.numel() >= N);
-  TORCH_CHECK(S % int6ar::kGroup == 0 && S * world_size == N);
-  TORCH_CHECK(send.numel() >= world_size * CB);
-  auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+  STD_TORCH_CHECK(is_half(x) && x.is_contiguous());
+  STD_TORCH_CHECK(is_half(carry) && carry.numel() >= N);
+  STD_TORCH_CHECK(S % int6ar::kGroup == 0 && S * world_size == N);
+  STD_TORCH_CHECK(send.numel() >= world_size * CB);
   hipLaunchKernelGGL(
       int6ar::quant_kernel, dim3(int6ar::grid_for(N)), dim3(int6ar::kBlock), 0,
-      stream, reinterpret_cast<const __half*>(x.data_ptr()),
-      send.data_ptr<uint8_t>(), reinterpret_cast<__half*>(carry.data_ptr()),
-      (int)read_carry, N, S, CB, (int)rank);
+      get_current_cuda_stream(x.get_device_index()), half_in(x),
+      bytes_out(send), half_out(carry), (int)read_carry, N, S, CB, (int)rank);
 }
 
-void int6_reduce(torch::Tensor x, torch::Tensor recv, torch::Tensor seg,
-                 torch::Tensor carry, bool read_carry, int64_t rank,
-                 int64_t world_size) {
-  const c10::hip::OptionalHIPGuardMasqueradingAsCUDA guard(x.device());
+void rccl_qar_int6_reduce(const Tensor& x, const Tensor& recv, Tensor& seg,
+                          Tensor& carry, bool read_carry, int64_t rank,
+                          int64_t world_size) {
+  const torch::stable::accelerator::DeviceGuard guard(x.get_device_index());
   int64_t N = x.numel(), S = N / world_size, CB = int6ar::chunk_bytes(S);
-  TORCH_CHECK(recv.numel() >= world_size * CB && seg.numel() >= CB);
-  TORCH_CHECK(carry.scalar_type() == at::kHalf && carry.numel() >= S);
-  auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+  STD_TORCH_CHECK(recv.numel() >= world_size * CB && seg.numel() >= CB);
+  STD_TORCH_CHECK(is_half(carry) && carry.numel() >= S);
   hipLaunchKernelGGL(int6ar::reduce_kernel, dim3(int6ar::grid_for(S)),
-                     dim3(int6ar::kBlock), 0, stream,
-                     reinterpret_cast<const __half*>(x.data_ptr()),
-                     recv.data_ptr<uint8_t>(), seg.data_ptr<uint8_t>(),
-                     reinterpret_cast<__half*>(carry.data_ptr()),
+                     dim3(int6ar::kBlock), 0,
+                     get_current_cuda_stream(x.get_device_index()), half_in(x),
+                     bytes_in(recv), bytes_out(seg), half_out(carry),
                      (int)read_carry, S, CB, (int)rank, (int)world_size);
 }
 
-void int6_dequant(torch::Tensor gathered, torch::Tensor out,
-                  int64_t world_size) {
-  const c10::hip::OptionalHIPGuardMasqueradingAsCUDA guard(out.device());
+void rccl_qar_int6_dequant(const Tensor& gathered, Tensor& out,
+                           int64_t world_size) {
+  const torch::stable::accelerator::DeviceGuard guard(out.get_device_index());
   int64_t N = out.numel(), S = N / world_size, CB = int6ar::chunk_bytes(S);
-  TORCH_CHECK(out.scalar_type() == at::kHalf && out.is_contiguous());
-  TORCH_CHECK(gathered.numel() >= world_size * CB);
-  auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+  STD_TORCH_CHECK(is_half(out) && out.is_contiguous());
+  STD_TORCH_CHECK(gathered.numel() >= world_size * CB);
   hipLaunchKernelGGL(int6ar::dequant_kernel, dim3(int6ar::grid_for(N)),
-                     dim3(int6ar::kBlock), 0, stream,
-                     gathered.data_ptr<uint8_t>(),
-                     reinterpret_cast<__half*>(out.data_ptr()), N, S, CB);
-}
-
-TORCH_LIBRARY(_rocm_rccl_quant_ar, m) {
-  m.def("int8_chunk_bytes", &int8_chunk_bytes);
-  m.def("int8_quant(Tensor x, Tensor(a!) send, int world_size) -> ()");
-  m.impl("int8_quant", torch::kCUDA, &int8_quant);
-  m.def(
-      "int8_reduce(Tensor x, Tensor recv, Tensor(a!) seg, int rank, int "
-      "world_size) "
-      "-> ()");
-  m.impl("int8_reduce", torch::kCUDA, &int8_reduce);
-  m.def("int8_dequant(Tensor gathered, Tensor(a!) out, int world_size) -> ()");
-  m.impl("int8_dequant", torch::kCUDA, &int8_dequant);
-  m.def("int6_chunk_bytes", &int6_chunk_bytes);
-  m.def(
-      "int6_quant(Tensor x, Tensor(a!) send, Tensor(b!) carry, bool "
-      "read_carry, "
-      "int rank, "
-      "int world_size) -> ()");
-  m.impl("int6_quant", torch::kCUDA, &int6_quant);
-  m.def(
-      "int6_reduce(Tensor x, Tensor recv, Tensor(a!) seg, Tensor(b!) carry, "
-      "bool "
-      "read_carry, "
-      "int rank, int world_size) -> ()");
-  m.impl("int6_reduce", torch::kCUDA, &int6_reduce);
-  m.def("int6_dequant(Tensor gathered, Tensor(a!) out, int world_size) -> ()");
-  m.impl("int6_dequant", torch::kCUDA, &int6_dequant);
+                     dim3(int6ar::kBlock), 0,
+                     get_current_cuda_stream(out.get_device_index()),
+                     bytes_in(gathered), half_out(out), N, S, CB);
 }

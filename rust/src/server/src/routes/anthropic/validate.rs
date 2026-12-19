@@ -9,8 +9,14 @@ use super::types::{
 use crate::error::{ApiError, bail_invalid_request};
 
 pub(super) fn validate_messages_request(request: &MessagesRequest) -> Result<(), ApiError> {
+    // P/D prefill legs are sent with max_tokens=1 and never decode; the decode
+    // leg carries the client's max_tokens and is still checked.
+    let prefill_leg = (request.kv_transfer_params.as_ref())
+        .and_then(|params| params.get("do_remote_decode"))
+        .is_some_and(|value| value.as_bool() == Some(true));
     if let Some(ThinkingConfig::Enabled { budget_tokens, .. }) = &request.input.thinking
         && *budget_tokens >= i64::from(request.max_tokens)
+        && !prefill_leg
     {
         bail_invalid_request!(
             param = "thinking.budget_tokens",
@@ -25,11 +31,7 @@ pub(super) fn validate_messages_request(request: &MessagesRequest) -> Result<(),
 }
 
 fn reject_unsupported_fields(request: &MessagesRequest) -> Result<(), ApiError> {
-    for (field, supplied) in [
-        ("output_format", request.output_format.is_some()),
-        ("kv_transfer_params", request.kv_transfer_params.is_some()),
-        ("ec_transfer_params", request.ec_transfer_params.is_some()),
-    ] {
+    for (field, supplied) in [("output_format", request.output_format.is_some())] {
         if supplied {
             bail_invalid_request!(param = field, "{field} is not supported");
         }

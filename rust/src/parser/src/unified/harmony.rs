@@ -62,7 +62,7 @@ use winnow::combinator::{alt, seq};
 use winnow::error::ModalResult;
 use winnow::prelude::*;
 
-use super::{Result, UnifiedParser, UnifiedParserOutput, special_token};
+use super::{Result, UnifiedParser, UnifiedParserContext, UnifiedParserOutput, marker_token};
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext};
 use crate::tool::{Tool, ToolCallDelta};
 use crate::utils::{
@@ -87,7 +87,7 @@ const BUILTIN_TOOLS: &[&str] = &["python", "browser", "container"];
 
 type HarmonyInput<'i> = Attributed<'i, Markers>;
 
-/// The Harmony structural markers, with their special tokens guarded by the
+/// The Harmony structural markers, with their tokens guarded by the
 /// active tokenizer's IDs.
 #[derive(Debug)]
 struct Markers {
@@ -105,20 +105,20 @@ struct Markers {
 
 impl Markers {
     fn new(tokenizer: &dyn Tokenizer) -> Result<Self> {
-        let start = special_token(tokenizer, START)?;
-        let message = special_token(tokenizer, MESSAGE)?;
+        let start = marker_token(tokenizer, START)?;
+        let message = marker_token(tokenizer, MESSAGE)?;
         let ends = [
-            special_token(tokenizer, END)?,
-            special_token(tokenizer, CALL)?,
-            special_token(tokenizer, RETURN)?,
+            marker_token(tokenizer, END)?,
+            marker_token(tokenizer, CALL)?,
+            marker_token(tokenizer, RETURN)?,
         ];
 
         Ok(Self {
-            header_ends: [Marker::special(&message), Marker::special(&ends[0])],
-            start: Marker::special(&start),
+            header_ends: [Marker::token(&message), Marker::token(&ends[0])],
+            start: Marker::token(&start),
             start_id: start.id,
             message_end_ids: ends.each_ref().map(|end| end.id),
-            message_ends: ends.each_ref().map(Marker::special),
+            message_ends: ends.each_ref().map(Marker::token),
         })
     }
 }
@@ -320,9 +320,9 @@ impl HarmonyUnifiedParser {
             Segment::Text { started } => {
                 let first = !piece.text.is_empty() && !std::mem::replace(started, true);
                 if first && std::mem::replace(&mut self.text_emitted, true) {
-                    output.push_text("\n");
+                    output.push_text(DecodedText::unattributed("\n"));
                 }
-                output.push_text(piece.text);
+                output.push_text(piece);
             }
             Segment::Reasoning { started } => {
                 let first = !piece.text.is_empty() && !std::mem::replace(started, true);
@@ -369,23 +369,20 @@ impl HarmonyUnifiedParser {
         }
     }
 
-    fn reset_state(&mut self) -> String {
+    fn reset_state(&mut self) -> DecodedText {
         self.mode = HarmonyMode::prefilled_header();
         self.emitted_call_count = 0;
         self.text_emitted = false;
         self.reasoning_emitted = false;
-        self.buffer.take().text
+        self.buffer.take()
+    }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
     }
 }
 
 impl UnifiedParser for HarmonyUnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         // The generation prompt ends with `<|start|>assistant`, so the
         // completion starts with the header of the first message, like
@@ -438,7 +435,7 @@ impl UnifiedParser for HarmonyUnifiedParser {
             HarmonyMode::Header {
                 role_prefilled: true,
                 ..
-            } => output.push_text(self.buffer.take().text),
+            } => output.push_text(self.buffer.take()),
             HarmonyMode::Header {
                 role_prefilled: false,
                 ..
@@ -455,7 +452,7 @@ impl UnifiedParser for HarmonyUnifiedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.reset_state()
     }
 }

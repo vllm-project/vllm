@@ -31,9 +31,7 @@ class RcclQuantAllReduce:
     def __init__(
         self, cpu_group: ProcessGroup, pynccl_comm: PyNcclCommunicator
     ) -> None:
-        import vllm._rocm_C  # noqa: F401  registers torch.ops._rocm_rccl_quant_ar
-
-        self.ops = torch.ops._rocm_rccl_quant_ar
+        self.ops = torch.ops._rocm_C
         self.pynccl = pynccl_comm
         self.rank = dist.get_rank(cpu_group)
         self.world = dist.get_world_size(cpu_group)
@@ -64,16 +62,16 @@ class RcclQuantAllReduce:
         if self.bits == 6:
             return self._all_reduce_int6(inp)
         w, r = self.world, self.rank
-        cb = self.ops.int8_chunk_bytes(inp.numel() // w)
+        cb = self.ops.rccl_qar_int8_chunk_bytes(inp.numel() // w)
         send = torch.empty(w * cb, dtype=torch.uint8, device=inp.device)
         recv = torch.empty_like(send)
         seg = torch.empty(cb, dtype=torch.uint8, device=inp.device)
         out = torch.empty_like(inp)
-        self.ops.int8_quant(inp, send, w)
+        self.ops.rccl_qar_int8_quant(inp, send, w)
         self._a2a(send, recv, cb)
-        self.ops.int8_reduce(inp, recv, seg, r, w)
+        self.ops.rccl_qar_int8_reduce(inp, recv, seg, r, w)
         self.pynccl.all_gather(send, seg)
-        self.ops.int8_dequant(send, out, w)
+        self.ops.rccl_qar_int8_dequant(send, out, w)
         return out
 
     def _a2a(self, send: torch.Tensor, recv: torch.Tensor, cb: int) -> None:
@@ -112,16 +110,16 @@ class RcclQuantAllReduce:
                 self._carry_own = torch.empty(
                     n // w, dtype=torch.float16, device=inp.device
                 )
-        cb = self.ops.int6_chunk_bytes(n // w)
+        cb = self.ops.rccl_qar_int6_chunk_bytes(n // w)
         send = torch.empty(w * cb, dtype=torch.uint8, device=inp.device)
         recv = torch.empty_like(send)
         seg = torch.empty(cb, dtype=torch.uint8, device=inp.device)
         out = torch.empty_like(inp)
-        self.ops.int6_quant(inp, send, self._carry_send, read_carry, r, w)
+        self.ops.rccl_qar_int6_quant(inp, send, self._carry_send, read_carry, r, w)
         self._a2a(send, recv, cb)
-        self.ops.int6_reduce(inp, recv, seg, self._carry_own, read_carry, r, w)
+        self.ops.rccl_qar_int6_reduce(inp, recv, seg, self._carry_own, read_carry, r, w)
         self.pynccl.all_gather(send, seg)
-        self.ops.int6_dequant(send, out, w)
+        self.ops.rccl_qar_int6_dequant(send, out, w)
         return out
 
 

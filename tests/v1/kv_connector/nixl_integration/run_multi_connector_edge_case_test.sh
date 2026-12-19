@@ -40,6 +40,15 @@ VLLM_SERVE_EXTRA_ARGS=${VLLM_SERVE_EXTRA_ARGS:-}
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
+SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || command -v xpu-smi || echo "")
+
+if [[ "$SMI_BIN" == *xpu-smi ]]; then
+  GPU_DEVICE_VAR="ZE_AFFINITY_MASK"
+  # Per-instance ZE_AFFINITY_MASK is incompatible with ze_ipc (see nixl_connector_usage.md).
+  export UCX_TLS="${UCX_TLS:-^ze_ipc}"
+else
+  GPU_DEVICE_VAR="CUDA_VISIBLE_DEVICES"
+fi
 
 # ── KV transfer config ──────────────────────────────────────────────────
 
@@ -94,7 +103,7 @@ run_tests_for_model() {
 
   # ── Start prefill instance ──
   echo "Starting prefill instance on GPU $PREFILL_GPU, port $PREFILL_PORT"
-  BASE_CMD="CUDA_VISIBLE_DEVICES=$PREFILL_GPU \
+  BASE_CMD="${GPU_DEVICE_VAR}=$PREFILL_GPU \
     VLLM_KV_CACHE_LAYOUT='LBHNC' \
     UCX_NET_DEVICES=all \
     VLLM_NIXL_SIDE_CHANNEL_PORT=$PREFILL_SIDE_CHANNEL_PORT \
@@ -120,7 +129,7 @@ run_tests_for_model() {
 
   # ── Start decode instance ──
   echo "Starting decode instance on GPU $DECODE_GPU, port $DECODE_PORT"
-  BASE_CMD="CUDA_VISIBLE_DEVICES=$DECODE_GPU \
+  BASE_CMD="${GPU_DEVICE_VAR}=$DECODE_GPU \
     VLLM_KV_CACHE_LAYOUT='LBHNC' \
     UCX_NET_DEVICES=all \
     VLLM_NIXL_SIDE_CHANNEL_PORT=$DECODE_SIDE_CHANNEL_PORT \
