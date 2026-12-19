@@ -1059,6 +1059,31 @@ def test_fault_tolerance_retry_fails_after_a_failed_apply(async_eplb):
         assert "injected apply failure" in str(exc_info.value.__cause__)
 
 
+def test_probe_fails_when_its_eplb_step_fails_to_apply(async_eplb, monkeypatch):
+    """The `/health_generate` probe runs a dummy batch, whose EPLB step can apply
+    a layer. The probe in which that apply fails must fail itself. Its forward
+    needs a loaded model, so the dummy batch runs only its EPLB step.
+    """
+    run = async_eplb
+    config = VllmConfig(model_config=moe_model_config(0))
+    worker = Worker(config, 0, 0, "", is_driver_worker=True)
+    worker.model_runner = GPUModelRunner(config, run.state.device)
+    worker.model_runner.eplb_state = run.state
+    worker.model_runner.decode_query_len = 1  # Set by load_model().
+    monkeypatch.setattr(
+        worker.model_runner,
+        "_dummy_run",
+        lambda *args, **kwargs: run.state.step(is_dummy=True),
+    )
+    run.fail_apply.add((0, 0))
+    start_async_rearrangement(run.state)
+    deadline = time.monotonic() + ASYNC_JOB_TIMEOUT_S
+    while (error := worker.probe_forward()) is None:
+        assert run.state.async_runner.apply_error is None, "a failed apply passed"
+        assert time.monotonic() < deadline, "async EPLB job hung"
+    assert "failed to apply a layer" in error
+
+
 @pytest.mark.parametrize("in_flight", [False, True])
 def test_shutdown_stops_the_worker_and_reaps_the_policy_process(async_eplb, in_flight):
     """Stopping async EPLB drops the cycle, ends the thread and reaps the child."""
