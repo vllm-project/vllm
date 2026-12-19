@@ -595,6 +595,10 @@ def make_nvfp4_moe_quant_config(
         w13_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w13_scale)
         w2_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_scale)
 
+    if backend == NvFp4MoeBackend.FLASHINFER_CUTLASS:
+        # Preparation shares FC1's scale across experts. Packed inputs need
+        # scalar metadata; a vector tells FlashInfer to use per-expert scales.
+        a13_scale = a13_scale.flatten()[0]
     a1_gscale = 1.0 / a13_scale
     a2_gscale = 1.0 / a2_scale
     if layer is not None:
