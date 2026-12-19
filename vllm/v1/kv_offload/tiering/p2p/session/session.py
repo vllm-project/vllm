@@ -84,6 +84,7 @@ class SessionPollResult(NamedTuple):
     stores: list[StoreResult]
     new_fetch_ids: list[str]
     terminal_fetch_ids: frozenset[str] = frozenset()
+    finished_outbound_ids: frozenset[str] = frozenset()
 
 
 class SessionCloseResult(NamedTuple):
@@ -210,6 +211,10 @@ class P2PSession:
             or self._client.has_pending_results
             or self._server.has_inflight_transfers
         )
+
+    def has_active_pd_outbound(self, kv_request_id: str) -> bool:
+        """True while *kv_request_id* has an open non-lookup outbound round."""
+        return self._server.has_active_pd_outbound(kv_request_id)
 
     @property
     def death_reason(self) -> str:
@@ -411,6 +416,7 @@ class P2PSession:
             stores=stores,
             new_fetch_ids=new_fetch_ids,
             terminal_fetch_ids=terminal_fetch_ids,
+            finished_outbound_ids=self._server.drain_finished_outbound_ids(),
         )
 
     def close(self) -> SessionCloseResult:
