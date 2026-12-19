@@ -9,6 +9,8 @@ from packaging.version import Version
 from vllm.config import ModelConfig
 from vllm.model_executor.models.transformers.multimodal import MultiModalProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.multimodal.cache.base import MultiModalCache
 
 pytestmark = pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.23.0"),
@@ -161,31 +163,74 @@ def test_omni_audio_in_video_shares_one_span():
 
 
 def test_omni_audio_in_video_needs_one_audio_per_video():
-    """A video carries one audio, so a request with videos needs as many audios."""
-    model_id = "Qwen/Qwen2.5-Omni-3B"
-    mm_processor = MULTIMODAL_REGISTRY.create_processor(
-        ModelConfig(
-            model=model_id,
-            model_impl="transformers",
-            mm_processor_kwargs={"use_audio_in_video": True},
-        )
+    """A video carries one audio, so a request with videos needs as many audios,
+    whether or not some of them are cached."""
+    model_config = ModelConfig(
+        model="Qwen/Qwen2.5-Omni-3B",
+        model_impl="transformers",
+        mm_processor_kwargs={"use_audio_in_video": True},
     )
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(model_config)
     hf_processor = mm_processor.info.get_hf_processor()
+    cache = MultiModalProcessorOnlyCache(model_config)
 
     def process(mm_data, *modalities):
         return mm_processor(
             prompt=_prompt(hf_processor, *modalities),
             mm_items=mm_processor.info.parse_mm_data(mm_data),
             hf_processor_mm_kwargs={},
+            cache=cache,
         )
+
+    (audio,) = process({"audio": [_audio()]}, "audio")["mm_placeholders"]["audio"]
+    assert audio.get_num_embeds() > 0
 
     too_many_videos = {"audio": [_audio()], "video": [_video(), _video(num_frames=2)]}
     with pytest.raises(ValueError, match="num_audios=1, num_videos=2"):
         process(too_many_videos, "video", "video")
 
-    too_many_audios = {"audio": [_audio(), _audio(1.3)], "video": [_video()]}
+    too_many_audios = {"audio": [_audio(1.3), _audio()], "video": [_video()]}
     with pytest.raises(ValueError, match="num_audios=2, num_videos=1"):
         process(too_many_audios, "audio", "video")
 
-    (audio,) = process({"audio": [_audio()]}, "audio")["mm_placeholders"]["audio"]
-    assert audio.get_num_embeds() > 0
+
+def test_omni_audio_in_video_hits_the_processor_cache():
+    """A video and its audio expand into one span, so the cache reuses each only with
+    the other, and processes both again when only one of them is cached."""
+
+    def config(**kwargs):
+        return ModelConfig(
+            model="Qwen/Qwen2.5-Omni-3B",
+            model_impl="transformers",
+            mm_processor_kwargs={"load_audio_from_video": True},
+            **kwargs,
+        )
+
+    model_config = config()
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(model_config)
+    hf_processor = mm_processor.info.get_hf_processor()
+
+    def process(mm_data, cache=None):
+        return mm_processor(
+            prompt=_prompt(hf_processor, "video" if "video" in mm_data else "audio"),
+            mm_items=mm_processor.info.parse_mm_data(mm_data),
+            hf_processor_mm_kwargs={},
+            cache=cache,
+        )
+
+    pair = {"audio": [_audio()], "video": [_video()]}
+    new_audio = {"audio": [_audio(2.0)], "video": [_video()]}
+    long_video = {"audio": [_audio()], "video": [_video(num_frames=16)]}
+    audio_size = MultiModalCache.get_item_size(process(pair)["mm_kwargs"]["audio"][0])
+    small_config = config(mm_processor_cache_gb=audio_size / (1 << 30))
+    for cache, requests in [
+        (
+            MultiModalProcessorOnlyCache(model_config),
+            [pair, pair, new_audio, {"audio": new_audio["audio"]}],
+        ),
+        (MultiModalProcessorOnlyCache(small_config), [long_video, long_video]),
+    ]:
+        for mm_data in requests:
+            expected = process(mm_data)["prompt_token_ids"]
+            assert process(mm_data, cache)["prompt_token_ids"] == expected
+        assert cache.make_stats().hits > 0
