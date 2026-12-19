@@ -638,6 +638,11 @@ def _detect_developer_role_support(chat_template: str) -> bool:
     return '"developer"' in chat_template or "'developer'" in chat_template
 
 
+@lru_cache(maxsize=32)
+def _detect_tool_call_support(chat_template: str) -> bool:
+    return "tool_calls" in chat_template
+
+
 def _convert_developer_to_system(
     conversation: list[ConversationMessage],
 ) -> list[ConversationMessage]:
@@ -925,6 +930,13 @@ def safe_apply_chat_template(
             "allowed, so you must provide a chat template if the tokenizer "
             "does not define one."
         )
+    if _detect_tool_call_support(chat_template):
+        conversation = conversation.copy()
+        for i, msg in enumerate(conversation):
+            if msg["role"] == "assistant" and msg.get("tool_calls"):
+                match msg.get("content"):
+                    case [{"type": "text", "text": ""}]:
+                        conversation[i] = {**msg, "content": ""}
     if any(
         msg["role"] == "developer" for msg in conversation
     ) and not _detect_developer_role_support(chat_template):

@@ -25,7 +25,7 @@ use super::developer::DeveloperRole;
 use super::error::TemplateError;
 use super::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption, ContentCapabilities, ProbeContext,
-    renders_tool_references,
+    renders_tool_calls, renders_tool_references,
 };
 use super::generation::{render_generation, rewrite_generation_blocks};
 use super::tojson::hf_tojson_filter;
@@ -205,6 +205,8 @@ pub(super) struct CompiledChatTemplate {
     env: Environment<'static>,
     content_format: ContentFormatSelection,
     developer_role: DeveloperRole,
+    /// Whether the template renders assistant tool calls.
+    pub(super) renders_tool_calls: bool,
     /// Whether the template renders `tool_reference` parts.
     renders_tool_references: bool,
 }
@@ -249,11 +251,13 @@ impl CompiledChatTemplate {
             &|ctx| render(&env, ctx),
             probe,
         );
+        let renders_tool_calls = renders_tool_calls(&|ctx| render(&env, ctx), probe);
         let renders_tool_references = renders_tool_references(&|ctx| render(&env, ctx), probe);
         Ok(Self {
             env,
             content_format,
             developer_role,
+            renders_tool_calls,
             renders_tool_references,
         })
     }
@@ -306,6 +310,23 @@ mod tests {
         template: &CompiledChatTemplate,
     ) -> ChatTemplateContentFormat {
         template.content_format_for(&[ChatMessage::user("hello")])
+    }
+
+    #[test]
+    fn probes_whether_templates_render_tool_calls() {
+        for (body, expected) in [
+            ("{{ call.function.name }}", true),
+            ("", false),
+            ("{{ call.id }}", false),
+            ("{{ raise_exception('unsupported') }}", false),
+        ] {
+            let source = "{{ tools[0].function.name }}{% for call in messages[1].tool_calls %}"
+                .to_string()
+                + body
+                + "{% endfor %}";
+            let template = compile(source, ChatTemplateContentFormatOption::Auto).unwrap();
+            assert_eq!(template.renders_tool_calls, expected, "{body}");
+        }
     }
 
     #[test]
