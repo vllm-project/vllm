@@ -338,7 +338,11 @@ class SnapshotLayout:
         tables: Sequence[list[KVCacheBlock]] | None = None,
         states: Mapping[tuple[int, int], KVCacheBlock] | None = None,
     ) -> tuple[list[KVCacheBlock] | None, int]:
-        """Return the window and the earliest position worth trying next."""
+        """Return the window or the next position worth trying.
+
+        Commit walks forward through request tables. Lookup walks backward
+        through held blocks. Probe the edge that rules out the most windows.
+        """
         out: list[KVCacheBlock] = []
         for gid, group in self.state_groups.items():
             if gid in self.pending_group_ids:
@@ -352,8 +356,10 @@ class SnapshotLayout:
                 return None, 0
             bs = self.block_sizes[gid]
             window = []
-            # Probe the newest block first. A later window can skip this gap.
-            for i in reversed(range(start, end)):
+            indices = (
+                range(start, end) if table is None else range(end - 1, start - 1, -1)
+            )
+            for i in indices:
                 key = make_block_hash_with_group_id(self.key(hashes, (i + 1) * bs), gid)
                 block = table[i] if table is not None else None
                 if block is None or block.block_hash is None:
@@ -361,14 +367,16 @@ class SnapshotLayout:
                 elif block.block_hash != key:
                     block = None
                 if block is None:
-                    # No later window that still spans this gap can be complete.
                     reach = self.window_reach[gid]
+                    if table is None:
+                        return None, i * bs if reach else position - self.alignment
                     return None, (i + 1) * bs + reach if reach else 0
                 window.append(block)
-            if len(self.state_groups) == 1:
+            if table is not None:
                 window.reverse()
+            if len(self.state_groups) == 1:
                 return window, 0
-            out.extend(reversed(window))
+            out.extend(window)
         return out, 0
 
     def extend_hit(
@@ -657,26 +665,36 @@ class SnapshotCache:
         """Combine already-held windows beyond a hit without refreshing LRU."""
         g = self.alignment
         lo = node.position if node is not None else 0
-        top = round_down(limit, g)
-        blocks: list[list[KVCacheBlock]] = [[] for _ in self.layout.block_sizes]
-        for gid in self.layout.kv_group_ids:
-            bs = self.layout.block_sizes[gid]
-            for i in range(lo // bs, top // bs):
-                key = make_block_hash_with_group_id(
-                    self.layout.key(block_hashes, (i + 1) * bs), gid
-                )
-                if (copy := self.layout.held_block(key)) is None:
-                    break
-                blocks[gid].append(copy)
-            top = min(top, round_down((lo // bs + len(blocks[gid])) * bs, g))
-        for q in range(top, lo, -g):
-            window, _ = self.layout.window_at(block_hashes, q)
-            if window is None or (
-                self.layout.tail_groups
-                and not self.layout.load_draft(
-                    block_hashes, q, num_request_tokens, hit_blocks
-                )
+        q = round_down(limit, g)
+        delta: list[list[KVCacheBlock]] = [[] for _ in self.layout.block_sizes]
+        while q > lo:
+            window, earlier = self.layout.window_at(block_hashes, q)
+            if window is None:
+                q = round_down(earlier, g)
+                continue
+            # Only a complete window needs KV. A shorter candidate can
+            # reuse the prefix already collected for a longer one.
+            end = q
+            for gid in self.layout.kv_group_ids:
+                bs = self.layout.block_sizes[gid]
+                first, stop = lo // bs, end // bs
+                blocks = delta[gid]
+                del blocks[stop - first :]
+                for i in range(first + len(blocks), stop):
+                    key = make_block_hash_with_group_id(
+                        self.layout.key(block_hashes, (i + 1) * bs), gid
+                    )
+                    if (copy := self.layout.held_block(key)) is None:
+                        end = round_down(i * bs, g)
+                        break
+                    blocks.append(copy)
+            if end < q:
+                q = end
+                continue
+            if self.layout.tail_groups and not self.layout.load_draft(
+                block_hashes, q, num_request_tokens, hit_blocks
             ):
+                q -= g
                 continue
             key = self.layout.key(block_hashes, q)
             if (existing := self.nodes.get(key)) is not None:
@@ -684,13 +702,6 @@ class SnapshotCache:
                 existing.attach_state(window)
                 self.eviction.restore_order(existing)
                 return existing
-            delta = [
-                b[
-                    : cdiv(q, self.layout.block_sizes[gid])
-                    - lo // self.layout.block_sizes[gid]
-                ]
-                for gid, b in enumerate(blocks)
-            ]
             new = self._insert_snapshot(node, q, key, delta, window)
             self.eviction.restore_order(new)
             return new

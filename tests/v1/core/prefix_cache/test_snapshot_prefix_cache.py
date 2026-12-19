@@ -1184,12 +1184,17 @@ def test_a_lookup_that_composes_a_window_hit_keeps_the_eviction_order():
     and leaves the others' order as it was."""
     scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400, mode="snapshot")
     prompt = list(range(1000, 1080))
+    probe = prompt[:48] + [1]
     _run(scheduler, _request(prompt))
+    assert _hit(scheduler, probe) < 48  # The first window block is missing.
     _run(scheduler, _request(prompt[:40]))
     cache = _cache(scheduler)
     before = list(cache.eviction.lru)
-    assert _hit(scheduler, prompt[:48] + [1]) == 48
+    assert _hit(scheduler, probe) == 48
     (composed,) = (n for n in cache.nodes.values() if n.position == 48)
+    assert composed.state is not None
+    assert [b.block_hash_num_tokens for b in composed.state] == [16, 32, 48]
+    assert _hit(scheduler, probe) == 48  # Reuse the node without another hold.
     assert list(cache.eviction.lru) == [composed, *before]
     check_cache(cache)
 
