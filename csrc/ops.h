@@ -839,7 +839,12 @@ void hisparse_resolve_residency(
     std::optional<torch::stable::Tensor> const& swap_counts,
     std::optional<torch::stable::Tensor> const& device_block_table,
     int64_t device_block_size,
-    std::optional<torch::stable::Tensor> const& num_valid_rows);
+    std::optional<torch::stable::Tensor> const& num_valid_rows,
+    std::optional<torch::stable::Tensor> const& slot_priorities,
+    std::optional<torch::stable::Tensor> const& request_steps,
+    std::optional<torch::stable::Tensor> const& state_owners,
+    std::optional<torch::stable::Tensor> const& request_owner_ids,
+    int64_t rplru_initial_age, bool advance_rplru_step);
 
 void hisparse_invalidate_written_slots(
     torch::stable::Tensor const& device_global_indices_ptrs,

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -389,6 +390,20 @@ class HiSparseConnectorWorker:
             None,
         )
         self._pending_invalid_block_ids: list[int] = []
+        # RPLRU takeover checks run in the resolver kernel; the worker only
+        # uploads a stable owner id per batch row (see _upload_owner_ids).
+        self._track_rplru_takeovers = any(
+            runtime.index_group.slot_priorities is not None
+            for runtime in self.leader_runtimes
+        )
+        owner_id_buffers = {
+            ids.data_ptr(): ids
+            for cache in cache_handles
+            if (ids := cache.runtime.request_owner_ids) is not None
+        }
+        if len(owner_id_buffers) != 1:
+            raise RuntimeError("HiSparse runtimes must share one owner-id mapping.")
+        self.request_owner_ids = next(iter(owner_id_buffers.values()))
         # Destination block ids of host copies this worker has run.
         self._completed_host_copy_dst_ids: list[int] = []
         self._post_forward_transfers: list[HiSparsePageTransfer] = []
@@ -424,6 +439,30 @@ class HiSparseConnectorWorker:
         if self._pending_invalid_block_ids:
             self.invalidate_blocks(self._pending_invalid_block_ids, indices)
             self._pending_invalid_block_ids.clear()
+
+    def _upload_owner_ids(self, request_ids: list[str]) -> None:
+        """Upload per-batch-row owner ids: a nonnegative hash of the request
+        id, stable across steps where the request is absent from the batch.
+        """
+        if not self._track_rplru_takeovers:
+            return
+        if self.backend.is_current_stream_capturing():
+            return
+        owner_ids = [
+            int.from_bytes(
+                hashlib.blake2b(request_id.encode(), digest_size=8).digest(),
+                "little",
+            )
+            & ((1 << 63) - 1)
+            for request_id in request_ids
+        ]
+        buffer = self.request_owner_ids
+        buffer.fill_(-1)
+        buffer[: len(owner_ids)].copy_(
+            torch.tensor(owner_ids, dtype=torch.int64, pin_memory=True).to(
+                buffer.device, non_blocking=True
+            )
+        )
 
     def _init_dma(self) -> None:
         host_caches = tuple(cache.runtime.host_cache for cache in self.cache_handles)
@@ -489,6 +528,8 @@ class HiSparseConnectorWorker:
         self._pending_invalid_block_ids.extend(metadata.host_block_ids)
         if request_state_indices is not None:
             self.set_request_state_indices(request_state_indices)
+            if request_ids is not None:
+                self._upload_owner_ids(request_ids)
         if metadata.residency_updates:
             assert self.residency is not None
             assert request_state_indices is not None and request_ids is not None

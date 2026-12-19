@@ -1165,6 +1165,15 @@ def test_hisparse_rejects_decode_context_parallelism(monkeypatch):
         )
 
 
+def test_hisparse_rplru_initial_age_int32_boundary():
+    # The hot-buffer operator takes an int32, so the config must reject
+    # values it would only fail on at the first lookup.
+    config = HiSparseConfig(eviction_policy="rplru", rplru_initial_age=2**31 - 1)
+    assert config.rplru_initial_age == 2**31 - 1
+    with pytest.raises(ValidationError, match="rplru_initial_age"):
+        HiSparseConfig(eviction_policy="rplru", rplru_initial_age=2**31)
+
+
 def test_hisparse_rejects_pipeline_parallelism(monkeypatch):
     monkeypatch.setattr(
         current_platform,

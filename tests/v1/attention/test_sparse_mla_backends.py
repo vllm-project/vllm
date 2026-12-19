@@ -273,6 +273,13 @@ ROCM_GFX950_TESTS = {
     "test_hisparse_speculative_rows_resolve_host_misses_consistently",
     "test_hisparse_staged_prefill_cache_backs_min_attention_rows",
     "test_hisparse_resolve_residency_preserves_rows_across_eviction",
+    "test_hisparse_rplru_retains_reused_rows_through_one_off_flood",
+    "test_hisparse_rplru_step_advances_once_per_forward",
+    "test_hisparse_rplru_reader_sharing_owner_state_does_not_advance_step",
+    "test_hisparse_rplru_takeover_resets_state_row",
+    "test_hisparse_rplru_absent_step_does_not_reset_state_row",
+    "test_hisparse_rplru_uploaded_owner_ids_drive_takeover",
+    "test_hisparse_rplru_zero_initial_age_matches_lru",
     "test_hisparse_union_table_scales_with_union_bound",
     "test_hisparse_uses_graph_stable_request_state_mapping",
 }
@@ -3192,12 +3199,16 @@ def _make_hisparse_runtime(
     index_group: hisparse_runtime.HiSparseIndexGroup | None = None,
     max_union_rows: int | None = None,
     kv_dtype: torch.dtype = torch.float32,
+    eviction_policy: str = "lru",
+    rplru_initial_age: int = 8,
 ) -> HiSparseRuntime:
     runtime = HiSparseRuntime(
         config=ResolvedHiSparseConfig(
             top_k=top_k,
             device_buffer_size=device_buffer_size,
             max_union_rows=max_union_rows or device_buffer_size,
+            eviction_policy=eviction_policy,
+            rplru_initial_age=rplru_initial_age,
         ),
         max_num_reqs=max_num_reqs,
         row_width=row_width,
@@ -3882,6 +3893,292 @@ def test_hisparse_resolve_residency_preserves_rows_across_eviction(row_width, kv
     assert hits >= valid_rows_per_step
     assert misses > 3 * valid_rows_per_step
     assert hits + misses == 5 * valid_rows_per_step
+
+
+def _run_rplru_scan_scenario(eviction_policy, rplru_initial_age):
+    """Load a hot set, hit it once, flood one-off rows, re-select the hot set.
+
+    Returns per-step (hits, misses) deltas and the final gathered rows.
+    """
+    device = torch.device(DEVICE_TYPE)
+    block_size, row_width, top_k = 64, 8, 8
+    kv_pool = (
+        torch.arange(3 * block_size * row_width, dtype=torch.float32)
+        .view(3, block_size, row_width)
+        .pin_memory()
+    )
+    runtime = _make_hisparse_runtime(
+        top_k=top_k,
+        device_buffer_size=2 * top_k,
+        max_num_reqs=1,
+        row_width=row_width,
+        block_size=block_size,
+        eviction_policy=eviction_policy,
+        rplru_initial_age=rplru_initial_age,
+    )
+    runtime.bind_host_cache(kv_pool)
+    cache = HiSparseCacheHandle(runtime)
+    cache.all_context_pages_on_device = False
+    req_ids = torch.zeros(1, dtype=torch.int32, device=device)
+    block_table = torch.tensor([[1, 2]], dtype=torch.int32, device=device)
+    hot = list(range(top_k))
+    steps = [
+        hot,
+        hot,
+        list(range(16, 24)),
+        list(range(24, 32)),
+        list(range(32, 40)),
+        hot,
+    ]
+    deltas = []
+    gathered = None
+    prev_hits = prev_misses = 0
+    for positions in steps:
+        cache.runtime.begin_forward()
+        topk = torch.tensor([positions], dtype=torch.int32, device=device)
+        hot_indices = cache.resolve_residency(
+            req_id_per_token=req_ids,
+            block_table=block_table,
+            logical_topk_indices=topk,
+            block_size=block_size,
+            num_valid_rows=_valid_rows(req_ids.numel()),
+        )
+        torch.accelerator.synchronize()
+        hits, misses = runtime.index_group.swap_stats.tolist()
+        deltas.append((hits - prev_hits, misses - prev_misses))
+        prev_hits, prev_misses = hits, misses
+        gathered = cache.runtime.hot.attention_cache.reshape(-1, row_width)[
+            hot_indices.reshape(-1).to(torch.long)
+        ].cpu()
+    expected = kv_pool.reshape(-1, row_width)[torch.tensor(hot) + block_size]
+    torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
+    return deltas
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_retains_reused_rows_through_one_off_flood():
+    """RPLRU keeps hit rows resident while one-off loads evict each other."""
+    rplru_deltas = _run_rplru_scan_scenario("rplru", 8)
+    # Final hot-set step: every row still resident, no swap-ins.
+    assert rplru_deltas[-1] == (8, 0)
+    lru_deltas = _run_rplru_scan_scenario("lru", 8)
+    # LRU loses the hot set to the flood and reloads all of it.
+    assert lru_deltas[-1] == (0, 8)
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_zero_initial_age_matches_lru():
+    """rplru_initial_age=0 reproduces LRU hit/miss behavior exactly."""
+    assert _run_rplru_scan_scenario("rplru", 0) == _run_rplru_scan_scenario("lru", 8)
+
+
+def _make_rplru_cache():
+    device = torch.device(DEVICE_TYPE)
+    block_size, row_width, top_k = 64, 8, 8
+    kv_pool = (
+        torch.arange(3 * block_size * row_width, dtype=torch.float32)
+        .view(3, block_size, row_width)
+        .pin_memory()
+    )
+    runtime = _make_hisparse_runtime(
+        top_k=top_k,
+        device_buffer_size=2 * top_k,
+        max_num_reqs=1,
+        row_width=row_width,
+        block_size=block_size,
+        max_swap_rows=4,
+        eviction_policy="rplru",
+        rplru_initial_age=8,
+    )
+    runtime.bind_host_cache(kv_pool)
+    cache = HiSparseCacheHandle(runtime)
+    cache.all_context_pages_on_device = False
+    req_ids = torch.zeros(1, dtype=torch.int32, device=device)
+    block_table = torch.tensor([[1, 2]], dtype=torch.int32, device=device)
+    return cache, req_ids, block_table
+
+
+def _resolve_rplru(cache, positions, req_ids, block_table):
+    topk = torch.tensor([positions], dtype=torch.int32, device=DEVICE_TYPE)
+    cache.resolve_residency(
+        req_id_per_token=req_ids,
+        block_table=block_table,
+        logical_topk_indices=topk,
+        block_size=64,
+        num_valid_rows=_valid_rows(req_ids.numel()),
+    )
+    torch.accelerator.synchronize()
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_step_advances_once_per_forward():
+    """Extra resolver calls in one forward do not age rows further."""
+    cache, req_ids, block_table = _make_rplru_cache()
+    runtime = cache.runtime
+    steps = runtime.index_group.request_steps
+    assert steps is not None
+
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert steps.tolist() == [1]
+
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert steps.tolist() == [2]
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_reader_sharing_owner_state_does_not_advance_step():
+    """A KV-sharing reader resolving against owner state leaves the clock."""
+    cache, req_ids, block_table = _make_rplru_cache()
+    owner = cache.runtime
+    reader = _make_hisparse_runtime(
+        top_k=8,
+        device_buffer_size=16,
+        max_num_reqs=1,
+        row_width=8,
+        block_size=64,
+        max_swap_rows=4,
+        eviction_policy="rplru",
+        rplru_initial_age=8,
+    )
+    reader.bind_host_cache(owner.host_cache)
+    reader.bind_hot_cache(
+        owner.hot_backing,
+        byte_offset=0,
+        block_stride=64 * 8 * 4,
+        num_blocks=owner.hot_backing.numel() // (64 * 8 * 4),
+        block_size=64,
+        block_table=block_table,
+        owner=owner,
+    )
+    reader_cache = HiSparseCacheHandle(reader)
+    reader_cache.all_context_pages_on_device = False
+    steps = owner.index_group.request_steps
+    assert steps is not None
+    assert reader.index_group.request_steps is steps
+
+    owner.begin_forward()
+    reader.begin_forward()
+    _resolve_rplru(reader_cache, list(range(8)), req_ids, block_table)
+    assert steps.tolist() == [0]
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert steps.tolist() == [1]
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_takeover_resets_state_row():
+    """A new owner of a state row resets RPLRU state in the resolver.
+
+    The previous occupant's device rows are kept (prefix-cache hits stay
+    valid); only priorities, slot order, and the step clock reset.
+    """
+    cache, req_ids, block_table = _make_rplru_cache()
+    runtime = cache.runtime
+    group = runtime.index_group
+    runtime.request_owner_ids = torch.tensor([7], dtype=torch.int64, device=DEVICE_TYPE)
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert group.request_steps is not None
+    assert group.request_steps.tolist() == [1]
+    assert group.state_owners is not None
+    assert group.state_owners.tolist() == [7]
+    resident_before = group.device_global_indices.clone()
+    assert (resident_before >= 0).sum() == 8
+
+    # A finished request's row reused by a new owner: the next resolver
+    # call resets priorities/order/clock, but the previous occupant's
+    # rows stay resident and hit for the same positions.
+    runtime.request_owner_ids.fill_(9)
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert group.state_owners.tolist() == [9]
+    # Clock restarted: reset to 0, then this forward advances it to 1.
+    assert group.request_steps.tolist() == [1]
+    assert torch.equal(group.device_global_indices, resident_before)
+    # Slots the new owner has not touched sit at the lowest priority.
+    assert group.slot_priorities is not None
+    untouched = group.slot_priorities == torch.iinfo(torch.int32).min
+    assert untouched.sum() == 8
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_absent_step_does_not_reset_state_row():
+    """Missing one step's batch does not make a request a new owner."""
+    cache, req_ids, block_table = _make_rplru_cache()
+    runtime = cache.runtime
+    group = runtime.index_group
+    runtime.request_owner_ids = torch.tensor([7], dtype=torch.int64, device=DEVICE_TYPE)
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert group.request_steps is not None
+    assert group.request_steps.tolist() == [1]
+    assert group.slot_priorities is not None
+    priorities_before = group.slot_priorities.clone()
+
+    # One step where the request is not scheduled: no resolver call for
+    # its row, then it returns with the same owner id.
+    runtime.begin_forward()
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert group.state_owners is not None
+    assert group.state_owners.tolist() == [7]
+    # Clock kept counting instead of restarting, and hit rows kept their
+    # residency (no swap-ins on the return step).
+    assert group.request_steps.tolist() == [2]
+    assert (group.slot_priorities >= priorities_before).all()
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_uploaded_owner_ids_drive_takeover():
+    """Worker-uploaded owner ids drive takeover through batch churn.
+
+    Covers the batch sequence [a, b] -> [a] -> [a, b]: b missing one
+    step keeps its state row. The request ids hash to negative values
+    as signed int64, so this also guards the nonnegative masking.
+    """
+    cache, req_ids, block_table = _make_rplru_cache()
+    runtime = cache.runtime
+    group = runtime.index_group
+    worker = object.__new__(HiSparseConnectorWorker)
+    worker.backend = get_hisparse_backend()
+    worker._track_rplru_takeovers = True
+    worker.request_owner_ids = torch.full(
+        (2,), -1, dtype=torch.int64, device=DEVICE_TYPE
+    )
+    runtime.request_owner_ids = worker.request_owner_ids
+    # Both batch rows map to the single state row; resolve as row 1 ("req-0").
+    runtime.request_state_indices = torch.zeros(
+        2, dtype=torch.int32, device=DEVICE_TYPE
+    )
+    req_ids.fill_(1)
+
+    worker._upload_owner_ids(["req-a", "req-0"])
+    assert (worker.request_owner_ids >= 0).all()
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert group.request_steps is not None
+    assert group.request_steps.tolist() == [1]
+    assert group.state_owners is not None
+    owner_before = group.state_owners.tolist()
+    assert owner_before[0] >= 0
+
+    # One step with only "req-a" scheduled, then "req-0" returns: same
+    # owner id, so the clock keeps counting instead of restarting.
+    worker._upload_owner_ids(["req-a"])
+    worker._upload_owner_ids(["req-a", "req-0"])
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert group.state_owners.tolist() == owner_before
+    assert group.request_steps.tolist() == [2]
+
+    # A different request reusing the row resets the clock.
+    worker._upload_owner_ids(["req-a", "req-new"])
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(16, 24)), req_ids, block_table)
+    assert group.state_owners.tolist() != owner_before
+    assert group.request_steps.tolist() == [1]
 
 
 @requires_hisparse_ops
