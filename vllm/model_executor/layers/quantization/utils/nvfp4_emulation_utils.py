@@ -425,11 +425,14 @@ def _nvfp4_quant_dequant_kernel(
     scale = tl.clamp(scale, -448.0, 448.0)
     scale = scale.to(tl.float8e4nv).to(tl.float32)
 
-    # Safe reciprocal, broadcast to [TILE_BLOCKS, 1]
-    output_scale = tl.where(scale == 0.0, 0.0, global_scale / scale)[:, None]
+    # Split gs/scale into (x * gs) * (1 / scale) when gs/scale overflows fp32.
+    raw_output_scale = tl.where(scale == 0.0, 0.0, global_scale / scale)
+    inv_overflow = tl.abs(raw_output_scale) == float("inf")
+    pre_scale = tl.where(inv_overflow, global_scale, 1.0)[:, None]
+    post_scale = tl.where(inv_overflow, 1.0 / scale, raw_output_scale)[:, None]
 
     # Quantize: scale, clamp, round to FP4
-    scaled_x = tl.clamp(x * output_scale, -6.0, 6.0)
+    scaled_x = tl.clamp((x * pre_scale) * post_scale, -6.0, 6.0)
     fp4_val = _round_to_fp4(scaled_x)
 
     # Dequantize: fp4_val * (scale / global_scale)
@@ -801,8 +804,11 @@ def ref_nvfp4_quant(x, global_scale, block_size):
     scale = torch.clamp(scale, max=448, min=-448)
     scale = scale.to(torch.float8_e4m3fn).to(torch.float32)
     output_scale = get_reciprocal(scale * get_reciprocal(global_scale))
+    inv_overflow = torch.isinf(torch.where(scale == 0.0, 0.0, global_scale / scale))
+    pre_scale = torch.where(inv_overflow, global_scale, 1.0)
+    post_scale = torch.where(inv_overflow, 1.0 / scale, output_scale)
 
-    scaled_x = x.to(torch.float32) * output_scale
+    scaled_x = (x.to(torch.float32) * pre_scale) * post_scale
     clipped_x = torch.clamp(scaled_x, -6.0, 6.0).reshape(m, n)
     # both outputs are float32
     return cast_to_fp4(clipped_x), scale.squeeze(-1)
