@@ -43,6 +43,7 @@ from vllm.parser.engine.parser_engine_config import (
 )
 from vllm.sampling_params import StructuredOutputsParams, check_json_nesting
 from vllm.utils.mistral import is_mistral_tokenizer
+from vllm.v1.token_buffer import rfind_tokens
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -62,6 +63,10 @@ _TOOL_CALLS = SpecialTokens.tool_calls.value
 _ARGS = SpecialTokens.args.value
 _THINK_START_SPECIAL = SpecialTokens.begin_think.value
 _THINK_END_SPECIAL = SpecialTokens.end_think.value
+_SETTINGS_START = SpecialTokens.begin_model_settings.value
+_SETTINGS_END = SpecialTokens.end_model_settings.value
+_USER_START = SpecialTokens.begin_inst.value
+_USER_END = SpecialTokens.end_inst.value
 
 # Plain-text reasoning markers used by v11 tokenizers.
 _THINK_START_TEXT = "<think>"
@@ -337,6 +342,10 @@ class MistralParser(ParserEngine):
         super().__init__(tokenizer, tools, **kwargs)
 
         self._tool_calls_token_id: int | None = self.vocab.get(_TOOL_CALLS)
+        self._settings_start_token_id: int | None = self.vocab.get(_SETTINGS_START)
+        self._settings_end_token_id: int | None = self.vocab.get(_SETTINGS_END)
+        self._user_start_token_id: int | None = self.vocab.get(_USER_START)
+        self._user_end_token_id: int | None = self.vocab.get(_USER_END)
 
         # Tool calls use the legacy parser for all tokenizer versions;
         # reasoning is handled by the engine.
@@ -911,6 +920,42 @@ class MistralParser(ParserEngine):
         if self._reasoning_encoding == "none":
             return None, model_output
         return super().extract_reasoning(model_output, request)
+
+    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
+        if super().is_reasoning_end(input_ids):
+            return True
+        # A block that the prompt opens after the last user message still has to
+        # be closed. `[THINK]` in an earlier message opens nothing.
+        start_id = self._reasoning_start_token_id
+        i = rfind_tokens(input_ids, {start_id, self._user_end_token_id})
+        if i >= 0 and input_ids[i] == start_id:
+            return False
+        # With reasoning off the model never writes `[/THINK]`, so waiting for
+        # it would leave structured outputs unconstrained.
+        return self._reasoning_disabled_by_prompt(input_ids)
+
+    def _reasoning_disabled_by_prompt(self, input_ids: Sequence[int]) -> bool:
+        """Whether the prompt's `[MODEL_SETTINGS]` block (v15+) turns reasoning off.
+
+        Templates write one block, right before the first user message. Only the
+        last block before that message is read, since an HF tokenizer also turns
+        the markers in message text into special tokens.
+        """
+        start_id, end_id = self._settings_start_token_id, self._settings_end_token_id
+        if start_id is None or end_id is None or self._user_start_token_id is None:
+            return False
+        try:
+            first_user = input_ids.index(self._user_start_token_id)
+            end = rfind_tokens(input_ids, {end_id}, stop=first_user)
+            start = rfind_tokens(input_ids, {start_id}, stop=max(end, 0))
+            if start < 0:
+                return False
+            settings = json.loads(
+                self.model_tokenizer.decode(input_ids[start + 1 : end])
+            )
+        except (ValueError, RecursionError):
+            return False
+        return isinstance(settings, dict) and settings.get("reasoning_effort") == "none"
 
     def _accept_tool_name(self, name: str) -> bool:
         # Once `[ARGS]` or the opening `{` has moved the slot past its name,
