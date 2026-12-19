@@ -551,6 +551,18 @@ def test_window_layout_keeps_the_decode_crossed_window(layout: str):
     assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
 
 
+@pytest.mark.parametrize("window", [32, 33, 34, 128])
+def test_first_complete_window_after_gap(window: int):
+    """An absent earlier window must not hide the first usable boundary."""
+    scheduler = _scheduler([_fa_group(), _swa_group(window=window)], num_blocks=400)
+    prompt = list(range(257))
+    _run(scheduler, _request(prompt))
+    cache = _cache(scheduler)
+    assert any(n.position == 256 and n.state is not None for n in cache.nodes.values())
+    assert _hit(scheduler, prompt) == 256
+    check_cache(cache, quiescent=True)
+
+
 # Eviction by snapshot.
 
 
@@ -998,7 +1010,7 @@ def test_exact_snapshot_hit_uses_held_blocks(layout: str, unit: int, monkeypatch
         b.block_id for b in node.state
     ]
     cache.acquire(request.request_id, hit)
-    assert cache.reqs[request.request_id].tip is node and node.pins == 1
+    assert cache.reqs[request.request_id].current_snapshot is node and node.pins == 1
     scheduler.kv_cache_manager.block_pool.release_cache_held(
         cache.finish_request(request)
     )
@@ -1395,6 +1407,26 @@ def _allocate(scheduler: Scheduler, request: Request, num_new_tokens: int, **kwa
     check_cache(_cache(scheduler))
 
 
+def test_allocate_from_snapshot_hit():
+    """A hit carries the accepted prefix and its parent into allocation."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    manager = scheduler.kv_cache_manager
+    cache = _cache(scheduler)
+    prompt = list(range(65))
+    _run(scheduler, _request(prompt))
+    request = _request(prompt + [100])
+    hit, length, _ = manager.get_computed_blocks(request)
+    assert isinstance(hit, SnapshotHit) and hit.snapshot is not None
+    assert length == 64 and not hit.snapshot.pins
+
+    assert manager.allocate_slots(request, 2, new_computed_blocks=hit) is not None
+    assert cache.reqs[request.request_id].current_snapshot is hit.snapshot
+    assert hit.snapshot.pins == 1
+    request.num_computed_tokens = request.num_tokens
+    manager.free(request)
+    check_cache(cache, quiescent=True)
+
+
 @pytest.mark.parametrize("hybrid", [False, True])
 def test_external_load_after_a_truncated_hit(hybrid: bool):
     """A connector load supersedes the last 16 tokens of a 64-token local hit
@@ -1431,18 +1463,23 @@ def test_external_load_after_a_truncated_hit(hybrid: bool):
     assert not hit_node.alive
     state = cache.reqs[request.request_id]
     if hybrid:
-        assert state.tip is None
+        assert state.current_snapshot is None
     else:
         # The request re-created 64 from its loaded block and added 80.
         assert cut_node is not None and cut_node.alive
-        assert state.tip is not None and state.tip.position == 80
-        assert state.tip.parent is not None and state.tip.parent.parent is cut_node
+        assert (
+            state.current_snapshot is not None and state.current_snapshot.position == 80
+        )
+        assert (
+            state.current_snapshot.parent is not None
+            and state.current_snapshot.parent.parent is cut_node
+        )
     pool.free_blocks(held[2:])
     _allocate(scheduler, request, request.num_tokens - request.num_computed_tokens)
     if hybrid:
         assert not set(cache.nodes) - nodes_before
     else:
-        tip = cache.reqs[request.request_id].tip
+        tip = cache.reqs[request.request_id].current_snapshot
         assert tip is not None and tip.position == 96
     request.status = RequestStatus.FINISHED_ABORTED
     manager.free(request)
@@ -1477,7 +1514,7 @@ def test_duplicate_copies_and_repair():
     assert r2.num_computed_tokens == 64  # 32 hit + 32 computed
     while r2.request_id in scheduler.requests:
         _step(scheduler)
-    tip = cache.reqs[r1.request_id].tip
+    tip = cache.reqs[r1.request_id].current_snapshot
     assert tip is not None and tip.position == 96
     r2_copy = tip.blocks[0][0]
     assert r2_copy.ref_cnt == 0
@@ -2372,7 +2409,7 @@ def test_async_load_extends_the_local_hit(hybrid: bool, mode: str):
         assert all(b.ref_cnt == 0 for b in hit.all_blocks())
     _start_load(scheduler, request, 32)
     if mode == "snapshot":
-        assert cache.reqs[request.request_id].tip is hit
+        assert cache.reqs[request.request_id].current_snapshot is hit
         assert hit.pins == 1 and hit not in cache.eviction.lru
     # All but one free block: the pinned hit (and its retired state, handed
     # out last) survives.
