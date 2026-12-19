@@ -41,6 +41,7 @@ from vllm.model_executor.layers.fused_moe.oracle.int8 import (
 )
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     convert_to_wna16_moe_kernel_format,
+    fit_wna16_group_size,
     make_wna16_moe_kernel,
     make_wna16_moe_quant_config,
     select_wna16_moe_backend,
@@ -356,6 +357,7 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
             quant_config=self.quant_config,
             may_have_zp=not self.is_symmetric,
             may_have_bias=False,
+            group_size=self.group_size,
         )
 
     def create_weights(
@@ -367,13 +369,10 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        group_size = self.group_size
-        group_size_div_factor = 1
-
-        while intermediate_size_per_partition % group_size or hidden_size % group_size:
-            group_size = group_size // 2
-            group_size_div_factor *= 2
-            assert group_size >= 32
+        group_size, group_size_div_factor = fit_wna16_group_size(
+            self.group_size, hidden_size, intermediate_size_per_partition
+        )
+        assert group_size_div_factor == 1 or group_size >= 32
         layer.group_size = group_size
         layer.group_size_div_factor = group_size_div_factor
 

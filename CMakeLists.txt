@@ -1026,6 +1026,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
         "csrc/rocm/moe_w4a8_decode_rdna3.cu")
     endif()
 
+    # The W4A16 MoE prefill kernel is tuned and tested on gfx1151 only; its
+    # device code is only generated for that target.
+    set(VLLM_ROCM_HAS_GFX1151 OFF)
+    if("gfx1151" IN_LIST VLLM_GPU_ARCHES)
+      set(VLLM_ROCM_HAS_GFX1151 ON)
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/rocm/moe_w4a16_prefill_rdna3.cu")
+    endif()
+
     # RDNA attention kernels (gfx1150, gfx1151, gfx1152, gfx1153; RDNA4: gfx1200,
     # gfx1201): the registry here, the kernels in the object libraries linked
     # into _C_stable_libtorch below.
@@ -1094,6 +1103,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   endif()
   if(VLLM_ROCM_HAS_GFX11)
     target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_GFX11)
+  endif()
+  if(VLLM_ROCM_HAS_GFX1151)
+    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_GFX1151)
   endif()
 
   # Set TORCH_TARGET_VERSION for stable ABI compatibility.

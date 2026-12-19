@@ -117,6 +117,16 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "Tensor w2_scale, Tensor? w2_zp) -> ()");
 #endif
 
+#ifdef VLLM_ROCM_GFX1151
+  // Int4-weight x fp16/bf16 MoE grouped GEMM (WMMA) for prefill on gfx1151.
+  rocm_ops.def(
+      "moe_w4a16_prefill_rdna3(Tensor! out, Tensor x, Tensor w, "
+      "Tensor w_scale, Tensor? w_zp, Tensor? topk_weights, "
+      "Tensor sorted_token_ids, Tensor expert_ids, "
+      "Tensor num_tokens_post_padded, int num_valid_tokens, int top_k, "
+      "bool mul_routed_weight) -> ()");
+#endif
+
 #ifdef VLLM_ROCM_RDNA_ATTN
   // RDNA decode attention (gfx1150..gfx1153, RDNA4).
   rocm_ops.def("rdna_decode_configs() -> int[]");
@@ -168,6 +178,9 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
 #endif
 #ifdef VLLM_ROCM_GFX11
   rocm_ops.impl("moe_w4a8_decode_rdna3", TORCH_BOX(&moe_w4a8_decode_rdna3));
+#endif
+#ifdef VLLM_ROCM_GFX1151
+  rocm_ops.impl("moe_w4a16_prefill_rdna3", TORCH_BOX(&moe_w4a16_prefill_rdna3));
 #endif
 #ifdef VLLM_ROCM_RDNA_ATTN
   rocm_ops.impl("rdna_decode_attn", TORCH_BOX(&rdna_decode_attn));

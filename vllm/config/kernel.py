@@ -158,6 +158,7 @@ InTreeMoEBackend = Literal[
     "emulation",
     "rdna3",
     "rdna3_int4_int8",
+    "rdna3_int4_bf16",
     "rdna_hybrid",
 ]
 # Out-of-tree platforms add names via `Platform.get_moe_backends`.
@@ -559,6 +560,10 @@ class KernelConfig:
       on RDNA3/RDNA3.5 (ROCm gfx11) for up to 64 tokens, Triton WNA16
       otherwise; auto-selected for `quantization_config.moe.activation`
       `int8_per_group_32`
+    - "rdna3_int4_bf16": Int4 MoE with fp16/bf16 activations on RDNA3.5
+      (ROCm gfx1151 only): a WMMA grouped GEMM for batches of 16 or more
+      tokens, Triton WNA16 below that; auto-selected there for the int4
+      layers it can run that "rdna_hybrid" does not take
     - "rdna_hybrid": Use the hybrid W4A16 kernels, HIP skinny GEMM for decode
       and Triton for prefill (ROCm gfx115x only, symmetric int4 with
       group size 128)
