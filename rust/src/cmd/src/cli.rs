@@ -1732,13 +1732,17 @@ impl ServeArgs {
     /// resolve `--max-model-len`, the frontend parses it itself, so `auto` is
     /// rejected.
     pub(super) fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
-        self.managed_engine
-            .max_model_len
-            .as_deref()
+        let max_model_len = self.managed_engine.max_model_len.as_deref();
+        max_model_len
             .and_then(parse_human_readable_int)
             .and_then(|n| u32::try_from(n).ok())
             .and_then(NonZeroU32::new)
-            .context("remote --max-model-len must be a positive token count")
+            .with_context(|| {
+                format!(
+                    "remote --max-model-len must be a positive token count, got `{}`",
+                    max_model_len.unwrap_or_default()
+                )
+            })
     }
 
     pub(super) fn to_engine_core_config(

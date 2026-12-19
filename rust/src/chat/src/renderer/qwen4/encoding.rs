@@ -257,7 +257,7 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
     let mut index = 0;
     while index < request.messages.len() {
         let message = &request.messages[index];
-        if writes_no_turn(message) {
+        if message.only_declares_tools() {
             index += 1;
             continue;
         }
@@ -288,7 +288,7 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
             let message = &request.messages[index];
             // Skipped inside the run too, so the tool results around it stay
             // one run.
-            if writes_no_turn(message) {
+            if message.only_declares_tools() {
                 index += 1;
                 continue;
             }
@@ -314,13 +314,6 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
         }
     }
     normalized
-}
-
-/// A developer message that carries only tools writes no turn: its tools are
-/// listed up front.
-fn writes_no_turn(message: &ChatMessage) -> bool {
-    matches!(message, ChatMessage::Developer { content, .. } if content.is_empty())
-        && message.declared_tools().is_some()
 }
 
 fn render_system(
