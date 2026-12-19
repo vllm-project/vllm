@@ -449,6 +449,7 @@ class ReconfigureDistributedRequest(msgspec.Struct):
     new_data_parallel_master_port: int
     new_data_parallel_master_port_list: list[int]
     coord_store_port: int
+    active_dp_ranks: list[int] | None = None
 
 
 class ReconfigureRankType(enum.IntEnum):

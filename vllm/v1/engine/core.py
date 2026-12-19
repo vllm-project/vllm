@@ -1641,6 +1641,13 @@ class EngineCoreProc(EngineCore):
                 ready_msg["num_redundant_experts"] = (
                     vllm_config.parallel_config.eplb_config.num_redundant_experts
                 )
+                ready_msg["data_parallel_size"] = (
+                    vllm_config.parallel_config.data_parallel_size
+                )
+                if vllm_config.parallel_config._active_dp_ranks is not None:
+                    ready_msg["active_dp_ranks"] = list(
+                        vllm_config.parallel_config._active_dp_ranks
+                    )
 
             handshake_socket.send(msgspec.msgpack.encode(ready_msg))
 
@@ -2807,10 +2814,16 @@ class DPEngineCoreProc(EngineCoreProc):
 
         assert dp_size > 1
         assert local_dp_rank is not None
-        assert 0 <= local_dp_rank <= dp_rank < dp_size
+        if parallel_config.enable_elastic_ep:
+            assert local_dp_rank >= 0
+            assert 0 <= dp_rank < parallel_config.elastic_ep_max_dp_size
+        else:
+            assert 0 <= local_dp_rank <= dp_rank < dp_size
 
         self.dp_rank = dp_rank
         self.dp_size = dp_size
+        self.engine_index = dp_rank
+        parallel_config.data_parallel_index = dp_rank
         dp_group, dp_store = parallel_config.stateless_init_dp_group(return_store=True)
         self.dp_group, self.dp_store = dp_group, dp_store
 
@@ -3087,6 +3100,11 @@ class DPEngineCoreProc(EngineCoreProc):
         new_parallel_config = deepcopy(self.vllm_config.parallel_config)
         old_dp_size = new_parallel_config.data_parallel_size
         new_parallel_config.data_parallel_size = reconfig_request.new_data_parallel_size
+        new_parallel_config._active_dp_ranks = (
+            list(reconfig_request.active_dp_ranks)
+            if reconfig_request.active_dp_ranks is not None
+            else None
+        )
         if (
             reconfig_request.new_data_parallel_rank
             != ReconfigureRankType.KEEP_CURRENT_RANK

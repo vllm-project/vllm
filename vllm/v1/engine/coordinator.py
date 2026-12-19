@@ -322,13 +322,35 @@ class DPCoordinatorProc:
                     decoded = msgspec.msgpack.decode(buffer)
                     if (
                         isinstance(decoded, (list, tuple))
-                        and len(decoded) == 2
+                        and len(decoded) in (2, 3)
                         and decoded[0] == "SCALE_ELASTIC_EP"
                     ):
-                        # Handle scale up notification
                         new_engine_count = decoded[1]
+                        active_dp_ranks: list[int] | None = (
+                            list(decoded[2]) if len(decoded) == 3 else None
+                        )
                         current_count = len(self.engines)
-                        if new_engine_count > current_count:
+                        if active_dp_ranks is not None:
+                            required_slots = (
+                                max(active_dp_ranks) + 1 if active_dp_ranks else 0
+                            )
+                            if required_slots > current_count:
+                                for _ in range(required_slots - current_count):
+                                    self.engines.append(EngineState())
+                            elif required_slots < current_count:
+                                self.engines = self.engines[:required_slots]
+                            active_set = set(active_dp_ranks)
+                            for rank_idx in range(len(self.engines)):
+                                if rank_idx not in active_set:
+                                    self.engines[rank_idx] = EngineState()
+                            logger.info(
+                                "DPCoordinator updated active engines to %s "
+                                "(active count: %s, slot span: %s)",
+                                active_dp_ranks,
+                                new_engine_count,
+                                len(self.engines),
+                            )
+                        elif new_engine_count > current_count:
                             for _ in range(new_engine_count - current_count):
                                 self.engines.append(EngineState())
                             # NOTE(yongji): handle the case

@@ -24,6 +24,12 @@ from vllm.distributed import (
     get_tp_group,
     get_world_group,
 )
+from vllm.distributed.elastic_ep.membership import (
+    build_scale_down_ep_rank_mapping,
+    get_active_dp_ranks,
+    is_contiguous_prefix,
+    pair_scale_up_weight_transfers,
+)
 from vllm.distributed.elastic_ep.standby_state import (
     create_standby_groups,
     get_standby_dp_group,
@@ -194,6 +200,7 @@ class ElasticEPScalingExecutor:
             coord_store_port=reconfig_request.coord_store_port,
             use_all2all=use_all2all,
             enable_eplb=parallel_config.enable_eplb,
+            active_dp_ranks=reconfig_request.active_dp_ranks,
         )
 
     @contextmanager
@@ -330,37 +337,37 @@ class ElasticEPScalingExecutor:
     def transfer_weights(self, old_dp_size: int, new_dp_size: int) -> None:
         standby_dp_group = get_standby_dp_group()
         assert standby_dp_group is not None
-        # Broadcast old_dp_size to all workers in standby group
-        if standby_dp_group.rank_in_group < old_dp_size:
-            old_dp_size_tensor = torch.tensor(
-                [old_dp_size], dtype=torch.int64, device="cpu"
-            )
-        else:
-            old_dp_size_tensor = torch.empty(1, dtype=torch.int64, device="cpu")
-        old_dp_size_tensor = standby_dp_group.tcp_store_group.broadcast(
-            old_dp_size_tensor, 0
+        parallel_config = self.worker.vllm_config.parallel_config
+        old_active_dp_ranks = get_active_dp_ranks(parallel_config, old_dp_size)
+        new_active_dp_ranks = (
+            list(self.reconfig_request.active_dp_ranks)
+            if self.reconfig_request is not None
+            and self.reconfig_request.active_dp_ranks is not None
+            else list(range(new_dp_size))
         )
+        old_active_set = set(old_active_dp_ranks)
 
-        num_new_workers = new_dp_size - old_dp_size
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
-
-        # Sender-receiver pairing: the first new_workers % old_dp_size
-        # senders get (k+1) contiguous receivers, the rest get k
-        # receivers.
-        num_dst_per_sender = num_new_workers // old_dp_size
-        remainder = num_new_workers % old_dp_size
-
-        if dp_rank < remainder:
-            recv_begin = dp_rank * (num_dst_per_sender + 1)
-            recv_end = recv_begin + num_dst_per_sender + 1
-        else:
-            recv_begin = (
-                remainder * (num_dst_per_sender + 1)
-                + (dp_rank - remainder) * num_dst_per_sender
+        # Broadcast a fixed-length mask in standby_dp_group dense rank order
+        # (1 = existing rank, 0 = joining rank) so sparse slot layouts pair
+        # senders and receivers identically on every worker.
+        if standby_dp_group.rank_in_group == 0:
+            existing_mask = torch.tensor(
+                [1 if r in old_active_set else 0 for r in new_active_dp_ranks],
+                dtype=torch.int64,
+                device="cpu",
             )
-            recv_end = recv_begin + num_dst_per_sender
+        else:
+            existing_mask = torch.empty(new_dp_size, dtype=torch.int64, device="cpu")
+        existing_mask = standby_dp_group.tcp_store_group.broadcast(existing_mask, 0)
 
-        ranks_to_send = list(range(old_dp_size + recv_begin, old_dp_size + recv_end))
+        existing_group_ranks = [
+            idx for idx, flag in enumerate(existing_mask.tolist()) if flag == 1
+        ]
+        all_group_ranks = list(range(new_dp_size))
+        sender_to_receivers, _ = pair_scale_up_weight_transfers(
+            existing_group_ranks, all_group_ranks
+        )
+        ranks_to_send = sender_to_receivers.get(standby_dp_group.rank_in_group, [])
 
         model = self.worker.model_runner.get_model()
         for new_worker_rank in sorted(ranks_to_send):
@@ -519,6 +526,12 @@ class ElasticEPScalingExecutor:
         new_ep_size = get_ep_group().world_size
 
         parallel_config.data_parallel_size = new_dp_size
+        parallel_config._active_dp_ranks = (
+            None
+            if reconfig_request.active_dp_ranks is None
+            or is_contiguous_prefix(reconfig_request.active_dp_ranks)
+            else list(reconfig_request.active_dp_ranks)
+        )
         if (
             reconfig_request.new_data_parallel_rank
             != ReconfigureRankType.KEEP_CURRENT_RANK
@@ -646,8 +659,15 @@ class ElasticEPScalingExecutor:
         if is_existing_worker:
             self._start_group_cleanup(retired_groups)
 
-    def commit_scale_down(self, new_dp_size: int, removing: bool) -> None:
-        self.perform_scale_down_eplb_reshuffle(new_dp_size)
+    def commit_scale_down(
+        self,
+        new_dp_size: int,
+        removing: bool,
+        new_active_dp_ranks: list[int] | None = None,
+    ) -> None:
+        self.perform_scale_down_eplb_reshuffle(
+            new_dp_size, new_active_dp_ranks=new_active_dp_ranks
+        )
         if removing:
             self.switch_and_remove()
         else:
@@ -659,45 +679,47 @@ class ElasticEPScalingExecutor:
                 self._warm_target_groups(get_dp_group(), get_ep_group())
             self._start_group_cleanup(retired_groups)
 
-    def perform_scale_down_eplb_reshuffle(self, new_dp_size: int) -> None:
+    def perform_scale_down_eplb_reshuffle(
+        self,
+        new_dp_size: int,
+        new_active_dp_ranks: list[int] | None = None,
+    ) -> None:
         eplb_state = self.worker.model_runner.eplb_state
         if eplb_state is not None:
             eplb_state.drain_async()
         parallel_config = self.worker.vllm_config.parallel_config
-        tp_size = parallel_config.tensor_parallel_size
-        old_ep_size = parallel_config.data_parallel_size * tp_size
-        new_ep_size = new_dp_size * tp_size
-        rank_mapping = {
-            old_ep_rank: old_ep_rank if old_ep_rank < new_ep_size else -1
-            for old_ep_rank in range(old_ep_size)
-        }
+        ep_ranks_per_dp = (
+            parallel_config.tensor_parallel_size
+            * parallel_config.prefill_context_parallel_size
+        )
+        old_active_dp_ranks = get_active_dp_ranks(parallel_config)
+        target_active_dp_ranks = (
+            list(new_active_dp_ranks)
+            if new_active_dp_ranks is not None
+            else list(range(new_dp_size))
+        )
+        rank_mapping = build_scale_down_ep_rank_mapping(
+            old_active_dp_ranks, target_active_dp_ranks, ep_ranks_per_dp
+        )
         self._perform_eplb_reshuffle(rank_mapping=rank_mapping)
 
     def prepare_new_worker(self) -> None:
         dp_group = get_dp_group()
         assert isinstance(dp_group, StatelessGroupCoordinator)
         new_dp_size = dp_group.world_size
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
 
-        # Receive old_dp_size broadcasted during transfer_weights
-        old_dp_size_tensor = torch.empty(1, dtype=torch.int64, device="cpu")
-        old_dp_size_tensor = dp_group.tcp_store_group.broadcast(old_dp_size_tensor, 0)
-        old_dp_size = int(old_dp_size_tensor[0].item())
+        # Receive existing-rank mask broadcasted during transfer_weights
+        existing_mask = torch.empty(new_dp_size, dtype=torch.int64, device="cpu")
+        existing_mask = dp_group.tcp_store_group.broadcast(existing_mask, 0)
 
-        # Calculate which existing worker will send to this new worker
-        num_new_workers = new_dp_size - old_dp_size
-        new_worker_idx = dp_rank - old_dp_size
-        num_dst_per_sender = num_new_workers // old_dp_size
-        remainder = num_new_workers % old_dp_size
-
-        if new_worker_idx < remainder * (num_dst_per_sender + 1):
-            sender_rank = new_worker_idx // (num_dst_per_sender + 1)
-        else:
-            sender_rank = (
-                remainder
-                + (new_worker_idx - remainder * (num_dst_per_sender + 1))
-                // num_dst_per_sender
-            )
+        existing_group_ranks = [
+            idx for idx, flag in enumerate(existing_mask.tolist()) if flag == 1
+        ]
+        all_group_ranks = list(range(new_dp_size))
+        _, receiver_to_sender = pair_scale_up_weight_transfers(
+            existing_group_ranks, all_group_ranks
+        )
+        sender_rank = receiver_to_sender[dp_group.rank_in_group]
 
         model = self.worker.model_runner.get_model()
         expert_weights = [

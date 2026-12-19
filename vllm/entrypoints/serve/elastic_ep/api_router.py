@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from vllm.distributed.elastic_ep.external_elastic_ep import ExternalElasticEPScalePhase
+from vllm.distributed.elastic_ep.membership import validate_removed_dp_ranks_input
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.serve.elastic_ep.middleware import get_scaling_elastic_ep
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
@@ -33,6 +34,7 @@ router = APIRouter()
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.REQUEST_TIMEOUT.value: {"model": ErrorResponse},
         HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
+        HTTPStatus.NOT_IMPLEMENTED.value: {"model": ErrorResponse},
     },
 )
 async def scale_elastic_ep(raw_request: Request):
@@ -43,26 +45,44 @@ async def scale_elastic_ep(raw_request: Request):
 
     new_data_parallel_size = body.get("new_data_parallel_size")
     drain_timeout = body.get("drain_timeout", 120)  # Default 2 minutes
+    removed_dp_ranks = body.get("removed_dp_ranks")
 
     if new_data_parallel_size is None:
         raise HTTPException(
             status_code=400, detail="new_data_parallel_size is required"
         )
 
-    if not isinstance(new_data_parallel_size, int) or new_data_parallel_size <= 0:
+    if (
+        isinstance(new_data_parallel_size, bool)
+        or not isinstance(new_data_parallel_size, int)
+        or new_data_parallel_size <= 0
+    ):
         raise HTTPException(
             status_code=400,
             detail="new_data_parallel_size must be a positive integer",
         )
 
-    if not isinstance(drain_timeout, int) or drain_timeout <= 0:
+    if (
+        isinstance(drain_timeout, bool)
+        or not isinstance(drain_timeout, int)
+        or drain_timeout <= 0
+    ):
         raise HTTPException(
             status_code=400, detail="drain_timeout must be a positive integer"
         )
 
+    try:
+        removed_dp_ranks = validate_removed_dp_ranks_input(removed_dp_ranks)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
     client = engine_client(raw_request)
     try:
-        await client.scale_elastic_ep(new_data_parallel_size, drain_timeout)
+        await client.scale_elastic_ep(
+            new_data_parallel_size,
+            drain_timeout,
+            removed_dp_ranks=removed_dp_ranks,
+        )
         return JSONResponse(
             {
                 "message": f"Scaled to {new_data_parallel_size} data parallel engines",
@@ -76,6 +96,8 @@ async def scale_elastic_ep(raw_request: Request):
         ) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    except NotImplementedError as e:
+        raise HTTPException(status_code=501, detail=str(e)) from e
     except Exception as e:
         logger.error("Scale failed: %s", e)
         raise HTTPException(status_code=500, detail="Scale failed") from e

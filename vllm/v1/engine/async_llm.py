@@ -1449,23 +1449,61 @@ class AsyncLLM(EngineClient):
             raise
 
     async def scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int = 300
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int = 300,
+        removed_dp_ranks: list[int] | None = None,
     ):
         """Scale the elastic EP data parallel size."""
         async with self._elastic_ep_lock:
-            await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
+            await self._scale_elastic_ep(
+                new_data_parallel_size,
+                drain_timeout,
+                removed_dp_ranks=removed_dp_ranks,
+            )
 
     async def _scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int,
+        removed_dp_ranks: list[int] | None = None,
     ) -> None:
+        from vllm.distributed.elastic_ep.membership import (
+            check_sparse_backend_support,
+            get_active_dp_ranks,
+            is_contiguous_prefix,
+            resolve_elastic_ep_membership,
+        )
+
         parallel_config = self.vllm_config.parallel_config
         old_data_parallel_size = parallel_config.data_parallel_size
+        cur_active_dp_ranks = get_active_dp_ranks(
+            parallel_config, old_data_parallel_size
+        )
+        # Defer elastic_ep_max_dp_size enforcement to prepare_elastic_ep so
+        # callers/tests mocking prepare_elastic_ep keep the same call order.
+        max_dp_size = max(
+            old_data_parallel_size,
+            new_data_parallel_size,
+            getattr(parallel_config, "elastic_ep_max_dp_size", None) or 0,
+        )
+        new_active_dp_ranks, _, resolved_removed_dp_ranks = (
+            resolve_elastic_ep_membership(
+                cur_active_dp_ranks,
+                new_data_parallel_size,
+                max_dp_size,
+                removed_dp_ranks=removed_dp_ranks,
+            )
+        )
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
                 "Data parallel size is already %s, skipping scale",
                 new_data_parallel_size,
             )
             return
+        check_sparse_backend_support(
+            getattr(parallel_config, "all2all_backend", None), new_active_dp_ranks
+        )
 
         # recreate stat loggers before the new engines start: they send
         # scheduler stats as soon as they come up.
@@ -1475,7 +1513,7 @@ class AsyncLLM(EngineClient):
             # unregister during initialization. Need to understand
             # the intended behavior here better.
             self.logger_manager = self._new_logger_manager(
-                engine_idxs=list(range(new_data_parallel_size))
+                engine_idxs=list(new_active_dp_ranks)
             )
             # Update the mutable ref so output_handler picks up the
             # new logger without creating a circular reference via self.
@@ -1483,7 +1521,10 @@ class AsyncLLM(EngineClient):
                 self._logger_ref[0] = self.logger_manager
             self.logger_manager.log_engine_initialized()
 
-        await self.engine_core.prepare_elastic_ep(new_data_parallel_size)
+        await self.engine_core.prepare_elastic_ep(
+            new_data_parallel_size,
+            removed_dp_ranks=resolved_removed_dp_ranks or None,
+        )
 
         set_scaling_elastic_ep(True)
         if envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:
@@ -1491,8 +1532,7 @@ class AsyncLLM(EngineClient):
 
         rank_will_retire = (
             parallel_config.data_parallel_external_lb
-            and new_data_parallel_size < old_data_parallel_size
-            and parallel_config.data_parallel_rank >= new_data_parallel_size
+            and parallel_config.data_parallel_rank in resolved_removed_dp_ranks
         )
         if rank_will_retire:
             set_elastic_ep_rank_retired(True)
@@ -1501,6 +1541,11 @@ class AsyncLLM(EngineClient):
         try:
             await self.engine_core.commit_elastic_ep()
             parallel_config.data_parallel_size = new_data_parallel_size
+            parallel_config._active_dp_ranks = (
+                None
+                if is_contiguous_prefix(new_active_dp_ranks)
+                else new_active_dp_ranks
+            )
             commit_succeeded = True
             if rank_will_retire:
                 logger.info(

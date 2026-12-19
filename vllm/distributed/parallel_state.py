@@ -1897,15 +1897,17 @@ def _validate_default_pg_for_split_group() -> None:
 def _init_elastic_ep_world(
     config, local_rank: int, backend: str, rank: int, world_size: int
 ) -> None:
+    from vllm.distributed.elastic_ep.membership import build_active_global_ranks
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
     global _WORLD, _NODE_COUNT
     assert _WORLD is None, "world group already initialized"
     parallel_config = config.parallel_config
     global_rank = parallel_config.data_parallel_rank * world_size + rank
-    global_world_size = parallel_config.world_size_across_dp
-    all_ranks = list(range(global_world_size))
-    group_ranks = [all_ranks[i : i + 1] for i in range(global_world_size)]
+    active_dp_ranks = parallel_config.get_active_dp_ranks()
+    all_ranks = build_active_global_ranks(active_dp_ranks, world_size)
+    global_world_size = len(all_ranks)
+    group_ranks = [[r] for r in all_ranks]
     if global_rank in all_ranks:
         group_ranks = [all_ranks]
     coord_store = get_cached_tcp_store_client(
@@ -2251,7 +2253,11 @@ def initialize_model_parallel(
     # otherwise it will cause deadlock.
     # to get group_ranks for each dimension, transpose that dimension to the
     # last dimension, then reshape to 2D, then unbind the last dimension
-    all_ranks = torch.arange(world_size).reshape(
+    if enable_elastic_ep:
+        all_ranks_1d = torch.tensor(get_world_group().ranks, dtype=torch.int64)
+    else:
+        all_ranks_1d = torch.arange(world_size)
+    all_ranks = all_ranks_1d.reshape(
         -1,
         data_parallel_size,
         pipeline_model_parallel_size,

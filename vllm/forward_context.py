@@ -92,7 +92,7 @@ class DPMetadata:
             or parallel_config.use_sequence_parallel_moe
         )
         assert parallel_config.is_moe_model is not False
-        dp_rank = parallel_config.data_parallel_rank
+        dp_rank = parallel_config.dp_group_rank
         batchsize = num_tokens
 
         # If num_tokens_across_dp is None, it will be computed by all_reduce

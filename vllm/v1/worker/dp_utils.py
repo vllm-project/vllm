@@ -62,7 +62,7 @@ def _run_ar(
     parallel_config: ParallelConfig,
 ) -> torch.Tensor:
     dp_size = parallel_config.data_parallel_size
-    dp_rank = parallel_config.data_parallel_rank
+    dp_rank = parallel_config.dp_group_rank
     device, group = _get_device_and_group(parallel_config)
     # Populate this rank's contribution on CPU to reduce GPU syncs.
     pin_memory = PIN_MEMORY and torch.device(device).type == "cuda"

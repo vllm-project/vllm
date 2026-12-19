@@ -596,6 +596,11 @@ class ParallelConfig:
     """Port of the coordination TCPStore. Can be set by the API server; workers
     connect as clients to exchange self-picked group ports at runtime."""
 
+    _active_dp_ranks: list[int] | None = None
+    """Sorted list of currently active DP rank slots when Elastic EP operates
+    with sparse rank membership. `None` implies contiguous
+    `[0..data_parallel_size-1]`."""
+
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
@@ -1003,7 +1008,7 @@ class ParallelConfig:
         )
 
         key = "dp_master_port"
-        if self.data_parallel_rank == 0:
+        if self.dp_group_rank == 0:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.bind((self.data_parallel_master_ip, 0))
             s.listen()
@@ -1012,6 +1017,19 @@ class ParallelConfig:
             return port, s
         else:
             return int(store.get(key).decode()), None
+
+    def get_active_dp_ranks(self) -> list[int]:
+        """Return sorted active DP rank slot IDs."""
+        if self._active_dp_ranks is not None:
+            return list(self._active_dp_ranks)
+        return list(range(self.data_parallel_size))
+
+    @property
+    def dp_group_rank(self) -> int:
+        """Dense rank index in `[0, data_parallel_size)` for collective tensors."""
+        if self._active_dp_ranks is not None:
+            return self._active_dp_ranks.index(self.data_parallel_rank)
+        return self.data_parallel_rank
 
     @overload
     def stateless_init_dp_group(
@@ -1040,7 +1058,7 @@ class ParallelConfig:
         return stateless_init_torch_distributed_process_group(
             self.data_parallel_master_ip,
             port,
-            self.data_parallel_rank,
+            self.dp_group_rank,
             self.data_parallel_size,
             backend="gloo",
             return_store=return_store,
@@ -1251,6 +1269,7 @@ class ParallelConfig:
             "data_parallel_master_port",
             "_data_parallel_master_port_list",
             "_coord_store_port",
+            "_active_dp_ranks",
             "data_parallel_rpc_port",
             "data_parallel_coordinator_startup_timeout_seconds",
             "rank",
@@ -1345,7 +1364,13 @@ class ParallelConfig:
                     self._data_parallel_master_port_list.pop()
                 )
 
-            if not (0 <= self.data_parallel_rank < self.data_parallel_size):
+            if self._active_dp_ranks is not None:
+                if self.data_parallel_rank not in self._active_dp_ranks:
+                    raise ValueError(
+                        f"data_parallel_rank ({self.data_parallel_rank}) "
+                        f"must be in active DP ranks {self._active_dp_ranks}"
+                    )
+            elif not (0 <= self.data_parallel_rank < self.data_parallel_size):
                 raise ValueError(
                     f"data_parallel_rank ({self.data_parallel_rank})"
                     f" must be in the range [0, {self.data_parallel_size})"

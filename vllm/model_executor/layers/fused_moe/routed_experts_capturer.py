@@ -118,11 +118,15 @@ class RoutedExpertsCapturer:
             dtype=torch.int32,
             device=current_platform.device_type,
         )
-        self.dp_rank = vllm_config.parallel_config.data_parallel_rank
+        self._parallel_config = vllm_config.parallel_config
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.restore_rows: Callable[[torch.Tensor, ForwardContext], torch.Tensor] = (
             self._restore_local_topk_ids
         )
+
+    @property
+    def dp_rank(self) -> int:
+        return self._parallel_config.dp_group_rank
 
     def set_capture_layers(self, layer_ids: list[int]) -> None:
         """Keep one row per bound layer visit, in layer-visit order."""
