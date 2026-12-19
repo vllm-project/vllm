@@ -172,29 +172,24 @@ def _count_expert_num_tokens(
     num_experts,
     topk_numel,
     expert_map,
-    HAS_EXPERT_MAP: tl.constexpr,
+    BLOCK_E: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SINGLE_BLOCK: tl.constexpr,
 ):
-    curr_expert = tl.program_id(0)
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    ids = tl.load(topk_ids_ptr + offsets, offsets < topk_numel, -1)
+    if expert_map is not None:
+        ids = tl.load(expert_map + ids, ids >= 0, -1)
 
-    offsets = tl.arange(0, BLOCK_SIZE)
-    topk_ids_ptrs = topk_ids_ptr + offsets
-
-    acc = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
-    for x in range(tl.cdiv(topk_numel, BLOCK_SIZE)):
-        mask = offsets < (topk_numel - x * BLOCK_SIZE)
-        expert_ids = tl.load(topk_ids_ptrs, mask=mask, other=-1)
-        if HAS_EXPERT_MAP:
-            expert_map_ptrs = expert_map + expert_ids
-            expert_map_mask = expert_ids >= 0
-            expert_ids = tl.load(expert_map_ptrs, mask=expert_map_mask, other=-1)
-
-        has_curr_expert = tl.where(expert_ids == curr_expert, 1, 0)
-        acc = acc + has_curr_expert
-        topk_ids_ptrs += BLOCK_SIZE
-
-    if curr_expert < num_experts:
-        tl.store(expert_num_tokens_ptr + curr_expert, tl.sum(acc))
+    valid = (ids >= 0) & (ids < num_experts)
+    counts = tl.histogram(ids.to(tl.int32), BLOCK_E, mask=valid)
+    experts = tl.arange(0, BLOCK_E)
+    if SINGLE_BLOCK:
+        tl.store(expert_num_tokens_ptr + experts, counts, experts < num_experts)
+    else:
+        tl.atomic_add(
+            expert_num_tokens_ptr + experts, counts, counts != 0, sem="relaxed"
+        )
 
 
 def count_expert_num_tokens(
@@ -215,22 +210,25 @@ def count_expert_num_tokens(
 
     """
     assert topk_ids.dtype.is_signed, "The kernel uses -1 to represent invalid topk_ids"
-    expert_num_tokens = torch.empty(
-        (num_local_experts), device=topk_ids.device, dtype=torch.int32
+    # One block can write all bins directly, including for empty inputs.
+    n = topk_ids.numel()
+    single = n <= 2048
+    expert_num_tokens = (torch.empty if single else torch.zeros)(
+        num_local_experts, device=topk_ids.device, dtype=torch.int32
     )
 
-    grid = num_local_experts
-    BLOCK_SIZE = min(topk_ids.numel(), 1024)
-    BLOCK_SIZE = triton.next_power_of_2(BLOCK_SIZE)
-
+    block_size = 2048 if single else 256
+    grid = 1 if single else triton.cdiv(n, block_size)
     _count_expert_num_tokens[(grid,)](
         topk_ids,
         expert_num_tokens,
         num_local_experts,
-        topk_ids.numel(),
+        n,
         expert_map,
-        HAS_EXPERT_MAP=expert_map is not None,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_E=triton.next_power_of_2(num_local_experts),
+        BLOCK_SIZE=block_size,
+        SINGLE_BLOCK=single,
+        num_warps=8 if single else 1,
     )
 
     return expert_num_tokens

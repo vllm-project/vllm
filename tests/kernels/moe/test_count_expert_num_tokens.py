@@ -147,3 +147,11 @@ def test_compute_expert_num_tokens_from_numel(
         ep_size=ep_size,
         topk_ids_dtype=topk_ids_dtype,
     )
+
+
+def test_count_with_padding_and_non_power_of_two_experts():
+    ids = torch.tensor([[0, -1, 1, 2]], dtype=torch.int32, device=DEVICE).repeat(257, 1)
+    expert_map = torch.tensor([2, -1, 0, 1], dtype=torch.int32, device=DEVICE)
+    counts = count_expert_num_tokens(ids, 3, expert_map)
+    expected = torch.tensor([257, 0, 257], dtype=torch.int32, device=DEVICE)
+    torch.testing.assert_close(counts, expected)
