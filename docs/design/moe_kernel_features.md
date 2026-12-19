@@ -84,6 +84,12 @@ HPC fused MoE does not implement this clamp. Models requiring a SwiGLU limit
 exclude HPC during kernel selection; explicitly requesting HPC fails rather
 than silently running an unclamped activation.
 
+On Hopper (SM90), `--moe-backend deep_gemm_mega_moe` supports SiTU with
+MXFP4 routed weights and FP8 activations, including Kimi-K3.1. The SM90
+block-FP8 weight format supports SwiGLU only. MegaMoE expert dispatch and
+combine require a node-local NVLink domain; larger models can use pipeline
+parallelism across nodes with an expert-parallel group inside each node.
+
 ROCm AITER fused MoE applies this clamp to FP8 experts (block, per-tensor and
 per-channel weight scales) from AITER v0.1.30
 ([ROCm/aiter#7019](https://github.com/ROCm/aiter/pull/7019)). With an older
