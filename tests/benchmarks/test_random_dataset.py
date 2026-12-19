@@ -9,6 +9,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from vllm.benchmarks.datasets import (
     RandomDataset,
+    RandomDatasetForReranking,
     RandomMultiModalDataset,
     SampleRequest,
 )
@@ -135,6 +136,42 @@ def test_random_dataset_different_seeds(
         output_len=p.output_len,
     )
     assert a != b
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize(
+    ("num_requests", "is_reranker", "batch_sizes"),
+    [
+        (10, True, [6, 6]),  # One query plus five documents.
+        (10, False, [5, 5]),
+        (8, False, [5, 3]),
+        (11, False, [5, 4, 2]),  # Avoid a query-only final batch.
+    ],
+)
+def test_random_rerank_batch_sizes(
+    hf_tokenizer: PreTrainedTokenizerBase,
+    num_requests: int,
+    is_reranker: bool,
+    batch_sizes: list[int],
+) -> None:
+    requests = RandomDatasetForReranking(random_seed=0).sample(
+        tokenizer=hf_tokenizer,
+        num_requests=num_requests,
+        input_len=64,
+        batchsize=5,
+        is_reranker=is_reranker,
+    )
+    assert [len(req.prompt) for req in requests] == batch_sizes
+
+
+@pytest.mark.benchmark
+def test_random_rerank_requires_a_document_per_query(
+    hf_tokenizer: PreTrainedTokenizerBase,
+) -> None:
+    with pytest.raises(ValueError, match="at least one document"):
+        RandomDatasetForReranking().sample(
+            tokenizer=hf_tokenizer, num_requests=3, batchsize=2, is_reranker=False
+        )
 
 
 # -----------------------------

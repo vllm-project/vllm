@@ -60,12 +60,20 @@ pub fn generate_random_rerank_dataset(
     // One query length for the whole run, like Python.
     let query_len = sample(&mut rng, range_ratio.input_bounds(query_len_param));
 
-    // --no-reranker folds the query into the first batch slot.
+    let num_batches = num_requests.div_ceil(batch_size);
     let (num_docs, docs_per_batch, doc_len_param) = if is_reranker {
         let doc_len = real_input_len.saturating_sub(query_len).saturating_sub(n_sep_tokens);
         (num_requests, batch_size, doc_len)
     } else {
-        (num_requests - 1, batch_size - 1, real_input_len)
+        // Embedding models encode a separate query in every batch.
+        let num_docs = num_requests - num_batches;
+        if num_docs < num_batches {
+            return Err(BenchError::Config(
+                "--no-reranker requires room for a query and at least one document in every batch"
+                    .into(),
+            ));
+        }
+        (num_docs, batch_size - 1, real_input_len)
     };
     if doc_len_param == 0 {
         return Err(BenchError::Config(format!(
@@ -108,10 +116,14 @@ pub fn generate_random_rerank_dataset(
 
     // Batch documents; every request is [query, doc1, doc2, ...].
     let rid_prefix = request_id_prefix.to_string();
-    let requests = docs
-        .chunks(docs_per_batch)
-        .enumerate()
-        .map(|(batch_idx, batch)| {
+    let mut remaining = docs.as_slice();
+    let requests = (0..num_batches)
+        .map(|batch_idx| {
+            // Leave one document per remaining batch, even for a one-slot tail.
+            let batches_left = num_batches - batch_idx - 1;
+            let size = docs_per_batch.min(remaining.len() - batches_left);
+            let (batch, rest) = remaining.split_at(size);
+            remaining = rest;
             let query_contrib = if is_reranker {
                 (query_input_len + n_sep_tokens) * batch.len()
             } else {
@@ -170,11 +182,25 @@ mod tests {
     #[test]
     fn test_random_rerank_no_reranker_mode() {
         let tok = test_tokenizer();
-        // no-reranker: query occupies first slot; 5 non-query docs in batches of 2
-        let reqs = generate_random_rerank_dataset(&tok, 6, 64, fixed_ratio(), 0, "t-", 3, false)
-            .expect("generation should succeed");
-        // 6-1=5 docs, batches of 3-1=2 -> 3 requests
-        assert_eq!(reqs.len(), 3);
-        assert_eq!(reqs[0].prompt_list.as_ref().unwrap().len(), 3);
+        let ratio = fixed_ratio();
+        for (n, batch_size, expected) in [
+            (6, 3, vec![3, 3]),
+            (8, 5, vec![5, 3]),
+            (11, 5, vec![5, 4, 2]),
+        ] {
+            let reqs =
+                generate_random_rerank_dataset(&tok, n, 64, ratio, 0, "t-", batch_size, false)
+                    .unwrap();
+            let sizes: Vec<_> =
+                reqs.iter().map(|r| r.prompt_list.as_ref().unwrap().len()).collect();
+            assert_eq!(sizes, expected);
+        }
+    }
+
+    #[test]
+    fn test_random_rerank_requires_a_document_per_query() {
+        let tok = test_tokenizer();
+        let result = generate_random_rerank_dataset(&tok, 3, 64, fixed_ratio(), 0, "t-", 2, false);
+        assert!(matches!(result, Err(BenchError::Config(_))));
     }
 }
