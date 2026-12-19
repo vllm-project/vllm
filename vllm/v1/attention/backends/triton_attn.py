@@ -19,7 +19,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import cdiv, next_power_of_2
-from vllm.utils.torch_utils import get_dtype_size
+from vllm.utils.torch_utils import async_tensor_h2d, get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -88,6 +88,7 @@ class TritonAttentionMetadata:
     scheduler_metadata: torch.Tensor | None = None
     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
     mm_prefix_range_tensor: torch.Tensor | None = None
+    set_state_lens: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
 
@@ -290,6 +291,12 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             attn_metadata.mm_prefix_range = mm_ranges
             attn_metadata.mm_prefix_range_tensor = compute_mm_prefix_range_tensor(
                 mm_ranges, num_reqs, seq_lens.device
+            )
+        set_states = common_attn_metadata.mm_req_set_states
+        if set_states:
+            states = [set_states.get(i, -1) for i in range(num_reqs)]
+            attn_metadata.set_state_lens = async_tensor_h2d(
+                states, dtype=torch.int32, device=seq_lens.device
             )
 
         rswa_prefix_lens = common_attn_metadata.rswa_prefix_lens
@@ -744,6 +751,7 @@ class TritonAttentionImpl(AttentionImpl):
             sinks=self.sinks,
             output_scale=output_scale,
             mm_prefix_range=mm_prefix_range_tensor,
+            set_state_lens=attn_metadata.set_state_lens,
             rswa_prefix_lens=attn_metadata.rswa_prefix_lens,
             rswa_window=attn_metadata.rswa_window,
             kv_quant_mode=self._kv_quant_mode,
