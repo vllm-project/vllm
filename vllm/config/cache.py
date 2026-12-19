@@ -4,7 +4,15 @@
 from collections.abc import Callable
 from dataclasses import field
 from functools import cache
-from typing import Any, ClassVar, Literal, Protocol, get_args, runtime_checkable
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Literal,
+    Protocol,
+    get_args,
+    runtime_checkable,
+)
 
 import torch
 from pydantic import Field, field_validator, model_validator
@@ -191,6 +199,7 @@ MambaSSMDType = Literal["auto", "float32", "float16", "bfloat16", "int8", "fp8"]
 QUANTIZED_MAMBA_SSM_DTYPES: tuple[str, ...] = ("int8", "fp8")
 """SSM state dtypes stored with an FP32 scale per state row."""
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
+PrefixMatchUnit = Annotated[int, Field(gt=0)] | Literal["auto"]
 KVOffloadingBackend = Literal["native", "lmcache"]
 
 
@@ -217,7 +226,7 @@ class CacheConfig:
     set the value is final and read with `get_resolved_kv_cache_layout`,
     which raises on `None`. Tests and standalone tools may pre-set a value,
     which resolution then honors as-is."""
-    prefix_match_unit: int | None = Field(default=None, gt=0)
+    prefix_match_unit: PrefixMatchUnit | None = None
     """The finest token boundary (in tokens) a prefix-cache hit can land on.
 
     Prefix-cache keys are computed every `prefix_match_unit` tokens. It can
@@ -226,6 +235,11 @@ class CacheConfig:
     `block_size` is divisible by it, enabling cache hits at boundaries
     inside a physical block. It controls matching granularity only, not how
     often states are stored.
+
+    Set to `"auto"` to automatically select a sub-block granularity at
+    startup after the physical KV cache block sizes are determined (falls
+    back to default block-aligned matching when sub-block hits are not
+    applicable).
 
     An explicit value fails at startup if prefix-cache hits would fall back
     to the scheduler block size (for example, when a sliding-window group

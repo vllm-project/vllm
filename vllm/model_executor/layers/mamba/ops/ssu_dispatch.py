@@ -136,7 +136,7 @@ def get_replayssm_align_block_size(cache_config: CacheConfig, block_size: int) -
     step start from the exact cached state; with a unit that is a multiple of
     the ring length this adds no flushes.
     """
-    if cache_config.prefix_match_unit is None:
+    if not isinstance(cache_config.prefix_match_unit, int):
         return block_size
     return math.gcd(block_size, cache_config.prefix_match_unit)
 

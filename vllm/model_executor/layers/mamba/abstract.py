@@ -213,6 +213,8 @@ def get_mamba_prefill_checkpoint_grid(
         alignment = get_mamba_prefill_checkpoint_alignment(vllm_config)
     assert alignment is not None
     cache_config = vllm_config.cache_config
+    if cache_config.prefix_match_unit == "auto":
+        return alignment
     if cache_config.prefix_match_unit is not None:
         return lcm(cache_config.prefix_match_unit, alignment)
     assert cache_config.mamba_block_size is not None
