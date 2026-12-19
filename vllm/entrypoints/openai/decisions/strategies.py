@@ -1170,6 +1170,7 @@ class JointSchemaStrategy(ReadStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
         ):
             pass
         if result is None:
@@ -1481,6 +1482,7 @@ class D3Strategy(ReadStrategy):
                 lora_request=lora_request,
                 trace_headers=trace_headers,
                 priority=priority,
+                data_parallel_rank=data_parallel_rank,
             ):
                 pass
             if result is None:

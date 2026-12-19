@@ -699,6 +699,21 @@ async def test_joint_schema_reads_every_question_at_once(joint_schema):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("header,rank", [(None, None), ("1", 1)])
+async def test_joint_schema_read_keeps_data_parallel_rank(joint_schema, header, rank):
+    """The X-data-parallel-rank header pins the pooling read to that rank."""
+    serving, engine, _ = joint_schema
+    headers = [] if header is None else [(b"x-data-parallel-rank", header.encode())]
+    response = await serving.create_decision(
+        StructuredDecisionRequest(**JOINT_SCHEMA_REQUEST),
+        Request({"type": "http", "headers": headers}),
+    )
+    assert isinstance(response, StructuredDecisionResponse)
+    engine.encode.assert_called_once()
+    assert engine.encode.call_args.kwargs["data_parallel_rank"] == rank
+
+
+@pytest.mark.asyncio
 async def test_joint_schema_rejects_instructions(joint_schema):
     serving, engine, _ = joint_schema
     response = await serving.create_decision(
@@ -1006,6 +1021,22 @@ async def test_decisions_serving_unlabeled_choices_exceed_label_limit(d3):
     assert isinstance(answer, ChoiceAnswer)
     assert len(answer.probabilities) == 40
     assert math.fsum(p.probability for p in answer.probabilities) == pytest.approx(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header,rank", [(None, None), ("1", 1)])
+async def test_d3_reads_keep_data_parallel_rank(d3, header, rank):
+    """The X-data-parallel-rank header pins every question's read to that rank."""
+    serving, engine, _ = d3
+    headers = [] if header is None else [(b"x-data-parallel-rank", header.encode())]
+    response = await serving.create_decision(
+        StructuredDecisionRequest(**D3_REQUEST),
+        Request({"type": "http", "headers": headers}),
+    )
+    assert isinstance(response, StructuredDecisionResponse)
+    assert engine.encode.call_count == 3
+    ranks = [call.kwargs["data_parallel_rank"] for call in engine.encode.call_args_list]
+    assert ranks == [rank] * 3
 
 
 @pytest.mark.asyncio
