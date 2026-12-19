@@ -954,6 +954,8 @@ steps:
   device: h100
   num_devices: 1
   source_file_dependencies:
+  - cmake/external_projects/flashmla.cmake
+  - vllm/v1/attention/ops/flashmla.py
   - vllm/models/deepseek_v41/nvidia/
   - vllm/models/deepseek_v41/attention.py
   - vllm/models/deepseek_v41/common/
