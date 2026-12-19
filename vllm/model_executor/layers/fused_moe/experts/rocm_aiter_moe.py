@@ -292,7 +292,7 @@ def aiter_moe_pads(
     So both stage 1 kernels expect the undoubled pad. Recheck these lines on an
     AITER bump.
     """
-    if activation == MoEActivation.SITU:
+    if activation in (MoEActivation.SITU, MoEActivation.RELU2_NO_MUL):
         return hidden_pad, intermediate_pad
     double = (
         tp_size == 1
@@ -624,6 +624,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             MoEActivation.SITU,
             MoEActivation.SWIGLUOAI,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+            MoEActivation.RELU2_NO_MUL,
         ]
 
     @staticmethod
@@ -713,6 +714,10 @@ class AiterUnquantizedExperts(AiterExperts):
     """Unquantized (bf16/fp16) weights and activations."""
 
     _AITER_QUANT_TYPE = AiterQuantType.NO
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
 
     @staticmethod
     def is_supported_config(
@@ -986,6 +991,10 @@ class AiterMxfp4Experts(AiterExperts):
         return True
 
     @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
@@ -1022,17 +1031,33 @@ class AiterMxfp4Experts(AiterExperts):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        if moe_config.activation == MoEActivation.RELU2_NO_MUL and (
+        is_relu2 = moe_config.activation == MoEActivation.RELU2_NO_MUL
+        if is_relu2 and (
             rocm_aiter_ops.get_aiter_activation_type("relu2") is None
             or moe_config.in_dtype != torch.bfloat16
             or moe_config.has_bias
+            or cls.executed_activation_key(weight_key, activation_key) == kMxfp8Dynamic
         ):
             return False, "kernel supports ReLU² only with bf16 activations, no bias"
+        if (
+            is_relu2
+            and moe_config.moe_parallel_config.use_ep
+            and not cls._supports_relu2_expert_parallel()
+        ):
+            return False, (
+                "kernel does not support relu2 with expert-parallelism: "
+                "combining a non-None expert_mask with the relu2 CK-Tile "
+                "stage2 GEMM causes a GPU memory fault (reproduced on "
+                "gfx950); use a non-EP deployment or AITER_MXFP4_BF16 "
+                "without EP instead"
+            )
         supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
         if not supported:
             return supported, reason
+        if is_relu2:
+            return True, None
         executed_key = cls.executed_activation_key(weight_key, activation_key)
         # This class also implements the distinct MXFP4-activation backend.
         if executed_key != kMxfp4Dynamic:
@@ -1043,9 +1068,16 @@ class AiterMxfp4Experts(AiterExperts):
                 return False, "this model or layout keeps its AITER activation policy"
         return True, None
 
-    @staticmethod
-    def _supports_no_act_and_mul() -> bool:
-        return True
+    @classmethod
+    def _supports_relu2_expert_parallel(cls) -> bool:
+        """Whether this class's relu2 kernel path is safe under
+        expert-parallelism. The shared AiterMxfp4Experts.apply() path hits a
+        real GPU memory fault (moe_cktile2stages_gemm2, reproduced on
+        gfx950) when combining relu2 with a non-None expert_mask; subclasses
+        with a different, verified EP-safe relu2 kernel (e.g. Ergo's
+        rocm_aiter_relu2_mxfp4_routes) should override this to True.
+        """
+        return False
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:

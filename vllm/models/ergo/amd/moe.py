@@ -165,6 +165,15 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
     """AITER MXFP4 experts handing one unweighted GEMM2 row per route to the
     post-GEMM2 hook."""
 
+    @classmethod
+    def _supports_relu2_expert_parallel(cls) -> bool:
+        # Ergo's relu2 EP path runs through rocm_aiter_relu2_mxfp4_routes,
+        # a different kernel entry point from the shared AiterMxfp4Experts
+        # relu2 path that faults under EP; this one explicitly handles the
+        # expert_map (zeroing routes owned by other ranks) and is verified
+        # safe under expert-parallelism (see test_amd_moe.py).
+        return True
+
     def apply(
         self,
         output: torch.Tensor,
