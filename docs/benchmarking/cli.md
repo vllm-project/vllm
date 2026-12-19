@@ -201,6 +201,29 @@ P99 ITL (ms):                            8.39
     If cache reuse is not intended, vary `--seed`, reset or restart the server,
     or use `vllm bench sweep serve`, which resets server caches between runs.
 
+!!! note
+    The benchmark client drops a pooled connection that has been idle for 2 s.
+    `vllm serve` closes a connection that stays idle for
+    `VLLM_HTTP_TIMEOUT_KEEP_ALIVE` seconds (5 by default), and a request that is
+    given a connection the server has already closed fails before any part of
+    its response arrives. Should that still happen, for example behind a proxy
+    that closes connections sooner, the request is sent once more, and the
+    result lists how many requests this happened to:
+
+    ```text
+    Requests re-sent after a disconnect:     3
+    ```
+
+    A disconnect does not prove that the server never received the first
+    attempt, so a large count here means the benchmark may have run some
+    generations twice. It is a sign that connections are being closed under
+    the client: check the keep-alive setting of the server or of the proxy in
+    front of it.
+
+    The cost of the short idle time is a new connection, with its TLS
+    handshake, for any request that follows more than 2 s after the previous
+    one on that connection.
+
 #### Understanding the Latency Metrics
 
 `vllm bench serve` measures latency at the benchmark client:

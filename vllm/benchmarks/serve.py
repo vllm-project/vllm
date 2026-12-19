@@ -36,7 +36,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 import aiohttp
 import numpy as np
@@ -61,6 +61,14 @@ from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.network_utils import join_host_port
+
+# Seconds a pooled connection may stay idle before the benchmark client drops
+# it.  It has to stay below the server's keep-alive (`VLLM_HTTP_TIMEOUT_KEEP_ALIVE`,
+# 5 s by default).  Once the server has closed a connection, a request that is
+# given it can fail before any part of a response arrives; see
+# `_ResendIfDisconnected` for the fallback.
+KEEPALIVE_TIMEOUT: Final = 2.0
+
 
 MILLISECONDS_TO_SECONDS_CONVERSION = 1000
 _SENSITIVE_ARG_FIELDS = ("header",)
@@ -888,8 +896,10 @@ async def benchmark(
     except KeyError:
         raise ValueError(f"Unknown backend: {endpoint_type}") from None
 
-    # Reuses connections across requests to reduce TLS handshake overhead.
-    # Use ssl_context if provided, otherwise default to True for https URLs
+    # Reuses connections across requests to reduce TLS handshake overhead, but
+    # drops an idle one well before the server's keep-alive expires
+    # (KEEPALIVE_TIMEOUT).  Use ssl_context if provided, otherwise default to
+    # True for https URLs
     ssl_setting = ssl_context if ssl_context is not None else ("https://" in api_url)
 
     def make_session(limit: int) -> aiohttp.ClientSession:
@@ -898,7 +908,7 @@ async def benchmark(
             limit_per_host=limit,
             ttl_dns_cache=300,
             use_dns_cache=True,
-            keepalive_timeout=60,
+            keepalive_timeout=KEEPALIVE_TIMEOUT,
             enable_cleanup_closed=True,
             force_close=False,
             ssl=ssl_setting,
@@ -1306,6 +1316,11 @@ async def benchmark(
     print("{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
     print("{:<40} {:<10}".format("Failed requests:", metrics.failed))
+    num_resent = sum(output.resent_after_disconnect for output in outputs)
+    if num_resent:
+        print(
+            "{:<40} {:<10}".format("Requests re-sent after a disconnect:", num_resent)
+        )
     if max_concurrency is not None:
         print("{:<40} {:<10}".format("Maximum request concurrency:", max_concurrency))
     if request_rate != float("inf"):
