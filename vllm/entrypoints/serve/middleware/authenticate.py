@@ -59,6 +59,14 @@ class AuthenticationMiddleware:
         headers = Headers(scope=scope)
         # Type narrow to satisfy mypy.
         if url_path.startswith(GUARDED_PREFIX) and not self.verify_token(headers):
+            if scope["type"] == "websocket":
+                return send(
+                    {
+                        "type": "websocket.close",
+                        "code": 1008,
+                        "reason": "Unauthorized",
+                    }
+                )
             response = JSONResponse(content={"error": "Unauthorized"}, status_code=401)
             return response(scope, receive, send)
         return self.app(scope, receive, send)
