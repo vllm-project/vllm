@@ -55,6 +55,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.engine.utils import _apply_dp_identity_suffix
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, KVConnectorWorkerMetadata
@@ -1645,6 +1646,29 @@ def test_multi_connector_child_engine_ids():
         assert child.kv_transfer_config.engine_id == expected_id
     assert connectors[0]["engine_id"] == "child-engine"
     assert "engine_id" not in connectors[1]
+
+
+@pytest.mark.cpu_test
+def test_multi_connector_child_engine_ids_dp_suffix():
+    """A child's own engine_id gets the DP suffix too, so sibling DP engines
+    do not share it."""
+    connectors = [
+        {
+            "kv_connector": "ExampleConnector",
+            "kv_role": "kv_both",
+            "engine_id": "child-engine",
+        },
+        {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+    ]
+    config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": connectors},
+    )
+    _apply_dp_identity_suffix(config, 1)
+    child_configs = MultiConnector._get_connector_classes_and_configs(config)
+
+    child_ids = [child.kv_transfer_config.engine_id for _, child in child_configs]
+    assert child_ids == ["child-engine_dp1", config.kv_transfer_config.engine_id]
 
 
 def test_engine_id_conflict():

@@ -1735,9 +1735,7 @@ class EngineCoreProc(EngineCore):
             if data_parallel and vllm_config.kv_transfer_config is not None:
                 # modify the engine_id and append the dp_rank to it to ensure
                 # that the kv_transfer_config is unique for each DP rank.
-                vllm_config.kv_transfer_config.engine_id = (
-                    f"{vllm_config.kv_transfer_config.engine_id}_dp{dp_rank}"
-                )
+                vllm_config.kv_transfer_config.apply_dp_suffix(dp_rank)
                 logger.debug(
                     "Setting kv_transfer_config.engine_id to %s",
                     vllm_config.kv_transfer_config.engine_id,
