@@ -48,6 +48,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
+from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -8185,3 +8186,27 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() == initial_free - 1
     manager.free_block_ids([fa_bid])
     assert manager.get_num_free_blocks() == initial_free
+
+
+def test_touch_block_ids_can_exclude_transfer_pins_from_reuse_metrics():
+    collector = KVCacheMetricsCollector(sample_rate=1.0)
+    manager = make_kv_cache_manager(
+        kv_cache_config=make_kv_cache_config(block_size=16, num_blocks=32),
+        max_model_len=1024,
+        hash_block_size=16,
+        metrics_collector=collector,
+    )
+    req = make_request("transfer-pin", list(range(32)), 16, sha256)
+    assert manager.allocate_slots(req, 32) is not None
+    req.num_computed_tokens = 32
+    block_id = manager.get_block_ids(req.request_id)[0][0]
+    manager.free_blocks(manager.pop_blocks_for_free(req))
+
+    state = collector.block_metrics[block_id]
+    access_history = list(state.access_history)
+    assert state.idle_since_ns is not None
+
+    manager.touch_block_ids([block_id], record_access=False)
+    assert list(state.access_history) == access_history
+    assert state.idle_since_ns is None
+    manager.free_block_ids([block_id])

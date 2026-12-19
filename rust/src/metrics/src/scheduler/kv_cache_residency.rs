@@ -20,9 +20,9 @@ use crate::{BucketHistogramFamily, EngineLabels, HistogramMetric};
 pub struct KvCacheEvictionEvent {
     /// Lifetime from allocation to eviction.
     pub lifetime_seconds: f64,
-    /// Idle time observed before eviction.
+    /// Time continuously unreferenced before eviction; zero if still referenced.
     pub idle_seconds: f64,
-    /// Time gaps between consecutive accesses before eviction.
+    /// Time gaps between consecutive prefix reuses, excluding transfer pins.
     pub reuse_gaps_seconds: Vec<f64>,
 }
 
@@ -41,7 +41,7 @@ impl KvCacheResidencyMetrics {
         ));
         registry.register(
             "vllm:kv_block_lifetime_seconds",
-            "Histogram of KV cache block lifetime from allocation to eviction. Sampled metrics (controlled by --kv-cache-metrics-sample).",
+            "Histogram of KV block lifetime from allocation to prefix-cache eviction. Never-cached blocks are excluded. Sampled metrics (controlled by --kv-cache-metrics-sample).",
             kv_block_lifetime_seconds.clone(),
         );
 
@@ -50,7 +50,7 @@ impl KvCacheResidencyMetrics {
         );
         registry.register(
             "vllm:kv_block_idle_before_evict_seconds",
-            "Histogram of idle time before KV cache block eviction. Sampled metrics (controlled by --kv-cache-metrics-sample).",
+            "Histogram of time continuously unreferenced before KV block eviction (zero if still referenced). Sampled metrics (controlled by --kv-cache-metrics-sample).",
             kv_block_idle_before_evict_seconds.clone(),
         );
 
@@ -60,7 +60,7 @@ impl KvCacheResidencyMetrics {
         ));
         registry.register(
             "vllm:kv_block_reuse_gap_seconds",
-            "Histogram of time gaps between consecutive KV cache block accesses. Only the most recent accesses are recorded (ring buffer). Sampled metrics (controlled by --kv-cache-metrics-sample).",
+            "Histogram of time gaps between consecutive KV cache block prefix reuses, excluding transfer pins. Only the most recent reuses are recorded (ring buffer). Sampled metrics (controlled by --kv-cache-metrics-sample).",
             kv_block_reuse_gap_seconds.clone(),
         );
 
@@ -97,5 +97,51 @@ impl KvCacheResidencyHandles {
                 self.kv_block_reuse_gap_seconds.observe(*reuse_gap_seconds);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use expect_test::expect;
+
+    use super::KvCacheEvictionEvent;
+    use crate::{EngineLabels, Metrics};
+
+    #[test]
+    fn kv_residency_long_lifetimes() {
+        let metrics = Metrics::new();
+        let labels = EngineLabels {
+            model_name: "model".to_string(),
+            engine: 0,
+        };
+        let handles = metrics.scheduler.kv_cache_residency.resolve(&labels);
+        handles.record(&[KvCacheEvictionEvent {
+            lifetime_seconds: 5400.0,
+            idle_seconds: 3600.0,
+            reuse_gaps_seconds: vec![5.0],
+        }]);
+
+        let rendered = metrics.render().unwrap();
+        let mut series = rendered
+            .lines()
+            .filter(|line| {
+                line.starts_with("vllm:kv_block_")
+                    && (line.contains("_sum{")
+                        || line.contains("_count{")
+                        || (line.contains("lifetime_seconds_bucket{")
+                            && (line.contains("le=\"1800") || line.contains("le=\"7200"))))
+            })
+            .collect::<Vec<_>>();
+        series.sort_unstable();
+        expect![[r#"
+            vllm:kv_block_idle_before_evict_seconds_count{model_name="model",engine="0"} 1
+            vllm:kv_block_idle_before_evict_seconds_sum{model_name="model",engine="0"} 3600.0
+            vllm:kv_block_lifetime_seconds_bucket{le="1800.0",model_name="model",engine="0"} 0
+            vllm:kv_block_lifetime_seconds_bucket{le="7200.0",model_name="model",engine="0"} 1
+            vllm:kv_block_lifetime_seconds_count{model_name="model",engine="0"} 1
+            vllm:kv_block_lifetime_seconds_sum{model_name="model",engine="0"} 5400.0
+            vllm:kv_block_reuse_gap_seconds_count{model_name="model",engine="0"} 1
+            vllm:kv_block_reuse_gap_seconds_sum{model_name="model",engine="0"} 5.0"#]]
+        .assert_eq(&series.join("\n"));
     }
 }

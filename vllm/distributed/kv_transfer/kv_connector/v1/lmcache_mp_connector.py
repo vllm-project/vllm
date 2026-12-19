@@ -2282,7 +2282,9 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
             self._boundary_state_groups,
         ):
             if kv_cache_manager is not None and boundary_state_block_ids:
-                kv_cache_manager.touch_block_ids(boundary_state_block_ids)
+                kv_cache_manager.touch_block_ids(
+                    boundary_state_block_ids, record_access=False
+                )
                 self._pinned_boundary_state_blocks.setdefault(
                     tracker.request_id, []
                 ).extend(boundary_state_block_ids)

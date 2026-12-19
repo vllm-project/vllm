@@ -851,10 +851,12 @@ class KVCacheManager:
         """Return previously popped or retained blocks to the block pool."""
         self.block_pool.free_blocks(blocks)
 
-    def touch_block_ids(self, block_ids: Iterable[int]) -> None:
+    def touch_block_ids(
+        self, block_ids: Iterable[int], *, record_access: bool = True
+    ) -> None:
         """Increment refcounts on GPU blocks by block ID."""
         pool = self.block_pool
-        pool.touch([pool.blocks[bid] for bid in block_ids])
+        pool.touch([pool.blocks[bid] for bid in block_ids], record_access=record_access)
 
     def free_block_ids(self, block_ids: Iterable[int]) -> None:
         """Release refcounts on GPU blocks by block ID."""

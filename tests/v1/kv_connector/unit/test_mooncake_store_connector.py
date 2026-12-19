@@ -1477,7 +1477,9 @@ def test_finish_during_prefill_saves_only_completed_kv(
         )
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
     kv_mgr: Any = SimpleNamespace(
-        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
+        touch_block_ids=lambda ids, *, record_access=True: pool.touch(
+            [pool.blocks[bid] for bid in ids], record_access=record_access
+        ),
         free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
     )
     connector.bind_kv_cache_manager(kv_mgr)
@@ -1598,7 +1600,9 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
         )
     pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
     kv_mgr: Any = SimpleNamespace(
-        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
+        touch_block_ids=lambda ids, *, record_access=True: pool.touch(
+            [pool.blocks[bid] for bid in ids], record_access=record_access
+        ),
         free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
     )
     connector.bind_kv_cache_manager(kv_mgr)

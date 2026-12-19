@@ -33,9 +33,9 @@ const ITERATION_TOKENS_BUCKETS: [f64; 13] = [
 ];
 const REQUEST_PARAMS_N_BUCKETS: [f64; 5] = [1.0, 2.0, 5.0, 10.0, 20.0];
 const REQUEST_NUM_PREEMPTIONS_BUCKETS: [f64; 7] = [1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 20.0];
-const KV_CACHE_RESIDENCY_BUCKETS: [f64; 21] = [
+const KV_CACHE_RESIDENCY_BUCKETS: [f64; 26] = [
     0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0,
-    120.0, 300.0, 600.0, 1200.0, 1800.0,
+    120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0, 7200.0, 14400.0, 28800.0, 86400.0,
 ];
 
 /// Histogram bucket family, keyed like Python's `BucketFamilyKey`.
