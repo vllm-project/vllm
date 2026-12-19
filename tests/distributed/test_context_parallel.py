@@ -455,7 +455,7 @@ def test_mooncake_consumer_starts_with_two_pcp_shards(vllm_runner, monkeypatch):
     [
         pytest.param(
             "KimiVLForConditionalGeneration",
-            marks=large_gpu_mark(min_gb=48),
+            marks=large_gpu_mark(min_gb=36),
             id="kimi-vl",
         ),
         pytest.param("KimiK25ForConditionalGeneration", id="kimi-k2.5"),
