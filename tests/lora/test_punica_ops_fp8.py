@@ -1007,7 +1007,9 @@ def test_lora_fp8_multislice_weight_dtype(
         else:
             inputs = torch.ones(nslices, M, K, dtype=dtype)
             out = torch.zeros(M, N * nslices, dtype=out_dtype)
-            triton_ops.lora_expand_fp8(inputs, weights, out, *args, b_scale, **kwargs)
+            triton_ops.lora_expand_fp8(
+                inputs, weights, out, *args, b_scale or [], **kwargs
+            )
             slices = out.split(N, dim=1)
 
     for s, actual in enumerate(slices, 1):

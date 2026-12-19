@@ -266,7 +266,7 @@ def _lora_expand_fp8(
     ) = _get_lora_b_ptr(lora_b_weights, offset_start, inputs.device)
 
     # Get scale pointers
-    if b_scale is not None:
+    if b_scale:
         b_scale_ptr_tensor = _get_expand_lora_scale_ptr(b_scale, inputs.device)
     else:
         b_scale_ptr_tensor = None
@@ -312,7 +312,7 @@ def _lora_expand_fp8(
         a_scale_m_stride = 0
         a_scale_k_stride = 0
 
-    if b_scale is not None and b_scale[0].dim() > 0:
+    if b_scale and b_scale[0].dim() > 0:
         b_scale_l_stride = b_scale[0].stride(0) if b_scale[0].dim() > 0 else 0
         b_scale_n_stride = (
             b_scale[0].stride(-2)
