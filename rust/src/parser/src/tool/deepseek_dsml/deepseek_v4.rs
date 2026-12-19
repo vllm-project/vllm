@@ -59,7 +59,7 @@ impl DeepSeekV4ToolParser {
     pub(crate) fn tool_calls_start(tokenizer: &dyn Tokenizer) -> Marker {
         dsml_marker(
             dsml_token(tokenizer).as_ref(),
-            DsmlTokens::V4.tool_calls_start,
+            DsmlTokens::V4.tool_calls_starts[0],
         )
     }
 }
