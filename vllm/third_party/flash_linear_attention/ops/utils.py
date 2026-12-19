@@ -17,8 +17,10 @@ from typing import Any, Literal
 
 import torch
 
+from vllm import envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
+from vllm.utils.platform_utils import cuda_get_device_properties
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +160,13 @@ is_nvidia_hopper = is_nvidia and (
     "NVIDIA H" in current_platform.get_device_name(0)
     or current_platform.get_device_capability(0).major >= 9
 )
+is_cdna3 = False
+if is_amd:
+    from vllm.platforms.rocm import get_cdna_version
+
+    is_cdna3 = get_cdna_version() == 3
+# The CDNA3 launchers pick configs by batch size.
+use_cdna3_launchers = is_cdna3 and not envs.VLLM_BATCH_INVARIANT
 use_cuda_graph = is_nvidia and os.environ.get("FLA_USE_CUDA_GRAPH", "0") == "1"
 is_gather_supported = hasattr(triton.language, "gather")
 is_tma_supported = (
@@ -199,8 +208,14 @@ class Backend(Enum):
 @functools.cache
 def check_shared_mem(arch: str = "none", tensor_idx: int = 0) -> bool:
     try:
-        device_shared_mem_list = get_all_max_shared_mem()
-        max_shared_memory = device_shared_mem_list[tensor_idx]
+        if is_amd:
+            # Triton's device query initializes HIP outside torch, so vLLM would
+            # fork workers from an initialized parent and they could not use HIP.
+            (max_shared_memory,) = cuda_get_device_properties(
+                tensor_idx, ("shared_memory_per_block",)
+            )
+        else:
+            max_shared_memory = get_all_max_shared_mem()[tensor_idx]
         return max_shared_memory >= Backend.get_shared_memory(arch)
     except Exception:
         return False

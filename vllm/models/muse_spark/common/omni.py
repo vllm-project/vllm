@@ -18,7 +18,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 from vllm.model_executor.models.module_mapping import MultiModelKeys
@@ -41,9 +40,6 @@ from .processor import (
     MuseSparkOmniProcessingInfo,
 )
 from .vision import NaViT, get_navit_patch_count, get_navit_video_patch_count
-
-logger = init_logger(__name__)
-
 
 OMNI_WEIGHTS_MAPPER = WeightsMapper(
     orig_to_new_regex={
@@ -148,7 +144,7 @@ def register_omni_processor(cls: type) -> type:
 class MuseSparkOmniMixin:
     """The Omni towers, their embedding merge and their weight mapping.
 
-    Not a ``Protocol``: it precedes the text stack in the bases so ``__init__``
+    Not a `Protocol`: it precedes the text stack in the bases so `__init__`
     runs after the stack is built, and a Protocol would swallow that chain.
     """
 
@@ -164,6 +160,7 @@ class MuseSparkOmniMixin:
             modalities: set[str] | str,
             *,
             targets: type[nn.Module] | tuple[type[nn.Module], ...] | None = None,
+            auto_offload: bool = True,
         ): ...
 
     @classmethod

@@ -2,12 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from dataclasses import dataclass
+from collections.abc import Iterable
 
 import safetensors
 import torch
 
-from vllm.logger import init_logger
 from vllm.lora.lora_weights import LoRAFullModuleWeights, LoRALayerWeights
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.utils import (
@@ -18,26 +17,10 @@ from vllm.lora.utils import (
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.utils.torch_utils import PIN_MEMORY
 
-logger = init_logger(__name__)
-
-
-@dataclass(frozen=True)
-class MoEEPLoadSpec:
-    """Per-expert-parallel slicing metadata for one FusedMoEFactory LoRA module.
-
-    Threaded into the LoRA loader so per-expert weights from EP ranks
-    other than this one can be skipped before they ever hit CPU memory.
-    """
-
-    ep_rank: int
-    local_num_experts: int
-    global_num_experts: int
-
-
 _EXPERTS_SEPARATOR = ".experts."
 
 
-def _is_remote_expert_key(raw_name: str, spec: "MoEEPLoadSpec") -> bool:
+def _is_remote_expert_key(raw_name: str, spec: range) -> bool:
     """Decide whether a checkpoint key belongs to a non-local expert."""
     pos = raw_name.find(_EXPERTS_SEPARATOR)
     if pos < 0:
@@ -50,8 +33,7 @@ def _is_remote_expert_key(raw_name: str, spec: "MoEEPLoadSpec") -> bool:
     if not idx_str.isdigit():
         return False
     expert_idx = int(idx_str)
-    local_start = spec.ep_rank * spec.local_num_experts
-    return not (local_start <= expert_idx < local_start + spec.local_num_experts)
+    return expert_idx not in spec
 
 
 class LoRAModel:
@@ -117,6 +99,52 @@ class LoRAModel:
         return False
 
     @classmethod
+    def _validate_lora_modules(
+        cls,
+        module_names: Iterable[str],
+        expected_lora_modules: set[str],
+        peft_helper: PEFTHelper,
+        weights_mapper: WeightsMapper | None,
+        skip_prefixes: list[str] | None,
+        unsupported_lora_modules: set[str] | None,
+    ) -> None:
+        unexpected_modules: list[str] = []
+        for lora_module in module_names:
+            if is_base_embedding_weights(lora_module):
+                continue
+            # Handle PEFT file format where experts.base_layer is the
+            # gate_up_proj and experts is the down_proj
+            if "base_layer" in lora_module:
+                continue
+            # Skip modules based on model-defined prefixes
+            if skip_prefixes and cls._should_skip_module(lora_module, skip_prefixes):
+                continue
+            module_name, _ = parse_fine_tuned_lora_name(lora_module, weights_mapper)
+            base_name = module_name.rsplit(".", 1)[-1]
+            # Case for expert lora weights
+            if ".experts" in module_name:
+                expert_idx = module_name.find(".experts")
+                expert_suffix = module_name[expert_idx + 1 :]
+                if expert_suffix not in expected_lora_modules:
+                    unexpected_modules.append(module_name)
+
+            elif base_name not in expected_lora_modules and base_name not in (
+                peft_helper.modules_to_save or ()
+            ):
+                unexpected_modules.append(module_name)
+
+            elif module_name in (unsupported_lora_modules or ()):
+                unexpected_modules.append(f"{module_name} (not a LoRA layer)")
+
+        if unexpected_modules:
+            raise ValueError(
+                "While loading LoRA, expected"
+                f" target modules in {expected_lora_modules}"
+                f" but received {unexpected_modules}."
+                f" Please verify that the loaded LoRA module is correct"
+            )
+
+    @classmethod
     def from_lora_tensors(
         cls,
         lora_model_id: int,
@@ -127,14 +155,31 @@ class LoRAModel:
         model_vocab_size: int | None = None,
         weights_mapper: WeightsMapper | None = None,
         skip_prefixes: list[str] | None = None,
+        *,
+        expected_lora_modules: set[str] | None = None,
+        unsupported_lora_modules: set[str] | None = None,
+        moe_ep_spec: range | None = None,
     ) -> "LoRAModel":
         """Create a LoRAModel from a dictionary of tensors."""
+        if expected_lora_modules is not None:
+            cls._validate_lora_modules(
+                tensors,
+                expected_lora_modules,
+                peft_helper,
+                weights_mapper,
+                skip_prefixes,
+                unsupported_lora_modules,
+            )
         pin_memory = str(device) == "cpu" and PIN_MEMORY
 
         modules_to_save_names = peft_helper.modules_to_save or []
         full_parameters: dict[str, dict[str, torch.Tensor]] = {}
         loras: dict[str, LoRALayerWeights] = {}
         for tensor_name, tensor in tensors.items():
+            if moe_ep_spec is not None and _is_remote_expert_key(
+                tensor_name, moe_ep_spec
+            ):
+                continue
             if is_base_embedding_weights(tensor_name):
                 continue
             # Skip modules based on model-defined prefixes (e.g., MTP layers)
@@ -160,11 +205,11 @@ class LoRAModel:
                 if (
                     "lora_embedding_A" in tensor_name
                     and model_vocab_size is not None
-                    and model_vocab_size != tensor.shape[1]
+                    and model_vocab_size < tensor.shape[1]
                 ):
                     raise RuntimeError(
-                        f"The embedding LoRA size({tensor.shape[1]}) must be consistent"
-                        f" with the base model's vocabulary size({model_vocab_size})."
+                        f"The embedding LoRA size({tensor.shape[1]}) must not exceed"
+                        f" the base model's vocabulary size({model_vocab_size})."
                     )
                 loras[module_name].lora_a = tensor.to(device=device, dtype=dtype)
                 if pin_memory:
@@ -206,7 +251,7 @@ class LoRAModel:
         model_vocab_size: int | None = None,
         weights_mapper: WeightsMapper | None = None,
         skip_prefixes: list[str] | None = None,
-        moe_ep_spec: MoEEPLoadSpec | None = None,
+        moe_ep_spec: range | None = None,
         unsupported_lora_modules: set[str] | None = None,
     ) -> "LoRAModel":
         """Create a LoRAModel from a local checkpoint.
@@ -228,8 +273,8 @@ class LoRAModel:
                 Models can define this to skip modules not used in inference
                 (e.g., MTP layers). Format: ["mtp."]
             moe_ep_spec: When 2D FusedMoEFactory LoRA modules are present with
-                expert parallelism enabled, the (ep_rank, local, global)
-                slicing metadata shared across all MoE layers. Non-local
+                expert parallelism enabled, the local range of expert IDs
+                shared across all MoE layers. Non-local
                 expert weights are skipped at read time instead of being
                 loaded and discarded later.
             unsupported_lora_modules: Full names of model layers that match
@@ -245,45 +290,6 @@ class LoRAModel:
         lora_pt_file_path = os.path.join(lora_dir, "adapter_model.pt")
 
         tensors: dict[str, torch.Tensor] = {}
-        unexpected_modules: list[list[str] | str] = []
-
-        def check_unexpected_modules(modules: dict):
-            for lora_module in modules.keys():  # noqa
-                if is_base_embedding_weights(lora_module):
-                    continue
-                # Handle PEFT file format where experts.base_layer is the
-                # gate_up_proj and experts is the down_proj
-                if "base_layer" in lora_module:
-                    continue
-                # Skip modules based on model-defined prefixes
-                if skip_prefixes and cls._should_skip_module(
-                    lora_module, skip_prefixes
-                ):
-                    continue
-                module_name, _ = parse_fine_tuned_lora_name(lora_module, weights_mapper)
-                base_name = module_name.rsplit(".", 1)[-1]
-                # Case for expert lora weights
-                if ".experts" in module_name:
-                    expert_idx = module_name.find(".experts")
-                    expert_suffix = module_name[expert_idx + 1 :]
-                    if expert_suffix not in expected_lora_modules:
-                        unexpected_modules.append(module_name)
-
-                elif base_name not in expected_lora_modules and base_name not in (
-                    peft_helper.modules_to_save or ()
-                ):
-                    unexpected_modules.append(module_name)
-
-                elif module_name in (unsupported_lora_modules or ()):
-                    unexpected_modules.append(f"{module_name} (not a LoRA layer)")
-
-            if unexpected_modules:
-                raise ValueError(
-                    f"While loading {lora_dir}, expected"
-                    f" target modules in {expected_lora_modules}"
-                    f" but received {unexpected_modules}."
-                    f" Please verify that the loaded LoRA module is correct"
-                )
 
         if os.path.isfile(lora_tensor_path):
             # Find unexpected modules.
@@ -292,10 +298,16 @@ class LoRAModel:
             # in the model it won’t error and model will be trained with A, B
             # loraified. C won’t exist in the safetensor but it will exist in
             # the target_modules of the adapter_config.json.
-            unexpected_modules = []
-            with safetensors.safe_open(lora_tensor_path, framework="pt") as f:  # type: ignore
+            with safetensors.safe_open(lora_tensor_path, framework="pt") as f:
                 # Load tensors if there are only expected modules.
-                check_unexpected_modules(f)
+                cls._validate_lora_modules(
+                    f.keys(),
+                    expected_lora_modules,
+                    peft_helper,
+                    weights_mapper,
+                    skip_prefixes,
+                    unsupported_lora_modules,
+                )
                 for module in f.keys():  # noqa
                     if moe_ep_spec is not None and _is_remote_expert_key(
                         module, moe_ep_spec
@@ -309,7 +321,14 @@ class LoRAModel:
                 else lora_pt_file_path
             )
             tensors = torch.load(lora_file_path, map_location=device, weights_only=True)
-            check_unexpected_modules(tensors)
+            cls._validate_lora_modules(
+                tensors,
+                expected_lora_modules,
+                peft_helper,
+                weights_mapper,
+                skip_prefixes,
+                unsupported_lora_modules,
+            )
             if moe_ep_spec is not None:
                 # `.bin`/`.pt` adapters can't be lazy-loaded, but pruning
                 # the dict here still frees the non-local expert tensors

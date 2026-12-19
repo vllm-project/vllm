@@ -70,6 +70,9 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+from vllm.model_executor.layers.quantization.online.base import (
+    OnlineQuantizationConfig,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
@@ -285,7 +288,7 @@ def norm_residual_then_norm(
     out_dtype: torch.dtype,
     router_input: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Post-norm, blend and pre-norm; returns ``(out, new_stream)``.
+    """Post-norm, blend and pre-norm; returns `(out, new_stream)`.
 
     If supplied, router_input receives the unrounded FP32 pre-norm result.
     """
@@ -430,8 +433,23 @@ class MuseSparkMoE(nn.Module):
             and not isinstance(quant_config, ModelOptNvFp4Config)
         ):
             raise NotImplementedError("MuseSpark MegaMoE supports BF16 and NVFP4.")
-        self.use_mega_moe = mega_backend
-        self.is_nvfp4_mega_moe = mega_backend and layer_is_nvfp4
+        # The NVFP4 megakernel needs static GEMM2 input scales, so experts
+        # quantized online (nvfp4_per_token) run the stock TRT-LLM experts.
+        online_config = getattr(quant_config, "online_quantization_config", None)
+        online_experts = online_config is not None and bool(
+            online_config.resolve_quant_method_cls(
+                self.post_norm_routed_experts_cls, f"{prefix}.experts"
+            )
+        )
+        if mega_backend and online_experts:
+            logger.info_once(
+                "%s is quantized online; running it with TRT-LLM MoE "
+                "instead of MegaMoE.",
+                prefix,
+                scope="global",
+            )
+        self.use_mega_moe = mega_backend and not online_experts
+        self.is_nvfp4_mega_moe = self.use_mega_moe and layer_is_nvfp4
 
         self.ep_size = get_ep_group().device_group.size()
         self.n_routed_experts = config.num_local_experts
@@ -525,10 +543,9 @@ class MuseSparkMoE(nn.Module):
         self.is_sequence_parallel = is_sequence_parallel_enabled(vllm_config)
         threshold = get_trtllm_token_threshold(vllm_config)
         self.sp_min_tokens = threshold + 1
-        self.use_hybrid_moe = threshold > 0
+        self.use_hybrid_moe = threshold > 0 and self.use_mega_moe
         if self.use_hybrid_moe and (
-            not self.use_mega_moe
-            or self.tp_size not in (4, 8)
+            self.tp_size not in (4, 8)
             or parallel_config.data_parallel_size != 1
             or parallel_config.pipeline_parallel_size != 1
         ):
@@ -792,7 +809,7 @@ class MuseSparkMoE(nn.Module):
         defer_column_gather: bool = False,
         sp_active: bool = True,
     ) -> torch.Tensor:
-        """With ``defer_column_gather``, returns only this rank's unpooler columns."""
+        """With `defer_column_gather`, returns only this rank's unpooler columns."""
         return self._routed_forward(
             hidden_states, router_input, defer_column_gather, sp_active
         )
@@ -1259,7 +1276,7 @@ class MuseSparkAttention(nn.Module):
         floor_scale: float,
         q_scale: float,
     ) -> torch.Tensor:
-        """Query scale: 1.0 up to ``floor_scale``, logarithmic above it."""
+        """Query scale: 1.0 up to `floor_scale`, logarithmic above it."""
         scaling = torch.log((positions.float() + 1.0) / floor_scale) * q_scale + 1.0
         return scaling.clamp_min(1.0).unsqueeze(-1)
 
@@ -1283,7 +1300,7 @@ class MuseSparkAttention(nn.Module):
     def _qk_norm_rope_kv_insert(
         self, qkv: torch.Tensor, positions: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """QK-norm, temperature scale and RoPE; returns ``(q, k, v, o_gate)``."""
+        """QK-norm, temperature scale and RoPE; returns `(q, k, v, o_gate)`."""
         cos_sin_cache = None
         rotary_dim = 0
         if self.use_rope:
@@ -1346,7 +1363,7 @@ class MuseSparkAttention(nn.Module):
     ) -> torch.Tensor:
         """Attention over an input the caller has already normalized.
 
-        With ``gather_input``, ``hidden_states`` is this rank's sequence shard;
+        With `gather_input`, `hidden_states` is this rank's sequence shard;
         the all-gather is fused into the QKV GEMM.
         """
         if gather_input:
@@ -1695,6 +1712,9 @@ class MuseSparkDecoderLayer(nn.Module):
 # Runs uncompiled under breakable cudagraphs; drop LlamaModel's torch.compile.
 @ignore_torch_compile
 class MuseSparkModel(LlamaModel):
+    # The aux hidden states are taken from the fp32 residual stream.
+    aux_hidden_state_dtype = torch.float32
+
     def __init__(
         self,
         *,
@@ -1906,7 +1926,6 @@ class MuseSparkModel(LlamaModel):
         )
         if sp_active and self.is_sequence_parallel_input:
             x = sp_shard(x)
-        remote_aux = self.collect_remote_aux_hidden_states(intermediate_tensors)
         aux_hidden_states: list[torch.Tensor] = []
         if (
             get_pp_group().is_first_rank
@@ -1960,7 +1979,6 @@ class MuseSparkModel(LlamaModel):
             aux_hidden_states = [
                 sp_all_gather(a)[: positions.shape[0]] for a in aux_hidden_states
             ]
-        aux_hidden_states = remote_aux + aux_hidden_states
         if aux_hidden_states:
             return output, aux_hidden_states
         return output
@@ -1971,8 +1989,12 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
     decoder_layer_cls = MuseSparkDecoderLayer
     supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (
         ModelOptNvFp4Config,
+        OnlineQuantizationConfig,
     )
-    supported_quantization_description = "NVFP4 (modelopt_fp4)"
+    supported_quantization_description = (
+        "NVFP4 (modelopt_fp4) or online quantization (routed experts: "
+        "quantization_config={'moe': 'fp8_per_channel'})"
+    )
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],

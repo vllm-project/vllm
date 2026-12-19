@@ -50,7 +50,6 @@ logger = init_logger(__name__)
 
 _B12X_SUPPORTED_PAGE_SIZES = (64, 128)
 _B12X_PREFERRED_PAGE_SIZE = 128
-_MIN_PAGED_TILE_Q = 16
 _B12X_FP8_KV_CACHE_DTYPES: tuple[CacheDType, ...] = ("fp8", "fp8_e4m3")
 _B12X_SUPPORTED_KV_CACHE_DTYPES: tuple[CacheDType, ...] = (
     "auto",
@@ -244,7 +243,7 @@ class B12xPagedAttentionBackend(AttentionBackend):
             return "b12x currently supports only fp8/fp8_e4m3 quantized KV cache dtypes"
         paged_attention = get_b12x_paged_attention()
         if paged_attention is None:
-            return "Install the b12x backend with `pip install vllm[b12x]`"
+            return "The b12x backend requires flashinfer-python>=0.7.2"
         if not paged_attention.is_supported():
             return "b12x paged attention is not supported on the current device"
         return None
@@ -379,7 +378,6 @@ class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
         self.output_head_size = self.head_size
         self.scale = float(scale)
         self.num_kv_heads = int(num_kv_heads)
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name

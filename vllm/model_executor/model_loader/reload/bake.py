@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The load plan's bake: run ``load_weights`` once over ``TraceTensor``s, on
-the model's real tensors as ``begin_direct_reload`` left them, and record each
-``copy_`` from a trace and every reason a name cannot be written directly.
+"""The load plan's bake: run `load_weights` once over `TraceTensor`s, on
+the model's real tensors as `begin_direct_reload` left them, and record each
+`copy_` from a trace and every reason a name cannot be written directly.
 
-A trace has no data, so nothing it feeds reaches memory: its ``copy_`` is
+A trace has no data, so nothing it feeds reaches memory: its `copy_` is
 recorded, and any other op on it runs on meta copies of its arguments. Ops on
-real tensors alone run for real: ``_TargetGuard`` makes a loader that reads a
-checkpoint tensor a fallback, and constant writes into one (``fill_``,
-``zero_``) happen, mid-update, and stay out of the plan (post-load processing
-owns padding)."""
+real tensors alone run for real, except writes into a checkpoint tensor:
+`_TargetGuard` makes a loader that reads one a fallback, and skips every
+write into one, so constant writes (`fill_`, `zero_`) never happen and stay
+out of the plan. `begin` zero-fills params flagged `fill_on_reload` (padded
+`RoutedExperts` params, `MergedColumnParallelLinear` output padding), so
+padding a loader fills in those stays 0, e.g. block scales under
+`tp_shard_with_padding` (1 at cold start). Padding a loader fills in
+unflagged params, such as vocab rows, keeps its bytes (random after a dummy
+start), so padding a kernel reads must be flagged."""
 
 from collections import defaultdict
 from collections.abc import Callable, Iterator
@@ -36,7 +41,7 @@ _META = torch.device("meta")
 # ---- targets
 
 
-@dataclass
+@dataclass(slots=True)
 class Target:
     """A checkpoint tensor, as a write destination."""
 
@@ -47,9 +52,9 @@ class Target:
 
 
 class Targets:
-    """Every checkpoint tensor in the layout ``begin_direct_reload`` applied,
+    """Every checkpoint tensor in the layout `begin_direct_reload` applied,
     by storage and by name. Writes name their tensor, for readable plans and
-    tests; ``by_name`` looks it up."""
+    tests; `by_name` looks it up."""
 
     def __init__(self, model: torch.nn.Module):
         self.by_storage: dict[int, Target] = {}
@@ -72,7 +77,7 @@ def _storage_key(t: torch.Tensor) -> int | None:
 
 class _BakeStopped(Exception):
     """A loader needs a traced tensor's values, or an op on it fails on meta:
-    the loader cannot continue. ``name`` is the trace's name."""
+    the loader cannot continue. `name` is the trace's name."""
 
     def __init__(self, name: str):
         super().__init__(name)
@@ -86,9 +91,9 @@ class _SinkClosed(RuntimeError):
 _VALUE_READ = "its loader reads tensor values (.item(), bool(), ...)"
 
 
-@dataclass
+@dataclass(slots=True)
 class Copy:
-    """One ``dest.copy_(src)`` from a trace."""
+    """One `dest.copy_(src)` from a trace."""
 
     src: TraceTensor
     storage: int  # destination storage key
@@ -98,11 +103,11 @@ class Copy:
     dtype: torch.dtype
 
 
-@dataclass
+@dataclass(slots=True)
 class _PlanSink:
-    """One bake's record. Traces call ``accept_copy`` for a ``copy_`` from
-    them, ``unsupported`` for any other op outside ``VIEW_OPS`` and
-    ``value_read`` for ``.item()`` and the like; it turns these into copies,
+    """One bake's record. Traces call `accept_copy` for a `copy_` from
+    them, `unsupported` for any other op outside `VIEW_OPS` and
+    `value_read` for `.item()` and the like; it turns these into copies,
     fallbacks and bake stops."""
 
     targets: Targets
@@ -160,7 +165,7 @@ class _PlanSink:
     def unsupported(
         self, func: Callable, args: tuple, kwargs: dict, traces: list[TraceTensor]
     ) -> Any:
-        """Mark the names fallbacks and run ``func`` on meta copies of its
+        """Mark the names fallbacks and run `func` on meta copies of its
         arguments, so it writes no real tensor; tensor results become traces
         of the first name, with no geometry."""
         self._check_open(traces[0])
@@ -202,14 +207,19 @@ class _PlanSink:
         return pytree.tree_map(wrap, out)
 
 
+def _written(func: Any, args: tuple, kwargs: dict) -> dict[str, Any]:
+    """The arguments `func` writes (in place or through `out=`), by alias."""
+    written = {}
+    for i, arg in enumerate(func._schema.arguments):
+        if arg.alias_info is not None and arg.alias_info.is_write:
+            value = args[i] if i < len(args) else kwargs.get(arg.name)
+            written[next(iter(arg.alias_info.before_set), arg.name)] = value
+    return written
+
+
 def _writes_a_real_tensor(func: Any, args: tuple, kwargs: dict) -> bool:
-    """Whether ``func`` writes an argument that is not a trace (in place or
-    through ``out=``)."""
-    schema = getattr(func, "_schema", None)
-    for i, arg in enumerate(getattr(schema, "arguments", ())):
-        if arg.alias_info is None or not arg.alias_info.is_write:
-            continue
-        value = args[i] if i < len(args) else kwargs.get(arg.name)
+    """Whether `func` writes an argument that is not a trace."""
+    for value in _written(func, args, kwargs).values():
         leaves = pytree.tree_leaves(value)
         if any(isinstance(t, torch.Tensor) for t in leaves) and not any(
             isinstance(t, TraceTensor) for t in leaves
@@ -231,8 +241,7 @@ _METADATA_OPS = {
     torch.ops.aten.new_full,
 }
 # Writes into a target that do not read it: constants, or copies of tensors
-# that are not checkpoint tensors. They run, and stay out of the plan:
-# post-load processing owns padding.
+# that are not checkpoint tensors.
 _CONSTANT_WRITES = {
     torch.ops.aten.copy_,
     torch.ops.aten.fill_,
@@ -242,14 +251,14 @@ _CONSTANT_WRITES = {
 
 
 class _TargetGuard(TorchDispatchMode):
-    """Ops on real tensors alone run for real. One that reads a checkpoint
+    """Ops on real tensors alone run for real, except writes into a checkpoint
+    tensor, which are skipped. One that reads a checkpoint
     tensor (not a view, not only its metadata) makes the last name written
     into that storage (or the name being loaded) a fallback: the direct path
-    would skip it. For example ``composed_weight_loader``'s
-    ``param.copy_(fn(param))``, a check such as ``torch.equal(param, x)``, or
-    a mirror copied from ``param``. Reads that bypass the dispatcher
-    (``tolist()`` or ``numpy()`` of a CPU tensor, a raw kernel launch) go
-    unseen."""
+    would skip it. For example `param.copy_(fn(param))`, a check such as
+    `torch.equal(param, x)`, or a mirror copied from `param`. Reads that
+    bypass the dispatcher (`tolist()` or `numpy()` of a CPU tensor, a raw
+    kernel launch) go unseen."""
 
     def __init__(self, sink: _PlanSink):
         super().__init__()
@@ -269,6 +278,21 @@ class _TargetGuard(TorchDispatchMode):
             # copy_(target, x) and friends write the target but read only x
             read = args[1:] if packet in _CONSTANT_WRITES else args
             self._check_reads(packet, pytree.arg_tree_leaves(*read, **kwargs))
+            # Skip writes into checkpoint tensors: an in_place plan traces
+            # live weights, and no plan replays a loader's constant writes.
+            written = _written(func, args, kwargs)
+            if torch.Tag.inplace_view not in func.tags and any(
+                isinstance(t, torch.Tensor)
+                and _storage_key(t) in self.sink.targets.by_storage
+                for t in pytree.tree_leaves(list(written.values()))
+            ):
+                aliases = [
+                    r.alias_info and next(iter(r.alias_info.before_set), None)
+                    for r in func._schema.returns
+                ]
+                if all(a in written for a in aliases):  # else returns a new tensor
+                    outs = tuple(written[a] for a in aliases if a is not None)
+                    return outs[0] if len(outs) == 1 else outs or None
         return func(*args, **kwargs)
 
     def _check_reads(self, packet: Any, leaves: list) -> None:
@@ -287,13 +311,13 @@ class _TargetGuard(TorchDispatchMode):
 def _bake(
     model: torch.nn.Module, metas: dict[str, "ParamMeta"], targets: Targets
 ) -> _PlanSink:
-    """Trace ``load_weights`` over every name, in one pass. A name that stops
+    """Trace `load_weights` over every name, in one pass. A name that stops
     the loader (a value read, an op that fails on meta) unwinds the model's
-    ``load_weights``; it falls back, and ``load_weights`` is called again
+    `load_weights`; it falls back, and `load_weights` is called again
     with the names after it, on the same sink. Loaders handle each name as it
     arrives, so nothing is replayed.
     Module state a loader sets stays: it is what that loader would leave on
-    the ``load_weights`` path."""
+    the `load_weights` path."""
     sink = _PlanSink(targets)
     names = list(metas)
 
@@ -327,7 +351,7 @@ def _bake(
     return sink
 
 
-@dataclass
+@dataclass(slots=True)
 class Traced:
     copies: dict[str, list[Copy]]  # per name
     reasons: dict[str, str]  # fallback names and why
@@ -337,7 +361,7 @@ class Traced:
 def trace_loads(
     model: torch.nn.Module, metas: dict[str, "ParamMeta"], targets: Targets
 ) -> Traced:
-    """Bake all names (see ``_bake``). A name that stopped the loader falls
+    """Bake all names (see `_bake`). A name that stopped the loader falls
     back; what it recorded before stopping is dropped."""
     try:
         sink = _bake(model, metas, targets)

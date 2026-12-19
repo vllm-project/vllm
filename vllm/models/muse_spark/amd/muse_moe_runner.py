@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ROCm MoE implementation for Muse Spark checkpoints."""
 
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, fields
+import time
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager
+from dataclasses import dataclass, fields, replace
 
 import torch
+import torch.distributed as dist
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
@@ -14,6 +17,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
@@ -23,7 +27,13 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
+    aiter_triton_kernel_w4a4_moe_forward,
+    shuffle_w4a4_moe_weights,
+)
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+    AiterExperts,
+    AiterFp8ChannelExperts,
     AiterMxfp4Experts,
     rocm_aiter_fused_experts,
 )
@@ -36,12 +46,18 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
 )
+from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+    fused_post_expert_finalize,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.online.base import (
+    OnlineQuantizationConfig,
+)
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.quantization.quark.quark_moe import (
     QuarkOCP_MX_MoEMethod,
@@ -52,7 +68,11 @@ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
     _WEIGHT_QUANT_KEY_MAP,
     OCP_MX_BLOCK_SIZE,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kMxfp4Dynamic,
+    kMxfp4Static,
+)
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.muse_spark.amd.ops.fused_norm_expand import take_expanded
@@ -62,13 +82,28 @@ from vllm.models.muse_spark.common.moe import (
     MuseSparkRouter,
     needs_pre_norm_all_reduce,
 )
-from vllm.models.muse_spark.common.ops.fused_finalize import (
-    fused_post_expert_finalize,
-)
 
 _FINALIZE_CHUNK_ELEMS = 32 * 1024 * 1024
 # Below this, one custom all-reduce beats the two-RCCL-kernel RS + AG pair.
 _TOKEN_SHARDED_MIN_TOKENS = 256
+# Set while the model's residual stream is token-sharded across the TP ranks.
+_token_sharded_output = False
+
+
+@contextmanager
+def token_sharded_moe_output() -> Generator[None]:
+    """Make the TP finalize write only current rank's rows of a token-sharded stream.
+
+    Rank `r` keeps rows `[r * R, (r + 1) * R)` with `R = ceil(T / tp)`, the
+    rows its reduce-scatter receives; the other rows of the output are left
+    unwritten.
+    """
+    global _token_sharded_output
+    previous, _token_sharded_output = _token_sharded_output, True
+    try:
+        yield
+    finally:
+        _token_sharded_output = previous
 
 
 def _validate_tp_post_norm_deployment(
@@ -83,15 +118,11 @@ def _validate_tp_post_norm_deployment(
         raise NotImplementedError(
             f"Muse Spark {precision} on ROCm does not support sequence-parallel MoE."
         )
-    if parallel_config.enable_eplb:
-        raise NotImplementedError(
-            f"Muse Spark {precision} on ROCm does not support EPLB."
-        )
     if moe_config.is_lora_enabled:
         raise NotImplementedError(
             f"Muse Spark {precision} on ROCm does not support MoE LoRA."
         )
-    if moe_config.skip_final_all_reduce:
+    if moe_config.skip_final_all_reduce and parallel_config.tp_size > 1:
         raise NotImplementedError(
             f"Muse Spark {precision} performs the TP reduction before its post-expert "
             "norm and cannot return an unreduced MoE output."
@@ -101,7 +132,12 @@ def _validate_tp_post_norm_deployment(
 def validate_bf16_deployment(moe_config: FusedMoEConfig) -> None:
     """Reject deployments whose BF16 finalization is not implemented."""
     _validate_tp_post_norm_deployment(moe_config, "BF16")
-    if moe_config.moe_backend not in ("auto", "triton"):
+    # An MXFP4 backend (e.g. aiter_triton_mxfp4_mxfp4 on gfx1250) only selects
+    # the quantized layers' kernels; the BF16 layers stay on Triton.
+    if (
+        moe_config.moe_backend not in ("auto", "triton")
+        and "mxfp4" not in moe_config.moe_backend
+    ):
         raise NotImplementedError(
             "Muse Spark BF16 on ROCm requires the Triton MoE backend; got "
             f"{moe_config.moe_backend!r}."
@@ -111,14 +147,16 @@ def validate_bf16_deployment(moe_config: FusedMoEConfig) -> None:
 def validate_mxfp4_deployment(moe_config: FusedMoEConfig) -> None:
     """Reject deployments whose MXFP4 finalization is not implemented."""
     _validate_tp_post_norm_deployment(moe_config, "MXFP4")
+    if moe_config.moe_parallel_config.enable_eplb:
+        raise NotImplementedError("Muse Spark MXFP4 on ROCm does not support EPLB.")
 
 
 def validate_fp8_deployment(moe_config: FusedMoEConfig) -> None:
     """Reject deployments whose FP8 finalization is not implemented."""
     _validate_tp_post_norm_deployment(moe_config, "FP8")
-    if moe_config.moe_backend != "triton":
+    if moe_config.moe_backend not in ("triton", "aiter"):
         raise NotImplementedError(
-            "Muse Spark FP8 on ROCm requires the Triton MoE backend; got "
+            "Muse Spark FP8 on ROCm requires the Triton or AITER MoE backend; got "
             f"{moe_config.moe_backend!r}."
         )
 
@@ -216,23 +254,49 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
             routed.masked_fill_((expert_map[topk_ids.long()] < 0).unsqueeze(-1), 0)
             expert_map = None
 
-        chunk_size = self._chunk_size(top_k, hidden_dim)
+        if _token_sharded_output and self.pre_norm_all_reduce:
+            if self.fused_norm is None or routed.dtype != self.reduce_dtype:
+                raise NotImplementedError(
+                    "A token-sharded Muse Spark stream needs the fused post-expert "
+                    "norm and VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE=bf16."
+                )
+            self._token_sharded_finalize(
+                routed,
+                topk_weights,
+                output,
+                get_tensor_model_parallel_world_size(),
+                gather=False,
+            )
+            return output
+
+        token_sharded = (
+            self.pre_norm_all_reduce
+            and self.fused_norm is not None
+            and (tp_size := get_tensor_model_parallel_world_size()) > 1
+        )
+        chunk_size = max_padded_tokens = self._chunk_size(top_k, hidden_dim)
+        if token_sharded and routed.dtype == self.reduce_dtype:
+            # The chunks only bound the reduce-dtype copy of ``routed``; with no
+            # copy, one reduce-scatter and all-gather beat one pair per chunk.
+            chunk_size = max(num_tokens, 1)
         for start in range(0, num_tokens, chunk_size):
             end = min(start + chunk_size, num_tokens)
-            rows = routed[start:end]
-            if (
-                self.pre_norm_all_reduce
-                and self.fused_norm is not None
-                and rows.shape[0] >= self.rs_min_tokens
-                and (tp_size := get_tensor_model_parallel_world_size()) > 1
-            ):
+            tail = start
+            if token_sharded and end - start >= self.rs_min_tokens:
+                tail = end
+                if end - start > max_padded_tokens:
+                    # Padding copies the whole chunk; past one default chunk
+                    # the few tokens beyond a TP multiple take the all-reduce.
+                    tail -= (end - start) % tp_size
                 self._token_sharded_finalize(
-                    rows.to(self.reduce_dtype),
-                    topk_weights[start:end],
-                    output[start:end],
+                    routed[start:tail].to(self.reduce_dtype),
+                    topk_weights[start:tail],
+                    output[start:tail],
                     tp_size,
                 )
-                continue
+                if tail == end:
+                    continue
+            rows = routed[tail:end]
             if self.pre_norm_all_reduce:
                 rows = tensor_model_parallel_all_reduce(rows.to(self.reduce_dtype))
 
@@ -240,18 +304,18 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
                 fused_post_expert_finalize(
                     rows,
                     self.fused_norm.weight if self.fused_norm.has_weight else None,
-                    topk_weights[start:end],
+                    topk_weights[tail:end],
                     self.fused_norm.variance_epsilon,
                     self.fused_norm.fused_gain_center,
                     self.fused_norm.applies_weight_before_norm,
-                    output[start:end],
-                    topk_ids=None if expert_map is None else topk_ids[start:end],
+                    output[tail:end],
+                    topk_ids=None if expert_map is None else topk_ids[tail:end],
                     expert_map=expert_map,
                 )
                 continue
             normalized = self.post_expert_norm_fn(rows, out_dtype=torch.float32)
-            normalized.mul_(topk_weights[start:end].float().unsqueeze(-1))
-            output[start:end].copy_(normalized.sum(dim=1).to(output.dtype))
+            normalized.mul_(topk_weights[tail:end].float().unsqueeze(-1))
+            output[tail:end].copy_(normalized.sum(dim=1).to(output.dtype))
 
         return output
 
@@ -261,7 +325,11 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
         topk_weights: torch.Tensor,
         out: torch.Tensor,
         tp_size: int,
+        gather: bool = True,
     ) -> None:
+        """Reduce-scatter `rows` by token, finalize the current rank's tokens, and
+        all-gather them into `out`. Without `gather`, only current rank's rows
+        are written to `out`."""
         num_tokens, top_k, hidden_dim = rows.shape
         pad = (-num_tokens) % tp_size
         if pad:
@@ -273,9 +341,14 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
         per_rank = local.shape[0]
         rank = get_tensor_model_parallel_rank()
         tw_local = topk_weights[rank * per_rank : (rank + 1) * per_rank]
-        out_local = torch.empty(
-            (per_rank, hidden_dim), dtype=out.dtype, device=out.device
-        )
+        owned = max(0, min(per_rank, num_tokens - rank * per_rank))
+        gather_in_place = gather and not pad and out.is_contiguous()
+        if gather_in_place or (not gather and owned == per_rank):
+            out_local = out[rank * per_rank : (rank + 1) * per_rank]
+        else:
+            out_local = torch.empty(
+                (per_rank, hidden_dim), dtype=out.dtype, device=out.device
+            )
         norm = self.fused_norm
         assert norm is not None
         fused_post_expert_finalize(
@@ -287,6 +360,15 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
             norm.applies_weight_before_norm,
             out_local,
         )
+        if not gather:
+            if owned != per_rank:
+                out[rank * per_rank : rank * per_rank + owned].copy_(out_local[:owned])
+            return
+        if gather_in_place:
+            dist.all_gather_into_tensor(
+                out, out_local, group=get_tp_group().device_group
+            )
+            return
         gathered = tensor_model_parallel_all_gather(out_local, dim=0)
         out.copy_(gathered[:num_tokens])
 
@@ -411,8 +493,17 @@ class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
         )
 
 
-class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
+# Unit route weights of MuseSparkAiterRouteExperts by (width, device), shared
+# across instances and kept for the process lifetime.
+_UNIT_WEIGHTS_BUFS: dict[tuple[int, torch.device], list[torch.Tensor]] = {}
+
+
+class MuseSparkAiterRouteExperts(_RouteOutputHandoff, AiterExperts):
     """AITER experts that return one unweighted output per selected route."""
+
+    _MUSE_QUANT_CONFIG: (
+        type[MuseSparkQuarkOCPMXMoEQuantConfig] | type[MuseSparkQuarkFp8MoEQuantConfig]
+    )
 
     def __init__(
         self,
@@ -420,25 +511,29 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
         quant_config: FusedMoEQuantConfig,
     ) -> None:
         super().__init__(moe_config, quant_config)
-        if not isinstance(quant_config, MuseSparkQuarkOCPMXMoEQuantConfig):
+        if not isinstance(quant_config, self._MUSE_QUANT_CONFIG):
             raise TypeError(
-                "MuseSparkAiterExperts requires MuseSparkQuarkOCPMXMoEQuantConfig."
+                f"{type(self).__name__} requires {self._MUSE_QUANT_CONFIG.__name__}."
             )
         if quant_config.post_expert_norm_fn is None:
             raise ValueError("Muse Spark post-expert norm is not configured.")
-        self._unit_weights_bufs: dict[int, torch.Tensor] = {}
 
     def _unit_weights(
         self, num_routes: int, width: int, device: torch.device
     ) -> torch.Tensor:
-        """A cached ``[num_routes, width]`` fp32 ones buffer (grown on demand)."""
-        buf = self._unit_weights_bufs.get(width)
-        if buf is None or buf.shape[0] < num_routes or buf.device != device:
-            buf = torch.ones(
-                (max(num_routes, 1), width), dtype=torch.float32, device=device
+        """A `[num_routes, width]` fp32 ones view of a shared, grow-only cache.
+
+        Captured CUDA graphs keep reading the buffer they were captured with,
+        and a weight reload rebuilds the experts, so no buffer is ever freed.
+        """
+        bufs = _UNIT_WEIGHTS_BUFS.setdefault((width, device), [])
+        if not bufs or bufs[-1].shape[0] < num_routes:
+            bufs.append(
+                torch.ones(
+                    (max(num_routes, 1), width), dtype=torch.float32, device=device
+                )
             )
-            self._unit_weights_bufs[width] = buf
-        return buf[:num_routes]
+        return bufs[-1][:num_routes]
 
     def workspace_shapes(
         self,
@@ -495,7 +590,28 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
                 f"{tuple(output.shape)}, expected {expected_output_shape}."
             )
 
-        expanded_hidden_states = take_expanded(hidden_states, top_k)
+        from .decode_moe import prequant_routes_experts
+        from .ulysses_sp import expand_rows, take_prequant
+
+        # One pre-quantized row per token (Ulysses FP4 gather), or None.
+        prequant = take_prequant(hidden_states)
+        if prequant is not None:
+            a1, a1_scale = prequant
+            if expert_map is not None:
+                routes = prequant_routes_experts(
+                    a1, a1_scale, topk_ids, w1, w2, self.quant_config, expert_map
+                )
+                if routes is not None:
+                    self._park_route_output(*routes)
+                    return
+            expanded_hidden_states = expand_rows(a1.view(torch.uint8), top_k).view(
+                a1.dtype
+            )
+            a1q_scale = expand_rows(a1_scale.view(torch.uint8), top_k).view(
+                a1_scale.dtype
+            )
+        else:
+            expanded_hidden_states = take_expanded(hidden_states, top_k)
         if expanded_hidden_states is None:
             expanded_hidden_states = (
                 hidden_states[:, None, :]
@@ -544,17 +660,147 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         quant_config = self.quant_config
-        assert isinstance(quant_config, MuseSparkQuarkOCPMXMoEQuantConfig)
+        assert isinstance(quant_config, self._MUSE_QUANT_CONFIG)
         assert quant_config.post_expert_norm_fn is not None
         return MuseSparkTopKWeightAndReduce(
             quant_config.post_expert_norm_fn,
             pre_norm_all_reduce=self.moe_config.moe_parallel_config.tp_size > 1,
             take_route_output=self._take_route_output,
+            take_route_expert_map=self._take_route_expert_map,
         )
 
 
+class MuseSparkAiterMxfp4Experts(MuseSparkAiterRouteExperts, AiterMxfp4Experts):
+    """AITER MXFP4 experts that return one unweighted output per route."""
+
+    _MUSE_QUANT_CONFIG = MuseSparkQuarkOCPMXMoEQuantConfig
+
+
+class MuseSparkAiterFp8Experts(MuseSparkAiterRouteExperts, AiterFp8ChannelExperts):
+    """AITER per-token FP8 experts that return one unweighted output per route."""
+
+    _MUSE_QUANT_CONFIG = MuseSparkQuarkFp8MoEQuantConfig
+
+
+class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
+    """gfx1250 AITER Triton/Gluon W4A4 experts, one unweighted output per route.
+
+    Each route is its own row routed with top-1 one-hot logits, so the kernel's
+    gate weight is 1.0 and its scatter is a permutation, not a reduction.
+    """
+
+    def __init__(
+        self,
+        moe_config: FusedMoEConfig,
+        quant_config: FusedMoEQuantConfig,
+    ) -> None:
+        super().__init__(moe_config, quant_config)
+        # The kernel clamps gate/up at 7.0 when no limit is set; MuseSpark1x
+        # experts are unclamped SiLU, and a limit <= 0 disables the clamp.
+        if quant_config.gemm1_clamp_limit is None:
+            quant_config = replace(quant_config, gemm1_clamp_limit=0.0)
+        self._kernel_quant_config = quant_config
+        # Set by process_weights_after_loading once the weights are shuffled.
+        self.preshuffle_weights = False
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # Same WMMA 16x16 preshuffle as AiterW4A4ExpertsMonolithic
+        self.preshuffle_weights = True
+        shuffle_w4a4_moe_weights(layer)
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        if not rocm_aiter_ops.is_enabled():
+            return False
+        from vllm.platforms.rocm import on_gfx1250
+
+        return on_gfx1250()
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return (weight_key, activation_key) == (kMxfp4Static, kMxfp4Dynamic)
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        if apply_router_weight_on_input:
+            raise NotImplementedError(
+                "MuseSpark1x requires router weights after the post-expert norm."
+            )
+        if expert_map is not None:
+            raise NotImplementedError(
+                "MuseSpark1x MXFP4 on gfx1250 does not support expert "
+                "parallelism yet; drop --enable-expert-parallel."
+            )
+
+        num_tokens, top_k = topk_ids.shape
+        hidden_dim = hidden_states.shape[-1]
+        expected_output_shape = (num_tokens, top_k, hidden_dim)
+        if output.shape != expected_output_shape:
+            raise ValueError(
+                "MuseSpark1x AITER output has shape "
+                f"{tuple(output.shape)}, expected {expected_output_shape}."
+            )
+
+        expanded_hidden_states = take_expanded(hidden_states, top_k)
+        if expanded_hidden_states is None:
+            expanded_hidden_states = (
+                hidden_states[:, None, :]
+                .expand(num_tokens, top_k, hidden_dim)
+                .reshape(num_tokens * top_k, hidden_dim)
+                .contiguous()
+            )
+        num_routes = num_tokens * top_k
+        one_hot_logits = torch.zeros(
+            (num_routes, global_num_experts),
+            dtype=torch.bfloat16,
+            device=topk_ids.device,
+        )
+        one_hot_logits.scatter_(1, topk_ids.reshape(num_routes, 1).long(), 1.0)
+
+        moe_config = self.moe_config
+        assert moe_config.intermediate_size_per_partition_unpadded is not None
+        assert moe_config.hidden_dim_unpadded is not None
+        route_output = aiter_triton_kernel_w4a4_moe_forward(
+            hidden_states=expanded_hidden_states,
+            w1=w1,
+            w2=w2,
+            gating_output=one_hot_logits,
+            topk=1,
+            renormalize=True,
+            activation=activation,
+            quant_config=self._kernel_quant_config,
+            apply_router_weight_on_input=False,
+            global_num_experts=global_num_experts,
+            preshuffle_weights=self.preshuffle_weights,
+            unpadded_N_w1=moe_config.intermediate_size_per_partition_unpadded * 2,
+            unpadded_K_w1=moe_config.hidden_dim_unpadded,
+            unpadded_N_w2=moe_config.hidden_dim_unpadded,
+            unpadded_K_w2=moe_config.intermediate_size_per_partition_unpadded,
+        )
+        self._park_route_output(route_output.view_as(output))
+
+
 class MuseSparkQuarkW8A8Fp8FusedMoE(QuarkW8A8Fp8MoEMethod):
-    """Quark W8A8 FP8 method using route-preserving Triton experts."""
+    """Quark W8A8 FP8 method using route-preserving Triton or AITER experts."""
 
     def __init__(
         self,
@@ -564,12 +810,21 @@ class MuseSparkQuarkW8A8Fp8FusedMoE(QuarkW8A8Fp8MoEMethod):
     ) -> None:
         validate_fp8_deployment(moe)
         super().__init__(moe, weight_quant_key, activation_quant_key)
-        if self.fp8_backend is not Fp8MoeBackend.TRITON:
+        if self.fp8_backend is Fp8MoeBackend.TRITON:
+            self.experts_cls = MuseSparkTritonExperts
+        elif self.experts_cls is AiterFp8ChannelExperts:
+            self.experts_cls = MuseSparkAiterFp8Experts
+        else:
             raise NotImplementedError(
-                "Muse Spark FP8 on ROCm requires the Triton FP8 MoE backend; "
-                f"got {self.fp8_backend.value}."
+                "Muse Spark FP8 on ROCm requires the Triton FP8 MoE backend, or "
+                "the AITER backend with per-channel weight and per-token "
+                f"activation scales; got {self.fp8_backend.value}."
             )
-        self.experts_cls = MuseSparkTritonExperts
+
+    @property
+    def supports_eplb(self) -> bool:
+        # Per-expert weights and scales are moved; shared scales are left alone.
+        return True
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
@@ -604,13 +859,16 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
                 "Muse Spark MXFP4 on ROCm requires Quark OCP W4A4 with "
                 f"dynamic MXFP4 activations; got {self.ocp_mx_scheme!r}."
             )
-        if self.mxfp4_backend is not Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
+        if self.mxfp4_backend is Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
+            self.experts_cls = MuseSparkAiterMxfp4Experts
+        elif self.mxfp4_backend is Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4:
+            self.experts_cls = MuseSparkAiterW4A4Experts
+        else:
             raise NotImplementedError(
-                "Muse Spark MXFP4 on ROCm requires the "
-                "AITER_MXFP4_MXFP4 backend; got "
+                "MuseSpark1x MXFP4 on ROCm requires the AITER_MXFP4_MXFP4 "
+                "(gfx950) or AITER_TRITON_MXFP4_MXFP4 (gfx1250) backend; got "
                 f"{self.mxfp4_backend.value}."
             )
-        self.experts_cls = MuseSparkAiterExperts
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
@@ -634,7 +892,7 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
 def _quantize_experts_to_mxfp4(
     weight: torch.Tensor, experts_per_chunk: int = 32
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Round ``[experts, rows, cols]`` weights to packed OCP MXFP4."""
+    """Round `[experts, rows, cols]` weights to packed OCP MXFP4."""
     from aiter.ops.triton.quant import dynamic_mxfp4_quant
 
     num_experts, rows, cols = weight.shape
@@ -661,10 +919,16 @@ def _quantize_experts_to_mxfp4(
 class MuseSparkOnlineMXFP4FusedMoE(MuseSparkQuarkOCPMXFusedMoE):
     """Unquantized routed experts rounded to OCP MXFP4 (W4A4) after loading."""
 
-    def __init__(self, moe: FusedMoEConfig) -> None:
+    def __init__(
+        self,
+        moe: FusedMoEConfig,
+        online_config: OnlineQuantizationConfig | None = None,
+    ) -> None:
         super().__init__(
             moe, _WEIGHT_QUANT_KEY_MAP["mxfp4"], _ACTIVATION_QUANT_KEY_MAP["mxfp4"]
         )
+        # Accumulates the rounding time into the online quantization summary.
+        self.online_config = online_config
 
     def create_weights(
         self,
@@ -695,6 +959,7 @@ class MuseSparkOnlineMXFP4FusedMoE(MuseSparkQuarkOCPMXFusedMoE):
         layer.w13_input_scale, layer.w2_input_scale = None, None
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        start = time.perf_counter()
         for name in ("w13_weight", "w2_weight"):
             packed, scales = _quantize_experts_to_mxfp4(getattr(layer, name).data)
             delattr(layer, name)
@@ -705,6 +970,8 @@ class MuseSparkOnlineMXFP4FusedMoE(MuseSparkQuarkOCPMXFusedMoE):
                 f"{name}_scale", torch.nn.Parameter(scales, requires_grad=False)
             )
         torch.accelerator.empty_cache()
+        if self.online_config is not None:
+            self.online_config.online_quantization_time += time.perf_counter() - start
         super().process_weights_after_loading(layer)
 
 
@@ -748,16 +1015,36 @@ class MuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts):
         quant_config: QuantizationConfig | None,
         moe_config: FusedMoEConfig,
     ) -> FusedMoEMethodBase:
-        if quant_config is None:
+        if quant_config is not None and not isinstance(
+            quant_config, (QuarkConfig, OnlineQuantizationConfig)
+        ):
+            raise NotImplementedError(
+                "Muse Spark on ROCm supports BF16 (optionally with online "
+                "quantization), Quark FP8, or Quark OCP-MXFP4 checkpoints; got "
+                f"{quant_config.get_name()!r}."
+            )
+        online_config = (
+            quant_config
+            if isinstance(quant_config, OnlineQuantizationConfig)
+            else getattr(quant_config, "online_quantization_config", None)
+        )
+        if online_config is not None and (
+            resolved := online_config.resolve_quant_method_cls(type(self), prefix)
+        ):
+            return self._online_quant_method(
+                prefix, quant_config, online_config, resolved, moe_config
+            )
+        if not isinstance(quant_config, QuarkConfig):
+            # A BF16 checkpoint.
             if _online_mxfp4_applies(prefix):
                 return MuseSparkOnlineMXFP4FusedMoE(moe_config)
             return MuseSparkUnquantizedFusedMoE(moe_config)
-        if not isinstance(quant_config, QuarkConfig):
-            raise NotImplementedError(
-                "Muse Spark on ROCm supports BF16, Quark FP8, or Quark OCP-MXFP4 "
-                f"checkpoints; got {quant_config.get_name()!r}."
-            )
 
+        # Quark's excluded layers (0 and 61): skip building the generic
+        # unquantized method, whose oracle rejects MXFP4-only backends.
+        _, _, method_cls = quant_config.get_quant_method_target(prefix, type(self))
+        if method_cls is UnquantizedFusedMoEMethod:
+            return MuseSparkUnquantizedFusedMoE(moe_config)
         quant_method = quant_config.get_quant_method(self, prefix)
         if isinstance(quant_method, UnquantizedFusedMoEMethod):
             return MuseSparkUnquantizedFusedMoE(moe_config)
@@ -777,6 +1064,42 @@ class MuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts):
             quant_method.weight_quant_key,
             quant_method.activation_quant_key,
         )
+
+    def _online_quant_method(
+        self,
+        prefix: str,
+        quant_config: QuantizationConfig | None,
+        online_config: OnlineQuantizationConfig,
+        resolved: tuple,
+        moe_config: FusedMoEConfig,
+    ) -> FusedMoEMethodBase:
+        """Map an online quantization target on these experts to a Muse method.
+
+        Muse normalizes each route's output before the top-k sum, which the
+        generic online MoE methods skip, so only W4A4 MXFP4 on BF16 experts is
+        supported: it runs as the Muse AITER experts.
+        """
+        source, quant_key_str, target_pattern, spec, _ = resolved
+        if isinstance(quant_config, QuarkConfig) and (
+            quant_config.get_quant_method_target(prefix, type(self))[2]
+            is not UnquantizedFusedMoEMethod
+        ):
+            raise NotImplementedError(
+                "Muse Spark on ROCm cannot re-quantize the checkpoint's "
+                f"quantized routed experts ({prefix}); online quantization "
+                "may only target the BF16 experts."
+            )
+        if spec.weight != kMxfp4Static or spec.activation != kMxfp4Dynamic:
+            raise NotImplementedError(
+                "Muse Spark on ROCm supports only the W4A4 'mxfp4' online "
+                f"quantization for routed experts; got {quant_key_str} for {prefix}."
+            )
+        online_config.quantized_layers[prefix] = (
+            source.value,
+            quant_key_str,
+            target_pattern,
+        )
+        return MuseSparkOnlineMXFP4FusedMoE(moe_config, online_config)
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
@@ -828,7 +1151,9 @@ class MuseMoERunner(MoERunner):
 __all__ = [
     "MuseMoERunner",
     "MuseSparkRouter",
-    "MuseSparkAiterExperts",
+    "MuseSparkAiterFp8Experts",
+    "MuseSparkAiterMxfp4Experts",
+    "MuseSparkAiterRouteExperts",
     "MuseSparkQuarkFp8MoEQuantConfig",
     "MuseSparkQuarkOCPMXFusedMoE",
     "MuseSparkQuarkW8A8Fp8FusedMoE",
@@ -837,5 +1162,6 @@ __all__ = [
     "MuseSparkTritonExperts",
     "validate_bf16_deployment",
     "validate_fp8_deployment",
+    "token_sharded_moe_output",
     "validate_mxfp4_deployment",
 ]

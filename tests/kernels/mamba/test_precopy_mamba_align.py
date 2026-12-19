@@ -1,21 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Equivalence test for ``precopy_mamba_align_fused_kernel``.
+"""Equivalence test for `precopy_mamba_align_fused_kernel`.
 
 The fused "align" pre-copy must migrate mamba state across block boundaries
 with byte-identical semantics to the scalar V1 copy specs
-(``get_conv_copy_spec`` / ``get_temporal_copy_spec``):
+(`get_conv_copy_spec` / `get_temporal_copy_spec`):
 
 * conv state (SD layout, conv_width > 0): shift the sliding window by
-  ``token_bias`` tokens -- ``state[bt[src_col], token_bias:]`` ->
-  ``state[bt[dst_col], :conv_width - token_bias]``.
-* temporal state (conv_width == 0): ``token_bias`` selects the accepted
-  speculative column -- ``state[bt[src_col + token_bias]]`` ->
-  ``state[bt[dst_col]]``.
+  `token_bias` tokens -- `state[bt[src_col], token_bias:]` ->
+  `state[bt[dst_col], :conv_width - token_bias]`.
+* positional state (conv_width < 0, `get_positional_copy_spec`): the whole
+  block from `src_col` whatever `token_bias` is.
+* temporal state (conv_width == 0): `token_bias` selects the accepted
+  speculative column -- `state[bt[src_col + token_bias]]` ->
+  `state[bt[dst_col]]`.
 
-The kernel must also no-op when ``src_col < 0`` (fresh request) or
-``src_col == dst_col`` (no boundary crossed). Callers pass an explicit
-``idx_mapping``; ``idx_mapping=None`` launches in batch order.
+The kernel must also no-op when `src_col < 0` (fresh request) or
+`src_col == dst_col` (no boundary crossed). Callers pass an explicit
+`idx_mapping`; `idx_mapping=None` launches in batch order.
 """
 
 from __future__ import annotations
@@ -86,8 +88,9 @@ def _build_state(num_blocks, device, conv_state_dim_first):
     return convs, ssms
 
 
-def _build_meta(convs, ssms, device, conv_state_dim_first):
-    """Flattened per-(layer, state-type) metadata, ordered conv, ssm per layer."""
+def _build_meta(convs, ssms, device, conv_state_dim_first, positional=False):
+    """Flattened per-(layer, state-type) metadata, ordered conv, ssm per layer.
+    With `positional`, the ssm pools are positional states (width -1)."""
     n = NUM_LAYERS * 2
     base = torch.zeros(n, dtype=torch.int64, device=device)
     blk_stride = torch.zeros(n, dtype=torch.int64, device=device)
@@ -113,17 +116,19 @@ def _build_meta(convs, ssms, device, conv_state_dim_first):
             width[i] = conv.size(1)
             inner[i] = conv.stride(1)
         i += 1
-        # ssm (temporal): width = 0, inner = elems per block
+        # ssm (temporal): width = 0 (positional: -1), inner = elems per block
         base[i] = ssm.data_ptr()
         blk_stride[i] = ssm.stride(0) * ssm.element_size()
         elem[i] = ssm.element_size()
-        width[i] = 0
+        width[i] = -1 if positional else 0
         inner[i] = ssm[0].numel()
         i += 1
     return base, blk_stride, elem, inner, width, group, drc, drs
 
 
-def _reference(convs, ssms, bt, src_col, dst_col, bias, num_reqs, conv_dim_first):
+def _reference(
+    convs, ssms, bt, src_col, dst_col, bias, num_reqs, conv_dim_first, positional=False
+):
     """Apply the V1 copy semantics on clones, reading from the pre-copy state."""
     conv_pre = [c.clone() for c in convs]
     ssm_pre = [s.clone() for s in ssms]
@@ -134,7 +139,8 @@ def _reference(convs, ssms, bt, src_col, dst_col, bias, num_reqs, conv_dim_first
         if sc < 0 or sc == dc:
             continue
         sblk, dblk = int(bt[r, sc]), int(bt[r, dc])
-        tblk = int(bt[r, sc + tb])  # temporal src column shifted by bias
+        # temporal src column shifted by bias; a positional block is copied whole
+        tblk = sblk if positional else int(bt[r, sc + tb])
         for layer in range(NUM_LAYERS):
             if conv_dim_first:
                 conv_ref[layer][dblk, :, : CONV_WIDTH - tb] = conv_pre[layer][
@@ -151,6 +157,7 @@ def _reference(convs, ssms, bt, src_col, dst_col, bias, num_reqs, conv_dim_first
 @_parametrize("token_bias", [0, 1, 2])
 @_parametrize("has_idx_mapping", [True, False])
 @_parametrize("temporal_tiles", [1, _TEMPORAL_TILES])
+@_parametrize("positional", [False, True])
 @_cuda_required
 def test_precopy_matches_v1_copy_specs(
     num_reqs,
@@ -158,6 +165,7 @@ def test_precopy_matches_v1_copy_specs(
     has_idx_mapping,
     conv_state_dim_first,
     temporal_tiles,
+    positional,
 ):
     device = torch.device("cuda")
     torch.manual_seed(0)
@@ -189,10 +197,11 @@ def test_precopy_matches_v1_copy_specs(
         bias.cpu(),
         num_reqs,
         conv_state_dim_first,
+        positional,
     )
 
     base, blk_stride, elem, inner, width, group, drc, drs = _build_meta(
-        convs, ssms, device, conv_state_dim_first
+        convs, ssms, device, conv_state_dim_first, positional
     )
     bt_ptrs = torch.tensor([bt.data_ptr()], dtype=torch.int64, device=device)
     # Non-identity mapping: block-table rows are request slots, not batch rows.
@@ -323,10 +332,11 @@ if __name__ == "__main__":
         (True, False),  # has_idx_mapping
         (False, True),  # conv_state_dim_first
         (1, _TEMPORAL_TILES),  # temporal_tiles
+        (False, True),  # positional
     )
-    for nr, tb, mapping, dim_first, tt in _CASES:
-        test_precopy_matches_v1_copy_specs(nr, tb, mapping, dim_first, tt)
+    for nr, tb, mapping, dim_first, tt, pos in _CASES:
+        test_precopy_matches_v1_copy_specs(nr, tb, mapping, dim_first, tt, pos)
         print(
             f"OK num_reqs={nr} token_bias={tb} has_idx_mapping={mapping} "
-            f"conv_dim_first={dim_first} temporal_tiles={tt}"
+            f"conv_dim_first={dim_first} temporal_tiles={tt} positional={pos}"
         )

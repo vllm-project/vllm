@@ -5,6 +5,9 @@
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.fused_moe.router.muse_spark_routing import (
+    can_use_muse_spark_routing,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -71,7 +74,7 @@ def _routing_kernel(
     HAS_EPS: tl.constexpr,
     USE_PDL: tl.constexpr,
 ) -> None:
-    """One program per token; constexpr ``TOPK`` keeps the selection in registers."""
+    """One program per token; constexpr `TOPK` keeps the selection in registers."""
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
@@ -132,7 +135,7 @@ def _routing_kernel(
 
 
 def _padded_num_experts(num_experts: int) -> int:
-    """Next power of two >= ``num_experts``, at least 8."""
+    """Next power of two >= `num_experts`, at least 8."""
     return 1 << max(3, (num_experts - 1).bit_length())
 
 
@@ -188,11 +191,8 @@ def fused_muse_spark_routing(
     weights_view = topk_weights[:num_tokens, :topk]
     ids_view = topk_ids[:num_tokens, :topk]
 
-    if (
-        current_platform.is_cuda()
-        and num_experts == 256
-        and topk == 8
-        and normalization_mode == 0
+    if normalization_mode == 0 and can_use_muse_spark_routing(
+        gating_output, bias, topk, True, ids_view.dtype
     ):
         ops.muse_spark_routing(
             weights_view,
