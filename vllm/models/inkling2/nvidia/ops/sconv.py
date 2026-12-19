@@ -24,6 +24,7 @@ RMS-normalizes V per head and writes both to the paged KV cache.
 
 import torch
 
+from vllm import envs
 from vllm.models.inkling2.nvidia.ops.norm import qr_clip_rel_tokens, rsqrt
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -560,6 +561,7 @@ def _attn_prologue_kernel(
     BLOCK_E: tl.constexpr,
     QR_TOKENS: tl.constexpr,
     FUSE_QR: tl.constexpr,
+    ALIGNED: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
     if launch_pdl:
@@ -601,6 +603,7 @@ def _attn_prologue_kernel(
                 HAS_TAU,
                 BLOCK_HQ,
                 BLOCK_E,
+                ALIGNED,
             )
     else:
         _kv_conv_tile(
@@ -675,6 +678,7 @@ def _qr_rel_kernel(
     BLOCK_HQ: tl.constexpr,
     BLOCK_E: tl.constexpr,
     QR_TOKENS: tl.constexpr,
+    ALIGNED: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
     # Runs alongside the K/V conv launch (`_attn_prologue_kernel` without
@@ -710,6 +714,7 @@ def _qr_rel_kernel(
         HAS_TAU,
         BLOCK_HQ,
         BLOCK_E,
+        ALIGNED,
     )
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
@@ -848,14 +853,20 @@ def _kv_conv_tile(
 _PROLOGUE_SPLIT_MIN_TOKENS = 2048
 
 
+def _prologue_split(num_tokens: int) -> bool:
+    # Batch-invariant mode keeps every batch on the fused launch: the two
+    # launches compute q/r with different tilings (and so different bits).
+    return num_tokens >= _PROLOGUE_SPLIT_MIN_TOKENS and not envs.VLLM_BATCH_INVARIANT
+
+
 def _prologue_block_t(num_tokens: int) -> int:
-    return 8 if num_tokens >= _PROLOGUE_SPLIT_MIN_TOKENS else 4
+    return 8 if _prologue_split(num_tokens) else 4
 
 
 def _prologue_qr_tokens(num_tokens: int) -> int:
     """Tokens per program of the separate q/r launch, or 0 to run q/r in the
     K/V conv launch."""
-    return 8 if num_tokens >= _PROLOGUE_SPLIT_MIN_TOKENS else 0
+    return 8 if _prologue_split(num_tokens) else 0
 
 
 def attention_prologue(
@@ -889,6 +900,7 @@ def attention_prologue(
     rel_threshold: float,
     norm_eps: float,
     clip_eps: float = 1e-6,
+    aligned_tiles: bool = False,
 ) -> None:
     """Attention input processing in one launch.
 
@@ -897,9 +909,11 @@ def attention_prologue(
     are rounded, then scaled by the fp32 per-token `tau`). `rel_proj` is
     the `shift_rel_proj` table; the logits come out sheared as tml_fa4 reads
     them for a varlen launch over all tokens (`(T + 128, HQ, extent +
-    256)`) from the per-request `cu_seqlens_q` and `seq_lens`. Runs the
-    K/V short convolutions, clips K, RMS-normalizes V and inserts both into
-    the KV cache (tokens with `kv_slot_mapping < 0` skip the write).
+    256)`) from the per-request `cu_seqlens_q` and `seq_lens` (with
+    `aligned_tiles`, for query tiles that each cover one block of 128
+    positions). Runs the K/V short convolutions, clips K, RMS-normalizes V
+    and inserts both into the KV cache (tokens with `kv_slot_mapping < 0`
+    skip the write).
 
     `q` `(T, HQ, D)`, `r` `(T, HQ, D_rel)` and `k`/`v`
     `(T, H * D)` may be row-strided; K and V occupy `[0, D)` and
@@ -1010,6 +1024,7 @@ def attention_prologue(
         BLOCK_E=block_e,
         QR_TOKENS=triton.cdiv(block_t, num_heads),
         FUSE_QR=not qr_tokens,
+        ALIGNED=aligned_tiles,
         num_warps=4,
         enable_fp_fusion=False,
         launch_pdl=current_platform.is_arch_support_pdl(),
@@ -1042,6 +1057,7 @@ def attention_prologue(
             BLOCK_HQ=max(triton.next_power_of_2(num_q_heads), 16),
             BLOCK_E=block_e,
             QR_TOKENS=qr_tokens,
+            ALIGNED=aligned_tiles,
             num_warps=4,
             enable_fp_fusion=False,
             launch_pdl=current_platform.is_arch_support_pdl(),
