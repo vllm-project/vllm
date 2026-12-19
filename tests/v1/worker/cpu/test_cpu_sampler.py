@@ -408,6 +408,47 @@ def test_cpu_sampling_mask_matches_wide_finite_support(max_num_kept: int) -> Non
     assert mask.tolists().to_nested_list() == expected
 
 
+@pytest.mark.parametrize("max_num_kept", [2, 13])
+def test_cpu_sampling_mask_multi_row_skips_unsampled_slots(max_num_kept: int) -> None:
+    rows_per_request, vocab_size = 3, 13
+    num_sampled = torch.tensor([2, 0, 3, 1], dtype=torch.int32)
+    num_logits = torch.tensor([3, 1, 3, 2], dtype=torch.int32)
+    cu_num_logits = torch.zeros(len(num_logits) + 1, dtype=torch.int32)
+    cu_num_logits[1:] = num_logits.cumsum(0)
+    generator = torch.Generator().manual_seed(0)
+    logits = torch.randn(int(cu_num_logits[-1]), vocab_size, generator=generator)
+    logits[torch.rand(logits.shape, generator=generator) < 0.6] = -torch.inf
+    logits[4, 5] = torch.nan
+
+    mask = CPUSamplingMaskTensors.from_logits(
+        logits, cu_num_logits, num_sampled, max_num_kept, rows_per_request
+    )
+
+    expected = []
+    for req_idx in range(len(num_sampled)):
+        for slot in range(rows_per_request):
+            output_row = req_idx * rows_per_request + slot
+            if slot >= num_sampled[req_idx]:
+                assert mask.counts[output_row] == 0
+                assert not mask.packed_mask[output_row].any()
+                continue
+            support = torch.isfinite(logits[cu_num_logits[req_idx] + slot])
+            kept = support.nonzero().flatten()
+            expected.append(kept.tolist())
+            assert mask.counts[output_row] == kept.numel()
+            num_compact = min(kept.numel(), max_num_kept)
+            assert torch.equal(
+                mask.token_ids[output_row, :num_compact], kept[:num_compact].int()
+            )
+            packed = mask.packed_mask[output_row].numpy()
+            bits = np.unpackbits(packed, count=vocab_size, bitorder="little")
+            assert np.array_equal(bits.astype(bool), support.numpy())
+
+    mask_lists = mask.tolists(num_sampled.numpy())
+    assert mask_lists.to_nested_list() == expected
+    assert mask_lists.cu_num_generated_tokens == [0, 2, 2, 5, 6]
+
+
 def _make_sampler(
     sampling_params: list[SamplingParams],
 ) -> tuple[CPUSampler, torch.Tensor]:
