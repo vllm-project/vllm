@@ -314,10 +314,6 @@ class BreakableCUDAGraphWrapper:
         runnable = self.runnable
         return runnable.unwrap() if hasattr(runnable, "unwrap") else runnable
 
-    @property
-    def cudagraph_wrapper(self) -> BreakableCUDAGraphWrapper:
-        return self
-
     def clear_graphs(self) -> None:
         self.entries.clear()
 

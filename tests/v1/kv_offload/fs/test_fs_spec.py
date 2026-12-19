@@ -7,6 +7,7 @@ import dataclasses
 import pytest
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
@@ -74,7 +75,7 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
     job for a manager that cannot write. The manager keeps no direction state
     of its own, so it still accepts a store if called directly."""
     spec = _make_spec(tmp_path, access_mode="read")
-    manager = spec.get_manager()
+    manager = spec.get_manager(None)
     key = make_offload_key(b"block-hash", 0)
 
     output = manager.prepare_store(
@@ -83,3 +84,23 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
 
     assert output is not None
     assert output.keys_to_store == [key]
+
+
+@pytest.mark.parametrize(
+    "fs_backend, access",
+    [("gds", KVCacheAccess.IN_PROCESS), ("hipfile", KVCacheAccess.REGISTERS)],
+)
+def test_backend_declares_its_kv_cache_access(tmp_path, fs_backend, access):
+    """The hipFile backend cannot transfer the extensible KV cache, so it
+    declares, through the connector, the access that turns it off on ROCm."""
+    config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "spec_name": "FSOffloadingSpec",
+            "fs_backend": fs_backend,
+            "root_dir": str(tmp_path),
+        },
+    )
+
+    assert config.kv_cache_access() is access
