@@ -44,6 +44,8 @@ def mock_instanttensor(monkeypatch):
     ("weight_name", "local_ids", "ep_filter_enabled", "collective"),
     [
         ("mlp.experts.gate_proj.weight", {0}, True, True),
+        ("model.embed_tokens.weight", set(), True, True),
+        ("mlp.experts.1.gate_proj.weight_scale", {0}, True, True),
         ("mlp.experts.0.gate_proj.weight", {0}, True, False),
         ("mlp.experts.0.gate_proj.weight", set(), True, False),
         # A rank without an expert set, e.g. on a stage without MoE layers,
@@ -186,6 +188,34 @@ def test_instanttensor_cpu_table_only_checkpoint(
     torch.testing.assert_close(loaded[weight_name], weights[weight_name])
 
 
+def test_instanttensor_model_and_ep_filters_leave_only_cpu_table(
+    mock_instanttensor, tmp_path
+):
+    native_open, _ = mock_instanttensor
+    table = "layers.1.engram.embed.weight"
+    weights = {
+        table: torch.arange(4).reshape(2, 2),
+        "layers.0.engram.embed.weight": torch.zeros(2, 2),
+        "mlp.experts.1.gate_proj.weight": torch.ones(2),
+    }
+    path = tmp_path / "model.safetensors"
+    save_file(weights, path)
+
+    loaded = dict(
+        instanttensor_weights_iterator(
+            [str(path)],
+            False,
+            local_expert_ids={0},
+            ep_filter_enabled=True,
+            load_engram_on_cpu=True,
+            is_unused_weight=lambda name: name.startswith("layers.0."),
+        )
+    )
+    assert loaded.keys() == {table}
+    torch.testing.assert_close(loaded[table], weights[table])
+    native_open.assert_not_called()
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda(),
     reason="InstantTensor requires NVIDIA GPUs",
@@ -262,6 +292,29 @@ def test_instanttensor_model_loader():
         assert instanttensor_tensor.dtype == hf_safetensors_tensors[name].dtype
         assert instanttensor_tensor.shape == hf_safetensors_tensors[name].shape
         assert torch.all(instanttensor_tensor.eq(hf_safetensors_tensors[name]))
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="InstantTensor requires NVIDIA GPUs",
+)
+@pytest.mark.parametrize("selected", [None, {"mtp.layers[0].weight"}, set()])
+def test_instanttensor_selected_tensors(tmp_path, selected):
+    weights = {
+        name: torch.arange(1024, dtype=torch.float32) + index
+        for index, name in enumerate(
+            ("model.layers.0.weight", "mtp.layers[0].weight", "mtp.layers0.weight")
+        )
+    }
+    path = tmp_path / "model.safetensors"
+    save_file(weights, path)
+    is_unused = None if selected is None else lambda name: name not in selected
+    result = dict(
+        instanttensor_weights_iterator([str(path)], False, is_unused_weight=is_unused)
+    )
+    assert result.keys() == (weights.keys() if selected is None else selected)
+    for name, tensor in result.items():
+        torch.testing.assert_close(tensor.cpu(), weights[name])
 
 
 if __name__ == "__main__":
