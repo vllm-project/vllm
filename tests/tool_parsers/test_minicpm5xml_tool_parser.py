@@ -577,6 +577,7 @@ def test_extra_arguments_ignored_when_required_present(parser: ToolParser) -> No
     request = make_request(make_tools_weather())
     text = (
         '<function name="get_weather">'
+        '<param name="city\'s timezone">UTC</param>'
         '<param name="city">上海</param>'
         '<param name="unknown">ignored</param>'
         "</function>"
