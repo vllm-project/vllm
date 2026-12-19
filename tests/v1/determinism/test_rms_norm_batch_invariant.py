@@ -303,6 +303,53 @@ def test_rms_norm_per_block_quant_batch_invariant(
     )
 
 
+@skip_if_not_cuda_alike
+@pytest.mark.parametrize("hidden_size", [512, 4096, 7168])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("add_residual", [False, True])
+def test_rms_norm_dynamic_per_token_quant_batch_invariant(
+    hidden_size: int, dtype: torch.dtype, add_residual: bool
+):
+    """C++ `rms_norm_dynamic_per_token_quant` must be batch invariant across
+    the block threshold when VLLM_BATCH_INVARIANT=1."""
+    import vllm._custom_ops as ops
+
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(0)
+    rows = torch.randn(_LARGE_TOKENS, hidden_size, dtype=dtype, device=device)
+    residual = (
+        torch.randn(_LARGE_TOKENS, hidden_size, dtype=dtype, device=device)
+        if add_residual
+        else None
+    )
+    weight = torch.randn(hidden_size, dtype=dtype, device=device)
+
+    def per_token_quant(x, res):
+        return ops.rms_norm_dynamic_per_token_quant(
+            x, weight, 1e-6, FP8_DTYPE, residual=res
+        )
+
+    out_large, scale_large = per_token_quant(
+        rows.clone(), residual.clone() if residual is not None else None
+    )
+    out_small, scale_small = per_token_quant(
+        rows[:_SMALL_TOKENS].clone(),
+        residual[:_SMALL_TOKENS].clone() if residual is not None else None,
+    )
+    _assert_rows_bit_identical(
+        out_small,
+        out_large[:_SMALL_TOKENS],
+        "rms_norm_dynamic_per_token_quant output depends on num_tokens (block size)",
+    )
+    torch.testing.assert_close(
+        scale_small,
+        scale_large[:_SMALL_TOKENS],
+        rtol=0.0,
+        atol=0.0,
+        msg="rms_norm_dynamic_per_token_quant scales depend on num_tokens (block size)",
+    )
+
+
 @skip_unsupported
 @pytest.mark.parametrize("batch_size", [1, 16, 128])
 @pytest.mark.parametrize("seq_len", [1, 32, 512])
