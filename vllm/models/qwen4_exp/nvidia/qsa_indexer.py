@@ -44,8 +44,9 @@ def apply_qsa_rope(
         tensor, _ = triton_mrope(
             tensor.reshape(num_tokens, -1),
             tensor.new_empty((num_tokens, head_dim)),
-            cos,
-            sin,
+            # MRoPE computes in the table dtype. Match the 1D FP32 rotation.
+            cos.float(),
+            sin.float(),
             rotary_emb.mrope_section,
             head_dim,
             rotary_dim,
