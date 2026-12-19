@@ -463,7 +463,8 @@ async fn chat_streams_text_events() {
             index: 0,
             kind: AssistantBlockKind::Text,
             delta: "H".to_string(),
-            token_count: None,
+            token_count: 1,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -472,7 +473,8 @@ async fn chat_streams_text_events() {
             index: 0,
             kind: AssistantBlockKind::Text,
             delta: "i".to_string(),
-            token_count: None,
+            token_count: 1,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -572,7 +574,8 @@ async fn chat_stream_waits_for_complete_utf8_before_emitting() {
             index: 0,
             kind: AssistantBlockKind::Text,
             delta: "你".to_string(),
-            token_count: None,
+            token_count: 3,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -659,7 +662,8 @@ async fn chat_stream_flushes_held_text_on_finish() {
             index: 0,
             kind: AssistantBlockKind::Text,
             delta: "ok st".to_string(),
-            token_count: None,
+            token_count: 5,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -847,7 +851,8 @@ async fn chat_stream_preserves_terminal_stop_token_when_requested() {
             index: 0,
             kind: AssistantBlockKind::Text,
             delta: "Hi!".to_string(),
-            token_count: None,
+            token_count: 3,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -945,7 +950,8 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
             index: 0,
             kind: AssistantBlockKind::Reasoning,
             delta: "reason ".to_string(),
-            token_count: Some(7),
+            token_count: 7,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -954,7 +960,8 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
             index: 0,
             kind: AssistantBlockKind::Reasoning,
             delta: "more".to_string(),
-            token_count: Some(4),
+            token_count: 4,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -979,7 +986,8 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
             index: 1,
             kind: AssistantBlockKind::Text,
             delta: "answer".to_string(),
-            token_count: None,
+            token_count: 6,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -1450,7 +1458,8 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
             index: 0,
             kind: AssistantBlockKind::Text,
             delta: "H".to_string(),
-            token_count: None,
+            token_count: 1,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
