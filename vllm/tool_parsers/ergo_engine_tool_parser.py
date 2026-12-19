@@ -7,7 +7,12 @@ from xgrammar.structural_tag import TokenFormat, TokenTriggeredTagsFormat
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.engine.registered_adapters import ErgoParserToolAdapter
-from vllm.tokenizers.ergo import FUNCTION_END, FUNCTION_START, INTERACTION_END
+from vllm.tokenizers.ergo import (
+    FUNCTION_END,
+    FUNCTION_START,
+    INTERACTION_END,
+    REASONING_END,
+)
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 
 
@@ -31,8 +36,8 @@ class ErgoEngineToolParser(ErgoParserToolAdapter):  # type: ignore[valid-type, m
             return None
         # ErgoTokenizer's xgrammar vocabulary hides CONTROL pieces from text, and
         # request validation compiles without a vocabulary, so the markers are
-        # matched by id. Between calls the turn may only open a call or end: no
-        # other special id.
+        # matched by id. Between calls the turn may only open a call or end, or
+        # close reasoning the model kept in content: no other special id.
         tokenizer = self.model_tokenizer
         control_ids = tokenizer.control_ids
         start, end = control_ids[FUNCTION_START], control_ids[FUNCTION_END]
@@ -43,7 +48,12 @@ class ErgoEngineToolParser(ErgoParserToolAdapter):  # type: ignore[valid-type, m
             assert isinstance(call.begin, TokenFormat)
             assert isinstance(call.end, TokenFormat)
             call.begin.token, call.end.token = start, end
-        allowed = {start, control_ids[INTERACTION_END], tokenizer.eos_token_id}
+        allowed = {
+            start,
+            control_ids[REASONING_END],
+            control_ids[INTERACTION_END],
+            tokenizer.eos_token_id,
+        }
         calls.exclude_tokens = [
             token_id
             for token_id in tokenizer.all_special_ids

@@ -285,7 +285,8 @@ def test_strict_tool_without_parameters_still_takes_an_object(tokenizer):
 def test_text_between_calls_rejects_other_control_ids(tokenizer):
     _, grammar = _constrained(tokenizer, tool_choice="auto")
     assert grammar is not None
-    for n in (0, 1, 2, 4):
+    assert _accepts(grammar, _output_ids(tokenizer, "now", 2))
+    for n in (0, 1, 4):
         assert not _accepts(grammar, _output_ids(tokenizer, "now", n))
 
 
