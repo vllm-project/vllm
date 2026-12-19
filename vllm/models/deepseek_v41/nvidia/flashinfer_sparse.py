@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
+from functools import partial
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -597,6 +598,18 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
 
     def _o_proj(self, attn_out: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         return dsv41_o_proj(self, attn_out, positions)
+
+    def forward_with_unreduced_wo(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        """Return the local WO partial for the TP-reducing mHC boundary."""
+        attn_out = self._forward_attention(positions, hidden_states)
+        return dsv41_o_proj(
+            self,
+            attn_out,
+            positions,
+            wo_b_proj=partial(self.wo_b, skip_reduce=True),  # type: ignore[misc]
+        )
 
     def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
         super().__init__(vllm_config, *args, **kwargs)
