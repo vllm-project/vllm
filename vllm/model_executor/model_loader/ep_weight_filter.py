@@ -8,7 +8,10 @@ majority of storage I/O for MoE models (experts typically account for
 ~85-90 % of total weight bytes).
 """
 
+from collections.abc import Iterable
+
 import regex as re
+import torch
 
 # Matches per-expert weight names like ".experts.42.gate_proj.weight".
 # Does NOT match 3D fused-expert names like ".experts.gate_proj.weight"
@@ -67,6 +70,33 @@ def compute_local_expert_ids(
         raise ValueError(f"Unknown expert placement strategy: {placement}")
 
 
+def local_expert_ids_from_expert_maps(
+    expert_maps: Iterable[torch.Tensor | None], num_experts: int
+) -> set[int] | None:
+    """Return the global expert ids that the MoE layers' expert maps keep on
+    this rank, or `None` when EP is not active (no maps).
+
+    The maps are the layers' own (`ExpertMapManager.expert_map`), so the ids
+    follow the placement the layers actually use, which can differ from the
+    requested `expert_placement_strategy` (round_robin falls back to linear).
+    Entries past `num_experts` (fused shared experts) are ignored.
+
+    Raises:
+        ValueError: if the layers keep different experts.
+
+    """
+    local_ids = {
+        None
+        if expert_map is None
+        else frozenset(torch.nonzero(expert_map[:num_experts] >= 0).flatten().tolist())
+        for expert_map in expert_maps
+    }
+    if len(local_ids) != 1:
+        raise ValueError("MoE layers keep different experts on this rank")
+    (ids,) = local_ids
+    return None if ids is None else set(ids)
+
+
 def compute_eplb_local_expert_ids(
     num_experts: int,
     num_redundant_experts: int,
@@ -113,9 +143,10 @@ def should_skip_weight(
     if eid is None:
         # Not an expert weight (dense / shared-expert / embedding) → keep.
         return False
-    # Only skip heavy weight tensors, never scale/metadata tensors.
-    # Scale tensors are tiny and some backends need them from ALL experts
-    # (e.g. FlashInfer NVFP4 computes a global max of activation scales).
-    if not weight_name.endswith((".weight", ".weight_packed")):
+    # Skip weights and their block scales; keep scalars like input_scale,
+    # which some backends reduce over all experts (e.g. FlashInfer NVFP4).
+    if not weight_name.endswith(
+        (".weight", ".weight_packed", ".weight_scale", ".weight_scale_inv", ".scale")
+    ):
         return False
     return eid not in local_expert_ids
