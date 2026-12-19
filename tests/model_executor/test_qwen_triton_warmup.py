@@ -16,6 +16,7 @@ from vllm.model_executor.warmup.qwen_triton_warmup import (
     _warm_causal_conv1d_fwd_kernel,
     _warm_fused_gdn_decode_post_conv_mtp_kernel,
     _warm_fused_post_conv_kernel,
+    _warm_fused_sigmoid_gating_delta_rule_update_kernel,
     _warm_gated_rms_norm_kernel,
     _warm_gdn_replayssm_verify_kernel,
     _warm_replayssm_decode_kernel,
@@ -52,6 +53,27 @@ def _cuda_gdn_config() -> _QwenGDNWarmupConfig:
         state_stride_token=hv * v * k,
         state_dtype=torch.float32,
     )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA is required")
+@pytest.mark.parametrize("packed_heads", [None, 2, 8])
+def test_qwen_gdn_decode_warmup_gate_layouts(packed_heads: int | None) -> None:
+    config = replace(_cuda_gdn_config(), packed_gate_heads=packed_heads)
+    with patch(
+        "vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating."
+        "fused_sigmoid_gating_delta_rule_update"
+    ) as update:
+        _warm_fused_sigmoid_gating_delta_rule_update_kernel(
+            torch.device("cuda"), config
+        )
+
+    assert update.call_count == (1 if packed_heads is None else 2)
+    for name in ("a", "b"):
+        assert update.call_args_list[0].kwargs[name].is_contiguous()
+        if packed_heads is not None:
+            gate = update.call_args_list[1].kwargs[name]
+            assert gate.shape == (1, config.hv)
+            assert gate.stride() == (2 * packed_heads, 1)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA is required")
