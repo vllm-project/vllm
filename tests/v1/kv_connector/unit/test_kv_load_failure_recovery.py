@@ -92,6 +92,55 @@ def test_failed_receive_completion_honors_failure_policy(policy):
         assert request.request_id in next_output.num_scheduled_tokens
 
 
+def _create_async_load_scheduler(
+    req_num_new_matched_tokens: dict[str, int],
+) -> Scheduler:
+    # 10 usable blocks (plus the null block), recompute on load failure.
+    vllm_config = create_vllm_config(kv_load_failure_policy="recompute")
+    scheduler = create_scheduler(vllm_config, num_blocks=11)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = (0,)
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(req_num_new_matched_tokens, async_load=True)
+    )
+    scheduler.connector.take_events.return_value = ()
+    return scheduler
+
+
+def test_failed_async_load_does_not_block_completed_loads():
+    """A request whose failed load freed its blocks must not be scheduled ahead
+    of requests that hold blocks: it can take the blocks they need, or its
+    failed allocation stops the scheduling scan."""
+    failed = create_request(num_tokens=4 * 16)
+    loaded = [create_request(num_tokens=4 * 16) for _ in range(2)]
+    scheduler = _create_async_load_scheduler(
+        {
+            failed.request_id: 3 * 16,
+            loaded[0].request_id: 3 * 16,
+            loaded[1].request_id: 2 * 16,
+        }
+    )
+    for request in (failed, *loaded):
+        scheduler.add_request(request)
+
+    scheduler_output = scheduler.schedule()
+    for request in (failed, *loaded):
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    output = create_model_runner_output(
+        [], finished_recving={r.request_id for r in (failed, *loaded)}
+    )
+    assert output.kv_connector_output is not None
+    output.kv_connector_output.failed_recving = {failed.request_id}
+    scheduler.update_from_output(scheduler_output, output)
+
+    # The failed request no longer holds blocks and recomputes from scratch;
+    # the loaded requests, which hold blocks, must be scheduled ahead of it.
+    scheduler_output = scheduler.schedule()
+    for request in loaded:
+        assert request.request_id in scheduler_output.num_scheduled_tokens
+
+
 @pytest.mark.parametrize("policy", ["fail", "recompute"])
 def test_prompt_embeds_of_loaded_tokens_sent_unless_recomputing(policy):
     """Workers are sent only the prompt_embeds rows past KV loaded by the
