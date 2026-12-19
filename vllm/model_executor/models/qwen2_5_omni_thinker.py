@@ -29,15 +29,14 @@ from typing import Annotated, Any, Literal
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import transformers
 from packaging.version import Version
 from transformers import PreTrainedConfig
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
+    Qwen2_5OmniAudioEncoderConfig,
     Qwen2_5OmniThinkerConfig,
-)
-from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
-    Qwen2_5OmniAudioEncoder,
 )
 from transformers.models.qwen2_5_omni.processing_qwen2_5_omni import (
     Qwen2_5OmniProcessor,
@@ -49,10 +48,19 @@ from typing_extensions import TypeVar
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import set_forward_context
 from vllm.inputs import ModalityData, MultiModalDataDict
-from vllm.logger import init_logger
+from vllm.model_executor.layers.activation import _ACTIVATION_REGISTRY
+from vllm.model_executor.layers.attention.mm_encoder_attention import (
+    MMEncoderAttention,
+)
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen2_5_vl import (
     Qwen2_5_VisionTransformer,
@@ -103,7 +111,6 @@ from vllm.multimodal.processing.processor import (
 )
 from vllm.multimodal.utils import get_mm_embedding_modality_masks
 from vllm.sequence import IntermediateTensors
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 
@@ -121,13 +128,8 @@ from .utils import (
     maybe_prefix,
     split_list_into_ranges,
 )
-
-try:
-    import flash_attn
-except (ImportError, ModuleNotFoundError):
-    flash_attn = None
-
-logger = init_logger(__name__)
+from .vision import get_fp8_padded_hidden_size, get_vit_attn_backend
+from .whisper import _create_fake_bias_for_k_proj
 
 
 def _get_feature_tensor(feature: MultiModalFeatureSpec, key: str) -> torch.Tensor:
@@ -311,6 +313,266 @@ def merge_interleaved_embeddings(
     _merge_embedding_group(is_image, image_embeds, "image")
 
     return inputs_embeds
+
+
+class SinusoidsPositionEmbedding(nn.Module):
+    def __init__(self, length: int, channels: int, max_timescale: int = 10000):
+        super().__init__()
+        log_timescale_increment = np.log(max_timescale) / (channels // 2 - 1)
+        inv_timescales = torch.exp(
+            -log_timescale_increment * torch.arange(channels // 2).float()
+        )
+        scaled_time = torch.arange(length)[:, None] * inv_timescales[None, :]
+        self.register_buffer(
+            "positional_embedding",
+            torch.cat([torch.sin(scaled_time), torch.cos(scaled_time)], dim=1),
+            persistent=False,
+        )
+
+    def forward(self, seqlen: int) -> torch.Tensor:
+        return self.positional_embedding[:seqlen, :]
+
+
+class Qwen2_5OmniAudioAttention(nn.Module):
+    def __init__(self, config: Qwen2_5OmniAudioEncoderConfig, prefix: str = ""):
+        super().__init__()
+        embed_dim = config.d_model
+        num_heads = config.encoder_attention_heads
+        self.head_dim = embed_dim // num_heads
+        if self.head_dim * num_heads != embed_dim:
+            raise ValueError(
+                f"d_model ({embed_dim}) must be divisible by "
+                f"encoder_attention_heads ({num_heads})."
+            )
+        tp_size = get_tensor_model_parallel_world_size()
+        disable_tp = num_heads % tp_size != 0
+
+        self.qkv_proj = QKVParallelLinear(
+            hidden_size=embed_dim,
+            head_size=self.head_dim,
+            total_num_heads=num_heads,
+            total_num_kv_heads=num_heads,
+            bias=True,
+            disable_tp=disable_tp,
+            prefix=f"{prefix}.qkv_proj",
+        )
+        self.out_proj = RowParallelLinear(
+            input_size=embed_dim,
+            output_size=embed_dim,
+            bias=True,
+            disable_tp=disable_tp,
+            prefix=f"{prefix}.out_proj",
+        )
+        self.attn = MMEncoderAttention(
+            num_heads=num_heads if disable_tp else num_heads // tp_size,
+            head_size=self.head_dim,
+            prefix=f"{prefix}.attn",
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor,
+        sequence_lengths: torch.Tensor | None,
+    ) -> torch.Tensor:
+        seq_length = hidden_states.shape[0]
+        qkv, _ = self.qkv_proj(hidden_states)
+        q, k, v = (
+            x.view(1, seq_length, -1, self.head_dim) for x in qkv.chunk(3, dim=-1)
+        )
+        attn_output = self.attn(
+            query=q,
+            key=k,
+            value=v,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
+        )
+        output, _ = self.out_proj(attn_output.view(seq_length, -1))
+        return output
+
+
+class Qwen2_5OmniAudioEncoderLayer(nn.Module):
+    def __init__(self, config: Qwen2_5OmniAudioEncoderConfig, prefix: str = ""):
+        super().__init__()
+        embed_dim = config.d_model
+        self.self_attn = Qwen2_5OmniAudioAttention(config, prefix=f"{prefix}.self_attn")
+        self.self_attn_layer_norm = nn.LayerNorm(embed_dim)
+        self.activation_fn = _ACTIVATION_REGISTRY[config.activation_function]
+        disable_tp = (
+            config.encoder_attention_heads % get_tensor_model_parallel_world_size() != 0
+        )
+        self.fc1 = ColumnParallelLinear(
+            embed_dim,
+            config.encoder_ffn_dim,
+            bias=True,
+            disable_tp=disable_tp,
+            prefix=f"{prefix}.fc1",
+        )
+        self.fc2 = RowParallelLinear(
+            config.encoder_ffn_dim,
+            embed_dim,
+            bias=True,
+            disable_tp=disable_tp,
+            prefix=f"{prefix}.fc2",
+        )
+        self.final_layer_norm = nn.LayerNorm(embed_dim)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor,
+        sequence_lengths: torch.Tensor | None,
+    ) -> torch.Tensor:
+        hidden_states = hidden_states + self.self_attn(
+            self.self_attn_layer_norm(hidden_states),
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
+        )
+
+        residual = hidden_states
+        hidden_states, _ = self.fc1(self.final_layer_norm(hidden_states))
+        hidden_states, _ = self.fc2(self.activation_fn(hidden_states))
+        hidden_states = residual + hidden_states
+
+        # Clamp for numerical stability with fp16
+        if hidden_states.dtype == torch.float16:
+            clamp_value = torch.finfo(hidden_states.dtype).max - 1000
+            hidden_states = torch.clamp(
+                hidden_states, min=-clamp_value, max=clamp_value
+            )
+
+        return hidden_states
+
+
+class Qwen2_5OmniAudioEncoder(nn.Module):
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_stacked={
+            ".self_attn.q_proj.": (".self_attn.qkv_proj.", "q"),
+            ".self_attn.k_proj.": (".self_attn.qkv_proj.", "k"),
+            ".self_attn.v_proj.": (".self_attn.qkv_proj.", "v"),
+        }
+    )
+
+    def __init__(self, config: Qwen2_5OmniAudioEncoderConfig, prefix: str = ""):
+        super().__init__()
+        embed_dim = config.d_model
+        num_heads = config.encoder_attention_heads
+        self.embed_dim = embed_dim
+        self.n_window = config.n_window
+        tp_size = get_tensor_model_parallel_world_size()
+        self.tp_size = tp_size if num_heads % tp_size == 0 else 1
+
+        self.conv1 = nn.Conv1d(config.num_mel_bins, embed_dim, 3, padding=1)
+        self.conv2 = nn.Conv1d(embed_dim, embed_dim, 3, stride=2, padding=1)
+        self.positional_embedding = SinusoidsPositionEmbedding(
+            config.max_source_positions, embed_dim
+        )
+        # Not used in the forward pass, but present in the checkpoint.
+        self.audio_bos_eos_token = nn.Embedding(2, config.output_dim)
+        self.layers = nn.ModuleList(
+            [
+                Qwen2_5OmniAudioEncoderLayer(config, prefix=f"{prefix}.layers.{i}")
+                for i in range(config.encoder_layers)
+            ]
+        )
+        self.ln_post = nn.LayerNorm(embed_dim)
+        self.proj = nn.Linear(embed_dim, config.output_dim)
+
+        head_dim = embed_dim // num_heads
+        self.fp8_padded_hidden_size = get_fp8_padded_hidden_size(num_heads, head_dim)
+        self.attn_backend = get_vit_attn_backend(
+            head_size=head_dim, dtype=torch.get_default_dtype()
+        )
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.conv1.weight.dtype
+
+    def forward(
+        self, input_features: torch.Tensor, feature_lens: torch.Tensor
+    ) -> torch.Tensor:
+        """Encode a flattened batch of audio features.
+
+        Args:
+            input_features: Mel features `[num_mel_bins, total_frames]` on device.
+            feature_lens: Per-item frame counts, on the host.
+
+        """
+        device = input_features.device
+        # Length bookkeeping stays on the host so no step needs a device read.
+        chunk_size = self.n_window * 2
+        chunk_lens = []
+        for length in feature_lens.tolist():
+            full_chunks, remainder = divmod(length, chunk_size)
+            chunk_lens.extend([chunk_size] * full_chunks)
+            if remainder:
+                chunk_lens.append(remainder)
+        chunk_lens_np = np.asarray(chunk_lens)
+
+        padded = nn.utils.rnn.pad_sequence(
+            input_features.T.split(chunk_lens), batch_first=True
+        ).transpose(1, 2)
+        frame_mask = np.arange(padded.shape[-1]) < chunk_lens_np[:, None]
+        hidden_states = F.gelu(self.conv1(padded))
+        hidden_states = hidden_states * async_tensor_h2d(frame_mask, device)[:, None]
+        hidden_states = F.gelu(self.conv2(hidden_states)).transpose(1, 2)
+        hidden_states = hidden_states + self.positional_embedding(
+            hidden_states.shape[1]
+        ).to(hidden_states.dtype)
+
+        # Each chunk is one attention window.
+        window_lens_np = (chunk_lens_np + 1) // 2
+        token_mask = np.arange(hidden_states.shape[1]) < window_lens_np[:, None]
+        hidden_states = hidden_states.flatten(0, 1).index_select(
+            0, async_tensor_h2d(np.flatnonzero(token_mask), device)
+        )
+        cu_seqlens_np = np.cumsum([0, *window_lens_np], dtype=np.int32)
+
+        cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
+            self.attn_backend,
+            cu_seqlens_np,
+            self.embed_dim,
+            self.tp_size,
+            device,
+            fp8_padded_hidden_size=self.fp8_padded_hidden_size,
+        )
+        # Kept on the host: the attention wrappers read it with `.item()`.
+        max_seqlen = torch.tensor(
+            MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu_seqlens_np),
+            dtype=torch.int32,
+            device="cpu",
+        )
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
+            self.attn_backend, cu_seqlens_np, device
+        )
+        for layer in self.layers:
+            hidden_states = layer(
+                hidden_states, cu_seqlens, max_seqlen, sequence_lengths
+            )
+
+        # Average adjacent token pairs within each item, dropping an odd tail.
+        item_lens = ((feature_lens + 1) // 2).tolist()
+        pair_starts = np.concatenate(
+            [
+                np.arange(offset, offset + length - 1, 2)
+                for offset, length in zip(np.cumsum([0, *item_lens]), item_lens)
+            ]
+        )
+        pair_indices = async_tensor_h2d(pair_starts, device)
+        hidden_states = (
+            hidden_states[pair_indices] + hidden_states[pair_indices + 1]
+        ) / 2
+        return self.proj(self.ln_post(hidden_states))
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # The checkpoint has no k_proj bias, but the fused qkv_proj does.
+        weights = _create_fake_bias_for_k_proj(weights, ".k_proj.weight")
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
 class Qwen2_5OmniAudioFeatureInputs(TensorSchema):
@@ -1190,28 +1452,17 @@ class Qwen2_5OmniConditionalGenerationMixin:
     def _process_audio_input(
         self,
         audio_input: Qwen2_5OmniAudioFeatureInputs,
-    ) -> torch.Tensor:
-        input_features = audio_input["input_features"]
-        # audio_feature_lengths is keep_on_cpu: take the split sizes from the
-        # host copy, and move it for the audio tower, which derives device
-        # placement from feature_lens.
-        audio_feature_lengths_cpu = audio_input["audio_feature_lengths"]
-        audio_feat_lengths, audio_output_lengths = (
-            self.audio_tower._get_feat_extract_output_lengths(audio_feature_lengths_cpu)
+    ) -> tuple[torch.Tensor, ...]:
+        # keep_on_cpu, so the lengths below are host values.
+        audio_feature_lengths = audio_input["audio_feature_lengths"]
+        _, audio_output_lengths = _get_feat_extract_output_lengths(
+            audio_feature_lengths
         )
-        audio_feature_lengths = async_tensor_h2d(
-            audio_feature_lengths_cpu, input_features.device
+        audio_features = self.audio_tower(
+            audio_input["input_features"].to(self.audio_tower.dtype),
+            feature_lens=audio_feature_lengths,
         )
-        audio_feat_lengths = async_tensor_h2d(audio_feat_lengths, input_features.device)
-
-        # The transformers audio encoder reads its lengths back internally.
-        with gpu_sync_allowed():
-            audio_outputs = self.audio_tower(
-                input_features.to(self.audio_tower.dtype),
-                feature_lens=audio_feature_lengths,
-                aftercnn_lens=audio_feat_lengths,
-            )
-        return audio_outputs.last_hidden_state.split(audio_output_lengths.tolist())
+        return audio_features.split(audio_output_lengths.tolist())
 
     def _process_image_input(
         self, image_input: Qwen2_5_VLImageInputs
@@ -1313,21 +1564,11 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         self.multimodal_config = multimodal_config
         self.quant_config = quant_config
 
-        # force "use_flash_attention_2=True" to audio tower to align
-        # the results.
-        if flash_attn is not None:
-            audio_config = thinker_config.audio_config
-            audio_config._attn_implementation_autoset = True
-            audio_config._attn_implementation = "flash_attention_2"
-        else:
-            logger.warning(
-                "flash_attn is not available, the model may not yield the "
-                "exactly same result as the transformers implementation "
-                "in the audio tower part."
-            )
-
         with self._mark_tower_model(vllm_config, "audio"):
-            self.audio_tower = Qwen2_5OmniAudioEncoder(thinker_config.audio_config)
+            self.audio_tower = Qwen2_5OmniAudioEncoder(
+                thinker_config.audio_config,
+                prefix=maybe_prefix(prefix, "audio_tower"),
+            )
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
             self.visual = Qwen2_5_VisionTransformer(
