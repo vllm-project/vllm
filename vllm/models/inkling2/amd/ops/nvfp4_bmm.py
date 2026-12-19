@@ -156,6 +156,7 @@ def _a16_gemv_kernel(
     BK: tl.constexpr,
     GATHER: tl.constexpr,
     NVFP4: tl.constexpr,
+    PACKED: tl.constexpr,
 ):
     # For tiles of at most ROWS routed rows (decode), unrolled over the rows
     # with 2D math. Every product of a decoded weight and a bf16 activation
@@ -175,14 +176,23 @@ def _a16_gemv_kernel(
     for k in range(K // BK):
         if NVFP4:
             packed = k * (BK // 2) + tl.arange(0, BK // 2)
-            w = tl.load(
-                Weight + w_rows[:, None] * (K // 2) + packed[None, :],
-                col_mask[:, None],
-            ).to(tl.uint16)
-            scale = tl.load(
-                WeightScale + w_rows[:, None] * (K // 16) + (packed // 8)[None, :],
-                col_mask[:, None],
-            ).to(tl.float32)
+            if PACKED:
+                # Read the same logical K rows from the 16 x 128 MFMA layout.
+                block = (w_rows[:, None] // 16) * (K // 128) + packed[None, :] // 64
+                col = w_rows[:, None] % 16
+                word = (packed[None, :] // 16) % 4
+                k_lane = (packed[None, :] // 4) % 4
+                w_idx = (
+                    (block * 64 + k_lane * 16 + col) * 16
+                    + word * 4
+                    + packed[None, :] % 4
+                )
+                s_idx = (block * 32 + (k_lane // 2) * 16 + col) * 4 + word
+            else:
+                w_idx = w_rows[:, None] * (K // 2) + packed[None, :]
+                s_idx = w_rows[:, None] * (K // 16) + (packed // 8)[None, :]
+            w = tl.load(Weight + w_idx, col_mask[:, None]).to(tl.uint16)
+            scale = tl.load(WeightScale + s_idx, col_mask[:, None]).to(tl.float32)
             lo = _e2m1_to_fp32_scaled(w & 0xF) * scale
             hi = _e2m1_to_fp32_scaled(w >> 4) * scale
         else:
@@ -235,6 +245,7 @@ def bmm_a16(
     row_index: torch.Tensor | None = None,
     max_rows: int | None = None,
     config: dict | None = None,
+    packed_nvfp4: bool = False,
 ) -> torch.Tensor:
     """bf16 `[plan.rows, N]` expert GEMM of bf16 rows `act` `[*, K]` (row
     `row_index[r]` for layout row `r`, or row `r`) by each tile's expert,
@@ -247,9 +258,16 @@ def bmm_a16(
     assert act.dtype == torch.bfloat16 and act.shape[1] == k and act.is_contiguous()
     assert weight.is_contiguous() and weight_scale.is_contiguous()
     assert not nvfp4 or expert_scale is not None
-    out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     tile = plan.tile
     gemv = max_rows is not None and max_rows <= min(2 if nvfp4 else GEMV_MAX_ROWS, tile)
+    if packed_nvfp4 and not gemv:
+        from . import flydsl_nvfp4
+
+        assert expert_scale is not None
+        return flydsl_nvfp4.bmm(
+            act, weight, weight_scale, expert_scale, tiles, row_index, plan
+        )
+    out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     if gemv:
         rows = triton.next_power_of_2(max_rows)
         block_k = 256 if k % 256 == 0 else 128
@@ -280,7 +298,7 @@ def bmm_a16(
     args = (act, row_index, expert_scale, weight, weight_scale, out, tiles)
     if gemv:
         grid: tuple[int, ...] = (plan.max_ctas, triton.cdiv(n, cfg["BN"]))
-        _a16_gemv_kernel[grid](*args, ROWS=rows, **common)
+        _a16_gemv_kernel[grid](*args, ROWS=rows, PACKED=packed_nvfp4, **common)
     else:
         grid = (plan.max_ctas, triton.cdiv(tile, cfg["BM"]), triton.cdiv(n, cfg["BN"]))
         _a16_gemm_kernel[grid](*args, BM=cfg["BM"], **common)

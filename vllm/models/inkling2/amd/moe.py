@@ -4,10 +4,10 @@
 
 Experts are sharded contiguously over the TP group (EP size = TP size); each
 rank returns the full all-reduced bf16 output. Checkpoint names under
-`model.llm.layers.N.mlp` map 1:1 to parameters, kept in the checkpoint's
-layout.
+`model.llm.layers.N.mlp` map 1:1 to parameters.
 """
 
+import functools
 from typing import Literal
 
 import torch
@@ -165,6 +165,20 @@ class Inkling2Gate(nn.Module):
         )
 
 
+@functools.cache
+def _supports_flydsl_nvfp4() -> bool:
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        return False
+    # Resolve optional imports before committing to a packed weight layout.
+    try:
+        from .ops import flydsl_nvfp4
+    except (ImportError, OSError):
+        return False
+    return flydsl_nvfp4.is_supported()
+
+
 class Inkling2Experts(nn.Module):
     def __init__(
         self, config, quant_format: QuantFormat = "mxfp8", prefix: str = ""
@@ -181,6 +195,19 @@ class Inkling2Experts(nn.Module):
         self.up_cap = config.mlp_up_softcap
         hidden, inter = config.hidden_size, config.intermediate_size
         self.hidden_size, self.intermediate_size = hidden, inter
+        self.packed_nvfp4 = (
+            self.nvfp4
+            and self.bf16_activations
+            and self.ep_size == 1
+            and (hidden, inter, self.num_experts, self.topk) == (2304, 1152, 128, 8)
+            and self._can_pack()
+        )
+        if self.packed_nvfp4:
+            # ShardedStateLoader copies bytes by key without calling weight_loader.
+            # Version the key so mismatched layouts fail in either direction.
+            self.register_buffer(
+                "flydsl_nvfp4_layout_v1", torch.zeros(1, dtype=torch.uint8)
+            )
         pack, group = (2, 16) if self.nvfp4 else (1, 32)
         weight_dtype = torch.uint8 if self.nvfp4 else torch.float8_e4m3fn
         scale_dtype = torch.float8_e4m3fn if self.nvfp4 else torch.uint8
@@ -203,6 +230,12 @@ class Inkling2Experts(nn.Module):
                     },
                 )
                 self.register_parameter(f"{name}_weight_outer_scale_denominator", param)
+                if self.bf16_activations:
+                    self.register_buffer(
+                        f"{name}_expert_scale",
+                        torch.empty(self.num_experts, dtype=torch.float32),
+                        persistent=False,
+                    )
 
         start = self.ep_rank * self.num_experts
         self.register_buffer(
@@ -229,16 +262,39 @@ class Inkling2Experts(nn.Module):
             f"{loaded.shape} {loaded.dtype} != {param.shape} {param.dtype}"
         )
         param.data.copy_(loaded)
+        if self.packed_nvfp4 and param.ndim == 3:
+            from .ops import flydsl_nvfp4
+
+            flydsl_nvfp4.pack(param.data)
 
     def plan(self, tokens: int) -> triton_bmm.ExpertPlan:
         return triton_bmm.expert_plan(tokens, self.topk, self.num_experts)
 
+    def _can_pack(self) -> bool:
+        # A FlyDSL buffer view has a 32-bit byte offset. On Mini the largest
+        # operand is either a fixed weight (< 512 MiB) or the padded output.
+        config = get_current_vllm_config_or_none()
+        if config is None:
+            return False
+        rows = self.plan(config.scheduler_config.max_num_batched_tokens).rows
+        return rows * self.hidden_size * 2 < 2**32 and _supports_flydsl_nvfp4()
+
     def process_weights_after_loading(self) -> None:
+        if self.packed_nvfp4 and not hasattr(self, "situ_table"):
+            from .ops.flydsl_nvfp4 import situ_table
+
+            self.register_buffer(
+                "situ_table",
+                situ_table(self.w13_weight.device, self.gate_cap, self.up_cap),
+                persistent=False,
+            )
         if self.nvfp4 and self.bf16_activations:
-            # Each expert's outer weight scale, for the bf16-activation GEMMs.
+            # Refresh the scales in place on reload for captured graphs.
             for name in ("w13", "w2"):
                 amax, denominator = self.scales(name)
-                setattr(self, f"{name}_expert_scale", amax.data / denominator.data)
+                getattr(self, f"{name}_expert_scale").copy_(
+                    amax.data / denominator.data
+                )
 
     def scales(self, name: str) -> tuple[torch.Tensor, torch.Tensor]:
         """Outer scale amax and denominator of a projection's NVFP4 weights."""
@@ -260,6 +316,7 @@ class Inkling2Experts(nn.Module):
                 plan,
                 row_index,
                 max_rows=tokens,
+                packed_nvfp4=self.packed_nvfp4,
             )
         if self.nvfp4:
             act, act_scale, row_scale, row_index = quantized
@@ -303,30 +360,47 @@ class Inkling2Experts(nn.Module):
                 src2dst, amax, tiles, *self.scales("w13"), self.topk, plan
             )
             quantized = (values, block_scales, row_scale, row_index)
-        gate_up = self._gemm(quantized, "w13", tiles, plan, x.shape[0])
-        weight_amax, weight_denominator = (
-            self.scales("w2") if self.nvfp4 else (None, None)
-        )
-        activated = swiglu_quantize(
-            gate_up,
-            gammas,
-            self.gate_cap,
-            self.up_cap,
-            (rows, tiles[2 * m + 2 :], tiles[:m]),
-            plan.tile,
-            weight_amax,
-            weight_denominator,
-            bf16=self.bf16_activations,
-        )
-        del gate_up
         down_in: tuple[torch.Tensor | None, ...]
-        if self.bf16_activations:
-            down_in = (activated[0], None)
-        elif self.nvfp4:
-            values, block_scales, row_scale = activated
-            down_in = (values, block_scales, row_scale, None)
+        if self.packed_nvfp4 and 2 < x.shape[0] <= 128:
+            # Fuse SiTU for the small, single-wave up projection. One or
+            # two tokens still take GEMV to preserve its reduction order.
+            from .ops import flydsl_nvfp4
+
+            down_in = (
+                flydsl_nvfp4.bmm(
+                    x,
+                    self.w13_weight,
+                    self.w13_weight_scale,
+                    self.w13_expert_scale,
+                    tiles,
+                    quantized[1],
+                    plan,
+                    self.situ_table,
+                    gammas,
+                ),
+                None,
+            )
         else:
-            down_in = activated[:2]
+            gate_up = self._gemm(quantized, "w13", tiles, plan, x.shape[0])
+            weight_amax, weight_denominator = (
+                self.scales("w2") if self.nvfp4 else (None, None)
+            )
+            activated = swiglu_quantize(
+                gate_up,
+                gammas,
+                self.gate_cap,
+                self.up_cap,
+                (rows, tiles[2 * m + 2 :], tiles[:m]),
+                plan.tile,
+                weight_amax,
+                weight_denominator,
+                bf16=self.bf16_activations,
+            )
+            del gate_up
+            if self.nvfp4 and not self.bf16_activations:
+                down_in = (*activated, None)
+            else:
+                down_in = activated[:2]
         down = self._gemm(down_in, "w2", tiles, plan, x.shape[0])
         # Each rank's fp32 combine is rounded once to bf16 before the all-reduce.
         out = combine(down, src2dst, self.topk, x.dtype)

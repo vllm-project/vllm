@@ -75,8 +75,7 @@ _div_rn = _activation._div_rn
 _sigmoid_approx = _activation._sigmoid_approx
 swiglu_quantize = _activation.swiglu_quantize
 
-# ROCm runs the experts in the checkpoint's layout (rows not shuffled, weight
-# scales not swizzled), on token tiles of 16 rows or more.
+# The ROCm expert kernels use token tiles of 16 rows or more.
 FORMATS = ["nvfp4", "mxfp8"]
 # ROCm's activation modes: quantized as declared, and bf16.
 A16 = [False, True] if _is_rocm else [False]
@@ -736,18 +735,19 @@ MOE_CONFIG = SimpleNamespace(
 )
 
 
-def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
+def _random_moe_weights(fmt: str, config=MOE_CONFIG) -> dict[str, torch.Tensor]:
     torch.manual_seed(0)
     random_q = random_nvfp4 if fmt == "nvfp4" else random_mxfp8
+    e, h, i = config.n_routed_experts, config.hidden_size, config.intermediate_size
     weights = {
-        "gate.weight": (torch.randn(16, 512, device="cuda") * 0.05).bfloat16(),
-        "gate.bias": torch.randn(16, device="cuda") * 0.01,
+        "gate.weight": (torch.randn(e, h, device="cuda") * 0.05).bfloat16(),
+        "gate.bias": torch.randn(e, device="cuda") * 0.01,
     }
-    for name, n, k in (("w13", 512, 512), ("w2", 512, 256)):
+    for name, n, k in (("w13", i * 2, h), ("w2", h, i)):
         prefix = f"experts.{name}_weight"
-        weights[prefix], weights[f"{prefix}_scale"] = random_q(16, n, k)
+        weights[prefix], weights[f"{prefix}_scale"] = random_q(e, n, k)
         if fmt == "nvfp4":
-            weights[f"{prefix}_amax"] = torch.rand(16, device="cuda") * 100 + 100
+            weights[f"{prefix}_amax"] = torch.rand(e, device="cuda") * 100 + 100
             weights[f"{prefix}_outer_scale_denominator"] = torch.tensor(
                 [2688.0], device="cuda"
             )
@@ -755,12 +755,16 @@ def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
 
 
 def _build_moe(
-    fmt: str, weights: dict[str, torch.Tensor], a16: bool = False
+    fmt: str,
+    weights: dict[str, torch.Tensor],
+    a16: bool = False,
+    config=MOE_CONFIG,
+    **scheduler_kwargs,
 ) -> "Inkling2MoE":
     """The MoE layer; on ROCm with bf16 activations (`a16`) or the quantized
     activations of the checkpoint."""
     if _is_rocm:
-        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.config import SchedulerConfig, VllmConfig, set_current_vllm_config
         from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
         from vllm.model_executor.layers.quantization.online.base import (
             OnlineQuantizationConfig,
@@ -768,21 +772,56 @@ def _build_moe(
 
         act = None if a16 else ("nvfp4_per_token" if fmt == "nvfp4" else "mxfp8")
         vllm_config = VllmConfig(
+            scheduler_config=SchedulerConfig.default_factory(**scheduler_kwargs),
             quant_config=OnlineQuantizationConfig(
                 QuantizationConfigArgs(moe=QuantSpec(activation=act))
-            )
+            ),
         )
         with set_current_vllm_config(vllm_config), torch.device("cuda"):
-            moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
+            moe = moe_module.Inkling2MoE(config, fmt)
         assert moe.experts.bf16_activations == a16
     else:
         with torch.device("cuda"):
-            moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
+            moe = moe_module.Inkling2MoE(config, fmt)
     for name, param in moe.named_parameters():
         param.weight_loader(param, weights[name])
-    # ROCm runs the experts in the checkpoint's layout.
     moe.experts.process_weights_after_loading()
     return moe
+
+
+@pytest.mark.skipif(not _is_rocm, reason="ROCm only")
+@torch.inference_mode()
+def test_mini_nvfp4_experts(dist_init):
+    """Packed and checkpoint layouts must yield identical Mini MoE outputs."""
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
+
+    if not moe_module._supports_flydsl_nvfp4():
+        pytest.skip("requires gfx950 and FlyDSL")
+    config = Inkling2ModelConfig(
+        hidden_size=2304,
+        intermediate_size=1152,
+        n_routed_experts=128,
+        mlp_gate_softcap=4.0,
+        mlp_up_softcap=25.0,
+    )
+    weights = _random_moe_weights("nvfp4", config)
+    packed = _build_moe("nvfp4", weights, a16=True, config=config)
+    # A padded output over 4 GiB must keep the original Triton layout.
+    ref = _build_moe(
+        "nvfp4", weights, a16=True, config=config, max_num_batched_tokens=131072
+    )
+    assert packed.experts.packed_nvfp4 and not ref.experts.packed_nvfp4
+    # At 2064 and 4112 tokens the 128- and 256-row plans first reach
+    # 256 tiles, selecting the taller prefill kernel.
+    for tokens in (1, 2, 3, 8, 16, 17, 128, 129, 384, 512, 1024, 2064, 4097, 4112):
+        x = torch.randn(tokens, 2304, dtype=torch.bfloat16, device="cuda")
+        x[1::2] = x[0]
+        torch.testing.assert_close(packed(x), ref(x), rtol=0, atol=0)
+
+    # ShardedStateLoader copies matching keys directly, bypassing weight_loader.
+    assert packed.state_dict().keys() - ref.state_dict().keys() == {
+        "experts.flydsl_nvfp4_layout_v1"
+    }
 
 
 @pytest.mark.parametrize("a16", A16)
