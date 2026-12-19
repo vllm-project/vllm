@@ -287,7 +287,8 @@ pub enum ChatMessage {
     User { content: ChatContent },
     /// Assistant history content assembled from structured assistant blocks.
     Assistant { content: Vec<AssistantContentBlock> },
-    /// Tool response content associated with one prior assistant tool call.
+    /// Tool response content associated with one prior assistant tool call,
+    /// plus the tool name when the client sent one.
     ToolResponse {
         content: ChatContent,
         tool_call_id: String,
@@ -296,6 +297,8 @@ pub enum ChatMessage {
         /// referenced.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tools: Option<Vec<ChatTool>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     /// Message content under a role outside the standard set, passed to chat
     /// templates unchanged.
@@ -378,10 +381,20 @@ impl ChatMessage {
 
     /// Construct one tool-role message.
     pub fn tool_response(content: impl Into<ChatContent>, tool_call_id: impl Into<String>) -> Self {
+        Self::tool_response_named(content, tool_call_id, None)
+    }
+
+    /// Construct one tool-role message carrying the tool name sent with it.
+    pub fn tool_response_named(
+        content: impl Into<ChatContent>,
+        tool_call_id: impl Into<String>,
+        name: Option<String>,
+    ) -> Self {
         Self::ToolResponse {
             content: content.into(),
             tool_call_id: tool_call_id.into(),
             tools: None,
+            name,
         }
     }
 
@@ -1216,6 +1229,7 @@ mod tests {
             content: references.into(),
             tool_call_id: "call_0".to_string(),
             tools: Some(tools),
+            name: None,
         }
     }
 
