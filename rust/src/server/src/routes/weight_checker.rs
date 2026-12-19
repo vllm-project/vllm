@@ -42,12 +42,78 @@ impl WeightCheckerModel {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub(crate) struct WeightCheckerRequest {
     action: WeightCheckerAction,
-    #[serde(default)]
     model: WeightCheckerModel,
     baseline: Option<BTreeMap<String, String>>,
+}
+
+// Require a JSON object with known fields only: derived Deserialize also accepts
+// positional arrays like ["reset", "draft", null], even with deny_unknown_fields.
+impl<'de> Deserialize<'de> for WeightCheckerRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Action,
+            Model,
+            Baseline,
+        }
+
+        struct RequestVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RequestVisitor {
+            type Value = WeightCheckerRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a weight checker request object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut action = None;
+                let mut model = None;
+                let mut baseline = None;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::Action => {
+                            if action.is_some() {
+                                return Err(serde::de::Error::duplicate_field("action"));
+                            }
+                            action = Some(map.next_value()?);
+                        }
+                        Field::Model => {
+                            if model.is_some() {
+                                return Err(serde::de::Error::duplicate_field("model"));
+                            }
+                            model = Some(map.next_value()?);
+                        }
+                        Field::Baseline => {
+                            if baseline.is_some() {
+                                return Err(serde::de::Error::duplicate_field("baseline"));
+                            }
+                            baseline = Some(map.next_value()?);
+                        }
+                    }
+                }
+
+                Ok(WeightCheckerRequest {
+                    action: action.ok_or_else(|| serde::de::Error::missing_field("action"))?,
+                    model: model.unwrap_or_default(),
+                    baseline: baseline.flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RequestVisitor)
+    }
 }
 
 #[derive(Deserialize)]

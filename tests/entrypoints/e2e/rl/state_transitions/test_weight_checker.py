@@ -92,8 +92,16 @@ class TestSingleGPU:
             {"action": "compare"},
             {"action": "checksum", "model": "model"},
             {"action": "reset", "model": None},
+            {"action": "reset", "model": "invalid"},
             {"action": "reset", "model": {"target": None}},
             {"action": {"reset": None}, "model": "both"},
+            {"action": "reset", "models": "draft"},
+            {"action": "reset", "model": "draft", "unknown": 1},
+            ["reset", "target", None],
+            ["reset", "draft", None],
+            ["reset", "both", {}],
+            ["checksum", "draft", {}],
+            ["compare", "target", {}],
             [],
             None,
         ],
@@ -126,6 +134,7 @@ class TestSingleGPU:
             re.fullmatch(r"[0-9a-f]{64}", digest) for digest in baseline.values()
         )
         assert checksums(server_url) == baseline
+        assert checksums(server_url, model="target") == baseline
 
         changed, missing, *_ = baseline
         altered = {**baseline, changed: "0" * 64}

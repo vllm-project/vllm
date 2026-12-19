@@ -14730,6 +14730,8 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
             json!(["both"]),
             json!([{"status": "ok", "checksums": {"tp0:a": "1", "draft:tp0:a": "2"}}]),
         ),
+        ("reset_weights", json!(["target"]), json!({"status": "ok"})),
+        ("reset_weights", json!(["target"]), json!({"status": "ok"})),
         ("reset_weights", json!(["draft"]), json!({"status": "ok"})),
         (
             "reset_weights",
@@ -14778,14 +14780,15 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
         json!({"match": false, "mismatches": ["draft:tp0:a", "draft:tp2:a"]})
     );
 
-    let (status, body) = post_json(
-        &mut app,
-        "/weight_checker",
+    for request in [
+        json!({"action": "reset"}),
+        json!({"action": "reset", "model": "target", "baseline": null}),
         json!({"action": "reset", "model": "draft"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"status": "reset"}));
+    ] {
+        let (status, body) = post_json(&mut app, "/weight_checker", request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"status": "reset"}));
+    }
     for action in ["reset", "checksum"] {
         let (status, body) = post_json(
             &mut app,
@@ -14842,12 +14845,22 @@ async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
     .await;
     for body in [
         json!({}),
+        json!([]),
+        json!(null),
+        json!(["reset", "target", null]),
+        json!(["reset", "draft", null]),
+        json!(["reset", "both", {}]),
+        json!(["checksum", "draft", {}]),
+        json!(["compare", "target", {}]),
         json!({"action": "frobnicate"}),
         json!({"action": "compare", "baseline": {"k": 1}}),
         json!({"action": "checksum", "model": "model"}),
         json!({"action": "reset", "model": null}),
+        json!({"action": "reset", "model": "invalid"}),
         json!({"action": "reset", "model": {"target": null}}),
         json!({"action": {"reset": null}, "model": "both"}),
+        json!({"action": "reset", "models": "draft"}),
+        json!({"action": "reset", "model": "draft", "unknown": 1}),
     ] {
         let (status, _) = post_json(&mut app, "/weight_checker", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");

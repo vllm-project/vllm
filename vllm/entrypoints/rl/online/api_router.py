@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
@@ -251,6 +251,8 @@ async def weight_info(raw_request: Request):
 
 
 class WeightCheckerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     action: Literal["checksum", "reset", "compare"]
     baseline: dict[str, str] | None = None
     model: WeightCheckerModel = "target"
