@@ -564,6 +564,14 @@ vllm serve model --enable-lora --lora-target-modules o_proj qkv_proj down_proj
 
 `--lora-target-modules` is an explicit allowlist for module names or suffixes such as `o_proj`, `qkv_proj`, and `gate_proj`. When set, this list takes precedence over `--enable-lora-embedding-modules`.
 
+For an attention-only MoE adapter, restricting the modules also avoids allocating
+LoRA buffers for unused routers and routed experts. For example, a MiniMax-M2
+adapter trained only on `q_proj` can use `--lora-target-modules qkv_proj`
+(`lora_target_modules=["qkv_proj"]` in Python), matching its packed attention
+projection. Choose the allowlist for all adapters the server will load. Include
+`gate` if an adapter trains the MiniMax-M2 router; this is distinct from an MLP's
+`gate_proj`.
+
 ### Embedding Modules
 
 By default, LoRA skips embedding modules (input embeddings and `lm_head`), so vLLM allocates no LoRA buffers for them.
