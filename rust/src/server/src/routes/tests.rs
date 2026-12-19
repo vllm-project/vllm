@@ -19711,7 +19711,7 @@ mod beam_search {
                         .expect("ascii beam");
                         let request_id = request.request_id.clone();
                         let _ = events_tx.send(EngineEvent::Add(Box::new(request)));
-                        let output = match script(&generated) {
+                        let mut output = match script(&generated) {
                             Step::Candidates(candidates) => request_output_with_logprobs(
                                 &request_id,
                                 vec![candidates[0].0.into()],
@@ -19727,6 +19727,15 @@ mod beam_search {
                             ),
                             Step::Hang => continue,
                         };
+                        // Later steps can hit the prefix created by the first step.
+                        let cached = if generated.is_empty() { 1 } else { 2 };
+                        output.prefill_stats = Some(Box::new(PrefillStats {
+                            num_prompt_tokens: prompt.len() as u32,
+                            num_cached_tokens: cached,
+                            num_local_cached_tokens: cached,
+                            num_cache_creation_tokens: u32::from(generated.is_empty()),
+                            ..Default::default()
+                        }));
                         let outputs = RequestBatchOutputs {
                             outputs: vec![output],
                             ..Default::default()
@@ -19752,10 +19761,13 @@ mod beam_search {
             .with_mm_processor_cache(mm_processor_cache);
         // Scale-out serves `/inference/v1/abort_requests`.
         let app = build_router_with_gates(
-            Arc::new(AppState::new(
-                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-                chat,
-            )),
+            Arc::new(
+                AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                    .with_api_server_options(ApiServerOptions {
+                        enable_prompt_tokens_details: true,
+                        ..Default::default()
+                    }),
+            ),
             RouteGates {
                 scale_out: true,
                 ..RouteGates::default()
@@ -19836,7 +19848,7 @@ mod beam_search {
         "#]]
         .assert_debug_eq(body["choices"].as_array().unwrap());
         // The prompt counts once.
-        expect_test::expect![[r#"{"prompt_tokens":2,"total_tokens":5,"completion_tokens":3,"completion_tokens_details":null}"#]]
+        expect_test::expect![[r#"{"prompt_tokens":2,"total_tokens":5,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":1,"created_cache_tokens":1},"completion_tokens_details":null}"#]]
             .assert_eq(&body["usage"].to_string());
 
         // One request for the first step, then one per live beam.
@@ -19894,7 +19906,7 @@ mod beam_search {
             r#"[[0,"hibz","length"],[1,"hib","stop"],[2,"yobz","length"],[3,"yob","stop"]]"#
         ]]
         .assert_eq(&json!(choices).to_string());
-        expect_test::expect![[r#"{"prompt_tokens":4,"total_tokens":10,"completion_tokens":6,"completion_tokens_details":null}"#]].assert_eq(&body["usage"].to_string());
+        expect_test::expect![[r#"{"prompt_tokens":4,"total_tokens":10,"completion_tokens":6,"prompt_tokens_details":{"cached_tokens":2,"created_cache_tokens":2},"completion_tokens_details":null}"#]].assert_eq(&body["usage"].to_string());
         engine_task.abort_and_join().await;
     }
 
@@ -20062,6 +20074,10 @@ mod beam_search {
         expect_test::expect![[r#"{"0":["bz","length"],"1":["b","stop"]}"#]]
             .assert_eq(&json!(choices).to_string());
         assert_eq!(usage["completion_tokens"], 3, "{usage}");
+        assert_eq!(
+            usage["prompt_tokens_details"],
+            json!({"cached_tokens": 1, "created_cache_tokens": 1})
+        );
         engine_task.abort_and_join().await;
     }
 
