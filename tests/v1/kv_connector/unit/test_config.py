@@ -90,7 +90,7 @@ def test_kv_connector(
     assert kv_transfer_config is not None
     kv_connector_extra_config = kv_transfer_config.kv_connector_extra_config
 
-    # KV connectors run block prefix caching.
+    # These offload backends still use block prefix caching.
     assert vllm_config.cache_config.prefix_caching_mode == "block"
     assert kv_transfer_config.kv_connector == expected_backend
     assert kv_transfer_config.kv_role == "kv_both"

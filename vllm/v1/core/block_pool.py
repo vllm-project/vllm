@@ -56,8 +56,7 @@ class BlockHashListener(Protocol):
     def on_uncached(
         self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
     ) -> Released:
-        """Each block of `lost` (by id) lost its keys (with its primary key
-        before)."""
+        """Invalidate the batch using the previous primary key of each block."""
         ...
 
     def rehome(self, block: KVCacheBlock, copy: KVCacheBlock) -> Released:
@@ -340,7 +339,6 @@ class BlockPool:
             request.block_hashes, self.hash_block_size, block_size
         )
 
-        new_block_hashes = block_hashes[num_cached_blocks:]
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
@@ -352,7 +350,7 @@ class BlockPool:
             # We skip null blocks here.
             if blk.is_null or (block_mask is not None and not block_mask[i]):
                 continue
-            block_hash = new_block_hashes[i]
+            block_hash = block_hashes[num_cached_blocks + i]
             num_hash_tokens = (num_cached_blocks + i + 1) * block_size
 
             # Update and added the full block to the cache.
@@ -1068,10 +1066,6 @@ class BlockPool:
                 if block.cache_ref_cnt:
                     self.cached_idle_queue.append(block)
                     continue
-                # A snapshot owns every reusable hash. A block with no
-                # remaining cache owner can be reused immediately.
-                if self.eviction_source is not None and block.block_hash is not None:
-                    self._maybe_evict_cached_block(block)
                 if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)

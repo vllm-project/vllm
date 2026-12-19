@@ -1394,8 +1394,21 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         rid = request.request_id
         self._cache_group_blocks(request, num_computed_tokens)
-        if not self.layout.pending_group_ids or rid in self._checkpoints:
-            self._commit_snapshots(request, self.get_blocks(rid))
+        if self.layout.pending_group_ids:
+            if rid not in self._checkpoints:
+                return
+        elif self.layout.composable:
+            # Decode often stays within the same window boundary for many steps.
+            checked = self._checked_windows.get(rid)
+            if checked is not None and checked[0] == self.snapshot_cache.window_version:
+                unit = self.layout.alignment
+                if (
+                    checked[1]
+                    <= num_computed_tokens
+                    < round_down(checked[1], unit) + unit
+                ):
+                    return
+        self._commit_snapshots(request, self.get_blocks(rid))
 
     def _cache_windows_on_free(
         self, request: Request, tables: Sequence[list[KVCacheBlock]], boundary: int
@@ -1434,7 +1447,8 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         boundary = round_down(processed, self.scheduler_block_size)
         self._cache_windows_on_free(request, tables, boundary)
         self._commit_snapshots(request, tables, final_length=processed)
-        self._discard_unused_hashes(tables, hit_length)
+        if cache.sub_block:
+            self._discard_unused_hashes(tables)
         self.block_pool.release_cache_held(cache.finish_request(request))
 
     def _rollback_uncomputed_blocks(
@@ -1443,8 +1457,11 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         # Blocks this request hashed for a step that never ran (preempted
         # inside the scheduling step that cached them) hold no KV. A failed
         # async load frees the request at 0 computed tokens; its hit stays.
+        # Only the partial block and later slots can extend past the
+        # computed prefix. Earlier full blocks cannot need rollback.
+        start = max(hit_length, request.num_computed_tokens)
         for gid in self.layout.cacheable_group_ids:
-            for block in tables[gid][hit_length // self.group_block_sizes[gid] :]:
+            for block in tables[gid][start // self.group_block_sizes[gid] :]:
                 if (
                     block.block_hash is not None
                     and block.block_hash_num_tokens is not None
@@ -1452,38 +1469,18 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 ):
                     self.block_pool.evict_blocks((block.block_id,))
 
-    def _discard_unused_hashes(
-        self, tables: Sequence[list[KVCacheBlock]], hit_length: int
-    ) -> None:
+    def _discard_unused_hashes(self, tables: Sequence[list[KVCacheBlock]]) -> None:
         cache = self.snapshot_cache
         pool = self.block_pool
-        # Open tails, duplicate copies and states no snapshot uses. In the hit,
-        # only blocks left with a partial-tail key (their node was dropped):
-        # no snapshot can own them. A block another request holds is
-        # uncached when that one frees it (`free_blocks`).
+        # A held block always keeps its full key. Only partial or additional
+        # keys can need trimming.
         for gid in self.layout.cacheable_group_ids:
             bs = self.group_block_sizes[gid]
             for i, block in enumerate(tables[gid]):
-                if (
-                    block.block_hash is not None
-                    and not block.cache_ref_cnt
-                    and block.ref_cnt == 1
-                    and (
-                        i >= hit_length // bs
-                        or block.block_hash_num_tokens != (i + 1) * bs
-                    )
+                if block.cache_ref_cnt and (
+                    block.block_hash_num_tokens != (i + 1) * bs
+                    or len(pool.block_keys(block)) > 1
                 ):
-                    pool.evict_blocks((block.block_id,))
-                elif (
-                    cache.sub_block
-                    and block.cache_ref_cnt
-                    and (
-                        block.block_hash_num_tokens != (i + 1) * bs
-                        or len(pool.block_keys(block)) > 1
-                    )
-                ):
-                    # A held block always keeps its full key. Only partial
-                    # or additional keys can need trimming.
                     pool.retain_block_hashes(block, cache.kept_keys(block))
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:

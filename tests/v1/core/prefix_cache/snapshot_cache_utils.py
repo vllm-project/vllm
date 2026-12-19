@@ -14,8 +14,7 @@ from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 
 
 def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
-    """Assert the cache invariants. With `quiescent`, also that no request
-    is running: every cached block is held by a node (no dead KV)."""
+    """Check ownership, including reusable free blocks that still have a hash."""
     holds: Counter[int] = Counter()
     g = cache.alignment
     for key, node in cache.nodes.items():
@@ -96,7 +95,6 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         # An idle block is queued (uncached) or held, never both.
         queued = block.prev_free_block is not None and block.block_id not in held_idle
         assert queued != bool(block.cache_ref_cnt), f"lost block: {block}"
-        assert not queued or block.block_hash is None, f"queued cached: {block}"
         if not queued:
             idle.add(block.block_id)
     assert idle == set(idle_ids) and len(idle) == len(idle_ids)
@@ -118,10 +116,8 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     if quiescent:
         assert not cache.reqs
         for block in blocks:
-            if block.block_hash is not None:
-                assert block.cache_ref_cnt, f"dead KV: {block}"
-                if cache.sub_block:
-                    keep = cache.kept_keys(block)
-                    assert set(cache.pool.block_keys(block)) <= keep.keys(), (
-                        f"dead key: {block}"
-                    )
+            if block.block_hash is not None and block.cache_ref_cnt and cache.sub_block:
+                keep = cache.kept_keys(block)
+                assert set(cache.pool.block_keys(block)) <= keep.keys(), (
+                    f"dead key: {block}"
+                )
