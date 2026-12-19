@@ -294,6 +294,13 @@ class TestResponseInputToHarmonyMessage:
     # Error cases
     # -----------------------------------------------------------------------
 
+    def test_configuration_update_returns_none(self):
+        msg = response_input_to_harmony(
+            {"type": "configuration_update", "reasoning": {"effort": "high"}},
+            prev_responses=[],
+        )
+        assert msg is None
+
     def test_unknown_type_raises_validation_error(self):
         with pytest.raises(VLLMValidationError, match="Unknown input type") as exc_info:
             response_input_to_harmony(
