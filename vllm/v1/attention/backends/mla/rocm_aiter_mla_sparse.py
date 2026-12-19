@@ -63,6 +63,8 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     build_ragged_indices_from_dense,
     rocm_sparse_attn_decode_bf16,
     rocm_sparse_attn_prefill,
+    rocm_sparse_attn_prefill_fp8_dots,
+    rocm_sparse_attn_prefill_fp8_dots_preferred,
     rocm_sparse_decode_bf16_num_splits,
 )
 from vllm.v1.attention.ops.shardq import gather_full_sinks_
@@ -1344,6 +1346,10 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     can_return_lse_for_decode = True
     use_aiter_sparse_mla = False
     use_hisparse = False
+    # gfx942's aiter kernel takes no fp8 q. With an fp8 cache it gets q in the
+    # model dtype and quantizes it itself, under fp8 dots. So does the in-tree
+    # kernel that takes the prefill-sized calls there.
+    aiter_sparse_mla_quantizes_q = False
 
     def __init__(
         self,
@@ -1468,12 +1474,17 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             )
             current_workspace_manager().get_simultaneous(*self.pcp_dcp_workspace_specs)
         triton_lane_declined: str | None = None
-        if rocm_aiter_ops.is_triton_sparse_mla_enabled():
+        if rocm_aiter_ops.is_triton_sparse_mla_enabled(gfx942_ok=True):
             triton_lane_declined = self._aiter_sparse_mla_unsupported_reason(
                 vllm_config
             )
             if triton_lane_declined is None:
+                from vllm.platforms.rocm import on_gfx942
+
                 self.use_aiter_sparse_mla = True
+                self.aiter_sparse_mla_quantizes_q = (
+                    on_gfx942() and kv_cache_dtype.startswith("fp8")
+                )
             else:
                 logger.warning_once(
                     "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA is set, but %s; "
@@ -1555,6 +1566,20 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         # Context parallelism merges each rank's partials with a per-token LSE.
         if self.dcp_world_size > 1 or self.pcp_world_size > 1:
             return "context parallelism is not supported"
+        from vllm.platforms.rocm import on_gfx942
+
+        if on_gfx942():
+            if self.qk_rope_head_dim != 0:
+                return "on gfx942 it covers rope-free sparse MLA only"
+            # A bf16 cache is faster on the default path there, so aiter's
+            # kernel takes only fp8 ones.
+            if not cache_dtype.startswith("fp8"):
+                return "on gfx942 it covers an fp8 KV cache only"
+            if not rocm_aiter_ops.triton_sparse_mla_reads_fp8_on_gfx942():
+                return (
+                    "the installed aiter cannot read an fp8 KV cache on gfx942 "
+                    "(ROCm/aiter#6199)"
+                )
         return None
 
     def do_kv_cache_update(
@@ -1864,7 +1889,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
         Reads the same index stream, but needs no q head padding and no
         persistent metadata, and its launch depends on shapes only, so it is
-        CUDA-graph capturable.
+        CUDA-graph capturable. So is the choice of the in-tree fp8-dots
+        kernel for prefill-sized calls on gfx942.
         """
         num_actual_tokens = attn_metadata.num_actual_tokens
         output = torch.empty(
@@ -1874,6 +1900,24 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         q = q[:num_actual_tokens]
         assert attn_metadata.paged_kv_indptr is not None
+        attn_sink = self._attn_sink(q)
+        # gfx942 with an fp8 cache: aiter's split-K kernel is the faster one
+        # for decode, the in-tree fp8-dots kernel for prefill-sized calls.
+        if (
+            self.aiter_sparse_mla_quantizes_q
+            and attn_sink is None
+            and rocm_sparse_attn_prefill_fp8_dots_preferred(q.shape[0], q.shape[1])
+        ):
+            rocm_sparse_attn_prefill_fp8_dots(
+                q=q,
+                kv=kv_c_and_k_pe_cache.view(-1, q.shape[-1]),
+                indices=attn_metadata.paged_kv_indices,
+                indptr=attn_metadata.paged_kv_indptr[: q.shape[0] + 1],
+                scale=self.scale,
+                kv_scale=layer._k_scale,
+                output=output[:num_actual_tokens],
+            )
+            return output
         rocm_aiter_ops.triton_sparse_mla_fwd(
             q,
             kv_c_and_k_pe_cache.view(-1, 1, 1, q.shape[-1]),
@@ -1885,7 +1929,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             qk_rope_head_dim=self.qk_rope_head_dim,
             q_scale=layer._q_scale,
             kv_scale=layer._k_scale,
-            attn_sink=self._attn_sink(q),
+            attn_sink=attn_sink,
+            dot_precision="fp8" if self.aiter_sparse_mla_quantizes_q else None,
             # triton_convert_req_index_to_global_index writes 0, never -1,
             # for an invalid top-k entry, so no slot in the stream is negative.
             has_invalid=False,
@@ -1912,9 +1957,14 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         # fp32 scales + bf16 rope); only the Triton sparse MLA kernel reads it,
         # and it wants a bf16 query.
         fp8_ds_mla_cache = self.kv_cache_dtype == "fp8_ds_mla"
+        quantize_q = (
+            fp8_attention
+            and not fp8_ds_mla_cache
+            and not self.aiter_sparse_mla_quantizes_q
+        )
         if isinstance(q, tuple):
             ql_nope, q_pe = q
-            if fp8_attention and not fp8_ds_mla_cache:
+            if quantize_q:
                 q = layer._decode_concat_quant_fp8_op(  # type: ignore[attr-defined]
                     ql_nope, q_pe, layer._q_scale
                 )
@@ -1935,7 +1985,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         if fp8_attention and not fp8_ds_mla_cache:
             kv_c_and_k_pe_cache = kv_c_and_k_pe_cache.view(current_platform.fp8_dtype())
-            if q.dtype != current_platform.fp8_dtype():
+            if quantize_q and q.dtype != current_platform.fp8_dtype():
                 original_q_shape = q.shape
                 q, _ = ops.scaled_fp8_quant(q.view(q.shape[0], -1), layer._q_scale)
                 q = q.view(original_q_shape)
