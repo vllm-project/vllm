@@ -4,6 +4,7 @@
 import gc
 import math
 import time
+from copy import copy
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
@@ -1875,6 +1876,48 @@ def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
     assert isinstance(output.outputs, list)
     assert output.finished is True
     assert output.outputs[0].finish_reason == str(finish_reason)
+
+
+def test_abort_duplicate_internal_request_ids():
+    """Aborting a batch with repeated IDs must cancel each request once."""
+    processor = OutputProcessor(None, collect_stats=False)
+    for request_id in ("a", "b", "c"):
+        processor.add_request(_make_streaming_input_request(request_id, [1]), None)
+
+    assert processor.abort_requests(["b", "a", "b"], internal=True) == ["b", "a"]
+    assert processor.get_num_unfinished_requests() == 1
+    assert processor.abort_requests(["c-ext"], internal=False) == ["c"]
+
+
+@pytest.mark.parametrize(
+    "request_ids",
+    [["p", "0_p"], ["0_p", "p"], ["p", "0_p", "1_p"], ["p"]],
+)
+def test_abort_parent_and_children(request_ids: list[str]):
+    processor = OutputProcessor(None, collect_stats=False)
+    request = EngineCoreRequest(
+        request_id="p",
+        external_req_id="external",
+        prompt_token_ids=[1],
+        mm_features=None,
+        sampling_params=SamplingParams(n=2, detokenize=False),
+        pooling_params=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    parent = ParentRequest(request)
+    for index in range(2):
+        child = copy(request)
+        child.request_id, child.sampling_params = parent.get_child_info(index)
+        processor.add_request(child, None, parent, index)
+
+    aborted = processor.abort_requests(iter(request_ids), internal=True)
+    assert sorted(aborted) == ["0_p", "1_p"]
+    assert processor.get_num_unfinished_requests() == 0
+    assert not processor.parent_requests
+    assert not processor.external_req_ids
 
 
 @pytest.mark.parametrize("runner", ["generate", "pooling"])
