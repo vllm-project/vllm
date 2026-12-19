@@ -2600,8 +2600,9 @@ def test_dequantize_and_gather_k_cache(
 @pytest.mark.parametrize("num_tokens", [1, 4, 8, 17])
 @pytest.mark.parametrize("block_size", [16, 64])
 @pytest.mark.parametrize("scale_fmt", ["ue8m0", "mxfp8"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_indexer_quant_cache_roundtrip(
-    num_tokens: int, block_size: int, scale_fmt: str
+    num_tokens: int, block_size: int, scale_fmt: str, dtype: torch.dtype
 ):
     """K → indexer_k_quant_and_cache → cp_gather_indexer_k_quant_cache
     → manual dequant → compare against original."""
@@ -2614,7 +2615,7 @@ def test_indexer_quant_cache_roundtrip(
     device = "cuda"
 
     # Random K (simulates compressor output for indexer)
-    k = torch.randn(num_tokens, HEAD_DIM, dtype=torch.bfloat16, device=device)
+    k = torch.randn(num_tokens, HEAD_DIM, dtype=dtype, device=device)
 
     # ── Quant + insert ──────────────────────────────────────────────────
     kv_cache = torch.zeros(
@@ -2664,6 +2665,11 @@ def test_indexer_quant_cache_roundtrip(
         # UE8M0: scale = 2^ceil(log2(amax / 448))
         exponent = math.ceil(math.log2(amax / 448.0))
         ue8m0_scale = 2.0**exponent
+        # The error bound alone misses a wrong scale: the kernel quantizes and
+        # stores with the same scale, so a too-large one only costs precision.
+        assert scale[t].item() == ue8m0_scale, (
+            f"Token {t} scale {scale[t].item()} != expected {ue8m0_scale}"
+        )
         # FP8 e4m3 (3-bit mantissa): worst-case error = 16 * scale
         max_allowed = 16.0 * ue8m0_scale
         token_diff = diff[t].max().item()
