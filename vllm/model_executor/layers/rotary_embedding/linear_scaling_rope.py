@@ -26,6 +26,7 @@
 import torch
 
 from .base import RotaryEmbedding
+from .common import compute_cos_sin_cache
 
 
 class LinearScalingRotaryEmbedding(RotaryEmbedding):
@@ -88,13 +89,12 @@ class LinearScalingRotaryEmbedding(RotaryEmbedding):
             # Thus, the maximum length after applying the rope scaling is
             # self.max_position_embeddings * self.scaling_factor.
             max_len = self.max_position_embeddings * scaling_factor
-            t = torch.arange(max_len, dtype=torch.float)
+            t = torch.arange(
+                max_len, device=inv_freq.device, dtype=inv_freq.dtype
+            )
             t = t / scaling_factor
 
-            freqs = torch.einsum("i,j -> ij", t, inv_freq)
-            cos = freqs.cos()
-            sin = freqs.sin()
-            cache = torch.cat((cos, sin), dim=-1)
+            cache = compute_cos_sin_cache(t, inv_freq)
             if not cache_list:
                 offset = 0
             else:

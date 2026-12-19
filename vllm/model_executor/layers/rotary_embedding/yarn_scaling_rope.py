@@ -4,7 +4,13 @@
 import torch
 
 from .base import RotaryEmbedding
-from .common import yarn_find_correction_range, yarn_get_mscale, yarn_linear_ramp_mask
+from .common import (
+    compute_cos_sin_cache,
+    rope_phase_dtype,
+    yarn_find_correction_range,
+    yarn_get_mscale,
+    yarn_linear_ramp_mask,
+)
 
 
 class YaRNScalingRotaryEmbedding(RotaryEmbedding):
@@ -49,8 +55,9 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         )
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
+        phase_dtype = rope_phase_dtype()
         pos_freqs = self.base ** (
-            torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim
+            torch.arange(0, self.rotary_dim, 2, dtype=phase_dtype) / self.rotary_dim
         )
         inv_freq_extrapolation = 1.0 / pos_freqs
         inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
@@ -65,7 +72,7 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         )
         # Get n-d rotational scaling corrected for extrapolation
         inv_freq_mask = 1 - yarn_linear_ramp_mask(
-            low, high, self.rotary_dim // 2, dtype=torch.float
+            low, high, self.rotary_dim // 2, dtype=phase_dtype
         )
         inv_freq = (
             inv_freq_interpolation * (1 - inv_freq_mask)
@@ -76,10 +83,8 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         t = torch.arange(
-            self.max_position_embeddings * self.scaling_factor, dtype=torch.float32
+            self.max_position_embeddings * self.scaling_factor,
+            device=inv_freq.device,
+            dtype=inv_freq.dtype,
         )
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cos = freqs.cos() * self.mscale
-        sin = freqs.sin() * self.mscale
-        cache = torch.cat((cos, sin), dim=-1)
-        return cache
+        return compute_cos_sin_cache(t, inv_freq, mscale=self.mscale)
