@@ -188,6 +188,7 @@ if TYPE_CHECKING:
     VLLM_USE_LAYERNAME: bool = True
     VLLM_USE_RUST_FRONTEND: bool | None = None
     VLLM_USE_RUST_BENCH: bool = False
+    VLLM_USE_RUST_KV_CACHE_MANAGER: bool | None = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
@@ -599,6 +600,14 @@ logger = logging.getLogger(__name__)
 def _use_rust_frontend() -> bool | None:
     """VLLM_USE_RUST_FRONTEND: True or False when forced, None for "auto"."""
     value = os.getenv("VLLM_USE_RUST_FRONTEND", "auto")
+    if value.strip().lower() == "auto":
+        return None
+    return bool(int(value))
+
+
+def _use_rust_kv_cache_manager() -> bool | None:
+    """VLLM_USE_RUST_KV_CACHE_MANAGER: True/False when forced, None for "auto"."""
+    value = os.getenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "0")
     if value.strip().lower() == "auto":
         return None
     return bool(int(value))
@@ -1654,6 +1663,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_RUST_FRONTEND": _use_rust_frontend,
     # If set, use the packaged Rust client for `vllm bench serve`.
     "VLLM_USE_RUST_BENCH": lambda: bool(int(os.getenv("VLLM_USE_RUST_BENCH", "0"))),
+    # Use the self-contained Rust KV cache manager: "0" (default) uses Python,
+    # "1" forces Rust (raising on unsupported configs), and "auto" uses Rust
+    # when supported and falls back to Python otherwise.
+    "VLLM_USE_RUST_KV_CACHE_MANAGER": _use_rust_kv_cache_manager,
     # Path to the vllm-rs binary. Defaults to "auto" which discovers the
     # binary installed with the vllm package. Used when VLLM_USE_RUST_FRONTEND is
     # 1 or auto, or VLLM_USE_RUST_BENCH=1.
@@ -2758,6 +2771,7 @@ def compile_factors() -> dict[str, object]:
         # engine graphs.
         "VLLM_USE_RUST_FRONTEND",
         "VLLM_USE_RUST_BENCH",
+        "VLLM_USE_RUST_KV_CACHE_MANAGER",
         "VLLM_RUST_FRONTEND_PATH",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
