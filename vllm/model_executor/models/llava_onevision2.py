@@ -60,6 +60,7 @@ from vllm.distributed import utils as dist_utils
 from vllm.inputs import ModalityData, MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -1132,6 +1133,7 @@ class LlavaOnevision2VisionTower(nn.Module):
         self,
         vision_config,
         text_hidden_size: int,
+        input_norm: nn.Module,
         norm_eps: float = 1e-6,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -1164,6 +1166,7 @@ class LlavaOnevision2VisionTower(nn.Module):
             else parallel_state.get_tensor_model_parallel_world_size()
         )
 
+        self.input_norm = input_norm
         self.embeddings = LlavaOnevision2VisionEmbeddings(
             patch_size=patch_size, in_channels=in_channels, embed_dim=embed_dim
         )
@@ -1246,7 +1249,7 @@ class LlavaOnevision2VisionTower(nn.Module):
         grid_thw: torch.Tensor,
         patch_positions: torch.Tensor,
     ) -> torch.Tensor:
-        x = pixel_values.to(device=self.device, dtype=self.dtype)
+        x = self.input_norm(pixel_values.to(device=self.device), self.dtype)
         x = self.embeddings(x)
         x = self.layernorm_pre(x)
 
@@ -1429,13 +1432,12 @@ class LlavaOnevision2ProcessingInfo(BaseProcessingInfo):
     def get_num_frames_with_most_features(
         self,
         seq_len: int,
-        mm_counts: Mapping[str, int],
+        num_videos: int,
         max_frames_per_video: int = _MAX_FRAMES_PER_VIDEO,
     ) -> int:
-        max_videos = mm_counts.get("video", 0)
         max_total_frames = self._get_max_video_frames(seq_len)
         max_frames_per_video = min(
-            max_total_frames // max(max_videos, 1), max_frames_per_video
+            max_total_frames // max(num_videos, 1), max_frames_per_video
         )
         return max(max_frames_per_video, 1)
 
@@ -1448,7 +1450,9 @@ class LlavaOnevision2ProcessingInfo(BaseProcessingInfo):
         return self.get_num_video_tokens(
             image_width=w,
             image_height=h,
-            num_frames=self.get_num_frames_with_most_features(seq_len, mm_counts),
+            num_frames=self.get_num_frames_with_most_features(
+                seq_len, mm_counts.get("video", 0)
+            ),
         )
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
@@ -2025,6 +2029,8 @@ class LlavaOnevision2ForConditionalGeneration(
         `model.` (fallback)            → `language_model.model.`
     """
 
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.": "language_model.model.",
@@ -2059,6 +2065,7 @@ class LlavaOnevision2ForConditionalGeneration(
             self.visual = LlavaOnevision2VisionTower(
                 config.vision_config,
                 text_hidden_size=config.text_config.hidden_size,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
                 norm_eps=getattr(config.vision_config, "layer_norm_eps", 1e-6),
                 quant_config=None,
                 prefix=maybe_prefix(prefix, "visual"),

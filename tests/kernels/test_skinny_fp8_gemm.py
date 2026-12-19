@@ -16,7 +16,7 @@ from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_gemm import (
 from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     SkinnyGemmConfig,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import flashinfer as fi_kernels
+from vllm.model_executor.kernels.linear.fp8 import flashinfer as fi_kernels
 
 SM90_FP8_CASES = [
     pytest.param(n, k, m, config, id=f"{n}x{k}-m{m}")

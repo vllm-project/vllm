@@ -32,7 +32,13 @@ from vllm.model_executor.layers.fused_moe.fused_moe import (
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
-from vllm.model_executor.layers.fused_moe.moe_output import route_major_moe_output
+from vllm.model_executor.layers.fused_moe.moe_output import (
+    UnfinalizedMoEOutput,
+    route_major_moe_output,
+)
+from vllm.model_executor.layers.fused_moe.silu_mul_token_quant import (
+    silu_mul_token_quant,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -108,6 +114,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     """Triton-based fused MoE expert implementation."""
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def is_supported_config(
         cls: type[mk.FusedMoEExperts],
         moe_config: FusedMoEConfig,
@@ -122,7 +132,17 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             activation_key,
             activation_format,
         )
-        if not supported or not current_platform.is_cuda_alike():
+        if not supported:
+            return supported, reason
+
+        if activation_key == kInt8StaticTensorSym:
+            if moe_config.is_lora_enabled:
+                return False, "static INT8 activation quantization with LoRA"
+            par = moe_config.moe_parallel_config
+            if par.use_all2all_kernels and not par.use_ag_rs_all2all_kernels:
+                return False, "static INT8 activation quantization with all2all"
+
+        if not current_platform.is_cuda_alike():
             return supported, reason
 
         padded_num_experts = (moe_config.num_experts + 31) // 32 * 32
@@ -136,11 +156,16 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         self,
         moe_config: FusedMoEConfig,
         quant_config: FusedMoEQuantConfig,
+        *,
+        activation_key: QuantKey | None = None,
+        defer_finalize: bool = False,
     ):
         # Whether quantized MOE runs natively, or through
         # higher-precision + activation QDQ.
         self.quantization_emulation = False
         self._enable_sorted_a_tma = True
+        self.activation_key = activation_key
+        self.defer_finalize = defer_finalize
         super().__init__(moe_config, quant_config)
         self._skinny_fp8_moe_plans = self._init_skinny_fp8_moe_plans()
 
@@ -151,6 +176,9 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         kernel, or None when this layer cannot take it: not 128x128 block-FP8,
         activations dispatched across ranks, kernel unavailable, or no plan
         for the expert shapes on this GPU."""
+        # Deferred finalize must return unweighted rows to the caller.
+        if self.defer_finalize:
+            return None
         if not (self.quant_config.use_fp8_w8a8 and self.block_shape == [128, 128]):
             return None
         parallel_config = self.moe_config.moe_parallel_config
@@ -313,16 +341,22 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
     @property
     def expects_unquantized_inputs(self) -> bool:
-        # Defer activation quantization to apply() when LoRA is active AND
-        # tokens are dispatched across ranks (DP+EP all2all), or when the
-        # layer may take the grouped W8A16 skinny kernel, which consumes the
-        # BF16 activations directly (apply() quantizes them for the other
-        # token counts).
-        return self._skinny_fp8_moe_plans is not None or (
+        par = self.moe_config.moe_parallel_config
+        lora_needs_gathered_input = (
             self._lora_context is not None
             and self.quant_dtype is not None
-            and self.moe_config.moe_parallel_config.use_all2all_kernels
+            and (par.use_all2all_kernels or par.dp_size > 1)
         )
+        return (
+            lora_needs_gathered_input
+            or self.activation_key == kInt8StaticTensorSym
+            or self._skinny_fp8_moe_plans is not None
+        )
+
+    def router_weight_application(self) -> mk.RouterWeightApplication:
+        if self.activation_key == kInt8StaticTensorSym:
+            return mk.RouterWeightApplication.GEMM1
+        return mk.RouterWeightApplication.PREPARE
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -355,14 +389,13 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
         supported: list[tuple[QuantKey | None, QuantKey | None]] = [(None, None)]
         if device_supports_int8:
-            # Activations are consumed as float and quantized to int8
-            # dynamically inside the kernel, so only dynamic-activation int8
-            # schemes are supported (static-activation int8 is not).
             supported += [
                 # per-channel weight + dynamic per-token activation
                 (kInt8StaticChannelSym, kInt8DynamicTokenSym),
                 # per-tensor weight + dynamic per-tensor activation
                 (kInt8StaticTensorSym, kInt8DynamicTensorSym),
+                (kInt8StaticChannelSym, kInt8StaticTensorSym),
+                (kInt8StaticTensorSym, kInt8StaticTensorSym),
             ]
         if current_platform.supports_fp8():
             supported += [
@@ -393,10 +426,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
-        return not (
-            moe_parallel_config.use_fi_nvl_two_sided_kernels
-            or moe_parallel_config.use_fi_nvl_one_sided_kernels
-        )
+        return True
 
     @staticmethod
     def _supports_batch_invariance():
@@ -479,7 +509,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         workspace2: torch.Tensor,
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
-    ):
+    ) -> UnfinalizedMoEOutput | None:
         # Check constraints.
         if self.quant_config.use_int4_w4a16:
             assert hidden_states.size(-1) // 2 == w1.size(2), "Hidden size mismatch"
@@ -501,12 +531,8 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             torch.int8,
         ]
 
-        # We declared expects_unquantized_inputs (LoRA + DP/EP all2all), so the
-        # prepare step deferred activation quantization to this kernel:
-        # `hidden_states` arrives unquantized. Keep the unquantized tensor for
-        # the LoRA shrink input and quantize a copy here for the base GEMM
-        # (mirrors what the prepare step would have done, but after the
-        # all-gather so the layout matches the gathered topk_ids / token map).
+        # Quantize gathered activations after dispatch when prepare deferred
+        # quantization. LoRA also needs the floating-point gathered input.
         lora_unquantized_hidden_states: torch.Tensor | None = None
         if self.expects_unquantized_inputs:
             assert a1q_scale is None
@@ -560,20 +586,21 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             block_shape=self.block_shape,
         )
 
-        if hidden_states.dtype == torch.bfloat16:
+        compute_dtype = (
+            self.moe_config.in_dtype
+            if self.activation_key == kInt8StaticTensorSym
+            else hidden_states.dtype
+        )
+        if compute_dtype == torch.bfloat16:
             compute_type = tl.bfloat16
-        elif hidden_states.dtype == torch.float16:
+        elif compute_dtype == torch.float16:
             compute_type = tl.float16
-        elif hidden_states.dtype == torch.float32:
+        elif compute_dtype == torch.float32:
             compute_type = tl.float32
-        elif (
-            hidden_states.dtype == torch.float8_e4m3fn
-            or hidden_states.dtype == torch.float8_e4m3fnuz
-            or hidden_states.dtype == torch.int8
-        ):
+        elif compute_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.int8):
             compute_type = tl.bfloat16
         else:
-            raise ValueError(f"Unsupported compute_type: {hidden_states.dtype}")
+            raise ValueError(f"Unsupported compute_type: {compute_dtype}")
 
         # Note that the output tensor might be in workspace1
         intermediate_cache1 = _resize_cache(workspace2, (num_tokens, top_k_num, N))
@@ -583,9 +610,10 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         )
         intermediate_cache3 = _resize_cache(workspace2, (num_tokens, top_k_num, K))
         hooked = self._uses_post_gemm2_hook(num_tokens)
-        if hooked and (apply_router_weight_on_input or self._lora_context is not None):
+        defer = (hooked or self.defer_finalize) and num_tokens > 0
+        if defer and (apply_router_weight_on_input or self._lora_context is not None):
             raise NotImplementedError(
-                "post_gemm2_hook needs unweighted GEMM2 rows; it supports neither "
+                "Deferred finalize needs unweighted GEMM2 rows; it supports neither "
                 "router weights on the input nor LoRA."
             )
 
@@ -593,8 +621,8 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         # time instead of launching `off_experts == -1` GEMM blocks that only
         # write zeros; the pad-aware `moe_sum` below skips the same slots.
         # Their rows in the workspace caches are then never written, so every
-        # consumer of those caches must be row-local: LoRA aligns the full
-        # `topk_ids` itself, and a dynamic per-tensor scale is masked to the
+        # consumer of those caches must be row-local: LoRA aligns with the same
+        # `expert_map`, and a dynamic per-tensor scale is masked to the
         # routed rows below. Keeping every slot in the alignment is what makes
         # the `off_experts == -1` blocks zero-fill the cache rows they own.
         a2_scale_is_global = (
@@ -603,11 +631,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             and self.block_shape is None
             and (not self.per_act_token_quant or self.quantization_emulation)
         )
-        skip_invalid = (
-            expert_map is not None
-            and self._lora_context is None
-            and not a2_scale_is_global
-        )
+        skip_invalid = expert_map is not None and not a2_scale_is_global
 
         # Include fused shared-expert rows while preserving EP remapping.
         num_align_experts = w1.shape[0] if expert_map is None else global_num_experts
@@ -656,7 +680,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             and activation == MoEActivation.SILU
             and self.activation_config.clamp_limit is None
             and self._lora_context is None
-            and not hooked
+            and not defer
             and not self.quantization_emulation
             and is_deep_gemm_e8m0_used()
             and a2_scale is None
@@ -694,6 +718,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         num_tokens_post_padded_lora = None
         token_lora_mapping = None
         lora_context = self._lora_context
+        aux_stream = lora_context and lora_context.aux_stream_for(num_tokens)
         if lora_unquantized_hidden_states is not None:
             lora_x = lora_unquantized_hidden_states
         elif (
@@ -716,6 +741,12 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             else (a1q_scale if a1q_scale is not None else self.a1_scale)
         )
 
+        # Legacy static INT8 applies routing after GEMM1 bias, before SiLU.
+        weight_in_gemm1 = (
+            apply_router_weight_on_input
+            and self.router_weight_application() == mk.RouterWeightApplication.GEMM1
+        )
+
         def _base_w13_fn():
             invoke_fused_moe_triton_kernel(
                 hidden_states,
@@ -723,11 +754,11 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 intermediate_cache1,
                 input_scale,
                 self.w1_scale,
-                None,  # topk_weights
+                topk_weights if weight_in_gemm1 else None,
                 sorted_token_ids,
                 expert_ids,
                 num_tokens_post_padded,
-                False,  # mul_routed_weights
+                weight_in_gemm1,
                 top_k_num,
                 config,
                 compute_type=compute_type,
@@ -736,12 +767,13 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 use_int8_w8a16=self.quant_config.use_int8_w8a16,
                 use_int4_w4a16=self.quant_config.use_int4_w4a16,
                 per_channel_quant=self.per_act_token_quant,
+                per_out_ch_quant=self.per_out_ch_quant,
                 block_shape=self.block_shape,
                 B_bias=self.w1_bias,
                 C_is_sorted=use_sorted_a,
             )
 
-        if lora_context is not None and lora_context.aux_stream is not None:
+        if lora_context is not None and aux_stream is not None:
             # add_inputs=False: kernel overwrites lora_delta_w13. zeros (not
             # empty) so untouched rows -- e.g. blocks where every program
             # early-exits because lora_id<0 -- stay at zero and the trailing
@@ -769,7 +801,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 _lora_w13_fn,
                 lora_context.events[0],
                 lora_context.events[1],
-                lora_context.aux_stream,
+                aux_stream,
             )
             (
                 sorted_token_ids_lora,
@@ -839,6 +871,32 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 group_size=128,
                 quant_dtype=current_platform.fp8_dtype(),
             )
+        elif (
+            # Only benchmarked on ROCm.
+            current_platform.is_rocm()
+            and activation == MoEActivation.SILU
+            and self.activation_config.clamp_limit is None
+            and self.quant_config.use_fp8_w8a8
+            and self.per_act_token_quant
+            and self.block_shape is None
+            and a2_scale is None
+            and not self.quantization_emulation
+            and lora_context is None
+        ):
+            assert cache2_dim * 2 == N, (
+                "silu_mul_token_quant fuses SiLU-and-mul, which halves N "
+                f"(got N={N}, activation output dim={cache2_dim}). An activation "
+                "that does not halve N needs its own kernel or a condition on "
+                "this branch."
+            )
+            # Under EP the first GEMM never writes the rows of remote routes and the
+            # second never reads them, so they are skipped here too.
+            qintermediate_cache2, a2q_scale = silu_mul_token_quant(
+                intermediate_cache1.view(-1, N),
+                topk_ids if skip_invalid else None,
+                expert_map if skip_invalid else None,
+                num_align_experts,
+            )
         else:
             self.activation(
                 activation, intermediate_cache2, intermediate_cache1.view(-1, N)
@@ -887,7 +945,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 sorted_token_ids,
                 expert_ids,
                 num_tokens_post_padded,
-                not hooked
+                not defer
                 and self._apply_router_weight_in_gemm2(apply_router_weight_on_input),
                 1,
                 down_config,
@@ -897,12 +955,13 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 use_int8_w8a16=self.quant_config.use_int8_w8a16,
                 use_int4_w4a16=self.quant_config.use_int4_w4a16,
                 per_channel_quant=self.per_act_token_quant,
+                per_out_ch_quant=self.per_out_ch_quant,
                 block_shape=self.block_shape,
                 B_bias=self.w2_bias,
                 A_is_sorted=use_sorted_a,
             )
 
-        if lora_context is not None and lora_context.aux_stream is not None:
+        if lora_context is not None and aux_stream is not None:
             lora_delta_w2 = torch.zeros_like(intermediate_cache3)
 
             def _lora_w2_fn():
@@ -928,7 +987,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 _lora_w2_fn,
                 lora_context.events[2],
                 lora_context.events[3],
-                lora_context.aux_stream,
+                aux_stream,
             )
             intermediate_cache3.add_(lora_delta_w2)
         else:
@@ -949,17 +1008,18 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     top_k_num=top_k_num,
                 )
 
-        if hooked:
-            self._run_post_gemm2_hook(
-                route_major_moe_output(
-                    intermediate_cache3, topk_weights, topk_ids, expert_map
-                ),
-                output,
+        if defer:
+            routed = route_major_moe_output(
+                intermediate_cache3, topk_weights, topk_ids, expert_map
             )
+            if not hooked:
+                return routed
+            self._run_post_gemm2_hook(routed, output)
         else:
             self._finalize_expert_output(
                 intermediate_cache3, output, topk_ids, expert_map
             )
+        return None
 
     def moe_sum(
         self,
@@ -978,12 +1038,23 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
 class TritonWNA16Experts(TritonExperts):
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return False
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return current_platform.is_cuda_alike() or current_platform.is_xpu()
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
         return True
+
+    @staticmethod
+    def executed_activation_key(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> QuantKey | None:
+        return None
 
     @staticmethod
     def _supports_quant_scheme(
@@ -998,7 +1069,7 @@ class TritonWNA16Experts(TritonExperts):
             kInt4Static32Asym,
             # other group sizes?
         ]
-        return weight_key in SUPPORTED_W
+        return weight_key in SUPPORTED_W and activation_key is None
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -1156,6 +1227,7 @@ class TritonWNA16Experts(TritonExperts):
             use_int8_w8a16=self.quant_config.use_int8_w8a16,
             use_int4_w4a16=self.quant_config.use_int4_w4a16,
             block_shape=self.block_shape,
+            num_input_tokens=num_tokens,
         )
 
         # separate function is required for MoE + LoRA

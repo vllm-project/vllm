@@ -25,7 +25,7 @@ def weight_fits_skinny_fp8_moe_gemm(
     weight: torch.Tensor, weight_scale: torch.Tensor, config: SkinnyGemmConfig
 ) -> bool:
     """Whether an (E, N, K) FP8 E4M3 expert stack with (E, N / 128, K / 128)
-    FP32 block scales, both contiguous, can run under ``config``."""
+    FP32 block scales, both contiguous, can run under `config`."""
     if weight.dim() != 3 or weight_scale.dim() != 3:
         return False
     num_experts, n, k = weight.shape
@@ -55,14 +55,14 @@ def can_use_skinny_fp8_moe_gemm(
     a_per_token: bool,
     topk_weights: torch.Tensor | None = None,
 ) -> bool:
-    """Whether the grouped kernel can run ``config`` on these tensors.
+    """Whether the grouped kernel can run `config` on these tensors.
 
-    ``weight`` is the (E, N, K) FP8 E4M3 expert stack and ``weight_scale`` its
-    (E, N / 128, K / 128) FP32 block scales, both contiguous. ``a`` holds one
-    BF16 row per token (``a_per_token``) or per (token, expert) pair;
-    ``topk_weights``, when given, is FP32 with the shape of ``topk_ids``.
-    ``config.num_rows`` must be 1 (one activation row per CTA) and
-    ``config.static_k`` is not supported.
+    `weight` is the (E, N, K) FP8 E4M3 expert stack and `weight_scale` its
+    (E, N / 128, K / 128) FP32 block scales, both contiguous. `a` holds one
+    BF16 row per token (`a_per_token`) or per (token, expert) pair;
+    `topk_weights`, when given, is FP32 with the shape of `topk_ids`.
+    `config.num_rows` must be 1 (one activation row per CTA) and
+    `config.static_k` is not supported.
     """
     if not weight_fits_skinny_fp8_moe_gemm(weight, weight_scale, config):
         return False
@@ -186,8 +186,8 @@ class ShapeDynamicSkinnyFp8MoeGemm(CuteDslGemm):
         a_per_token: bool,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """``out[p] = a[row(p)] @ dequant(weight[ids[p]]).T`` for every
-        (token, expert) pair ``p``, times ``topk_weights[p]`` when given."""
+        """`out[p] = a[row(p)] @ dequant(weight[ids[p]]).T` for every
+        (token, expert) pair `p`, times `topk_weights[p]` when given."""
         if not can_use_skinny_fp8_moe_gemm(
             a,
             weight,

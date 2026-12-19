@@ -18,22 +18,22 @@ class CuteSkinnyFp8BlockMoeGemm:
     """Grouped W8A16 block-scaled FP8 GEMM for the routed experts of a MoE
     layer at small token counts.
 
-    For every (token, expert) pair ``p`` computes
-    ``C[p, :] = A[row(p), :] @ (B[e, :, :] * S[e])^T`` (times the routing
-    weight of the pair when ``mul_routed_weight``), where ``e = ids[p]``,
-    ``A`` is BF16, ``B[E, N, K]`` is FP8 E4M3 and ``S[E, N / 128, K / 128]``
-    holds one FP32 scale per 128x128 weight block. With ``a_per_token`` the
-    activation row is the pair's token (``p // top_k``, first GEMM of the
+    For every (token, expert) pair `p` computes
+    `C[p, :] = A[row(p), :] @ (B[e, :, :] * S[e])^T` (times the routing
+    weight of the pair when `mul_routed_weight`), where `e = ids[p]`,
+    `A` is BF16, `B[E, N, K]` is FP8 E4M3 and `S[E, N / 128, K / 128]`
+    holds one FP32 scale per 128x128 weight block. With `a_per_token` the
+    activation row is the pair's token (`p // top_k`, first GEMM of the
     layer); otherwise it is the pair itself (second GEMM). The activation is
     not quantized. Accumulation is FP32 and the output is BF16. A pair whose
-    expert id is negative (padding) or not below ``E`` gets a zero output row.
+    expert id is negative (padding) or not below `E` gets a zero output row.
 
-    One CTA computes ``outputs_per_block`` outputs of one pair; the grid is
-    ``(N / outputs_per_block, num_pairs)``. Each CTA's threads stride over K in
-    ``vector_width``-wide FP8 vectors, each of which lies inside one 128-wide
+    One CTA computes `outputs_per_block` outputs of one pair; the grid is
+    `(N / outputs_per_block, num_pairs)`. Each CTA's threads stride over K in
+    `vector_width`-wide FP8 vectors, each of which lies inside one 128-wide
     scale block, so a thread scales its partial dot product once per vector.
     Partial sums are reduced per warp and then across warps through shared
-    memory. ``N`` must be a multiple of 128 so that an expert's rows start on
+    memory. `N` must be a multiple of 128 so that an expert's rows start on
     a scale block.
     """
 

@@ -17,6 +17,7 @@ from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
 )
 from vllm.model_executor.layers.fused_moe import fused_topk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 from vllm.platforms import current_platform
 
 if not current_platform.is_cuda():
@@ -73,9 +74,14 @@ def test_triton_experts_take_skinny_fp8_moe_path(M, monkeypatch, workspace_init)
         quant_config,
     )
     experts = moe.fused_experts
+    assert isinstance(experts, TritonExperts)
     plans = experts._skinny_fp8_moe_plans
     assert plans is not None and M in plans
     assert experts.expects_unquantized_inputs
+
+    deferred = TritonExperts(experts.moe_config, quant_config, defer_finalize=True)
+    assert deferred._skinny_fp8_moe_plans is None
+    assert not deferred.expects_unquantized_inputs
 
     calls = []
     kernel = skinny_fp8_moe_gemm.shape_dynamic_skinny_fp8_moe_gemm
@@ -128,5 +134,6 @@ def test_triton_experts_keep_triton_path_without_plan(workspace_init):
         ),
         quant_config,
     )
+    assert isinstance(moe.fused_experts, TritonExperts)
     assert moe.fused_experts._skinny_fp8_moe_plans is None
     assert not moe.fused_experts.expects_unquantized_inputs

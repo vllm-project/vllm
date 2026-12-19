@@ -17,13 +17,13 @@ _A_VECTOR = 8
 class CuteSkinnyFp8BlockGemm:
     """W8A16 block-scaled FP8 GEMM for small token counts.
 
-    Computes ``C[M, N] = A[M, K] @ (B[N, K] * S)^T`` where ``A`` is BF16, ``B``
-    is FP8 E4M3 and ``S[N / 128, K / 128]`` holds one FP32 scale per 128x128
+    Computes `C[M, N] = A[M, K] @ (B[N, K] * S)^T` where `A` is BF16, `B`
+    is FP8 E4M3 and `S[N / 128, K / 128]` holds one FP32 scale per 128x128
     weight block. The activation is not quantized. Accumulation is FP32 and the
     output is BF16.
 
-    One CTA computes ``outputs_per_block`` outputs (all inside one 128-row
-    scale block); its threads stride over K in ``vector_width``-wide FP8
+    One CTA computes `outputs_per_block` outputs (all inside one 128-row
+    scale block); its threads stride over K in `vector_width`-wide FP8
     vectors, each of which lies inside one 128-wide scale block, so a thread
     scales its partial dot product once per vector. Partial sums are reduced
     per warp and then across warps through shared memory. N and K are runtime

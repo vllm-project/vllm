@@ -27,11 +27,11 @@ def can_use_skinny_fp8_gemm(
     weight_scale: torch.Tensor,
     config: SkinnyGemmConfig,
 ) -> bool:
-    """Whether ``a @ dequant(weight, weight_scale).T`` fits ``config``.
+    """Whether `a @ dequant(weight, weight_scale).T` fits `config`.
 
-    ``weight`` must be a row-major (N, K) FP8 E4M3 tensor and ``weight_scale``
+    `weight` must be a row-major (N, K) FP8 E4M3 tensor and `weight_scale`
     a row-major FP32 (ceil(N / 128), K / 128) tensor, the layout the SM90
-    block-FP8 linear kernels keep after loading. ``config.static_k`` is not
+    block-FP8 linear kernels keep after loading. `config.static_k` is not
     supported by this kernel.
     """
     if a.dim() != 2 or weight.dim() != 2 or weight_scale.dim() != 2:

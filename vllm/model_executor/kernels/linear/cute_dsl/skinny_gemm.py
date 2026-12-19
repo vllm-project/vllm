@@ -27,7 +27,7 @@ class SkinnyGemmConfig:
 
 
 def a_rows_aligned(a: torch.Tensor, vector_width: int) -> bool:
-    """Whether ``vector_width``-wide loads of every row of a row-major ``a``
+    """Whether `vector_width`-wide loads of every row of a row-major `a`
     stay aligned.
 
     The kernels read A through its layout, so column slices of a wider buffer
@@ -42,7 +42,7 @@ def a_rows_aligned(a: torch.Tensor, vector_width: int) -> bool:
 
 
 def row_stride_ok(a: torch.Tensor, config: SkinnyGemmConfig) -> bool:
-    """Whether the vectorized A loads of ``config`` stay aligned for ``a``."""
+    """Whether the vectorized A loads of `config` stay aligned for `a`."""
     return a_rows_aligned(a, config.vector_width)
 
 
@@ -152,6 +152,8 @@ class ShapeDynamicSkinnyGemm(CuteDslGemm):
         import cutlass.cute as cute
         from quack.compile_utils import make_fake_tensor
 
+        from vllm.platforms import current_platform
+
         from ._skinny_gemm import CuteSkinnyGemm
 
         element_type = self._cutlass_dtype(dtype)
@@ -182,6 +184,7 @@ class ShapeDynamicSkinnyGemm(CuteDslGemm):
             k_unroll=config.k_unroll,
             has_residual=has_residual,
             use_pdl=self._use_pdl(),
+            use_elect_one=current_platform.has_device_capability(90),
             static_k=config.static_k,
         )
         self._compiled[(dtype, config, has_residual)] = cute.compile(
