@@ -792,7 +792,7 @@ def make_local_attention_virtual_batches(
         seq_lens=async_tensor_h2d(seq_lens_cpu, device=device),
         num_reqs=len(seq_lens_cpu),
         num_actual_tokens=common_attn_metadata.num_actual_tokens,
-        max_query_len=seqlens_q_local.max(),
+        max_query_len=int(seqlens_q_local.max()),
         max_seq_len=max_seq_len,
         block_table_tensor=block_table_local,
         slot_mapping=common_attn_metadata.slot_mapping,
