@@ -326,10 +326,10 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
     def verify_platform(cls, spec: "SpeculativeConfig") -> None:
         if not current_platform.is_rocm():
             return
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
-        if not on_gfx950():
-            raise NotImplementedError("HYV4 DFly on ROCm requires gfx950")
+        if not (on_gfx942() or on_gfx950()):
+            raise NotImplementedError("HYV4 DFly on ROCm requires gfx942 or gfx950")
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
