@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
+from typing import Any, Literal
 
 import vllm.envs as envs
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -20,7 +21,7 @@ from vllm.entrypoints.serve.engine.serving import BaseServing
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
-from vllm.renderers.online_derenderer import OnlineDerenderer
+from vllm.renderers.online_derenderer import OnlineDerenderer, resolve_prompt_tokens
 
 from ..token_in_token_out.mm_features import extract_mm_features
 from ..token_in_token_out.protocol import (
@@ -42,6 +43,21 @@ _STREAM_STOP_STRINGS_ERROR = (
     "already sent cannot be cut. Use non-streaming derender or "
     "output_mode=text on /inference/v1/generate which holds stop strings back."
 )
+
+
+def _shared_transfer_params(
+    responses: list[GenerateTokensResponse],
+    field: Literal["kv_transfer_params", "ec_transfer_params"],
+) -> dict[str, Any] | None:
+    params = getattr(responses[0], field)
+    if any(getattr(r, field) != params for r in responses[1:]):
+        logger.warning(
+            "derender_completion: %s differ across responses; "
+            "setting to None on the aggregated response",
+            field,
+        )
+        return None
+    return params
 
 
 class ServingDerender(BaseServing):
@@ -146,9 +162,9 @@ class ServingDerender(BaseServing):
         """Postprocess a GenerateResponse into a ChatCompletionResponse.
 
         Non-streaming only: expects the complete GenerateResponse with all
-        token IDs present.  Uses ``parser.parse()`` for one-shot extraction.
+        token IDs present.  Uses `parser.parse()` for one-shot extraction.
 
-        When ``request.chat_request`` is provided, the parser splits the
+        When `request.chat_request` is provided, the parser splits the
         output into (reasoning, content, tool_calls).  Otherwise falls
         back to plain detokenization.
         """
@@ -172,7 +188,11 @@ class ServingDerender(BaseServing):
             )
 
         try:
-            choices = await self.online_derenderer.derender_chat(
+            (
+                choices,
+                prompt_logprobs,
+                completion_tokens_details,
+            ) = await self.online_derenderer.derender_chat(
                 request.generate_response,
                 request.chat_request,
                 request.prompt_token_ids,
@@ -180,15 +200,19 @@ class ServingDerender(BaseServing):
         except ValueError as exc:
             return self.create_error_response(str(exc))
 
-        prompt_tokens = (
-            request.prompt_tokens if request.prompt_tokens is not None else 0
-        )
         gen = request.generate_response
+        prompt_tokens = resolve_prompt_tokens(request.prompt_tokens, gen.usage)
         completion_tokens = sum(len(ch.token_ids) for ch in gen.choices if ch.token_ids)
         usage = UsageInfo(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
+            # Only the generate step knows the prefix cache hit, so its
+            # usage is the source for `prompt_tokens_details`.
+            prompt_tokens_details=(
+                gen.usage.prompt_tokens_details if gen.usage is not None else None
+            ),
+            completion_tokens_details=completion_tokens_details,
         )
 
         model_name = request.model or self.models.model_name()
@@ -205,7 +229,7 @@ class ServingDerender(BaseServing):
             created=int(time.time()),
             choices=choices,
             usage=usage,
-            prompt_logprobs=gen.prompt_logprobs,
+            prompt_logprobs=prompt_logprobs,
             prompt_token_ids=(
                 gen.prompt_token_ids
                 if request.chat_request is not None
@@ -213,6 +237,7 @@ class ServingDerender(BaseServing):
                 else None
             ),
             kv_transfer_params=gen.kv_transfer_params,
+            ec_transfer_params=gen.ec_transfer_params,
             metrics=gen.metrics,
         )
 
@@ -230,10 +255,11 @@ class ServingDerender(BaseServing):
         if error_check_ret is not None:
             return error_check_ret
 
-        if not request.generate_responses:
+        responses = request.generate_responses
+        if not responses:
             return self.create_error_response("generate_responses must not be empty")
 
-        bounds_error = self._validate_derender_bounds(request.generate_responses)
+        bounds_error = self._validate_derender_bounds(responses)
         if bounds_error is not None:
             return bounds_error
 
@@ -247,23 +273,13 @@ class ServingDerender(BaseServing):
             total_prompt_tokens,
             total_completion_tokens,
         ) = await self.online_derenderer.derender_completion(
-            request.generate_responses,
+            responses,
             request.prompt_tokens,
             completion_request=request.completion_request,
             prompt_token_ids=request.prompt_token_ids,
         )
 
-        first = request.generate_responses[0]
-        kv_params = first.kv_transfer_params
-        if any(
-            r.kv_transfer_params != kv_params for r in request.generate_responses[1:]
-        ):
-            logger.warning(
-                "derender_completion: kv_transfer_params differ across responses; "
-                "setting to None on the aggregated response"
-            )
-            kv_params = None
-
+        first = responses[0]
         usage = UsageInfo(
             prompt_tokens=total_prompt_tokens,
             completion_tokens=total_completion_tokens,
@@ -285,19 +301,20 @@ class ServingDerender(BaseServing):
             created=int(time.time()),
             choices=choices,
             usage=usage,
-            kv_transfer_params=kv_params,
+            kv_transfer_params=_shared_transfer_params(responses, "kv_transfer_params"),
+            ec_transfer_params=_shared_transfer_params(responses, "ec_transfer_params"),
             # Metrics describe one prompt. Parallel samples are already
             # suppressed by /generate; multi-prompt responses cannot be merged.
-            metrics=first.metrics if len(request.generate_responses) == 1 else None,
+            metrics=first.metrics if len(responses) == 1 else None,
         )
 
     async def derender_chat_stream_response(
         self,
         request: DerenderChatStreamRequest,
     ) -> tuple[ChatCompletionStreamResponse, DerenderStreamState] | ErrorResponse:
-        """Streaming counterpart to ``derender_chat_response``.
+        """Streaming counterpart to `derender_chat_response`.
 
-        Processes one ``GenerateStreamResponse`` chunk and returns the
+        Processes one `GenerateStreamResponse` chunk and returns the
         derendered chunk together with the updated client carried state.
         """
         error_check_ret = await self._check_model(request)
@@ -404,9 +421,9 @@ class ServingDerender(BaseServing):
         self,
         request: DerenderCompletionStreamRequest,
     ) -> tuple[CompletionStreamResponse, DerenderStreamState] | ErrorResponse:
-        """Streaming counterpart to ``derender_completion_response``.
+        """Streaming counterpart to `derender_completion_response`.
 
-        Processes one ``GenerateStreamResponse`` chunk (one output sequence's
+        Processes one `GenerateStreamResponse` chunk (one output sequence's
         delta) and returns the derendered chunk and updated state.
         """
         error_check_ret = await self._check_model(request)

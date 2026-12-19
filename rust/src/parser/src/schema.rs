@@ -4,8 +4,10 @@
 //! Views of tool parameter JSON schemas.
 //!
 //! Tool parsers coerce generated parameter values by their schema, and output
-//! grammars constrain the same values by it. Both read a parameter's schema
-//! through [`SchemaRoot`], so they agree on which JSON types the value may take.
+//! grammars constrain the same values by it. Both read the schemas through
+//! [`SchemaRoot`], so they agree on which schema each key of an object takes
+//! ([`ObjectSchema`]) and on which JSON types a value may take
+//! ([`SchemaRoot::options`]).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -63,6 +65,28 @@ pub(crate) enum OptionSource<'a> {
     Any,
 }
 
+/// An object schema's keys: its declared properties and how it treats the
+/// keys it does not declare.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ObjectSchema<'a> {
+    properties: Option<&'a Map<String, Value>>,
+    required: &'a [Value],
+    /// How undeclared keys are treated.
+    pub(crate) additional: AdditionalProperties<'a>,
+}
+
+/// How an object schema treats the keys it does not declare.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AdditionalProperties<'a> {
+    /// No undeclared key is allowed.
+    Forbidden,
+    /// Undeclared keys take any value.
+    #[default]
+    Any,
+    /// Undeclared keys take values under this schema.
+    Schema(&'a Value),
+}
+
 /// JSON Schema type of a value option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonType {
@@ -89,6 +113,11 @@ impl<'a> SchemaRoot<'a> {
     /// `allOf`s.
     pub(crate) fn resolved(&self) -> &'a Value {
         self.resolve(self.schema)
+    }
+
+    /// The keys of the parameters schema, see [`ObjectSchema::of`].
+    pub(crate) fn object(&self) -> ObjectSchema<'a> {
+        ObjectSchema::of(self.resolved())
     }
 
     /// Follow `$ref`s and single-schema `allOf`s. A reference that does not
@@ -223,6 +252,63 @@ impl<'a> SchemaRoot<'a> {
     }
 }
 
+impl<'a> ObjectSchema<'a> {
+    /// The keys of an already resolved `schema`: an object schema's own, none
+    /// for `false`, and any key with any value for any other schema.
+    fn of(schema: &'a Value) -> Self {
+        match schema {
+            Value::Object(schema) => Self::new(schema),
+            Value::Bool(false) => Self {
+                additional: AdditionalProperties::Forbidden,
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
+
+    /// The keys of an object schema.
+    pub(crate) fn new(schema: &'a Map<String, Value>) -> Self {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        let additional = match schema.get("additionalProperties") {
+            Some(Value::Bool(false)) => AdditionalProperties::Forbidden,
+            Some(schema @ Value::Object(_)) => AdditionalProperties::Schema(schema),
+            Some(_) => AdditionalProperties::Any,
+            // Strict schemas allow no undeclared properties, and a schema
+            // without declared properties allows any.
+            None if schema.contains_key("properties") => AdditionalProperties::Forbidden,
+            None => AdditionalProperties::Any,
+        };
+        Self {
+            properties,
+            required: schema.get("required").and_then(Value::as_array).map_or(&[], Vec::as_slice),
+            additional,
+        }
+    }
+
+    /// The declared properties and their schemas, in declared order.
+    pub(crate) fn properties(&self) -> impl Iterator<Item = (&'a String, &'a Value)> {
+        self.properties.into_iter().flatten()
+    }
+
+    /// Whether `key` is required.
+    pub(crate) fn is_required(&self, key: &str) -> bool {
+        self.required.iter().any(|required| required.as_str() == Some(key))
+    }
+
+    /// The schema of the value at `key`: its declared schema, else the schema
+    /// undeclared keys take. `None` when the key is undeclared and undeclared
+    /// keys take no schema of their own, being forbidden or taking any value.
+    pub(crate) fn property(&self, key: &str) -> Option<&'a Value> {
+        match self.properties.and_then(|properties| properties.get(key)) {
+            Some(schema) => Some(schema),
+            None => match self.additional {
+                AdditionalProperties::Schema(schema) => Some(schema),
+                AdditionalProperties::Forbidden | AdditionalProperties::Any => None,
+            },
+        }
+    }
+}
+
 impl<'a> SchemaOption<'a> {
     /// The schema of a [`OptionSource::Schema`] option.
     pub(crate) fn schema(&self) -> Option<&'a Map<String, Value>> {
@@ -319,7 +405,7 @@ impl JsonType {
         })
     }
 
-    fn of_value(value: &Value) -> Self {
+    pub(crate) fn of_value(value: &Value) -> Self {
         match value {
             Value::String(_) => Self::String,
             Value::Number(number) if number.is_f64() => Self::Number,
@@ -378,6 +464,125 @@ mod tests {
             })
             .collect::<Vec<_>>();
         expected.assert_debug_eq(&options);
+    }
+
+    /// Render the keys of the parameters schema `root` and the schema its
+    /// undeclared key `other` takes.
+    fn check_object(root: Value, expected: Expect) {
+        let object = SchemaRoot::new(&root).object();
+        let declared = object
+            .properties()
+            .map(|(key, schema)| {
+                let required = if object.is_required(key) {
+                    " required"
+                } else {
+                    ""
+                };
+                format!("{key}{required}: {schema}")
+            })
+            .collect::<Vec<_>>();
+        let additional = match object.additional {
+            AdditionalProperties::Forbidden => "forbidden".to_string(),
+            AdditionalProperties::Any => "any".to_string(),
+            AdditionalProperties::Schema(schema) => format!("schema {schema}"),
+        };
+        let other = object.property("other").map(Value::to_string);
+        expected.assert_eq(&format!(
+            "declared: {declared:?}\nadditional: {additional}\nother: {other:?}\n"
+        ));
+    }
+
+    #[test]
+    fn object_keys_classify_undeclared_ones() {
+        // Without `additionalProperties`, declared properties close the object.
+        check_object(
+            json!({
+                "type": "object",
+                "properties": { "city": { "type": "string" }, "days": { "type": "integer" } },
+                "required": ["city"]
+            }),
+            expect![[r#"
+                declared: ["city required: {\"type\":\"string\"}", "days: {\"type\":\"integer\"}"]
+                additional: forbidden
+                other: None
+            "#]],
+        );
+        check_object(
+            json!({ "type": "object" }),
+            expect![[r#"
+            declared: []
+            additional: any
+            other: None
+        "#]],
+        );
+        check_object(
+            json!({ "type": "object", "properties": {}, "additionalProperties": true }),
+            expect![[r#"
+                declared: []
+                additional: any
+                other: None
+            "#]],
+        );
+        check_object(
+            json!({ "type": "object", "additionalProperties": false }),
+            expect![[r#"
+                declared: []
+                additional: forbidden
+                other: None
+            "#]],
+        );
+        // Declared properties keep their own schema over the additional one.
+        check_object(
+            json!({
+                "type": "object",
+                "properties": { "other": {} },
+                "additionalProperties": { "type": "integer" }
+            }),
+            expect![[r#"
+                declared: ["other: {}"]
+                additional: schema {"type":"integer"}
+                other: Some("{}")
+            "#]],
+        );
+        check_object(
+            json!(false),
+            expect![[r#"
+            declared: []
+            additional: forbidden
+            other: None
+        "#]],
+        );
+        check_object(
+            json!(true),
+            expect![[r#"
+            declared: []
+            additional: any
+            other: None
+        "#]],
+        );
+    }
+
+    #[test]
+    fn object_keys_follow_a_root_reference() {
+        // The additional schema is returned as written; its own reference
+        // resolves when its options are read.
+        check_object(
+            json!({
+                "$ref": "#/$defs/counts",
+                "$defs": {
+                    "counts": {
+                        "type": "object",
+                        "additionalProperties": { "$ref": "#/$defs/count" }
+                    },
+                    "count": { "type": "integer" }
+                }
+            }),
+            expect![[r##"
+                declared: []
+                additional: schema {"$ref":"#/$defs/count"}
+                other: Some("{\"$ref\":\"#/$defs/count\"}")
+            "##]],
+        );
     }
 
     #[test]
