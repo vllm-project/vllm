@@ -13,9 +13,9 @@ use vllm_chat::{
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 use super::types::{
-    AddedTool, AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage,
-    MessagesInput, MessagesRequest, OutputConfig, OutputEffort, OutputFormat, SystemBlock,
-    SystemContent, TextBlock, TextContent, ThinkingConfig, ToolChoice, ToolChoiceKind,
+    AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage, MessagesInput,
+    MessagesRequest, OutputConfig, OutputEffort, OutputFormat, SystemBlock, SystemContent,
+    TextBlock, TextContent, ThinkingConfig, ToolChangeTarget, ToolChoice, ToolChoiceKind,
     ToolResultBlock, ToolResultContent, UserContent, UserInputBlock,
 };
 use super::validate::{validate_messages_input, validate_messages_request};
@@ -105,17 +105,11 @@ pub(super) fn prepare_chat_request(
             messages.push(ChatMessage::system(text));
         }
     }
-    let mut additions = Vec::new();
+    let mut changes = Vec::new();
     for message in input.messages {
-        append_message(&mut messages, &mut additions, message);
+        append_message(&mut messages, &mut changes, message);
     }
-    let tools = input
-        .tools
-        .unwrap_or_default()
-        .into_iter()
-        .map(ChatTool::try_from)
-        .collect::<Result<Vec<_>, _>>()?;
-    let tools = apply_tool_additions(&mut messages, tools, additions)?;
+    let tools = apply_tool_changes(&mut messages, input.tools.unwrap_or_default(), changes)?;
     let tool_context = resolve_tool_context(&messages, tools, input.tool_choice)?;
     // A final turn that calls tools is closed history: continuing it cuts the
     // prompt after its text and drops the calls.
@@ -157,41 +151,76 @@ pub(super) fn prepare_chat_request(
     })
 }
 
-/// Move each added tool to the message that adds it, and return the tools left
-/// at the request level.
-///
-/// A name has one definition, the latest, so an addition takes the tool away
-/// from wherever it was declared before. Naming a tool that is already loaded
-/// changes nothing.
-fn apply_tool_additions(
+enum ToolChange {
+    Add(ToolChangeTarget),
+    Remove(ToolChangeTarget),
+}
+
+/// Keep the latest definition of each tool at the message that loaded it.
+/// A removal hides the definition until a later addition loads it again.
+fn apply_tool_changes(
     messages: &mut Vec<ChatMessage>,
-    tools: Vec<ChatTool>,
-    additions: Vec<(usize, AddedTool)>,
+    tools: Vec<ClientTool>,
+    changes: Vec<(usize, ToolChange)>,
 ) -> Result<Vec<ChatTool>, ApiError> {
-    if additions.is_empty() {
-        return Ok(tools);
+    let mut latest = HashMap::new();
+    let mut unique = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let tool = ChatTool::try_from(tool)?;
+        if let Some(&slot) = latest.get(&tool.name) {
+            if unique[slot] != tool {
+                return Err(invalid_request!(
+                    param = "tools",
+                    "Conflicting definitions for tool '{}'",
+                    tool.name
+                ));
+            }
+            continue;
+        }
+        latest.insert(tool.name.clone(), unique.len());
+        unique.push(tool);
+    }
+    if changes.is_empty() {
+        return Ok(unique);
     }
 
-    // Each tool with the index of its message, in declaration order, and the
-    // position of each name's definition in that list.
-    let mut latest: HashMap<_, _> =
-        tools.iter().enumerate().map(|(slot, tool)| (tool.name.clone(), slot)).collect();
-    let mut declared: Vec<_> = tools.into_iter().map(|tool| Some((None, tool))).collect();
-    for (message_index, added) in additions {
-        let mut tool = match added {
-            AddedTool::ToolReference { name } => {
+    let mut declared: Vec<_> = unique.into_iter().map(|tool| Some((None, tool))).collect();
+    let mut removed = HashMap::new();
+    for (message_index, change) in changes {
+        let mut tool = match change {
+            ToolChange::Remove(tool) => {
+                let ToolChangeTarget::ToolReference { name } = tool else {
+                    return Err(invalid_request!(
+                        param = "messages",
+                        "tool_removal only accepts a tool_reference"
+                    ));
+                };
+                if !latest.contains_key(&name) {
+                    return Err(invalid_request!(
+                        param = "messages",
+                        "tool_removal references tool '{name}', which is not declared in tools"
+                    ));
+                }
+                removed.entry(name).or_insert(message_index);
+                continue;
+            }
+            ToolChange::Add(ToolChangeTarget::ToolReference { name }) => {
                 let Some(&slot) = latest.get(&name) else {
                     return Err(invalid_request!(
                         param = "messages",
                         "tool_addition references tool '{name}', which is not declared in tools"
                     ));
                 };
-                match declared[slot].take_if(|(_, tool)| tool.defer_loading == Some(true)) {
+                let reactivate = removed.remove(&name).is_some();
+                match declared[slot]
+                    .take_if(|(_, tool)| reactivate || tool.defer_loading == Some(true))
+                {
                     Some((_, tool)) => tool,
                     None => continue,
                 }
             }
-            AddedTool::ToolDefinition { definition } => {
+            ToolChange::Add(ToolChangeTarget::ToolDefinition { definition }) => {
+                removed.remove(&definition.name);
                 let tool = ChatTool::try_from(definition)?;
                 if let Some(&slot) = latest.get(&tool.name) {
                     declared[slot] = None;
@@ -202,6 +231,29 @@ fn apply_tool_additions(
         tool.defer_loading = None;
         latest.insert(tool.name.clone(), declared.len());
         declared.push(Some((Some(message_index), tool)));
+    }
+
+    if !removed.is_empty() {
+        for name in removed.keys() {
+            declared[latest[name]] = None;
+        }
+        // Keep earlier search results readable without making a removed tool callable.
+        for (index, message) in messages.iter_mut().enumerate() {
+            let ChatMessage::ToolResponse {
+                content: ChatContent::Parts(parts),
+                ..
+            } = message
+            else {
+                continue;
+            };
+            for part in parts {
+                if let ChatContentPart::ToolReference { name } = part
+                    && removed.get(name).is_some_and(|&end| index < end)
+                {
+                    *part = ChatContentPart::text(std::mem::take(name));
+                }
+            }
+        }
     }
 
     let mut request_tools = Vec::new();
@@ -256,10 +308,10 @@ impl MessagesInput {
     }
 }
 
-/// Append `message`, and to `additions` the tools it adds with its index.
+/// Record tool changes with the index of the message that declares them.
 fn append_message(
     messages: &mut Vec<ChatMessage>,
-    additions: &mut Vec<(usize, AddedTool)>,
+    changes: &mut Vec<(usize, ToolChange)>,
     message: InputMessage,
 ) {
     match message {
@@ -274,7 +326,10 @@ fn append_message(
                                 parts.push(ChatContentPart::text(text))
                             }
                             SystemBlock::ToolAddition { tool, .. } => {
-                                additions.push((messages.len(), tool))
+                                changes.push((messages.len(), ToolChange::Add(tool)))
+                            }
+                            SystemBlock::ToolRemoval { tool, .. } => {
+                                changes.push((messages.len(), ToolChange::Remove(tool)))
                             }
                         }
                     }
@@ -309,6 +364,7 @@ fn append_message(
         }),
         InputMessage::User {
             content: UserContent::Text(text),
+            ..
         } => {
             if !text.is_empty() {
                 messages.push(ChatMessage::user(text));
@@ -316,6 +372,7 @@ fn append_message(
         }
         InputMessage::User {
             content: UserContent::Blocks(blocks),
+            ..
         } => append_user_blocks(messages, blocks),
     }
 }
@@ -419,7 +476,10 @@ impl TryFrom<ClientTool> for ChatTool {
         }
         if tool.name.is_empty()
             || tool.name.len() > 128
-            || !tool.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            || !tool
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         {
             return Err(invalid_request!(param = "tools", "Invalid tool name"));
         }
@@ -476,7 +536,7 @@ impl SystemContent {
             Self::Blocks(blocks) => {
                 blocks.retain_mut(|block| match block {
                     SystemBlock::Text { text, .. } => strip_billing_header_line(text),
-                    SystemBlock::ToolAddition { .. } => true,
+                    SystemBlock::ToolAddition { .. } | SystemBlock::ToolRemoval { .. } => true,
                 });
                 !blocks.is_empty()
             }

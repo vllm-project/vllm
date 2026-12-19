@@ -56,6 +56,7 @@ impl MessagesRequest {
         self.input.messages.iter().filter_map(|message| {
             let InputMessage::User {
                 content: UserContent::Blocks(blocks),
+                ..
             } = message
             else {
                 return None;
@@ -92,9 +93,17 @@ pub(super) enum ContextEdit {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum InputMessage {
-    System { content: SystemContent },
-    User { content: UserContent },
-    Assistant { content: AssistantContent },
+    System {
+        content: SystemContent,
+    },
+    User {
+        content: UserContent,
+        #[serde(rename = "metadata")]
+        _metadata: Option<IgnoredAny>,
+    },
+    Assistant {
+        content: AssistantContent,
+    },
 }
 
 /// Anthropic accepts either a plain string or typed blocks for message content.
@@ -122,6 +131,8 @@ pub(super) type ToolResultContent = Content<ToolResultBlock>;
 pub(super) enum TextBlock {
     Text {
         text: String,
+        #[serde(rename = "citations")]
+        _citations: Option<IgnoredAny>,
         #[expect(dead_code, reason = "Prefix caching is automatic")]
         cache_control: Option<IgnoredAny>,
     },
@@ -138,7 +149,12 @@ pub(super) enum SystemBlock {
         cache_control: Option<IgnoredAny>,
     },
     ToolAddition {
-        tool: AddedTool,
+        tool: ToolChangeTarget,
+        #[expect(dead_code, reason = "Prefix caching is automatic")]
+        cache_control: Option<IgnoredAny>,
+    },
+    ToolRemoval {
+        tool: ToolChangeTarget,
         #[expect(dead_code, reason = "Prefix caching is automatic")]
         cache_control: Option<IgnoredAny>,
     },
@@ -146,7 +162,7 @@ pub(super) enum SystemBlock {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(super) enum AddedTool {
+pub(super) enum ToolChangeTarget {
     ToolReference { name: String },
     ToolDefinition { definition: ClientTool },
 }
