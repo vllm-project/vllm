@@ -8,8 +8,8 @@ import torch
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed import get_dcp_group
+from vllm.config import ParallelGroup, get_current_vllm_config_or_none
+from vllm.distributed import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
@@ -350,10 +350,10 @@ def sparse_attn_indexer_kpool(
             _pos = positions[num_decode_tokens:num_tokens].to(torch.int32)
             _buf = topk_indices_buffer[num_decode_tokens:num_tokens]
             _fill_causal_indices(_buf, _pos)
-        # Under ShardQ the chunks index the shardq_gather_indices tokens.
+        # Under attention PCP the rows query the query_rows tokens.
         prefill_q, prefill_q_scale = q_quant, q_scale
         prefill_weights, prefill_positions = weights, positions
-        if (indices := prefill_metadata.shardq_gather_indices) is not None:
+        if (indices := attn_metadata_narrowed.query_rows) is not None:
             prefill_q, prefill_weights = q_quant[indices], weights[indices]
             if q_scale is not None:
                 prefill_q_scale = q_scale[indices]
@@ -835,15 +835,15 @@ class SparseAttnIndexerKpool(CustomOp):
         )
         _parallel = _cfg.parallel_config if _cfg is not None else None
         self._parallel_config = _parallel
-        self.dcp_world_size = 1
-        self.dcp_rank = 0
-        if _parallel is not None and _parallel.decode_context_parallel_size > 1:
+        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
+            _parallel is not None and _parallel.max_dcp_size > 1, ParallelGroup.INDEXER
+        )
+        if self.dcp_world_size > 1:
+            assert _parallel is not None
             if _parallel.prefill_context_parallel_size > 1:
                 raise NotImplementedError(
                     "SparseAttnIndexerKpool does not support PCP+DCP."
                 )
-            self.dcp_world_size = _parallel.decode_context_parallel_size
-            self.dcp_rank = get_dcp_group().rank_in_group
             if current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
                     _PACK_DCP_TOPK_CANDIDATES_KERNEL,

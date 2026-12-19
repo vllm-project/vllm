@@ -21,6 +21,7 @@ from vllm.config.multimodal import (
     MMTensorIPC,
     MultiModalConfig,
 )
+from vllm.config.parallel import ParallelGroup
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS, PoolerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.scheduler import RunnerType
@@ -1743,9 +1744,13 @@ class ModelConfig:
 
         prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
-        if (
-            decode_context_parallel_size > prefill_context_parallel_size
-            and not self.use_mla
+        q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
+        if not self.use_mla and q_tp != tensor_parallel_size:
+            if not self._model_info.supports_qkv_replication:
+                raise ValueError(f"{self.architecture} does not support -tp.q_proj.")
+        elif (
+            not self.use_mla
+            and decode_context_parallel_size > prefill_context_parallel_size
         ):
             if decode_context_parallel_size % prefill_context_parallel_size != 0:
                 raise ValueError(
@@ -1978,7 +1983,8 @@ class ModelConfig:
         # the tensor parallel size. We will replicate the KV heads in the
         # case where the number of KV heads is smaller than the tensor
         # parallel size so each GPU has at least one KV head.
-        return max(1, total_num_kv_heads // parallel_config.tensor_parallel_size)
+        q_proj_parallel_config = parallel_config.for_group(ParallelGroup.Q_PROJ)
+        return max(1, total_num_kv_heads // q_proj_parallel_config.tensor_parallel_size)
 
     def get_num_attention_heads(
         self,
@@ -1992,6 +1998,9 @@ class ModelConfig:
         """
         arch_config = arch_config or self.model_arch_config
         num_heads = arch_config.total_num_attention_heads
+        # MLA layers hold a wider TP group's heads in their query projection only.
+        if not self.use_mla:
+            parallel_config = parallel_config.for_group(ParallelGroup.Q_PROJ)
         return num_heads // parallel_config.tensor_parallel_size
 
     def get_num_experts(self) -> int:

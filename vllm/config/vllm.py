@@ -61,7 +61,7 @@ from .model import ModelConfig
 from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig, ParallelGroup
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -2270,6 +2270,26 @@ class VllmConfig:
                     "and QSA models with indexer_budget."
                 )
 
+        # Eligible sparse layers shard prefill across TP by default.
+        attention = self.attention_config
+        fuse_sp = attention.sparse_mla_shard_q_mode == "fuse_sp"
+        pc = self.parallel_config
+        tp = pc.tensor_parallel_size
+        dcp = pc.decode_context_parallel_size
+        if (
+            attention.sparse_mla_shard_q is not False
+            and tp > 1
+            and self.model_config is not None
+            and hasattr(self.model_config.hf_text_config, "index_topk")
+            and pc.prefill_context_parallel_size == 1
+            and dcp in (1, tp)
+            and pc.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == dcp
+        ):
+            pcp_sizes = pc.prefill_context_parallel_group_sizes
+            size = pcp_sizes.setdefault(ParallelGroup.ATTENTION, tp)
+            if fuse_sp and size == tp and dcp == 1 and pc.use_sequence_parallel_moe:
+                pcp_sizes.setdefault(ParallelGroup.Q_PROJ, tp)
+
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled
         )
@@ -4127,7 +4147,7 @@ class VllmConfig:
 
         # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
         # interleave is already the local block size here.
-        if self.parallel_config.decode_context_parallel_size > 1:
+        if self.parallel_config.max_dcp_size > 1:
             assert (
                 self.parallel_config.cp_kv_cache_interleave_size <= block_size
                 and block_size % self.parallel_config.cp_kv_cache_interleave_size == 0

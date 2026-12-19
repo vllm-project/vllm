@@ -389,10 +389,12 @@ def test_prefill_shardq_rows_match_replicated(monkeypatch):
     length, heads, topk = 4096, 32, 2048
     config = create_vllm_config(max_model_len=length)
     config.model_config.hf_text_config.index_topk = topk
-    config.attention_config.sparse_mla_shard_q_min_tokens = 1024
-    config.attention_config.sparse_mla_shard_q_min_avg_context = None
+    config.attention_config.sparse_mla_attention_pcp_min_tokens = 1024
+    config.attention_config.sparse_mla_attention_pcp_min_avg_context = None
     monkeypatch.setattr(
-        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=1)
+        shardq,
+        "get_pcp_group",
+        lambda _: SimpleNamespace(world_size=2, rank_in_group=1),
     )
     common = create_common_attn_metadata(
         BatchSpec(seq_lens=[length], query_lens=[length]),
@@ -407,7 +409,11 @@ def test_prefill_shardq_rows_match_replicated(monkeypatch):
     outputs = []
     for use_shardq in (False, True):
         config.compilation_config.static_forward_context = {
-            "indexer": SimpleNamespace(use_shardq=use_shardq)
+            "indexer": SimpleNamespace(
+                token_sharded_groups=shardq.ATTENTION_ONLY
+                if use_shardq
+                else frozenset(),
+            )
         }
         metadata = DeepseekV32IndexerMetadataBuilder(
             kv_cache_spec=MLAAttentionSpec(
@@ -419,7 +425,7 @@ def test_prefill_shardq_rows_match_replicated(monkeypatch):
             block_table_width=length // 64,
         ).build(0, common)
         assert metadata.prefill is not None
-        indices = metadata.prefill.shardq_gather_indices
+        indices = metadata.query_rows
         metadata.prefill = prepare_prefill_metadata(metadata.prefill, 1, 0, 1)
         out = torch.empty((length, topk), device="cuda", dtype=torch.int32)
         with set_forward_context({"indexer": metadata}, config):

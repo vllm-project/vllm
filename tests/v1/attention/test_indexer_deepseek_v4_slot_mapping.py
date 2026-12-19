@@ -8,7 +8,8 @@ import torch
 
 from tests.v1.attention.utils import create_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import SpeculativeConfig
+from vllm.config import ParallelGroup, SpeculativeConfig
+from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
@@ -38,6 +39,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 )
 from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
+    SparseCacheRole,
     compute_layer_kv_cache_shape_bytes,
     get_block_table_width,
 )
@@ -49,6 +51,18 @@ requires_accelerator = pytest.mark.skipif(
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="requires a CUDA, ROCm or XPU device",
 )
+
+
+def _parallel_config(attention_pcp: int | None = None, **fields) -> SimpleNamespace:
+    """`attention_pcp` is the attention group's PCP size (`-pcp.attention`)."""
+    config = SimpleNamespace(**fields)
+    attention = SimpleNamespace(**fields)
+    if attention_pcp is not None:
+        attention.prefill_context_parallel_size = attention_pcp
+    config.for_group = lambda group: (
+        attention if group is ParallelGroup.ATTENTION else config
+    )
+    return config
 
 
 @requires_accelerator
@@ -397,14 +411,13 @@ def test_indexer_preserves_deepseek_v41_mla_block_size():
 
 def test_indexer_warmup_normalizes_zero_compress_ratios():
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(sparse_mla_shard_q=False),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(
                 compress_ratios=[0, 0, 4, 128, 0], index_kpool=32
             )
         ),
-        parallel_config=SimpleNamespace(
+        parallel_config=_parallel_config(
             decode_context_parallel_size=1,
             prefill_context_parallel_size=1,
             cp_kv_cache_interleave_size=1,
@@ -423,22 +436,22 @@ def test_indexer_warmup_normalizes_zero_compress_ratios():
 
 # PCP+DCP and DCP ShardQ steps launch the normalized rank 0 / world 1 key.
 @pytest.mark.parametrize(
-    "pcp,shard_q,normalized", [(4, False, True), (1, True, True), (1, False, False)]
+    "pcp,attention_pcp,normalized", [(4, None, True), (1, 4, True), (1, 1, False)]
 )
 def test_indexer_warmup_includes_pcp_normalized_dcp_key(
-    monkeypatch, pcp, shard_q, normalized
+    monkeypatch, pcp, attention_pcp, normalized
 ):
     monkeypatch.setattr(
         "vllm.v1.attention.backends.mla.indexer.get_dcp_group",
-        lambda: SimpleNamespace(rank_in_group=2),
+        lambda _: SimpleNamespace(rank_in_group=2),
     )
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(sparse_mla_shard_q=shard_q),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(compress_ratios=[32], index_kpool=32)
         ),
-        parallel_config=SimpleNamespace(
+        parallel_config=_parallel_config(
+            attention_pcp,
             decode_context_parallel_size=4,
             prefill_context_parallel_size=pcp,
             cp_kv_cache_interleave_size=1,
@@ -464,7 +477,7 @@ def test_compressed_slot_mapping_warmup_includes_index_kpool():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=256),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_kpool=32)),
-        parallel_config=SimpleNamespace(
+        parallel_config=_parallel_config(
             decode_context_parallel_size=1, cp_kv_cache_interleave_size=1
         ),
     )
@@ -538,7 +551,7 @@ def test_index_conversion_warmup_uses_physical_block_stride():
             max_model_len=1024,
             hf_text_config=SimpleNamespace(index_topk=2048),
         ),
-        parallel_config=SimpleNamespace(
+        parallel_config=_parallel_config(
             decode_context_parallel_size=1,
             prefill_context_parallel_size=1,
             cp_kv_cache_interleave_size=1,
@@ -718,16 +731,18 @@ def test_indexer_builder_deepseek_v4_compressed_slot_mapping_uses_num_states():
 @pytest.mark.parametrize("compress_ratio", [1, 4])
 @pytest.mark.parametrize("pcp,dcp", [(1, 1), (4, 1), (1, 4), (4, 4)])
 def test_indexer_prefill_budget_matches_compressed_workspace(
-    dist_init, compress_ratio, pcp, dcp
+    dist_init, monkeypatch, compress_ratio, pcp, dcp
 ):
     """The chunker budget is in compressed rows, like the K-gather workspace."""
     max_model_len = 1024
+    # The fp8 keys and their scale, which PCP+DCP gathers.
     kv_cache_spec = MLAAttentionSpec(
         block_size=256,
         num_kv_heads=1,
-        head_size=128,
-        dtype=torch.bfloat16,
+        head_size=132,
+        dtype=torch.uint8,
         tokens_per_state=compress_ratio,
+        cache_role=SparseCacheRole.INDEXER,
     )
     vllm_config = create_vllm_config(
         max_model_len=max_model_len,
@@ -740,6 +755,7 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
     vllm_config.parallel_config.tensor_parallel_size = max(1, dcp // pcp)
     vllm_config.parallel_config.prefill_context_parallel_size = pcp
     vllm_config.parallel_config.decode_context_parallel_size = dcp
+    monkeypatch.setattr(get_dcp_group(ParallelGroup.INDEXER), "world_size", dcp)
     vllm_config.parallel_config.cp_kv_cache_interleave_size = compress_ratio
     group = new_kv_cache_group(["layer"], kv_cache_spec)
     max_num_blocks = group.max_num_blocks_per_req(vllm_config, max_model_len)
@@ -753,6 +769,7 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
     )
 
     workspace_rows = get_max_prefill_buffer_size(vllm_config) // compress_ratio
+    assert builder.dcp_world_size == dcp
     assert builder.max_prefill_buffer_size == workspace_rows
 
     # Overflows the workspace unless the chunker splits.
@@ -776,19 +793,6 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
         full_context=pcp > 1 or dcp == 1,
     )
     assert builder.fused_mqa_topk_eligible is eligible
-    if pcp > 1 and dcp > 1:
-        import numpy as np
-
-        context = max_model_len // compress_ratio
-        chunks = builder._split_pcp_dcp_prefill_chunks(
-            np.array([0]),
-            np.array([context // dcp]),
-            torch.tensor([64]),
-            max_logits_bytes=8 * context * 4,
-            request_offset=0,
-        )
-        lengths = [64] if eligible else [8] * 8
-        assert [q.stop - q.start for _, q in chunks] == lengths
 
 
 def test_indexer_expanded_block_table_sized_by_decode_tokens():

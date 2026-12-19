@@ -28,7 +28,9 @@ PREFIX = "indexer"
 # (cached context, new rows) per request, in two chunks of 2 + 1 requests.
 REQUESTS = [(0, 1500), (400, 300), (0, 2600)]
 CHUNKS = [(0, 2), (2, 3)]
-ROWS = sum(new for _, new in REQUESTS)
+QUERY_LENS = np.array([new for _, new in REQUESTS])
+STARTS = np.r_[0, np.cumsum(QUERY_LENS)]
+ROWS = int(STARTS[-1])
 
 
 @pytest.fixture(autouse=True)
@@ -75,20 +77,20 @@ def _cache(ratio: int):
 
 def _chunks(cache, tokens: np.ndarray):
     """The prefill chunks of `tokens` (ascending ids into all the rows),
-    numbered compactly, as the indexer builder chunks a ShardQ split."""
+    numbered compactly, as the indexer builder chunks an attention PCP
+    batch."""
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerPrefillChunkMetadata,
     )
 
     ratio, _, _, _, tables, keys = cache
-    starts = np.cumsum([0] + [new for _, new in REQUESTS])
-    req = np.searchsorted(starts, tokens, side="right") - 1
+    req = np.searchsorted(STARTS, tokens, side="right") - 1
     chunks, row = [], 0
     for lo, hi in CHUNKS:
         mine = (req >= lo) & (req < hi)
         cu = torch.tensor([0, *keys[lo:hi]], device="cuda").cumsum(0).int()
         r = req[mine]
-        pos = torch.from_numpy(tokens[mine] - starts[r] + np.array(REQUESTS)[r, 0])
+        pos = torch.from_numpy(tokens[mine] - STARTS[r] + np.array(REQUESTS)[r, 0])
         ks = cu[torch.from_numpy(r - lo).cuda()]
         ke = ks + (pos.cuda() + 1) // ratio
         chunks.append(
@@ -112,8 +114,9 @@ def _chunks(cache, tokens: np.ndarray):
     return chunks
 
 
-def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
-    """One indexer layer over all the rows, or over a rank's ShardQ `tokens`."""
+def _run(monkeypatch, cache, batch=None, tokens=None, cand=None, write=False):
+    """One indexer layer over all the rows, or over a rank's attention PCP
+    `tokens` of `batch`."""
     from vllm.config import CUDAGraphMode
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadata,
@@ -122,7 +125,6 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
 
     ratio, q, weights, kv, _, _ = cache
-    indices = None if tokens is None else torch.from_numpy(tokens).cuda()
     chunks = _chunks(cache, np.arange(ROWS) if tokens is None else tokens)
     metadata = DeepseekV32IndexerMetadata(
         seq_lens=torch.empty(0, device="cuda"),
@@ -132,13 +134,12 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
         num_decode_tokens=0,
         num_prefills=len(REQUESTS),
         num_prefill_tokens=ROWS,
-        prefill=DeepseekV32IndexerPrefillMetadata(
-            chunks, shardq_gather_indices=indices, shardq_split=split
-        ),
+        prefill=DeepseekV32IndexerPrefillMetadata(chunks),
+        attention_pcp=batch,
     )
     context = SimpleNamespace(
         attn_metadata={PREFIX: metadata},
-        no_compile_layers={PREFIX: SimpleNamespace(gather_shardq_topk=True)},
+        no_compile_layers={PREFIX: SimpleNamespace(gather_attention_pcp_topk=True)},
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
     monkeypatch.setattr(rocm_aiter_mla_sparse, "get_forward_context", lambda: context)
@@ -169,7 +170,7 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
 @pytest.mark.parametrize("world", [2, 4])
 def test_shardq_split_matches_replicated(monkeypatch, world):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
-    from vllm.v1.attention.ops.shardq import ShardQSplit, zigzag_split
+    from vllm.v1.attention.ops.pcp import zigzag_layout
 
     def sets(t):
         return t.sort(dim=-1).values
@@ -182,12 +183,19 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
         _run(monkeypatch, one, cand=ref_cand, write=True),
         _run(monkeypatch, one, cand=ref_cand),
     )
-    token_ids, counts = zigzag_split(np.array([new for _, new in REQUESTS]), world)
-    split = ShardQSplit(0, token_ids, counts)
+    layout = zigzag_layout(QUERY_LENS, world)
+    token_ids, counts = layout.token_ids(STARTS), layout.token_counts
     for rank in range(world):
         start = counts[:rank].sum()
         tokens = token_ids[start : start + counts[rank]]
         mine = torch.from_numpy(tokens).cuda()
+        # What the layer reads of this rank's attention PCP batch.
+        batch = SimpleNamespace(
+            num_decode_tokens=0,
+            num_tokens_per_rank=counts.tolist(),
+            token_ids=torch.from_numpy(token_ids).cuda(),
+            query_rows=mine,
+        )
         gathered: list[torch.Tensor] = []
 
         def all_gatherv(local, dim, sizes, gathered=gathered):
@@ -196,13 +204,15 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
             return ref[len(gathered) - 1][torch.from_numpy(token_ids).cuda()]
 
         group = SimpleNamespace(rank_in_group=rank, all_gatherv=all_gatherv)
-        monkeypatch.setattr(rocm_aiter_mla_sparse, "get_tp_group", lambda g=group: g)
+        monkeypatch.setattr(
+            rocm_aiter_mla_sparse, "get_pcp_group", lambda _, g=group: g
+        )
         # Rows of other ranks hold junk, never the replicated selection.
         cand = torch.randint(0, 400, ref_cand.shape, dtype=torch.int32, device="cuda")
         outs = (
-            _run(monkeypatch, two, split, tokens),
-            _run(monkeypatch, one, split, tokens, cand, write=True),
-            _run(monkeypatch, one, split, tokens, cand),
+            _run(monkeypatch, two, batch, tokens),
+            _run(monkeypatch, one, batch, tokens, cand, write=True),
+            _run(monkeypatch, one, batch, tokens, cand),
         )
         assert len(gathered) == 3
         for local, out, want in zip(gathered, outs, ref):

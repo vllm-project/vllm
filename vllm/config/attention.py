@@ -6,9 +6,17 @@ from typing import Any, Literal
 
 from pydantic import Field, field_validator
 
-from vllm.config.utils import CompileFactors, config, get_compile_factors
+from vllm.config.utils import (
+    CompileFactors,
+    config,
+    get_compile_factors,
+    handle_deprecated,
+)
+from vllm.logger import init_logger
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+logger = init_logger(__name__)
 
 IndexerKVDType = Literal["auto", "bf16", "fp8", "mxfp4", "nvfp4"]
 MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
@@ -156,48 +164,27 @@ class AttentionConfig:
     MQA-logits path (`indexer_sparse_logits`) emits BF16 on SM100 and FP32
     on SM90 and ROCm, independently of this setting."""
 
-    sparse_mla_shard_q: bool = True
-    """Under tensor parallelism, shard sparse-MLA (DSA) prefill by token
-    instead of by head: each TP rank runs the indexer and the sparse attention
-    for its slice of the tokens with all heads, and all-to-all exchanges move
-    the query and the attention output between the layouts. Applies to steps
-    with at least `sparse_mla_shard_q_min_tokens` prefill tokens on the
-    FlashInfer sparse MLA or FlashAttention sparse MLA backend, or on FlashMLA
-    sparse with an FP8 DeepSeek KV cache, without PCP.
-    Under DCP (on FlashInfer and SM100, with
-    the DCP group equal to the TP group), each rank attends a gathered copy of
-    its tokens' context instead of the DCP-local cache. A mixed step's decode
-    tokens stay sharded by head in the default mode (on the DCP path under
-    DCP). On ROCm, models that opt in (HY4, DeepSeek-V3.2 and GLM-5, Kimi-K3
-    DSA, Mistral Large 4) shard on `ROCM_AITER_MLA_SPARSE` with an
-    `fp8_ds_mla` KV cache or `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1` (both
-    gfx950 only), and only with fewer than 16 local heads (e.g. HY4 at TP8).
-    DeepSeek-V4.1 on ROCm shards only its indexer prefill this way and
-    all-gathers the top-k back, with its attention sharded by head."""
-
-    sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] = "default"
-    """ShardQ projection and communication mode. "default" uses head-sharded
-    projections followed by query and output all-to-all exchanges. "fuse_sp"
-    keeps contiguous SP input shards through the projections on the NVIDIA
-    DeepSeek-V3.2 / GLM DSA path with `use_sequence_parallel_moe`, PP=1, and
-    DCP=1: Q weights are replicated, compact KV and indexer K inputs are
-    gathered for complete caches, and only the attention output is exchanged.
-    Mixed steps then shard decode rows by token too. This trades additional
-    Q/UK weight memory and less balanced causal indexer work for eliminating
-    the hidden-state all-gather and query all-to-all. Requires
-    `sparse_mla_shard_q=True`; unsupported configurations and ineligible
-    steps retain the default path. `fuse_sp` is disabled when HiSparse is
-    active."""
-
-    sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
-    """Minimum number of tokens after a step's decodes (requests of at most
-    `max_decode_query_len` tokens) for `sparse_mla_shard_q` to apply. Below
-    it the all-to-all exchanges can cost more than they save."""
-
+    sparse_mla_shard_q: bool | None = None
+    """Deprecated. Use `-pcp.attention` instead. Removed in v0.38.0."""
+    sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] | None = None
+    """Deprecated. Use `-pcp.q_proj` instead. Removed in v0.38.0."""
+    sparse_mla_shard_q_min_tokens: int | None = Field(default=None, ge=1)
+    """Deprecated. Use `sparse_mla_attention_pcp_min_tokens` instead.
+    Removed in v0.38.0."""
     sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
+    """Deprecated. Use `sparse_mla_attention_pcp_min_avg_context` instead.
+    Removed in v0.38.0."""
+
+    sparse_mla_attention_pcp_min_tokens: int = Field(default=1024, ge=1)
+    """Minimum number of tokens after a step's decodes (requests of at most
+    `max_decode_query_len` tokens) for attention PCP (`-pcp.attention`)
+    to apply. Below it the all-to-all exchanges can cost more than they
+    save."""
+
+    sparse_mla_attention_pcp_min_avg_context: int | None = Field(default=None, ge=1)
     """Threshold the mean context length of a step's tokens after its decodes
     (sequence length, weighted by query tokens) must exceed for
-    `sparse_mla_shard_q` to apply. Batches of short prefills save too little
+    attention PCP to apply. Batches of short prefills save too little
     attention work to amortize the all-to-all exchanges. None skips the check.
     Defaults to 4096 on ROCm and None elsewhere."""
 
@@ -258,6 +245,21 @@ class AttentionConfig:
     for encoder-only attention."""
 
     def __post_init__(self) -> None:
+        if (
+            self.sparse_mla_shard_q is not None
+            or self.sparse_mla_shard_q_mode is not None
+        ):
+            logger.warning_once(
+                "sparse_mla_shard_q and sparse_mla_shard_q_mode are deprecated "
+                "and will be removed in v0.38.0. Use -pcp.attention and -pcp.q_proj."
+            )
+        for suffix in ("min_tokens", "min_avg_context"):
+            old = f"sparse_mla_shard_q_{suffix}"
+            handle_deprecated(
+                self, old, f"sparse_mla_attention_pcp_{suffix}", "v0.38.0"
+            )
+            setattr(self, old, None)
+
         msa_aliases: dict[AttentionBackendEnum, MiniMaxM3MSADecodeBackend] = {
             AttentionBackendEnum.CUTLASS_MSA: "cutlass",
             AttentionBackendEnum.TRITON_MSA: "triton",

@@ -50,7 +50,7 @@ def _check_ihc_rows(worker, sequence_parallel):
             args[0].shape[0],
         )
         worker.ihc_token_rows.append(
-            (current_rows, expected, layer_metadata.shardq is not None)
+            (current_rows, expected, layer_metadata.prefill_batch is not None)
         )
 
     model.register_forward_pre_hook(begin_step, with_kwargs=True)
@@ -127,10 +127,10 @@ def test_ihc_shards_rows_and_preserves_generation(
             kv_cache_dtype="fp8_ds_mla",
             attention_config={
                 "backend": backend,
-                "sparse_mla_shard_q": use_shardq,
-                "sparse_mla_shard_q_min_tokens": 64,
-                "sparse_mla_shard_q_min_avg_context": 1,
+                "sparse_mla_attention_pcp_min_tokens": 64,
+                "sparse_mla_attention_pcp_min_avg_context": 1,
             },
+            prefill_context_parallel_group_sizes={"attention": 2} if use_shardq else {},
             gpu_memory_utilization=0.1,
             # A fixed KV cache keeps the test's memory the same on any GPU size.
             kv_cache_memory_bytes=1 << 30,
@@ -152,16 +152,17 @@ def test_ihc_shards_rows_and_preserves_generation(
                 )
                 assert all(
                     any(
-                        (full > local) == sequence_parallel and shardq == use_shardq
-                        for full, local, shardq in rows
+                        (full > local) == sequence_parallel
+                        and has_prefill_batch == use_shardq
+                        for full, local, has_prefill_batch in rank_steps
                         if full >= 1024
                     )
-                    for rows in observed
-                ), "iHC SP and attention ShardQ were not selected independently"
+                    for rank_steps in observed
+                ), "iHC SP and attention PCP were not selected independently"
     for (_, use_shardq), runs in zip(modes[1:], outputs[1:]):
         check_logprobs_close(
             outputs_0_lst=[(list(r.token_ids), r.text, r.logprobs) for r in outputs[0]],
             outputs_1_lst=[(list(r.token_ids), r.text, r.logprobs) for r in runs],
             name_0="replicated",
-            name_1=f"sequence-parallel, shardq={use_shardq}",
+            name_1=f"sequence-parallel, attention PCP={use_shardq}",
         )

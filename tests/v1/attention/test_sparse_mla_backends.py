@@ -553,12 +553,15 @@ def test_layer_takes_mha_for_mha_routes(route, uses_mha):
         (2049, {}, _MASKED),
         (2048, {"force_mqa": True}, _MQA),
         (2048, {"hisparse": True}, _MQA),
+        # Prefill rows attending as their own batch (PCP+DCP, attention PCP).
+        (2048, {"rows": True}, _MQA),
         (2048, {"pcp": True, "dcp": 2}, _MQA),
+        (2048, {"pcp": True}, _DENSE),
         (2048, {"dcp": 2}, _DENSE),
         (8192, {}, _MASKED),
         (8192, {"force_mqa": True}, _MQA),
         (8192, {"hisparse": True}, _MQA),
-        (8192, {"shardq": True}, _MQA),
+        (8192, {"rows": True}, _MQA),
         (8192, {"dcp": 2}, _MQA),
         (8192, {"context": True}, _MQA),
         (8192, {"workspace_numel": None}, _MQA),
@@ -607,7 +610,7 @@ def test_prefill_route(seq_len, overrides, expected):
         prefill_max_query_len=64 if chunked_context else seq_len,
         prefill_query_lens_cpu=torch.tensor([64 if chunked_context else seq_len]),
         chunked_context=chunked_context,
-        use_shardq=overrides.get("shardq", False),
+        forward_mqa=overrides.get("rows", False),
     )
 
     assert route is expected
@@ -2042,6 +2045,8 @@ def test_flashmla_forward_bf16_kv_slices_req_id_to_mqa_tokens():
         block_size=block_size,
         num_decode_tokens=num_mqa_tokens,
         num_actual_tokens=num_mqa_tokens,
+        topk_start=0,
+        kv_gathered=False,
     )
     assert attn_metadata.req_id_per_token.shape[0] == num_batch_tokens
 
@@ -5941,10 +5946,10 @@ def test_flashmla_fp8_metadata_excludes_zero_token_decode_padding(monkeypatch):
 
 
 @pytest.mark.parametrize("hy_v4_sinks", [False, True])
-def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
+def test_bf16_flash_mla_kernel_limits_unsharded_head_width(
     workspace_init, monkeypatch, hy_v4_sinks
 ):
-    """A non-ShardQ HiSparse call pads to its own width even when the q
+    """An unsharded HiSparse call pads to its own width even when the q
     workspace is sized for every TP rank's heads. Run the same 16-head call
     with 64- and 128-head workspaces, also through HY V4's sink-aware kernel
     wrapper, and require identical results."""
@@ -6015,7 +6020,7 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
 
 
 def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_init):
-    """The ShardQ-local call reads its output through padded_out[:, :heads].
+    """The rank-local call reads its output through padded_out[:, :heads].
     On the SM90 small-head kernel, the kernel must write that strided layout
     rather than a packed one."""
     from vllm.v1.attention.ops import flashmla
@@ -6241,6 +6246,22 @@ def _build_sparse_dcp_vllm_config(
     return vllm_config
 
 
+def test_flashmla_pcp_dcp_rejects_nvfp4(monkeypatch):
+    cfg = _build_sparse_dcp_vllm_config(monkeypatch, 16, 2, cache_dtype="nvfp4_ds_mla")
+    cfg.parallel_config.prefill_context_parallel_size = 2
+    cfg.parallel_config.cp_kv_cache_interleave_size = 4
+    layer = cfg.compilation_config.static_forward_context["placeholder"]
+    layer.dcp_manager = MagicMock(spec=sparse_mla_module.MLADCPManager)
+    monkeypatch.setattr(
+        sparse_mla_module, "get_dcp_world_size_and_rank", lambda _: (2, 0)
+    )
+    spec = create_standard_kv_cache_spec(cfg)
+    with pytest.raises(NotImplementedError, match="requires fp8_ds_mla"):
+        FlashMLASparseMetadataBuilder(
+            spec, ["placeholder"], cfg, torch.device(DEVICE_TYPE)
+        )
+
+
 @pytest.mark.skipif(
     current_platform.is_cuda() and torch.cuda.get_device_capability() < (9, 0),
     reason="FlashMLASparseBackend requires CUDA 9.0 or higher",
@@ -6351,6 +6372,8 @@ def test_fp8_mixed_batch_dcp_neutralizes_empty_rows(monkeypatch):
         block_table=torch.empty(1, 1, dtype=torch.int32, device=DEVICE_TYPE),
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        topk_start=0,
+        kv_gathered=False,
     )
     impl = SimpleNamespace(
         index_group=None,
@@ -6419,6 +6442,8 @@ def test_fp8_mixed_batch_dcp_compacts_topk_from_32_tokens(
         block_table=torch.empty(1, 1, dtype=torch.int32, device=DEVICE_TYPE),
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        topk_start=0,
+        kv_gathered=False,
     )
     impl = SimpleNamespace(
         index_group=None,
@@ -6509,6 +6534,8 @@ def test_bf16_dcp_filters_topk_and_neutralizes_empty_rows(monkeypatch):
         num_actual_tokens=num_tokens,
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        topk_start=0,
+        kv_gathered=False,
     )
     impl = SimpleNamespace(
         index_group=None,
@@ -7030,7 +7057,7 @@ def test_padding_only_pcp_batch_builds_no_decode_metadata(
             vllm_config,
             torch.device(DEVICE_TYPE),
         )
-        assert builder.pcp_dcp_kv_gather is False
+        assert builder.plan_context is None
 
         def _metadata(common, num_decodes):
             return FlashMLASparseMetadata(

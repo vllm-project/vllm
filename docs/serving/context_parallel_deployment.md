@@ -141,6 +141,48 @@ Use combined mode on a supported sparse MLA model when you need faster long-prom
     - Always pass `--dcp-comm-backend ag_rs`. GLM-5.2 defaults to `a2a`, which startup rejects in combined PCP + DCP mode.
     - Always set `--kv-cache-dtype` explicitly for your backend (`fp8_ds_mla` for CUDA `FLASHMLA_SPARSE`, `fp8` for ROCm `ROCM_AITER_MLA_SPARSE`). Automatic dtype selection can pick an incompatible FP8 layout on newer NVIDIA GPUs.
 
+### Parallelism groups
+
+Append a group name to a parallelism flag to change how specific layers split work on the existing ranks. For example, `-tp 4 -dcp.indexer 4` shards the indexer's KV cache across four ranks while keeping the main KV cache replicated.
+
+| Example | What changes |
+| ------- | ------------ |
+| `-tp 4 -dcp 4 -dcp.indexer 1` | Shard the main KV cache and replicate the indexer's cache. |
+| `-tp 4 -dcp 2 -tp.q_proj 2` | Give each pair of DCP ranks the same query heads so they can skip gathering queries. |
+| `-tp 4 -pcp.attention 2` | Split sparse MLA prefill tokens across pairs of ranks. Each rank attends to twice as many heads. |
+| `-tp 4 -pcp.q_proj 4` | Split tokens before the query projection, skipping the query all-to-all. The output all-to-all remains. |
+
+`-qp` and `-kvp` are aliases for `-pcp` and `-dcp`. The server logs resolved group sizes at startup. Workers warn about unused TP and DCP overrides.
+
+#### Cache sharding and query replication
+
+The indexer inherits the attention layer's DCP size unless you pass `-dcp.indexer`. `-dcp.attention` sets the model's `-dcp`. All DCP sizes above 1 must match. Use indexer-only DCP to keep the main cache replicated with [HiSparse](../design/hisparse.md). DeepSeek-V4 and V4.1 require the same DCP size for both caches.
+
+The query projection has no KV cache of its own. Set `-tp.q_proj` to `tp_size / dcp_size` to replicate queries, or leave it at `tp_size` (required with model-wide PCP). For GQA this replicates the entire QKV projection (Helix) and requires `FLASH_ATTN` with Llama, Qwen3 or the Transformers modeling backend. DeepSeek-V2 and Dots3 support query replication for MLA.
+
+#### Sparse MLA prefill
+
+Eligible sparse MLA layers shard prefill tokens across TP ranks by default (ShardQ). Use `-pcp.attention 1` to disable it or `-tp 4 -pcp.attention 2` to split tokens across pairs of ranks. The group size must divide `tp_size`, and model-wide PCP must be off. A group flag cannot enable ShardQ for an unsupported layer.
+
+The split requires at least `sparse_mla_attention_pcp_min_tokens` prefill tokens. FlashInfer and FlashAttention sparse MLA support it. FlashMLA sparse requires a DeepSeek quantized KV cache and fewer than 32 query heads per TP rank. On ROCm, AITER sparse MLA requires fewer than 16 local heads and either an `fp8_ds_mla` cache or the AITER Triton kernel. By default on ROCm, the mean context length weighted by query tokens must also exceed 4096. Look for `Sharding sparse MLA prefill` in the worker log to confirm which groups the backend enabled.
+
+On NVIDIA GPUs, DeepSeek-V3.2 and models sharing its attention layer (including GLM-5.3 with `GlmMoeDsaForCausalLM`) can start the split at `q_proj`. Each rank keeps a copy of the query weights and projects a contiguous shard of tokens. This can make causal indexer work less balanced.
+
+Setting `-pcp.q_proj 4` also sets `-pcp.attention 4` unless specified separately. Both sizes must equal `tp_size` with DCP and model-wide PCP off. The projection keeps its usual head layout with pipeline parallelism, LoRA, HiSparse or incompatible padding or graph capture.
+
+#### Migrating existing settings
+
+The previous settings emit deprecation warnings and are scheduled for removal in v0.38.0. Explicit group sizes take precedence. The legacy environment variable still overrides the legacy CLI flag.
+
+| Previous setting | Replacement at `-tp 4` |
+| ---------------- | ---------------------- |
+| `--dcp-q-replicate` or `VLLM_DCP_Q_REPLICATE=1` with `-dcp 2` | `-dcp 2 -tp.q_proj 2` |
+| `sparse_mla_shard_q=true` | `-pcp.attention 4` |
+| `sparse_mla_shard_q=false` | `-pcp.attention 1` |
+| `sparse_mla_shard_q_mode=fuse_sp` | `-pcp.q_proj 4` |
+| `sparse_mla_shard_q_min_tokens` | `--attention-config.sparse_mla_attention_pcp_min_tokens` |
+| `sparse_mla_shard_q_min_avg_context` | `--attention-config.sparse_mla_attention_pcp_min_avg_context` |
+
 ## CLI options
 
 The flags below control context-parallel sizing, KV interleaving, and DCP communication:
@@ -151,7 +193,7 @@ The flags below control context-parallel sizing, KV interleaving, and DCP commun
 | `--decode-context-parallel-size` | `-dcp` | `1` | Number of existing GPUs that shard each request's KV cache during decode. Adds no GPUs. |
 | `--cp-kv-cache-interleave-size` | — | `1` (auto for NIXL pull / MoRIIO when omitted) | Number of consecutive tokens assigned to one DCP GPU before moving to the next. Must evenly divide the KV block size. Use `1` for even load on short sequences; larger values up to the block size can simplify KV transfers. |
 | `--dcp-comm-backend` | — | Model default (`ag_rs` for most models) | Backend used to merge partial DCP attention outputs: `ag_rs` (general default; **required** for combined PCP + DCP), `a2a` (DCP-only alternative worth benchmarking), or `flashinfer_a2a_fused` (fused option for DCP-only MLA on CUDA with FlashInfer >= 0.7.6 within one NVLink domain). |
-| `--dcp-q-replicate` | — | Model default (`false` for most models) | DCP-only (`PCP = 1`) MLA option that replicates query projection weights across each DCP group to skip one GPU communication step, trading extra memory and compute for lower latency. |
+| `-tp.q_proj` | — | TP size | Set to TP size divided by DCP size to replicate the query projection across DCP ranks (PCP = 1). |
 
 !!! warning "Deprecated `--dcp-kv-cache-interleave-size` flag"
     Use `--cp-kv-cache-interleave-size` instead. The legacy `--dcp-kv-cache-interleave-size` option is deprecated and has **no effect** in standard serving without a KV connector. Remove it from launch scripts before setting `--cp-kv-cache-interleave-size`.
@@ -204,7 +246,7 @@ Unless noted otherwise, constraints in the **PCP** column also apply to combined
     - **`FLASH_ATTN` / `FLASHINFER`**: DCP for compatible non-MLA models. FlashAttention 4 with FP8 KV dequantization on Hopper (SM90) does not support DCP.
     - **`FLASH_ATTN_DIFFKV`**: DCP for models with unequal Q/K and V head dimensions (FlashAttention 3 or 4).
     - **`FLASHMLA` / `FLASHINFER_MLA` / `ROCM_AITER_MLA`**: Dense MLA supports PCP or DCP separately. `FLASHINFER_MLA` DCP requires `--cp-kv-cache-interleave-size 1`.
-    - **`FLASHMLA_SPARSE`**: Combined PCP + DCP on CUDA with `--kv-cache-dtype fp8_ds_mla`.
+    - **`FLASHMLA_SPARSE`**: Combined PCP + DCP on CUDA with `--kv-cache-dtype fp8_ds_mla`. Prefill uses direct exchange on SM100 with symmetric memory, CuTe DSL, interleave 1 and no microbatching. Other configurations use NCCL all-gather.
     - **`FLASHINFER_MLA_SPARSE`**: DCP on Blackwell (SM100); does not support combined PCP + DCP.
     - **`ROCM_AITER_MLA_SPARSE`**: Combined PCP + DCP on ROCm with plain `--kv-cache-dtype fp8` (`fp8_ds_mla` and `bfloat16` are not supported).
 

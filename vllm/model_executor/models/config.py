@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 from pydantic import Field
 
 from vllm import envs
+from vllm.config import ParallelGroup
 from vllm.config import utils as config_utils
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
 from vllm.logger import init_logger
@@ -201,11 +202,8 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
             cache_config.cache_dtype = "fp8_e4m3"
             logger.info_once("Using fp8 kv-cache for GlmMoeDsaForCausalLM on SM10x")
 
-        # For Glm-Moe-DSA, qrep + a2a is better than the default all-gather + ag-rs
-        # in most cases.
-        vllm_config.parallel_config.set_dcp_defaults(
-            comm_backend="a2a", q_replicate=True
-        )
+        # For Glm-Moe-DSA, a2a is better than the default ag-rs in most cases.
+        vllm_config.parallel_config.set_dcp_defaults(comm_backend="a2a")
 
 
 class Glm5NextModelConfig(VerifyAndUpdateConfig):
@@ -982,6 +980,12 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
 class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        pc = vllm_config.parallel_config
+        indexer = pc.for_group(ParallelGroup.INDEXER)
+        if indexer.decode_context_parallel_size != pc.decode_context_parallel_size:
+            raise ValueError(
+                "DeepSeek V4 and V4.1 do not support a separate -dcp.indexer."
+            )
         # indexer_sparse_logits=None (default): enable the sparse-logits
         # indexer wherever it is supported; True / False are kept as given.
         attention_config = vllm_config.attention_config
