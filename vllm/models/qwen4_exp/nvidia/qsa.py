@@ -78,9 +78,11 @@ from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
     build_qsa_nvfp4_primts_metadata,
+    qsa_nvfp4_flashinfer_writer_supported,
     qsa_nvfp4_max_workspace_size,
     qsa_nvfp4_paged_attention,
     qsa_nvfp4_primts_attention,
+    qsa_store_nvfp4_4over6_cache,
     qsa_store_nvfp4_cache,
 )
 from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
@@ -91,6 +93,10 @@ from .qsa_hisparse import (
     run_hisparse_qsa_attention,
 )
 from .qsa_indexer import QSAIndexer
+
+# Main KV cache dtypes stored as packed NVFP4 rows. They share one cache layout
+# and reader, and differ only in the block scale choice on write.
+QSA_NVFP4_KV_CACHE_DTYPES = ("nvfp4", "nvfp4_4over6")
 
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
@@ -379,6 +385,7 @@ class Qwen4ExpQSABackend(AttentionBackend):
         "fp8",
         "fp8_e4m3",
         "nvfp4",
+        "nvfp4_4over6",
     ]
 
     # The owner writes K/V before calling the sparse attention implementation.
@@ -435,7 +442,13 @@ class Qwen4ExpQSAImpl(
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
+        if kv_cache_dtype not in (
+            "auto",
+            "bfloat16",
+            "fp8",
+            "fp8_e4m3",
+            *QSA_NVFP4_KV_CACHE_DTYPES,
+        ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
             )
@@ -444,7 +457,17 @@ class Qwen4ExpQSAImpl(
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
-        self.is_nvfp4 = kv_cache_dtype == "nvfp4"
+        self.is_nvfp4 = kv_cache_dtype in QSA_NVFP4_KV_CACHE_DTYPES
+        # 4over6 changes only the scale choice on write, which only FlashInfer's
+        # CUDA writer implements, so that dtype opts in to it. `nvfp4` keeps the
+        # Triton writer, whose scale is always `amax / 6`.
+        self.nvfp4_4over6 = kv_cache_dtype == "nvfp4_4over6"
+        self.flashinfer_writer = self.nvfp4_4over6
+        if self.nvfp4_4over6 and not qsa_nvfp4_flashinfer_writer_supported():
+            raise NotImplementedError(
+                "QSA nvfp4_4over6 requires SM80-SM90, where FlashInfer's NVFP4 "
+                "writer is available"
+            )
         if self.is_nvfp4:
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
@@ -473,6 +496,16 @@ class Qwen4ExpQSAImpl(
         """Scatter K/V using the same layout and scales as the fused writer."""
         cache_head_size = self.cache_head_size
         key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_head_size, dim=-1)
+        if self.flashinfer_writer:
+            qsa_store_nvfp4_4over6_cache(
+                key_cache,
+                value_cache,
+                slot_mapping,
+                key,
+                value,
+                layer._nvfp4_unit_scale,
+            )
+            return
         if self.is_nvfp4:
             qsa_store_nvfp4_cache(key_cache, slot_mapping, key)
             qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
@@ -763,7 +796,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "bfloat16",
             "fp8",
             "fp8_e4m3",
-            "nvfp4",
+            *QSA_NVFP4_KV_CACHE_DTYPES,
         ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
@@ -863,7 +896,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
         if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
             self.kv_cache_torch_dtype == torch.uint8
-            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
+            and self.kv_cache_dtype
+            not in ("fp8", "fp8_e4m3", *QSA_NVFP4_KV_CACHE_DTYPES)
         ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
@@ -871,6 +905,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
+        if self.kv_cache_dtype == "nvfp4_4over6":
+            # The FlashInfer cache write and read both use unit global scales.
+            # The write gets its own buffer: `_k_scale`/`_v_scale` are loadable
+            # from a checkpoint's serialized cache scales (see
+            # `_remap_qsa_cache_scale_name`), and the reader ignores them.
+            self.register_buffer(
+                "_nvfp4_unit_scale",
+                torch.ones((), dtype=torch.float32),
+                persistent=False,
+            )
 
         index_group = build_qsa_hisparse_index_group(
             vllm_config,
@@ -929,6 +973,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels. FP8 caches need Triton fp8 support.
+        # For `nvfp4_4over6`, FlashInfer's CUDA writer fills the cache, so the
+        # fused launch stages BF16 K|V rows for it to quantize (see _run_qsa).
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
@@ -1039,6 +1085,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     block_size, self.indexer.compress_ratio
                 )
                 logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
+                if self.use_fused_qsa_prepare and self.impl.flashinfer_writer:
+                    # BF16 K|V staging rows of the fused prepare.
+                    logits_bytes += (
+                        cfg.scheduler_config.max_num_batched_tokens
+                        * self.num_kv_heads
+                        * 2
+                        * self.head_dim
+                        * 2
+                    )
                 if self.flashinfer_qsa_supported:
                     logits_bytes += get_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,
@@ -1080,6 +1135,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 num_tokens, slot_mapping.shape[0]
             )
             main_kv_cache = self.impl.kv_view(device_view)
+        # The fused prepare cannot quantize NVFP4 rows with FlashInfer's CUDA
+        # writer, so it stages BF16 K|V rows that the writer consumes below.
+        main_stage = None
+        if self.use_fused_qsa_prepare and self.impl.flashinfer_writer:
+            main_stage = torch.empty(
+                num_tokens,
+                self.num_kv_heads,
+                2 * self.head_dim,
+                dtype=torch.bfloat16,
+                device=qkv.device,
+            )
         selected, main_outputs = self.indexer(
             projected_qk,
             positions,
@@ -1088,6 +1154,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             qkv=qkv,
             slot_mapping=slot_mapping,
             main_kv_cache=main_kv_cache,
+            main_stage=main_stage,
         )
         if selected.shape != (num_tokens, self.indexer.block_topk):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -1100,6 +1167,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     indexer_metadata.logical_positions[:num_tokens]
                 )
             selected_positions = positions_buffer[:num_tokens]
+        if main_stage is not None:
+            self.impl.do_kv_cache_update(
+                self,
+                main_stage[..., : self.head_dim],
+                main_stage[..., self.head_dim :],
+                main_kv_cache,
+                slot_mapping[:num_tokens],
+            )
         if main_outputs is None:
             assert key is not None and value is not None
             num_rows = slot_mapping.shape[0]

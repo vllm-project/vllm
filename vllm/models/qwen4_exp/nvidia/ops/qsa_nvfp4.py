@@ -120,6 +120,70 @@ def qsa_store_nvfp4_cache(
     )
 
 
+def qsa_nvfp4_flashinfer_writer_supported() -> bool:
+    """Whether FlashInfer's CUDA kernel can write the NVFP4 cache here.
+
+    It covers SM80-90, where FlashInfer's default paged kernel reads the cache.
+    The SM100 family (PrimTS) and SM11x-12x (Triton split-K) keep the Triton
+    writer. Only `nvfp4_4over6` selects FlashInfer's writer.
+    """
+    cap = current_platform.get_device_capability()
+    return cap is not None and cap.major in (8, 9)
+
+
+def qsa_store_nvfp4_4over6_cache(
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    unit_scale: torch.Tensor,
+) -> None:
+    """Write post-RoPE K and V rows with FlashInfer's CUDA NVFP4 append kernel.
+
+    Fills the same `[data | scale]` rows as `qsa_store_nvfp4_cache` through views
+    of the data and E4M3 scale columns. Values are rounded to E2M1. A 16-value
+    block takes the `amax / 6` scale, rounded to E4M3 by the hardware convert,
+    or the `amax / 4` scale when that has strictly lower squared error (the
+    `nvfp4_4over6` choice). The cache layout is unchanged, so the reader is the
+    same.
+
+    `unit_scale` is a scalar float32 CUDA tensor holding 1.0, used as both
+    global scales: the reader passes 1.0, so the write must too. A tensor keeps
+    the write capturable in a CUDA graph. It must not be the layer's
+    `_k_scale`/`_v_scale`, which a checkpoint's serialized cache scales can
+    overwrite.
+    """
+    if not slot_mapping.numel():
+        return
+    from flashinfer.page import nvfp4_quantize_append_paged_kv_cache_with_slot_mapping
+
+    data_dim = key.shape[2] // 2
+    nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
+        key,
+        value,
+        slot_mapping,
+        (key_cache[..., :data_dim], value_cache[..., :data_dim]),
+        (
+            key_cache[..., data_dim:].view(torch.float8_e4m3fn),
+            value_cache[..., data_dim:].view(torch.float8_e4m3fn),
+        ),
+        unit_scale,
+        unit_scale,
+        kv_layout="NHD",
+        nvfp4_4over6=_nvfp4_4over6_config(),
+    )
+
+
+@lru_cache
+def _nvfp4_4over6_config() -> Any:
+    from flashinfer import NVFP44Over6Config
+
+    # FlashInfer's paged append supports only the MSE recipe without fast math,
+    # matching the `nvfp4_4over6` choice of the strictly lower squared error.
+    return NVFP44Over6Config(err_mode="MSE")
+
+
 @dataclass
 class QSAPrimTSMetadata:
     group: int
@@ -573,6 +637,8 @@ __all__ = [
     "qsa_nvfp4_max_workspace_size",
     "qsa_nvfp4_paged_attention",
     "qsa_nvfp4_primts_attention",
+    "qsa_nvfp4_flashinfer_writer_supported",
     "qsa_nvfp4_workspace_size",
     "qsa_store_nvfp4_cache",
+    "qsa_store_nvfp4_4over6_cache",
 ]
