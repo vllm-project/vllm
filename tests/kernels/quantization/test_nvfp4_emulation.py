@@ -20,6 +20,9 @@ from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
 from vllm.model_executor.kernels.linear.nvfp4.emulation import (
     EmulationNvFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.nvfp4.rdna3_flydsl import (
+    Rdna3FlydslNvFp4LinearKernel,
+)
 from vllm.model_executor.layers.fused_moe import override_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -994,6 +997,677 @@ def test_nvfp4_dense_emulation(
         torch.testing.assert_close(actual, saved, atol=0, rtol=0)
     assert torch.equal(layer.weight, original_weight)
     assert torch.equal(layer.weight_scale.view(torch.uint8), original_scale)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 dispatch")
+@pytest.mark.parametrize(
+    ("arch", "supported"),
+    [
+        ("gfx1100", True),
+        ("gfx1101:sramecc-:xnack-", True),
+        ("gfx1102", True),
+        ("gfx1103", True),
+        ("gfx1150", True),
+        ("gfx1151", True),
+        ("gfx1152:xnack-", True),
+        ("gfx1153", True),
+        ("gfx1170", False),
+        ("gfx1200", False),
+        ("gfx942", False),
+    ],
+)
+def test_rdna_nvfp4_device_support(monkeypatch, arch, supported):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    properties = Mock(gcnArchName=arch)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: properties)
+    assert Rdna3FlydslNvFp4LinearKernel.is_supported_device() is supported
+
+
+@pytest.mark.parametrize(("n", "splits"), [(2048, (2, 6, 9)), (2304, (2, 4, 8))])
+def test_rdna3_nvfp4_split_k_tracks_grid_size(n, splits):
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
+        NvFp4WmmaConfig,
+        select_schedule,
+    )
+
+    for num_cu, split_k in zip((16, 32, 48), splits, strict=True):
+        schedule = select_schedule(
+            17, n, 8192, num_cu, is_rdna35=False, aligned=True, bf16=True
+        )
+        assert isinstance(schedule.config, NvFp4WmmaConfig)
+        assert schedule.config.split_k == split_k
+
+
+def test_rdna35_nvfp4_dot_crossover_tracks_grid_size():
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
+        NvFp4DotConfig,
+        NvFp4WmmaConfig,
+        select_schedule,
+    )
+
+    for cu in (4, 8, 12, 16, 20):
+        for m in (24, 25):
+            config = select_schedule(
+                m, 4 * cu, 5120, cu, is_rdna35=True, aligned=True, bf16=True
+            ).config
+            if m == 24:
+                assert isinstance(config, NvFp4DotConfig)
+            else:
+                assert isinstance(config, NvFp4WmmaConfig)
+                assert config.workgroup_split_k == 8
+
+
+def test_rdna3_nvfp4_weight_load_width():
+    from dataclasses import replace
+
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import NvFp4WmmaConfig
+
+    tile = NvFp4WmmaConfig(group_tile_n=32, stage_k=128)
+    assert tile.weight_groups_per_load(64, 4096) == 2
+    assert tile.weight_groups_per_load(63, 4096) == 1
+    assert tile.weight_groups_per_load(64, 4080) == 1
+    assert replace(tile, right_in_registers=True).weight_groups_per_load(64, 4096) == 1
+    assert replace(tile, wave_groups_n=2).weight_groups_per_load(96, 4096) == 1
+    assert replace(tile, workgroup_split_k=2).weight_groups_per_load(64, 4352) == 1
+    assert replace(tile, split_k=2).weight_groups_per_load(64, 4096) == 1
+    # 128 pairs cannot be distributed evenly across three or five waves.
+    for waves in (3, 5):
+        uneven = replace(tile, waves_per_group_m=waves, waves_per_group_n=1)
+        assert uneven.weight_groups_per_load(64, 4096) == 1
+
+
+def test_rdna3_nvfp4_schedules():
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
+        NvFp4DotConfig,
+        NvFp4RowSplitConfig,
+        NvFp4WmmaConfig,
+        Schedule,
+        select_config,
+        select_schedule,
+    )
+
+    def select(m, n, k, cu=48, is_rdna35=False, aligned=True, bf16=True):
+        return select_schedule(
+            m, n, k, cu, is_rdna35=is_rdna35, aligned=aligned, bf16=bf16
+        )
+
+    assert isinstance(select(1, 4096, 8192).config, NvFp4DotConfig)
+    for k in (4096, 8448, 12288):
+        config = select(24, 768, k, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4WmmaConfig) and config.workgroup_split_k == 4
+
+    for m, rows in [(17, 32), (41, 48), (64, 64), (80, 96)]:
+        config = select(m, 4096, 8192, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4WmmaConfig)
+        assert config.group_tile_m == rows and config.packed_stage_offset
+
+    for m, n, local, global_k in [(32, 10240, 2, 1), (48, 512, 4, 1), (96, 512, 1, 4)]:
+        config = select(m, n, 8192, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4WmmaConfig)
+        assert (config.workgroup_split_k, config.split_k) == (local, global_k)
+
+    for cu, n, rows, splits in [(20, 704, 16, 1), (20, 768, 48, 4), (24, 768, 16, 1)]:
+        config = select(41, n, 8192, cu=cu, is_rdna35=True).config
+        assert isinstance(config, NvFp4WmmaConfig)
+        assert (config.group_tile_m, config.split_k) == (rows, splits)
+
+    for m, k, groups in [
+        (48, 14336, 2),
+        (64, 14336, 2),
+        (65, 12288, 1),
+        (96, 14336, 1),
+        (96, 16384, 2),
+        (96, 17408, 2),
+        (96, 24576, 2),
+    ]:
+        config = select(m, 4096, k, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4WmmaConfig)
+        assert config.weight_groups_per_load(4096, k) == groups
+
+    for m, n, threads, groups in [
+        (96, 512, 64, 2),
+        (96, 1024, 96, 1),
+        (96, 1152, 64, 2),
+        (128, 512, 128, 1),
+        (2048, 512, 64, 2),
+    ]:
+        config = select(m, n, 8192, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4WmmaConfig)
+        assert config.group_threads == threads
+        assert config.weight_groups_per_load(n, 8192) == groups
+
+    for m, columns in [(4095, 128), (4096, 256), (4162, 256), (6301, 256), (8192, 512)]:
+        config = select(m, 5120, 6144, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4WmmaConfig)
+        assert config.group_tile_n == columns
+
+    fallback = select(4162, 5120, 6144, cu=20).config
+    assert isinstance(fallback, NvFp4WmmaConfig) and fallback.group_tile_n == 128
+
+    for m, n, k, stages in [
+        (640, 96, 5120, 1),
+        (672, 96, 5120, 2),
+        (32, 2048, 8192, 2),
+        (32, 2304, 12288, 1),
+        (1536, 512, 8192, 1),
+        (2048, 512, 8192, 2),
+        (4096, 5120, 6144, 1),
+    ]:
+        config = select(m, n, k, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4WmmaConfig)
+        assert config.lds_stages == stages
+
+    for m, n, k, mode in [
+        (16, 5120, 6144, "swizzle"),
+        (8, 832, 9472, "padding"),
+        (32, 2048, 8192, "swizzle"),
+        (512, 8192, 28672, "swizzle"),
+        (511, 8192, 28672, "padding"),
+    ]:
+        config = select(m, n, k, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4WmmaConfig) and config.lds_mode == mode
+
+    tail = select(257, 6144, 4096, cu=20, is_rdna35=True).config
+    assert isinstance(tail, NvFp4RowSplitConfig) and tail.split_row == 256
+    assert isinstance(tail.bulk, NvFp4WmmaConfig)
+    assert isinstance(tail.tail, NvFp4DotConfig)
+    for m in (256, 273, 513):
+        assert isinstance(
+            select(m, 6144, 4096, cu=20, is_rdna35=True).config, NvFp4WmmaConfig
+        )
+
+    assert select(8192, 576, 7168) == Schedule(None, 512, True)
+    assert select(8192, 5120, 2048) == Schedule(None)
+    assert select(8192, 640, 7296, cu=40) == Schedule(None, 512, True)
+    assert select(8192, 640, 7296, cu=32) != Schedule(None, 512, True)
+    shape = (128, 5120, 2048)
+    config = select(*shape).config
+    assert isinstance(config, NvFp4WmmaConfig) and config.packed_stage_offset
+    for cu, is_rdna35, aligned, bf16 in [
+        (48, True, True, True),
+        (20, True, True, True),
+        (48, False, False, True),
+        (48, False, True, False),
+    ]:
+        expected = select_config(*shape, cu, bf16_aligned=aligned and bf16)
+        assert select(*shape, cu, is_rdna35, aligned, bf16).config == expected
+
+
+@pytest.mark.skipif(
+    not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
+    reason="requires gfx110x or gfx115x and FlyDSL",
+)
+@pytest.mark.parametrize("quant_method", ["NVFP4", "W4A16_NVFP4"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_rdna_nvfp4_preprocessed_modelopt(quant_method, strict, monkeypatch, dist_init):
+    """IPC transfers packed tensors but not the logical width or device metadata."""
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.utils import weights_already_processed
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="flydsl"))
+    quant = ModelOptNvFp4Config(
+        quant_method=quant_method, is_checkpoint_nvfp4_serialized=True
+    )
+
+    def make_layer():
+        return ReplicatedLinear(
+            128, 96, bias=False, params_dtype=torch.bfloat16, quant_config=quant
+        )
+
+    with set_current_vllm_config(config), torch.device("cuda"):
+        source = make_layer()
+        source.weight.fill_(0x22)
+        source.weight_scale.fill_(1)
+        source.weight_scale_2.fill_(1)
+        if quant_method == "NVFP4":
+            source.input_scale.fill_(1)
+        source.quant_method.process_weights_after_loading(source)
+
+        with torch.device("meta"):
+            engine = make_layer()
+        for name, param in source.named_parameters():
+            engine.register_parameter(name, param)
+        with weights_already_processed():
+            engine.quant_method.process_weights_after_loading(engine)
+
+        # With a block maximum of 6, FP4 rounds 0.125 to zero.
+        x = torch.tensor([6.0, 0.125], dtype=torch.bfloat16).repeat(2, 64)
+        expected = 384 if strict and quant_method == "NVFP4" else 392
+        torch.testing.assert_close(source(x)[0], x.new_full((2, 96), expected))
+        torch.testing.assert_close(engine(x)[0], source(x)[0], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
+    reason="requires gfx110x or gfx115x and FlyDSL",
+)
+@pytest.mark.parametrize(
+    ("k", "unroll", "left_in_registers"),
+    [(64, 2, False), (160, 1, False), (256, 2, True), (272, 3, False)],
+)
+def test_rdna_nvfp4_lds_reuse(k, unroll, left_in_registers):
+    """Alternating slots must preserve K order, including a partial final tile."""
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import NvFp4WmmaConfig
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.wmma import packed_wmma
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3_flydsl import (
+        prepare_nvfp4_weights,
+    )
+
+    set_random_seed(113)
+    m, n = 37, 128
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8)
+    scales = torch.rand(n, k // 16, device="cuda").to(torch.float8_e4m3fn)
+    w, s, tables = prepare_nvfp4_weights(weight, scales, x.new_tensor(0.125))
+
+    def run(stages, stage_k=64, mode="padding"):
+        config = NvFp4WmmaConfig(
+            group_tile_m=32,
+            stage_k=stage_k,
+            lds_mode=mode,
+            k_unroll=unroll,
+            left_in_registers=left_in_registers,
+            lds_stages=stages,
+        )
+        out = x.new_empty((m, n))
+        packed_wmma(x, w, s, tables[0], out, config)
+        return out
+
+    torch.testing.assert_close(run(2), run(1), atol=0, rtol=0)
+    for stage_k in (32, 64, 128):
+        expected = run(2, stage_k)
+        for mode in ("baseline", "swizzle"):
+            torch.testing.assert_close(run(2, stage_k, mode), expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
+    reason="requires gfx110x or gfx115x and FlyDSL",
+)
+@pytest.mark.parametrize(
+    ("checkpoint_format", "use_a16", "dtype", "n", "k", "rows"),
+    [
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            2304,
+            8192,
+            17,
+            id="rdna3-grid-split",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            768,
+            8448,
+            24,
+            id="rdna35-narrow-prefill",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            768,
+            8192,
+            40,
+            id="rdna35-narrow-global-split",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            2560,
+            2048,
+            40,
+            id="rdna35-three-fragment-tile",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            2560,
+            2048,
+            88,
+            id="rdna35-six-fragment-tile",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            4096,
+            14336,
+            88,
+            id="rdna35-deep-k-single-loads",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            False,
+            torch.bfloat16,
+            5120,
+            6144,
+            4162,
+            id="rdna35-wide-prefill-tail",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            False,
+            torch.bfloat16,
+            512,
+            8192,
+            2048,
+            id="rdna35-double-buffered-prefill",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            1536,
+            24576,
+            73,
+            id="rdna3-five-fragment-tile",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            224,
+            5248,
+            3,
+            id="rdna3-dot-partial-stage",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            False,
+            torch.bfloat16,
+            70,
+            160,
+            3,
+            id="compressed-tensors-w4a4",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            5120,
+            2048,
+            128,
+            id="rdna3-packed-stage",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            576,
+            7168,
+            8192,
+            id="rdna3-decoded-batched",
+        ),
+        pytest.param(
+            "compressed-tensors", True, torch.float16, 96, 1280, 3, id="split-k-w4a16"
+        ),
+        pytest.param(
+            "compressed-tensors", True, torch.bfloat16, 96, 5120, 1, id="dot-w4a16"
+        ),
+        pytest.param(
+            "compressed-tensors", True, torch.bfloat16, 91, 4160, 1, id="dot-n-k-tail"
+        ),
+        pytest.param(
+            "compressed-tensors", False, torch.bfloat16, 96, 5120, 1, id="dot-w4a4"
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            96,
+            5120,
+            19,
+            id="dot-partial-fifth-row-tile-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            2048,
+            8192,
+            1,
+            id="dot-wmma-crossover-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            False,
+            torch.bfloat16,
+            5120,
+            2048,
+            1,
+            id="dot-wmma-crossover-w4a4",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            False,
+            torch.bfloat16,
+            2048,
+            8192,
+            7,
+            id="dot-partial-m-tile-w4a4",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            3840,
+            12288,
+            257,
+            id="prefill-row-split-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            91,
+            2192,
+            513,
+            id="narrow-prefill-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.float16,
+            91,
+            2192,
+            513,
+            id="narrow-prefill-fp16-tails",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            96,
+            5120,
+            6144,
+            id="chunked-prefill-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            640,
+            7168,
+            2048,
+            id="batched-prefill-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.float16,
+            576,
+            8192,
+            8192,
+            id="chunked-prefill-fp16-partial-last-chunk",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            96,
+            5120,
+            128,
+            id="workgroup-split-k-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            848,
+            7168,
+            6,
+            id="wmma-local-split-crossover-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            96,
+            5120,
+            512,
+            id="lds-palette-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            576,
+            7168,
+            512,
+            id="tall-lds-palette-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            576,
+            7168,
+            2048,
+            id="decoded-chunked-matmul-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            576,
+            7168,
+            6144,
+            id="decoded-batched-matmul-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            1600,
+            9216,
+            1024,
+            id="paired-k16-weight-loads-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            2048,
+            8192,
+            24,
+            id="k32-swizzle-w4a16",
+        ),
+        pytest.param("quark", False, torch.bfloat16, 96, 1280, 3, id="quark-w4a4"),
+    ],
+)
+def test_rdna_nvfp4_linear_replays_checkpoint_semantics(
+    checkpoint_format, use_a16, dtype, n, k, rows, dist_init, monkeypatch
+):
+    """Exercise load-time preparation and changing inputs in separate HIP graphs."""
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4 import (  # noqa: E501
+        CompressedTensorsW4A4Fp4,
+    )
+    from vllm.model_executor.layers.quantization.quark.schemes.quark_nvfp4 import (
+        QuarkNVFP4,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    set_random_seed(113)
+    key = "nvfp4_w4a16" if use_a16 else "nvfp4_w4a4"
+    weight = torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8)
+    scales = (torch.randint(-10, 11, (n, k // 16), device="cuda").float() / 8).to(
+        torch.float8_e4m3fn
+    )
+
+    def load(backend):
+        config = VllmConfig(
+            kernel_config=KernelConfig(linear_backend_per_quant={key: backend})
+        )
+        with set_current_vllm_config(config), torch.device("cuda"):
+            layer = torch.nn.Module()
+            scheme: QuarkNVFP4 | CompressedTensorsW4A4Fp4
+            if checkpoint_format == "quark":
+                scheme = QuarkNVFP4(kNvfp4Dynamic)
+                scheme.create_weights(layer, [n], k, dtype, default_weight_loader)
+                default_weight_loader(layer.weight, weight)
+                default_weight_loader(layer.weight_scale_2, torch.tensor([0.125]))
+                default_weight_loader(layer.input_scale_2, torch.tensor([1.0 / 3.0]))
+            else:
+                scheme = CompressedTensorsW4A4Fp4(use_a16=use_a16)
+                scheme.create_weights(layer, [n], k, dtype, default_weight_loader)
+                default_weight_loader(layer.weight_packed, weight)
+                default_weight_loader(layer.weight_global_scale, torch.tensor([8.0]))
+                if not use_a16:
+                    default_weight_loader(layer.input_global_scale, torch.tensor([3.0]))
+            default_weight_loader(layer.weight_scale, scales)
+            scheme.process_weights_after_loading(layer)
+        return scheme, layer
+
+    scheme, layer = load("flydsl" if use_a16 else "auto")
+    reference, original = load("emulation")
+    assert isinstance(scheme.kernel, Rdna3FlydslNvFp4LinearKernel)
+    assert isinstance(reference.kernel, EmulationNvFp4LinearKernel)
+    bias = torch.randn(n, device="cuda", dtype=dtype) / 16
+    activations = (
+        torch.randn(k, rows, device="cuda", dtype=dtype).T / 8,
+        torch.randn(rows + 8, k, device="cuda", dtype=dtype) / 8,
+    )
+    if use_a16 and rows < 16:
+        # A one-row view can be contiguous with a different leading stride.
+        padded_row = torch.randn(1, k + 16, device="cuda", dtype=dtype) / 8
+        activations += (
+            padded_row[:, :k],
+            padded_row[:, 1 : k + 1],
+            padded_row[:, 2 : k + 2],
+            padded_row[:, 4 : k + 4],
+        )
+    empty = activations[0][:0]
+    torch.testing.assert_close(
+        scheme.apply_weights(layer, empty, bias), empty.new_empty((0, n))
+    )
+    graphs = []
+    for x in activations:
+        expected = reference.apply_weights(original, x.contiguous(), bias)
+        torch.testing.assert_close(
+            scheme.apply_weights(layer, x, bias), expected, atol=0.008, rtol=0.012
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = scheme.apply_weights(layer, x, bias)
+        graphs.append((graph, output))
+
+    for _ in range(3):
+        for x, (graph, output) in zip(activations, graphs, strict=True):
+            x.mul_(-0.75)
+            graph.replay()
+            expected = reference.apply_weights(original, x.contiguous(), bias)
+            torch.testing.assert_close(output, expected, atol=0.008, rtol=0.012)
 
 
 @pytest.mark.skip_global_cleanup
