@@ -804,6 +804,8 @@ def make_kv_cache_config(
     sw_size: int = 128,
     num_blocks: int = 100,
     enable_prefix_caching: bool = False,
+    bounded_replay: bool = False,
+    num_speculative_blocks: int = 0,
 ) -> KVCacheConfig:
     kv_cache_groups = [
         make_kv_cache_group(
@@ -827,7 +829,9 @@ def make_kv_cache_config(
                     dtype=torch.float16,
                 ),
                 SlidingWindowManager,
-                SlidingWindowManager.config(sliding_window=sw_size),
+                SlidingWindowManager.config(
+                    sliding_window=sw_size, bounded_replay=bounded_replay
+                ),
             )
         )
     if mamba_enabled:
@@ -840,7 +844,10 @@ def make_kv_cache_config(
                     dtypes=(torch.float16,),
                 ),
                 MambaManager,
-                MambaManager.config(enable_prefix_caching=enable_prefix_caching),
+                MambaManager.config(
+                    enable_prefix_caching=enable_prefix_caching,
+                    num_speculative_blocks=num_speculative_blocks,
+                ),
             )
         )
     return as_single_stage(
@@ -852,15 +859,15 @@ def make_kv_cache_config(
 
 def make_nixl_scheduler(
     has_mamba: bool = False,
+    swa_enabled: bool = False,
     is_hma_required: bool = False,
     bounded_replay: bool = False,
-    heartbeat: bool = False,
     kv_lease_duration: int = 30,
 ):
     """Create a NixlConnectorScheduler via __new__ (skipping __init__).
 
-    Only sets the flags needed by the tests.  When *heartbeat=True* the
-    scheduler-side heartbeat bookkeeping fields are also initialised.
+    Only sets the fields needed by the tests. `bounded_replay` adds a
+    sliding-window group that replays a bounded prefix.
     """
     from types import SimpleNamespace
 
@@ -869,16 +876,11 @@ def make_nixl_scheduler(
     )
 
     sched = object.__new__(NixlConnectorScheduler)
-    sched._has_mamba = has_mamba
-    sched._bounded_replay = bounded_replay
-    sched._mamba_checkpoint_backoff = False
-    sched._kv_cache_manager = SimpleNamespace(
-        get_state_checkpoint_tokens=lambda num_tokens: 0
-    )
-    sched._is_hma_required = is_hma_required
     sched.kv_cache_config = make_kv_cache_config(
         block_size=16,
+        swa_enabled=swa_enabled or bounded_replay,
         mamba_enabled=has_mamba,
+        bounded_replay=bounded_replay,
     )
     sched.kv_cache_config.hash_block_size = 16
     sched.vllm_config = SimpleNamespace(
@@ -886,30 +888,36 @@ def make_nixl_scheduler(
         num_reprefillable_tokens=0,
         num_hash_lookahead_tokens=0,
         cache_config=CacheConfig(block_size=16),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        kv_transfer_config=None,
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, pipeline_parallel_size=1
+        ),
+        scheduler_config=SimpleNamespace(
+            disable_hybrid_kv_cache_manager=not is_hma_required
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector", kv_role="kv_both"
+        ),
     )
 
-    if heartbeat:
-        sched._heartbeat_by_engine = {}
-        sched._heartbeat_req_engine = {}
-        sched._last_heartbeat_time = 0.0
-        sched._new_heartbeat_reqs = set()
-        sched._kv_lease_duration = kv_lease_duration
-        sched._heartbeat_interval = kv_lease_duration // 6
-        # Fields touched by build_connector_meta / request_finished:
-        sched._reqs_need_recv = {}
-        sched._reqs_need_send = {}
-        sched._reqs_in_batch = set()
-        sched._reqs_not_processed = set()
-        sched._reqs_need_save = {}
-        sched.use_host_buffer = False
-        sched.engine_id = "test-engine"
-        sched.transfer_tp_size = 1
-        sched.side_channel_host = "localhost"
-        sched.side_channel_port = 5555
-        sched.blocks_per_sw = []
-        sched.is_bidirectional_kv_xfer_enabled = False
+    sched._heartbeat_by_engine = {}
+    sched._heartbeat_req_engine = {}
+    sched._last_heartbeat_time = 0.0
+    sched._new_heartbeat_reqs = set()
+    sched._kv_lease_duration = kv_lease_duration
+    sched._heartbeat_interval = kv_lease_duration // 6
+    # Fields touched by build_connector_meta / request_finished:
+    sched._reqs_need_recv = {}
+    sched._reqs_need_send = {}
+    sched._reqs_in_batch = set()
+    sched._reqs_not_processed = set()
+    sched._reqs_need_save = {}
+    sched.use_host_buffer = False
+    sched.engine_id = "test-engine"
+    sched.transfer_tp_size = 1
+    sched.side_channel_host = "localhost"
+    sched.side_channel_port = 5555
+    sched._registration_generation = 0
+    sched.is_bidirectional_kv_xfer_enabled = False
     return sched
 
 
@@ -927,7 +935,6 @@ def make_nixl_push_scheduler(
     `NixlConnectorScheduler`) and carries push-specific state. Only the
     fields touched by the unit tests are populated.
     """
-    from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
@@ -950,12 +957,6 @@ def make_nixl_push_scheduler(
     sched.side_channel_host = "127.0.0.1"
     sched.side_channel_port = 5600
     sched.is_bidirectional_kv_xfer_enabled = is_bidirectional_kv_xfer_enabled
-    sched._has_mamba = has_mamba
-    sched._bounded_replay = False
-    sched._mamba_checkpoint_backoff = False
-    sched._kv_cache_manager = SimpleNamespace(
-        get_state_checkpoint_tokens=lambda num_tokens: 0
-    )
     sched.kv_cache_config = make_kv_cache_config(
         block_size=16,
         mamba_enabled=has_mamba,
@@ -963,7 +964,7 @@ def make_nixl_push_scheduler(
     sched.kv_cache_config.hash_block_size = 16
 
     # vllm_config is consulted for parallel_config.tensor_parallel_size, and by
-    # `_prefill_backoff` on both the P and D prefill paths.
+    # the handoff planner on both the P and D prefill paths.
     vllm_config = MagicMock()
     vllm_config.parallel_config.tensor_parallel_size = 1
     vllm_config.parallel_config.decode_context_parallel_size = 1
@@ -971,6 +972,10 @@ def make_nixl_push_scheduler(
     vllm_config.num_prefill_lookahead_tokens = 0
     vllm_config.num_reprefillable_tokens = 0
     vllm_config.num_hash_lookahead_tokens = 0
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
+    )
     sched.vllm_config = vllm_config
 
     # Push-specific state.
@@ -990,9 +995,45 @@ def make_nixl_push_scheduler(
     sched._heartbeat_req_engine = {}
     sched._last_heartbeat_time = 0.0
     sched._new_heartbeat_reqs = set()
-    sched.blocks_per_sw = []
 
     return sched
+
+
+class HandoffCore:
+    """Core's handoff calls around a handoff connector's scheduler side, in
+    `Scheduler`'s order: its handoff planner, then the connector."""
+
+    def __init__(self, sched, kv_cache_manager=None):
+        from vllm.distributed.kv_transfer.kv_connector.handoff.planner import (
+            HandoffPlanner,
+        )
+
+        self.connector = sched
+        self.planner = HandoffPlanner(
+            sched.vllm_config, sched.kv_cache_config, sched, kv_cache_manager
+        )
+
+    def on_new_request(self, request: Request) -> None:
+        self.planner.on_new_request(request)
+
+    def get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int, bool]:
+        return self.planner.get_num_new_matched_tokens(request, num_computed_tokens)
+
+    def update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ) -> None:
+        if self.planner.update_state_after_alloc(request, blocks, num_external_tokens):
+            num_external_tokens = 0
+        self.connector.update_state_after_alloc(request, blocks, num_external_tokens)
+
+    def request_finished(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict | None]:
+        held, params = self.planner.request_finished(request, block_ids)
+        sending, _ = self.connector.request_finished(request)
+        return held or sending, params
 
 
 def make_nixl_pcp_producer(

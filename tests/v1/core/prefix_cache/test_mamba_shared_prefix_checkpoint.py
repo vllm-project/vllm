@@ -113,8 +113,8 @@ def _prefill(manager, stub, request, *, external=0) -> list[int]:
 def _orphaned_full_attention_tail(manager, stub, prompt_len):
     """Produce the state a KV connector leaves behind, which creates a junction.
 
-    NIXL reports `num_prompt_tokens - 1` external computed tokens for Mamba
-    models (`nixl/base_scheduler.py::_get_remote_prefill_token_count`), so the
+    P/D connectors report `num_prompt_tokens - 1` external computed tokens for
+    Mamba models (`handoff/planner.py::HandoffPlanner._num_incoming_tokens`), so the
     producer starts past its own tail stop: full attention still registers a
     partial tail the Mamba group has no state for.
     """
