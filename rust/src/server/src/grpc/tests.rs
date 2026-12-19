@@ -619,7 +619,10 @@ async fn start_grpc_test_server(
                     .add_service(health_service)
                     .add_optional_service(control_service)
                     .add_service(inference_service)
-                    .serve_with_incoming_shutdown(incoming, stop);
+                    .serve_with_incoming_shutdown(
+                        incoming.incoming_until(stop),
+                        std::future::pending(),
+                    );
                 async move {
                     let result = server.await;
                     server_shutdown.cancel();
