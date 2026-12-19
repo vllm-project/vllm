@@ -80,34 +80,22 @@ def test_drain_batch_queue_clears_deferred_step():
     assert sentinel.engine.deferred_step is None
 
 
-def test_clear_contaminated_blocks_evicts_from_each_managers_pool():
-    """Block IDs are per block pool, so each group's written blocks are evicted
-    from its own pool (the drafter's KV pool reuses the shared pool's IDs)."""
-
-    def blocks(*ids):
-        return [SimpleNamespace(block_id=i, is_null=i == 0) for i in ids]
-
-    shared_pool, draft_pool = MagicMock(), MagicMock()
-    managers = [
-        SimpleNamespace(
-            block_size=4,
-            block_pool=shared_pool,
-            req_to_blocks={"r": blocks(5, 6, 7)},
-        ),
-        SimpleNamespace(
-            block_size=4,
-            block_pool=draft_pool,
-            req_to_blocks={"r": blocks(0, 2, 3)},
-        ),
-    ]
+def test_clear_contaminated_blocks_evicts_in_flight_range():
+    """Contaminated in-flight blocks are evicted per group via KVCacheManager."""
+    kv_cache_manager = MagicMock()
+    kv_cache_manager.get_block_ids.return_value = ([1, 2, 3, 4], [0, 5])
+    kv_cache_manager.group_block_sizes = (16, 32)
+    req_in_flight = SimpleNamespace(
+        request_id="req1", num_in_flight_tokens=16, num_computed_tokens=48
+    )
+    req_idle = SimpleNamespace(
+        request_id="req2", num_in_flight_tokens=0, num_computed_tokens=32
+    )
     sentinel, scheduler = _make_sentinel(deque())
-    scheduler.running = [
-        SimpleNamespace(request_id="r", num_in_flight_tokens=6, num_computed_tokens=12)
-    ]
-    scheduler.kv_cache_manager.coordinator.single_type_managers = managers
+    scheduler.kv_cache_manager = kv_cache_manager
+    scheduler.running = [req_in_flight, req_idle]
 
     sentinel._clear_contaminated_blocks()
 
-    shared_pool.evict_blocks.assert_called_once_with({6, 7})
-    draft_pool.evict_blocks.assert_called_once_with({2, 3})
-    scheduler.kv_cache_manager.evict_blocks.assert_not_called()
+    kv_cache_manager.get_block_ids.assert_called_once_with("req1")
+    kv_cache_manager.evict_blocks_by_group.assert_called_once_with([{3}, {5}])

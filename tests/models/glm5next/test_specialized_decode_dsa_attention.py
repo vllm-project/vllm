@@ -190,6 +190,9 @@ def test_kda_gate_matches_linear(tokens):
         ((4096, 4096), 32),
         ((4096, 8192), 64),  # MTP eh_proj
         ((38720, 4096), 8),  # LM head shard
+        ((2048, 1536), 16),  # TP8: q_b_proj, o_proj, LM head shard
+        ((4096, 2048), 32),
+        ((19360, 4096), 8),
     ],
 )
 def test_split_k_projection_matches_linear(shape, tokens):

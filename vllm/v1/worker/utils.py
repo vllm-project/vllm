@@ -34,8 +34,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCacheMemory,
     KVCacheSpec,
-    KVCacheTensor,
+    KVCacheViews,
     MambaSpec,
     create_kv_cache_views,
     get_block_table_width,
@@ -599,7 +600,7 @@ def allocate_kv_cache(
     layout: KVCacheLayout,
     kernel_block_sizes: list[int] | None = None,
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, torch.Tensor]:
+) -> KVCacheViews:
     """Allocate the KV cache and view it as `[B, H, N, C]` per layer.
 
     Every KVCacheTensor places its layers in one backing allocation: layer `l`
@@ -611,8 +612,15 @@ def allocate_kv_cache(
     allocate replaces the default zeroed allocation backing the shared pool:
     it takes the size in bytes and returns a one-byte-per-element tensor.
     """
+    segments = kv_cache_config.segments(layout)
+    layer_spans = kv_cache_config.layer_spans(layout)
+    group_kernel_block_sizes = tuple(
+        layer_kernel_block_size(group_id, kernel_block_sizes) or group.block_size
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+    )
     if not kv_cache_config.kv_cache_tensors:
-        return {}
+        memory = KVCacheMemory((), (), segments, layer_spans)
+        return KVCacheViews({}, memory, group_kernel_block_sizes)
 
     sizes: dict[int, set[int]] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
@@ -632,9 +640,13 @@ def allocate_kv_cache(
             bufs[backing] = _allocate_kv_cache_buffer(raw_size, device)
 
     kv_caches: dict[str, torch.Tensor] = {}
+    pool_bufs: dict[int, torch.Tensor] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
         buf = bufs[kv_cache_config.backing_of(tensor)]
-        group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+        pool_bufs.setdefault(tensor.pool_id, buf)
+        first_layer = tensor.layers[0]
+        group_id = kv_cache_config.group_id_by_layer[first_layer]
+        spec = kv_cache_config.kv_cache_groups[group_id].kv_cache_specs[first_layer]
         if not spec.has_layer_views:
             kv_caches.update((name, buf) for name in tensor.layers)
             continue
@@ -645,23 +657,17 @@ def allocate_kv_cache(
             kv_cache_config.num_blocks_of(tensor),
             layout,
             tensor,
-            kernel_block_size=layer_kernel_block_size(group_id, kernel_block_sizes),
+            kernel_block_size=group_kernel_block_sizes[group_id],
         )
         kv_caches.update(zip(tensor.layers, views))
-    return kv_caches
-
-
-def layer_spec_for_tensor(
-    kv_cache_config: KVCacheConfig, tensor: KVCacheTensor
-) -> tuple[int, KVCacheSpec]:
-    """Cache group index and per-layer spec of the layers tensor places."""
-    layer_name = tensor.layers[0]
-    group_id, group = next(
-        (group_id, group)
-        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
-        if layer_name in group.layer_names
+    max_pool = max(pool_bufs)
+    empty = torch.empty(0, dtype=torch.int8, device=device)
+    base_tensors = tuple(pool_bufs.get(p, empty) for p in range(max_pool + 1))
+    registration_tensors = tuple(
+        (pool_bufs[p],) if p in pool_bufs else () for p in range(max_pool + 1)
     )
-    return group_id, group.kv_cache_specs[layer_name]
+    memory = KVCacheMemory(base_tensors, registration_tensors, segments, layer_spans)
+    return KVCacheViews(kv_caches, memory, group_kernel_block_sizes)
 
 
 def layer_kernel_block_size(

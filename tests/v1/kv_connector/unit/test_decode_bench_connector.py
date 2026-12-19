@@ -1088,10 +1088,11 @@ def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
         kv_connector="DecodeBenchConnector",
         kv_connector_extra_config={"startup_fill": True},
     )
-    # Mamba layers make the engine zero newly allocated attention blocks.
+    # Mamba layers make planning require zeroing new attention blocks.
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
+        needs_kv_cache_zeroing=True,
         kv_cache_groups=[
             make_kv_cache_group(
                 ["attention"],
@@ -1109,7 +1110,6 @@ def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
             ),
         ],
     )
-    assert kv_cache_config.needs_kv_cache_zeroing
     scheduler_connector = DecodeBenchConnector(
         vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
     )
@@ -1247,6 +1247,36 @@ def test_decode_bench_connector_startup_fill_keeps_circular_buffer_zero_fill():
     expected_ring = torch.ones_like(ring_cache)
     expected_ring[4] = 0
     assert torch.equal(ring_cache, expected_ring)
+
+
+def test_decode_bench_connector_hybrid_model_near_full_pool():
+    """Same-step fills on a hybrid Mamba model must fit the reserved blocks."""
+    from vllm import LLM
+    from vllm.config import KVTransferConfig
+
+    llm = LLM(
+        model="Qwen/Qwen3.5-0.8B",
+        max_model_len=2400,
+        max_num_batched_tokens=4096,
+        num_gpu_blocks_override=20,
+        gpu_memory_utilization=0.2,
+        enable_prefix_caching=True,
+        enforce_eager=True,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="DecodeBenchConnector", kv_role="kv_both"
+        ),
+    )
+    # The first two prompts nearly fill the pool. The last one fills
+    # 2304 = 4 * 576 tokens (a Mamba block boundary) and computes one more.
+    prompt_lens = [1000, 1500, 2305]
+    prompts = [
+        {"prompt_token_ids": [1000 + (i * 7 + j) % 5000 for j in range(n)]}
+        for i, n in enumerate(prompt_lens)
+    ]
+    outputs = llm.generate(
+        prompts, SamplingParams(max_tokens=4, temperature=0, ignore_eos=True)
+    )
+    assert [len(o.outputs[0].token_ids) for o in outputs] == [4, 4, 4]
 
 
 if __name__ == "__main__":

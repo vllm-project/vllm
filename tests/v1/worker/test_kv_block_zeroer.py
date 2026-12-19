@@ -431,7 +431,7 @@ def test_private_pool_groups_are_not_zeroed(monkeypatch):
         kv_cache_groups=groups,
         private_pool_num_blocks={1: 5},
     )
-    assert config.needs_kv_cache_zeroing
+    assert config.has_mamba_layers
     assert not config.has_mixed_precision_kv_cache
 
     zeroed_layers: list[str] = []

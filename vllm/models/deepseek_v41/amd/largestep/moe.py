@@ -17,6 +17,7 @@ import torch
 
 from vllm.models.deepseek_v41.amd.mono.stages.dims import MOE_INTER
 from vllm.models.deepseek_v41.amd.mono_decode import MAX_ROWS_GFX942, MonoDecodeLayer
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 from .moe_down import build_moe_down
 from .moe_small import build_combine, build_quant_h
@@ -65,10 +66,18 @@ def _scratch(tp: int, device: torch.device) -> _Scratch:
 
 class LargeStepMoE:
     def __init__(self, experts, tp: int, device: torch.device):
+        from vllm.models.deepseek_v41.amd.mono.weights942 import check_fold_bases
+
         self.tp = tp
         self.inter = MOE_INTER // tp
-        self.w13, self.w13_s, self.w2, self.w2_s = experts.mono942
-        self.ug = build_moe_ug(tp)
+        # the layer's w13 copy: plain, or with its fold bases the fold
+        # encoding of a whole layer whose K2 reads it (`weights942.folded`).
+        # The fold ug is given the codes' address only, so bases that are not
+        # the one tensor right past the codes are refused.
+        self.w13, self.w13_s, self.w2, self.w2_s, *bases = experts.mono942
+        if bases:
+            check_fold_bases(self.w13_s, *bases)
+        self.ug = build_moe_ug(tp, fold=True) if bases else build_moe_ug(tp)
         self.down = build_moe_down(tp)
         self.qh = build_quant_h(self.inter)
         self.combine = build_combine()
@@ -92,19 +101,24 @@ class LargeStepMoE:
         wts = topk_weights.float().reshape(-1).contiguous()
         b = self.scratch
         tab, cnt = b.table.data_ptr(), b.count.data_ptr()
-        self.sort(ids.data_ptr(), p, tab, cnt, st)
+        # Reuse each launcher's compiled callable via _run_compiled so eager
+        # steps do not recompile.
+        _run_compiled(self.sort, ids.data_ptr(), p, tab, cnt, st)
         xb, xs = b.xb, b.xs
         x = x.contiguous()
-        self.qx(x.data_ptr(), xb.data_ptr(), xs.data_ptr(), s, st)
-        self.ug(
+        _run_compiled(self.qx, x.data_ptr(), xb.data_ptr(), xs.data_ptr(), s, st)
+        _run_compiled(
+            self.ug,
             self.w13.data_ptr(), self.w13_s.data_ptr(), xb.data_ptr(),
             xs.data_ptr(), tab, cnt, b.h.data_ptr(), st,
         )  # fmt: skip
-        self.qh(
+        _run_compiled(
+            self.qh,
             b.h.data_ptr(), b.hq.data_ptr(), b.hqs.data_ptr(),
             p * (self.inter // 32), st,
         )  # fmt: skip
-        self.down(
+        _run_compiled(
+            self.down,
             self.w2.data_ptr(), self.w2_s.data_ptr(), b.hq.data_ptr(),
             b.hqs.data_ptr(), wts.data_ptr(), tab, cnt, b.y.data_ptr(), st,
         )  # fmt: skip
@@ -113,7 +127,7 @@ class LargeStepMoE:
         # whatever an earlier call left there. Those outputs are finite (the
         # scratch starts zeroed and is only ever written with finite values)
         # and the model discards padding rows, so they are not cleared.
-        self.combine(b.y.data_ptr(), b.routed.data_ptr(), s, st)
+        _run_compiled(self.combine, b.y.data_ptr(), b.routed.data_ptr(), s, st)
         return b.routed[:s]
 
 
