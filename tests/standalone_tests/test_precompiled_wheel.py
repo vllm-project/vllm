@@ -6,15 +6,21 @@
 import ast
 import logging
 import os
+import shutil
 import subprocess
+import sysconfig
 import tempfile
 import unittest
+import zipfile
+from contextlib import chdir
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
+
+import regex as re
 
 # setup.py executes setup() on import; load only the wheel utility class.
 setup_path = Path(__file__).resolve().parents[2] / "setup.py"
@@ -26,6 +32,9 @@ node = next(
 namespace: dict[str, Any] = {
     "subprocess": subprocess,
     "os": os,
+    "re": re,
+    "shutil": shutil,
+    "sysconfig": sysconfig,
     "logger": logging.getLogger("setup"),
     "envs": SimpleNamespace(VLLM_DOCKER_BUILD_CONTEXT=False, VLLM_USE_PRECOMPILED=True),
 }
@@ -189,6 +198,34 @@ class TestDetermineWheelUrl(unittest.TestCase):
                 self.assertEqual(url, (location, None))
                 fetch.assert_not_called()
                 search.assert_not_called()
+
+
+class TestQueueExtensionExtraction(unittest.TestCase):
+    def extract(self, member: str, freethreaded: bool) -> dict:
+        with (
+            patch.dict(namespace, is_freethreaded=lambda: freethreaded),
+            tempfile.TemporaryDirectory() as tmp,
+            chdir(tmp),
+        ):
+            with zipfile.ZipFile("test.whl", "w") as archive:
+                archive.writestr(member, b"")
+            result = wheel_utils.extract_precompiled_and_patch_package(
+                "test.whl", None, extract_extensions=True, extract_rust_frontend=False
+            )
+            self.assertTrue(Path(member).is_file())
+        return result
+
+    def test_queue_extension_matches_the_interpreter_abi(self):
+        """_shm_wait is a limited-API (abi3) build, except on free-threaded
+        interpreters, which have no limited API."""
+        for freethreaded, suffix in (
+            (False, ".abi3.so"),
+            (True, sysconfig.get_config_var("EXT_SUFFIX")),
+        ):
+            member = "vllm/_shm_wait" + suffix
+            with self.subTest(freethreaded=freethreaded):
+                result = self.extract(member, freethreaded)
+                self.assertEqual(result, {"vllm": [Path(member).name]})
 
 
 if __name__ == "__main__":
