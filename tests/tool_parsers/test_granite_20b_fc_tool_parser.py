@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+
 import pytest
 
 from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
     ToolParserTests,
 )
+from tests.tool_parsers.utils import run_tool_extraction_streaming
 
 
 class TestGranite20bFcToolParser(ToolParserTests):
@@ -66,11 +69,18 @@ class TestGranite20bFcToolParser(ToolParserTests):
             single_tool_call_expected_content=None,
             parallel_tool_calls_count=2,
             parallel_tool_calls_names=["get_weather", "get_time"],
-            # xfail markers
-            xfail_streaming={
-                "test_surrounding_text": (
-                    "Granite 20B FC streaming requires <function_call> at start"
-                ),
-            },
-            xfail_nonstreaming={},
         )
+
+    def test_split_marker_after_prose(self, tool_parser):
+        result = run_tool_extraction_streaming(
+            tool_parser,
+            [
+                "The <fun",
+                "ction_call> tag goes here.\n<func",
+                'tion_call> {"name": "get_weather", "arguments": {"city": "Tokyo"}}',
+            ],
+        )
+        assert result.other_content == "The <function_call> tag goes here.\n"
+        (call,) = result.tool_calls
+        assert call.function.name == "get_weather"
+        assert json.loads(call.function.arguments) == {"city": "Tokyo"}
