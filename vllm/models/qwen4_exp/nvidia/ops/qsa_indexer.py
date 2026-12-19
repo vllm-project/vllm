@@ -614,6 +614,54 @@ def _topk(
     )
 
 
+def qsa_decode_chunk_rows(num_tokens: int, query_len: int, columns: int) -> int:
+    """Bound FP32 logits without splitting a request across page tables."""
+    budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
+    if budget <= 0 or num_tokens * columns * 4 <= budget:
+        return num_tokens
+    requests = max(1, budget // (query_len * columns * 4))
+    return requests * query_len
+
+
+def _score_decode_chunk(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    decode_query_len: int,
+    logits: torch.Tensor,
+) -> None:
+    num_requests, columns = page_table.shape[0], logits.shape[1]
+    tiles_per_program = _decode_tiles_per_program(num_requests, columns)
+    use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
+    grid = (
+        num_requests,
+        triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+    )
+    _qsa_mqa_paged_uniform_kernel[grid](
+        q,
+        k_cache,
+        page_table,
+        visible_blocks,
+        logits,
+        *q.stride()[:-1],
+        *k_cache.stride()[:2],
+        *page_table.stride()[:-1],
+        *logits.stride()[:-1],
+        PAGE_SIZE=k_cache.shape[1],
+        PAGE_TABLE_WIDTH=page_table.shape[1],
+        NUM_HEADS=q.shape[1],
+        HEAD_DIM=q.shape[2],
+        DECODE_QUERY_LEN=decode_query_len,
+        BLOCK_N=_DECODE_BLOCK_N,
+        TILES_PER_PROG=tiles_per_program,
+        STAGES=2,
+        launch_pdl=use_pdl,
+        # tuned on GB300
+        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+    )
+
+
 def qsa_select_paged_decode(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -653,45 +701,41 @@ def qsa_select_paged_decode(
     assert visible_blocks.shape == (q.shape[0],)
 
     columns = page_table.shape[1] * k_cache.shape[1]
-    logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
-    tiles_per_program = _decode_tiles_per_program(num_requests, columns)
-    use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
-    grid = (
-        num_requests,
-        triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+    if num_requests == 0:
+        return
+    chunk_rows = qsa_decode_chunk_rows(q.shape[0], decode_query_len, columns)
+    workspace = q.new_empty((chunk_rows, columns), dtype=torch.float32)
+    topk_workspace = torch.empty(
+        (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
     )
-    _qsa_mqa_paged_uniform_kernel[grid](
-        q,
-        k_cache,
-        page_table,
-        visible_blocks,
-        logits,
-        *q.stride()[:-1],
-        *k_cache.stride()[:2],
-        *page_table.stride()[:-1],
-        *logits.stride()[:-1],
-        PAGE_SIZE=k_cache.shape[1],
-        PAGE_TABLE_WIDTH=page_table.shape[1],
-        NUM_HEADS=q.shape[1],
-        HEAD_DIM=q.shape[2],
-        DECODE_QUERY_LEN=decode_query_len,
-        BLOCK_N=_DECODE_BLOCK_N,
-        TILES_PER_PROG=tiles_per_program,
-        STAGES=2,
-        launch_pdl=use_pdl,
-        # tuned on GB300
-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
-    )
-    _topk(
-        logits,
-        visible_blocks,
-        token_topk,
-        compress_ratio,
-        block_indices,
-        torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
-        topk_backend,
-        prefill=False,
-    )
+    for start in range(0, q.shape[0], chunk_rows):
+        end = min(start + chunk_rows, q.shape[0])
+        if chunk_rows == q.shape[0]:
+            # Avoid creating views on the common single-chunk path.
+            query, table, visible, indices = (
+                q,
+                page_table,
+                visible_blocks,
+                block_indices,
+            )
+            logits = workspace
+        else:
+            query = q[start:end]
+            table = page_table[start // decode_query_len : end // decode_query_len]
+            visible = visible_blocks[start:end]
+            indices = block_indices[start:end]
+            logits = workspace[: end - start]
+        _score_decode_chunk(query, k_cache, table, visible, decode_query_len, logits)
+        _topk(
+            logits,
+            visible,
+            token_topk,
+            compress_ratio,
+            indices,
+            topk_workspace,
+            topk_backend,
+            prefill=False,
+        )
 
 
 def qsa_select_paged_prefill(
@@ -773,6 +817,7 @@ def qsa_select_paged_prefill(
 
 
 __all__ = [
+    "qsa_decode_chunk_rows",
     "qsa_selected_tokens",
     "qsa_selection_count",
     "qsa_selection_width",

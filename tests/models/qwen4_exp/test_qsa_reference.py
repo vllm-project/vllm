@@ -1795,6 +1795,18 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
             torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize(
+    ("budget_mb", "expected_rows"),
+    [(0, 412), (1, 408), (2, 412)],
+)
+def test_qsa_decode_logits_budget(monkeypatch, budget_mb, expected_rows):
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", str(budget_mb))
+    assert qsa_indexer_ops.qsa_decode_chunk_rows(412, 4, 640) == expected_rows
+    if budget_mb:
+        # A single speculative request may exceed the budget.
+        assert qsa_indexer_ops.qsa_decode_chunk_rows(8, 4, 262144) == 4
+
+
 @requires_qsa_kernels
 @pytest.mark.parametrize(
     ("decode_query_len", "num_requests"),
@@ -1804,12 +1816,14 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
         (3, 2),
         (4, 2),
         (4, 33),
+        (4, 103),  # 1 MiB holds 102 requests at 640 columns, then a tail of one.
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_qsa_decode_selection_correctness(
-    decode_query_len: int, num_requests: int, dtype: torch.dtype
+    decode_query_len: int, num_requests: int, dtype: torch.dtype, monkeypatch
 ) -> None:
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "1")
     torch.manual_seed(1)
     heads, head_dim = 4, 128
     rows = num_requests * decode_query_len

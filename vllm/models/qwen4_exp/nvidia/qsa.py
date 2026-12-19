@@ -74,7 +74,7 @@ from .ops.qsa_flashinfer import (
     is_flashinfer_qsa_supported,
     qsa_sparse_paged_prefill,
 )
-from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
+from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES, qsa_decode_chunk_rows
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
     build_qsa_nvfp4_primts_metadata,
@@ -1023,7 +1023,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # Profiling/dummy run: the indexer allocates its selection scratch
             # on demand, so touch its peak here for the memory profiler (as
             # sparse_attn_indexer does): the prefill logits budget or the
-            # worst-case decode logits [decode tokens, compressed columns],
+            # largest decode chunk [query rows, compressed columns],
             # plus the top-k workspace.
             logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
             cfg = get_current_vllm_config_or_none()
@@ -1038,7 +1038,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 columns = cdiv(cfg.model_config.max_model_len, block_size) * cdiv(
                     block_size, self.indexer.compress_ratio
                 )
-                logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
+                # A shorter query length can pack more rows in the same budget.
+                # Bound all lengths, including one request larger than the budget.
+                chunk_rows = max(
+                    qsa_decode_chunk_rows(decode_tokens, 1, columns),
+                    min(num_spec + 1, decode_tokens),
+                )
+                logits_bytes = max(logits_bytes, chunk_rows * columns * 4)
                 if self.flashinfer_qsa_supported:
                     logits_bytes += get_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,
