@@ -389,6 +389,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
                 registrar=runtime,
+                layer_major=True,
             )
         endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,
