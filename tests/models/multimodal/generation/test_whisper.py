@@ -312,6 +312,46 @@ def test_parse_language_detection_output():
         cls.parse_language_detection_output([], make_tokenizer("anything"))
 
 
+@pytest.mark.core_model
+def test_get_language_token_ids_skips_tokens_resolving_to_unk():
+    """English-only Whisper checkpoints lack most language tokens.
+
+    Codes whose `<|xx|>` token is absent resolve to the unk token
+    (`<|endoftext|>`); including it in the allowed set lets constrained
+    language detection emit it, and `parse_language_detection_output`
+    then fails (see #72142).
+    """
+    from unittest.mock import MagicMock
+
+    from vllm.model_executor.models.whisper import (
+        WhisperForConditionalGeneration,
+    )
+
+    cls = WhisperForConditionalGeneration
+    unk_token_id = 50256
+
+    def make_tokenizer() -> MagicMock:
+        tok = MagicMock()
+        tok.unk_token_id = unk_token_id
+        lang_to_id = {
+            f"<|{code}|>": 50300 + i for i, code in enumerate(cls.supported_languages)
+        }
+        # English-only vocab: `<|he|>` is absent and resolves to unk
+        # (on whisper-tiny.en only `he` does); the rest map to real ids.
+        lang_to_id["<|en|>"] = 50259
+        lang_to_id["<|he|>"] = unk_token_id
+        tok.convert_tokens_to_ids = MagicMock(
+            side_effect=lambda token: lang_to_id[token]
+        )
+        return tok
+
+    token_ids = cls.get_language_token_ids(make_tokenizer())
+    assert unk_token_id not in token_ids
+    assert 50259 in token_ids
+    assert len(token_ids) == len(cls.supported_languages) - 1
+    assert len(token_ids) == len(set(token_ids))
+
+
 def test_create_fake_bias_for_k_proj_injects_out_features():
     """Packed k_proj weights get a zeros bias of length `out_features`."""
     from vllm.model_executor.models.whisper import _create_fake_bias_for_k_proj
