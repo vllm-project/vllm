@@ -31,9 +31,16 @@ _MODULES = {
 }
 
 
+def _platform() -> str:
+    if current_platform.is_rocm():
+        return "amd"
+    if current_platform.is_xpu():
+        return "xpu"
+    return "nvidia"
+
+
 def __getattr__(name: str):
     module = _MODULES.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    platform = "amd" if current_platform.is_rocm() else "nvidia"
-    return getattr(importlib.import_module(f".{platform}.{module}", __name__), name)
+    return getattr(importlib.import_module(f".{_platform()}.{module}", __name__), name)
