@@ -33,6 +33,7 @@ activations.
 """
 
 from collections.abc import Iterable
+from copy import copy
 from itertools import islice
 from typing import ClassVar, cast
 
@@ -67,6 +68,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -367,6 +369,23 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         return hidden_states, residual
 
 
+def _decoder_config(vllm_config: VllmConfig) -> VllmConfig:
+    # Keep the measured opt-in local to the decoder, not a shared draft config.
+    quant = vllm_config.quant_config
+    if (
+        isinstance(quant, Fp8Config)
+        and quant.weight_block_size == [128, 128]
+        and vllm_config.model_config.model == "Qwen/Qwen3.8-27B-FP8"
+        and vllm_config.model_config.hf_text_config.model_type == "qwen3_5_text"
+        and vllm_config.parallel_config.tensor_parallel_size == 1
+    ):
+        vllm_config = copy(vllm_config)
+        quant = copy(quant)
+        quant.allow_weight_preshuffle = True
+        vllm_config.quant_config = quant
+    return vllm_config
+
+
 class Qwen3_5Model(nn.Module, EagleModelMixin):
     # Qwen3.5 ships the GDN in_proj checkpoints separately (qwen3-next
     # pre-fuses them); fuse them on top of the qwen3-next QKV/gate_up mapping.
@@ -382,6 +401,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
+        vllm_config = _decoder_config(vllm_config)
         config: Qwen3_5TextConfig | Qwen3_5MoeTextConfig = (
             vllm_config.model_config.hf_text_config
         )

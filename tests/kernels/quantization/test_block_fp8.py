@@ -14,9 +14,12 @@ from tests.kernels.quant_utils import (
     native_w8a8_block_matmul,
 )
 from tests.kernels.utils import fp8_ulp_distance
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.model_executor.kernels.linear import (
+    AiterFp8BlockLinearKernel,
+    AiterPreshuffledFp8BlockLinearKernel,
     CutlassFp8BlockLinearKernel,
     Fp8LinearLayerConfig,
 )
@@ -29,14 +32,19 @@ from vllm.model_executor.kernels.linear.fp8.flashinfer import (
     FlashInferTrtllmFp8BlockLinearKernel,
     _flashinfer_fp8_blockscale_gemm_impl,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
     w8a8_triton_block_scaled_mm,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    get_and_maybe_dequant_weights,
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
+    scaled_dequantize,
 )
+from vllm.model_executor.utils import weights_already_processed
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
     fp8_gemm_nt,
@@ -50,7 +58,8 @@ from vllm.utils.flashinfer import (
     has_flashinfer_fp8_blockscale_gemm,
 )
 from vllm.utils.import_utils import has_deep_gemm
-from vllm.utils.torch_utils import set_random_seed
+from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 
 capability = current_platform.get_device_capability()
 if capability is None or capability < (9, 0):
@@ -493,6 +502,188 @@ def test_w8a8_block_fp8_aiter_matmul(
         torch.abs(out.to(torch.float32) - ref_out.to(torch.float32))
     ) / torch.mean(torch.abs(ref_out.to(torch.float32)))
     assert rel_diff < max_rel_diff
+
+
+@pytest.fixture
+def aiter_fp8(default_vllm_config, monkeypatch):
+    if not current_platform.is_rocm() or not is_aiter_found_and_supported():
+        pytest.skip("Requires ROCm with AITER")
+    try:
+        with monkeypatch.context() as env:
+            env.setenv("VLLM_ROCM_USE_AITER", "1")
+            env.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
+            rocm_aiter_ops.refresh_env_variables()
+            yield default_vllm_config
+    finally:
+        rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.fixture
+def aiter_ck_preshuffle(aiter_fp8):
+    from vllm.platforms.rocm import get_cdna_version
+
+    if get_cdna_version() != 4:
+        pytest.skip("CK blockscale preshuffle requires gfx950")
+    set_random_seed(0)
+    return aiter_fp8
+
+
+@pytest.mark.parametrize(
+    "plain,shuffled,triton,cdna,opted_in,expected",
+    [
+        (0, 15, False, 4, True, True),
+        (6, 15, False, 4, True, True),
+        (15, 15, False, 4, True, False),
+        (15, 6, False, 4, True, False),
+        (15, 0, False, 4, True, False),
+        (0, 0, False, 4, True, False),
+        (0, 15, True, 4, True, False),
+        (0, 15, False, 3, True, False),
+        (0, 15, False, 5, True, False),
+        (0, 15, False, 4, False, False),
+    ],
+)
+def test_aiter_preshuffle_selection(
+    aiter_fp8, monkeypatch, plain, shuffled, triton, cdna, opted_in, expected
+):
+    monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: cdna)
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "blockscale_tuned_m_count",
+        lambda n, k, preshuffled: shuffled if preshuffled else plain,
+    )
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_triton_gemm_w8a8_tuned", lambda n, k: triton
+    )
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8Static128BlockSym,
+        activation_quant_key=kFp8Dynamic128Sym,
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        weight_shape=(2048, 4096),
+        allow_weight_preshuffle=opted_in,
+    )
+    ok, reason = AiterPreshuffledFp8BlockLinearKernel.can_implement(config)
+    assert ok is expected, reason
+
+
+def test_aiter_preshuffle_triton_scale_strides(aiter_ck_preshuffle):
+    # The gfx1250 Triton caller indexes the scale by stride, not by raw bytes.
+    quant = QuantFP8(
+        static=False,
+        group_shape=kFp8Dynamic128Sym.scale.group_shape,
+        column_major_scales=True,
+    )
+    x = torch.arange(1, 16, dtype=torch.bfloat16).repeat_interleave(128).view(5, -1)
+    _, scales = quant.forward_hip(x)
+    _, reference = native_per_token_group_quant_fp8(x, 128)
+    torch.testing.assert_close(scales, reference)
+
+
+def _preshuffle_weights(n, k):
+    dtype = current_platform.fp8_dtype()
+    w = ((torch.rand(n, k) * 2 - 1) * torch.finfo(dtype).max).to(dtype)
+    ws = torch.rand(cdiv(n, 128), cdiv(k, 128)) * 1e-2
+    return w, ws
+
+
+def _check_preshuffle_output(out, ref):
+    assert out.shape == ref.shape
+    out, ref = out.float(), ref.float()
+    # Same split-K rounding bound as the CK cases above.
+    assert (out - ref).abs().mean() / ref.abs().mean() < 5e-3
+
+
+@pytest.mark.parametrize(("n", "k"), [(576, 7168), (16384, 1536)])
+@pytest.mark.parametrize("m", [33, 4096])
+def test_aiter_preshuffle_gemm_matches_reference(aiter_ck_preshuffle, m, n, k):
+    w, ws = _preshuffle_weights(n, k)
+    x = torch.randn(m, k, dtype=torch.bfloat16)
+    kernel = AiterPreshuffledFp8BlockLinearKernel(
+        Fp8LinearLayerConfig(
+            weight_quant_key=kFp8Static128BlockSym,
+            activation_quant_key=kFp8Dynamic128Sym,
+            input_dtype=x.dtype,
+            out_dtype=x.dtype,
+            weight_shape=(n, k),
+            allow_weight_preshuffle=True,
+        )
+    )
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+    layer.weight_scale_inv = torch.nn.Parameter(ws.clone(), requires_grad=False)
+    kernel.process_weights_after_loading(layer)
+    assert layer.aiter_bpreshuffled
+    assert not torch.equal(layer.weight.view(torch.uint8), w.view(torch.uint8))
+    out = kernel.apply_weights(layer, x)
+    x_q, x_s = native_per_token_group_quant_fp8(x, 128)
+    ref = native_w8a8_block_matmul(x_q, w, x_s, ws, [128, 128], x.dtype)
+    _check_preshuffle_output(out, ref)
+
+
+@torch.inference_mode()
+def test_aiter_preshuffle_dequant_and_cache(aiter_ck_preshuffle, monkeypatch, tmp_path):
+    from transformers import Qwen3_5Config
+
+    from vllm.models.qwen3_5.amd.model import Qwen3_5Model
+
+    config = aiter_ck_preshuffle
+    Qwen3_5Config(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        text_config=dict(
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            hidden_size=4096,
+            intermediate_size=512,
+            num_attention_heads=6,
+            num_key_value_heads=2,
+            head_dim=128,
+            vocab_size=512,
+            max_position_embeddings=512,
+        ),
+    ).save_pretrained(tmp_path)
+    config.model_config = ModelConfig(model=str(tmp_path), dtype="bfloat16")
+    config.quant_config = Fp8Config(weight_block_size=[128, 128])
+    # Keep the loader test independent of the installed tuning tables.
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "blockscale_tuned_m_count",
+        lambda n, k, preshuffled: int(preshuffled),
+    )
+    monkeypatch.setattr(rocm_aiter_ops, "is_triton_gemm_w8a8_tuned", lambda n, k: False)
+
+    def build(prefix):
+        with (
+            override_parallel_groups(SingleRankGroup()),
+            set_default_torch_dtype(torch.bfloat16),
+        ):
+            model = Qwen3_5Model(vllm_config=config, prefix=prefix)
+            return model.layers[0].self_attn.qkv_proj
+
+    plain = build("other")
+    assert isinstance(plain.quant_method, Fp8LinearMethod)
+    assert type(plain.quant_method.fp8_linear) is AiterFp8BlockLinearKernel
+    config.model_config.model = "Qwen/Qwen3.8-27B-FP8"
+    layer = build("target")
+    assert not config.quant_config.allow_weight_preshuffle
+    assert isinstance(layer.quant_method, Fp8LinearMethod)
+    assert isinstance(
+        layer.quant_method.fp8_linear, AiterPreshuffledFp8BlockLinearKernel
+    )
+    w, ws = _preshuffle_weights(*layer.weight.shape)
+    layer.weight.copy_(w)
+    layer.weight_scale_inv.copy_(ws)
+    layer.quant_method.process_weights_after_loading(layer)
+
+    cached = build("cached")
+    cached.load_state_dict(layer.state_dict())
+    with weights_already_processed():
+        cached.quant_method.process_weights_after_loading(cached)
+
+    ref = scaled_dequantize(w, ws, group_shape=[128, 128], out_dtype=torch.bfloat16)
+    for linear in (layer, cached):
+        out = get_and_maybe_dequant_weights(linear, out_dtype=torch.bfloat16)
+        _check_preshuffle_output(out, ref)
 
 
 @pytest.mark.skipif(

@@ -29,6 +29,9 @@ class Fp8LinearLayerConfig(MMLinearLayerConfig):
     out_dtype: torch.dtype
     # Round dynamic activation scales up to powers of two (UE8M0).
     activation_scale_ue8m0: bool = False
+    # The model reads the weight only through the kernel, so the kernel may
+    # shuffle it at load.
+    allow_weight_preshuffle: bool = False
 
 
 _FP8ParamsT = tuple[

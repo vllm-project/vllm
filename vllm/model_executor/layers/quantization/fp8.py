@@ -10,6 +10,7 @@ import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.kernels.linear import (
+    AiterPreshuffledFp8BlockLinearKernel,
     fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
 )
@@ -136,6 +137,7 @@ class Fp8Config(QuantizationConfig):
         # "ue8m0": the checkpoint expects power-of-two dynamic activation scales.
         self.scale_fmt = scale_fmt
         self.use_deep_gemm: bool | None = None
+        self.allow_weight_preshuffle = False
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -377,6 +379,7 @@ class Fp8LinearMethod(LinearMethodBase):
             # XPU only; on CUDA, DeepGEMM follows its own E8M0 setting.
             activation_scale_ue8m0=current_platform.is_xpu()
             and self.quant_config.scale_fmt == "ue8m0",
+            allow_weight_preshuffle=self.quant_config.allow_weight_preshuffle,
         )
 
         self.use_marlin = isinstance(self.fp8_linear, MarlinFp8LinearKernel)
@@ -386,10 +389,9 @@ class Fp8LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if is_weights_pre_processed():
-            # Weights are already in runtime format; the only state tensor
-            # export cannot carry is the `input_scale = None` stamp that dynamic
-            # activation quantization relies on, since create_weights never
-            # registered that parameter.
+            # Tensor-only caches omit the layout tag and dynamic input scale.
+            if isinstance(self.fp8_linear, AiterPreshuffledFp8BlockLinearKernel):
+                layer.aiter_bpreshuffled = True
             if not self.act_q_static and not hasattr(layer, "input_scale"):
                 layer.input_scale = None
             return

@@ -586,3 +586,78 @@ class AiterFp8BlockLinearKernel(Fp8BlockLinearKernel):
         return gemm_a8w8_blockscale_op(
             A, B, As, Bs, list(self.weight_group_shape), output_dtype=out_dtype
         )
+
+
+class AiterPreshuffledFp8BlockLinearKernel(AiterFp8BlockLinearKernel):
+    """AITER CK block-scaled GEMM with a (16, 16) preshuffled FP8 weight."""
+
+    apply_input_quant = False
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        return AiterPreshuffledPerTokenFp8LinearKernel.is_supported(compute_capability)
+
+    @classmethod
+    def can_implement(cls, config: Fp8LinearLayerConfig):
+        if not config.allow_weight_preshuffle:
+            return False, "the model has not opted in to a shuffled weight."
+
+        can_implement_base, reason = super().can_implement(config)
+        if not can_implement_base:
+            return can_implement_base, reason
+
+        from vllm.platforms.rocm import get_cdna_version
+
+        if get_cdna_version() != 4:
+            return False, "only enabled on gfx950."
+
+        n, k = config.weight_shape
+        if n % 16 or k % 128:
+            return False, f"requires N divisible by 16 and K by 128, got {n=}, {k=}."
+        if rocm_aiter_ops.prefers_plain_blockscale(n, k):
+            return False, "preshuffle has no more tuned batch sizes than plain CK."
+        if rocm_aiter_ops.is_triton_gemm_w8a8_tuned(n, k):
+            return False, "the plain Triton blockscale GEMM is tuned."
+
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+
+        params = FP8BlockParams.from_layer(layer)
+        weight = params.weight
+        assert (
+            weight.dim() == 2
+            and weight.dtype == current_platform.fp8_dtype()
+            and weight.shape[0] % 16 == 0
+            and weight.shape[1] % 128 == 0
+        ), (
+            "AiterPreshuffledFp8BlockLinearKernel requires a 2D fp8 weight "
+            "with N divisible by 16 and K divisible by 128."
+        )
+
+        shuffled_weight = rocm_aiter_ops.shuffle_weight(
+            weight.contiguous(), layout=(16, 16)
+        )
+        replace_parameter(
+            layer,
+            params.WEIGHT,
+            torch.nn.Parameter(shuffled_weight.data, requires_grad=False),
+        )
+        # Model code that shuffles weights by hand checks this tag.
+        layer.aiter_bpreshuffled = True
+
+    def apply_block_scaled_mm(
+        self,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+    ) -> torch.Tensor:
+        # Only CK reads transposed scale bytes without consulting strides.
+        A, As = rocm_aiter_ops.group_fp8_quant(A, transpose_scale=True)
+        return rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
+            A, B, As, Bs, output_dtype=self.config.out_dtype
+        )
