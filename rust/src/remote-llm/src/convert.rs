@@ -107,6 +107,7 @@ pub(crate) fn to_grpc_request(
             skip_special_tokens,
             output_token_ids: true,
             prompt_token_ids: true,
+            output_error: true,
             output_logprobs: sampling_params.logprobs.is_some() || logprob_token_ids.is_some(),
             output_candidates: candidates_to_proto(sampling_params.logprobs, logprob_token_ids),
             prompt_logprobs: sampling_params.prompt_logprobs.is_some(),

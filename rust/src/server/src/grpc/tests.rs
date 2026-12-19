@@ -990,7 +990,9 @@ async fn unary_generate_validates_repetition_detection_and_returns_repetition() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
-    for streaming in [false, true] {
+    use pb::finish_info::FinishReason as PbFinishReason;
+
+    for (streaming, output_error) in [(false, true), (true, false), (true, true)] {
         for prefix in [vec![], vec![b'h' as u32]] {
             let mut output_specs = Vec::new();
             if !prefix.is_empty() {
@@ -1009,6 +1011,7 @@ async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
                 }),
                 response: Some(pb::ResponseOptions {
                     output_token_ids: true,
+                    output_error,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1018,15 +1021,14 @@ async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
                 let mut stream =
                     client.generate_stream(request).await.expect("start stream").into_inner();
                 let mut received_tokens = Vec::new();
+                let mut finish = None;
                 let status = loop {
                     match stream.message().await {
                         Ok(Some(response)) => {
                             if let Some(output) = response.outputs {
-                                assert!(
-                                    output.finish_info.is_none(),
-                                    "error became a finish event"
-                                );
+                                assert!(finish.is_none(), "output after finish");
                                 received_tokens.extend(output.token_ids);
+                                finish = output.finish_info;
                             }
                         }
                         Ok(None) => panic!("engine error ended as a successful stream"),
@@ -1034,6 +1036,16 @@ async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
                     }
                 };
                 assert_eq!(received_tokens, prefix);
+                // With `output_error`, after a token, the `ERROR` finish carries
+                // the usage before the status; otherwise the status comes alone.
+                if prefix.is_empty() || !output_error {
+                    assert_eq!(finish, None);
+                } else {
+                    let finish = finish.expect("terminal ERROR output");
+                    assert_eq!(finish.finish_reason, PbFinishReason::Error as i32);
+                    assert!(finish.error.is_some(), "the engine's error");
+                    assert_eq!(finish.num_output_tokens, prefix.len() as u32);
+                }
                 status
             } else {
                 client.generate(request).await.expect_err("engine error must fail the RPC")

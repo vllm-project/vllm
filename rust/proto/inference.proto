@@ -214,6 +214,10 @@ message ResponseOptions {
   // Return `PromptInfo.media`: the prompt's media features with only the CPU
   // kwargs, for reuse by an EC or KV consumer. Full kwargs are not returned.
   bool prompt_media = 9;
+  // In GenerateStream, end an engine error after the first token with an ERROR
+  // finish carrying the usage, then the error's status. Otherwise the RPC ends
+  // with the status alone.
+  bool output_error = 10;
 }
 
 message KVCacheParameters {
@@ -308,6 +312,7 @@ message FinishInfo {
     STOP = 2;  // Stop string/token or EOS encountered
     ABORTED = 3;  // Request aborted/cancelled
     REPETITION = 4;  // Repeated token pattern detected
+    ERROR = 5;  // Engine failure; sent only with ResponseOptions.output_error
   }
 
   FinishReason finish_reason = 2;
@@ -332,6 +337,15 @@ message FinishInfo {
   optional string kv_transfer_params_json = 11;
   // Encoder cache connector transfer parameters, as a JSON object.
   optional string ec_transfer_params_json = 12;
+  // The engine's error, set with ERROR. Fields are empty when the engine gave
+  // no detail.
+  EngineError error = 13;
+}
+
+message EngineError {
+  string code = 1;  // "validation_error" when the request itself is invalid
+  string message = 2;
+  bool retryable = 3;  // Whether the request can be resubmitted later
 }
 
 message WeightVersionSpans {
