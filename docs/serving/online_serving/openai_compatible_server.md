@@ -189,6 +189,13 @@ BOS) are kept and count toward `truncate_prompt_tokens`, unless there are more o
 them than the limit. Only the text is truncated. Token-ID and multimodal prompts
 are sliced without this exception.
 
+When you set `truncate_prompt_tokens` and omit `truncation_side`, the Python
+renderer lets the tokenizer truncate the prompt. It limits each text input to
+the larger of 65,536 characters and the model's input token limit multiplied
+by the tokenizer's maximum characters per token. Longer text returns HTTP 400
+before tokenization. Set `truncation_side` to `"left"` or `"right"` to trim
+oversized text from that side before tokenization.
+
 In the Python Completions API, when `echo=true` and `truncate_prompt_tokens` shortens
 a text prompt, with or without an explicit `truncation_side`, the echoed text is
 rebuilt from the retained tokens.
