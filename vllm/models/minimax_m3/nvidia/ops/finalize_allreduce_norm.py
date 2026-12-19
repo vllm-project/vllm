@@ -736,6 +736,7 @@ def supports_fused_moe_finalize(vllm_config: VllmConfig) -> bool:
     if (
         get_tensor_model_parallel_world_size() <= 1
         or vllm_config.parallel_config.enable_expert_parallel
+        or vllm_config.parallel_config.disable_custom_all_reduce
         or not current_platform.is_cuda()
         or not current_platform.is_device_capability_family(100)
         or vllm_config.model_config.dtype != torch.bfloat16

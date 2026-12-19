@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::slice;
@@ -41,6 +42,65 @@ where
         Some(value) => vllm_text::normalize_top_k(value)
             .map(|value| Some(value.unwrap_or(0)))
             .map_err(serde::de::Error::custom),
+    }
+}
+
+/// `vllm_xargs` request parameters for custom extensions.
+///
+/// Values are strings or numbers, or lists of those, as Python types the field
+/// on every endpoint. Booleans become `1` and `0`, as pydantic coerces them to
+/// integers.
+///
+/// These rules exist only for Python parity, and it is unclear they are worth
+/// keeping. The custom args RFC (#17191) settled on arbitrary values, each
+/// extension validates the values it reads, and the engine passes the map
+/// through untouched. Clients already work around the rules by sending objects
+/// as JSON strings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct VllmXargs(HashMap<String, Value>);
+
+impl VllmXargs {
+    pub fn as_map(&self) -> &HashMap<String, Value> {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> HashMap<String, Value> {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for VllmXargs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        fn scalar(value: Value) -> Option<Value> {
+            match value {
+                Value::Bool(value) => Some(u8::from(value).into()),
+                Value::String(_) | Value::Number(_) => Some(value),
+                Value::Null | Value::Array(_) | Value::Object(_) => None,
+            }
+        }
+
+        HashMap::<String, Value>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(key, value)| {
+                let value = match value {
+                    Value::Array(items) => {
+                        items.into_iter().map(scalar).collect::<Option<Vec<_>>>().map(Value::Array)
+                    }
+                    value => scalar(value),
+                };
+                value.map(|value| (key.clone(), value)).ok_or_else(|| {
+                    de::Error::custom(format!(
+                        "vllm_xargs value for `{key}` must be a string, number, or boolean, \
+                         or a list of those values"
+                    ))
+                })
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
     }
 }
 
@@ -108,7 +168,31 @@ mod tests {
     use serde_json::{Value, json};
     use vllm_chat::ChatTool;
 
-    use super::{ChatMessage, Function, ImageDetail, ImageUrl};
+    use super::{ChatMessage, Function, ImageDetail, ImageUrl, VllmXargs};
+
+    /// Like pydantic, booleans become `1` and `0`, while null, objects, and
+    /// nested lists are rejected.
+    #[test]
+    fn vllm_xargs_coerces_booleans_and_rejects_non_scalar_values() {
+        let xargs: VllmXargs = serde_json::from_value(json!({
+            "label": "a", "size": 3, "ratio": 0.5, "flag": true, "ids": [1, "b", false],
+        }))
+        .unwrap();
+        assert_eq!(
+            json!(xargs),
+            json!({"label": "a", "size": 3, "ratio": 0.5, "flag": 1, "ids": [1, "b", 0]})
+        );
+
+        for value in [
+            json!(null),
+            json!({"nested": 1}),
+            json!([[1]]),
+            json!([null]),
+        ] {
+            let error = serde_json::from_value::<VllmXargs>(json!({"arg": value})).unwrap_err();
+            assert!(error.to_string().contains("`arg` must be"), "{error}");
+        }
+    }
 
     /// An omitted or `null` schema means none, and is echoed back as `null`.
     #[test]
@@ -550,6 +634,9 @@ pub enum ChatMessage {
     #[serde(rename = "assistant")]
     Assistant {
         content: Option<MessageContent>,
+        /// The refusal of a refused turn, which the OpenAI SDK replays with
+        /// `content` null. The prompt reads it only when `content` is empty.
+        refusal: Option<String>,
         name: Option<String>,
         tool_calls: Option<Vec<ToolCall>>,
         /// Reasoning content for reasoning-capable models. Its aliases are
@@ -561,8 +648,6 @@ pub enum ChatMessage {
         content: MessageContent,
         tool_call_id: String,
     },
-    #[serde(rename = "function")]
-    Function { content: String, name: String },
     #[serde(rename = "developer")]
     Developer {
         content: MessageContent,
@@ -579,14 +664,7 @@ pub enum ChatMessage {
 }
 
 /// Role tags of the standard [`ChatMessage`] variants.
-const STANDARD_CHAT_ROLES: &[&str] = &[
-    "system",
-    "user",
-    "assistant",
-    "tool",
-    "function",
-    "developer",
-];
+const STANDARD_CHAT_ROLES: &[&str] = &["system", "user", "assistant", "tool", "developer"];
 
 /// Wire shape of [`ChatMessage::Custom`].
 #[derive(Deserialize, Serialize)]
@@ -667,7 +745,6 @@ impl ChatMessage {
             | Self::Developer { content, .. }
             | Self::Custom { content, .. } => Some(content),
             Self::Assistant { content, .. } => content.as_ref(),
-            Self::Function { .. } => None,
         };
         match content {
             Some(MessageContent::Parts(parts)) => parts,
@@ -681,6 +758,16 @@ impl ChatMessage {
 pub enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
+}
+
+impl MessageContent {
+    /// Whether the content is an empty string or an empty part list.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Text(text) => text.is_empty(),
+            Self::Parts(parts) => parts.is_empty(),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for MessageContent {
@@ -912,17 +999,17 @@ mod usage_tests {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct LogProbs {
     pub tokens: Vec<String>,
-    pub token_logprobs: Vec<Option<f32>>,
+    pub token_logprobs: Vec<Option<f64>>,
     /// Each position's candidates in the engine's order (the sampled token
     /// first), serialized in that order like Python's dict.
-    pub top_logprobs: Vec<Option<IndexMap<String, f32>>>,
+    pub top_logprobs: Vec<Option<IndexMap<String, f64>>>,
     pub text_offset: Vec<u32>,
 }
 
 /// vLLM prompt-logprob metadata keyed by vocabulary token ID.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PromptLogprob {
-    pub logprob: f32,
+    pub logprob: f64,
     pub rank: u32,
     pub decoded_token: String,
 }
@@ -941,7 +1028,7 @@ pub struct ChatLogProbs {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatLogProbsContent {
     pub token: String,
-    pub logprob: f32,
+    pub logprob: f64,
     pub bytes: Option<Vec<u8>>,
     pub top_logprobs: Vec<TopLogProb>,
 }
@@ -950,7 +1037,7 @@ pub struct ChatLogProbsContent {
 #[derive(Debug, Clone, Serialize)]
 pub struct TopLogProb {
     pub token: String,
-    pub logprob: f32,
+    pub logprob: f64,
     pub bytes: Option<Vec<u8>>,
 }
 

@@ -23,8 +23,8 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d, np_to_pinned_tensor
+from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
     KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheSpec,
@@ -207,6 +207,74 @@ def fill_mm_prefix_query_ranges(
     return num_actual_tokens
 
 
+def build_doc_range_segments(
+    common_attn_metadata: CommonAttentionMetadata,
+) -> CommonAttentionMetadata | None:
+    """Split scheduled queries into dense block rows and causal gaps."""
+    ranges = common_attn_metadata.mm_req_doc_ranges
+    if not ranges or not any(ranges.values()):
+        return None
+
+    offsets = common_attn_metadata.query_start_loc_cpu.numpy()
+    # The CPU bound is exact for the prefill rows that carry ranges.
+    seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+    assert seq_lens_cpu is not None
+    bounds = seq_lens_cpu.numpy()
+    segments: dict[int, tuple[int, bool]] = {}
+    has_block = False
+    for req in range(common_attn_metadata.num_reqs):
+        first, stop = int(offsets[req]), int(offsets[req + 1])
+        if first == stop:
+            continue
+        segments[first] = (req, False)
+        context = int(bounds[req]) - (stop - first)
+        for start, end in ranges.get(req, ()):
+            left = first + max(0, start - context)
+            right = min(stop, first + end + 1 - context)
+            if start >= end or left >= right:
+                continue
+            has_block = True
+            segments[left] = (req, True)
+            if right < stop:
+                segments.setdefault(right, (req, False))
+    if not has_block:
+        return None
+
+    # Disjoint ranges can arrive out of order. Stable int32 sort uses radix sort.
+    starts = np.sort(np.fromiter(segments, np.int32), kind="stable")
+    owners, in_block = zip(*(segments[pos] for pos in starts))
+    seg_req = np.asarray(owners, dtype=np.int32)
+    seg_start_loc = np.append(starts, np.int32(offsets[common_attn_metadata.num_reqs]))
+    seg_end = seg_start_loc[1:]
+    query_lens = seg_end - starts
+    later_tokens = offsets[seg_req + 1].astype(np.int32) - seg_end
+    seg_seq_lens_cpu = torch.from_numpy(bounds[seg_req] - later_tokens)
+    # A single query sees the same keys either way, so it can share a dense launch.
+    causal = ~np.asarray(in_block) & (query_lens > 1)
+
+    device = common_attn_metadata.block_table_tensor.device
+    seg_req_gpu = async_tensor_h2d(seg_req, device)
+    seg_start_loc_cpu = torch.from_numpy(seg_start_loc)
+    return CommonAttentionMetadata(
+        query_start_loc=async_tensor_h2d(seg_start_loc_cpu, device),
+        query_start_loc_cpu=seg_start_loc_cpu,
+        seq_lens=common_attn_metadata.seq_lens.index_select(0, seg_req_gpu)
+        - async_tensor_h2d(later_tokens, device),
+        num_reqs=len(seg_req),
+        num_actual_tokens=common_attn_metadata.num_actual_tokens,
+        max_query_len=int(query_lens.max()),
+        max_seq_len=int(seg_seq_lens_cpu.max()),
+        block_table_tensor=common_attn_metadata.block_table_tensor.index_select(
+            0, seg_req_gpu
+        ),
+        slot_mapping=common_attn_metadata.slot_mapping,
+        causal=(
+            async_tensor_h2d(causal.astype(np.int32), device) if causal.any() else False
+        ),
+        seq_lens_cpu_upper_bound=seg_seq_lens_cpu,
+    )
+
+
 _FLASHINFER_LAYOUT_NAMES = {
     "LBNHC": "NHD",
     "LBHNC": "HND",
@@ -320,8 +388,9 @@ def resolve_kv_cache_layout(
     support, most preferred first (`get_supported_kv_cache_layouts`). Pipeline
     stages hold different layers, so their lists may differ; the candidates are
     the layouts every worker supports, and the layout the most workers put first
-    wins. Workers whose backends declare nothing do not vote. Specs mixing HNC
-    shapes narrow the candidates to block-compact layouts. An explicit
+    wins. Workers whose backends declare nothing do not vote. The active
+    `KVCacheConfigBuilder.filter_kv_cache_layouts` then narrows candidates to
+    layouts compatible with its placement strategy. An explicit
     `VLLM_KV_CACHE_LAYOUT` must be one of the candidates or resolution fails,
     with the legacy `NHD`/`HND` names as aliases for `LBNHC`/`LBHNC`; the
     connector's preference is used when compatible and dropped with a warning
@@ -347,51 +416,15 @@ def resolve_kv_cache_layout(
         or reported
     )
 
-    # A block-compact layout means the block is densely packed in memory, so any mix of
-    # specs can re-interpret HNC with different sizes as long as the total number of
-    # bytes is the same. If not block-compact, each spec must agree on HNC to alias
-    # the same page (this aliasing is done by the Hybrid Memory Allocator, HMA).
-    # Specs without per-layer views lay out their own raw backing tensor.
-    layer_configs = tuple(lc for lc in layer_configs or () if lc.spec.has_layer_views)
-    kv_cache_specs = [lc.spec for lc in layer_configs]
-    hnc_shapes = {
-        (spec.num_heads, spec.num_states, spec.page_size_bytes)
-        for spec in kv_cache_specs
-    }
-    if len(hnc_shapes) > 1:
-        candidates = [m for m in candidates if m.is_block_compact]
-        if not candidates:
-            raise ValueError(
-                "Specs with mixed HNC shapes need a block-compact layout, but "
-                f"none is in every supported set: {supported_layouts}."
-            )
-
-    # Self-addressed per-request rings (e.g. the kpool tail) are replicated
-    # state like Mamba and don't need a separate draft group.
-    dcp_sharding = {
-        lc.spec.dcp_sharded
-        for lc in layer_configs
-        if isinstance(lc.spec, AttentionSpec)
-        and lc.manager_cls.uses_slot_mapping
-        and lc.spec.uses_slot_mapping
-    }
-    page_sizes = {spec.page_size_bytes for spec in kv_cache_specs}
-    is_hybrid = any(isinstance(spec, MambaSpec) for spec in kv_cache_specs)
-    if len(dcp_sharding) > 1 and len(page_sizes) > 1 and not is_hybrid:
-        # Sharded target and replicated draft caches need independent groups.
-        # Block-outer layouts can pack those groups without equalizing pages.
-        # Targets with linear-attention layers (MambaSpec: Mamba, KDA, GDN) are
-        # not narrowed to block-outer layouts: they keep a layer-compact layout,
-        # and page unification pads the draft's smaller pages up to the target's.
-        # Their state pages force large blocks (1536 tokens for Kimi-K3 at TP8)
-        # that packed attention caches cannot split into kernel blocks, and NIXL
-        # cannot transfer packed rows that hold the state.
-        candidates = [layout for layout in candidates if layout.is_block_outermost]
-        if not candidates:
-            raise ValueError(
-                "DCP with a replicated draft and mixed KV page sizes requires "
-                f"a block-outer KV cache layout; supported sets: {supported_layouts}."
-            )
+    builder = get_kv_cache_config_builder(vllm_config)
+    candidates = builder.filter_kv_cache_layouts(
+        vllm_config, tuple(candidates), tuple(layer_configs or ())
+    )
+    if not candidates:
+        raise ValueError(
+            "No KV cache layout satisfies the KV cache config builder's "
+            f"placement constraints; supported sets: {supported_layouts}."
+        )
 
     # An extensible KV cache commits one contiguous run per layer only under a
     # block-compact layout, which KV connectors need to register its memory.
@@ -1083,7 +1116,7 @@ def create_fast_prefill_custom_backend(
 ) -> type[AttentionBackend]:
     underlying_builder = underlying_attn_backend.get_builder_cls()
 
-    class FastPrefillAttentionBuilder(underlying_builder):  # type: ignore
+    class FastPrefillAttentionBuilder(underlying_builder):
         def build(
             self,
             common_prefix_len: int,
@@ -1098,7 +1131,7 @@ def create_fast_prefill_custom_backend(
             )
 
             class KVSharingFastPrefillAttentionMetadata(
-                metadata.__class__,  #  type: ignore
+                metadata.__class__,
                 KVSharingFastPrefillMetadata,
             ):
                 def __init__(self, metadata, common_attn_metadata):
@@ -1144,7 +1177,7 @@ def compute_causal_conv1d_metadata(
         mlist_len = len(nums_dict[BLOCK_M]["mlist"])
         nums_dict[BLOCK_M]["mlist_len"] = mlist_len
         MAX_NUM_PROGRAMS = max(1024, mlist_len) * 2
-        offsetlist = []  # type: ignore
+        offsetlist = []
         for num in nums:
             offsetlist.extend(range(num))
         offsetlist = torch.tensor(offsetlist, dtype=torch.int32, pin_memory=PIN_MEMORY)
