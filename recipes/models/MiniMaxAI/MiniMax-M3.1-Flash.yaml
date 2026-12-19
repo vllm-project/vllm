@@ -4,7 +4,7 @@ meta:
   provider: "MiniMax"
   description: "MiniMax M3.1-Flash vision-language MoE (~428B total / 23B active) with MSA sparse attention throughout and a built-in DSpark draft; quantization-aware trained, MXFP8 dense layers and NVFP4 experts. Served TP4 on NVIDIA Blackwell or AMD MI355X, prefill/decode disaggregated as TP4 + TP4 on MI355X or DEP2 + DEP4 on GB200/GB300, and TP8 on NVIDIA Hopper."
   date_added: 2026-10-23
-  date_updated: 2026-12-09
+  date_updated: 2026-12-10
   tasks:
     - text
     - multimodal
@@ -13,6 +13,7 @@ meta:
   default_hardware: b300
   hardware:
     mi355x: verified
+    b200: verified
     b300: verified
     gb200: verified
     gb300: verified
@@ -1439,6 +1440,349 @@ presets:
       `DYN_TOKENIZER=fastokens` switches the frontend to the fastokens tokenizer backend that ships with Dynamo. With 100K+ token agentic prompts, the default tokenizer spends about 150 ms per request on the frontend (up to 600 ms at p90), all of it added to TTFT; fastokens takes about 1 ms.
 
       The InferenceX throughput points replaced block verification with synthetic rejection at the committed golden DSpark acceptance length (4.04), so every point is measured at the same acceptance rate. Production serving keeps the default rejection sampler (`rejection_sample_method: block`), as in the command above.
+
+  # B200 AgentX under Dynamo: aggregated TP8 and TP4 engines on one 8-GPU node,
+  # and two DEP4 prefill workers feeding one DEP8 decode worker. Each preset
+  # restates its engine flags.
+  b200_agentx_agg:
+    label: "AgentX TP8/TP4 (Dynamo)"
+    hardware: b200
+    strategy: single_node_tp
+    variants: [default]
+    workload: "Agentic (InferenceX AgentX)"
+    description: "One aggregated TP8 or TP4 vLLM engine per B200 node behind a Dynamo sidecar and the Dynamo KV router with session affinity, for 1 to 20 sessions: the latency-specialized decode backend, the seven-token DSpark draft on FLASH_ATTN, KV in HBM, and --max-num-active-seqs to cap how many requests decode at once."
+    source: { label: "InferenceX #5489", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5489", key: "minimaxm31flash-fp4-b200-dynamo-vllm-agentic-dspark-agg", revision: d74407c77839ca7ada589947b6aa2e92185f76fa }
+    image: &m31_b200_dynamo_image
+      vllm: "vllm/vllm-openai:minimax-m31-flash-x86_64-cu135-3a94b79@sha256:bf27723eb93ad059dcfc47b70351a71b555d0b5124dc4009556cc54b1793daa3"
+      dynamo: "1.6.0.dev20261023"
+      pip: ["ai-dynamo-runtime==1.6.0.dev20261023", "ai-dynamo==1.6.0.dev20261023"]
+    tp: 4
+    select:
+      kv_offload: "off"
+      features: { text_only: true }
+    args:
+      - "--enable-prefix-caching"
+      - "--max-model-len"
+      - "1048576"
+      - "--max-num-batched-tokens"
+      - "32768"
+      - "--max-num-seqs"
+      - "64"
+      - "--gpu-memory-utilization"
+      - "0.92"
+      # AgentX requires a stream interval of 20 to 60 tokens; vLLM defaults to 1.
+      - "--stream-interval"
+      - "20"
+      - "--additional-config"
+      - '{"decode_backend":"latency_specialized"}'
+    env:
+      # Pins the prefix-block hashes, so they match across processes and restarts.
+      PYTHONHASHSEED: "0"
+      # A cold start (JIT builds, graph capture, autotune) takes more than 10 minutes.
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      VLLM_HTTP_TIMEOUT_KEEP_ALIVE: "600"
+      VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT: "600"
+      VLLM_RS_TOKEN_IDS_AS_BYTES: "1"
+      VLLM_NVFP4_PER_TOKEN_QUANT_SKIP_ZERO_FILL: "1"
+      VLLM_TOPP_SPLIT_FUSED: "1"
+      VLLM_USE_NCCL_SYMM_MEM: "1"
+      VLLM_MINIMAX_M3_DSPARK_SHARDED_MARKOV: "1"
+      VLLM_MINIMAX_M3_DSPARK_SHARDED_CONTEXT_FC: "1"
+      VLLM_MINIMAX_M3_DSPARK_NORM_MXFP8: "1"
+      VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT: "1"
+      VLLM_MINIMAX_M3_LOW_BATCH_ATTN_CLUSTER: "1"
+      VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_MIN_TOKENS: "8"
+      VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_SMALL_M: "1"
+      VLLM_FLASHINFER_MXFP8_COLD_CHAIN_LAUNCHES: "16"
+    json_args:
+      "--compilation-config": { prefill_cudagraph_capture_token_sizes: [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 320, 384, 448, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1536, 2048, 3072, 4096, 6144, 8192], decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64] }
+      "--speculative-config": { attention_backend: "FLASH_ATTN" }
+    points:
+      tp8_c1:
+        label: "1 (TP8)"
+        concurrency: 1
+        default: true
+        tp: 8
+        env: &m31_b200_tp8_env
+          VLLM_MINIMAX_M3_LOW_BATCH_FFN_TP8: "1"
+          VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS: "1"
+          VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS: "1"
+      tp8_c8:
+        label: "8 (TP8)"
+        concurrency: 8
+        tp: 8
+        env: *m31_b200_tp8_env
+        args: ["--max-num-active-seqs", "2"]
+      tp4_c8:
+        label: "8 (TP4)"
+        concurrency: 8
+        args: ["--max-num-active-seqs", "2"]
+      tp4_c20:
+        label: "20 (TP4)"
+        concurrency: 20
+        args: ["--max-num-active-seqs", "4"]
+    runbook: |
+      The B200 aggregated AgentX lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`minimaxm31flash-fp4-b200-dynamo-vllm-agentic-dspark-agg`, [SemiAnalysisAI/InferenceX#5489](https://github.com/SemiAnalysisAI/InferenceX/pull/5489), run [48370151103](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/48370151103)) serves the default checkpoint text-only, with one TP8 or TP4 vLLM engine per 8-GPU B200 node behind a Dynamo sidecar and the Dynamo frontend.
+
+      | Point | GPUs | `--max-num-active-seqs` | tok/s/GPU | tok/s/user | TTFT p90 | E2E latency p90 |
+      |---|---:|---:|---:|---:|---:|---:|
+      | 1 (TP8) | 8 | — | 4.1k | 867 | 0.17 s | 5.7 s |
+      | 8 (TP8) | 8 | 2 | 9.0k | 807 | 0.46 s | 4.5 s |
+      | 8 (TP4) | 4 | 2 | 17.4k | 645 | 0.70 s | 5.6 s |
+      | 20 (TP4) | 4 | 4 | 38.4k | 462 | 1.6 s | 6.7 s |
+
+      **Image and versions.** `vllm/vllm-openai:minimax-m31-flash-x86_64-cu135-3a94b79` (x86_64, CUDA 13.5), pinned by digest, with Dynamo `1.6.0.dev20261023` installed on top: `pip install --extra-index-url https://pypi.nvidia.com ai-dynamo-runtime==1.6.0.dev20261023 ai-dynamo==1.6.0.dev20261023`. The `VLLM_MINIMAX_M3_*`, `VLLM_TOPP_SPLIT_FUSED` and `VLLM_NVFP4_PER_TOKEN_QUANT_SKIP_ZERO_FILL` kernel switches are read by this image.
+
+      **Tuning rules.**
+
+      - **TP8 or TP4.** TP8 gives the fastest per-user decode at 1-8 sessions; with `VLLM_MINIMAX_M3_LOW_BATCH_FFN_TP8`, `VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS` and `VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS` its small-batch FFN and attention kernels run on the TP8 shards. TP4 serves twice the tokens per GPU at 8 sessions and holds E2E latency p90 under 7 s at 20.
+      - **`--max-num-active-seqs`** caps how many requests decode at once while the rest wait with their KV in place: 2 at 8 sessions, 4 at 20, with the latency-specialized decode backend (`"decode_backend":"latency_specialized"`). The concurrency-1 point leaves it unset.
+      - `--max-num-seqs 64` is a ceiling, not the operating point. The decode CUDA graphs cover 1-64 requests and prefill graphs cover chunks of up to 8192 tokens; `--max-num-batched-tokens 32768` still allows larger mixed steps, which run piecewise.
+
+      **Running under Dynamo.** Start etcd once (`etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://<infra-host>:2379`); the request plane is TCP and the event plane ZMQ, so no NATS is needed. On each node, export `ETCD_ENDPOINTS=http://<infra-host>:2379 DYN_REQUEST_PLANE=tcp DYN_EVENT_PLANE=zmq` together with the generated environment and `DYN_TCP_CONNECT_TIMEOUT=120`, `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT=1024`, `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_WAITING_LIMIT=1024` and `DYN_BACKEND_ADMISSION_REQUEST_QUEUE_LIMIT=2048`. Run the generated flags with `vllm-rs serve MiniMaxAI/MiniMax-M3.1-Flash --served-model-name MiniMaxAI/MiniMax-M3.1-Flash --trust-remote-code --grpc-port 19000` and `--kv-events-config '{"publisher":"zmq","topic":"kv-events","enable_kv_cache_events":true,"endpoint":"tcp://*:5200"}'`, leaving out the engine's `--tool-call-parser`, `--enable-auto-tool-choice` and `--reasoning-parser`. Then connect a sidecar, which parses tool calls and reasoning:
+
+      ```bash
+      DYN_VLLM_KV_EVENT_PORT=5200 python3 -m dynamo.vllm.sidecar --grpc-endpoint 127.0.0.1:19000 \
+        --grpc-startup-deadline-secs 3600 --dyn-tool-call-parser minimax_m3 --dyn-reasoning-parser minimax_m3
+      ```
+
+      Start the frontend:
+
+      ```bash
+      export ETCD_ENDPOINTS=http://<infra-host>:2379 DYN_REQUEST_PLANE=tcp DYN_EVENT_PLANE=zmq
+      export DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS=3600 DYN_TCP_CONNECT_TIMEOUT=120 DYN_TOKENIZER=fastokens
+      python3 -m dynamo.frontend --http-port 8000 --router-mode kv --router-session-affinity-ttl-secs 14400
+      ```
+
+      `DYN_TOKENIZER=fastokens` switches the frontend to the fastokens tokenizer backend that ships with Dynamo. With 100K+ token agentic prompts, the default tokenizer spends about 150 ms per request on the frontend (up to 600 ms at p90), all of it added to TTFT; fastokens takes about 1 ms. The KV router uses the engines' KV events to send each request to the engine that holds its prefix, and session affinity keeps a conversation there for up to four hours; send a stable conversation ID in the `X-Dynamo-Session-ID` request header.
+
+      The lane ran without a reasoning parser, because the AgentX replay sends whole conversation turns; production serving keeps the sidecar's `--dyn-reasoning-parser minimax_m3`. The InferenceX throughput points replaced block verification with synthetic rejection at the committed golden DSpark acceptance length (4.04), so every point is measured at the same acceptance rate. Production serving keeps the default rejection sampler (`rejection_sample_method: block`), as in the command above.
+
+  b200_agentx_pd:
+    label: "AgentX PD (Dynamo)"
+    hardware: b200
+    strategy: pd_cluster
+    variants: [default]
+    workload: "Agentic (InferenceX AgentX)"
+    description: "Two DEP4 prefill workers on one 8-GPU B200 node feed one DEP8 decode worker on a second node over NIXL (UCX). Standalone Mooncake store services hold a host-DRAM KV tier on both nodes. The Dynamo KV router keeps each session on one worker. Seven-token DSpark draft on FLASH_ATTN, DeepGEMM MegaMoE on both roles."
+    source: { label: "InferenceX #5489", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5489", key: "minimaxm31flash-fp4-b200-dynamo-vllm-agentic-dspark-disagg", revision: d74407c77839ca7ada589947b6aa2e92185f76fa }
+    image: *m31_b200_dynamo_image
+    # Dynamo sidecars parse tool calls (see the runbook).
+    select:
+      pd_router: dynamo
+      features: { text_only: true, tool_calling: false }
+    args:
+      - "--enable-expert-parallel"
+      - "--moe-backend"
+      - "deep_gemm_mega_moe"
+      - "--enable-prefix-caching"
+      - "--max-model-len"
+      - "1048576"
+      # AgentX requires a stream interval of 20 to 60 tokens; vLLM defaults to 1.
+      - "--stream-interval"
+      - "20"
+      - "--gpu-memory-utilization"
+      - "0.92"
+      - "--no-enable-extensible-kv-cache"
+      - "--additional-config"
+      - '{"decode_backend":"auto"}'
+    env:
+      PYTHONHASHSEED: "0"
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      VLLM_HTTP_TIMEOUT_KEEP_ALIVE: "600"
+      VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT: "600"
+      VLLM_RS_TOKEN_IDS_AS_BYTES: "1"
+      VLLM_RANDOMIZE_DP_DUMMY_INPUTS: "1"
+      VLLM_DP_SHARDED_LM_HEAD: "1"
+      VLLM_KV_CONTIG_ALLOC: "1"
+      VLLM_ALLREDUCE_USE_SYMM_MEM: "0"
+      VLLM_NVFP4_PER_TOKEN_QUANT_SKIP_ZERO_FILL: "1"
+      VLLM_TOPP_SPLIT_FUSED: "1"
+      VLLM_MEGAMOE_NVFP4_ROW_STAGING: "1"
+      VLLM_MEGAMOE_FUSED_ROUTING: "1"
+      VLLM_MINIMAX_M3_DSPARK_NORM_MXFP8: "1"
+      VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT: "1"
+      VLLM_MINIMAX_M3_INPUT_NORM_MXFP8: "1"
+      VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT: "1"
+      MC_SLICE_SIZE: "1048576"
+      MC_MAX_MR_SIZE: "4294967296"
+      MC_ENABLE_DEST_DEVICE_AFFINITY: "1"
+      MC_WORKERS_PER_CTX: "4"
+      MC_RDMA_SIGNAL_INTERVAL: "16"
+      DYN_TCP_CONNECT_TIMEOUT: "120"
+      DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT: "1024"
+      DYN_BACKEND_ADMISSION_ENGINE_REQUEST_WAITING_LIMIT: "1024"
+      DYN_BACKEND_ADMISSION_REQUEST_QUEUE_LIMIT: "2048"
+    json_args:
+      "--speculative-config": { attention_backend: "FLASH_ATTN" }
+    roles:
+      prefill:
+        # Two DEP4 workers per node, on GPUs 0-3 and 4-7 (see the runbook).
+        nodes: 1
+        parallelism: dep
+        remove_args: ["--compilation-config"]
+        args:
+          - "--data-parallel-size"
+          - "4"
+          - "--data-parallel-size-local"
+          - "4"
+          - "--max-num-seqs"
+          - "64"
+          - "--max-num-batched-tokens"
+          - "16384"
+          - "--long-prefill-token-threshold"
+          - "4096"
+          - "--enforce-eager"
+          - "--kv-events-config"
+          - '{"publisher":"zmq","topic":"kv-events","enable_kv_cache_events":true,"endpoint":"tcp://*:0"}'
+          - "--kv-transfer-config"
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"],"enforce_handshake_compat":false,"kv_lease_duration":120}},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"load_async":true,"lookup_async":true,"enable_offload":false,"lookup_timeout_s":5.0,"lookup_prefetch_limit":64,"lookup_prefetch_ttl_s":30}}]}}'
+        env:
+          # The second prefill worker on the node runs on GPUs 4-7.
+          CUDA_VISIBLE_DEVICES: "0,1,2,3"
+          VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_MIN_TOKENS: "24"
+          VLLM_MOONCAKE_LOAD_RECV_THREADS: "8"
+          # Registers device KV with the store in pieces, so each piece stays on its GPU's own NICs.
+          VLLM_MOONCAKE_STORE_CHUNKED_KV_REGISTRATION: "1"
+          VLLM_MOONCAKE_STORE_SIZE_CLASS_SPLIT: "1"
+      decode:
+        nodes: 1
+        parallelism: dep
+        remove_args: ["--no-enable-prefix-caching"]
+        # 12 sequences per DP rank; decode graphs cover 1-12 requests.
+        args:
+          - "--max-num-seqs"
+          - "12"
+          - "--watermark"
+          - "0.05"
+          - "--max-num-batched-tokens"
+          - "8192"
+          - "--compilation-config"
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,3,4,5,6,7,8,9,10,11,12]}'
+          - "--max-num-inflight-kv-loads"
+          - "16"
+          - "--max-async-kv-loads-per-step"
+          - "4"
+          - "--kv-transfer-config"
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"],"enforce_handshake_compat":false,"kv_lease_duration":120,"background_receiver":true}},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_consumer","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"load_async":true,"lookup_async":true,"enable_offload":false,"save_decode_cache":false,"enable_lookup":false}}]}}'
+        env:
+          VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_MIN_TOKENS: "8"
+          VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_SMALL_M: "1"
+          VLLM_FLASHINFER_MXFP8_COLD_CHAIN_LAUNCHES: "16"
+          DG_NVFP4_MOE_BLOCK_M: "64"
+          VLLM_MOONCAKE_LOAD_RECV_THREADS: "4"
+    points:
+      c192:
+        label: "192"
+        concurrency: 192
+        default: true
+      # From 256 sessions the draft keeps only its sliding-window tail in KV, in
+      # a block pool of its own, with the hybrid KV cache manager on.
+      c256:
+        label: "256 (draft KV pool)"
+        concurrency: 256
+        remove_args: ["--disable-hybrid-kv-cache-manager"]
+        roles: &m31_b200_draft_kv_pool
+          prefill:
+            env:
+              VLLM_DFLASH_DRAFT_KV_TAIL: "1"
+              VLLM_DRAFT_KV_POOL: "1"
+              VLLM_DRAFT_KV_POOL_NUM_BLOCKS: "2600"
+          decode:
+            env:
+              VLLM_DFLASH_DRAFT_KV_TAIL: "1"
+              VLLM_DRAFT_KV_POOL: "1"
+              VLLM_DRAFT_KV_POOL_NUM_BLOCKS: "1800"
+      c288:
+        label: "288 (draft KV pool)"
+        concurrency: 288
+        remove_args: ["--disable-hybrid-kv-cache-manager"]
+        roles: *m31_b200_draft_kv_pool
+    runbook: |
+      The B200 disaggregated AgentX lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`minimaxm31flash-fp4-b200-dynamo-vllm-agentic-dspark-disagg`, [SemiAnalysisAI/InferenceX#5489](https://github.com/SemiAnalysisAI/InferenceX/pull/5489), run [48370151103](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/48370151103)) serves the default checkpoint text-only with Dynamo and vLLM. Two prefill workers, each DEP4 on half of one 8-GPU B200 node, feed one DEP8 decode worker on a second node. KV moves from prefill to decode over NIXL (UCX over RDMA), and standalone Mooncake store services on both nodes hold a host-DRAM KV tier, so a returning conversation's prefix is loaded from the store instead of recomputed. Both roles use expert parallelism with DeepGEMM MegaMoE, attention data parallelism and the seven-token DSpark draft on `FLASH_ATTN`. The frontend runs on a third host, whose GPUs the lane does not use.
+
+      | Sessions | Prefill workers (DEP4) | Decode | GPUs | tok/s/GPU | tok/s/user | TTFT p90 | E2E latency p90 |
+      |---:|---:|---|---:|---:|---:|---:|---:|
+      | 192 | 2 | DEP8 | 16 | 81.3k | 298 | 2.3 s | 9.9 s |
+      | 256 | 2 | DEP8 | 16 | 109.0k | 279 | 3.2 s | 11.1 s |
+      | 288 | 2 | DEP8 | 16 | 118.9k | 268 | 3.8 s | 12.0 s |
+
+      The preset renders one prefill worker and the decode worker. Run the second prefill worker on the same node with the same command on GPUs 4-7 (`CUDA_VISIBLE_DEVICES=4,5,6,7`), with its own `--port`, `--grpc-port` and `--data-parallel-rpc-port`; the first runs with `CUDA_VISIBLE_DEVICES=0,1,2,3`.
+
+      **Image and versions.** `vllm/vllm-openai:minimax-m31-flash-x86_64-cu135-3a94b79` (x86_64, CUDA 13.5), pinned by digest, with Dynamo `1.6.0.dev20261023` installed on top on every worker and on the frontend host: `pip install --extra-index-url https://pypi.nvidia.com ai-dynamo-runtime==1.6.0.dev20261023 ai-dynamo==1.6.0.dev20261023`. The image's NIXL (`1.5.2+reconnect`) ships only the LIBFABRIC plugin, and these workers transfer KV over UCX, so replace it on every worker with the public wheel of the same version: `pip install --no-deps --force-reinstall nixl-cu13==1.5.2` (pip treats `1.5.2+reconnect` as already installed without `--force-reinstall`). The `VLLM_MINIMAX_M3_*`, `VLLM_MEGAMOE_*`, `VLLM_DRAFT_KV_POOL*` and `VLLM_DFLASH_DRAFT_KV_TAIL` switches are read by this image.
+
+      ### Tuning rules
+
+      - **Decode.** `--max-num-seqs 12` per DP rank caps the running requests at all three points (192-288 sessions over eight ranks). A decode preemption recomputes the whole context locally, so the per-rank cap and `--watermark 0.05` keep running requests under the KV limit instead. Keep decode `--max-num-batched-tokens` at 8192. `--max-num-inflight-kv-loads 16` and `--max-async-kv-loads-per-step 4` cap the NIXL loads a decode rank has in flight and admits per step, so a burst of arrivals does not stall running requests.
+      - **Draft KV pool (256 and 288 sessions).** `VLLM_DFLASH_DRAFT_KV_TAIL` keeps only the draft's sliding-window tail in KV, and `VLLM_DRAFT_KV_POOL` puts it in a block pool of its own (2600 blocks on prefill, 1800 on decode). The hybrid KV cache manager stays on for these points, so they drop the recipe's `--disable-hybrid-kv-cache-manager`.
+      - **Prefill.** Prefill runs eager (`--enforce-eager`). `--long-prefill-token-threshold 4096` chunks long prompts into 4096-token pieces so short prompts share each step with them, which lowers the TTFT tail; `--max-num-batched-tokens 16384` bounds a step. `--prefill-schedule-interval 1`, also set by the lane, is vLLM's default.
+      - **Mooncake store.** Prefill writes KV into the store and reads returning prefixes from it; the decode connector is a consumer with `save_decode_cache: false` and `enable_lookup: false`, so decode only receives KV over NIXL. The workers are store clients that register no memory of their own; the store services own the DRAM. `VLLM_MOONCAKE_STORE_CHUNKED_KV_REGISTRATION` registers device KV in pieces so each stays on its GPU's own NICs.
+      - **Transport.** `kv_lease_duration: 120` holds a prefill's blocks for up to 120 s until decode reads them (the default is 30 s).
+      - **Environment the builder leaves out on B200.** The generated environment omits NCCL and UCX settings it reserves for NVL4 trays, which the lane also set on B200. Export them as well: `UCX_NET_DEVICES` set to the node's RDMA ports on both roles (the lane's nodes: `mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1,mlx5_4:1,mlx5_5:1,mlx5_10:1,mlx5_11:1`), and `NCCL_CUMEM_ENABLE=1 NCCL_NVLS_ENABLE=1` on decode.
+      - `--moe-backend deep_gemm_mega_moe` is the same as the lane's `--kernel-config '{"moe_backend":"deep_gemm_mega_moe"}'`.
+
+      ### Services
+
+      Start etcd and the Mooncake master once on the frontend host. The request plane is TCP and the event plane ZMQ, so no NATS is needed.
+
+      ```bash
+      etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://<infra-host>:2379
+      mooncake_master --rpc_port=50051 \
+        --default_kv_lease_ttl=300000 --eviction_high_watermark_ratio=0.98 --eviction_ratio=0.03
+      ```
+
+      A store GET that outlives its lease sends the whole request back to recompute, hence the five-minute lease. On each worker node, run one Mooncake store service per CPU socket, which owns that socket's share of the DRAM tier: 800 GB per socket on the prefill node and 845 GB on the decode node in the lane (about 3.2 TB in all). Disable transparent huge pages for the store process: under THP, faulting in a segment this large stalled in page compaction for 49-77 minutes, against 13-20 minutes without.
+
+      ```bash
+      # store-numa0.json: {"local_hostname": "<node>", "metadata_server": "P2PHANDSHAKE",
+      #   "master_server_address": "<infra-host>:50051", "global_segment_size": "800GB",
+      #   "local_buffer_size": "4GB", "protocol": "rdma", "device_name": "mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_10,mlx5_11"}
+      GLIBC_TUNABLES=glibc.malloc.hugetlb=1 MC_WORKERS_PER_CTX=4 MC_RDMA_SIGNAL_INTERVAL=16 \
+        python3 -c "import ctypes,os,sys; assert ctypes.CDLL(None).prctl(41,1,0,0,0)==0; os.execvp(sys.argv[1], sys.argv[1:])" \
+        numactl --cpunodebind=0 --interleave=all \
+        python3 -m mooncake.mooncake_store_service --config=store-numa0.json --port=8090
+      # The same on socket 1, with store-numa1.json and --port=8091.
+      ```
+
+      The workers read their client configuration from the JSON file that `MOONCAKE_CONFIG_PATH` points to (export it with the rest of the environment):
+
+      ```json
+      {"master_server_address": "<infra-host>:50051", "metadata_server": "P2PHANDSHAKE",
+       "global_segment_size": "0", "mode": "standalone-store", "local_buffer_size": "4GB",
+       "protocol": "rdma", "device_name": "mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_10,mlx5_11", "enable_offload": false}
+      ```
+
+      ### Workers
+
+      Export `ETCD_ENDPOINTS=http://<infra-host>:2379 DYN_REQUEST_PLANE=tcp DYN_EVENT_PLANE=zmq` and the generated environment on every node. Run each generated engine command as `vllm-rs serve MiniMaxAI/MiniMax-M3.1-Flash --served-model-name MiniMaxAI/MiniMax-M3.1-Flash --trust-remote-code --grpc-port 19000`, without the generated `--reasoning-parser` and `--dyn-reasoning-parser`, and connect one sidecar per engine, which parses tool calls and reasoning:
+
+      ```bash
+      python3 -m dynamo.vllm.sidecar --grpc-endpoint 127.0.0.1:19000 --grpc-startup-deadline-secs 3600 \
+        --dyn-tool-call-parser minimax_m3 --dyn-reasoning-parser minimax_m3 \
+        --disaggregation-mode prefill --component prefill    # decode: --disaggregation-mode decode
+      ```
+
+      Each prefill DP rank publishes KV events on a port of its own (`"endpoint":"tcp://*:0"`).
+
+      ### Frontend
+
+      Beside the two prefill workers and their store services, the frontend's request preprocessing stalled for over a minute in kernel memory reclaim at this load, so the lane ran it on a host of its own.
+
+      ```bash
+      export ETCD_ENDPOINTS=http://<infra-host>:2379 DYN_REQUEST_PLANE=tcp DYN_EVENT_PLANE=zmq
+      export DYN_ROUTER_SESSION_AFFINITY_MODE=soft DYN_ROUTER_TEMPERATURE=0 DYN_ROUTER_QUEUE_THRESHOLD=None
+      export DYN_ROUTER_TTL_SECS=3600 DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS=3600 DYN_TCP_CONNECT_TIMEOUT=120
+      export DYN_TCP_CHANNEL_BUFFER=128 DYN_TCP_REQUEST_TIMEOUT=60 DYN_TCP_POOL_SIZE=8192 DYN_TCP_MAX_MESSAGE_SIZE=67108864
+      export DYN_HTTP_BACKEND_TTFT_STREAM_TIMEOUT_SECS=1800 DYN_HTTP_SSE_INACTIVITY_TIMEOUT_SECS=3600 ETCD_LEASE_TTL=120
+      export DYN_TOKENIZER=fastokens DYN_TOKENIZER_CACHE=1 DYN_TOKENIZER_CACHE_BYTES=8000000000
+      python3 -m dynamo.frontend --http-port 8000 --router-mode kv --router-session-affinity-ttl-secs 14400 \
+        --active-decode-blocks-threshold None \
+        --active-prefill-tokens-threshold None --active-prefill-tokens-threshold-frac None
+      ```
+
+      Soft session affinity keeps each conversation on one worker for up to four hours; send a stable conversation ID in the `X-Dynamo-Session-ID` header. `DYN_TCP_REQUEST_TIMEOUT=60` and `ETCD_LEASE_TTL=120` keep a burst of new sessions from timing out workers or the frontend's lease. `DYN_TOKENIZER=fastokens` switches the frontend to the fastokens tokenizer backend that ships with Dynamo; with 100K+ token agentic prompts it takes about 1 ms per request instead of about 150 ms.
+
+      The lane ran without a reasoning parser, because the AgentX replay sends whole conversation turns; production serving keeps the sidecar's `--dyn-reasoning-parser minimax_m3`. The InferenceX throughput points replaced block verification with synthetic rejection at the committed golden DSpark acceptance length (4.04), so every point is measured at the same acceptance rate. Production serving keeps the default rejection sampler (`rejection_sample_method: block`), as in the command above.
 
   h100_agentx:
     label: "AgentX TP8"
