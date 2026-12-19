@@ -235,10 +235,11 @@ def _check_writes_only_its_own_shard(
 
 
 def _kimi_k3_moe(prefix: str, tp_world: int, num_experts: int = 896) -> KimiMoE:
+    from transformers import KimiLinearConfig
+
     from vllm.model_executor.layers.quantization.base_config import (
         QuantizeMethodBase,
     )
-    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
     config = KimiLinearConfig(
         hidden_size=HIDDEN_SIZE,

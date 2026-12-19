@@ -351,6 +351,8 @@ def test_decode_weights_staged_after_loading(
     re-stage the copies at the addresses captured graphs read.
     """
     _requires_kernel()
+    from transformers import KimiLinearConfig
+
     from tests.v1.attention.utils import create_vllm_config
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import set_current_vllm_config
@@ -358,7 +360,6 @@ def test_decode_weights_staged_after_loading(
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
     from vllm.models.kimi_k3.amd.ops.kda_chunk import is_fused_kda_chunk_supported
-    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "SD")
     monkeypatch.setattr(
@@ -369,6 +370,7 @@ def test_decode_weights_staged_after_loading(
     )
     config = KimiLinearConfig(
         hidden_size=256,
+        num_hidden_layers=1,
         linear_attn_config={
             "kda_layers": [1],
             "full_attn_layers": [],

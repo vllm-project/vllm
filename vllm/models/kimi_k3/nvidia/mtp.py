@@ -7,6 +7,7 @@ from collections.abc import Iterable
 
 import torch
 import torch.nn as nn
+from transformers import KimiLinearConfig
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
@@ -33,7 +34,6 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 from ..common.mtp import fused_mtp_input
 from .low_latency_gemm import enable_kimi_k3_low_latency_gemm
@@ -286,11 +286,11 @@ class KimiK3MTP(nn.Module):
             for module in self.modules()
             if isinstance(module, KimiMoE)
         )
-        if self.config.is_moe and use_mega_moe:
+        if use_mega_moe:
             expert_params_mapping = make_kimi_k3_mega_moe_expert_params_mapping(
                 self.config.num_experts
             )
-        elif self.config.is_moe:
+        else:
             expert_params_mapping = fused_moe_make_expert_params_mapping(
                 self,
                 ckpt_gate_proj_name="w1",
@@ -298,8 +298,6 @@ class KimiK3MTP(nn.Module):
                 ckpt_up_proj_name="w3",
                 num_experts=self.config.num_experts,
             )
-        else:
-            expert_params_mapping = []
 
         pp_missing_layer_names = get_pp_missing_layer_names(self)
         params_dict = dict(self.named_parameters())

@@ -6,11 +6,11 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import save_file
+from transformers import KimiLinearConfig
 
 from tests.conftest import VllmRunner
 from tests.utils import create_new_process_for_each_test
 from vllm import SamplingParams, TokensPrompt
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 
 def _make_tiny_checkpoint(model_dir: Path) -> None:
