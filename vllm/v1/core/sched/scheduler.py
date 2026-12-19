@@ -1646,7 +1646,7 @@ class Scheduler(SchedulerInterface):
                     # An async load can't be preempted, so its full sequence
                     # must fit beside the other in-flight prefills' reservations.
                     reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks(exclude=request)
+                        self._inflight_prefill_reserved_blocks()
                         + num_recyclable_hit_blocks
                     )
 
@@ -4060,15 +4060,10 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(self, exclude: Request | None = None) -> int:
-        """Num blocks in-flight prefills other than `exclude` still need to finish
-        (their reservation)."""
-        parked = 0 if exclude is None else self._parked_reservations.get(exclude, 0)
-        reserved = self._parked_reserved_blocks - parked
-        return reserved + sum(
-            self._request_remaining_blocks(req)
-            for req in self._inflight_prefills
-            if req is not exclude
+    def _inflight_prefill_reserved_blocks(self) -> int:
+        """Num blocks in-flight prefills still need to finish (their reservation)."""
+        return self._parked_reserved_blocks + sum(
+            self._request_remaining_blocks(req) for req in self._inflight_prefills
         )
 
     def _reserve_parked(self, request: Request) -> None:
