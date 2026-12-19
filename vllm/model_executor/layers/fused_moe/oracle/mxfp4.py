@@ -125,7 +125,8 @@ class Mxfp4MoeBackend(Enum):
     AITER = "AITER_MXFP4_BF16"
     # W4A16: aiter Triton moe_gemm_a16w4 kernel (gfx942/gfx950/gfx1250)
     AITER_TRITON_MXFP4_BF16 = "AITER_TRITON_MXFP4_BF16"
-    # W4A16 interface: aiter FlyDSL SiTU MoE (gfx1250), fp8/fp4 acts internally
+    # W4A16 interface: aiter FlyDSL SiTU MoE (gfx1250), fp8/fp4 acts internally,
+    # or BF16 clamped SiLU (gfx942)
     AITER_FLYDSL_MXFP4_BF16 = "AITER_FLYDSL_MXFP4_BF16"
     AITER_MXFP4_FP8 = "AITER_MXFP4_FP8"  # W4A8: triton kernel
     AITER_MXFP4_MXFP4 = "AITER_MXFP4_MXFP4"  # W4A4: CK kernel (gfx950)
@@ -304,8 +305,11 @@ def backend_to_kernel_cls(
         from vllm.model_executor.layers.fused_moe.experts.aiter_flydsl_mxfp4_moe import (  # noqa: E501
             AiterFlydslMxfp4Experts,
         )
+        from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+            AiterFlydslClampedMxfp4Experts,
+        )
 
-        return [AiterFlydslMxfp4Experts]
+        return [AiterFlydslMxfp4Experts, AiterFlydslClampedMxfp4Experts]
 
     elif backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16:
         from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
@@ -1018,6 +1022,16 @@ def select_deepseek_v4_mxfp4_moe_backend(
     )
 
 
+def _flydsl_mxfp4_runs_clamped_silu() -> bool:
+    """AITER_FLYDSL_MXFP4_BF16 runs the BF16 clamped-SiLU kernel on gfx942 and
+    the SiTU kernel on gfx1250, which differ in weight layout and padding."""
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942
+
+    return on_gfx942()
+
+
 def mxfp4_round_up_hidden_size_and_intermediate_size(
     backend: Mxfp4MoeBackend,
     hidden_size: int,
@@ -1025,6 +1039,11 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     activation: MoEActivation | None = None,
 ) -> tuple[int, int]:
     """Round up hidden_size and intermediate_size based on backend requirements."""
+    if (
+        backend == Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16
+        and _flydsl_mxfp4_runs_clamped_silu()
+    ):
+        return round_up(hidden_size, 256), round_up(intermediate_size, 128)
     if backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel takes the model's dimensions and validates them itself.
         return hidden_size, intermediate_size
@@ -1136,6 +1155,20 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
     torch.Tensor | None,
 ]:
     """Convert loaded weights into backend-specific kernel format."""
+    if mxfp4_backend == Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16:
+        situ_cls, clamped_cls = backend_to_kernel_cls(mxfp4_backend)
+        return convert_weight_to_mxfp4_moe_kernel_format(
+            mxfp4_backend=mxfp4_backend,
+            experts_cls=clamped_cls if _flydsl_mxfp4_runs_clamped_silu() else situ_cls,
+            layer=layer,
+            w13_weight=w13_weight,
+            w2_weight=w2_weight,
+            w13_weight_scale=w13_weight_scale,
+            w2_weight_scale=w2_weight_scale,
+            w13_bias=w13_bias,
+            w2_bias=w2_bias,
+        )
+
     if mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
             pack_deepgemm_mxfp4_scales,
