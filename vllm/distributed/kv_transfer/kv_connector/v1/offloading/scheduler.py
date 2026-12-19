@@ -35,7 +35,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _TransferMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+    CommittedLoadPlan,
     GroupOffloadConfig,
+    LoadPlanInputs,
     RequestGroupState,
     RequestOffloadState,
     SchedulerOffloadConfig,
@@ -1158,6 +1160,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if req_status.load_sources:
             self.manager.commit_hits((), req_status.make_req_context())
             req_status.load_sources = {}
+        req_status.committed_plan = None
         req_status.partial_tail_boundary = None
 
     def _plan_load(
@@ -1166,14 +1169,49 @@ class OffloadingConnectorScheduler(OffloadingParent):
         max_num_new_tokens: int | None,
         probe: _LookupProbe,
     ) -> int | None:
-        """Walk the request's offloaded chunks and commit the keys a load of
-        the hit reads. Returns the hit count, None to defer, or 0."""
+        """Commit the committed plan again while its inputs hold; otherwise
+        walk and commit a new one.
+
+        Returns the hit count once the committed set is readable, None while
+        pending, and 0 if nothing can be committed.
+        """
+        inputs = req_status.load_plan_inputs(max_num_new_tokens)
+        plan = req_status.committed_plan
+        if plan is not None:
+            if plan.inputs == inputs:
+                num_hit_tokens = self._recommit_plan(req_status, plan)
+                if num_hit_tokens != 0:
+                    return num_hit_tokens
+            else:
+                # The local prefix grew, a cap moved, or the request changed.
+                self._release_plan(req_status)
         num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
         if num_hit_tokens:
             num_hit_tokens = self._commit_load(
-                req_status, num_hit_tokens, max_num_new_tokens, probe
+                req_status, num_hit_tokens, max_num_new_tokens, probe, inputs
             )
         return num_hit_tokens
+
+    def _recommit_plan(
+        self, req_status: RequestOffloadState, plan: CommittedLoadPlan
+    ) -> int | None:
+        """Commit a waiting plan's keys again, without re-walking them.
+
+        Returns the plan's hit count once its keys are readable, None while
+        pending, and 0 if the commit is refused.
+        """
+        if self._chunks_being_loaded and not self._chunks_being_loaded.isdisjoint(
+            plan.keys
+        ):
+            # Another request is loading some of these chunks; wait for it.
+            return None
+        committed = self.manager.commit_hits(plan.keys, req_status.make_req_context())
+        if committed is None:
+            req_status.committed_plan = None
+            req_status.load_sources = {}
+            return 0
+        req_status.load_sources = dict(committed.sources)
+        return plan.num_hit_tokens if committed.readable else None
 
     def _commit_load(
         self,
@@ -1181,6 +1219,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_hit_tokens: int,
         max_num_new_tokens: int | None,
         probe: _LookupProbe,
+        inputs: LoadPlanInputs,
     ) -> int | None:
         """Commit the keys the load will read.
 
@@ -1195,10 +1234,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return 0
 
         # Commit to the keys this load reads; None means they cannot all be served.
-        sources = self.manager.commit_hits(
+        committed = self.manager.commit_hits(
             keys, req_status.make_req_context(probe.load_tier_filter)
         )
-        if sources is None and probe.load_tier_filter is not _PRIMARY_ONLY:
+        if committed is None and probe.load_tier_filter is not _PRIMARY_ONLY:
             logger.debug(
                 "Offloading manager refused to commit %d keys for %s; "
                 "planning the largest load that commits",
@@ -1206,9 +1245,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.req.request_id,
             )
             return self._plan_largest_load(
-                req_status, num_hit_tokens, max_num_new_tokens, probe
+                req_status, num_hit_tokens, max_num_new_tokens, probe, inputs
             )
-        if sources is None:
+        if committed is None:
             logger.debug(
                 "Offloading manager refused to commit %d keys for %s; "
                 "recomputing instead of waiting",
@@ -1221,11 +1260,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._pin_junction_for_recompute(req_status)
             return 0
 
-        req_status.load_sources = dict(sources)
+        req_status.load_sources = dict(committed.sources)
+        req_status.committed_plan = CommittedLoadPlan(
+            tuple(keys), num_hit_tokens, inputs
+        )
         # The walk just looked up every committed key; one it saw pending is
-        # still pending, so wait and walk again next step.
+        # still pending, so wait and commit the plan again next step.
         unreadable = [key for key in keys if key not in probe.readable_keys]
-        if unreadable:
+        if unreadable or not committed.readable:
             logger.debug(
                 "Offloading manager committed %d keys for %s with %d unreadable; "
                 "deferring until the committed set is readable",
@@ -1242,6 +1284,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         refused_hit_tokens: int,
         max_num_new_tokens: int | None,
         probe: _LookupProbe,
+        inputs: LoadPlanInputs,
     ) -> int | None:
         """Plan the largest load below a refused hit that the manager commits.
 
@@ -1272,12 +1315,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         floor_tail = req_status.partial_tail_boundary
         req_status.partial_tail_boundary = None
         req_context = req_status.make_req_context()
-        sources = None
+        committed = None
         while hi - lo > 1:
             mid = (lo + hi) // 2
             keys = self._keys_to_commit(req_status, mid * unit)
-            sources = self.manager.commit_hits(keys, req_context)
-            if sources is None:
+            committed = self.manager.commit_hits(keys, req_context)
+            if committed is None:
                 hi = mid
             else:
                 lo = mid
@@ -1287,20 +1330,28 @@ class OffloadingConnectorScheduler(OffloadingParent):
         else:
             req_status.partial_tail_boundary = floor_tail
             num_cached_tokens = local_tokens + floor
-        if sources is None and num_cached_tokens > local_tokens:
+        if committed is None and num_cached_tokens > local_tokens:
             # The refused probe released the plan; commit the winner again.
             keys = self._keys_to_commit(req_status, num_cached_tokens)
-            sources = self.manager.commit_hits(keys, req_context)
-            if sources is None:
+            committed = self.manager.commit_hits(keys, req_context)
+            if committed is None:
+                req_status.committed_plan = None
                 req_status.partial_tail_boundary = None
                 req_status.load_sources = {}
                 return 0
-        req_status.load_sources = dict(sources or {})
+        req_status.load_sources = dict(committed.sources) if committed else {}
         if lo == floor_idx:
             return floor
-        if not self._confirm_readable(req_status, num_cached_tokens, probe):
+        # The winner holds a commit: its own probe or the re-commit above.
+        assert committed is not None
+        num_hit_tokens = num_cached_tokens - local_tokens
+        req_status.committed_plan = CommittedLoadPlan(
+            tuple(keys), num_hit_tokens, inputs
+        )
+        readable = self._confirm_readable(req_status, num_cached_tokens, probe)
+        if not (readable and committed.readable):
             return None
-        return num_cached_tokens - local_tokens
+        return num_hit_tokens
 
     def _confirm_readable(
         self,
@@ -1622,6 +1673,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         src_spec = self.manager.prepare_load(
             keys_to_load, req_status.make_req_context()
         )
+        req_status.committed_plan = None
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
@@ -2331,6 +2383,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for req_id, status in self._req_status.items():
             status.transfer_jobs.clear()
             status.partial_tail_boundary = None
+            status.committed_plan = None
             # The ON_COMPUTE store handler restarts from chunk 0 below.
             # Sliding-window blocks before its progress may have been freed and
             # reused without being zeroed, so take the scheduler's ids.
