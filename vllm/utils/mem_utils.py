@@ -248,6 +248,7 @@ class PeakTracker:
     def __init__(self, device: torch.types.Device) -> None:
         self.device = device
         self.excluded_floor = 0
+        self.has_unexcluded_compile = False
         torch.accelerator.reset_peak_memory_stats(device)
 
     def allocated_peak(self) -> int:
@@ -257,6 +258,12 @@ class PeakTracker:
     def exclude_since(self, peak_before: int) -> None:
         """Drop the peak reached since `peak_before` was read."""
         self.excluded_floor = max(self.excluded_floor, peak_before)
+        torch.accelerator.reset_peak_memory_stats(self.device)
+
+    def reset(self) -> None:
+        """Clear the tracked peak and compile flag before re-profiling."""
+        self.excluded_floor = 0
+        self.has_unexcluded_compile = False
         torch.accelerator.reset_peak_memory_stats(self.device)
 
     def peak(self) -> int:
