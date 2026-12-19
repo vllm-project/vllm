@@ -161,3 +161,30 @@ def test_reasoning(
 
     assert reasoning == param_dict["reasoning"]
     assert content == param_dict["content"]
+
+
+# The tokenizer merges the ">" of </think> with what follows it and the "</"
+# with what precedes it, so the end marker is rarely the three plain tokens.
+IS_REASONING_END_CASES = [
+    pytest.param("The plan is clear</think>\n\nThe answer.", True, id="gt_newlines"),
+    pytest.param("The plan is clear</think>\nThe answer.", True, id="gt_newline"),
+    pytest.param(
+        'I will call the tool</think><function_calls>get_weather(city="Paris")'
+        "</function_calls>",
+        True,
+        id="gt_tool_call",
+    ),
+    pytest.param("The plan is clear.</think>\n\nThe answer.", True, id="dot_lt"),
+    pytest.param("The plan is clear</think> The answer.", True, id="plain_gt"),
+    pytest.param("Still working it out, I think", False, id="no_end"),
+    pytest.param("Should I rethink</thinking> this?", False, id="other_tag"),
+]
+
+
+@pytest.mark.parametrize("text, expected", IS_REASONING_END_CASES)
+def test_is_reasoning_end(text: str, expected: bool):
+    parser_cls = ReasoningParserManager.get_reasoning_parser(parser_name)
+    parser: ReasoningParser = parser_cls(tokenizer)
+    input_ids = tokenizer.encode(text, add_special_tokens=False)
+
+    assert parser.is_reasoning_end(input_ids) is expected
