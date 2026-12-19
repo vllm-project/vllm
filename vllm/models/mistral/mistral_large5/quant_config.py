@@ -15,10 +15,6 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.layers.quantization.modelopt import build_linear_method
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    QuantKey,
-    kMxfp8Static,
-)
 from vllm.platforms import current_platform
 
 
@@ -51,9 +47,6 @@ class MistralLarge5QuantConfig(QuantizationConfig):
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "MistralLarge5QuantConfig":
         return cls(config["mxfp8_linears"])
-
-    def get_linear_format(self, prefix: str) -> QuantKey | None:
-        return kMxfp8Static if self.mxfp8_linears else None
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str

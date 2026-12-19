@@ -4,6 +4,7 @@
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -119,6 +120,7 @@ def _validate_pair(
 
 
 def fused_mxfp4_experts(
+    output: torch.Tensor,
     x: torch.Tensor,
     w1: torch.Tensor,
     s1: torch.Tensor,
@@ -127,17 +129,18 @@ def fused_mxfp4_experts(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     clamp_scale: float,
-) -> torch.Tensor:
+) -> None:
     """Run one TP shard. Only the caller reduces across TP ranks."""
     tokens, hidden = x.shape
     num_experts, intermediate, _ = w1.shape
     if not tokens:
-        return torch.empty_like(x)
+        return
     topk = topk_ids.shape[1]
     routes = tokens * topk
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
-    block_m = 16 if tokens <= 64 else 32
+    # Keep the MFMA tile independent of batch size in batch-invariant mode.
+    block_m = 16 if envs.VLLM_BATCH_INVARIANT or tokens <= 64 else 32
     # The aligner expects valid expert IDs. Send masked routes to expert zero,
     # but emit an explicit zero for them in GEMM2, even if its accumulator is NaN.
     sorted_ids, expert_ids, num_padded = moe_align_block_size(
@@ -175,9 +178,9 @@ def fused_mxfp4_experts(
     gate = gemm(x, w1, s1, intermediate, hidden, topk, False, x.dtype)
     # Match the checkpoint's BF16 rounding point before squaring.
     clamped = (clamp_scale * torch.tanh(gate.float() / clamp_scale)).to(gate.dtype)
-    act = clamped.float().relu().square().to(gate.dtype)
+    act = clamped.relu().square()
     down = gemm(act, w2, s2, hidden, intermediate, 1, True, torch.float32)
-    return down.view(tokens, topk, hidden).sum(dim=1).to(x.dtype)
+    output.copy_(down.view(tokens, topk, hidden).sum(dim=1))
 
 
 class RocmTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
@@ -309,8 +312,6 @@ class RocmTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         assert clamp is not None
         s1, s2 = self.w1_scale, self.w2_scale
         assert s1 is not None and s2 is not None
-        output.copy_(
-            fused_mxfp4_experts(
-                hidden_states, w1, s1, w2, s2, topk_ids, topk_weights, clamp
-            )
+        fused_mxfp4_experts(
+            output, hidden_states, w1, s1, w2, s2, topk_ids, topk_weights, clamp
         )

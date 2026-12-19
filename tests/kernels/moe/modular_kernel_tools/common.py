@@ -697,37 +697,50 @@ class RankTensors:
         )
 
 
+def reference_mxfp4_mxfp8_moe(
+    a: torch.Tensor,
+    weights: WeightTensors,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    limit: float,
+) -> torch.Tensor:
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        dequantize_mxfp4_e8m0,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        dequant_mxfp8_to_bf16,
+        mxfp8_e4m3_quantize,
+    )
+
+    assert weights.w1_scale is not None and weights.w2_scale is not None
+
+    def qdq(a):
+        return dequant_mxfp8_to_bf16(*mxfp8_e4m3_quantize(a.contiguous())).float()
+
+    ids = topk_ids.clamp_min(0).long()
+    w1 = dequantize_mxfp4_e8m0(weights.w1, weights.w1_scale, a.dtype).float()
+    w2 = dequantize_mxfp4_e8m0(weights.w2, weights.w2_scale, a.dtype).float()
+    gate = torch.einsum("mh,mkih->mki", qdq(a), w1[ids]).to(a.dtype)
+    # Keep an explicit FP32 reference for the BF16 activation square.
+    clamped = (limit * torch.tanh(gate.float() / limit)).to(a.dtype)
+    act = clamped.float().relu().square().to(a.dtype)
+    act = qdq(act.flatten(0, 1)).reshape_as(act)
+    output = torch.einsum("mki,mkhi->mkh", act, w2[ids])
+    weighted = output * topk_weights[..., None]
+    return weighted.masked_fill(topk_ids[..., None] < 0, 0).sum(1).to(a.dtype)
+
+
 def reference_moe_impl(
     config: Config, weights: WeightTensors, rank_tensors: RankTensors
 ) -> torch.Tensor:
     if config.is_mxfp4_mxfp8:
-        from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
-            dequantize_mxfp4_e8m0,
-        )
-        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-            dequant_mxfp8_to_bf16,
-            mxfp8_e4m3_quantize,
-        )
-
-        assert weights.w1_scale is not None and weights.w2_scale is not None
         assert (limit := config.activation_clamped_relu2_limit) is not None
-
-        def qdq(a):
-            return dequant_mxfp8_to_bf16(*mxfp8_e4m3_quantize(a.contiguous())).float()
-
-        a = rank_tensors.hidden_states
-        ids = rank_tensors.topk_ids.clamp_min(0).long()
-        w1 = dequantize_mxfp4_e8m0(weights.w1, weights.w1_scale, a.dtype).float()
-        w2 = dequantize_mxfp4_e8m0(weights.w2, weights.w2_scale, a.dtype).float()
-        gate = torch.einsum("mh,mkih->mki", qdq(a), w1[ids]).to(a.dtype)
-        act = (limit * torch.tanh(gate.float() / limit)).to(a.dtype).relu().square()
-        act = qdq(act.flatten(0, 1)).reshape_as(act)
-        output = torch.einsum("mki,mkhi->mkh", act, w2[ids])
-        weighted = output * rank_tensors.topk_weights[..., None]
-        return (
-            weighted.masked_fill(rank_tensors.topk_ids[..., None] < 0, 0)
-            .sum(1)
-            .to(a.dtype)
+        return reference_mxfp4_mxfp8_moe(
+            rank_tensors.hidden_states,
+            weights,
+            rank_tensors.topk_ids,
+            rank_tensors.topk_weights,
+            limit,
         )
 
     reference_activation = config.activation

@@ -265,19 +265,20 @@ def test_packed_loader_keeps_e8m0_codes_and_rejects_short_scale():
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-@pytest.mark.parametrize("tokens", [3, 73])
-def test_native_mxfp4_gfx950_matches_tp_sharded_reference(workspace_init, tp, tokens):
+@pytest.mark.parametrize(("tokens", "invariant"), [(3, False), (73, False), (73, True)])
+def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
+    workspace_init, monkeypatch, tp, tokens, invariant
+):
     if not RocmTritonMxfp4Mxfp8Experts._supports_current_device():
         pytest.skip("native MXFP4 experts require ROCm gfx950")
 
-    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
-        dequantize_mxfp4_e8m0,
-    )
-    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-        dequant_mxfp8_to_bf16,
-        mxfp8_e4m3_quantize,
+    import vllm.envs as envs
+    from tests.kernels.moe.modular_kernel_tools.common import (
+        WeightTensors,
+        reference_mxfp4_mxfp8_moe,
     )
 
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", invariant)
     torch.manual_seed(42)
     device = "cuda"
     e, h, full_i = 4, 96, 384  # local I=192/96; exercise masked K tails.
@@ -293,10 +294,6 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(workspace_init, tp, to
     s1 = torch.randint(119, 124, (e, full_i, h // 32), dtype=torch.uint8, device=device)
     s2 = torch.randint(119, 124, (e, h, full_i // 32), dtype=torch.uint8, device=device)
 
-    def qdq(a):
-        return dequant_mxfp8_to_bf16(*mxfp8_e4m3_quantize(a)).float()
-
-    x_qdq = qdq(x)
     moe = _clamped_moe_config(hidden=h, intermediate=full_i // tp)
     backend, experts = select_mxfp4_moe_backend(moe, activation_key=kMxfp8Dynamic)
     assert backend == BACKEND
@@ -322,17 +319,22 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(workspace_init, tp, to
             apply_router_weight_on_input=False,
         )
         assert isinstance(actual, torch.Tensor)
-        dense1 = dequantize_mxfp4_e8m0(q1, a1, torch.bfloat16).float()
-        dense2 = dequantize_mxfp4_e8m0(q2, a2, torch.bfloat16).float()
-        mapped = ids.clamp_min(0).long()
-        intermediate = torch.einsum("mh,mkih->mki", x_qdq, dense1[mapped]).bfloat16()
-        act = clamped_relu2(intermediate, 16.0, round_clamp=True)
-        act = qdq(act.flatten(0, 1)).reshape_as(act)
-        expected = (
-            (torch.einsum("mki,mkhi->mkh", act, dense2[mapped]) * weights[..., None])
-            .sum(dim=1)
-            .bfloat16()
+        expected = reference_mxfp4_mxfp8_moe(
+            x, WeightTensors(q1, q2, a1, a2), ids, weights, 16.0
         )
+        if invariant:
+            short = kernel.apply(
+                x[:3],
+                q1,
+                q2,
+                weights[:3],
+                ids[:3],
+                activation=moe.activation,
+                global_num_experts=e,
+                expert_map=None,
+                apply_router_weight_on_input=False,
+            )
+            torch.testing.assert_close(short, actual[:3], rtol=0, atol=0)
         torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.005)
         assert actual[-1].count_nonzero() == 0
         tp_actual.append(actual)

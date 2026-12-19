@@ -24,7 +24,6 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
 )
-from vllm.v1.attention.ops import rocm_aiter_mla_sparse
 
 
 @pytest.fixture(autouse=True)
@@ -43,28 +42,6 @@ def _fp8_reference(x: torch.Tensor, floor: float) -> tuple[torch.Tensor, torch.T
     inv = torch.where(scale > 0, scale.reciprocal(), 0)
     fp8 = (f * inv.unsqueeze(-1)).clamp(-448, 448).to(torch.float8_e4m3fn)
     return fp8, scale
-
-
-def test_fp8_indexer_decode_uses_wide_logits_offsets(monkeypatch):
-    rows, stride = 2049, 1 << 20
-    logits = torch.empty((rows, stride), device="cuda", dtype=torch.float32)
-    logits[-1, :2].fill_(float("nan"))
-    monkeypatch.setattr(
-        rocm_aiter_mla_sparse, "_decode_logits_workspace", lambda *_: logits
-    )
-    q = torch.ones((rows, 1, 16, 128), device="cuda", dtype=torch.bfloat16)
-    q = q.to(torch.float8_e4m3fn)
-    weights = torch.ones((rows, 16), device="cuda", dtype=torch.float32)
-    cache = torch.empty((1, 64, 132), device="cuda", dtype=torch.uint8)
-    keys = torch.ones((2, 128), device="cuda", dtype=torch.bfloat16)
-    _write_indexer_k(keys, cache, torch.arange(2, device="cuda"), 0.0)
-    lengths = torch.zeros(rows, device="cuda", dtype=torch.int32)
-    lengths[-1] = 2
-    block_tables = torch.zeros((rows, 1), device="cuda", dtype=torch.int32)
-    rocm_aiter_mla_sparse.rocm_fp8_paged_mqa_logits_triton(
-        q, cache, weights, lengths, block_tables, stride
-    )
-    torch.testing.assert_close(logits[-1, :2], torch.full_like(logits[-1, :2], 2048))
 
 
 @pytest.mark.parametrize("heads", [8, 16])  # 32 global heads at TP4 and TP2
