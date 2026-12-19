@@ -1632,6 +1632,59 @@ def test_video_backend_handles_broken_frames(monkeypatch: pytest.MonkeyPatch):
         )
 
 
+def test_opencv_decode_frame_limit_respected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A video at the configured frame limit loads successfully."""
+    video_bytes = _tiny_opencv_video_bytes(tmp_path, num_frames=20)
+    monkeypatch.setenv("VLLM_MAX_VIDEO_DECODE_FRAMES", "20")
+    opencv_decoders._reset_decode_pool()
+    try:
+        frames, metadata = VideoBackend.load_bytes(
+            video_bytes, num_frames=8, backend="opencv"
+        )
+    finally:
+        opencv_decoders._reset_decode_pool()
+    assert frames.shape[0] == 8
+    assert metadata["total_num_frames"] == 20
+
+
+@pytest.mark.parametrize("frame_recovery", [False, True])
+def test_opencv_decode_frame_limit_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frame_recovery: bool
+):
+    """Uniform sampling must walk up to the last source frame."""
+    video_bytes = _tiny_opencv_video_bytes(tmp_path, num_frames=20)
+    monkeypatch.setenv("VLLM_MAX_VIDEO_DECODE_FRAMES", "5")
+    opencv_decoders._reset_decode_pool()
+    try:
+        with pytest.raises(ValueError, match="VLLM_MAX_VIDEO_DECODE_FRAMES"):
+            VideoBackend.load_bytes(
+                video_bytes,
+                num_frames=8,
+                backend="opencv",
+                frame_recovery=frame_recovery,
+            )
+    finally:
+        opencv_decoders._reset_decode_pool()
+
+
+def test_opencv_decode_frame_limit_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("VLLM_MAX_VIDEO_DECODE_FRAMES", "0")
+    opencv_decoders._reset_decode_pool()
+    try:
+        frames, _ = VideoBackend.load_bytes(
+            _tiny_opencv_video_bytes(tmp_path, num_frames=20),
+            num_frames=8,
+            backend="opencv",
+        )
+        assert frames.shape[0] == 8
+    finally:
+        opencv_decoders._reset_decode_pool()
+
+
 @pytest.mark.parametrize(
     "make_video",
     [create_long_gop_video, create_live_webm_video, create_raw_h264_video],
