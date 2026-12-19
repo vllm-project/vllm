@@ -583,6 +583,16 @@ def reconstruct_serializable_fn_from_mega_artifact(
     return fn
 
 
+def rank_cache_dir_name(vllm_config: VllmConfig) -> str:
+    """Per-rank cache subdirectory. Inductor code hardcodes its device index, so
+    the same rank on another device (e.g. a second Ray replica) gets its own."""
+    parallel_config = vllm_config.parallel_config
+    name = f"rank_{parallel_config.rank}_{parallel_config.data_parallel_index}"
+    if envs.VLLM_COMPILE_ON_ONE_RANK or not torch.accelerator.is_available():
+        return name
+    return f"{name}_device_{torch.accelerator.current_device_index()}"
+
+
 def aot_compile_hash_factors(vllm_config: VllmConfig) -> list[str]:
     factors = []
     # 0/1. factors come from env and vllm config.
