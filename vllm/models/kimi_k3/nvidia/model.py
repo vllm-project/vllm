@@ -25,8 +25,11 @@ from vllm.model_executor.layers.fused_moe import (
 )
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP4,
+    MEGA_MOE_MXFP8,
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
+    MegaMoEWeightSpec,
+    _matches_weight_spec,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
@@ -85,6 +88,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
     WeightsMapper,
+    extract_layer_index,
     init_vllm_registered_model,
     is_pp_missing_parameter,
     make_layers,
@@ -414,6 +418,159 @@ def mega_moe_expert_counts(
     return num_redundant_experts, num_physical_experts, num_physical_experts // ep_size
 
 
+def _pair_or_none(t: torch.Tensor | None, chunks: int) -> list[torch.Tensor | None]:
+    """`t` split into `chunks`, or a list of Nones."""
+    return [None] * chunks if t is None else list(t.chunk(chunks))
+
+
+class KimiK3MegaMoEExperts(DeepGemmMegaMoEExperts):
+    """K3.1's MegaMoE experts, fusing the shared expert across the latent split.
+
+    The routed experts run at the 3584-wide latent while the shared expert
+    reads the 7168-wide un-projected hidden states, so the fused launch takes
+    the shared input as a second forward-time tensor (`shared_x`) and returns
+    its output beside the routed latent. BF16 shared checkpoints (the MXFP4
+    ones) are quantized to MXFP8 as they load, like the online path; the
+    NVFP4 checkpoint ships MXFP8 shared weights and loads directly.
+    """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        *,
+        shared_intermediate_size: int,
+        **kwargs,
+    ):
+        self._shared_intermediate_size = shared_intermediate_size
+        super().__init__(vllm_config, **kwargs)
+
+    def _fusable_shared_experts(
+        self, shared_experts: nn.Module | None
+    ) -> tuple[int, MegaMoEWeightSpec | None]:
+        """Fuse an unsharded shared expert whenever the kernel takes it.
+
+        The base-class width checks assume the shared MLP lives in the routed
+        hidden space; K3.1's shared expert spans the full hidden size, so the
+        gate_up/down shapes and the intermediate multiple decide. BF16 shared
+        weights fuse through the load-time MXFP8 requant, so either checkpoint
+        precision (BF16, MXFP8) arms.
+        """
+        if shared_experts is None:
+            return 0, None
+        gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
+        s = self._shared_intermediate_size
+        unsharded = (
+            tuple(gate_up.weight.shape) == (2 * s, self.shared_hidden_size)
+            and tuple(down.weight.shape) == (self.shared_hidden_size, s)
+            and not s % self.intermediate_size
+        )
+        if not unsharded:
+            logger.warning_once(
+                "Kimi K3.1 shared expert is TP/SP-sharded or misshaped "
+                f"(gate_up {tuple(gate_up.weight.shape)}, down "
+                f"{tuple(down.weight.shape)}); running it beside the MegaMoE "
+                "launch."
+            )
+            return 0, None
+        mxfp8 = MEGA_MOE_MXFP8.routed
+        if all(lin.weight.dtype == torch.bfloat16 for lin in (gate_up, down)):
+            # BF16 shared weights requantize to MXFP8 at load; only a format
+            # whose shared spec is that layout can fuse them.
+            spec = mxfp8 if mxfp8 in self.weight_format.shared else None
+        else:
+            spec = next(
+                (
+                    spec
+                    for spec in self.weight_format.shared
+                    if all(_matches_weight_spec(lin, spec) for lin in (gate_up, down))
+                ),
+                None,
+            )
+        if spec is not None and not self._kernel_fuses_shared_experts(spec):
+            spec = None
+        if spec is None:
+            logger.warning_once(
+                "Kimi K3.1 fused shared expert unavailable on this DeepGEMM "
+                "build; running the shared MLP beside the MegaMoE launch."
+            )
+        return (s // self.intermediate_size if spec is not None else 0), spec
+
+    def load_shared_expert_weights(
+        self, name: str, loaded_weight: torch.Tensor
+    ) -> set[str]:
+        """Load one `.shared_experts.*` tensor into the fused shared
+        parameters and return their names.
+
+        The checkpoint names the projections `gate_up_proj` / `gate_proj` /
+        `up_proj` / `down_proj` (plus `weight_scale` variants); BF16 tensors
+        (the MXFP4 checkpoints) are quantized to the shared spec's MXFP8 on
+        the way in.
+        """
+        values, scales = loaded_weight, None
+        if (
+            self.shared_spec == MEGA_MOE_MXFP8.routed
+            and loaded_weight.dtype == torch.bfloat16
+        ):
+            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+                mxfp8_e4m3_quantize,
+            )
+
+            device = self.shared_l1_weight.device
+            values, scales = mxfp8_e4m3_quantize(
+                loaded_weight.to(device, torch.bfloat16).contiguous()
+            )
+        prefix = f"{name.partition('.shared_experts.')[0]}.experts"
+        if ".gate_up_proj." in name:
+            shards = zip(("w1", "w3"), values.chunk(2), _pair_or_none(scales, 2))
+        elif ".gate_proj." in name or ".up_proj." in name:
+            shards = (("w1" if ".gate_proj." in name else "w3", values, scales),)
+        elif ".down_proj." in name:
+            return self._load_shared_shard(name, "shared_l2", values, scales, prefix)
+        else:
+            raise ValueError(f"Unexpected shared-expert tensor: {name}")
+        loaded = set()
+        for shard_id, shard, shard_scale in shards:
+            shard_name = (
+                name.replace("gate_up_proj", shard_id)
+                .replace("gate_proj", "w1")
+                .replace("up_proj", "w3")
+            )
+            loaded.update(
+                self._load_shared_shard(
+                    shard_name, "shared_l1", shard, shard_scale, prefix
+                )
+            )
+        return loaded
+
+    def _load_shared_shard(
+        self,
+        name: str,
+        param: str,
+        values: torch.Tensor,
+        scales: torch.Tensor | None,
+        prefix: str,
+    ) -> set[str]:
+        """Write one shared shard (and its requant scale) in the kernel layout.
+
+        A `weight_scale` checkpoint name marks `values` itself as the scale of
+        an already-quantized shared expert; otherwise `scales` carries the
+        requant path's block scales beside the `values` weight.
+        """
+        if "weight_scale" in name:
+            self.shared_weight_loader(
+                getattr(self, f"{param}_weight_scale"), values, name
+            )
+            return {f"{prefix}.{param}_weight_scale"}
+        self.shared_weight_loader(getattr(self, f"{param}_weight"), values, name)
+        loaded = {f"{prefix}.{param}_weight"}
+        if scales is not None:
+            self.shared_weight_loader(
+                getattr(self, f"{param}_weight_scale"), scales, name + "_scale"
+            )
+            loaded.add(f"{prefix}.{param}_weight_scale")
+        return loaded
+
+
 class KimiMoE(nn.Module):
     def __init__(
         self,
@@ -525,6 +682,7 @@ class KimiMoE(nn.Module):
             )
         else:
             self.shared_experts = None
+            shared_intermediate_size = 0
 
         self.routed_expert_down_proj: ReplicatedLinear | None
         self.routed_expert_norm: RMSNorm | None
@@ -601,7 +759,7 @@ class KimiMoE(nn.Module):
             if use_sequence_parallel:
                 # The layer only sees this rank's shard of the batch.
                 max_num_tokens = cdiv(max_num_tokens, self.tp_size)
-            self.experts = DeepGemmMegaMoEExperts(
+            self.experts = KimiK3MegaMoEExperts(
                 vllm_config,
                 max_num_tokens=max_num_tokens,
                 num_experts=self.n_physical_experts,
@@ -617,8 +775,13 @@ class KimiMoE(nn.Module):
                     beta=activation_situ_linear_beta or 0.0,
                 ),
                 weight_format=MEGA_MOE_MXFP4,
+                shared_experts=self.shared_experts,
+                shared_hidden_size=hidden_size,
+                shared_intermediate_size=shared_intermediate_size,
                 prefix=f"{prefix}.experts",
             )
+            if self.experts.has_fused_shared_experts:
+                self.shared_experts = None
         else:
             self.experts = FusedMoEFactory(
                 shared_experts=self.shared_experts,
@@ -773,13 +936,24 @@ class KimiMoE(nn.Module):
         if self.use_mega_moe:
             assert self.routed_output_transform is not None
             assert topk_ids is not None
-            # The shared expert reads the un-projected hidden states, so it
-            # stays outside the latent-space MegaMoE launch.
+            if self.experts.has_fused_shared_experts:
+                # The fused launch also ran the shared expert on the
+                # un-projected hidden states; its per-rank output is the
+                # up-projection's residual, so the add rides the GEMM epilogue.
+                routed, shared_output = self.experts(
+                    routed_hidden_states,
+                    router_output,
+                    topk_ids,
+                    shared_x=hidden_states,
+                )
+                return self.routed_output_transform(
+                    routed, residual=shared_output
+                ).view(num_tokens, hidden_size)
+            # The shared expert runs beside the launch and folds into the
+            # up-projection's beta-add epilogue.
             final_hidden_states = self.experts(
                 routed_hidden_states, router_output, topk_ids
             )
-            # The shared output is folded into the up-projection GEMM's beta-add
-            # epilogue, so combining the two branches costs no extra kernel.
             shared_output = (
                 self.shared_experts(hidden_states)
                 if self.shared_experts is not None
@@ -1441,6 +1615,17 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             return hidden_states, aux_hidden_states
         return hidden_states
 
+    def _fused_mega_experts(self, name: str) -> KimiK3MegaMoEExperts | None:
+        """The named layer's MegaMoE experts if they fused the shared expert."""
+        layer = self.layers[extract_layer_index(name)]
+        experts = getattr(getattr(layer, "mlp", None), "experts", None)
+        if (
+            isinstance(experts, KimiK3MegaMoEExperts)
+            and experts.has_fused_shared_experts
+        ):
+            return experts
+        return None
+
     def load_weights(
         self,
         weights: Iterable[
@@ -1534,6 +1719,17 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 # Models trained using ColossalAI may include these tensors in
                 # the checkpoint. Skip them.
                 continue
+            if ".block_sparse_moe.shared_experts." in name:
+                # A fused MegaMoE layer owns the shared weights; otherwise
+                # they load into the standalone shared MLP below.
+                if is_pp_missing_parameter(name, self):
+                    continue
+                experts = self._fused_mega_experts(name)
+                if experts is not None:
+                    loaded_params.update(
+                        experts.load_shared_expert_weights(name, loaded_weight)
+                    )
+                    continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
