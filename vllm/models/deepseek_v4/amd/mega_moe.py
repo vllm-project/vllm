@@ -12,7 +12,7 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
-from vllm.distributed import get_ep_group
+from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
@@ -444,6 +444,14 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         raise ValueError(
             f"{num_tokens} tokens exceeds MegaMoE capacity {self.max_num_tokens}"
         )
+
+    @property
+    def eplb_tile_m_hint(self) -> int | None:
+        return None
+
+    @property
+    def eplb_route_copies(self) -> int:
+        return get_tensor_model_parallel_world_size()
 
     def set_eplb_state(
         self,

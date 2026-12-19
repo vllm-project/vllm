@@ -617,6 +617,11 @@ class FusedMoEExperts(ABC):
         self.max_num_tokens = max_num_tokens
         self.num_dispatchers = num_dispatchers
 
+    @property
+    def eplb_tile_m_hint(self) -> int | None:
+        """Token tile size for EPLB cost estimates, if known."""
+        return None
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
         pass
 

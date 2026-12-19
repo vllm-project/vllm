@@ -15,8 +15,13 @@ from vllm.logger import init_logger
 from .eplb_utils import CpuGpuEvent, device_stream
 from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy import PhasedEplbStats
+from .policy.abstract import WindowContext, WindowPlan
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
-from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from .rebalance_execute import (
+    AsyncEplbLayerResult,
+    plan_packed_transfer,
+    transfer_layer,
+)
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
@@ -68,9 +73,27 @@ def run_rebalance_experts(
     eplb_state: "EplbState",
     physical_to_logical_map_cpu: torch.Tensor,
     stream: torch.Stream,
-) -> torch.Tensor:
+    group: ProcessGroup,
+) -> torch.Tensor | WindowPlan | None:
     assert model_state.eplb_stats is not None
     eplb_stats = model_state.eplb_stats
+    policy = eplb_state.policy_process or eplb_state.policy
+    if isinstance(eplb_stats, WindowContext):
+        planner = eplb_state.policy.window_planner
+        snapshot = model_state.window_snapshot
+        host = model_state.host_window
+        assert planner is not None and snapshot is not None and host is not None
+        with device_stream(stream):
+            host.copy_(snapshot, non_blocking=True)
+            if stream is not None:
+                stream.synchronize()
+        return planner.plan(
+            host,
+            physical_to_logical_map_cpu,
+            ctx=eplb_stats,
+            group=group,
+            solve=policy.rebalance_experts,
+        )
 
     # Move the global expert load window to CPU for computation.
     with device_stream(stream):
@@ -81,8 +104,6 @@ def run_rebalance_experts(
             eplb_stats.prefill_expert_load_window = (
                 eplb_stats.prefill_expert_load_window.cpu()
             )
-    # Compute new expert mappings for the model
-    policy = eplb_state.policy_process or eplb_state.policy
     new_physical_to_logical_map = policy.rebalance_experts(
         eplb_stats,
         physical_to_logical_map_cpu,
@@ -98,15 +119,17 @@ def transfer_run_periodically(
     is_profile: bool = False,
 ) -> None:
     rank = get_eplb_group().device_group.rank()
-    while not state.async_worker_stop.is_set():
+    while True:
         if not state.rearrange_event.wait_for_record(timeout=0.1):
+            if state.async_worker_stop.is_set():
+                return
             continue
         # Preserve the signal's epoch even if waiting on the device fails.
         reset_epoch = state.rearrange_epoch
         eplb_cpu_group = state.rearrange_cpu_group
         try:
             state.rearrange_event.wait_on_device(stream)
-            if state.async_worker_stop.is_set():
+            if state.async_worker_stop.is_set() and state.policy.window_planner is None:
                 return
             # rearrange() records the group only under fault tolerance.
             if eplb_cpu_group is None:
@@ -154,23 +177,50 @@ def _transfer_cycle(
         t_start = time.perf_counter()
         physical_to_logical_map_cpu = None
         policy_error = None
+        pack_layers = False
         new_physical_to_logical_map = None
-        if state.ft_reset_epoch == reset_epoch and not state.async_worker_stop.is_set():
+        logical_load = None
+        ready = (
+            state.ft_reset_epoch == reset_epoch and not state.async_worker_stop.is_set()
+        )
+        if isinstance(model_state.eplb_stats, WindowContext):
+            # All ranks must enter the window collectives or skip them together.
+            if (
+                state.ft_reset_epoch != reset_epoch
+                and eplb_cpu_group is not get_eplb_group().cpu_group
+            ):
+                return
+            vote = torch.tensor(int(ready), device="cpu")
+            torch.distributed.all_reduce(vote, group=eplb_cpu_group)
+            ready = vote.item() == eplb_cpu_group.size()
+        if ready:
             # Snapshot the physical_to_logical_map (synchronized with
             # rearrange_event) and copy it to CPU
             with device_stream(stream):
                 physical_to_logical_map_cpu = model_state.physical_to_logical_map.cpu()
             try:
-                new_physical_to_logical_map = run_rebalance_experts(
-                    model_state, state, physical_to_logical_map_cpu, stream
+                result = run_rebalance_experts(
+                    model_state,
+                    state,
+                    physical_to_logical_map_cpu,
+                    stream,
+                    eplb_cpu_group,
                 )
+                if isinstance(result, WindowPlan):
+                    pack_layers = communicator.supports_packed and not is_profile
+                    new_physical_to_logical_map = result.new_map
+                    with device_stream(stream):
+                        logical_load = result.logical_load.to(
+                            model_state.last_expert_load.device, non_blocking=True
+                        )
+                else:
+                    new_physical_to_logical_map = result
             except EplbPolicyProcessError as exc:
                 policy_error = exc
 
         migration_batches_by_layer = None
         if (
-            policy_error is None
-            and new_physical_to_logical_map is not None
+            new_physical_to_logical_map is not None
             and state.ft_reset_epoch == reset_epoch
             and not state.async_worker_stop.is_set()
             and state.parallel_config.eplb_config.migration_batching_enabled
@@ -189,12 +239,7 @@ def _transfer_cycle(
                     new_physical_to_logical_map.numpy(),
                 )
 
-        # Execute one EPLB layer transfer per model forward pass. Each iteration
-        # of this loop will copy the new set of expert weights into
-        # model_state.expert_buffer, which will be consumed by the main thread in
-        # move_to_workspace.
-        # We sync the rebalanced flag across ranks before each iteration so
-        # all ranks make a coordinated decision to continue or stop.
+        # Coordinate one buffer transfer per forward pass across all ranks.
         while layer_idx < num_layers:
             # Preserve the rearrangement epoch and group so stale work joins
             # cancellation on its old group only while that group is current.
@@ -212,7 +257,7 @@ def _transfer_cycle(
                         model_state.rebalanced
                         and state.ft_reset_epoch == reset_epoch
                         and not stopping
-                        and policy_error is None
+                        and new_physical_to_logical_map is not None
                     ),
                     int(policy_error is not None and not stopping),
                 ],
@@ -243,27 +288,37 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
-            transfer_metadata = transfer_layer(
-                old_layer_indices=physical_to_logical_map_cpu[layer_idx],
-                new_layer_indices=new_physical_to_logical_map[layer_idx],
-                expert_weights=model_state.model.expert_weights[layer_idx],
-                expert_weights_buffer=model_state.expert_buffer,
-                communicator=communicator,
-                ep_group=eplb_group,
-                is_profile=is_profile,
-                stream=stream,
-                layer_idx=layer_idx,
-                enable_migration_batching=(
-                    state.parallel_config.eplb_config.migration_batching_enabled
-                ),
-                migration_batches=(
-                    # This is only the current layer's schedule; it does not
-                    # combine transfers from different layers.
-                    migration_batches_by_layer[layer_idx]
-                    if migration_batches_by_layer is not None
-                    else None
-                ),
-            )
+            first_layer = layer_idx == 0
+            if pack_layers and migration_batches_by_layer is None:
+                transfer_metadata = plan_packed_transfer(
+                    physical_to_logical_map_cpu,
+                    new_physical_to_logical_map,
+                    layer_idx,
+                    ep_rank,
+                    model_state.expert_buffer[0].shape[0],
+                )
+                communicator.execute_packed(
+                    transfer_metadata, model_state.model.expert_weights
+                )
+                layer_idx += len(transfer_metadata.physical_to_logical) - 1
+            else:
+                transfer_metadata = transfer_layer(
+                    old_layer_indices=physical_to_logical_map_cpu[layer_idx],
+                    new_layer_indices=new_physical_to_logical_map[layer_idx],
+                    expert_weights=model_state.model.expert_weights[layer_idx],
+                    expert_weights_buffer=model_state.expert_buffer,
+                    communicator=communicator,
+                    ep_group=eplb_group,
+                    is_profile=is_profile,
+                    stream=stream,
+                    layer_idx=layer_idx,
+                    enable_migration_batching=migration_batches_by_layer is not None,
+                    migration_batches=(
+                        migration_batches_by_layer[layer_idx]
+                        if migration_batches_by_layer is not None
+                        else None
+                    ),
+                )
 
             # Wait until all writes to expert_buffer have finished before making the
             # AsyncEplbLayerResult visible to the main thread.
@@ -275,6 +330,8 @@ def _transfer_cycle(
             if state.async_worker_stop.is_set():
                 return
             if state.ft_reset_epoch == reset_epoch:
+                if first_layer and logical_load is not None:
+                    model_state.last_expert_load = logical_load
                 # This event guarantees that expert_buffer will not be overwritten by
                 # subsequent iterations of this loop until the main thread has consumed
                 # it. Record is called by the main thread after move_from_buffer().
