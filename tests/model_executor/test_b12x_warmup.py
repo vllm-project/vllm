@@ -165,7 +165,17 @@ def test_b12x_warmup_units_cover_token_counts(
     assert unit.key[-1] == torch.bfloat16
 
 
-def test_b12x_mxfp8_warmup_unit(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("out_features", "expected_ms"),
+    [
+        # Small weights are planned with 16 rows, as in apply_weights.
+        (256, [16, 16]),
+        (16384, [1, 8]),
+    ],
+)
+def test_b12x_mxfp8_warmup_unit(
+    monkeypatch, out_features: int, expected_ms: list[int]
+) -> None:
     import vllm.model_executor.kernels.linear.mxfp8.b12x as b12x_mod
 
     calls = []
@@ -184,7 +194,7 @@ def test_b12x_mxfp8_warmup_unit(monkeypatch) -> None:
     packed_weight = SimpleNamespace(
         in_features=128,
         padded_in_features=128,
-        out_features=256,
+        out_features=out_features,
         weight=SimpleNamespace(values=torch.empty(1)),
     )
     layer = SimpleNamespace(b12x_mxfp8_packed_weight=packed_weight)
@@ -194,7 +204,7 @@ def test_b12x_mxfp8_warmup_unit(monkeypatch) -> None:
     unit.compile()
 
     assert [args[0].shape for args, _ in calls] == [(1, 128), (8, 128)]
-    assert [kwargs["expected_m"] for _, kwargs in calls] == [1, 8]
+    assert [kwargs["expected_m"] for _, kwargs in calls] == expected_ms
 
 
 def test_b12x_tensor_fp8_warmup_unit(monkeypatch) -> None:

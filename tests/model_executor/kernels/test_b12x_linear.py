@@ -639,6 +639,55 @@ def test_b12x_mxfp8_apply_uses_packed_weight(monkeypatch) -> None:
     assert expected_m == 6
 
 
+@pytest.mark.parametrize(
+    ("out_features", "in_features", "rows", "expected"),
+    [
+        # Small weights skip A16 (flashinfer-ai/flashinfer#11043).
+        (320, 2560, 1, 16),
+        (320, 2560, 4, 16),
+        (2560, 160, 8, 16),
+        (1024, 1024, 4, 16),
+        (128, 2560, 4, 16),
+        # Already above the A16 row limit.
+        (320, 2560, 32, 32),
+        # Narrower than one 128-column tile: A16 stays.
+        (24, 2560, 4, 4),
+        (127, 1024, 4, 4),
+        # Large weights: A16 stays.
+        (4096, 2560, 4, 4),
+        (1025, 1024, 4, 4),
+    ],
+)
+def test_b12x_mxfp8_small_weights_skip_a16(
+    monkeypatch, out_features: int, in_features: int, rows: int, expected: int
+) -> None:
+    import vllm.model_executor.kernels.linear.mxfp8.b12x as b12x_mod
+
+    calls = []
+
+    def mxfp8_linear(source, packed_weight, *, bias=None, expected_m=None):
+        del bias
+        calls.append(expected_m)
+        return source.new_zeros((source.shape[0], packed_weight.out_features))
+
+    monkeypatch.setattr(
+        b12x_mod,
+        "_import_b12x_mxfp8",
+        lambda: types.SimpleNamespace(mm=mxfp8_linear),
+    )
+
+    layer = torch.nn.Module()
+    layer.b12x_mxfp8_packed_weight = types.SimpleNamespace(
+        out_features=out_features, in_features=in_features
+    )
+    x = torch.empty((rows, in_features), dtype=torch.bfloat16)
+    kernel = object.__new__(B12xMxfp8LinearKernel)
+
+    kernel.apply_weights(layer, x)
+
+    assert calls == [expected]
+
+
 def test_b12x_block_fp8_apply_uses_b12x_recipe_api(monkeypatch) -> None:
     import vllm.model_executor.kernels.linear.fp8.b12x as b12x_mod
 

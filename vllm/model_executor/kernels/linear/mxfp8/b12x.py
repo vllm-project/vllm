@@ -20,6 +20,30 @@ from vllm.utils.torch_utils import current_stream
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
+# b12x runs MXFP8 calls planned for 8 rows or fewer with BF16 activations
+# (A16). On SM12x the A16 GEMM can return wrong values: the UE8M0 scale
+# conversion `cvt.rn.bf16x2.ue8m0x2` gives a wrong factor in some lanes
+# (flashinfer-ai/flashinfer#11043). Planning small weights with at least
+# 16 rows makes b12x quantize the activations to MXFP8 instead (the path it
+# already takes above 8 rows), which does not use that conversion. Weights
+# narrower than one 128-column tile keep their plan, since A16 was measurably
+# faster there, and so do weights above the element cap.
+# TODO: remove once the FlashInfer pin includes flashinfer-ai/flashinfer#11043.
+_A16_WORKAROUND_MIN_ROWS = 16
+_A16_WORKAROUND_MIN_OUT_FEATURES = 128
+_A16_WORKAROUND_MAX_WEIGHT_ELEMENTS = 1 << 20
+
+
+def _b12x_mxfp8_expected_m(rows: int, packed_weight) -> int:
+    rows = max(1, int(rows))
+    out_features = int(packed_weight.out_features)
+    if out_features < _A16_WORKAROUND_MIN_OUT_FEATURES:
+        return rows
+    weight_elements = out_features * int(packed_weight.in_features)
+    if weight_elements > _A16_WORKAROUND_MAX_WEIGHT_ELEMENTS:
+        return rows
+    return max(rows, _A16_WORKAROUND_MIN_ROWS)
+
 
 def _apply_b12x_mxfp8_packed_linear(
     layer: torch.nn.Module,
@@ -37,7 +61,7 @@ def _apply_b12x_mxfp8_packed_linear(
         input_2d,
         packed_weight,
         bias=bias,
-        expected_m=max(1, int(input_2d.shape[0])),
+        expected_m=_b12x_mxfp8_expected_m(input_2d.shape[0], packed_weight),
     )
     return output.view(*output_shape)
 
@@ -125,7 +149,7 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                 mxfp8.mm(
                     source,
                     packed_weight,
-                    expected_m=max(1, int(tokens)),
+                    expected_m=_b12x_mxfp8_expected_m(tokens, packed_weight),
                     stream=current_stream().cuda_stream,
                 )
 
