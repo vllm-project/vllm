@@ -179,6 +179,49 @@ def test_hunyuan_a13b_tool_parser_streaming(model_deltas, expected_tool_calls):
     assert reconstructor.tool_calls == expected_tool_calls
 
 
+PARALLEL_TOOL_CALLS_OUTPUT = (
+    '<tool_calls>[{"name":"get_weather","arguments":{"city":"Beijing"}},'
+    '{"name":"get_weather","arguments":{"city":"Hangzhou"}}]</tool_calls>'
+)
+
+PARALLEL_TOOL_CALLS_EXPECTED = [
+    make_tool_call("get_weather", {"city": "Beijing"}),
+    make_tool_call("get_weather", {"city": "Hangzhou"}),
+]
+
+
+def _chunk(text: str, size: int) -> list[str]:
+    """Split *text* into deltas of at most *size* characters."""
+    return [text[i : i + size] for i in range(0, len(text), size)]
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 3, 5, 7, 13, len(PARALLEL_TOOL_CALLS_OUTPUT)])
+def test_hunyuan_a13b_parallel_streaming_multitoken(chunk_size):
+    """Regression test for #73522: multi-token deltas must not drop or
+    truncate parallel tool-call arguments."""
+    mock_tokenizer = MagicMock()
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("hunyuan_a13b")(
+        mock_tokenizer
+    )
+    deltas = _chunk(PARALLEL_TOOL_CALLS_OUTPUT, chunk_size)
+    reconstructor = run_tool_extraction_streaming(
+        tool_parser, deltas, assert_one_tool_per_delta=False
+    )
+
+    assert len(reconstructor.tool_calls) == 2, (
+        f"Expected 2 tool calls, got {len(reconstructor.tool_calls)}"
+    )
+    for i, expected in enumerate(PARALLEL_TOOL_CALLS_EXPECTED):
+        actual = reconstructor.tool_calls[i]
+        assert actual.function.name == expected.function.name
+        assert json.loads(actual.function.arguments) == json.loads(
+            expected.function.arguments
+        ), (
+            f"Tool {i} arguments mismatch: "
+            f"{actual.function.arguments!r} != {expected.function.arguments!r}"
+        )
+
+
 def test_hunyuan_a13b_tool_parser_non_ascii():
     mock_tokenizer = MagicMock()
     tool_parser: ToolParser = ToolParserManager.get_tool_parser("hunyuan_a13b")(
