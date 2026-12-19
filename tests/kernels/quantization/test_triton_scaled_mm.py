@@ -230,3 +230,34 @@ def test_triton_int8_linear_asymmetric_matches_exact(M, static):
     acc = (x_q.double() - x_zp.double()) @ w_q.double()
     ref = x_s.double().reshape(-1, 1) * acc * w_s.double().T
     torch.testing.assert_close(out, ref.to(out.dtype), rtol=2**-7, atol=0)
+
+
+@pytest.mark.parametrize("in_dtype", get_8bit_types())
+@pytest.mark.parametrize("layout", ["2d_col_slice", "1d_strided"])
+def test_scaled_mm_strided_scales(in_dtype, layout):
+    set_random_seed(0)
+    M, N, K = 64, 128, 128
+    out_dtype = torch.bfloat16
+    is_fp = torch.tensor([1, 1], dtype=in_dtype).is_floating_point()
+    if is_fp:
+        a = (0.25 * torch.rand((M, K), dtype=torch.float32, device=device)).to(in_dtype)
+        b = (0.25 * torch.rand((K, N), dtype=torch.float32, device=device)).to(in_dtype)
+    else:
+        a = torch.randint(-32, 32, (M, K), dtype=in_dtype, device=device)
+        b = torch.randint(-32, 32, (K, N), dtype=in_dtype, device=device)
+
+    if layout == "2d_col_slice":
+        scale_a = (0.25 * torch.rand((M, 4), device=device))[:, :1]
+        scale_b = (0.25 * torch.rand((N, 3), device=device))[:, :1]
+    else:
+        scale_a = (0.25 * torch.rand((M * 2,), device=device))[::2]
+        scale_b = (0.25 * torch.rand((N * 3,), device=device))[::3]
+
+    assert scale_a.stride(0) > 1
+    assert scale_b.stride(0) > 1
+
+    out_strided = triton_scaled_mm(a, b, scale_a, scale_b, out_dtype)
+    out_contig = triton_scaled_mm(
+        a, b, scale_a.contiguous(), scale_b.contiguous(), out_dtype
+    )
+    torch.testing.assert_close(out_strided, out_contig, rtol=0, atol=0)
