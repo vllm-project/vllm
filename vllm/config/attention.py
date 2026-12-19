@@ -104,6 +104,16 @@ class AttentionConfig:
     checkpoint provides one, so values whose magnitude exceeds the FP8 maximum
     are clipped."""
 
+    rocm_aiter_fa_opus_prefill: bool = False
+    """If set, ROCM_AITER_FA runs the prefill attention of extends (the new
+    tokens and each cached-context chunk) and of sliding-window layers on
+    AITER's OPUS BF16 varlen kernel (gfx950: MI350, MI355). Its full-attention
+    kernel rounds the scaled query to BF16, so results differ from the default
+    kernel at rounding level. Layers with ALiBi, sinks or a head size other
+    than 128, non-BF16 models, new prompts on full-attention layers, and
+    sliding-window calls whose window does not bound the KV keep AITER's
+    default kernel."""
+
     flashinfer_paged_backend: Literal["trtllm-gen", "cake"] = "trtllm-gen"
     """FlashInfer backend of the FLASHINFER backend's paged TRTLLM decode and
     prefill calls. Set to "cake" by `--attention-backend CAKE`."""

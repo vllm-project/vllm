@@ -402,6 +402,7 @@ def test_extend_warmup_skips_sliding_window_layers():
         sliding_window=(1023, 0),
         has_alibi=False,
         has_sinks=False,
+        opus=False,
     )
     assert keys == []
 
@@ -427,6 +428,7 @@ def test_extend_warmup_compiles_the_varlen_function(monkeypatch):
         sliding_window=(-1, -1),
         has_alibi=True,
         has_sinks=True,
+        opus=False,
     )
     kernel.compile_many(keys)
 
@@ -935,9 +937,31 @@ def test_aiter_fa_shared_kv_matches_reference(
 
 
 @pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
-@pytest.mark.parametrize("use_sinks", [True, False])
-def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_sinks):
-    """Extends whose cached context spans several chunks count each sink once."""
+@pytest.mark.parametrize(
+    "layer_kind, opus",
+    [
+        ("sinks", False),
+        ("full_attention", False),
+        *(
+            pytest.param(
+                kind,
+                True,
+                marks=pytest.mark.skipif(
+                    get_cdna_version() != 4, reason="OPUS needs gfx950"
+                ),
+            )
+            for kind in ("full_attention", "sliding_window")
+        ),
+    ],
+)
+def test_aiter_fa_chunked_extend_matches_reference(monkeypatch, layer_kind, opus):
+    """Extends whose cached context spans several chunks, next to a new prompt,
+    match the reference: sinks count once, and with `rocm_aiter_fa_opus_prefill`
+    full-attention and sliding-window layers stay correct."""
+    from unittest.mock import MagicMock
+
+    from aiter.ops import mha
+
     from tests.v1.attention.utils import (
         BatchSpec,
         create_common_attn_metadata,
@@ -960,21 +984,27 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
     # 4 chunks, with empty chunks 1-3 for the second request and 3 for the third.
     monkeypatch.setattr(rocm_aiter_fa, "_CP_TOKENS_PER_ITER_ROCM", 96)
     set_random_seed(42)
-    batch_spec = BatchSpec(seq_lens=[160, 48, 77], query_lens=[32, 16, 8])
+    batch_spec = BatchSpec(seq_lens=[160, 48, 77, 40], query_lens=[32, 16, 8, 40])
     num_blocks = 64
     # head_dim 64, as in gpt-oss: at 128, aiter < 0.1.28 routes bf16 varlen calls
-    # to its v3 kernel, which ignores sinks (ROCm/aiter#6906).
+    # to its v3 kernel, which ignores sinks (ROCm/aiter#6906). OPUS serves 128.
     config = create_vllm_config(
-        model_name="Qwen/Qwen2.5-0.5B-Instruct",
+        model_name="Qwen/Qwen3-0.6B" if opus else "Qwen/Qwen2.5-0.5B-Instruct",
         dtype="bfloat16",
         max_num_batched_tokens=1024,
     )
+    config.attention_config.rocm_aiter_fa_opus_prefill = opus
     num_heads = config.model_config.get_num_attention_heads(config.parallel_config)
     num_kv_heads = config.model_config.get_num_kv_heads(config.parallel_config)
     head_size = config.model_config.get_head_size()
     scale = head_size**-0.5
+    sliding_window = 32 if layer_kind == "sliding_window" else None
     # Sinks comparable to the softmax mass of the real keys.
-    sinks = torch.randn(num_heads, dtype=torch.float32) + 4.0 if use_sinks else None
+    sinks = (
+        torch.randn(num_heads, dtype=torch.float32) + 4.0
+        if layer_kind == "sinks"
+        else None
+    )
     with set_current_vllm_config(config):
         layer = Attention(
             num_heads,
@@ -982,6 +1012,7 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
             scale,
             num_kv_heads,
             cache_config=config.cache_config,
+            per_layer_sliding_window=sliding_window,
             prefix="layer",
             attn_backend=AiterFlashAttentionBackend,
             sinks=sinks,
@@ -998,9 +1029,10 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
         with torch.device("cpu"):
             metadata = builder.build(0, common)
     assert isinstance(layer.impl, AiterFlashAttentionImpl)
-    assert metadata.num_extends == 3
+    assert (metadata.num_extends, metadata.num_prefills) == (3, 1)
     assert metadata.extend_metadata is not None
-    assert metadata.extend_metadata.chunk_context_metadata.num_chunks == 4
+    if sliding_window is None:
+        assert metadata.extend_metadata.chunk_context_metadata.num_chunks == 4
 
     kv_cache = torch.empty(
         num_blocks, num_kv_heads, BLOCK_SIZE, 2 * head_size, dtype=torch.bfloat16
@@ -1023,9 +1055,15 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
         batch_spec.compute_num_tokens(), num_heads, head_size, dtype=torch.bfloat16
     )
     output = torch.empty_like(query)
+    # Non-vacuity guard for the flag: the OPUS kernel must run.
+    opus_calls = MagicMock(wraps=mha.fmha_fwd_bf16_opus_varlen_fwd)
+    if opus:
+        monkeypatch.setattr(mha, "fmha_fwd_bf16_opus_varlen_fwd", opus_calls)
     layer.impl.forward(
         layer, query, torch.cat(keys), torch.cat(values), kv_cache, metadata, output
     )
+    if opus:
+        assert opus_calls.called
     expected = ref_paged_attn(
         query,
         key_cache,
@@ -1034,6 +1072,7 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
         batch_spec.seq_lens,
         common.block_table_tensor,
         scale,
+        sliding_window=sliding_window,
         sinks=sinks,
     )
     torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
