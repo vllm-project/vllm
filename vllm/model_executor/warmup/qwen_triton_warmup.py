@@ -48,6 +48,7 @@ class _QwenGDNWarmupConfig:
     dt_bias: torch.Tensor
     state_stride_token: int
     state_dtype: torch.dtype
+    packed_gate_heads: int | None = None
     fused_spec_decode: bool = False
     # The FlashInfer prefill takes exp(g) straight from fused_post_conv_prep.
     post_conv_g_exp: bool = False
@@ -154,6 +155,14 @@ def _qwen_gdn_warmup_config(
             dt_bias=layer.dt_bias,
             state_stride_token=int(ssm_state.stride(0)),
             state_dtype=ssm_state.dtype,
+            # A replicated BA projection is split before slicing the local heads.
+            packed_gate_heads=(
+                None
+                if getattr(layer, "gqa_interleaved_layout", True)
+                else int(layer.num_v_heads)
+                if getattr(layer, "disable_tp_for_ba_proj", False)
+                else hv
+            ),
             fused_spec_decode=bool(
                 getattr(layer, "enable_fused_gdn_spec_decode", False)
             ),
@@ -301,23 +310,32 @@ def _warm_fused_sigmoid_gating_delta_rule_update_kernel(
     ssm_state_indices = torch.empty((1, 1), dtype=torch.int32, device=device)
     ssm_state_indices.zero_()
 
-    fused_sigmoid_gating_delta_rule_update(
-        A_log=config.a_log,
-        a=a,
-        b=b,
-        dt_bias=config.dt_bias,
-        q=q,
-        k=k,
-        v=v,
-        beta=1.0,
-        threshold=20.0,
-        initial_state=state,
-        inplace_final_state=True,
-        cu_seqlens=cu_seqlens,
-        ssm_state_indices=ssm_state_indices,
-        use_qk_l2norm_in_kernel=True,
-        is_kda=False,
-    )
+    # Gate row strides are constexpr. Keep the contiguous specialization
+    # and also compile the views returned by the flat BA projection.
+    gates = [(a, b)]
+    if config.packed_gate_heads is not None:
+        ba = q.new_empty((1, 2 * config.packed_gate_heads))
+        b_view, a_view = ba.chunk(2, dim=-1)
+        gates.append((a_view[:, : config.hv], b_view[:, : config.hv]))
+
+    for a, b in gates:
+        fused_sigmoid_gating_delta_rule_update(
+            A_log=config.a_log,
+            a=a,
+            b=b,
+            dt_bias=config.dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            beta=1.0,
+            threshold=20.0,
+            initial_state=state,
+            inplace_final_state=True,
+            cu_seqlens=cu_seqlens,
+            ssm_state_indices=ssm_state_indices,
+            use_qk_l2norm_in_kernel=True,
+            is_kda=False,
+        )
 
 
 def _warm_fused_gdn_decode_post_conv_mtp_kernel(

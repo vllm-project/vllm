@@ -15,8 +15,20 @@ from vllm.utils.torch_utils import set_random_seed
 DEVICE = current_platform.device_type
 
 
+def _make_gates(num_tokens, num_v_heads, dtype, packed):
+    if packed:
+        ba = torch.rand(num_tokens, 2 * num_v_heads, dtype=dtype)
+        b, a = ba.chunk(2, dim=-1)
+        return a, b
+    a = torch.rand(num_tokens, num_v_heads, dtype=dtype)
+    b = torch.rand(num_tokens, num_v_heads, dtype=dtype)
+    return a, b
+
+
 @pytest.mark.parametrize("tp_size", [1])
-@pytest.mark.parametrize("num_reqs", [1, 2, 4])
+@pytest.mark.parametrize(
+    "num_reqs,packed", [(1, False), (2, False), (4, False), (4, True)]
+)
 @pytest.mark.parametrize("num_k_heads", [16])
 @pytest.mark.parametrize("num_v_heads", [32])
 @pytest.mark.parametrize(
@@ -26,6 +38,7 @@ DEVICE = current_platform.device_type
 def test_fused_sigmoid_gating_delta_rule_update_non_spec(
     tp_size: int,
     num_reqs: int,
+    packed: bool,
     num_k_heads: int,
     num_v_heads: int,
     head_k_dim: int,
@@ -58,8 +71,7 @@ def test_fused_sigmoid_gating_delta_rule_update_non_spec(
 
     A_log = torch.rand(num_v_heads // tp_size, dtype=dtype)
     dt_bias = torch.rand(num_v_heads // tp_size, dtype=dtype)
-    a = torch.rand(num_tokens, num_v_heads, dtype=dtype)
-    b = torch.rand(num_tokens, num_v_heads, dtype=dtype)
+    a, b = _make_gates(num_tokens, num_v_heads, dtype, packed)
     # Entry 0 is reserved as NULL_BLOCK_ID (CUDA graph padding), so valid
     # state indices start at 1.
     ssm_state = torch.rand(
@@ -106,7 +118,9 @@ def test_fused_sigmoid_gating_delta_rule_update_non_spec(
 
 
 @pytest.mark.parametrize("tp_size", [1])
-@pytest.mark.parametrize("num_reqs", [1, 2, 4])
+@pytest.mark.parametrize(
+    "num_reqs,packed", [(1, False), (2, False), (4, False), (4, True)]
+)
 @pytest.mark.parametrize("num_k_heads", [16])
 @pytest.mark.parametrize("num_v_heads", [32])
 @pytest.mark.parametrize(
@@ -117,6 +131,7 @@ def test_fused_sigmoid_gating_delta_rule_update_non_spec(
 def test_fused_sigmoid_gating_delta_rule_update_spec(
     tp_size: int,
     num_reqs: int,
+    packed: bool,
     num_k_heads: int,
     num_v_heads: int,
     head_k_dim: int,
@@ -149,8 +164,7 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
 
     A_log = torch.rand(num_v_heads // tp_size, dtype=dtype)
     dt_bias = torch.rand(num_v_heads // tp_size, dtype=dtype)
-    a = torch.rand(num_tokens, num_v_heads, dtype=dtype)
-    b = torch.rand(num_tokens, num_v_heads, dtype=dtype)
+    a, b = _make_gates(num_tokens, num_v_heads, dtype, packed)
     # Entry 0 is reserved as NULL_BLOCK_ID (CUDA graph padding), so valid
     # state indices start at 1.
     ssm_state = torch.rand(
