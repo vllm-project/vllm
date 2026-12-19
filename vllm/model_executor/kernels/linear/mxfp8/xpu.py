@@ -13,6 +13,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
+    kMxfp8Static,
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
@@ -98,5 +99,52 @@ class XPUMxFp8LinearKernel(Mxfp8LinearKernel):
             x_scale,
             layer.weight_scale.t(),
             bias,
+        )
+        return out.reshape(out_shape)
+
+
+class XPUMxFp8W8A16LinearKernel(XPUMxFp8LinearKernel):
+    """MXFP8 W8A16 on XPU: oneDNN `fp8_gemm_w8a16` on unquantized activations.
+
+    It reuses the weight preparation of `XPUMxFp8LinearKernel` and skips the
+    activation quantization. It is listed after `XPUMxFp8LinearKernel`, so it
+    is only selected with `--linear-backend xpu_woq` or weight-only configs.
+    """
+
+    @classmethod
+    def _supports_quant_scheme(
+        cls, weight_key: QuantKey | None, activation_key: QuantKey | None
+    ) -> bool:
+        # Retain the existing A16 fallback for W8A8 checkpoints.
+        return weight_key == kMxfp8Static and activation_key in (None, kMxfp8Dynamic)
+
+    @classmethod
+    def executed_activation_key(
+        cls, activation_quant_key: QuantKey | None
+    ) -> QuantKey | None:
+        return None
+
+    def input_quant_key(self) -> QuantKey | None:
+        return None
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not current_platform.is_xpu():
+            return False, "XPUMxFp8W8A16 only supports XPU"
+        if not hasattr(torch.ops._xpu_C, "fp8_gemm_w8a16"):
+            return False, "vllm_xpu_kernels has no fp8_gemm_w8a16"
+        return True, None
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out_shape = x.shape[:-1] + (layer.weight.shape[0],)
+        out = torch.ops._xpu_C.fp8_gemm_w8a16(
+            x.reshape(-1, x.shape[-1]), layer.weight.t(), layer.weight_scale.t(), bias
         )
         return out.reshape(out_shape)

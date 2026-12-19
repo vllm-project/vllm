@@ -25,6 +25,8 @@ from vllm.model_executor.kernels.linear import (
     Mxfp8LinearLayerConfig,
     RocmDotScaledMxfp8LinearKernel,
     TorchMxFp8LinearKernel,
+    XPUMxFp8LinearKernel,
+    XPUMxFp8W8A16LinearKernel,
     init_mxfp8_linear_kernel,
 )
 from vllm.model_executor.layers.quantization.quark.schemes.quark_ocp_mx import (
@@ -247,6 +249,56 @@ def test_init_mxfp8_linear_kernel_rocm(weight_shape, expected_kernel_cls):
         kernel = init_mxfp8_linear_kernel(weight_shape=weight_shape)
 
     assert isinstance(kernel, expected_kernel_cls)
+
+
+@contextmanager
+def _patch_xpu_platform(linear_backend: str = "auto"):
+    """Patch the platform so kernel selection runs as on an XPU under
+    `linear_backend`, with both XPU MXFP8 kernels reporting as supported."""
+    with (
+        patch("vllm.model_executor.kernels.linear.current_platform") as platform,
+        patch(
+            "vllm.model_executor.kernels.linear._get_linear_backend",
+            return_value=linear_backend,
+        ),
+        patch.object(XPUMxFp8LinearKernel, "is_supported", return_value=(True, None)),
+        patch.object(
+            XPUMxFp8W8A16LinearKernel, "is_supported", return_value=(True, None)
+        ),
+    ):
+        platform._enum = PlatformEnum.XPU
+        yield
+
+
+@pytest.mark.parametrize(
+    ("linear_backend", "activation_key", "expected_kernel_cls"),
+    [
+        ("auto", kMxfp8Dynamic, XPUMxFp8LinearKernel),
+        ("xpu_woq", kMxfp8Dynamic, XPUMxFp8W8A16LinearKernel),
+        ("auto", None, XPUMxFp8W8A16LinearKernel),
+        ("xpu_woq", None, XPUMxFp8W8A16LinearKernel),
+    ],
+)
+def test_init_mxfp8_linear_kernel_xpu(
+    linear_backend, activation_key, expected_kernel_cls
+):
+    """W8A8 is the XPU default; W8A16 runs with xpu_woq or weight-only configs."""
+    with _patch_xpu_platform(linear_backend):
+        kernel = init_mxfp8_linear_kernel(
+            weight_shape=_SUPPORTED_SHAPE, activation_quant_key=activation_key
+        )
+
+    assert type(kernel) is expected_kernel_cls
+
+
+def test_init_mxfp8_linear_kernel_xpu_w8a16_strict(monkeypatch):
+    """W8A16 runs W8A8 requests unquantized, which strict mode forbids."""
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    with (
+        _patch_xpu_platform("xpu_woq"),
+        pytest.raises(ValueError, match="VLLM_STRICT_QUANT_SCHEME"),
+    ):
+        init_mxfp8_linear_kernel(weight_shape=_SUPPORTED_SHAPE)
 
 
 def test_init_mxfp8_linear_kernel_rocm_monokernel():
