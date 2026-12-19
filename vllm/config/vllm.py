@@ -1563,34 +1563,38 @@ class VllmConfig:
         if mode == "block" or not self.cache_config.enable_prefix_caching:
             return
         unsupported = None
-        kv_transfer_config = self.kv_transfer_config
+        transfer = self.kv_transfer_config
         if self.parallel_config.prefill_context_parallel_size > 1:
             unsupported = "prefill context parallelism"
-        elif kv_transfer_config is not None and kv_transfer_config.kv_connector:
-            # Lazy import to avoid circular dependencies
+        elif transfer is not None and transfer.kv_connector:
             from vllm.distributed.kv_transfer.kv_connector.factory import (
                 KVConnectorFactory,
             )
-            from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
-                MultiConnector,
-            )
 
-            connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
-            if not connector_cls.supports_snapshot_prefix_cache(kv_transfer_config):
-                role = kv_transfer_config.kv_role
-                unsupported = f"{connector_cls.__name__} with kv_role={role}"
-                if issubclass(connector_cls, MultiConnector):
-                    for child in kv_transfer_config.kv_connector_extra_config.get(
+            if KVConnectorFactory.supports_snapshot_prefix_cache(transfer):
+                return
+            unsupported = f"{transfer.kv_connector} with kv_role={transfer.kv_role}"
+            if mode == "snapshot":
+                # Name the concrete backend or offending child on explicit requests.
+                from vllm.distributed.kv_transfer.kv_connector.v1 import (
+                    multi_connector,
+                )
+
+                MultiConnector = multi_connector.MultiConnector
+                connector = KVConnectorFactory.get_connector_class(transfer)
+                unsupported = f"{connector.__name__} with kv_role={transfer.kv_role}"
+                if issubclass(connector, MultiConnector):
+                    for child in transfer.kv_connector_extra_config.get(
                         "connectors", []
                     ):
-                        child_config = MultiConnector._build_child_config(
-                            kv_transfer_config, child
-                        )
-                        child_cls = KVConnectorFactory.get_connector_class(child_config)
-                        if not child_cls.supports_snapshot_prefix_cache(child_config):
+                        config = MultiConnector._build_child_config(transfer, child)
+                        if not KVConnectorFactory.supports_snapshot_prefix_cache(
+                            config
+                        ):
+                            cls = KVConnectorFactory.get_connector_class(config)
                             unsupported = (
-                                f"{child_cls.__name__} with kv_role="
-                                f"{child_config.kv_role} in {connector_cls.__name__}"
+                                f"{cls.__name__} with kv_role={config.kv_role}"
+                                f" in {connector.__name__}"
                             )
                             break
         if unsupported is not None:

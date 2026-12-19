@@ -348,8 +348,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
         ]
         return bool(children) and all(
-            KVConnectorFactory.get_connector_class(c).supports_snapshot_prefix_cache(c)
-            for c in children
+            KVConnectorFactory.supports_snapshot_prefix_cache(c) for c in children
         )
 
     @classmethod
