@@ -109,3 +109,154 @@ def test_unified_decode_d256_matches_reference(query_group_size):
     assert quality["cos_sim"] > 0.98, quality
     assert quality["mean_abs"] < 0.08, quality
     assert quality["max_abs"] < 0.8, quality
+
+
+@pytest.mark.parametrize("sink_val", [None, float("-inf"), -10000.0])
+def test_unified_sliding_window_negative_logits_no_nan(sink_val):
+    """All-masked earlier tiles must keep M=-inf rather than clamping M=0.0.
+
+    Regression test: under sliding_window, later queries in a Q-block see an
+    all-masked earlier KV tile before their first valid tile. Clamping the
+    running max M to 0.0 causes exp(S - 0.0) underflow to 0 and NaN output
+    when the valid tile has strongly negative logits.
+    """
+    device = torch.device("cuda")
+    Hq, Hk, D = 8, 1, 256
+    block_size = 32
+    seq_len = 64
+    q_len = 8
+    sliding_window = 32
+    scale = D**-0.5
+
+    # Constant positive Q and negative K yield strongly negative logits (~ -6400)
+    # on valid keys, while constant V=1.5 makes the exact output 1.5.
+    query = torch.full((q_len, Hq, D), 20.0, dtype=torch.bfloat16, device=device)
+    key = torch.full((1, seq_len, Hk, D), -20.0, dtype=torch.bfloat16, device=device)
+    value = torch.full((1, seq_len, Hk, D), 1.5, dtype=torch.bfloat16, device=device)
+    kv_cache, block_table = _build_paged_cache(key, value, block_size)
+
+    seq_lens = torch.tensor([seq_len], dtype=torch.int32, device=device)
+    query_start_loc = torch.tensor([0, q_len], dtype=torch.int32, device=device)
+    sinks = (
+        torch.full((Hq,), sink_val, dtype=torch.float32, device=device)
+        if sink_val is not None
+        else None
+    )
+
+    out = ultraquant_unified_attention(
+        query=query,
+        kv_cache=kv_cache,
+        block_table=block_table,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+        scale=scale,
+        max_query_len=q_len,
+        max_seq_len=seq_len,
+        sliding_window=sliding_window,
+        sinks=sinks,
+    )
+    assert torch.isfinite(out).all(), f"Non-finite output: {out}"
+    torch.testing.assert_close(
+        out.float(), torch.full_like(out.float(), 1.5), atol=5e-2, rtol=5e-2
+    )
+
+
+def test_unified_sliding_window_prefill_matches_reference():
+    """Multi-token sliding-window prefill matches reference with negative logits."""
+    device = torch.device("cuda")
+    set_random_seed(0x5A17)
+
+    Hq, Hk, D = 8, 1, 256
+    block_size = 32
+    seq_len = 96
+    q_len = 8
+    sliding_window = 32
+    scale = D**-0.5
+
+    # Shift Q and K in opposite directions so dot products are strongly negative
+    # while keeping non-constant per-token variation across keys and values.
+    query = torch.randn(q_len, Hq, D, dtype=torch.bfloat16, device=device) + 4.0
+    key = torch.randn(1, seq_len, Hk, D, dtype=torch.bfloat16, device=device) - 4.0
+    value = torch.randn(1, seq_len, Hk, D, dtype=torch.bfloat16, device=device)
+    kv_cache, block_table = _build_paged_cache(key, value, block_size)
+
+    seq_lens = torch.tensor([seq_len], dtype=torch.int32, device=device)
+    query_start_loc = torch.tensor([0, q_len], dtype=torch.int32, device=device)
+
+    actual = ultraquant_unified_attention(
+        query=query,
+        kv_cache=kv_cache,
+        block_table=block_table,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+        scale=scale,
+        max_query_len=q_len,
+        max_seq_len=seq_len,
+        sliding_window=sliding_window,
+    )
+    assert torch.isfinite(actual).all()
+
+    context_len = seq_len - q_len
+    for qi in range(q_len):
+        abs_pos = context_len + qi
+        k_lo = max(0, abs_pos - sliding_window + 1)
+        k_hi = abs_pos + 1
+        expected_i = reference_ultraquant_attention(
+            query=query[qi : qi + 1],
+            key=key[:, k_lo:k_hi],
+            value=value[:, k_lo:k_hi],
+            scale=scale,
+        )
+        quality = _attention_quality(actual[qi : qi + 1], expected_i)
+        assert quality["cos_sim"] > 0.98, (qi, quality)
+        assert quality["mean_abs"] < 0.08, (qi, quality)
+
+
+@pytest.mark.parametrize("use_sinks", [False, True])
+def test_unified_3d_decode_sliding_window_matches_reference(use_sinks):
+    """3D split-KV decode path with sliding_window matches reference."""
+    device = torch.device("cuda")
+    set_random_seed(0x3D5A + int(use_sinks))
+
+    B, Hq, Hk, D = 1, 8, 1, 256
+    block_size = 32
+    seq_len = 1024
+    sliding_window = 64
+    scale = D**-0.5
+
+    query = torch.randn(B, Hq, D, dtype=torch.bfloat16, device=device) + 4.0
+    key = torch.randn(B, seq_len, Hk, D, dtype=torch.bfloat16, device=device) - 4.0
+    value = torch.randn_like(key)
+    kv_cache, block_table = _build_paged_cache(key, value, block_size)
+    seq_lens = torch.full((B,), seq_len, dtype=torch.int32, device=device)
+    # Match the sink scale to the shifted Q@K*scale (~ -256) so both sink and
+    # KV values carry nontrivial softmax weight.
+    sinks = (
+        torch.full((Hq,), -256.0, dtype=torch.float32, device=device)
+        if use_sinks
+        else None
+    )
+
+    actual = ultraquant_unified_attention(
+        query=query,
+        kv_cache=kv_cache,
+        block_table=block_table,
+        seq_lens=seq_lens,
+        query_start_loc=torch.arange(B + 1, dtype=torch.int32, device=device),
+        scale=scale,
+        max_query_len=1,
+        max_seq_len=seq_len,
+        sliding_window=sliding_window,
+        sinks=sinks,
+    )
+    expected = reference_ultraquant_attention(
+        query=query,
+        key=key[:, -sliding_window:],
+        value=value[:, -sliding_window:],
+        scale=scale,
+        sinks=sinks,
+    )
+    assert torch.isfinite(actual).all()
+    quality = _attention_quality(actual, expected)
+    assert quality["cos_sim"] > 0.98, quality
+    assert quality["mean_abs"] < 0.08, quality
