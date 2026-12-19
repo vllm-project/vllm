@@ -96,6 +96,24 @@ def _outside_kv_cache_transient_window(worker: "Worker") -> Generator[None]:
         torch.accelerator.reset_peak_memory_stats(worker.device)
 
 
+def _warmup_gdn_chunk(worker: "Worker") -> None:
+    if not current_platform.is_cuda():
+        return
+    # The Qwen GDN layer is the only consumer of these kernels. Avoid loading
+    # and launching them for models that do not use GDN.
+    if "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn" not in sys.modules:
+        return
+    from vllm.model_executor.layers.mamba.ops.gdn_chunk import warmup_gdn_chunk
+
+    worker_device = getattr(worker, "device", None)
+    device_index = (
+        worker_device.index
+        if worker_device is not None and worker_device.type == "cuda"
+        else None
+    )
+    warmup_gdn_chunk(device_index=device_index)
+
+
 def _warmup_flashinfer_attention(worker: "Worker") -> None:
     from vllm.distributed.parallel_state import get_pp_group
 
@@ -330,6 +348,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
     qwen_triton_warmup(worker.model_runner, worker.vllm_config.model_config)
     qwen_vl_triton_warmup(worker.model_runner)
+    _warmup_gdn_chunk(worker)
     replayssm_lifecycle_warmup(worker.model_runner)
     if enable_jit_warmup and worker.vllm_config.cache_config.enable_prefix_caching:
         # Copy-on-write first copies blocks mid-serving.

@@ -780,6 +780,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     COMPILE_OPTIONS --use_fast_math
   )
 
+  # WMMA chunked GDN prefill kernels (K=V=128, BT=64).
+  optional_cuda_sources(gdn_chunk
+    ARCHS 7.5 8.0+PTX
+    SRCS "csrc/gdn/gdn_chunk.cu"
+    DEFINES VLLM_ENABLE_GDN_CHUNK=1
+  )
+
   # Beam's kernels use NVLink multicast and thread-block clusters. Their norms
   # must not contract into FMAs to keep the FP32 boundary exact.
   optional_cuda_sources(beam

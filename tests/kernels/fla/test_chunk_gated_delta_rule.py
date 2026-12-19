@@ -10,6 +10,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm.model_executor.layers.mamba.ops import gdn_chunk
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import chunk_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
@@ -53,6 +54,7 @@ def test_checkpoints_are_states_at_their_offsets(
     outputs and final states unchanged.
     """
     torch.set_default_device(current_platform.device_type)
+    monkeypatch.setattr(gdn_chunk, "gdn_chunk_available", lambda device_id=0: False)
     set_random_seed(0)
     seq_lens = [300, 50, 257, 128, 200, 192]
     offsets = [128, 0, 256, 128, 100, 64]
@@ -121,6 +123,7 @@ def test_checkpoints_reject_a_noncontiguous_output_buffer():
 def test_offset_checkpoint_metadata_reuses_warmed_kernel(monkeypatch):
     """A decode prefix makes the prefill metadata an offset view."""
     torch.set_default_device(current_platform.device_type)
+    monkeypatch.setattr(gdn_chunk, "gdn_chunk_available", lambda device_id=0: False)
     q = torch.zeros(1, 257, NUM_K_HEADS, HEAD_DIM, dtype=torch.bfloat16)
     v = torch.zeros(1, 257, NUM_V_HEADS, HEAD_DIM, dtype=torch.bfloat16)
     g = torch.zeros(1, 257, NUM_V_HEADS)
