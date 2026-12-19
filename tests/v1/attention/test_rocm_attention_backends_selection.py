@@ -590,6 +590,68 @@ def test_rdna_prefers_triton_attn(
     assert backend_path == expected_backend.get_path()
 
 
+_UNIFIED = AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
+_ROCM = AttentionBackendEnum.ROCM_ATTN
+
+
+@pytest.fixture
+def cdna_with_aiter(
+    mock_get_cdna_version, cleared_attention_selector_cache, monkeypatch
+):
+    import vllm.platforms.rocm as rocm
+
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: False)
+    with patch("vllm._aiter_ops.is_aiter_found_and_supported", return_value=True):
+        yield
+
+
+def _select_for_model(model, disable_sliding_window=False, **layer):
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.v1.attention.selector import get_attn_backend
+
+    model_config = ModelConfig(model, disable_sliding_window=disable_sliding_window)
+    with set_current_vllm_config(VllmConfig(model_config=model_config)):
+        return get_attn_backend(
+            **{"head_size": 128, "dtype": torch.bfloat16, "kv_cache_dtype": "auto"}
+            | layer
+        )
+
+
+@pytest.mark.parametrize(
+    "model, disable_sliding_window, layer, expected_backend",
+    [
+        # Olmo 3: 24 sliding-window + 8 full-attention layers.
+        ("allenai/Olmo-3-7B-Instruct", False, {}, _UNIFIED),
+        ("allenai/Olmo-3-7B-Instruct", False, {"has_sliding_window": True}, _UNIFIED),
+        ("allenai/Olmo-3-7B-Instruct", True, {}, _ROCM),
+        # gpt-oss: alternating sliding-window and full layers, with sinks.
+        (
+            "openai/gpt-oss-20b",
+            False,
+            {"head_size": 64, "has_sink": True, "has_sliding_window": True},
+            _UNIFIED,
+        ),
+        ("Qwen/Qwen3-0.6B", False, {}, _ROCM),
+    ],
+)
+def test_sliding_window_model_prefers_aiter_unified_attn(
+    model, disable_sliding_window, layer, expected_backend, cdna_with_aiter
+):
+    """ROCM_ATTN's custom kernel rejects sliding windows and every layer shares
+    one KV cache layout, so a model with any sliding-window layer ranks unified
+    attention ahead of ROCM_ATTN, including for its full-attention layers."""
+    backend = _select_for_model(model, disable_sliding_window, **layer)
+    assert backend is expected_backend.get_class()
+
+
+def test_sliding_window_selection_is_not_cached_across_models(cdna_with_aiter):
+    """The selection cache must not reuse a full-attention model's backend for a
+    sliding-window model whose layer has the same per-layer key."""
+    assert _select_for_model("Qwen/Qwen3-0.6B") is _ROCM.get_class()
+    assert _select_for_model("allenai/Olmo-3-7B-Instruct") is _UNIFIED.get_class()
+
+
 @pytest.mark.parametrize("use_dcp", [False, True])
 @pytest.mark.parametrize(
     "env_vars, selected_backend, block_size, expected_backend_path, should_raise",
