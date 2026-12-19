@@ -45,6 +45,7 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
 )
+from vllm.v1.core.kv_block_check import KVBlockChecker
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -427,6 +428,7 @@ class Scheduler(SchedulerInterface):
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
+        self.kv_block_check = KVBlockChecker.create(self.kv_cache_manager)
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
@@ -1715,10 +1717,8 @@ class Scheduler(SchedulerInterface):
                             connector_prefix_cache_hits,
                         )
                     else:
-                        self.connector.update_state_after_alloc(
-                            request,
-                            self.kv_cache_manager.get_blocks(request_id),
-                            num_external_computed_tokens,
+                        self._start_kv_load(
+                            request, num_external_computed_tokens, num_computed_tokens
                         )
                     if (
                         self.connector_prefix_cache_stats is not None
@@ -2046,6 +2046,8 @@ class Scheduler(SchedulerInterface):
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
 
+        if self.kv_block_check is not None:
+            self.kv_block_check.check(scheduler_output, self.requests)
         if hold is not None:
             hold.on_scheduled(scheduler_output, self.requests)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
@@ -3717,6 +3719,23 @@ class Scheduler(SchedulerInterface):
             _, blocks = self.deferred_frees.popleft()
             self.kv_cache_manager.free_blocks(blocks)
 
+    def _start_kv_load(
+        self, request: Request, num_tokens: int, num_computed_tokens: int
+    ) -> None:
+        """Have the connector load the last `num_tokens` computed tokens, if any."""
+        assert self.connector is not None
+        request_id = request.request_id
+        self.connector.update_state_after_alloc(
+            request, self.kv_cache_manager.get_blocks(request_id), num_tokens
+        )
+        if self.kv_block_check is not None and num_tokens:
+            self.kv_block_check.add_load(
+                request_id,
+                num_tokens,
+                num_computed_tokens,
+                self.connector.get_load_block_ids(request_id),
+            )
+
     def _drain_deferred_loads(self) -> None:
         """Start deferred async loads whose fence step has completed."""
         for request_id, (fence, num_tokens, queries, hits) in list(
@@ -3727,9 +3746,7 @@ class Scheduler(SchedulerInterface):
             del self.deferred_loads[request_id]
             assert self.connector is not None
             request = self.requests[request_id]
-            self.connector.update_state_after_alloc(
-                request, self.kv_cache_manager.get_blocks(request_id), num_tokens
-            )
+            self._start_kv_load(request, num_tokens, request.num_computed_tokens)
             if self.connector_prefix_cache_stats is not None and queries != 0:
                 preempted = request.num_preemptions > 0
                 self.connector_prefix_cache_stats.record(
@@ -4463,6 +4480,8 @@ class Scheduler(SchedulerInterface):
                 "loads) or failed_sync_recving (synchronous loads) instead."
             )
 
+        if self.kv_block_check is not None:
+            self.kv_block_check.load_failed(invalid_block_ids)
         should_fail = not self.recompute_kv_load_failures
 
         # handle async KV loads (not cached yet, evict_blocks=False)

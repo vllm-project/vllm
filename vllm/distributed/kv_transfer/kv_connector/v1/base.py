@@ -737,6 +737,12 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def get_load_block_ids(self, request_id: str) -> set[int] | None:
+        """The GPU blocks that the load just planned for the request writes, or
+        None if unknown. Called right after `update_state_after_alloc`, for
+        `VLLM_KV_BLOCK_CHECK`."""
+        return None
+
     @property
     def supports_load_range(self) -> bool:
         """Whether this connector accepts an explicitly assigned load range.

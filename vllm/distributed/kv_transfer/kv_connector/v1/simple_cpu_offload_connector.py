@@ -326,6 +326,10 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 request, blocks, num_external_tokens
             )
 
+    def get_load_block_ids(self, request_id: str) -> set[int] | None:
+        assert self.scheduler_manager is not None
+        return self.scheduler_manager.get_load_block_ids(request_id)
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,

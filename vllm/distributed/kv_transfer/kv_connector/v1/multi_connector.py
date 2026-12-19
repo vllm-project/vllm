@@ -951,6 +951,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 # Other connectors still receive the request's real blocks
                 c.update_state_after_alloc(request, blocks, 0)
 
+    def get_load_block_ids(self, request_id: str) -> set[int] | None:
+        block_ids: set[int] = set()
+        for c in self._connectors:
+            if (ids := c.get_load_block_ids(request_id)) is None:
+                return None
+            block_ids |= ids
+        return block_ids
+
     def on_new_request(self, request: "Request") -> None:
         for c in self._connectors:
             c.on_new_request(request)

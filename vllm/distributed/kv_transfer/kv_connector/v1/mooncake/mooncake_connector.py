@@ -1531,6 +1531,10 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
             request, blocks, num_external_tokens
         )
 
+    def get_load_block_ids(self, request_id: str) -> set[int] | None:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_load_block_ids(request_id)
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -1769,6 +1773,10 @@ class MooncakeConnectorScheduler:
             self._pending_layerwise_sends: set[str] = set()
             self._aborted_layerwise_reqs: dict[ReqId, TransferId] = {}
             self._completed_layerwise_sends: set[str] = set()
+
+    def get_load_block_ids(self, request_id: str) -> set[int]:
+        pending = self._reqs_need_recv.get(request_id)
+        return set().union(*pending[1]) if pending else set()
 
     def get_sw_clipped_blocks(
         self,
