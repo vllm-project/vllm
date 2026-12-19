@@ -249,20 +249,19 @@ def get_fi_ar_workspace(
             "'trtllm' backend. Please use 'mnnvl' backend instead."
         )
 
-    if (
-        envs.VLLM_ALLREDUCE_USE_FLASHINFER
-        and (max_size := _get_tuned_standalone_max_size(world_size, backend, group))
-        is not None
-    ):
-        element_size = torch.empty((), dtype=dtype, device="cpu").element_size()
-        max_token_num = max(max_token_num, max_size // (hidden_dim * element_size))
-
     def _get_or_create(be: str):
         # Reuse the quant workspace if it was already created with the same backend
         if _fi_ar_quant_workspace is not None and _fi_ar_quant_workspace.backend == be:
             return _fi_ar_quant_workspace
+        workspace_tokens = max_token_num
+        if envs.VLLM_ALLREDUCE_USE_FLASHINFER:
+            tuned_size = _get_tuned_standalone_max_size(world_size, be, group)
+            if tuned_size is not None:
+                workspace_tokens = max(
+                    workspace_tokens, tuned_size // (hidden_dim * dtype.itemsize)
+                )
         return _create_workspace(
-            be, world_size, rank, max_token_num, hidden_dim, dtype, group
+            be, world_size, rank, workspace_tokens, hidden_dim, dtype, group
         )
 
     _fi_ar_workspace = _get_or_create(backend)
@@ -482,31 +481,20 @@ class FlashInferAllReduce:
             backend,
             self.group,
         )
-        self.max_workspace_size = (
-            tuned_max_size
-            if tuned_max_size is not None
-            else int(default_max_size_mb * MiB)
-        )
+        self._default_max_size = int(default_max_size_mb * MiB)
+        self.max_workspace_size = tuned_max_size or self._default_max_size
         self.max_num_tokens = 0
         self.disabled = False
 
-    def _ensure_workspace(self, hidden_dim: int, dtype: torch.dtype) -> bool:
-        """Ensure the all reduce workspace is initialized."""
-        if self.max_num_tokens == 0:
-            element_size = torch.tensor([], dtype=dtype, device="cpu").element_size()
-            self.max_num_tokens = self.max_workspace_size // (hidden_dim * element_size)
-        workspace = get_fi_ar_workspace(
+    def _get_workspace(self, hidden_dim: int, dtype: torch.dtype):
+        return get_fi_ar_workspace(
             world_size=self.world_size,
             rank=self.rank,
-            max_token_num=self.max_num_tokens,
+            max_token_num=self._default_max_size // (hidden_dim * dtype.itemsize),
             hidden_dim=hidden_dim,
             dtype=dtype,
             group=self.group,
         )
-        if workspace is None:
-            self.disabled = True
-            return False
-        return True
 
     def should_use_fi_ar(self, input_tensor: torch.Tensor) -> bool:
         if self.disabled:
@@ -541,22 +529,17 @@ class FlashInferAllReduce:
 
         if not self.max_num_tokens:
             self.max_num_tokens = self.max_workspace_size // (hidden_dim * element_size)
-
         if num_tokens > self.max_num_tokens:
             return False
 
-        if not self._ensure_workspace(hidden_dim, input_tensor.dtype):
+        workspace = self._get_workspace(hidden_dim, input_tensor.dtype)
+        if workspace is None:
+            self.disabled = True
             return False
-
-        workspace = get_fi_ar_workspace(
-            world_size=self.world_size,
-            rank=self.rank,
-            max_token_num=self.max_num_tokens,
-            hidden_dim=hidden_dim,
-            dtype=input_tensor.dtype,
-            group=self.group,
-        )
-        assert workspace is not None
+        if workspace.backend == "trtllm":
+            self.max_workspace_size = self._default_max_size
+            if input_tensor.nbytes > self.max_workspace_size:
+                return False
         # The token bound above uses the full allocation budget, but mnnvl's
         # Lamport buffers rotate through three slots, so only ~1/3 is usable per
         # call. Asking the workspace directly to reject sizes the kernel can't fit.
@@ -569,14 +552,7 @@ class FlashInferAllReduce:
 
     def all_reduce(self, input_tensor: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = input_tensor.shape
-        workspace = get_fi_ar_workspace(
-            world_size=self.world_size,
-            rank=self.rank,
-            max_token_num=self.max_num_tokens,
-            hidden_dim=hidden_dim,
-            dtype=input_tensor.dtype,
-            group=self.group,
-        )
+        workspace = self._get_workspace(hidden_dim, input_tensor.dtype)
         return flashinfer_comm.allreduce_fusion(
             input=input_tensor,
             workspace=workspace,
