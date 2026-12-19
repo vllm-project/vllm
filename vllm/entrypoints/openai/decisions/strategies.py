@@ -35,6 +35,7 @@ from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, tokens_input
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.model_executor.models.nemotron_block_causal import BlockCausalSpec
 from vllm.model_executor.models.nemotron_packed_layout import (
     ATTENTION_LAYOUT,
     MAX_KEY_ROWS,
@@ -1867,8 +1868,13 @@ class NemotronDecisionStrategy(ReadStrategy):
         super().__init__(context)
         engine_client = context.engine_client
         model_config = engine_client.model_config
-        if getattr(model_config.hf_config, "is_causal", True):
-            raise ValueError("NemotronForDecision requires bidirectional reads")
+        block_causal = BlockCausalSpec.from_config(model_config.hf_config) is not None
+        #: Whether the state reads block-causally: a question a request.
+        self.block_causal = block_causal
+        if getattr(model_config.hf_config, "is_causal", True) and not block_causal:
+            raise ValueError(
+                "NemotronForDecision requires bidirectional or block-causal reads"
+            )
         renderer = context.online_renderer.renderer
         self.prompt = NemotronDecisionPrompt(model_config, renderer.get_tokenizer())
         #: The layout of a request that names none.
@@ -1880,14 +1886,16 @@ class NemotronDecisionStrategy(ReadStrategy):
             self.prompt.batch_token_ids, executor=renderer._executor
         )
         # A prompt runs in one step, so a longer one is never scheduled, and
-        # the engine takes prompts shorter than the context.
+        # the engine takes prompts shorter than the context. A block-causal
+        # prompt runs a block a step.
         scheduler = engine_client.vllm_config.scheduler_config
         limits = [
             (self.prompt.max_input_tokens, "the checkpoint's max_input_tokens"),
-            (scheduler.max_num_batched_tokens, "max_num_batched_tokens"),
             (model_config.max_model_len - 1, "max_model_len - 1"),
         ]
-        if scheduler.max_num_scheduled_tokens is not None:
+        if not block_causal:
+            limits.append((scheduler.max_num_batched_tokens, "max_num_batched_tokens"))
+        if not block_causal and scheduler.max_num_scheduled_tokens is not None:
             limits.append(
                 (scheduler.max_num_scheduled_tokens, "max_num_scheduled_tokens")
             )
@@ -1925,7 +1933,12 @@ class NemotronDecisionStrategy(ReadStrategy):
                 f"read_kwargs: {ATTENTION_LAYOUT} is {OWN_QUESTION} or "
                 f"{NO_QUESTIONS}, not {layout!r}"
             )
-        if layout == NO_QUESTIONS and self.cannot_pack:
+        if self.block_causal and layout != NO_QUESTIONS:
+            raise StructuredDecisionError(
+                f"read_kwargs: this server reads the state block-causally, so "
+                f"its {ATTENTION_LAYOUT} is {NO_QUESTIONS}"
+            )
+        if layout == NO_QUESTIONS and self.cannot_pack and not self.block_causal:
             raise StructuredDecisionError(
                 f"read_kwargs: this server does not run packed reads: "
                 f"{self.cannot_pack}"
@@ -2015,8 +2028,11 @@ class NemotronDecisionStrategy(ReadStrategy):
             prompts, shared = await self._token_ids(state, asked)
         except ValueError as e:
             raise StructuredDecisionError(str(e)) from e
-        # Only a packed read shares the tokens through the state-end token.
-        if (read_kwargs or {}).get(ATTENTION_LAYOUT, self.layout) != NO_QUESTIONS:
+        # Only a packed read shares the tokens through the state-end token. A
+        # block-causal read keeps them from the question in each request, and
+        # its questions share their KV through the prefix cache.
+        layout = (read_kwargs or {}).get(ATTENTION_LAYOUT, self.layout)
+        if layout != NO_QUESTIONS or self.block_causal:
             shared = 0
         for q, ids in zip(asked, prompts):
             if len(ids) > self.max_prompt_tokens:
@@ -2051,7 +2067,7 @@ class NemotronDecisionStrategy(ReadStrategy):
             row_masks.append(masks)
         label_reads = await next_token_label_reads(
             self.context.engine_client,
-            [tokens_input(ids) for ids in inputs],
+            [tokens_input(ids, cache_salt=cache_salt) for ids in inputs],
             params,
             request_id,
             lora_request=lora_request,
@@ -2089,6 +2105,12 @@ class NemotronDecisionStrategy(ReadStrategy):
                         # Usage sits on the first question of a read.
                         input_tokens=len(ids) if k == 0 else 0,
                         output_tokens=output_tokens if k == 0 else 0,
+                        cached_tokens=(read.result.num_cached_tokens or 0)
+                        if k == 0
+                        else 0,
+                        cache_write_tokens=(read.result.num_cache_creation_tokens or 0)
+                        if k == 0
+                        else 0,
                     )
                 )
         return reads

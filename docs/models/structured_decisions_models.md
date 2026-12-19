@@ -663,3 +663,51 @@ layout the checkpoint's `config.json` names under the same key, which
   tokens. Lengths that are not two or more positive integers return 400, as
   does any `segment_lengths` on a server that does not run packed reads.
   Lengths that do not sum to the prompt length are read as a plain prompt.
+
+#### Block-causal reads
+
+A NemotronForDecision checkpoint with a state-end token can read its state
+block-causally. `decision_attention_layout` still says what the state sees,
+and a block-causal read takes `state_sees_no_questions`;
+`decision_block_causal` says how the state's tokens see each other. Both are
+set with `--hf-overrides` or in `config.json`; no other weights are needed:
+
+```json
+{
+  "decision_attention_layout": "state_sees_no_questions",
+  "decision_block_causal": {"min_block_len": 4096, "max_block_len": 8192, "max_blocks": 64}
+}
+```
+
+The state, the prompt through its `state_end_token_id`, is cut into closed
+blocks: a block ends after a token whose text holds a newline or ends in `,`
+`}` `]` `.` or `;` once it has `min_block_len` tokens, or at `max_block_len`
+tokens, and the last block ends at the state-end token, for at most
+`max_blocks` blocks. Once `max_blocks - 1` blocks are closed, the last block
+runs to the state-end token, so it can hold more than `max_block_len` tokens;
+it is still computed in one step and has to fit the scheduling budget. A
+closed block attends to itself and to the blocks before it; the question and
+its mask token attend to the whole prompt.
+`delimiter_token_ids` (a list of token ids) replaces the delimiters taken from
+the tokenizer. A server refuses `decision_block_causal` with another layout,
+and a request that names another layout returns 400.
+
+- A block-causal read is not equivalent to the default bidirectional read of
+  the same checkpoint: a closed block does not attend to the tokens after it,
+  so answers can differ.
+- `"max_blocks": 1` makes the whole state one block, so the state attends
+  bidirectionally and the read is the `state_sees_no_questions` read, one
+  question a request, with the state's KV shared across its questions through
+  the prefix cache. The state is computed in one step, so it has to fit
+  `--max-num-batched-tokens`.
+- Reads run over the KV cache, so prefix caching and chunked prefill stay on.
+  The state does not depend on the question, so the questions of a state, and
+  prompts that start with the same closed blocks, share its KV, and a cache
+  hit gives the answer of a fresh read. A prefill chunk ends on a block end,
+  so `--max-num-batched-tokens` has to hold `max_block_len` tokens, and a
+  request whose final block does not fit a step returns an error.
+- Block-causal reads read one question a request; a server does not pack the
+  questions of a request for them. They need the FLASH_ATTN or TRITON_ATTN
+  attention backend, and do not support speculative decoding, KV transfer
+  connectors, context parallelism, micro-batching, prompt embeddings, streamed
+  inputs or a sliding window.
