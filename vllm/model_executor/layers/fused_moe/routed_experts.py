@@ -244,6 +244,7 @@ class RoutedExperts(PluggableLayer):
             loader.create_staging(self, params_dtype, weight_loader=self.weight_loader)
 
         self._flag_padding_for_reload()
+        self._checkpoint_expert_shards: dict[str, set[tuple[int, str]]] | None = None
 
     def _flag_padding_for_reload(self) -> None:
         """Flag the params a direct reload zero-fills whole at begin; decided
@@ -1027,9 +1028,46 @@ class RoutedExperts(PluggableLayer):
                 expert_data=expert_data,
                 tp_rank=self.moe_config.tp_rank,
             )
+            tracked = self._checkpoint_expert_shards
+            if tracked is not None:
+                if param is self.w13_weight:
+                    name = "w13_weight"
+                elif param is self.w2_weight:
+                    name = "w2_weight"
+                else:
+                    name = None
+                if name is not None:
+                    experts = range(param.shape[0]) if full_load else (expert_id,)
+                    tracked.setdefault(name, set()).update(
+                        (expert, shard_id) for expert in experts
+                    )
             return True if return_success else None
 
         return False if return_success else None
+
+    def begin_checkpoint_shard_tracking(self) -> None:
+        if (
+            type(self.quant_method) is UnquantizedFusedMoEMethod
+            and not self.moe_config.tp_shard_with_padding
+        ):
+            self._checkpoint_expert_shards = {}
+
+    def end_checkpoint_shard_tracking(self) -> None:
+        self._checkpoint_expert_shards = None
+
+    def missing_checkpoint_shards(self) -> Iterable[str]:
+        tracked = self._checkpoint_expert_shards
+        if not tracked:
+            return
+        shards_by_param = {
+            "w13_weight": ("w1", "w3") if self.moe_config.is_act_and_mul else ("w1",),
+            "w2_weight": ("w2",),
+        }
+        for name, loaded in tracked.items():
+            for expert in range(getattr(self, name).shape[0]):
+                for shard in shards_by_param[name]:
+                    if (expert, shard) not in loaded:
+                        yield f"{name}.local_expert_{expert}.{shard}"
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
