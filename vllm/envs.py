@@ -310,6 +310,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_ROCM_USE_HOST_SHM_ALLREDUCE: bool = True
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_STARTUP_TIMING_DIR: str | None = None
@@ -2224,6 +2225,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # integration is being qualified.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
+    ),
+    # Whether to enable the ROCm host-mapped shared-memory small-message
+    # all-reduce fallback on non-XGMI / non-P2P single-node multi-GPU setups.
+    "VLLM_ROCM_USE_HOST_SHM_ALLREDUCE": lambda: bool(
+        int(os.getenv("VLLM_ROCM_USE_HOST_SHM_ALLREDUCE", "1"))
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(
