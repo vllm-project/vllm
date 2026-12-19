@@ -5697,9 +5697,11 @@ version = "0.1.0"
 dependencies = [
  "hmac",
  "memmap2",
+ "openssl",
  "rand 0.9.5",
  "rustix",
  "sha2",
+ "subtle",
  "thiserror 2.0.18",
  "thiserror-ext",
  "tracing",
