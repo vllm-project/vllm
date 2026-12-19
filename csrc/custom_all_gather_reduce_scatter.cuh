@@ -393,9 +393,10 @@ __global__ void __launch_bounds__(kMnnvlLamportAgThreads, 1)
 #pragma unroll
     for (int src_rank = 0; src_rank < ngpus; ++src_rank) {
       int output_idx = src_rank * size_per_rank + tid;
-      P value = src_rank == rank
-                    ? local_value
-                    : wait_lamport_payload(current_local + output_idx);
+      // Wait for the rank's own multicast copy too: if the kernel finishes
+      // before it lands, it can land after the stage is reset to sentinels
+      // and be read as a peer's payload by a later gather of another size.
+      P value = wait_lamport_payload(current_local + output_idx);
       packed_result[output_idx] = value;
     }
   }
