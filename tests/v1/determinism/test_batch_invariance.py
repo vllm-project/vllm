@@ -10,6 +10,7 @@ import torch
 from transformers import AutoTokenizer
 from utils import (
     BACKENDS,
+    DECODE_MATCHES_PREFILL_BACKENDS,
     IS_GDN_MODEL,
     TEST_MODEL,
     _extract_step_logprobs,
@@ -819,12 +820,7 @@ def test_logprobs_without_batch_invariance_should_fail(
     reason="GDN decodes with a recurrent kernel and prefills with a chunked "
     "one; batch invariance does not make the two bitwise equal.",
 )
-@pytest.mark.parametrize(
-    "backend",
-    ["TRITON_ATTN"]
-    if current_platform.is_rocm() or current_platform.is_xpu()
-    else ["FLASH_ATTN"],
-)
+@pytest.mark.parametrize("backend", DECODE_MATCHES_PREFILL_BACKENDS)
 def test_decode_logprobs_match_prefill_logprobs(
     backend,
 ):
