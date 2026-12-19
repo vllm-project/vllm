@@ -521,17 +521,11 @@ class KimiK3MegaMoEExperts(DeepGemmMegaMoEExperts):
             )
         prefix = f"{name.partition('.shared_experts.')[0]}.experts"
         if ".gate_up_proj." in name:
-            shards = zip(
-                ("w1", "w3"), values.chunk(2), _pair_or_none(scales, 2)
-            )
+            shards = zip(("w1", "w3"), values.chunk(2), _pair_or_none(scales, 2))
         elif ".gate_proj." in name or ".up_proj." in name:
-            shards = (
-                ("w1" if ".gate_proj." in name else "w3", values, scales),
-            )
+            shards = (("w1" if ".gate_proj." in name else "w3", values, scales),)
         elif ".down_proj." in name:
-            return self._load_shared_shard(
-                name, "shared_l2", values, scales, prefix
-            )
+            return self._load_shared_shard(name, "shared_l2", values, scales, prefix)
         else:
             raise ValueError(f"Unexpected shared-expert tensor: {name}")
         loaded = set()

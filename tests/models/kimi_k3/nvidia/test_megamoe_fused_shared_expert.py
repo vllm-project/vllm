@@ -13,7 +13,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torch import nn
 
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP4,
@@ -36,6 +35,7 @@ SHARED_INTER = 256
 
 def _fake_deep_gemm():
     """A DeepGEMM build whose fp8_fp4_mega_moe takes cross-width shared."""
+
     def buffer(group, *args, num_shared_experts=0, shared_dtype=None, **kwargs): ...
 
     def kernel(
@@ -60,9 +60,7 @@ def _fake_deep_gemm():
 def _shared_mlp(dtype, scale_dtype=torch.float8_e8m0fnu):
     def linear(n, k):
         scale = (
-            None
-            if scale_dtype is None
-            else torch.empty(n, k // 32, dtype=scale_dtype)
+            None if scale_dtype is None else torch.empty(n, k // 32, dtype=scale_dtype)
         )
         return SimpleNamespace(
             weight=torch.empty(n, k, dtype=dtype), weight_scale_inv=scale
@@ -126,9 +124,7 @@ def test_fuses_shared_expert_at_both_checkpoint_precisions(
 
 def test_older_deep_gemm_builds_fall_back(monkeypatch):
     """Without the cross-width kernel parameters, the shared MLP survives."""
-    experts = _experts(
-        monkeypatch, _shared_mlp(torch.bfloat16, None), api=False
-    )
+    experts = _experts(monkeypatch, _shared_mlp(torch.bfloat16, None), api=False)
     assert not experts.has_fused_shared_experts
     assert experts.shared_spec is None
     assert not hasattr(experts, "shared_l1_weight")
@@ -136,7 +132,7 @@ def test_older_deep_gemm_builds_fall_back(monkeypatch):
 
 def test_sharded_shared_mlp_does_not_fuse(monkeypatch):
     """A TP/SP-sharded shared MLP (K3's sequence-parallel layout) falls back."""
-    gate_up, down = _shared_mlp(torch.bfloat16, None), None
+    gate_up = _shared_mlp(torch.bfloat16, None)
     gate_up.gate_up_proj = SimpleNamespace(
         weight=torch.empty(2 * SHARED_INTER // 8, HIDDEN, dtype=torch.bfloat16),
         weight_scale_inv=None,
@@ -160,9 +156,7 @@ def _load_bf16_shared(monkeypatch):
             SHARED_INTER,
         ),
     }.items():
-        names[name] = (
-            torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.1
-        )
+        names[name] = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.1
     for name, weight in names.items():
         experts.load_shared_expert_weights(name, weight)
     return experts, names
@@ -183,7 +177,6 @@ def test_bf16_shared_weights_load_as_mxfp8(monkeypatch):
     # The stored L1 weights dequantize back to requantized gate/up halves:
     # the 8-row gate/up interleave pairs (2m, 2m+1) in the stored layout.
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-        dequant_mxfp8_to_bf16,
         mxfp8_e4m3_quantize,
     )
 
@@ -218,9 +211,7 @@ def test_mxfp8_shared_scales_load_directly(monkeypatch):
     loaded = experts.load_shared_expert_weights(
         "layers.0.block_sparse_moe.shared_experts.down_proj.weight_scale", scale
     )
-    assert loaded == {
-        "layers.0.block_sparse_moe.experts.shared_l2_weight_scale"
-    }
+    assert loaded == {"layers.0.block_sparse_moe.experts.shared_l2_weight_scale"}
     # The scale bytes sit in the kernel's UTCCP-packed layout.
     assert experts.shared_l2_weight_scale.numel() * 4 == scale.numel()
 
