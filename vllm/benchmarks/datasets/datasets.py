@@ -2383,6 +2383,7 @@ def get_samples(
                 num_requests=args.num_prompts,
                 request_id_prefix=args.request_id_prefix,
                 no_oversample=args.no_oversample,
+                output_len=getattr(args, "burstgpt_output_len", None),
             ),
             "random": lambda: RandomDataset(
                 random_seed=args.seed,
@@ -3108,8 +3109,10 @@ class BurstGPTDataset(BenchmarkDataset):
         # Sample the desired number of rows.
         self.data = gpt4_df
 
-    def _sample_loaded_data(self, num_requests: int) -> list:
+    def _sample_loaded_data(self, num_requests: int, *, no_oversample: bool) -> list:
         assert self.data is not None, "Dataset must be loaded before sampling"
+        if no_oversample:
+            num_requests = min(num_requests, len(self.data))
         if num_requests <= len(self.data):
             data = self.data.sample(n=num_requests, random_state=self.random_seed)
         else:
@@ -3130,13 +3133,14 @@ class BurstGPTDataset(BenchmarkDataset):
         lora_assignment: str = "random",
         max_loras: int | None = None,
         lora_path: str | None = None,
+        output_len: int | None = None,
         **kwargs,
     ) -> list[SampleRequest]:
         samples = []
-        data = self._sample_loaded_data(num_requests=num_requests)
-        for i in range(num_requests):
-            input_len = int(data[i][2])
-            output_len = int(data[i][3])
+        data = self._sample_loaded_data(num_requests, no_oversample=no_oversample)
+        for i, row in enumerate(data):
+            input_len = int(row[2])
+            expected_output_len = int(row[3]) if output_len is None else output_len
             lora_req = self.get_lora_request(
                 index=i,
                 max_loras=max_loras,
@@ -3152,7 +3156,7 @@ class BurstGPTDataset(BenchmarkDataset):
                 SampleRequest(
                     prompt=prompt,
                     prompt_len=input_len,
-                    expected_output_len=output_len,
+                    expected_output_len=expected_output_len,
                     lora_request=lora_req,
                     request_id=request_id_prefix + str(i),
                 )
