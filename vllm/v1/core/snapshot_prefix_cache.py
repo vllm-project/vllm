@@ -35,7 +35,6 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from dataclasses import dataclass
 from math import lcm
 from typing import Protocol, cast
 
@@ -66,7 +65,7 @@ def prefix_context(group: KVCacheGroup) -> PrefixContext | None:
     return cls.prefix_context if "prefix_context" in vars(cls) else None
 
 
-class SnapshotNode:
+class Snapshot:
     """A snapshot. Nodes and their containers are hidden from the cyclic GC
     (millions of long-lived objects otherwise drive full collections), so
     nothing a node refers to may refer back to it: a node holds its parent
@@ -88,7 +87,7 @@ class SnapshotNode:
     def __init__(
         self,
         key: BlockHash,
-        parent: "SnapshotNode | None",
+        parent: "Snapshot | None",
         position: int,
         blocks: tuple[list[KVCacheBlock], ...],
     ) -> None:
@@ -137,10 +136,10 @@ class SnapshotNode:
             and self.blocks[gid][-1] is block
         )
 
-    def chain(self) -> list["SnapshotNode"]:
+    def chain(self) -> list["Snapshot"]:
         """The nodes from the root to this one."""
-        nodes: list[SnapshotNode] = []
-        node: SnapshotNode | None = self
+        nodes: list[Snapshot] = []
+        node: Snapshot | None = self
         while node is not None:
             nodes.append(node)
             node = node.parent
@@ -215,8 +214,8 @@ class _ReqState:
     __slots__ = ("current_snapshot", "cut", "committing", "num_hit")
 
     def __init__(self, num_hit: int = 0) -> None:
-        self.current_snapshot: SnapshotNode | None = None
-        self.cut: SnapshotNode | None = None  # Unpinned remainder of a shortened hit.
+        self.current_snapshot: Snapshot | None = None
+        self.cut: Snapshot | None = None  # Unpinned remainder of a shortened hit.
         self.committing = True  # False once the chain can no longer grow.
         self.num_hit = num_hit
 
@@ -265,7 +264,7 @@ class SnapshotLayout:
         self.pool = block_pool
         self.block_sizes = tuple(block_sizes)
         self.kv_group_ids = tuple(kv_group_ids)
-        # Window groups, in the order of `SnapshotNode.state`.
+        # Window groups, in the order of `Snapshot.state`.
         self.state_groups = state_groups
         prefix_and_state = (*kv_group_ids, *state_groups)
         self.hybrid = bool(state_groups)
@@ -316,7 +315,7 @@ class SnapshotLayout:
         hashes: Sequence[BlockHash],
         position: int,
         tables: Sequence[list[KVCacheBlock]] | None = None,
-        states: Mapping[tuple[int, int], KVCacheBlock] | None = None,
+        states: Mapping[int, KVCacheBlock] | None = None,
     ) -> tuple[list[KVCacheBlock] | None, int]:
         """Return the window or the next position worth trying.
 
@@ -326,7 +325,7 @@ class SnapshotLayout:
         out: list[KVCacheBlock] = []
         for gid, group in self.state_groups.items():
             if gid in self.pending_group_ids:
-                if states is None or (state := states.get((gid, position))) is None:
+                if states is None or (state := states.get(gid)) is None:
                     return None, 0
                 out.append(state)
                 continue
@@ -409,39 +408,33 @@ class SnapshotLayout:
             blocks[gid] = window
         return True
 
-
-@dataclass(slots=True)
-class Snapshot:
-    """One save point. Its request tables are borrowed only during commit."""
-
-    request: Request
-    position: int
-    tables: Sequence[Sequence[KVCacheBlock]]
-    state: list[KVCacheBlock] | None
-
-    def new_blocks(
-        self, layout: SnapshotLayout, start: int, covered: set[BlockHash]
+    def prefix_blocks(
+        self,
+        request: Request,
+        tables: Sequence[list[KVCacheBlock]],
+        start: int,
+        end: int,
+        covered: set[BlockHash],
     ) -> list[list[KVCacheBlock]] | None:
         """Keep only KV beyond the parent. Publish partial keys after all
         groups pass, so a rejected snapshot cannot leave a key behind."""
-        end = self.position
-        blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
+        blocks: list[list[KVCacheBlock]] = [[] for _ in self.block_sizes]
         partial = []
-        for gid in layout.kv_group_ids:
-            bs = layout.block_sizes[gid]
+        for gid in self.kv_group_ids:
+            bs = self.block_sizes[gid]
             first, stop = start // bs, cdiv(end, bs)
-            delta = list(self.tables[gid][first:stop])
+            delta = tables[gid][first:stop]
             if len(delta) != stop - first:
                 return None
             for i, block in enumerate(delta, first):
                 if block.is_null:
                     return None
                 if (i + 1) * bs > end:
-                    key = layout.key(self.request.block_hashes, end)
+                    key = self.key(request.block_hashes, end)
                     if make_block_hash_with_group_id(
                         key, gid
-                    ) not in layout.pool.block_keys(block):
-                        if not layout.hybrid:
+                    ) not in self.pool.block_keys(block):
+                        if not self.hybrid:
                             return None
                         partial.append((gid, block))
                 elif (
@@ -453,10 +446,11 @@ class Snapshot:
                     return None
             blocks[gid] = delta
         for gid, block in partial:
-            layout.pool.cache_partial_block(
-                self.request, block, end, gid, layout.block_sizes[gid]
+            self.pool.cache_partial_block(
+                request, block, end, gid, self.block_sizes[gid]
             )
-            covered.add(layout.key(self.request.block_hashes, end))
+        if partial:
+            covered.add(self.key(request.block_hashes, end))
         return blocks
 
 
@@ -465,9 +459,9 @@ class SnapshotLRU:
 
     def __init__(self) -> None:
         # Eviction candidates, least recently used first (by `last_use`).
-        self.lru: OrderedDict[SnapshotNode, None] = OrderedDict()
+        self.lru: OrderedDict[Snapshot, None] = OrderedDict()
         # Hybrid: superseded candidates, evicted before `lru` in FIFO order.
-        self.deprioritized: OrderedDict[SnapshotNode, None] = OrderedDict()
+        self.deprioritized: OrderedDict[Snapshot, None] = OrderedDict()
         self.clock = 0
         self.tips: dict[BlockHash, BlockHash | None] = {}
 
@@ -477,28 +471,28 @@ class SnapshotLRU:
         self.tips.clear()
         self.clock = 0
 
-    def candidates(self) -> Iterator[SnapshotNode]:
+    def candidates(self) -> Iterator[Snapshot]:
         return itertools.chain(self.deprioritized, self.lru)
 
-    def discard(self, node: SnapshotNode) -> None:
+    def discard(self, node: Snapshot) -> None:
         self.lru.pop(node, None)
         self.deprioritized.pop(node, None)
 
-    def touch(self, node: SnapshotNode) -> None:
+    def touch(self, node: Snapshot) -> None:
         self.clock += 1
         node.last_use = self.clock
         self.lru[node] = None
 
-    def refresh_chain(self, tip: SnapshotNode) -> None:
+    def refresh_chain(self, tip: Snapshot) -> None:
         for node in tip.chain():
             self.clock += 1
             node.last_use = self.clock
 
-    def deprioritize(self, node: SnapshotNode) -> None:
+    def deprioritize(self, node: Snapshot) -> None:
         self.discard(node)
         self.deprioritized[node] = None
 
-    def restore_order(self, node: SnapshotNode) -> None:
+    def restore_order(self, node: Snapshot) -> None:
         """Make `node` a candidate at its place by `last_use`."""
         if node.pins or node in self.lru:
             return
@@ -517,7 +511,7 @@ class SnapshotLRU:
         request: Request,
         rs: _ReqState,
         layout: SnapshotLayout,
-        nodes: Mapping[BlockHash, SnapshotNode],
+        nodes: Mapping[BlockHash, Snapshot],
     ) -> None:
         """Age superseded checkpoints, keeping the previous turn for rollback."""
         if not layout.hybrid:
@@ -559,7 +553,7 @@ class SnapshotLRU:
                 if (entry := nodes.get(k)) is not None and entry.state is not None
             }
 
-    def victim(self) -> SnapshotNode | None:
+    def victim(self) -> Snapshot | None:
         """Prefer a snapshot that releases an idle block on its own."""
         shared = None
         for node in self.candidates():
@@ -592,7 +586,7 @@ class SnapshotCache:
         self.sub_block = layout.sub_block
         self.hybrid = layout.hybrid
         self.alignment = layout.alignment
-        self.nodes: dict[BlockHash, SnapshotNode] = {}
+        self.nodes: dict[BlockHash, Snapshot] = {}
         self.eviction = eviction if eviction is not None else SnapshotLRU()
         self.reqs: dict[str, _ReqState] = {}
         # A partial prefix published this step is not ready for copy-on-write.
@@ -692,11 +686,11 @@ class SnapshotCache:
     def _compose(
         self,
         block_hashes: Sequence[BlockHash],
-        node: SnapshotNode | None,
+        node: Snapshot | None,
         limit: int,
         num_request_tokens: int,
         hit_blocks: list[list[KVCacheBlock]],
-    ) -> SnapshotNode | None:
+    ) -> Snapshot | None:
         """Combine already-held windows beyond a hit without refreshing LRU."""
         g = self.alignment
         lo = node.position if node is not None else 0
@@ -733,7 +727,7 @@ class SnapshotCache:
                 continue
             key = self.layout.key(block_hashes, q)
             # Borrow the window. A scheduler probe must not acquire holds.
-            candidate = SnapshotNode(key, node, q, tuple(delta))
+            candidate = Snapshot(key, node, q, tuple(delta))
             candidate.state = window
             return candidate
         return None
@@ -776,7 +770,7 @@ class SnapshotCache:
         rs = self.reqs.get(request_id)
         return rs.num_hit if rs is not None else 0
 
-    def _move_pin(self, rs: _ReqState, node: SnapshotNode | None) -> None:
+    def _move_pin(self, rs: _ReqState, node: Snapshot | None) -> None:
         """Move the request's single pin. Only unpinned tips rejoin the LRU."""
         old = rs.current_snapshot
         if old is node:
@@ -801,9 +795,18 @@ class SnapshotCache:
             return 0
         return rs.current_snapshot.position
 
-    def commit(self, snapshot: Snapshot) -> Released:
-        """Link a new save point to the request's current snapshot."""
-        rid = snapshot.request.request_id
+    def commit(
+        self,
+        request: Request,
+        position: int,
+        tables: Sequence[list[KVCacheBlock]],
+        state: list[KVCacheBlock] | None,
+    ) -> Released:
+        """Save one boundary. Only a new snapshot needs to collect prefix KV.
+
+        Request tables are borrowed for this call and never stored in the tree.
+        """
+        rid = request.request_id
         rs = self.reqs.get(rid)
         if rs is None:
             rs = self.reqs[rid] = _ReqState()
@@ -811,33 +814,33 @@ class SnapshotCache:
         if not rs.committing or (parent is not None and not parent.alive):
             rs.committing = False
             return []
-        p = snapshot.position
-        hashes = snapshot.request.block_hashes
-        key = self.layout.key(hashes, p)
+        key = self.layout.key(request.block_hashes, position)
         node = self.nodes.get(key)
-        tail = self.hybrid and snapshot.state is None
+        tail = self.hybrid and state is None
         if node is None:
             start = parent.position if parent is not None else 0
-            # Only after the cut has been recomputed or loaded can it parent
-            # the new prefix. It was not pinned while the load was in flight.
+            # A shortened local hit can still supply shared KV to a deeper
+            # snapshot. Its original state is not needed to resume the child.
             cut = rs.cut
-            if cut is not None and cut.alive and start < cut.position < p:
+            if cut is not None and cut.alive and start < cut.position < position:
                 parent = cut
                 start = cut.position
-            delta = snapshot.new_blocks(self.layout, start, self._covered)
+            delta = self.layout.prefix_blocks(
+                request, tables, start, position, self._covered
+            )
             if delta is None:
                 rs.committing = False
                 return []
-            node = SnapshotNode(key, parent, p, tuple(delta))
-            node.state = snapshot.state
-            node.add_draft_blocks(self.layout, snapshot.tables)
+            node = Snapshot(key, parent, position, tuple(delta))
+            node.state = state
+            node.add_draft_blocks(self.layout, tables)
             self._insert_snapshot(node)
             if tail:
                 self.eviction.touch(node)
         elif not tail:
-            if snapshot.state is not None and node.state is None:
-                node.attach_state(snapshot.state)
-            node.add_draft_blocks(self.layout, snapshot.tables)
+            if state is not None and node.state is None:
+                node.attach_state(state)
+            node.add_draft_blocks(self.layout, tables)
         if not tail:
             self._move_pin(rs, node)
         return self._take_released()
@@ -845,7 +848,7 @@ class SnapshotCache:
     def new_step_starts(self) -> None:
         self._covered.clear()
 
-    def _insert_snapshot(self, node: SnapshotNode) -> None:
+    def _insert_snapshot(self, node: Snapshot) -> None:
         node.retain(self.layout)
         self.nodes[node.key] = node
         if node.parent is not None:
@@ -877,7 +880,7 @@ class SnapshotCache:
             num_blocks -= self._drop(victim)
         return self._take_released()
 
-    def _drop(self, node: SnapshotNode) -> int:
+    def _drop(self, node: Snapshot) -> int:
         """Drop candidate `node`: its state if it has children; return how
         many idle blocks lost their last hold."""
         return self._drop_state(node) if node.children else self._remove(node)
@@ -919,7 +922,7 @@ class SnapshotCache:
             self._released.append(released)
         return freed
 
-    def _drop_state(self, node: SnapshotNode) -> int:
+    def _drop_state(self, node: Snapshot) -> int:
         assert node.state is not None
         state, node.state = node.state, None
         self.eviction.discard(node)
@@ -928,7 +931,7 @@ class SnapshotCache:
             moved += self._remove(node)
         return moved
 
-    def _remove(self, node: SnapshotNode) -> int:
+    def _remove(self, node: Snapshot) -> int:
         """Remove `node` and its subtree; cascade to the ancestors that are
         left with nothing to resume from."""
         moved = 0
@@ -952,7 +955,7 @@ class SnapshotCache:
             moved += self._delete(node)
         return moved
 
-    def _delete(self, node: SnapshotNode) -> int:
+    def _delete(self, node: Snapshot) -> int:
         node.alive = False
         del self.nodes[node.key]
         self.eviction.discard(node)
@@ -960,7 +963,7 @@ class SnapshotCache:
 
     def _replace_block(
         self,
-        nodes: Sequence[SnapshotNode],
+        nodes: Sequence[Snapshot],
         gid: int,
         block: KVCacheBlock,
         copy: KVCacheBlock,
@@ -1001,7 +1004,7 @@ class SnapshotCache:
         self, lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
     ) -> None:
         """Only forced eviction needs to find owners. Scan once for the batch."""
-        affected: dict[tuple[int, BlockHashWithGroupId], list[SnapshotNode]] = {}
+        affected: dict[tuple[int, BlockHashWithGroupId], list[Snapshot]] = {}
         for node in self.nodes.values():
             for block in node.all_blocks():
                 if block.block_id not in lost:
@@ -1094,7 +1097,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         kv_group_ids: list[int] = []
         state_groups: dict[int, PrefixLookupGroup] = {}
         pending_group_ids: list[int] = []
-        self._checkpoints: dict[str, dict[tuple[int, int], KVCacheBlock]] = {}
+        self._checkpoints: dict[str, dict[int, dict[int, KVCacheBlock]]] = {}
         tail_groups: dict[int, PrefixLookupGroup] = {}
         for gid, (group, manager) in enumerate(zip(groups, self.single_type_managers)):
             if not group.prefix_cacheable:
@@ -1200,13 +1203,14 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
     ) -> None:
         """Stage the manager's own state until all groups finish caching."""
         if position % self.snapshot_cache.alignment == 0 and not block.cache_ref_cnt:
-            self._checkpoints.setdefault(request_id, {})[gid, position] = block
+            self._checkpoints.setdefault(request_id, {}).setdefault(position, {})[
+                gid
+            ] = block
 
     def _commit_snapshots(
         self,
         request: Request,
         tables: Sequence[list[KVCacheBlock]],
-        states: Mapping[tuple[int, int], KVCacheBlock],
         *,
         final_length: int | None = None,
     ) -> None:
@@ -1215,12 +1219,11 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         pool = self.block_pool
         rid = request.request_id
         layout = self.layout
+        checkpoints = self._checkpoints.pop(rid, {})
         start = cache.committed_length(rid)
         if layout.pending_group_ids:
-            first = layout.pending_group_ids[0]
-            positions: Iterable[int] = sorted(
-                p for gid, p in states if gid == first and p > start
-            )
+            # Only positions actually produced by a checkpoint group can resume.
+            positions: Iterable[int] = sorted(checkpoints)
         else:
             end = min(
                 self.single_type_managers[gid].num_cached_block.get(rid, 0)
@@ -1230,18 +1233,26 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             positions = range(start + layout.alignment, end + 1, layout.alignment)
 
         # A later pass can use newly loaded blocks or a sibling's window.
-        blocked_until = 0
+        blocked_until = start + layout.alignment
         for p in positions:
             if p < blocked_until:
                 continue
             state = None
-            if layout.hybrid:
+            if checkpoints and len(layout.pending_group_ids) == len(
+                layout.state_groups
+            ):
+                # Checkpoint-only groups have already supplied the exact state.
+                groups = checkpoints[p]
+                if len(groups) != len(layout.pending_group_ids):
+                    continue
+                state = [groups[gid] for gid in layout.pending_group_ids]
+            elif layout.hybrid:
                 state, blocked_until = layout.window_at(
-                    request.block_hashes, p, tables, states
+                    request.block_hashes, p, tables, checkpoints.get(p)
                 )
                 if state is None:
                     continue
-            released = cache.commit(Snapshot(request, p, tables, state))
+            released = cache.commit(request, p, tables, state)
             if released:
                 pool.release_cache_held(released)
 
@@ -1250,21 +1261,23 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             last = round_down(final_length, self.scheduler_block_size)
             end = round_down(final_length, layout.kv_tail_unit)
             if last <= cache.committed_length(rid) < end:
-                pool.release_cache_held(
-                    cache.commit(Snapshot(request, end, tables, None))
-                )
-        if states:
-            # States no snapshot took resume nothing.
+                pool.release_cache_held(cache.commit(request, end, tables, None))
+        if checkpoints:
+            # Discard states from incomplete recovery points.
             pool.evict_blocks(
-                [block.block_id for block in states.values() if not block.cache_ref_cnt]
+                [
+                    block.block_id
+                    for groups in checkpoints.values()
+                    for block in groups.values()
+                    if not block.cache_ref_cnt
+                ]
             )
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         rid = request.request_id
         self._cache_group_blocks(request, num_computed_tokens)
-        states = self._checkpoints.pop(rid, {})
-        if states or not self.layout.pending_group_ids:
-            self._commit_snapshots(request, self.get_blocks(rid), states)
+        if not self.layout.pending_group_ids or rid in self._checkpoints:
+            self._commit_snapshots(request, self.get_blocks(rid))
 
     def _cache_windows_on_free(
         self, request: Request, tables: Sequence[list[KVCacheBlock]], boundary: int
@@ -1302,8 +1315,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
         boundary = round_down(processed, self.scheduler_block_size)
         self._cache_windows_on_free(request, tables, boundary)
-        states = self._checkpoints.pop(request.request_id, {})
-        self._commit_snapshots(request, tables, states, final_length=processed)
+        self._commit_snapshots(request, tables, final_length=processed)
         self._discard_unused_hashes(tables, hit_length)
         self.block_pool.release_cache_held(cache.finish_request(request))
 
