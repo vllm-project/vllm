@@ -5,7 +5,7 @@ meta:
   provider: "Mistral AI"
   description: "Mistral 5 Nano Preview: a 95B-total / 6.7B-active multimodal reasoning MoE with linear and sparse attention, a 1M-token context window and built-in MTP, in MXFP4 on a single GPU."
   date_added: 2026-12-17
-  date_updated: 2026-12-18
+  date_updated: 2026-12-19
   tasks:
     - multimodal
   related_recipes:
@@ -17,6 +17,7 @@ meta:
     b300: verified
     dgx_spark_gb10: verified
     rtx_pro_6000: supported
+    mi300x: supported
 
 model:
   model_id: "mistralai/NemoChonk-Nano-95B-A7B-Preview"
@@ -24,6 +25,7 @@ model:
   nightly_required: true
   docker_image:
     nvidia: "vllm/vllm-openai:nightly"
+    amd: "vllm/vllm-openai-rocm:nightly"
   install:
     docker: {}
     pip: {}
@@ -74,6 +76,7 @@ variants:
       - arch:sm103
       - arch:sm120
       - dgx_spark_gb10
+      - mi300x
     description: "Official checkpoint: MXFP4 routed experts, MXFP8 dense layers and BF16 linear attention."
 
 compatible_strategies:
@@ -93,6 +96,20 @@ hardware_overrides:
     extra_args:
       - "--max-num-seqs"
       - "32"
+  # gfx942: AITER has no fp8_mqa_logits variant for Nano's 4 indexer heads
+  # (variants need multiples of 16), so the indexer runs the Triton fallback.
+  # Args match the validated MI300X run: TP=1, 131072 ctx, decode-only
+  # CUDA graphs over the compiled backbone.
+  mi300x:
+    extra_args:
+      - "--load-format"
+      - "mistral"
+      - "--max-model-len"
+      - "131072"
+      - "--compilation-config"
+      - '{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4]}'
+    extra_env:
+      VLLM_ROCM_USE_AITER: "0"
 
 # One 80 GB GPU leaves too little room for the 1M-token context.
 strategy_overrides:
@@ -128,6 +145,7 @@ guide: |
   - vLLM with [PR #75326](https://github.com/vllm-project/vllm/pull/75326)
     (nightly until it is in a release).
   - One H200, B200, B300 or RTX PRO 6000, two H100s, or a DGX Spark.
+  - MI300X: one GPU and a ROCm nightly with Mistral 5 gfx942 support.
 
   ## Tested configurations
 
@@ -157,6 +175,16 @@ guide: |
   output and MTP working, and [recall in prompts up to 256K
   tokens](https://github.com/vllm-project/vllm/pull/75326#issuecomment-7825685047)
   at the full 1M-token context with `--max-num-seqs 32`, which the command adds.
+
+  On one MI300X (single GPU, TP1), text serving was validated end to end:
+  GSM8K (5-shot, 1,319 questions, `high` effort) scored 97.1%, needle facts
+  were recalled exactly in prompts of up to 115K tokens (depths 0.05 / 0.5 /
+  0.75), `low`/`high`/`max` reasoning and tool calls passed, and MTP drafts
+  accepted 2.58–2.9 tokens. Image input was not exercised. MI300X requires
+  `VLLM_ROCM_USE_AITER=0`: AITER's `fp8_mqa_logits` has no gfx942 variant for
+  Nano's 4 indexer heads (variants need multiples of 16), so the indexer runs
+  the Triton fallback, and MoE runs the OCP-MX emulation Triton experts
+  through vLLM's existing ROCm priority list.
 
   ## Client usage
 
