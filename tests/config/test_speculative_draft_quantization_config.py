@@ -16,14 +16,22 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
 MOE_ONLY = {"linear": {"activation": None, "weight": None}}
 
 
-def _spec(draft_quantization: str | None, target_quantization: str | None = "mxfp4"):
+def _spec(
+    draft_quantization: str | None,
+    target_quantization: str | None = "mxfp4",
+    draft_quantization_config: dict | None = None,
+):
     target = SimpleNamespace(
         quantization=target_quantization,
         quantization_config=resolve_quantization_config(target_quantization, MOE_ONLY),
         model="target",
         model_weights=None,
     )
-    return SimpleNamespace(quantization=draft_quantization, target_model_config=target)
+    return SimpleNamespace(
+        quantization=draft_quantization,
+        quantization_config=draft_quantization_config,
+        target_model_config=target,
+    )
 
 
 @pytest.mark.cpu_test
@@ -55,3 +63,14 @@ def test_separate_draft_checkpoint_does_not_inherit():
     spec = _spec(draft_quantization="mxfp4")
 
     assert DraftModelSpeculatorConfig.draft_quantization_config(spec) is None
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "config_cls", [DraftModelSpeculatorConfig, MTPSpeculatorConfig]
+)
+def test_draft_quantization_config_overrides_default(config_cls):
+    targets = {"targets": {"*mlp*": "nvfp4_weight_only"}}
+    spec = _spec(draft_quantization="online", draft_quantization_config=targets)
+
+    assert config_cls.draft_quantization_config(spec) is targets
