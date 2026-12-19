@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from typing import Any
 
 import torch
@@ -315,7 +316,8 @@ class BailingMRotaryEmbedding(MRotaryEmbedding):
         cos, sin = self.select_cos_sin(positions, cos_sin_cache)
         num_tokens = positions.shape[-1]
         query_shape = query.shape
-        query = query.view(num_tokens, -1, self.head_size)
+        num_heads = math.prod(query_shape[1:]) // self.head_size
+        query = query.view(num_tokens, num_heads, self.head_size)
         query_rot = self.apply_rotary_emb.forward_native(
             query[..., : self.rotary_dim],
             cos,
@@ -324,7 +326,8 @@ class BailingMRotaryEmbedding(MRotaryEmbedding):
         query = torch.cat((query_rot, query[..., self.rotary_dim :]), dim=-1)
 
         key_shape = key.shape
-        key = key.view(num_tokens, -1, self.head_size)
+        num_kv_heads = math.prod(key_shape[1:]) // self.head_size
+        key = key.view(num_tokens, num_kv_heads, self.head_size)
         key_rot = self.apply_rotary_emb.forward_native(
             key[..., : self.rotary_dim],
             cos,
