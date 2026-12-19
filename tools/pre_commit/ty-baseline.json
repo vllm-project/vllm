@@ -1197,7 +1197,7 @@
         "lineCount": 1
       }
     ],
-    "tests/models/kimi_k3/amd_specialized_decode/test_numerics.py": [
+    "tests/models/kimi_k3/amd/specialized_decode/test_numerics.py": [
       {
         "rule": "missing-attribute",
         "startColumn": 8,
