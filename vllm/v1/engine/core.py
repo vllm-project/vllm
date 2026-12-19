@@ -1334,9 +1334,26 @@ class EngineCore:
         if self.vllm_config.aux_output_config.object_key_prefix is not None:
             prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
-        req = Request.from_engine_core_request(
-            request, self.request_block_hasher, frontend_hashes
+
+        hash_block_size = (
+            self.prefix_hash_config.hash_block_size
+            if self.prefix_hash_config is not None
+            else None
         )
+        num_hash_lookahead_tokens = (
+            self.prefix_hash_config.num_lookahead_tokens
+            if self.prefix_hash_config is not None
+            else 0
+        )
+
+        req = Request.from_engine_core_request(
+            request,
+            self.request_block_hasher,
+            frontend_hashes,
+            hash_block_size=hash_block_size,
+            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        )
+
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
