@@ -1201,6 +1201,14 @@ def handle_run_ci(
     )
 
 
+def is_manual_round_step(key: str) -> bool:
+    if key == "upload-more-jobs":
+        return True
+    prefix, _, number = key.rpartition("-")
+    coverage = f"{SHARD_COVERAGE_STEP_KEY}-more-jobs"
+    return prefix in {"upload-more-jobs", coverage} and number.isdecimal()
+
+
 def handle_retry_failed(
     *,
     actor: str,
@@ -1271,6 +1279,15 @@ def handle_retry_failed(
 
     failed_step_keys = {str(job["step_key"]) for job in failed_script_jobs}
     failed_step_keys.discard(SHARD_COVERAGE_STEP_KEY)
+    # A round can fail coverage even if all its test jobs passed. A scoped
+    # retry cannot reconstruct which optional jobs the user picked.
+    if any(is_manual_round_step(key) for key in failed_step_keys):
+        return (
+            f"[Buildkite {ci_name} #{source_build['number']}]"
+            f"({source_build['web_url']}) failed while uploading or checking "
+            f"manually selected jobs. Use `{run_command}` on the new commit, "
+            "then select those jobs again under **Run more jobs**."
+        )
     setup_failures = sorted(
         step_key
         for step_key in failed_step_keys
