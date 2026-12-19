@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vllm.exceptions import VLLMValidationError
+from vllm.renderers.constitution import ConstitutionMode, load_constitution
 from vllm.renderers.params import (
     ChatParams,
     map_reasoning_effort,
@@ -31,6 +32,9 @@ class ChatTemplateConfig:
     raw_chat_template: str | None
     """Text of the template as configured, without newline translation. The
     render fingerprint records it. None means `chat_template`."""
+    constitution: str | None
+    """Resolved serve-time constitution text; never a file path."""
+    constitution_mode: ConstitutionMode
 
     def __init__(
         self,
@@ -40,6 +44,8 @@ class ChatTemplateConfig:
         default_chat_template_kwargs: dict[str, Any] | None = None,
         reasoning_effort_map: dict[str, str] | None = None,
         raw_chat_template: str | None = None,
+        constitution: str | None = None,
+        constitution_mode: ConstitutionMode = "auto",
     ) -> None:
         from vllm.renderers.chat_utils.chat_template import (
             load_chat_template,
@@ -51,6 +57,10 @@ class ChatTemplateConfig:
         self.default_chat_template_kwargs = default_chat_template_kwargs
         self.reasoning_effort_map = reasoning_effort_map
         self.raw_chat_template = raw_chat_template
+        if constitution_mode not in ("auto", "prepend"):
+            raise ValueError("constitution_mode must be 'auto' or 'prepend'.")
+        self.constitution = load_constitution(constitution)
+        self.constitution_mode = constitution_mode
 
         if isinstance(chat_template, Path):
             template = load_chat_template(chat_template)
