@@ -4,6 +4,7 @@ depends_on:
 steps:
 - label: ":nvidia: (H100) V1 Attention"
   key: v1-attention-h100-mi300
+  gpu_memory_gib: 10
   automatic_shard: true
   timeout_in_minutes: 85
   device: h100
@@ -67,6 +68,7 @@ steps:
 
 - label: ":nvidia: (B200) ShardQ Metadata"
   key: shardq-metadata-b200
+  gpu_memory_gib: 6
   automatic_shard: true
   device: b200-k8s
   num_devices: 2
@@ -83,6 +85,7 @@ steps:
 
 - label: ":nvidia: (B200) V1 Attention"
   key: v1-attention-b200
+  gpu_memory_gib: 24
   automatic_shard: true
   timeout_in_minutes: 80
   device: b200-k8s
