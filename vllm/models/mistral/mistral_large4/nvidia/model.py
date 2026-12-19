@@ -31,7 +31,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
 )
-from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
+from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
+    MixtureOfExperts,
+    SupportsEagle3,
+)
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
     WeightsMapper,
@@ -454,7 +458,7 @@ def _load_weights(
     return loaded
 
 
-class MistralLarge4ForCausalLM(nn.Module, SupportsEagle3):
+class MistralLarge4ForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -478,6 +482,38 @@ class MistralLarge4ForCausalLM(nn.Module, SupportsEagle3):
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
+
+        self.moe_layers = [
+            layer.mlp.experts
+            for layer in self.model.layers
+            if isinstance(layer, MistralLarge4DecoderLayer)
+            and isinstance(layer.mlp, MistralMoE)
+        ]
+        self.num_moe_layers = len(self.moe_layers)
+        self.num_expert_groups = config.n_group or 1
+        self.num_shared_experts = config.n_shared_experts or 0
+        self.num_logical_experts = config.n_routed_experts or 0
+        self.num_routed_experts = self.num_logical_experts
+        self.num_physical_experts = (
+            self.moe_layers[0].moe_config.num_experts if self.moe_layers else 0
+        )
+        self.num_local_physical_experts = (
+            self.moe_layers[0].moe_config.num_local_experts if self.moe_layers else 0
+        )
+        self.num_redundant_experts = (
+            self.num_physical_experts - self.num_logical_experts
+            if self.moe_layers
+            else 0
+        )
+
+    def update_physical_experts_metadata(
+        self, num_physical_experts: int, num_local_physical_experts: int
+    ) -> None:
+        assert self.num_local_physical_experts == num_local_physical_experts
+        self.num_physical_experts = num_physical_experts
+        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
+        for layer in self.moe_layers:
+            layer.update_expert_map()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
