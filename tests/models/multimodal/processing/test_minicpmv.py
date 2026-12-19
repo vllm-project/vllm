@@ -578,6 +578,8 @@ def test_minicpmv4_6_budget_ignores_size_hint(
         ("image", {"images_kwargs": {"downsample_mode": "4x"}}),
         ("video", {"videos_kwargs": {"downsample_mode": "4x"}}),
         ("video", {"videos_kwargs": {"max_slice_nums": 1}}),
+        ("image", {"images_kwargs": {"scale_resolution": 896}}),
+        ("video", {"videos_kwargs": {"scale_resolution": 896}}),
     ],
 )
 def test_minicpmv4_6_budget_follows_configured_kwargs(
@@ -614,6 +616,141 @@ def test_minicpmv4_6_budget_follows_configured_kwargs(
 
     assert dummy_embeds <= budget
     assert budget >= num_embeds
+
+
+@pytest.mark.parametrize("kwargs_on_init", [True, False])
+@pytest.mark.parametrize(
+    "mm_processor_kwargs",
+    [
+        {"slice_mode": False},
+        {"images_kwargs": {"slice_mode": False}},
+        {"scale_resolution": 224},
+        {"use_image_id": False},
+    ],
+)
+def test_minicpmv4_6_image_kwargs_match_hf(
+    mm_processor_kwargs: dict[str, object],
+    kwargs_on_init: bool,
+):
+    """Image options from `mm_processor_kwargs` must shape the placeholder the
+    same way they shape the HF processor's prompt."""
+    ctx = build_model_context(
+        "openbmb/MiniCPM-V-4_6",
+        mm_processor_kwargs=mm_processor_kwargs if kwargs_on_init else None,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, MiniCPMV4_6ProcessingInfo)
+    image = np.zeros((1112, 1265, 3), dtype=np.uint8)
+    processed = processor(
+        info.image_pattern,
+        mm_items=info.parse_mm_data({"image": [image]}),
+        hf_processor_mm_kwargs={} if kwargs_on_init else mm_processor_kwargs,
+    )
+    reference = info.get_hf_processor()(
+        text=[info.image_pattern],
+        images=[image],
+        return_tensors="pt",
+        **mm_processor_kwargs,
+    )
+    tgt_sizes = processed["mm_kwargs"].get_data()["tgt_sizes"]
+    assert isinstance(tgt_sizes, torch.Tensor)
+
+    assert processed["prompt_token_ids"] == reference["input_ids"][0].tolist()
+    assert tgt_sizes.shape[1] == reference["target_sizes"].shape[0]
+
+
+@pytest.mark.parametrize("kwargs_on_init", [True, False])
+@pytest.mark.parametrize(
+    "mm_processor_kwargs",
+    [
+        {"slice_mode": False},
+        {"scale_resolution": 224},
+        {"videos_kwargs": {"slice_mode": False}},
+        {"videos_kwargs": {"scale_resolution": 224}},
+    ],
+)
+def test_minicpmv4_6_slicing_kwargs_with_image_and_video(
+    mm_processor_kwargs: dict[str, object],
+    kwargs_on_init: bool,
+):
+    """A slicing option that reaches the video frames must size the video
+    placeholder too, including when the same prompt carries an image."""
+    ctx = build_model_context(
+        "openbmb/MiniCPM-V-4_6",
+        mm_processor_kwargs=mm_processor_kwargs if kwargs_on_init else None,
+        limit_mm_per_prompt={"image": 1, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, MiniCPMV4_6ProcessingInfo)
+    video = _video_item(2, 1265, 1112)
+    processed = processor(
+        info.image_pattern + info.video_pattern,
+        mm_items=info.parse_mm_data(
+            {
+                "image": [Image.new("RGB", (1265, 1112))],
+                "video": [video],
+            }
+        ),
+        hf_processor_mm_kwargs={} if kwargs_on_init else mm_processor_kwargs,
+    )
+    mm_data = processed["mm_kwargs"].get_data()
+
+    for modality, key in (("image", "tgt_sizes"), ("video", "video_tgt_sizes")):
+        tgt_sizes = mm_data[key]
+        assert isinstance(tgt_sizes, torch.Tensor)
+        # The default 16x mode merges 16 patches into one visual token.
+        num_features = int(tgt_sizes.prod(dim=-1).sum()) // 16
+        placeholders = processed["mm_placeholders"][modality]
+        assert sum(p.get_num_embeds() for p in placeholders) == num_features
+
+    # The two counts above also agree when both sides ignore the option, so
+    # check the video against the HF processor run with it.
+    video_kwargs = mm_processor_kwargs.get("videos_kwargs", mm_processor_kwargs)
+    assert isinstance(video_kwargs, dict)
+    video_token = "<|video_pad|>"
+    reference = info.get_hf_processor()(
+        text=[video_token],
+        videos=[video[0]],
+        videos_kwargs={"do_sample_frames": False, **video_kwargs},
+        return_tensors="pt",
+    )
+    video_token_id = info.get_tokenizer().convert_tokens_to_ids(video_token)
+    num_video_embeds = sum(
+        p.get_num_embeds() for p in processed["mm_placeholders"]["video"]
+    )
+    assert num_video_embeds == int((reference["input_ids"] == video_token_id).sum())
+
+
+def test_minicpmv4_6_unsliced_budget_covers_thin_image():
+    """With `slice_mode=False` the budget must cover a thin image whatever
+    `max_slice_nums` is, since no slice grid applies."""
+    ctx = build_model_context(
+        "openbmb/MiniCPM-V-4_6",
+        mm_processor_kwargs={
+            "slice_mode": False,
+            "scale_resolution": 896,
+            "max_slice_nums": 6,
+        },
+        limit_mm_per_prompt={"image": 1, "video": 0},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, MiniCPMV4_6ProcessingInfo)
+    max_tokens = info.get_mm_max_tokens_per_item(
+        seq_len=ctx.model_config.max_model_len, mm_counts={"image": 1}
+    )
+    assert max_tokens is not None
+    processed = processor(
+        info.image_pattern,
+        mm_items=info.parse_mm_data({"image": [Image.new("RGB", (12, 1364))]}),
+        hf_processor_mm_kwargs={},
+    )
+    num_embeds = processed["mm_placeholders"]["image"][0].get_num_embeds()
+
+    assert num_embeds <= max_tokens["image"]
 
 
 @pytest.mark.parametrize("kwargs_on_init", [True, False])

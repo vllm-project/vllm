@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only MiniCPM-V 4.6 model (MiniCPMV4_6ForConditionalGeneration)."""
 
+import copy
 import math
 from collections.abc import Collection, Iterable, Mapping
 from functools import cached_property
@@ -264,13 +265,21 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
         # count and the visual token count are derived from it separately, so
         # they diverge (and the engine aborts) if the two sides read different
         # values.
-        info = self.info
-        assert isinstance(info, MiniCPMV4_6ProcessingInfo)
-        merged = info._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
-        max_slice = _scoped_mm_kwarg(merged, modality, "max_slice_nums")
+        max_slice = self._resolve_scoped_kwarg(mm_kwargs, modality, "max_slice_nums")
         if max_slice is None:
             return None
         return int(max_slice)
+
+    def _resolve_scoped_kwarg(
+        self,
+        mm_kwargs: Mapping[str, object],
+        modality: str,
+        key: str,
+    ) -> Any:
+        info = self.info
+        assert isinstance(info, MiniCPMV4_6ProcessingInfo)
+        merged = info._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        return _scoped_mm_kwarg(merged, modality, key)
 
     def get_image_prompt_texts(
         self,
@@ -278,6 +287,8 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
         image_idx: int = 0,
         downsample_mode: str | None = None,
         max_slice_nums: int | None = None,
+        image_processor: Any = None,
+        use_image_id: bool | None = None,
     ) -> str:
         info = self.info
         assert isinstance(info, MiniCPMV4_6ProcessingInfo)
@@ -285,7 +296,9 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
             image_size,
             image_idx=image_idx,
             max_slice_nums=max_slice_nums,
+            use_image_id=use_image_id,
             downsample_mode=downsample_mode,
+            image_processor=image_processor,
         )
 
     def _video_local_id_prefix(self, video_idx: int) -> str:
@@ -307,6 +320,7 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
         downsample_mode: str | None = None,
         video_idx: int = 0,
         max_slice_nums: int | None = None,
+        image_processor: Any = None,
     ) -> str:
         # Match transformers v5.7+ MiniCPMV4_6Processor video formatting:
         #   <image_id>{video_idx}</image_id>(<image>VIDEO*src</image>
@@ -324,6 +338,7 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
             image_size,
             max_slice_nums=max_slice_nums,
             downsample_mode=downsample_mode,
+            image_processor=image_processor,
         )
         tokenizer = info.get_tokenizer()
         video_token = getattr(tokenizer, "video_token", "<|video_pad|>")
@@ -373,6 +388,9 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
         image_max_slice = self._resolve_max_slice_nums(mm_kwargs, modality="image")
         if image_max_slice is not None:
             image_proc_kwargs["max_slice_nums"] = image_max_slice
+        info = self.info
+        assert isinstance(info, MiniCPMV4_6ProcessingInfo)
+        image_proc_kwargs.update(info._resolve_slicing(mm_kwargs, "image"))
         per_image_pixel_values: list[torch.Tensor] = []
         per_image_tgt_sizes: list[torch.Tensor] = []
         for image_idx, image in enumerate(parsed_images):
@@ -442,9 +460,12 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
         if video_max_slice is None:
             video_max_slice = self.info.get_video_max_slice_num()
         video_ds_mode = self._resolve_downsample_mode(mm_kwargs, modality="video")
+        info = self.info
+        assert isinstance(info, MiniCPMV4_6ProcessingInfo)
         video_mm_kwargs = {
             **_flat_processor_kwargs(mm_kwargs, video_ds_mode),
             "max_slice_nums": video_max_slice,
+            **info._resolve_slicing(mm_kwargs, "video"),
         }
 
         per_video_pixel_values: list[torch.Tensor] = []
@@ -542,6 +563,17 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
         video_max_slice = self._resolve_max_slice_nums(
             hf_processor_mm_kwargs, modality="video"
         )
+        info = self.info
+        assert isinstance(info, MiniCPMV4_6ProcessingInfo)
+        image_processor = info._get_sliced_image_processor(
+            hf_processor_mm_kwargs, "image"
+        )
+        video_image_processor = info._get_sliced_image_processor(
+            hf_processor_mm_kwargs, "video"
+        )
+        use_image_id = self._resolve_scoped_kwarg(
+            hf_processor_mm_kwargs, "image", "use_image_id"
+        )
 
         placeholders = [
             ("image", self.info.image_pattern),
@@ -579,6 +611,8 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
                         item_idx,
                         downsample_mode=image_ds_mode,
                         max_slice_nums=image_max_slice,
+                        image_processor=image_processor,
+                        use_image_id=use_image_id,
                     ),
                     add_special_tokens=False,
                 ),
@@ -610,6 +644,7 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
                                 downsample_mode=video_ds_mode,
                                 video_idx=item_idx,
                                 max_slice_nums=video_max_slice,
+                                image_processor=video_image_processor,
                             ),
                             add_special_tokens=False,
                         ),
@@ -631,6 +666,7 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
                         downsample_mode=video_ds_mode,
                         video_idx=item_idx,
                         max_slice_nums=video_max_slice,
+                        image_processor=video_image_processor,
                     ),
                     add_special_tokens=False,
                 ),
@@ -853,23 +889,53 @@ class MiniCPMV4_6ProcessingInfo(MiniCPMVProcessingInfo):
         size = max(sizes, key=key)
         return size, num_frames(size)
 
+    def _resolve_slicing(
+        self, mm_kwargs: Mapping[str, object], modality: str
+    ) -> dict[str, object]:
+        # Read once for preprocessing, the placeholder count and profiling, so
+        # they agree on the slice grid for the flat and the nested form alike.
+        merged = self._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        return {
+            key: value
+            for key in ("slice_mode", "scale_resolution")
+            if (value := _scoped_mm_kwarg(merged, modality, key)) is not None
+        }
+
+    def _get_sliced_image_processor(
+        self, mm_kwargs: Mapping[str, object], modality: str
+    ):
+        image_processor = self.get_image_processor()
+        if overrides := self._resolve_slicing(mm_kwargs, modality):
+            image_processor = copy.copy(image_processor)
+            for key, value in overrides.items():
+                setattr(image_processor, key, value)
+        return image_processor
+
     def _get_frame_tokens(self, size: ImageSize, modality: str) -> int:
         max_slice_nums, downsample_mode = self._get_slicing_kwargs(modality)
         return self.get_num_image_tokens(
-            size, max_slice_nums=max_slice_nums, downsample_mode=downsample_mode
+            size,
+            max_slice_nums=max_slice_nums,
+            downsample_mode=downsample_mode,
+            image_processor=self._get_sliced_image_processor({}, modality),
         )
 
     def _get_padded_tokens(self, size: ImageSize, modality: str) -> int:
         max_slice_nums, downsample_mode = self._get_slicing_kwargs(modality)
         grids, source_tokens, patch_tokens = self._compute_visual_tokens(
-            size, max_slice_nums, downsample_mode=downsample_mode
+            size,
+            max_slice_nums,
+            downsample_mode=downsample_mode,
+            image_processor=self._get_sliced_image_processor({}, modality),
         )
         return (1 + grids[0] * grids[1]) * max(source_tokens, patch_tokens)
 
     def _get_thin_sizes(self, modality: str) -> list[ImageSize]:
         max_slice_nums, _ = self._get_slicing_kwargs(modality)
         max_ratio = _MAX_ASPECT_RATIO[modality]
-        scale_resolution = self.get_image_processor().scale_resolution
+        scale_resolution = self._get_sliced_image_processor(
+            {}, modality
+        ).scale_resolution
         area = scale_resolution * scale_resolution
         scale = math.isqrt(max(max_slice_nums - 1, 0)) + 1
         return [
@@ -908,6 +974,9 @@ class MiniCPMV4_6ProcessingInfo(MiniCPMVProcessingInfo):
                 if modality == "image"
                 else self.get_video_max_slice_num()
             )
+        if not self._get_sliced_image_processor({}, modality).slice_mode:
+            # Unsliced images are profiled as a single slice.
+            max_slice_nums = 1
         downsample_mode = _scoped_mm_kwarg(merged, modality, "downsample_mode")
         return int(max_slice_nums), self._get_downsample_mode(
             None if downsample_mode is None else str(downsample_mode)
@@ -968,7 +1037,7 @@ class MiniCPMV4_6ProcessingInfo(MiniCPMVProcessingInfo):
         max_width, max_height = (
             self._get_size_hint(modality) if within_hint else (None, None)
         )
-        image_processor = self.get_image_processor()
+        image_processor = self._get_sliced_image_processor({}, modality)
         scale_resolution = image_processor.scale_resolution
         area = scale_resolution * scale_resolution
         heights = range(
@@ -1084,9 +1153,11 @@ class MiniCPMV4_6ProcessingInfo(MiniCPMVProcessingInfo):
         # vLLM ImageSize is (width, height); transformers expects (height, width)
         hf_image_size = (image_size.height, image_size.width)
 
-        grids = image_processor.get_sliced_grid(
-            hf_image_size, max_slice_nums, scale_res
-        )
+        grids = None
+        if image_processor.slice_mode:
+            grids = image_processor.get_sliced_grid(
+                hf_image_size, max_slice_nums, scale_res
+            )
 
         if grids is None:
             best_size = image_processor.find_best_resize(
@@ -1128,13 +1199,19 @@ class MiniCPMV4_6ProcessingInfo(MiniCPMVProcessingInfo):
         image_size,
         image_idx: int = 0,
         max_slice_nums: int | None = None,
-        use_image_id: bool = True,
+        use_image_id: bool | None = None,
         downsample_mode: str | None = None,
+        image_processor: Any = None,
     ) -> str:
+        if image_processor is None:
+            image_processor = self.get_image_processor()
+        if use_image_id is None:
+            use_image_id = image_processor.use_image_id
         grids, source_tokens, patch_tokens = self._compute_visual_tokens(
             image_size,
             max_slice_nums,
             downsample_mode=downsample_mode,
+            image_processor=image_processor,
         )
         tokenizer = self.get_tokenizer()
         image_token = getattr(tokenizer, "image_token", "<|image_pad|>")
@@ -1161,11 +1238,13 @@ class MiniCPMV4_6ProcessingInfo(MiniCPMVProcessingInfo):
         image_size,
         max_slice_nums: int | None = None,
         downsample_mode: str | None = None,
+        image_processor: Any = None,
     ) -> int:
         grids, source_tokens, patch_tokens = self._compute_visual_tokens(
             image_size,
             max_slice_nums,
             downsample_mode=downsample_mode,
+            image_processor=image_processor,
         )
         return source_tokens + grids[0] * grids[1] * patch_tokens
 
