@@ -38,11 +38,11 @@ from collections.abc import (
 )
 from functools import partial
 from math import lcm
-from typing import Protocol, cast
+from typing import cast
 
 from vllm.utils.gc_utils import gc_untrack, untracked_list
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import Released
+from vllm.v1.core.block_pool import BlockPool, Released
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import SnapshotHit
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -240,7 +240,8 @@ class Snapshot:
         while node is not None:
             nodes.append(node)
             node = node.parent
-        return nodes[::-1]
+        nodes.reverse()
+        return nodes
 
     def all_blocks(self) -> list[KVCacheBlock]:
         blocks = [block for group in self.blocks for block in group]
@@ -321,30 +322,12 @@ class _ReqState:
         self.num_hit = num_hit
 
 
-class SnapshotCachePool(Protocol):
-    """Public block operations needed to save and restore a prefix."""
-
-    hash_block_size: int
-    num_gpu_blocks: int
-    null_block: KVCacheBlock
-
-    def block_keys(self, block: KVCacheBlock) -> Sequence[BlockHashWithGroupId]: ...
-
-    def cached_copies(self, key: BlockHashWithGroupId) -> Sequence[KVCacheBlock]: ...
-
-    def get_cached_block(
-        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
-    ) -> list[KVCacheBlock] | None: ...
-
-    def iter_cached_idle_blocks(self) -> Iterator[KVCacheBlock]: ...
-
-
 class SnapshotLayout:
     """Block sizes and the history each group needs to resume a prefix."""
 
     def __init__(
         self,
-        block_pool: SnapshotCachePool,
+        block_pool: BlockPool,
         block_sizes: Sequence[int],
         kv_group_ids: Sequence[int],
         state_groups: Mapping[int, PrefixLookupGroup],
@@ -417,8 +400,10 @@ class SnapshotLayout:
     def held_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         """The pool's copy of `key` if a snapshot holds it (a block cached by
         a running request alone is its own to commit)."""
-        copies = self.pool.cached_copies(key)
-        return copies[0] if copies and copies[0].cache_ref_cnt else None
+        for block in self.pool.cached_copies(key):
+            if block.cache_ref_cnt:
+                return block
+        return None
 
     def window_at(
         self,
@@ -1257,9 +1242,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         self.snapshot_cache = SnapshotCache(self.layout)
         # Previously checked window positions, valid until a sibling adds a window.
         self._checked_windows: dict[str, tuple[int, int]] = {}
-        self.block_pool.set_eviction_source(
-            self.snapshot_cache, hashes=self.snapshot_cache
-        )
+        self.block_pool.prefix_cache = self.snapshot_cache
         # As on `HybridKVCacheCoordinator` (read by the aux output connector).
         self.full_attention_group_id = kv_group_ids[0]
 

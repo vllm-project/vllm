@@ -37,21 +37,16 @@ from vllm.v1.request import Request
 logger = init_logger(__name__)
 _GET_BLOCK_ID = attrgetter("block_id")
 
-# Per drop, in order, the blocks an `EvictionSource` released: those that lost
-# their last hold and, with hits inside a block, held blocks to trim.
+# One batch per eviction, in release order.
 Released = list[list[KVCacheBlock]]
 
 
-class EvictionSource(Protocol):
-    """Allocation asks only for the shortfall in reusable blocks."""
-
-    def evict(self, num_blocks: int) -> Released: ...
-
-
-class BlockHashListener(Protocol):
-    """Keep borrowed keys valid across invalidation, copying and reset."""
+class PrefixCache(Protocol):
+    """The pool reports capacity needs and changes to cached block keys."""
 
     sub_block: bool
+
+    def evict(self, num_blocks: int) -> Released: ...
 
     def on_uncached(
         self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
@@ -226,9 +221,8 @@ class BlockPool:
 
         # A cache holding cached blocks beyond their requests (snapshot mode);
         # None in block mode.
-        self.eviction_source: EvictionSource | None = None
-        self._hash_listener: BlockHashListener | None = None
-        # Idle blocks the eviction source holds, in the order they went idle:
+        self.prefix_cache: PrefixCache | None = None
+        # Idle blocks the prefix cache holds, in the order they went idle:
         # out of the free queue, counted as free. Linked through the same
         # `prev_free_block`/`next_free_block` slots, so a block is in at most
         # one of the two queues.
@@ -236,13 +230,6 @@ class BlockPool:
         # Per key, the `BlockRemoved` events of copies uncached while another
         # copy stays cached, emitted with the last copy's.
         self._deferred_removals: Counter[BlockHashWithGroupId] = Counter()
-
-    def set_eviction_source(
-        self, source: EvictionSource, *, hashes: BlockHashListener
-    ) -> None:
-        """Separate capacity reclamation from changes to cached block keys."""
-        self.eviction_source = source
-        self._hash_listener = hashes
 
     def block_keys(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
         """Every prefix-cache key of `block`."""
@@ -728,17 +715,17 @@ class BlockPool:
         rekey: bool,
         lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] | None,
     ) -> list[BlockHashWithGroupId]:
-        """`_remove_cached_block_hashes` for a block the eviction source
+        """`_remove_cached_block_hashes` for a block the prefix cache
         holds, which then repairs or drops its holders. Re-keyed to a longer
         prefix (`rekey`), the block may keep the keys its holders resume from
         (`kept_keys`); then no holder loses one and the source is not
         called, so a key the source itself adds (`cache_partial_block`) never
         calls back into it. Given `lost`, the block joins it for one call
         over the batch instead."""
-        listener = self._hash_listener
-        assert listener is not None and block.block_hash is not None
+        cache = self.prefix_cache
+        assert cache is not None and block.block_hash is not None
         primary = block.block_hash
-        keep = set(listener.kept_keys(block, rekey=True)) if rekey else set()
+        keep = set(cache.kept_keys(block, rekey=True)) if rekey else set()
         keys = [primary, *self.cached_block_hashes_by_block.pop(block.block_id, ())]
         removed = [
             key
@@ -753,7 +740,7 @@ class BlockPool:
             lost[block.block_id] = (block, primary)
         else:
             self.release_cache_held(
-                listener.on_uncached({block.block_id: (block, primary)})
+                cache.on_uncached({block.block_id: (block, primary)})
             )
         return removed
 
@@ -782,7 +769,7 @@ class BlockPool:
     ) -> None:
         if not self.enable_kv_cache_events:
             return
-        if self.eviction_source is not None:
+        if self.prefix_cache is not None:
             # Uncached early, a duplicate copy's removal waits for the last
             # copy's: consumers that index events by key (KV-aware routers)
             # must not see a key go while a copy still serves it.
@@ -839,8 +826,8 @@ class BlockPool:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         if src_block.cache_ref_cnt:
-            assert self._hash_listener is not None
-            self.release_cache_held(self._hash_listener.rehome(src_block, dst_block))
+            assert self.prefix_cache is not None
+            self.release_cache_held(self.prefix_cache.rehome(src_block, dst_block))
         num_tokens = src_block.block_hash_num_tokens
         moved_hashes = self._remove_cached_block_hashes(src_block)
         for block_hash in moved_hashes:
@@ -899,33 +886,33 @@ class BlockPool:
         return ret
 
     def _reclaim_cache_held(self, num_blocks: int) -> None:
-        """Have the eviction source free the idle blocks it holds until the
+        """Have the prefix cache free the idle blocks it holds until the
         free queue has `num_blocks`."""
-        source = self.eviction_source
-        assert source is not None
+        cache = self.prefix_cache
+        assert cache is not None
         self.release_cache_held(
-            source.evict(num_blocks - self.free_block_queue.num_free_blocks)
+            cache.evict(num_blocks - self.free_block_queue.num_free_blocks)
         )
         if num_blocks > self.free_block_queue.num_free_blocks:
             raise RuntimeError(
                 "Eviction fell short: the idle blocks are out of sync with the "
-                "eviction source's holds"
+                "prefix cache's holds"
             )
 
     def release_cache_held(self, released: Released) -> None:
-        """Apply the holds the eviction source dropped: each group, in order,
+        """Apply the holds the prefix cache dropped: each group, in order,
         its blocks that lost their last hold no longer held, the idle ones
         uncached at the free queue head. A block it still holds keeps the
         keys its holders need (`kept_keys`)."""
-        listener = self._hash_listener
-        assert listener is not None
-        sub_block = listener.sub_block
+        cache = self.prefix_cache
+        assert cache is not None
+        sub_block = cache.sub_block
         for group in released:
             recycled = []
             for block in group:
                 if block.cache_ref_cnt:
                     if sub_block:
-                        self.retain_block_hashes(block, listener.kept_keys(block))
+                        self.retain_block_hashes(block, cache.kept_keys(block))
                     continue
                 if block.ref_cnt:
                     continue
@@ -936,7 +923,7 @@ class BlockPool:
             self.free_block_queue.prepend_n(recycled)
 
     def iter_cached_idle_blocks(self) -> Iterator[KVCacheBlock]:
-        """The idle blocks the eviction source holds, in the order they went
+        """The idle blocks the prefix cache holds, in the order they went
         idle."""
         return self.cached_idle_queue.iter_blocks_after(None)
 
@@ -996,7 +983,7 @@ class BlockPool:
 
         Args:
             block: The block to evict.
-            lost: If given, collects a block the eviction source holds instead
+            lost: If given, collects a block the prefix cache holds instead
                 of handing it over at once.
 
         Returns:
@@ -1091,7 +1078,7 @@ class BlockPool:
             block_ids: Set of block IDs to evict from cache.
 
         """
-        # Held blocks go to the eviction source in one call, which finds
+        # Held blocks go to the prefix cache in one call, which finds
         # their holders in one pass.
         lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] = {}
         for block_id in block_ids:
@@ -1103,8 +1090,8 @@ class BlockPool:
             block = self.blocks[block_id]
             self._maybe_evict_cached_block(block, lost)
         if lost:
-            assert self._hash_listener is not None
-            self.release_cache_held(self._hash_listener.on_uncached(lost))
+            assert self.prefix_cache is not None
+            self.release_cache_held(self.prefix_cache.on_uncached(lost))
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -1140,8 +1127,8 @@ class BlockPool:
             block.reset_hash()
             block.cache_ref_cnt = 0
         self.free_block_queue.reset_cached_head()
-        if self._hash_listener is not None:
-            self._hash_listener.clear()
+        if self.prefix_cache is not None:
+            self.prefix_cache.clear()
             self._deferred_removals.clear()
             self.release_cache_held([self.cached_idle_queue.get_all_free_blocks()])
 
@@ -1159,7 +1146,7 @@ class BlockPool:
         """Get the number of free blocks in the pool.
 
         Returns:
-            The number of free blocks, those the eviction source holds idle
+            The number of free blocks, those the prefix cache holds idle
             included.
 
         """

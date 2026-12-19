@@ -27,11 +27,9 @@ from vllm.distributed.kv_events import BlockRemoved, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import SnapshotHit
 from vllm.v1.core.kv_cache_utils import (
-    KVCacheBlock,
     get_block_hash,
     get_request_block_hasher,
     init_none_hash,
@@ -771,6 +769,11 @@ def test_window_probe_borrows_until_allocation():
     scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400)
     prompt = list(range(1000, 1080))
     probe = prompt[:48] + [1]
+    # An older, unheld copy must not hide the snapshot's window.
+    pool = scheduler.kv_cache_manager.block_pool
+    older = pool.get_new_blocks(3)
+    pool.cache_full_blocks(_request(prompt), older, 0, 3, BS, 1)
+    pool.free_blocks(older)
     _run(scheduler, _request(prompt))
     assert _hit(scheduler, probe) < 48
     _run(scheduler, _request(prompt[:40]))
@@ -1245,7 +1248,7 @@ def _load_scheduler(
         "groups", [_fa_group(), _mamba_group()] if hybrid else [_fa_group()]
     )
     kwargs.setdefault("num_blocks", 32)
-    scheduler = _scheduler(
+    return _scheduler(
         mode=mode,
         kv_transfer_config=KVTransferConfig(
             kv_connector=_HybridMockKVConnector.__name__,
@@ -1256,7 +1259,6 @@ def _load_scheduler(
         ),
         **kwargs,
     )
-    return scheduler
 
 
 def _start_load(scheduler: Scheduler, request: Request, num_tokens: int) -> None:
@@ -1420,26 +1422,21 @@ def test_the_cache_is_never_reentered(
     assert calls["nested"] == 0
 
 
-def _mid_trace(layout: str, dcp: int, pmu: int | None) -> Scheduler:
-    """A scheduler stopped under pressure with requests running."""
-    for step, scheduler in enumerate(_pressure_trace(layout, dcp, pmu)):
-        pool = scheduler.kv_cache_manager.block_pool
-        if step >= 20 and scheduler.running and len(_idle(pool)) > 2:
-            return scheduler
-    raise AssertionError("no step with running requests and idle held blocks")
-
-
-def _idle(pool: BlockPool) -> list[KVCacheBlock]:
-    return list(pool.iter_cached_idle_blocks())
-
-
 @pytest.mark.parametrize(("layout", "dcp", "pmu"), CASES)
 def test_every_counted_idle_block_can_be_allocated(
     layout: str, dcp: int, pmu: int | None
 ):
     """Every block in the free count can be allocated at once."""
-    scheduler = _mid_trace(layout, dcp, pmu)
-    pool = scheduler.kv_cache_manager.block_pool
+    for step, scheduler in enumerate(_pressure_trace(layout, dcp, pmu)):
+        pool = scheduler.kv_cache_manager.block_pool
+        if (
+            step >= 20
+            and scheduler.running
+            and len(list(pool.iter_cached_idle_blocks())) > 2
+        ):
+            break
+    else:
+        pytest.fail("no step with running requests and idle held blocks")
     num_free = pool.get_num_free_blocks()
     assert len(pool.get_new_blocks(num_free)) == num_free
     check_cache(_cache(scheduler))
