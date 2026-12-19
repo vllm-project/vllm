@@ -787,6 +787,7 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
 
     auto page_size = Pow2{mainloop_args.page_size};
     auto pages_per_tile = Pow2{TileShapeS{} / page_size};
+    int page_count_per_seq = ceil_div(K, mainloop_args.page_size);
     int thread_idx = threadIdx.x % cutlass::NumThreadsPerWarp;
 
 #if 1
@@ -798,9 +799,9 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < TileShapeS{}; i += cutlass::NumThreadsPerWarp) {
         int idx = i + thread_idx;
-        bool guard = idx < pages_per_tile;
         int smem_idx = pipeline_pt_producer_state.index() * TileShapeS::value + idx;
         int pt_idx = pages_per_tile * k_index + idx;
+        bool guard = idx < pages_per_tile && pt_idx < page_count_per_seq;
 
         cutlass::arch::cp_async_zfill<sizeof(int), cutlass::arch::CacheOperation::Always>(
           &shared_tensors.smem_page_table[smem_idx], &mPT(pt_idx), guard
@@ -1642,6 +1643,9 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
       // (64, 2) shape
       int peer_index = (threadIdx.x + 64) % 128;
       row_max_new = cutlass::max(row_max_new, shared_tensors.smem_exchange[peer_index]);
+      // Ensure all compute warps finish reading smem_exchange before the next
+      // softmax tile overwrites it.
+      cutlass::arch::NamedBarrier(kNumComputeWarps*NumThreadsPerWarp, kNamedBarrierExchange).sync();
     }
 
 #ifndef B2B
