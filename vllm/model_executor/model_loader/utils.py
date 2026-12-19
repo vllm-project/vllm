@@ -6,7 +6,7 @@ import inspect
 import time
 import warnings
 from collections.abc import Collection
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any, assert_never
 
 import torch
@@ -523,6 +523,8 @@ def build_model_from_processed_weights(
     aliases: dict[str, str],
     attrs: dict[str, Any],
     load_config: LoadConfig,
+    *,
+    post_load_context: AbstractContextManager[Any] | None = None,
 ) -> nn.Module:
     """Build a model on meta and install already post-processed weights."""
     from vllm.model_executor.model_loader.reload.direct import (
@@ -549,7 +551,8 @@ def build_model_from_processed_weights(
         # Flags that load_weights would have set (e.g. EAGLE ownership of
         # embed_tokens / lm_head); the source ran it, this process did not.
         apply_exported_model_attrs(model, attrs)
-        process_weights_after_loading(model, model_config, resolved_device)
+        with post_load_context if post_load_context is not None else nullcontext():
+            process_weights_after_loading(model, model_config, resolved_device)
         _materialize_remaining_meta_tensors(model, resolved_device)
     return model.eval()
 
