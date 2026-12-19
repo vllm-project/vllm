@@ -999,3 +999,23 @@ def test_missing_required_stays_in_content(parser: ToolParser, stream: bool) -> 
         out = parser.extract_tool_calls(text, request)
         assert not out.tool_calls
         assert "get_weather" in (out.content or "")
+
+
+def test_non_streaming_accepts_model_output_token_ids(parser: ToolParser) -> None:
+    request = make_request(make_tools_weather())
+    text = (
+        '<function name="get_weather">'
+        '<param name="city">北京</param>'
+        '<param name="date">2024-06-27</param>'
+        "</function>\n"
+    )
+
+    without_ids = parser.extract_tool_calls(text, request)
+    with_ids = parser.extract_tool_calls(
+        text, request, model_output_token_ids=[1, 2, 3]
+    )
+
+    assert with_ids.tools_called
+    assert with_ids.tools_called == without_ids.tools_called
+    assert with_ids.content == without_ids.content
+    assert_tool_calls(with_ids.tool_calls, without_ids.tool_calls)

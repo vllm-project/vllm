@@ -304,6 +304,14 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
                 ParserState.TOOL_BETWEEN,
                 (),
             ),
+            (ParserState.TOOL_BETWEEN, "INVOKE_END"): Transition(
+                ParserState.TOOL_BETWEEN,
+                (),
+            ),
+            (ParserState.TOOL_BETWEEN, "PARAM_CLOSE"): Transition(
+                ParserState.TOOL_BETWEEN,
+                (),
+            ),
             (ParserState.TOOL_BETWEEN, "TOOL_START"): Transition(
                 ParserState.TOOL_PREAMBLE,
                 (),
