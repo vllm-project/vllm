@@ -4,9 +4,9 @@ import itertools
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from math import lcm
-from typing import Any
+from typing import Any, Literal
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -100,6 +100,101 @@ from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class _BlockedWaitingHead:
+    req_id: str
+    num_tokens: int
+    available_blocks: int
+    has_running: bool
+    admits_load: bool
+    loads_only: bool
+    load_kv_async: bool
+    token_budget: int
+    reason: Literal["no_blocks", "load_cap"]
+    skips: int = 0
+
+
+class _HolBlockGate:
+    """Bounded fast-skip gate for a capacity-blocked waiting-queue head."""
+
+    def __init__(self, max_skips: int = 16) -> None:
+        self.max_skips = max_skips
+        self._heads: dict[str, _BlockedWaitingHead] = {}
+
+    def peek(self, queue_key: str) -> _BlockedWaitingHead | None:
+        return self._heads.get(queue_key)
+
+    def should_skip(
+        self,
+        queue_key: str,
+        req_id: str,
+        num_tokens: int,
+        available_blocks: int,
+        has_running: bool,
+        admits_load: bool,
+        loads_only: bool,
+        token_budget: int,
+    ) -> Literal["no_blocks", "load_cap"] | None:
+        head = self._heads.get(queue_key)
+        if head is None:
+            return None
+        if (
+            head.req_id != req_id
+            or head.num_tokens != num_tokens
+            or head.skips >= self.max_skips
+        ):
+            self._heads.pop(queue_key, None)
+            return None
+        if head.reason == "no_blocks":
+            if (
+                available_blocks > head.available_blocks
+                or (head.has_running and not has_running)
+                or loads_only != head.loads_only
+                or (not head.load_kv_async and token_budget < head.token_budget)
+            ):
+                self._heads.pop(queue_key, None)
+                return None
+            head.available_blocks = min(head.available_blocks, available_blocks)
+        elif (admits_load and not head.admits_load) or (
+            not loads_only and head.loads_only
+        ):
+            self._heads.pop(queue_key, None)
+            return None
+        head.skips += 1
+        return head.reason
+
+    def record(
+        self,
+        queue_key: str,
+        req_id: str,
+        num_tokens: int,
+        available_blocks: int,
+        has_running: bool,
+        admits_load: bool,
+        loads_only: bool,
+        load_kv_async: bool,
+        token_budget: int,
+        reason: Literal["no_blocks", "load_cap"],
+    ) -> None:
+        self._heads[queue_key] = _BlockedWaitingHead(
+            req_id=req_id,
+            num_tokens=num_tokens,
+            available_blocks=available_blocks,
+            has_running=has_running,
+            admits_load=admits_load,
+            loads_only=loads_only,
+            load_kv_async=load_kv_async,
+            token_budget=token_budget,
+            reason=reason,
+        )
+
+    def clear(self, queue_key: str) -> None:
+        self._heads.pop(queue_key, None)
+
+    def clear_all(self) -> None:
+        self._heads.clear()
 
 
 class Scheduler(SchedulerInterface):
@@ -270,6 +365,7 @@ class Scheduler(SchedulerInterface):
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
+        self._hol_block_gate = _HolBlockGate()
         self.running: list[Request] = []
 
         # The request IDs that are finished in between the previous and the
@@ -1270,6 +1366,53 @@ class Scheduler(SchedulerInterface):
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
+                hol_queue_key = (
+                    "async_kv_waiting"
+                    if request_queue is self.async_kv_waiting
+                    else ("waiting" if request_queue is self.waiting else None)
+                )
+                hol_eligible = (
+                    hol_queue_key is not None
+                    and request.num_computed_tokens == 0
+                    and not request.has_encoder_inputs
+                    and not request.resumable
+                    and self.kv_cache_manager.reclaim_blocks is None
+                )
+                if hol_eligible:
+                    assert hol_queue_key is not None
+                    blocked_head = self._hol_block_gate.peek(hol_queue_key)
+                    if blocked_head is not None:
+                        available_blocks = (
+                            self.kv_cache_manager.get_num_free_blocks()
+                            - (
+                                self._inflight_prefill_reserved_blocks()
+                                + self._spec_decode_step_blocks
+                                if blocked_head.load_kv_async
+                                else 0
+                            )
+                        )
+                        skip_reason = self._hol_block_gate.should_skip(
+                            queue_key=hol_queue_key,
+                            req_id=request_id,
+                            num_tokens=request.num_tokens,
+                            available_blocks=available_blocks,
+                            has_running=bool(self.running),
+                            admits_load=self._admits_inflight_kv_load(),
+                            loads_only=loads_only,
+                            token_budget=(
+                                0
+                                if self.scheduler_reserve_full_isl
+                                else min(token_budget, input_budget - draft_slots)
+                            ),
+                        )
+                        if skip_reason == "no_blocks":
+                            stopped_on_kv = True
+                            break
+                        if skip_reason == "load_cap":
+                            if request_queue is not self.async_kv_waiting:
+                                break
+                            take_async_kv = False
+                            continue
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
@@ -1483,6 +1626,33 @@ class Scheduler(SchedulerInterface):
                 ) or (loads_only and not load_kv_async):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
+                    # Only gate cross-step caps; max_async_kv_loads resets next step.
+                    admits_load = self._admits_inflight_kv_load()
+                    if (
+                        hol_eligible
+                        and did_prefix_cache_lookup
+                        and (
+                            (
+                                load_kv_async
+                                and num_async_kv_loads < max_async_kv_loads
+                                and not admits_load
+                            )
+                            or (loads_only and not load_kv_async)
+                        )
+                    ):
+                        assert hol_queue_key is not None
+                        self._hol_block_gate.record(
+                            queue_key=hol_queue_key,
+                            req_id=request_id,
+                            num_tokens=request.num_tokens,
+                            available_blocks=self.kv_cache_manager.get_num_free_blocks(),
+                            has_running=bool(self.running),
+                            admits_load=admits_load,
+                            loads_only=loads_only,
+                            load_kv_async=load_kv_async,
+                            token_budget=min(token_budget, input_budget - draft_slots),
+                            reason="load_cap",
+                        )
                     if request_queue is not self.async_kv_waiting:
                         break
                     take_async_kv = False
@@ -1684,6 +1854,38 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
+                    if hol_eligible and did_prefix_cache_lookup:
+                        coordinator = self.kv_cache_manager.coordinator
+                        unmaterialized_hit = (
+                            num_new_local_computed_tokens > 0
+                            and coordinator.has_unmaterialized_hit(
+                                new_computed_blocks.blocks,
+                                num_new_local_computed_tokens,
+                            )
+                        )
+                        if not unmaterialized_hit and (
+                            self.running or self.kv_cache_manager.usage > 0
+                        ):
+                            assert hol_queue_key is not None
+                            self._hol_block_gate.record(
+                                queue_key=hol_queue_key,
+                                req_id=request_id,
+                                num_tokens=request.num_tokens,
+                                available_blocks=(
+                                    self.kv_cache_manager.get_num_free_blocks()
+                                    - reserved_blocks
+                                ),
+                                has_running=bool(self.running),
+                                admits_load=self._admits_inflight_kv_load(),
+                                loads_only=loads_only,
+                                load_kv_async=load_kv_async,
+                                token_budget=(
+                                    0
+                                    if self.scheduler_reserve_full_isl
+                                    else min(token_budget, input_budget - draft_slots)
+                                ),
+                                reason="no_blocks",
+                            )
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager. Encoder-decoder models allocate only after scheduling.
@@ -1691,6 +1893,9 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
                     break
+
+                if hol_queue_key is not None:
+                    self._hol_block_gate.clear(hol_queue_key)
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -3841,6 +4046,9 @@ class Scheduler(SchedulerInterface):
         if reset_successful and self.aux_output_connector is not None:
             self.aux_output_connector.reset(clear_dropped=self.connector is None)
 
+        if reset_successful:
+            self._hol_block_gate.clear_all()
+
         return reset_successful
 
     def reset_connector_cache(self) -> bool:
@@ -3863,6 +4071,7 @@ class Scheduler(SchedulerInterface):
             assert self.connector_prefix_cache_stats is not None
             self.connector_prefix_cache_stats.reset = True
 
+        self._hol_block_gate.clear_all()
         return True
 
     def reset_encoder_cache(self) -> None:
