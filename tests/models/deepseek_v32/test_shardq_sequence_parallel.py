@@ -10,7 +10,7 @@ import pytest
 import regex as re
 import torch
 from safetensors.torch import load_file, save_file
-from transformers import AutoModelForCausalLM, DeepseekV32Config
+from transformers import AutoModelForCausalLM, DeepseekV32Config, Qwen3Config
 
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
@@ -344,6 +344,86 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
         outputs_1_lst=[(list(r.token_ids), "", r.logprobs) for r in outputs[1]],
         name_0="Below SP threshold",
         name_1="Above SP threshold",
+    )
+
+
+def _set_pcp_verify_costs(worker):
+    # Four requests fit two extra drafts in a three-token graph on each rank.
+    worker.model_runner.adaptive_verification.set_cost_curves(
+        [(4, 1.0)], [(3, 1.0), (4, 1000.0)]
+    )
+
+
+@pytest.mark.parametrize("architecture", ["DFlashDraftModel", "DFlash2DraftModel"])
+def test_pcp_adaptive_verify_matches_target(
+    vllm_runner, shardq_checkpoint, tmp_path, monkeypatch, architecture
+):
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "32")
+    draft = tmp_path / "dflash"
+    Qwen3Config(
+        architectures=[architecture],
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        vocab_size=1024,
+        num_target_layers=2,
+        dflash_config=dict(
+            mask_token_id=1023,
+            target_layer_ids=[0],
+            block_size=4,
+            selector_top_k=16,
+            selector_rank=32,
+            conv_kernel_size=2,
+            conv_group_size=16,
+        ),
+    ).save_pretrained(draft)
+    spec = dict(
+        method="dflash",
+        model=str(draft),
+        num_speculative_tokens=3,
+        enable_adaptive_verification=True,
+        draft_load_config={"load_format": "dummy"},
+    )
+    prompts = [{"prompt_token_ids": list(range(2, n))} for n in (9, 11, 13, 17)]
+    sampling = SamplingParams(temperature=0, max_tokens=12, ignore_eos=True, logprobs=5)
+    outputs = []
+    for pcp_size in (1, 2):
+        with vllm_runner(
+            shardq_checkpoint,
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            distributed_executor_backend="mp",
+            prefill_context_parallel_size=pcp_size,
+            speculative_config=spec if pcp_size == 2 else None,
+            attention_config={"backend": "FLASHINFER_MLA_SPARSE_SM90"},
+            compilation_config={
+                "mode": 0,
+                "cudagraph_mode": "FULL_DECODE_ONLY",
+                "decode_cudagraph_capture_request_sizes": [1, 2, 4],
+            },
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            max_num_seqs=4,
+            enable_chunked_prefill=True,
+            block_size=64,
+            kv_cache_memory_bytes=512 << 20,
+            gpu_memory_utilization=0.1,
+        ) as runner:
+            if pcp_size == 2:
+                runner.llm.collective_rpc(_set_pcp_verify_costs)
+            result = runner.llm.generate(prompts, sampling, use_tqdm=False)
+            runs = [r.outputs[0] for r in result]
+            assert all(len(r.token_ids) == 12 for r in runs)
+            outputs.append([(list(r.token_ids), "", r.logprobs) for r in runs])
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="Target",
+        name_1="PCP adaptive verification",
     )
 
 

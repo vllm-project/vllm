@@ -11,6 +11,8 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -22,9 +24,43 @@ from vllm.v1.worker.gpu.input_batch import (
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
+
+
+@triton.jit(do_not_specialize=["num_reqs", "num_rows", "start", "end"])
+def _partition_decode_rows(
+    query_start_loc,
+    seq_lens,
+    idx_mapping,
+    local_query_start_loc,
+    local_seq_lens,
+    local_idx_mapping,
+    num_reqs,
+    num_rows,
+    start,
+    end,
+    BLOCK: tl.constexpr,
+):
+    # Pack the requests intersecting [start, end) into the leading rows.
+    row = tl.arange(0, BLOCK)
+    ends = tl.load(query_start_loc + row + 1, row < num_reqs, other=end + 1)
+    first = tl.sum((ends <= start).to(tl.int32))
+    req = first + row
+    lo = tl.load(query_start_loc + req, req < num_reqs, other=end)
+    hi = tl.load(query_start_loc + req + 1, req < num_reqs, other=end)
+    live = lo < end
+    slot = tl.load(idx_mapping + req, live, other=0)
+    seq = tl.load(seq_lens + req, live, other=0)
+    # A request split across ranks must not attend past this rank's last query.
+    seq = tl.where(live, seq - tl.maximum(hi - end, 0), 0)
+    tl.store(local_idx_mapping + row, slot, row < num_rows)
+    tl.store(local_seq_lens + row, seq, row < num_rows)
+    tl.store(local_query_start_loc, 0)
+    local_end = tl.minimum(hi, end) - start
+    tl.store(local_query_start_loc + row + 1, local_end, row < num_rows)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,10 +97,8 @@ class RankSegment:
 class PCPManager:
     """MRV2 PC batch manager.
 
-    The model runner keeps the global scheduled batch. This manager rewrites only
-    the per-step InputBatch into rank-local DualChunkSwap rows and keeps the
-    global-batch view private to restore to the global batch shape before
-    sampling/postprocess.
+    Partition forward inputs across ranks and restore the original global
+    batch and hidden states before sampling.
     """
 
     def __init__(
@@ -80,6 +114,7 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
+        adaptive_verification: bool = False,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -88,6 +123,7 @@ class PCPManager:
         self.dcp_rank = dcp_rank
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
+        self.shard_decode_tokens = shard_decode_requests and adaptive_verification
         self.moe_gathers_tokens = moe_gathers_tokens
 
         self._global_batch: InputBatch | None = None
@@ -413,6 +449,17 @@ class PCPManager:
                     dtype=np.int64,
                 )
 
+        self._set_gather_indices(
+            hidden_restore_idx, padded_gather_idx, gathered_kv_write_mask
+        )
+        return segments_by_rank, per_rank_num_tokens
+
+    def _set_gather_indices(
+        self,
+        hidden_restore_idx: np.ndarray,
+        padded_gather_idx: np.ndarray,
+        gathered_kv_write_mask: np.ndarray,
+    ) -> None:
         self._hidden_restore_idx = async_tensor_h2d(
             hidden_restore_idx, device=self.device
         )
@@ -422,7 +469,24 @@ class PCPManager:
         self._gathered_kv_write_mask = async_tensor_h2d(
             gathered_kv_write_mask, device=self.device
         )
-        return segments_by_rank, per_rank_num_tokens
+        self._local_gather_idx = self._padded_gather_idx.view(self.pcp_world_size, -1)[
+            self.pcp_rank
+        ]
+
+    def get_batch_size_for_dispatch(self, batch: "BatchReqState") -> tuple[int, int]:
+        """Return request and token bounds for one rank's forward pass."""
+        scheduled = batch.num_scheduled_tokens
+        num_reqs = len(scheduled)
+        if self.shard_decode_tokens:
+            if not batch.has_prefill:
+                width = cdiv(batch.num_tokens, self.pcp_world_size)
+                return min(num_reqs, width), width
+            # Mixed batches either verify all drafts or drop them to fit the sampler.
+            if batch.num_tokens < int(scheduled.sum()):
+                assert batch.num_draft_tokens_np is not None
+                scheduled = scheduled - batch.num_draft_tokens_np
+        num_tokens = self.get_num_tokens_for_dispatch(scheduled, batch.is_prefilling_np)
+        return num_reqs, num_tokens
 
     def get_num_tokens_for_dispatch(
         self,
@@ -466,16 +530,126 @@ class PCPManager:
         assert self._global_batch is not None
         return self._global_batch
 
+    def _stage_local_inputs(
+        self, num_tokens: int, per_rank_num_tokens: list[int] | None = None
+    ) -> torch.Tensor:
+        """Gather real tokens into the graph buffers and mark MoE padding."""
+        indices = self._local_gather_idx
+        assert indices is not None
+        padded = indices.numel()
+        batch, buffers = self.global_batch, self.input_buffers
+        # Use device positions. The CPU cursor may lag after rejection.
+        for src, dst in (
+            (batch.input_ids, buffers.input_ids),
+            (batch.positions, buffers.positions),
+        ):
+            torch.index_select(src, 0, indices[:num_tokens], out=dst[:num_tokens])
+            dst[num_tokens:padded].zero_()
+
+        padding = buffers.is_padding[:padded]
+        padding[:num_tokens].fill_(False)
+        padding[num_tokens:].fill_(True)
+        if self._moe_is_padding is None:
+            return padding
+        out = self._moe_is_padding[: self.pcp_world_size * padded]
+        if per_rank_num_tokens is None:
+            # Contiguous shards have exactly one KV writer per real token.
+            assert self._gathered_kv_write_mask is not None
+            return torch.logical_not(self._gathered_kv_write_mask, out=out)
+        gathered = np.arange(padded) >= np.asarray(per_rank_num_tokens)[:, None]
+        return async_tensor_h2d(gathered.ravel(), out=out)
+
+    def _partition_decode_tokens(
+        self, batch: InputBatch, desc: "BatchExecutionDescriptor"
+    ) -> InputBatch:
+        """Split a compacted decode by token count using device request boundaries."""
+        buffers = self.input_buffers
+        width = cdiv(batch.num_tokens, self.pcp_world_size)
+        padded = desc.num_tokens
+        start = min(self.pcp_rank * width, batch.num_tokens)
+        end = min(start + width, batch.num_tokens)
+        size = end - start
+        assert width <= padded <= buffers.max_num_tokens
+        # At most one request per token. Empty ranks still participate in gathers.
+        rows = max(1, min(size, batch.num_reqs))
+        padded_rows = self._resolve_num_reqs_after_padding(
+            batch, desc.num_reqs if desc.cg_mode == CUDAGraphMode.FULL else None, rows
+        )
+        assert padded_rows <= buffers.max_num_reqs
+        idx = batch.idx_mapping.new_empty(padded_rows)
+        _partition_decode_rows[(1,)](
+            batch.query_start_loc,
+            batch.seq_lens,
+            batch.idx_mapping,
+            buffers.query_start_loc,
+            buffers.seq_lens,
+            idx,
+            batch.num_reqs,
+            padded_rows,
+            start,
+            end,
+            BLOCK=triton.next_power_of_2(buffers.max_num_reqs),
+        )
+        # The gathered buffer has one padded, contiguous slice per rank.
+        columns = np.arange(padded)
+        indices = np.arange(self.pcp_world_size)[:, None] * width + columns
+        valid = ((columns < width) & (indices < batch.num_tokens)).ravel()
+        self._set_gather_indices(
+            np.flatnonzero(valid), np.where(valid, indices.ravel(), 0), valid
+        )
+
+        # CPU rows are placeholders. Only the total and upper bounds are known
+        # before the device picks the first request and the lengths on this rank.
+        offsets = np.full(padded_rows + 1, size, dtype=np.int32)
+        offsets[:rows] = np.arange(rows) * size // rows
+        max_query_len = batch.max_query_len or int(batch.num_scheduled_tokens.max())
+        query_bounds = np.full(rows, max_query_len, dtype=np.int32)
+        seq_bound = torch.zeros(padded_rows, dtype=torch.int32)
+        seq_bound[:rows] = batch.seq_lens_cpu_upper_bound.max()
+        qsl = buffers.query_start_loc[: padded_rows + 1]
+        return replace(
+            batch,
+            num_reqs=rows,
+            num_reqs_after_padding=padded_rows,
+            req_ids=batch.req_ids[:rows],
+            idx_mapping=idx[:rows],
+            idx_mapping_np=batch.idx_mapping_np[:rows],
+            num_tokens=size,
+            num_tokens_after_padding=padded,
+            num_scheduled_tokens=query_bounds,
+            max_query_len=max_query_len,
+            query_start_loc=qsl,
+            query_start_loc_np=offsets,
+            seq_lens=buffers.seq_lens[:padded_rows],
+            seq_lens_cpu_upper_bound=seq_bound,
+            num_computed_tokens_np=batch.num_computed_tokens_np[:rows],
+            prefill_len_np=batch.prefill_len_np[:rows],
+            num_computed_prefill_tokens_np=batch.num_computed_prefill_tokens_np[:rows],
+            is_prefilling_np=np.zeros(padded_rows, dtype=np.bool_),
+            input_ids=buffers.input_ids[:padded],
+            positions=buffers.positions[:padded],
+            is_padding=self._stage_local_inputs(size),
+            pcp=PCPBatchMetadata(
+                batch.num_tokens, query_bounds, seq_bound[:rows].numpy()
+            ),
+        )
+
     def partition_batch(
         self, input_batch: InputBatch, batch_desc: "BatchExecutionDescriptor"
     ) -> InputBatch:
-        assert self._input_buffers is not None
-        input_buffers = self._input_buffers
+        self._global_batch = input_batch
+        if self.shard_decode_tokens and not input_batch.has_prefill:
+            self._local_batch = self._partition_decode_tokens(input_batch, batch_desc)
+            return self._local_batch
 
+        input_buffers = self.input_buffers
         global_batch = input_batch
-        self._global_batch = global_batch
-
         num_scheduled_tokens = global_batch.num_scheduled_tokens
+        if self.shard_decode_tokens:
+            # Mixed batches have exact host offsets even when no drafts fit.
+            num_scheduled_tokens = np.diff(
+                global_batch.query_start_loc_np[: global_batch.num_reqs + 1]
+            )
         num_computed_tokens = global_batch.num_computed_tokens_np
         is_prefilling = global_batch.is_prefilling_np
 
@@ -570,26 +744,7 @@ class PCPManager:
                 "PCP local token count exceeds the MRV2 input buffer size: "
                 f"{num_local_tokens_padded} > {input_buffers.max_num_tokens}."
             )
-        rank_token_start = self.pcp_rank * num_local_tokens_padded
-        assert self._padded_gather_idx is not None
-        local_gather_idx = self._padded_gather_idx[
-            rank_token_start : rank_token_start + num_local_tokens_padded
-        ]
-        self._local_gather_idx = local_gather_idx
-        torch.index_select(
-            global_batch.input_ids,
-            0,
-            local_gather_idx,
-            out=input_buffers.input_ids[:num_local_tokens_padded],
-        )
-        # Keep the GPU request-state cursor materialized by prepare_inputs().
-        # The CPU cursor can lag after speculative rejection.
-        torch.index_select(
-            global_batch.positions,
-            0,
-            local_gather_idx,
-            out=input_buffers.positions[:num_local_tokens_padded],
-        )
+        is_padding = self._stage_local_inputs(num_local_tokens, per_rank_num_tokens)
 
         local_query_start_loc_np = np.empty(
             input_buffers.max_num_reqs + 1, dtype=np.int32
@@ -618,22 +773,6 @@ class PCPManager:
         else:
             real_seq_lens.zero_()
         seq_lens[num_local_reqs:].zero_()
-        is_padding = input_buffers.is_padding[:num_local_tokens_padded]
-        is_padding[:num_local_tokens].fill_(False)
-        is_padding[num_local_tokens:].fill_(True)
-        if num_local_tokens_padded > num_local_tokens:
-            input_buffers.input_ids[:num_local_tokens_padded].masked_fill_(
-                is_padding, 0
-            )
-            input_buffers.positions[:num_local_tokens_padded].masked_fill_(
-                is_padding, 0
-            )
-        if self._moe_is_padding is not None:
-            rows = np.arange(num_local_tokens_padded)
-            gathered = rows >= np.array(per_rank_num_tokens)[:, None]
-            is_padding = async_tensor_h2d(
-                gathered.ravel(), out=self._moe_is_padding[: gathered.size]
-            )
 
         local_prefill_len_np = global_batch.prefill_len_np[
             local_to_global_batch_req_idx_np
@@ -950,4 +1089,8 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
+        adaptive_verification=bool(
+            vllm_config.speculative_config
+            and vllm_config.speculative_config.enable_adaptive_verification
+        ),
     )
