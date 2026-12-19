@@ -101,9 +101,9 @@ class DualQueueThreadPool:
     ) -> None:
         self._load_q: deque = deque()
         self._store_q: deque = deque()
-        self._lock = threading.Lock()
-        self._condition = threading.Condition(self._lock)
-        self._idle = threading.Condition(self._lock)
+        lock = threading.Lock()
+        self._condition = threading.Condition(lock)
+        self._idle = threading.Condition(lock)
         self._stop = False
         self._threads: list[threading.Thread] = []
         self._finished_q: deque[FinishedJob] = deque()

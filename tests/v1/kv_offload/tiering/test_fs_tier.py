@@ -850,7 +850,6 @@ def test_finished_at_is_each_jobs_last_task():
     gate = threading.Event()
     pool.enqueue_store(job_id=1, n_tasks=2, tasks=[lambda: None, gate.wait])
     pool.enqueue_store(job_id=2, n_tasks=1, tasks=[lambda: None])
-
     finished = {}
     try:
         deadline = time.monotonic() + 5.0
