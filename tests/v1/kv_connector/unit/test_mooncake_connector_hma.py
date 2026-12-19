@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     TransferRegion,
 )
 from vllm.v1.hisparse import runtime as hisparse_runtime
+from vllm.v1.hisparse.backend import CUDAHiSparseBackend
 from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -655,7 +656,15 @@ def _hisparse_decoder_caches(
         ),
     ]
     host_pool = hisparse_runtime.HiSparseHostPool(create_vllm_config(), config)
-    with patch.object(hisparse_runtime, "pin_tensor"):
+    # Only pinning the host pool needs a GPU; Mooncake registers where it is.
+    with (
+        patch.object(
+            hisparse_runtime,
+            "get_hisparse_backend",
+            return_value=CUDAHiSparseBackend(),
+        ),
+        patch.object(hisparse_runtime, "pin_tensor"),
+    ):
         kv_caches = allocate_hisparse_kv_caches(
             config,
             torch.device("cpu"),
