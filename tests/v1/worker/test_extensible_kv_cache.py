@@ -1101,7 +1101,14 @@ def test_adaptive_verification_profiles_against_the_final_cache(
 
 
 @requires_vmm_device
-def test_adaptive_verification_profile_fits_the_reserve(vmm, vllm_runner, monkeypatch):
+@pytest.mark.parametrize(
+    "max_num_batched_tokens",
+    # 512 < 256 seqs * (3 drafts + 1 bonus): the token budget caps the profile.
+    [8192, 512],
+)
+def test_adaptive_verification_profile_fits_the_reserve(
+    vmm, vllm_runner, monkeypatch, max_num_batched_tokens
+):
     """The profile extend_kv_cache runs on the final cache must fit in the
     transient reserve the cache was sized with."""
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -1125,9 +1132,11 @@ def test_adaptive_verification_profile_fits_the_reserve(vmm, vllm_runner, monkey
     )
     with vllm_runner(
         "Qwen/Qwen3.5-0.8B",
-        max_model_len=8192,
+        max_model_len=max_num_batched_tokens,
         max_num_seqs=256,
-        max_num_batched_tokens=8192,
+        max_num_batched_tokens=max_num_batched_tokens,
+        # Leave decode steps above the capture limit, so some run eagerly.
+        compilation_config={"max_cudagraph_capture_size": 256},
         enable_extensible_kv_cache=True,
         speculative_config={
             "method": "mtp",
