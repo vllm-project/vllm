@@ -137,6 +137,37 @@ torch::stable::Tensor wvSplitK(
     }                                                           \
   }
 
+  // gfx942 bf16 (M, K, N) where wvSplitK_hf_xl_ (same output bits) is faster
+  // on MI300X (Hy4 Flash and gpt-oss at TP8). Any other call keeps the tiles
+  // below.
+#define WVSPLITK_XL(_M, _K, _N, _WVPRGRP)                                 \
+  if (M_in == _M && K_in == _K && N_in == _N) {                           \
+    wvSplitK_hf_xl_<_N, _WVPRGRP, _K>                                     \
+        <<<dim3((M_in + _WVPRGRP - 1) / _WVPRGRP), dim3(64, _WVPRGRP), 0, \
+           stream>>>(M_in, Bx_in, By_in, xl_b, xl_a, xl_bias, xl_c);      \
+    return out_c;                                                         \
+  }
+  if (in_b.scalar_type() == torch::headeronly::ScalarType::BFloat16 &&
+      on_gfx942() && Kap_in == K_in && Kbp_in == K_in) {
+    const auto* xl_b =
+        reinterpret_cast<const __hip_bfloat16*>(in_a.const_data_ptr());
+    const auto* xl_a =
+        reinterpret_cast<const __hip_bfloat16*>(in_b.const_data_ptr());
+    const auto* xl_bias =
+        (in_bias.has_value() && in_bias->numel() > 0)
+            ? reinterpret_cast<const __hip_bfloat16*>(in_bias->const_data_ptr())
+            : nullptr;
+    auto* xl_c = reinterpret_cast<__hip_bfloat16*>(out_c.mutable_data_ptr());
+    WVSPLITK_XL(2048, 1024, 1, 8)
+    WVSPLITK_XL(640, 2880, 1, 4)
+    WVSPLITK_XL(2880, 512, 1, 12)
+    WVSPLITK_XL(2880, 512, 2, 12)
+    WVSPLITK_XL(2880, 512, 3, 12)
+    WVSPLITK_XL(2880, 512, 4, 12)
+    WVSPLITK_XL(2880, 512, 5, 12)
+  }
+#undef WVSPLITK_XL
+
   VLLM_STABLE_DISPATCH_HALF_TYPES(in_b.scalar_type(), "wvSplitK", [&] {
     using fptype = typename scalar<scalar_t>::type;
     const fptype* af4 = reinterpret_cast<const fptype*>(in_a.const_data_ptr());

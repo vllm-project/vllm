@@ -155,6 +155,15 @@ inline bool on_gfx950() {
   }();
   return result;
 }
+
+inline bool on_gfx942() {
+  static const bool result = [] {
+    const auto* dprops = get_device_prop();
+    const std::string device_arch = dprops->gcnArchName;
+    return device_arch.find("gfx942") != std::string::npos;
+  }();
+  return result;
+}
 template <typename T>
 struct scalar {};
 
@@ -1824,6 +1833,98 @@ __global__ void wvSplitK_hf_big_(const int K, const int Kbp, const int Kap,
                                  const scalar_t* __restrict__ A,
                                  const scalar_t* __restrict__ BIAS, scalar_t* C,
                                  const int _WvPrGrp, const int CuCount) {
+  UNREACHABLE_CODE;
+}
+#endif
+
+// gfx942 bf16, contiguous operands: same MFMA sequence, K steps of 512,
+// DPP reduction and bias rounding as the MFMA path of wvSplitK_hf_sml_, so the
+// same output bits; one output row per wave.
+#if defined(__gfx942__)
+template <int N, int WVPRGRP, int K>
+__global__ void __launch_bounds__(64 * WVPRGRP)
+    wvSplitK_hf_xl_(const int M, const int Bx, const int By,
+                    const __hip_bfloat16* __restrict__ B,
+                    const __hip_bfloat16* __restrict__ A,
+                    const __hip_bfloat16* __restrict__ BIAS,
+                    __hip_bfloat16* __restrict__ C) {
+  using half4 = __attribute__((__vector_size__(4 * sizeof(__bf16)))) __bf16;
+  using floatx4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
+  using u32x4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+  union chunk {
+    u32x4 u;
+    half4 h4[2];
+  };
+  constexpr int J = (K + 1023) / 1024 * 2;
+  constexpr int XMAX = N * J * 64;
+  constexpr int XPT = (XMAX + 64 * WVPRGRP - 1) / (64 * WVPRGRP);
+  __shared__ u32x4 xs[XMAX];
+
+  const int lane = threadIdx.x;
+  const int tid = threadIdx.y * 64 + lane;
+  const int m = blockIdx.x * WVPRGRP + threadIdx.y;
+  const int xc = N * K / 8;
+
+  u32x4 xr[XPT];
+  #pragma unroll
+  for (int i = 0; i < XPT; ++i)
+    if (tid + i * 64 * WVPRGRP < xc)
+      xr[i] = reinterpret_cast<const u32x4*>(A)[tid + i * 64 * WVPRGRP];
+  chunk wb[J];
+  #pragma unroll
+  for (int j = 0; j < J; ++j) {
+    const int k = min(512 * j + 8 * lane, K - 8);
+    wb[j].u = __builtin_nontemporal_load(
+        reinterpret_cast<const u32x4*>(B + (int64_t)min(m, M - 1) * K + k));
+  }
+  #pragma unroll
+  for (int i = 0; i < XPT; ++i)
+    if (tid + i * 64 * WVPRGRP < xc) xs[tid + i * 64 * WVPRGRP] = xr[i];
+  __syncthreads();
+
+  floatx4 sum4[N] = {};
+  #pragma unroll
+  for (int j = 0; j < J; ++j) {
+    const int k = 512 * j + 8 * lane;
+  #pragma unroll
+    for (int n = 0; n < N; ++n) {
+      chunk xa;
+      xa.u = k < K ? xs[(n * K + k) / 8] : (u32x4){0, 0, 0, 0};
+      sum4[n] = __builtin_amdgcn_mfma_f32_4x4x4bf16_1k(xa.h4[0], wb[j].h4[0],
+                                                       sum4[n], 0, 0, 0);
+      sum4[n] = __builtin_amdgcn_mfma_f32_4x4x4bf16_1k(xa.h4[1], wb[j].h4[1],
+                                                       sum4[n], 0, 0, 0);
+    }
+  }
+  __builtin_amdgcn_sched_barrier(0);
+  #pragma unroll
+  for (int n = 0; n < N; ++n) {
+    float accm = sum4[n][0];
+    accm += __builtin_amdgcn_mov_dpp(sum4[n][1], 0x101, 0xf, 0xf, 1);
+    accm += __builtin_amdgcn_mov_dpp(sum4[n][2], 0x102, 0xf, 0xf, 1);
+    accm += __builtin_amdgcn_mov_dpp(sum4[n][3], 0x103, 0xf, 0xf, 1);
+    accm += __builtin_amdgcn_mov_dpp(accm, 0x104, 0xf, 0xf, 1);
+    accm += __builtin_amdgcn_mov_dpp(accm, 0x108, 0xf, 0xf, 1);
+    accm = __builtin_amdgcn_mov_dpp(accm, 0x11f, 0xf, 0xf, 1);
+    accm += __builtin_amdgcn_mov_dpp(accm, 0x142, 0xf, 0xf, 1);
+    accm += __builtin_amdgcn_mov_dpp(accm, 0x143, 0xf, 0xf, 1);
+    sum4[n][0] = accm;
+  }
+  if (lane == 63 && m < M) {
+  #pragma unroll
+    for (int n = 0; n < N; ++n) {
+      __hip_bfloat16 bias = {};
+      if (BIAS) bias = BIAS[m % Bx + (n % By) * Bx];
+      C[m + n * M] = __float2bfloat16(sum4[n][0] + __bfloat162float(bias));
+    }
+  }
+}
+#else
+template <int N, int WVPRGRP, int K>
+__global__ void wvSplitK_hf_xl_(const int M, const int Bx, const int By,
+                                const __hip_bfloat16* B,
+                                const __hip_bfloat16* A,
+                                const __hip_bfloat16* BIAS, __hip_bfloat16* C) {
   UNREACHABLE_CODE;
 }
 #endif
