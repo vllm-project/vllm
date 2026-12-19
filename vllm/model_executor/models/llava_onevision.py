@@ -614,10 +614,15 @@ class LlavaOnevisionForConditionalGeneration(
             new_width = int(round(orig_width * current_height / orig_height, 7))
             current_width -= 2 * ((current_width - new_width) // 2)
 
-        ratio = math.sqrt(current_height * current_width / (9 * patch_grid**2))
-        if ratio > 1.1:
-            current_height = int(current_height // ratio)
-            current_width = int(current_width // ratio)
+        vision_aspect_ratio = self.config.vision_aspect_ratio
+        if vision_aspect_ratio.startswith("anyres_max_"):
+            max_num_patches = int(vision_aspect_ratio.removeprefix("anyres_max_"))
+            ratio = math.sqrt(
+                current_height * current_width / (max_num_patches * patch_grid**2)
+            )
+            if ratio > 1.1:
+                current_height = int(current_height // ratio)
+                current_width = int(current_width // ratio)
 
         return patch_grid**2 + current_height * current_width + current_height
 

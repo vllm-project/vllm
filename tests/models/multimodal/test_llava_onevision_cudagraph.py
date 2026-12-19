@@ -182,6 +182,32 @@ def test_llava_onevision_image_token_count_matches_eager_merge(height, width):
     assert model._get_image_output_tokens(image_size) == expected.shape[0]
 
 
+# Bee-8B's config uses anyres_max_6.
+@pytest.mark.parametrize("vision_aspect_ratio", ["anyres_max_6", "anyres"])
+@pytest.mark.parametrize("height,width", [(1152, 1152), (1536, 1536), (768, 1536)])
+def test_llava_onevision_image_token_count_follows_vision_aspect_ratio(
+    vision_aspect_ratio, height, width
+):
+    model = _model_stub()
+    model.config.vision_aspect_ratio = vision_aspect_ratio
+    model.config.image_grid_pinpoints = [
+        [384 * h, 384 * w] for h in range(1, 5) for w in range(1, 5)
+    ]
+    image_newline = torch.zeros(2)
+    object.__setattr__(model, "image_newline", image_newline)
+    image_size = torch.tensor([height, width])
+    num_tiles = model._get_image_tile_counts(
+        [torch.empty(17, 3, 384, 384)], image_size[None]
+    )[0]
+    expected = model._merge_image_patch_embeddings(
+        image_size,
+        torch.zeros(num_tiles, 729, 2),
+        image_newline=image_newline,
+        strategy="spatial_unpad",
+    )
+    assert model._get_image_output_tokens(image_size) == expected.shape[0]
+
+
 @pytest.mark.parametrize("max_budget", [5120, 8192])
 def test_llava_onevision_fixed_tile_budgets_match_capture(max_budget):
     model = _model_stub()
