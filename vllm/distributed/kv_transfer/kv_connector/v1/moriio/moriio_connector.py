@@ -4290,6 +4290,22 @@ class MoRIIOConnectorWorker:
         ]
         return min(indices, default=None)
 
+    @functools.cached_property
+    def _widest_gqa_layer_in_mla(self) -> tuple[str, int] | None:
+        """The GQA KV cache layer with the most KV heads in an MLA model (e.g.
+        a DSpark drafter's), and that count."""
+        if not self.use_mla:
+            return None
+        return max(
+            (
+                (name, self._layer_total_num_kv_heads(name))
+                for name in self.layer_to_spec
+                if not self._is_mamba_layer(name) and not self._is_mla_cache_layer(name)
+            ),
+            key=lambda layer: layer[1],
+            default=None,
+        )
+
     def _write_tp_mapping(
         self, remote_tp_size: int | None, layer_name: str | None = None
     ) -> MoRIIOWriteTPMapping:
@@ -4297,13 +4313,27 @@ class MoRIIOConnectorWorker:
         # An MLA-style cache in a non-MLA model (e.g. MiniMax-M3's indexer
         # keys) has no KV heads: it is identical on every TP rank, so it is
         # copied whole like an MLA latent rather than sliced by head.
-        is_mla = self.use_mla or (
-            layer_name is not None and self._is_mla_cache_layer(layer_name)
+        # Per layer when known: an MLA model's drafter can have GQA layers
+        # (Kimi-K3.1's DSpark), whose heads split over TP like any GQA cache.
+        is_mla = (
+            self.use_mla if layer_name is None else self._is_mla_cache_layer(layer_name)
         )
+        consumer_tp_size = remote_tp_size or self.world_size
+        if is_mla and consumer_tp_size < self.world_size:
+            # The MLA mapping has one producer per decode rank write. A GQA
+            # layer with more heads than decode ranks holds different heads
+            # on those producers, and the others' would be dropped.
+            name, num_heads = self._widest_gqa_layer_in_mla or ("", 0)
+            if num_heads > consumer_tp_size:
+                raise ValueError(
+                    f"MoRIIO WRITE cannot fan in TP {self.world_size} -> "
+                    f"{consumer_tp_size}: GQA layer {name} of an MLA model has "
+                    f"{num_heads} KV heads, more than the decode ranks"
+                )
         return compute_write_tp_mapping(
             self.tp_rank,
             self.world_size,
-            remote_tp_size or self.world_size,
+            consumer_tp_size,
             1 if is_mla else self._layer_total_num_kv_heads(layer_name),
             is_mla,
             self._has_mamba,
