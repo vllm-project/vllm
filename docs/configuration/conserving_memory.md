@@ -67,6 +67,14 @@ You can adjust `compilation_config` to achieve a better balance between inferenc
     )
     ```
 
+For Mamba and hybrid models using single-token decode with `FULL_DECODE_ONLY` or
+`FULL_AND_PIECEWISE`, vLLM checks the Mamba cache capacity before capture against
+the largest decode graph, not `max_num_seqs`. For example, set
+`decode_cudagraph_capture_request_sizes=[1, 2, 4]` in `compilation_config` to
+capture up to four requests without lowering the scheduler limit or changing
+the prefill sizes. Larger batches cannot use these decode graphs. Actual
+concurrency still depends on the available cache.
+
 You can disable graph capturing completely via the `enforce_eager` flag:
 
 ```python
@@ -74,13 +82,6 @@ from vllm import LLM
 
 llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", enforce_eager=True)
 ```
-
-On models with Mamba state, full-decode CUDA graphs need enough Mamba cache
-blocks for `max_num_seqs`. If that check fails, lower `max_num_seqs`. If you set
-`--num-gpu-blocks-override`, increase or remove it; otherwise you can free more
-memory for the KV cache. The check does not apply to eager execution or to
-`PIECEWISE`-only graphs, but available cache blocks can still limit how many
-requests run at once.
 
 ## Sparse indexer decode logits
 
