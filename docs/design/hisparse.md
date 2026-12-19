@@ -264,16 +264,26 @@ Indexer KV is transferred to its GPU cache group.
 ## Indexer KV offloading
 
 HiSparse does not keep a private CPU copy of indexer KV. The indexer remains a
-normal prefix-cacheable GPU cache group. `OffloadingConnector` stores and
-restores that group through the generic KV offloading path; HiSparse continues
-to own only the main sparse-attention host tier.
+normal prefix-cacheable GPU cache group. If `OffloadingConnector` is configured
+with HiSparse, it stores and restores that group, and every other
+prefix-cacheable group that is not host-resident (such as the linear-attention
+state of hybrid models), through the generic KV offloading path; HiSparse
+continues to own only the main sparse-attention host tier.
+
+On hybrid models the offloaded groups can have different block sizes. For
+example, a 16-token indexer page packs twice into a Mamba page, giving 32 and
+16 tokens per block. In that case, do not set `block_size` in
+`kv_connector_extra_config`: a single block size fails the equal-block-size
+check. Omit it, or set `blocks_per_chunk` (for example
+`{"blocks_per_chunk": 1}`) so each group keeps its own block size.
 
 Every prefix hit needs both its host pages and its indexer KV. Without an
 offload tier, a prefix is lost as soon as its indexer blocks are evicted from
 the GPU pool, long before the host pool fills. With
 `hisparse_config.auto_total_host_mem_gib`, vLLM adds an `OffloadingConnector` under prefix
-caching and splits the budget between the HiSparse host pool and the indexer
-tier so that both hold the same tokens.
+caching and splits the budget between the HiSparse host pool and the offload
+tier so that both hold the same tokens. The tier's share counts a page of every
+group it offloads, so on hybrid models it includes the linear-attention state.
 
 An explicit `--kv-transfer-config` is used as written, and `host_pool_gib` on
 `HiSparseConnector` then sizes only the HiSparse host pool. vLLM warns when it
