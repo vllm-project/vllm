@@ -156,6 +156,28 @@ class InputProcessor:
         )
         params.watermarking = watermarking
 
+    @staticmethod
+    def _validate_spec_tree_params(params: SamplingParams) -> None:
+        """Tree verification computes no logprobs, and a tree's verify rows
+        don't share the preceding rows that these features read as each row's
+        history."""
+        unsupported = {
+            "logprobs": params.logprobs is not None,
+            "logprob_token_ids": params.logprob_token_ids is not None,
+            "repetition_penalty": params.repetition_penalty != 1.0,
+            "frequency_penalty": params.frequency_penalty != 0.0,
+            "presence_penalty": params.presence_penalty != 0.0,
+            "bad_words": bool(params.bad_words),
+            "thinking_token_budget": params.thinking_token_budget is not None,
+            "structured_outputs": params.structured_outputs is not None,
+        }
+        for name, used in unsupported.items():
+            if used:
+                raise VLLMValidationError(
+                    f"{name} is not supported with tree speculative decoding",
+                    parameter=name,
+                )
+
     def _validate_params(
         self,
         params: SamplingParams | PoolingParams,
@@ -190,6 +212,12 @@ class InputProcessor:
                     "--kv-sharing-fast-prefill; disable it for scoring.",
                     parameter="prompt_logprob_token_ids",
                 )
+
+            if (
+                self.speculative_config is not None
+                and self.speculative_config.speculator_config.drafts_trees
+            ):
+                self._validate_spec_tree_params(params)
 
             self.validate_logits_processors_params(params)
 
