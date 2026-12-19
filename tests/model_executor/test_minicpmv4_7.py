@@ -18,14 +18,15 @@ def test_canvas_mrope_sizes_survive_prefix_cache_stripping():
     """A cached image must keep `tgt_sizes`, or canvas M-RoPE falls back.
 
     `strip_covered_mm_data` drops the payload of a prefix-cache-covered item and
-    keeps only CPU-side metadata. Canvas M-RoPE places slices from `tgt_sizes`,
-    so 4.7 marks it `keep_on_cpu` while the shared 4.6 config stays as it was.
+    keeps only CPU-side metadata. Both the shared 4.6 field config (to avoid
+    device-to-host syncs in the vision encoder) and 4.7 keep `tgt_sizes` and
+    `video_tgt_sizes` on CPU.
     """
     from vllm.model_executor.models.minicpmv4_6 import _minicpmv4_6_field_config
 
     shared = _minicpmv4_6_field_config({})
-    assert shared["tgt_sizes"].field.keep_on_cpu is False
-    assert shared["video_tgt_sizes"].field.keep_on_cpu is False
+    assert shared["tgt_sizes"].field.keep_on_cpu is True
+    assert shared["video_tgt_sizes"].field.keep_on_cpu is True
 
     processor = MiniCPMV4_7MultiModalProcessor.__new__(MiniCPMV4_7MultiModalProcessor)
     fields = processor._get_mm_fields_config({}, {})
@@ -348,3 +349,270 @@ def test_minicpmv4_7_startup_and_multislice_image_varlen(vllm_runner):
 
     assert len(outputs) == 1
     assert len(outputs[0].outputs[0].token_ids) > 0
+
+
+def _save_tiny_minicpmv4_6_config(cfg_dir) -> None:
+    from transformers import MiniCPMV4_6Config
+
+    MiniCPMV4_6Config(
+        architectures=["MiniCPMV4_6ForConditionalGeneration"],
+        vision_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "image_size": 28,
+            "patch_size": 14,
+            "num_channels": 3,
+        },
+        text_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 0,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 64,
+            "layer_types": [],
+        },
+        insert_layer_id=0,
+        drop_vision_last_layer=True,
+        downsample_mode="16x",
+    ).save_pretrained(str(cfg_dir))
+
+
+def _slice_dp_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    cfg_dir: str,
+    out_path: str,
+) -> None:
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        ModelConfig,
+        MultiModalConfig,
+        ParallelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed.parallel_state import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.model_executor.models.minicpmv4_6 import (
+        MiniCPMV4_6ForConditionalGeneration,
+    )
+
+    torch.accelerator.set_device_index(rank)
+    device = torch.device(f"cuda:{rank}")
+    mc = ModelConfig(
+        model=cfg_dir,
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=256,
+    )
+    mc.multimodal_config = MultiModalConfig(mm_encoder_tp_mode="data")
+    vc = VllmConfig(
+        model_config=mc,
+        cache_config=CacheConfig(),
+        parallel_config=ParallelConfig(tensor_parallel_size=world_size),
+        device_config=DeviceConfig(device="cuda"),
+    )
+    try:
+        with set_current_vllm_config(vc):
+            init_distributed_environment(
+                world_size=world_size,
+                rank=rank,
+                distributed_init_method=f"tcp://127.0.0.1:{port}",
+                local_rank=rank,
+                backend="nccl",
+            )
+            initialize_model_parallel(world_size, 1)
+            model = (
+                MiniCPMV4_6ForConditionalGeneration(vllm_config=vc)
+                .to(device=device, dtype=torch.bfloat16)
+                .eval()
+            )
+            # vLLM parallel linear layers use torch.empty(); initialize
+            # deterministically so TP=1 and all TP=2 ranks share identical weights.
+            gen = torch.Generator().manual_seed(42)
+            with torch.no_grad():
+                for name, param in model.named_parameters():
+                    if param.ndim >= 2:
+                        val = (
+                            torch.randn(param.shape, generator=gen, dtype=torch.float32)
+                            * 0.02
+                        )
+                        param.copy_(val.to(device=device, dtype=param.dtype))
+                    elif "weight" in name:
+                        param.fill_(1.0)
+                    else:
+                        param.zero_()
+            # Unequal slices all padded to the item's max slice width (12*12*14)
+            # as produced by process_images/process_videos. On TP=2, rank 0 gets
+            # slices 0..2 ([8,8]x3 -> local max 64 < inherited 144, 12 tokens)
+            # and rank 1 gets slices 3..4 ([12,8], [12,12] -> 15 tokens),
+            # exercising padding trim, uneven shards, and gather-buffer padding.
+            tgt_sizes = torch.tensor(
+                [[8, 8], [8, 8], [8, 8], [12, 8], [12, 12]], dtype=torch.long
+            )
+            max_w = 12 * 12 * 14
+            torch.manual_seed(7)
+            pvs = []
+            for h, w in tgt_sizes.tolist():
+                pv = torch.full((3, 14, max_w), 1e3, dtype=torch.bfloat16)
+                pv[..., : h * w * 14] = torch.randn(
+                    3, 14, h * w * 14, dtype=torch.bfloat16
+                )
+                pvs.append(pv.to(device))
+            multi_data = {
+                "type": "pixel_values",
+                "pixel_values": pvs,
+                "tgt_sizes": tgt_sizes,
+                "num_slices": torch.tensor([len(pvs)]),
+            }
+            single_data = {
+                "type": "pixel_values",
+                "pixel_values": [pvs[0]],
+                "tgt_sizes": tgt_sizes[:1],
+                "num_slices": torch.tensor([1]),
+            }
+            with torch.no_grad():
+                out_16x = [
+                    t.cpu()
+                    for t in model.get_vision_hidden_states(
+                        multi_data, downsample_mode="16x"
+                    )
+                ]
+                out_4x = [
+                    t.cpu()
+                    for t in model.get_vision_hidden_states(
+                        multi_data, downsample_mode="4x"
+                    )
+                ]
+                out_single = [
+                    t.cpu()
+                    for t in model.get_vision_hidden_states(
+                        single_data, downsample_mode="16x"
+                    )
+                ]
+            torch.save(
+                {"err": None, "payload": (out_16x, out_4x, out_single)}, out_path
+            )
+    except Exception as exc:
+        torch.save({"err": f"{type(exc).__name__}: {exc}", "payload": None}, out_path)
+    finally:
+        cleanup_dist_env_and_memory()
+
+
+def _run_and_join_workers(procs: list, timeout: float = 60.0) -> None:
+    """Start workers, wait up to `timeout` seconds, and clean up any stragglers."""
+    try:
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=timeout)
+        timed_out = [p for p in procs if p.is_alive()]
+        assert not timed_out, f"Worker(s) timed out after {timeout}s"
+        for p in procs:
+            assert p.exitcode == 0, f"Worker exited with code {p.exitcode}"
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            if p.is_alive():
+                p.join(timeout=5.0)
+        for p in procs:
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_vision_encode_trims_inherited_padding(tmp_path):
+    """Slices carrying trailing padding wider than their own `tgt_sizes` must
+    be trimmed before `Idefics2VisionEmbeddings` so sharded encoding succeeds."""
+    import torch.multiprocessing as mp
+
+    from vllm.utils.network_utils import get_open_port
+
+    _save_tiny_minicpmv4_6_config(tmp_path)
+    out_path = str(tmp_path / "out_tp1.pt")
+    ctx = mp.get_context("spawn")
+    p = ctx.Process(
+        target=_slice_dp_worker,
+        args=(0, 1, get_open_port(), str(tmp_path), out_path),
+    )
+    _run_and_join_workers([p])
+    res = torch.load(out_path, weights_only=True)
+    assert res["err"] is None, res["err"]
+    out_16x, out_4x, out_single = res["payload"]
+    assert [tuple(t.shape) for t in out_16x] == [
+        (4, 32),
+        (4, 32),
+        (4, 32),
+        (6, 32),
+        (9, 32),
+    ]
+    assert [tuple(t.shape) for t in out_4x] == [
+        (16, 32),
+        (16, 32),
+        (16, 32),
+        (24, 32),
+        (36, 32),
+    ]
+    assert [tuple(t.shape) for t in out_single] == [(4, 32)]
+    torch.testing.assert_close(out_single[0], out_16x[0], atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.accelerator.device_count() < 2,
+    reason="requires at least 2 GPUs",
+)
+def test_vision_slice_dp_tp2_matches_unsharded(tmp_path):
+    """TP=2 with `mm_encoder_tp_mode='data'` shards slices across real NCCL
+    ranks and matches unsharded TP=1 outputs for both 16x/4x and B < tp_size."""
+    import torch.multiprocessing as mp
+
+    from vllm.utils.network_utils import get_open_port
+
+    _save_tiny_minicpmv4_6_config(tmp_path)
+    ctx = mp.get_context("spawn")
+
+    # 1. Real unsharded TP=1 reference
+    ref_path = str(tmp_path / "ref_tp1.pt")
+    p_ref = ctx.Process(
+        target=_slice_dp_worker,
+        args=(0, 1, get_open_port(), str(tmp_path), ref_path),
+    )
+    _run_and_join_workers([p_ref])
+    ref_res = torch.load(ref_path, weights_only=True)
+    assert ref_res["err"] is None, ref_res["err"]
+    ref_payload = ref_res["payload"]
+
+    # 2. Real TP=2 data-parallel run across 2 GPUs
+    port = get_open_port()
+    dp_paths = [str(tmp_path / f"dp_rank{r}.pt") for r in range(2)]
+    procs = [
+        ctx.Process(
+            target=_slice_dp_worker,
+            args=(r, 2, port, str(tmp_path), dp_paths[r]),
+        )
+        for r in range(2)
+    ]
+    _run_and_join_workers(procs)
+
+    for r in range(2):
+        res = torch.load(dp_paths[r], weights_only=True)
+        assert res["err"] is None, f"rank {r}: {res['err']}"
+        for dp_group, ref_group in zip(res["payload"], ref_payload):
+            assert len(dp_group) == len(ref_group)
+            for dp_t, ref_t in zip(dp_group, ref_group):
+                assert dp_t.shape == ref_t.shape
+                torch.testing.assert_close(dp_t, ref_t, atol=1e-2, rtol=1e-2)
