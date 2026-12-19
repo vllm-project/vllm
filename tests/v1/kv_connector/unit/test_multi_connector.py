@@ -463,8 +463,10 @@ class FailingLoadTransport(RangeTransport):
             if self.options.get("failure_signal") == "block":
                 (block_ids,) = blocks.get_block_ids()
                 block_size = self._kv_cache_config.kv_cache_groups[0].block_size
+                first_block = load_range.start_token // block_size
+                # Block 0 is the null block, which is never loaded.
                 self.pending_invalid_blocks.add(
-                    block_ids[load_range.start_token // block_size]
+                    next(filter(None, block_ids[first_block:]))
                 )
 
     def build_connector_meta(self, scheduler_output):
@@ -1219,6 +1221,35 @@ def test_failed_load_model_recomputes(
     assert actual == expected
     for log in logs:
         assert len(log.read_text().splitlines()) == 1
+
+
+@pytest.mark.timeout(240)
+def test_failed_load_sliding_window_model_recomputes(
+    vllm_runner, tmp_path, monkeypatch
+):
+    """After a failed load, do not continue from skipped blocks."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    model = "HuggingFaceTB/SmolLM2-135M"
+    overrides = {"layer_types": ["sliding_attention"] * 30, "sliding_window": 32}
+    kwargs = dict(enforce_eager=True, max_model_len=512, hf_overrides=overrides)
+    with vllm_runner(model, **kwargs) as reference:
+        expected = reference.generate_greedy(PROMPTS[:1], max_tokens=8)
+    log = tmp_path / "lookup.log"
+    transfer = KVTransferConfig(
+        kv_connector="FailingLoadTransport",
+        kv_connector_module_path=__name__,
+        kv_role="kv_consumer",
+        kv_load_failure_policy="recompute",
+        kv_connector_extra_config={
+            "endpoint": 96,
+            "lookup_log": str(log),
+            "failure_signal": "block",
+        },
+    )
+    with vllm_runner(model, kv_transfer_config=transfer, **kwargs) as recovering:
+        actual = recovering.generate_greedy(PROMPTS[:1], max_tokens=8)
+    assert log.exists(), "no load was attempted"
+    assert actual == expected
 
 
 @pytest.mark.timeout(240)

@@ -4305,6 +4305,10 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 valid_prefix_tokens = idx * self.block_size
+                null_block = self.kv_cache_manager.block_pool.null_block
+                if null_block.block_id in req_block_ids[:idx]:
+                    # A shorter prefix uses blocks that the load skipped.
+                    valid_prefix_tokens = 0
                 total_affected_tokens += req_num_computed_tokens - valid_prefix_tokens
                 affected_req_ids.add(req_id)
                 if evict_blocks:
