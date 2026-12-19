@@ -2643,6 +2643,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return num_drafted, num_verified
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        # The engine waits for this RPC before dispatching sample_tokens.
+        # Release any broadcasts that could block the last rank's forward.
+        if self.pp_handler is not None:
+            self.pp_handler.flush_deferred_recvs()
         return self.draft_tokens_handler.get_draft_tokens()
 
     @torch.inference_mode()
