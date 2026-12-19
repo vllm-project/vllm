@@ -83,6 +83,7 @@ use crate::tls;
 use crate::tls::ReloadableTls;
 use crate::tls::tests::{TestCerts, server_tls};
 
+mod parallel_sampling;
 mod remote_llm;
 
 // ========================================================================================
@@ -827,6 +828,7 @@ async fn unary_generate_returns_collected_text() {
         .into_inner();
 
     // Unary collects all tokens into one response.
+    assert_eq!(response.sequences, vec![response.outputs.clone().unwrap()]);
     let outputs = response.outputs.expect("outputs present");
     assert_eq!(outputs.text, "hi");
 
