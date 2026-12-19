@@ -2090,8 +2090,30 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
 
 
 @pytest.mark.parametrize(
+    ("draft_block_size", "num_evicted", "hit"), [(BS, 2, 112), (2 * BS, 3, 96)]
+)
+def test_full_attention_groups_evict_a_position_together(
+    draft_block_size: int, num_evicted: int, hit: int
+):
+    """With only full-attention groups, block mode frees a request's blocks by
+    position, so eviction takes the last position from every group, as
+    dropping a snapshot would. Freeing group by group would evict only the
+    first group's blocks and keep the other's, which cannot hit (96 and 64)."""
+    groups = [_fa_group(), _fa_group(block_size=draft_block_size, name="draft")]
+    scheduler = _scheduler(groups, num_blocks=64, mode=None)
+    assert scheduler.kv_cache_manager.snapshot_cache is None
+    pool = scheduler.kv_cache_manager.block_pool
+    tokens = list(range(129))
+    _run(scheduler, _request(tokens))
+    held = pool.get_new_blocks(pool.get_num_free_blocks() - len(_hashed(scheduler)))
+    held += pool.get_new_blocks(num_evicted)
+    assert _hit(scheduler, tokens) == hit
+    pool.free_blocks(held)
+
+
+@pytest.mark.parametrize(
     ("layout", "uses_snapshots"),
-    [("mamba", True), ("swa", True), ("fa2", True), ("fa", False)],
+    [("mamba", True), ("swa", True), ("fa2", False), ("fa", False)],
 )
 def test_default_and_block_opt_out(layout: str, uses_snapshots: bool):
     for mode in (None, "block"):

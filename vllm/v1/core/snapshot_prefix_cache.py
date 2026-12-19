@@ -1397,14 +1397,11 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                     # or additional keys can need trimming.
                     pool.retain_block_hashes(block, cache.kept_keys(block))
 
-    def free(self, request: Request) -> None:
-        self._finish_request(request)
-        for manager in self.single_type_managers:
-            manager.free(request.request_id)
-
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         self._finish_request(request)
-        blocks: list[KVCacheBlock] = []
-        for manager in self.single_type_managers:
-            blocks.extend(manager.pop_blocks_for_free(request.request_id))
-        return blocks
+        return self._order_blocks_for_free(
+            [
+                m.pop_blocks_for_free(request.request_id)
+                for m in self.single_type_managers
+            ]
+        )

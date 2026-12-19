@@ -3028,6 +3028,11 @@ class MambaManager(SingleTypeKVCacheManager):
                     materialized=True,
                 )
                 self._record_tip(request.request_id, blocks[idx])
+
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Cache the held latest decode-crossed boundary state and deprioritize
+        superseded states."""
+        self.cache_retained_blocks(request)
         if self.on_checkpoint is not None:
             # An earlier eviction may have dropped the cache's last hold on
             # the completed boundary while the request still owned it.
