@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.sparse_scatter import scatter_full_box
 from vllm.model_executor.model_loader.checkpoint_weight_patch import (
     CheckpointWeightPatch,
     load_checkpoint_weight_patches,
@@ -326,7 +327,7 @@ class SparsePlan:
         key, shape, box, dst_shape, dst_stride = geometry
         if len(writes) == 1:
             offset: int | torch.Tensor = writes[0][0]
-            index = writes[0][1].long()  # bounds may pass 2**31
+            index = writes[0][1]
             values = writes[0][2]
         else:
             index = torch.cat([i for _, i, _ in writes]).long()
@@ -336,7 +337,10 @@ class SparsePlan:
                 torch.tensor([len(i) for _, i, _ in writes], device=index.device),
                 output_size=len(index),
             )
-        if box != tuple((0, n) for n in shape):  # keep what lands in the box
+        full_box = box == tuple((0, n) for n in shape)
+        if not full_box:
+            index = index.long()  # bounds may pass 2**31
+        if not full_box:  # keep what lands in the box
             coords = _unravel(index, shape)
             inside = [
                 (c >= a) & (c < b)
@@ -351,6 +355,15 @@ class SparsePlan:
             values = values[keep]
             if isinstance(offset, torch.Tensor):
                 offset = offset[keep]
+        if (
+            len(writes) == 1
+            and full_box
+            and dst_stride == (1,)
+            and isinstance(offset, int)
+            and scatter_full_box(self._flat[key], index, values, offset)
+        ):
+            return
+        index = index.long()  # bounds may pass 2**31
         for c, s in zip(_unravel(index, dst_shape), dst_stride):
             offset = (c * s if s != 1 else c) + offset
         flat = self._flat[key]
