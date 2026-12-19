@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
@@ -19,6 +20,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -78,6 +80,18 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             if self.num_decode_draft_tokens_cpu is None
             else self.num_decode_draft_tokens_cpu[:num_reqs],
         }
+
+
+def bi_request_slots(batch: InputBatch, for_capture: bool):
+    if not envs.VLLM_BATCH_INVARIANT:
+        return None
+    if for_capture or batch.is_dummy:
+        return np.full_like(batch.idx_mapping_np, PAD_SLOT_ID)
+    assert np.array_equal(
+        batch.num_scheduled_tokens,
+        np.diff(batch.query_start_loc_np[: batch.num_reqs + 1]),
+    )
+    return batch.idx_mapping_np
 
 
 class MambaHybridModelState(DefaultModelState):
@@ -365,6 +379,7 @@ class MambaHybridModelState(DefaultModelState):
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
+            req_idx=bi_request_slots(input_batch, for_capture),
             pcp_partitioned=input_batch.pcp is not None,
         )
         if self._use_replayssm_trackers:
