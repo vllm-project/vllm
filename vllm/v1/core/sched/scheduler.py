@@ -804,6 +804,20 @@ class Scheduler(SchedulerInterface):
             if end == request.num_tokens - 1:
                 end -= self.prefill_chunk_alignment
             num_new_tokens = end - num_computed_tokens
+        elif (
+            remaining > 0
+            and self.has_mamba_layers
+            and not self.need_mamba_block_aligned_split
+            and not request.has_encoder_inputs
+            and num_new_tokens > 64
+        ):
+            # Prefer complete FLA tiles only if the current budget can still
+            # finish the prompt in the same number of steps.
+            tail = num_new_tokens % 64
+            if cdiv(remaining + tail, num_new_tokens) == cdiv(
+                remaining, num_new_tokens
+            ):
+                num_new_tokens -= tail
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
