@@ -59,6 +59,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     TransferHandle,
     TransferId,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_transfer_id
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -336,8 +337,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         if not isinstance(rid, str):
             logger.warning("PUSH_REG notif missing request_id; dropping")
             return
-        transfer_id = reg_data.get("transfer_id")
-        if not isinstance(transfer_id, str):
+        transfer_id = get_transfer_id(reg_data)
+        if transfer_id is None:
             logger.warning("PUSH_REG notif for %s missing transfer_id; dropping", rid)
             return
 

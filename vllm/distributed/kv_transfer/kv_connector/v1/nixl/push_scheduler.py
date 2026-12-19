@@ -39,11 +39,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqId,
     TransferId,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
+    NixlKVConnectorStats,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_transfer_id
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -102,6 +106,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 self.decoder_kv_blocks_ttl,
             )
         )
+        self.xfer_stats = NixlKVConnectorStats()
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
@@ -126,11 +131,13 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             logger.warning_once(
                 "Push mode: router did not set transfer_id in "
                 "kv_transfer_params; prefilling locally on D. Upgrade the "
-                "router to one that sets transfer_id on both requests."
+                "router to one that sets transfer_id on both requests. "
+                "Counted in vllm:nixl_num_missing_transfer_id_reqs."
             )
             logger.debug(
                 "Missing transfer_id, prefilling %s locally", request.request_id
             )
+            self.xfer_stats.record_missing_transfer_id_req()
             params["do_remote_prefill"] = False
             self._stop_heartbeat(request.request_id)
             return 0, False
@@ -278,11 +285,13 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                     "Push mode: router did not set transfer_id in "
                     "kv_transfer_params; P drops its prefilled KV and D "
                     "has to prefill again. Upgrade the router to one that "
-                    "sets transfer_id on both requests."
+                    "sets transfer_id on both requests. Counted in "
+                    "vllm:nixl_num_missing_transfer_id_reqs."
                 )
                 logger.debug(
                     "Missing transfer_id, not pushing KV for %s", request.request_id
                 )
+                self.xfer_stats.record_missing_transfer_id_req()
         if transfer_id is None:
             self._reqs_not_processed.add(request.request_id)
             self._reqs_need_save.pop(request.request_id, None)
@@ -383,6 +392,11 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # - pending D registrations the worker has not yet shipped, or
         # - newly finished blocks not yet shipped to P workers.
         return bool(self._finished_request_blocks or self._push_pending_registrations)
+
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        if not self.xfer_stats.is_empty():
+            return self.xfer_stats.clone_and_reset()
+        return None
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         """Clean up finished request blocks after push completes."""
