@@ -887,6 +887,48 @@ def current_stream() -> torch.cuda.Stream:
     return _current_stream_tls.value
 
 
+_CUDA_STREAM_NON_BLOCKING = 0x01
+
+
+def new_unpooled_stream(
+    device: torch.device | str | int | None = None,
+) -> torch.Stream:
+    """Create a stream that no other `torch.Stream()` call can return.
+
+    `torch.Stream()` and `torch.cuda.Stream()` take streams round-robin from a
+    fixed per-device pool of 32 streams. A component that creates many streams
+    (one per layer group, for example) can then get the stream that already
+    runs the forward pass or another side stream. Work on the two "independent"
+    streams then runs in submission order, and CUDA graph capture records that
+    order as a dependency. On NVIDIA GPUs this creates the stream outside the
+    pool; other platforms get `torch.Stream(device=device)`. ROCm (HIP) and XPU
+    streams also come from 32-stream pools, so callers there can still share a
+    stream.
+
+    Each call creates a new stream, and the stream is never destroyed: create
+    them once per process (at model or connector initialization).
+    """
+    from vllm.platforms import current_platform
+
+    if device is None:
+        device = torch.device(current_platform.device_type)
+    elif not isinstance(device, torch.device):
+        device = torch.device(device)
+    if not current_platform.is_cuda() or device.type != "cuda":
+        return torch.Stream(device=device)
+
+    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+
+    index = (
+        torch.accelerator.current_device_index()
+        if device.index is None
+        else device.index
+    )
+    with torch.accelerator.device_index(index):
+        handle = CudaRTLibrary().cudaStreamCreateWithFlags(_CUDA_STREAM_NON_BLOCKING)
+    return torch.cuda.ExternalStream(handle, device=torch.device("cuda", index))
+
+
 # Global auxiliary stream for running operations in background streams.
 # We have single global auxiliary stream to avoid an explosion of streams
 # for every layer (and make profiling look sane).
@@ -897,13 +939,21 @@ _aux_stream: torch.cuda.Stream | None = None
 
 
 def aux_stream() -> torch.cuda.Stream | None:
-    """Ensures aux_stream is initialized only once."""
+    """Ensures aux_stream is initialized only once.
+
+    On NVIDIA GPUs the stream comes from `new_unpooled_stream()`: the
+    `graph_capture()` stream comes from torch's pool, and if it were the aux
+    stream, work forked to the aux stream would run serialized on the capture
+    stream.
+    """
     global _aux_stream
 
     from vllm.platforms import current_platform
 
     if _aux_stream is None and current_platform.is_cuda_alike():
-        _aux_stream = torch.cuda.Stream()
+        _aux_stream = (
+            new_unpooled_stream() if current_platform.is_cuda() else torch.cuda.Stream()
+        )
 
     return _aux_stream
 

@@ -1684,6 +1684,54 @@ def test_triton_convert_req_index_to_global_index_decode_only(
     torch.testing.assert_close(result, reference_result, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_index_group_streams_are_not_pooled_streams(monkeypatch, hisparse):
+    """Each index group's side stream, and each HiSparse group's prefill
+    stream, must be its own stream: torch's 32-stream pool can hand out the
+    stream that runs the forward pass."""
+    vllm_config = None
+    if hisparse:
+        vllm_config = SimpleNamespace(
+            attention_config=SimpleNamespace(hisparse_config=object())
+        )
+        monkeypatch.setattr(
+            index_group_module,
+            "create_hisparse_cache_handle",
+            lambda *args, **kwargs: SimpleNamespace(),
+        )
+    builder = SparseMLAIndexGroupBuilder(
+        torch.zeros((4, 8), dtype=torch.int32, device="cuda")
+    )
+    groups = [
+        builder.register_layer(
+            is_index_producing_layer=True,
+            vllm_config=vllm_config,
+            row_width=656,
+            kv_cache_dtype="fp8_ds_mla",
+        )[0]
+        for _ in range(40)
+    ]
+    streams = [group.side_stream for group in groups]
+    if hisparse:
+        assert all(isinstance(group, HiSparseMLAIndexGroup) for group in groups)
+        streams += [group.prefill_stream for group in groups]
+    stream_ids = {stream.stream_id for stream in streams}
+    assert len(stream_ids) == len(streams)
+    pooled = {torch.cuda.Stream().stream_id for _ in range(64)}
+    assert not stream_ids & pooled
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_hisparse_copy_streams_are_not_pooled_streams():
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    streams = [hisparse_runtime._create_copy_stream(device) for _ in range(40)]
+    stream_ids = {stream.stream_id for stream in streams}
+    assert len(stream_ids) == len(streams)
+    pooled = {torch.cuda.Stream().stream_id for _ in range(64)}
+    assert not stream_ids & pooled
+
+
 def test_index_group_convert_during_piecewise_capture():
     """In piecewise cudagraph mode the indexer is captured while the convert
     runs in the following eager break. The convert's side stream must not
