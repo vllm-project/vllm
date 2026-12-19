@@ -1661,10 +1661,9 @@ class Scheduler(SchedulerInterface):
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations)
                     # plus its own spec decode step blocks, to avoid deadlock and
-                    # predictable preemptions. A failed load that freed its blocks
-                    # keeps its reservation, which must not gate its own retry.
+                    # predictable preemptions.
                     reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks(excluding=request)
+                        self._inflight_prefill_reserved_blocks()
                         + self._spec_decode_step_blocks
                     )
 
@@ -4077,19 +4076,11 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(
-        self, excluding: Request | None = None
-    ) -> int:
-        """Num blocks in-flight prefills other than `excluding` still need to
-        finish (their reservation)."""
-        reserved = self._parked_reserved_blocks + sum(
-            self._request_remaining_blocks(req)
-            for req in self._inflight_prefills
-            if req is not excluding
+    def _inflight_prefill_reserved_blocks(self) -> int:
+        """Num blocks in-flight prefills still need to finish (their reservation)."""
+        return self._parked_reserved_blocks + sum(
+            self._request_remaining_blocks(req) for req in self._inflight_prefills
         )
-        if excluding is not None:
-            reserved -= self._parked_reservations.get(excluding, 0)
-        return reserved
 
     def _reserve_parked(self, request: Request) -> None:
         """Cache a parked async KV load's reservation. Set when parked and refreshed

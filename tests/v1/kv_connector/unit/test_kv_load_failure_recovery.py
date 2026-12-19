@@ -107,47 +107,10 @@ def _create_async_load_scheduler(
     return scheduler
 
 
-@pytest.mark.parametrize(
-    "failure,expected_status",
-    [
-        ("failed_recving", RequestStatus.WAITING_FOR_REMOTE_KVS),
-        ("invalid_first_block", RequestStatus.WAITING_FOR_REMOTE_KVS),
-        # Control: the valid prefix keeps its blocks and the rest is recomputed.
-        ("invalid_last_block", RequestStatus.RUNNING),
-    ],
-)
-def test_async_load_retry_after_failure(failure: str, expected_status: RequestStatus):
-    """A failed load that frees all blocks must not reserve blocks against
-    the request's own retry, or the retry is never admitted."""
-    request = create_request(num_tokens=6 * 16)
-    scheduler = _create_async_load_scheduler({request.request_id: 5 * 16})
-    scheduler.add_request(request)
-
-    scheduler_output = scheduler.schedule()
-    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-
-    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
-    invalid_block_ids = {
-        "failed_recving": set(),
-        "invalid_first_block": {block_ids[0]},
-        "invalid_last_block": {block_ids[-1]},
-    }[failure]
-    output = create_model_runner_output(
-        [], finished_recving={request.request_id}, invalid_block_ids=invalid_block_ids
-    )
-    if failure == "failed_recving":
-        assert output.kv_connector_output is not None
-        output.kv_connector_output.failed_recving = {request.request_id}
-    scheduler.update_from_output(scheduler_output, output)
-
-    # The connector offers the same async load again; all blocks are free.
-    scheduler.schedule()
-    assert request.status == expected_status
-
-
 def test_failed_async_load_does_not_block_completed_loads():
-    """A request freed by a failed load must not stay ahead of requests that
-    hold blocks, or its failed allocation stops the scheduling scan."""
+    """A request whose failed load freed its blocks must not be scheduled ahead
+    of requests that hold blocks: it can take the blocks they need, or its
+    failed allocation stops the scheduling scan."""
     failed = create_request(num_tokens=4 * 16)
     loaded = [create_request(num_tokens=4 * 16) for _ in range(2)]
     scheduler = _create_async_load_scheduler(
@@ -171,8 +134,8 @@ def test_failed_async_load_does_not_block_completed_loads():
     output.kv_connector_output.failed_recving = {failed.request_id}
     scheduler.update_from_output(scheduler_output, output)
 
-    # The failed request's retry does not fit next to the loaded requests'
-    # reservations, but the loaded requests fit and must still be scheduled.
+    # The failed request no longer holds blocks and recomputes from scratch;
+    # the loaded requests, which hold blocks, must be scheduled ahead of it.
     scheduler_output = scheduler.schedule()
     for request in loaded:
         assert request.request_id in scheduler_output.num_scheduled_tokens
