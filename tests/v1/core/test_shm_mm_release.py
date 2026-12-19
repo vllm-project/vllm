@@ -28,7 +28,7 @@ from vllm.multimodal.inputs import (
 )
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
 from vllm.v1.engine.async_llm import AsyncLLM
-from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.engine.parallel_sampling import share_mm_features
@@ -291,6 +291,8 @@ def _bare_engine_core(scheduler) -> EngineCoreProc:
     core.input_queue = queue.Queue()
     core._send_finish_outputs_to_client = MagicMock()
     core._send_error_outputs_to_client = MagicMock()
+    core.shutdown_state = EngineShutdownState.RUNNING
+    core.reject_new_requests = False
     return core
 
 
@@ -319,9 +321,20 @@ def test_request_rejected_while_paused_releases_its_features():
     core.reject_new_requests = True
     request = _unscheduled_request()
 
-    assert core._reject_add_while_paused(request)
+    assert core._reject_add(request)
 
     core._send_finish_outputs_to_client.assert_called_once()  # ty: ignore[missing-attribute]
+    assert scheduler.schedule().unread_mm_features == request.mm_features
+
+
+def test_request_rejected_during_shutdown_releases_its_features():
+    scheduler = create_scheduler(model=_MM_MODEL, max_num_seqs=1)
+    core = _bare_engine_core(scheduler)
+    core.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+    request = _unscheduled_request()
+
+    assert core._reject_add(request)
+
     assert scheduler.schedule().unread_mm_features == request.mm_features
 
 
@@ -335,7 +348,7 @@ def test_request_rejected_while_paused_with_kv_params_is_released_once():
     request = _unscheduled_request()
     request.kv_transfer_params = {"remote": "blocks"}
 
-    assert core._reject_add_while_paused(request)
+    assert core._reject_add(request)
 
     core.add_request.assert_called_once_with(request)  # type: ignore[attr-defined]
     assert not scheduler.schedule().unread_mm_features
@@ -482,6 +495,7 @@ def test_engines_mark_the_features_of_n_children_as_shared(engine):
         sent = [c.args[0] for c in frontend.engine_core.add_request.call_args_list]
     else:
         frontend.engine_core.add_request_async = AsyncMock()
+        frontend._dp_lora_manager.ensure_loaded = AsyncMock()
         asyncio.run(
             AsyncLLM.add_request(frontend, "parent", request, request.sampling_params)
         )
