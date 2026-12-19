@@ -122,8 +122,8 @@ class Intellect4Renderer(BaseRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> list[int]:
-        kwargs = params.chat_template_kwargs or {}
-        if kwargs.get("continue_final_message"):
+        kwargs = params.chat_template_kwargs
+        if params.continue_final_message:
             raise VLLMValidationError(
                 "INTELLECT-4 renderer does not support continue_final_message"
             )
