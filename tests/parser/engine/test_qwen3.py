@@ -747,6 +747,128 @@ class TestStreaming:
         }
 
 
+# Tool call bodies are not escaped, so a value may contain a literal
+# `</parameter>`; only a structural one (followed by the next `<parameter=`,
+# `</function>`, `</tool_call>` or the end) closes the value.
+XML_CONFIG = (
+    "<config>\n"
+    '  <parameter name="timeout">30</parameter>\n'
+    '  <parameter name="retries">\n'
+    "    3\n"
+    "  </parameter>\n"
+    "</config>"
+)
+LITERAL_END_TAG_CASES = {
+    "inline": {"path": "t.py", "content": 'print("a </parameter> b")'},
+    "xml_config": {"path": "app.xml", "content": XML_CONFIG},
+    "value_ends_with_tag": {
+        "path": "frag.xml",
+        "content": '<parameter name="x">1</parameter>',
+    },
+    "literal_tag_then_second_parameter": {
+        "content": XML_CONFIG,
+        "path": "second.xml",
+    },
+}
+
+
+def _write_file_call(args: dict[str, str]) -> str:
+    body = "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in args.items())
+    return f"<tool_call>\n<function=write_file>\n{body}</function>\n</tool_call>"
+
+
+class TestLiteralParameterEndTag:
+    @pytest.mark.parametrize("case", LITERAL_END_TAG_CASES)
+    def test_non_streaming(self, parser, mock_request, case):
+        args = LITERAL_END_TAG_CASES[case]
+        result = parser.extract_tool_calls(_write_file_call(args), mock_request)
+
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0].function.name == "write_file"
+        assert json.loads(result.tool_calls[0].function.arguments) == args
+
+    @pytest.mark.parametrize("chunk_size", [1, 5])
+    @pytest.mark.parametrize("case", LITERAL_END_TAG_CASES)
+    def test_streaming(self, mock_tokenizer, mock_request, case, chunk_size):
+        """Streamed arguments must concatenate to the full, untruncated value."""
+        args = LITERAL_END_TAG_CASES[case]
+        text = _write_file_call(args)
+        parser = ParserEngine(
+            mock_tokenizer, parser_engine_config=qwen3_config(thinking=False)
+        )
+        chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+        results = simulate_tool_streaming(parser, mock_request, chunks)
+
+        assert collect_function_name(results) == "write_file"
+        assert json.loads(collect_tool_arguments(results)) == args
+
+    @pytest.mark.parametrize(
+        "parser_name, want",
+        [
+            ("qwen3", "abc\n</parameter>\noops"),
+            ("mimo", "\nabc\n</parameter>\noops\n"),
+        ],
+    )
+    def test_stray_text_after_last_end_tag_stays_in_value(
+        self, mock_tokenizer, mock_request, parser_name, want
+    ):
+        """A `</parameter>` followed by other text did not close the value; both
+        paths keep that text (streaming has already sent it)."""
+        from vllm.parser.mimo import MiMoParser
+        from vllm.parser.qwen3 import Qwen3Parser
+
+        text = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=content>\nabc\n</parameter>\noops\n"
+            "</function>\n</tool_call>"
+        )
+        cls = MiMoParser if parser_name == "mimo" else Qwen3Parser
+        kwargs = {"chat_template_kwargs": {"enable_thinking": False}}
+        result = cls(mock_tokenizer, **kwargs).extract_tool_calls(text, mock_request)
+        assert json.loads(result.tool_calls[0].function.arguments) == {"content": want}
+
+        results = simulate_tool_streaming(
+            cls(mock_tokenizer, **kwargs), mock_request, list(text)
+        )
+        assert json.loads(collect_tool_arguments(results)) == {"content": want}
+
+    @pytest.mark.parametrize("opener", ["<parameter =b>", "< parameter=b>"])
+    @pytest.mark.parametrize("chunk_size", [1, 2, 3, 5])
+    def test_spaced_opener_after_end_tag_streams_like_final(
+        self, mock_tokenizer, mock_request, opener, chunk_size
+    ):
+        body = f"<parameter=a>\nx\n</parameter>\n{opener}\ny\n</parameter>\n"
+        text = f"<tool_call>\n<function=f>\n{body}</function>\n</tool_call>"
+        parser = ParserEngine(
+            mock_tokenizer, parser_engine_config=qwen3_config(thinking=False)
+        )
+        chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+        results = simulate_tool_streaming(parser, mock_request, chunks)
+        assert json.loads(collect_tool_arguments(results)) == {"a": "x", "b": "y"}
+
+    @pytest.mark.parametrize(
+        "tool_end", ["</tool_call>", "</seed:tool_call>", "</zyphra_tool_call>"]
+    )
+    def test_tool_call_end_without_function_end_is_structural(self, tool_end):
+        from vllm.parser.qwen3 import _qwen3_arg_converter
+
+        raw = f"<parameter=path>\na.py\n</parameter>\n{tool_end}"
+        assert json.loads(_qwen3_arg_converter(raw, False)) == {"path": "a.py"}
+
+    def test_value_cut_mid_way_is_kept(self, parser, mock_request):
+        """At max_tokens the final parse keeps the open value, as streamed; the
+        client sees finish_reason "length"."""
+        text = (
+            "<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n"
+            "<parameter=b>\ndef f():\n    retu"
+        )
+        result = parser.extract_tool_calls(text, mock_request)
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "a": "1",
+            "b": "def f():\n    retu",
+        }
+
+
 class TestArgConverter:
     """Direct tests for the Qwen3 arg_converter with multi-line values."""
 
@@ -961,12 +1083,15 @@ class TestArgValueExtender:
         matches = 0
 
         class CountingPattern:
+            def __init__(self, pattern):
+                self.pattern = pattern
+
             def __getattr__(self, name):
-                return getattr(param_re, name)
+                return getattr(self.pattern, name)
 
             def finditer(self, *args):
                 nonlocal matches
-                for match in param_re.finditer(*args):
+                for match in self.pattern.finditer(*args):
                     matches += 1
                     yield match
 
@@ -976,9 +1101,16 @@ class TestArgValueExtender:
                     matches += 1
                     return repl
 
-                return param_re.sub(count, *args)
+                return self.pattern.sub(count, *args)
 
-        monkeypatch.setattr(qwen3, "_PARAM_RE", CountingPattern())
+        # Streaming closes parameters with _PARAM_STREAMING_RE, the final parse
+        # with _PARAM_RE; together they must match each parameter once.
+        monkeypatch.setattr(qwen3, "_PARAM_RE", CountingPattern(param_re))
+        monkeypatch.setattr(
+            qwen3,
+            "_PARAM_STREAMING_RE",
+            CountingPattern(qwen3._PARAM_STREAMING_RE),
+        )
         text = LOOP_HEAD + LOOP_PARAMS * 200 + LOOP_TAIL
         simulate_tool_streaming(
             qwen3.Qwen3Parser(
@@ -1018,10 +1150,29 @@ class TestArgValueExtender:
         assert extend is not None
         assert [extend(d) for d in ["< para", "meter ="]] == ["< para", None]
 
+    def test_extender_settles_end_tags_itself(self):
+        """A literal `</parameter>` does not stop the extender; an undecided one
+        is held back until the text after it decides."""
+        from vllm.parser.qwen3 import _qwen3_arg_value_extender
+
+        extend = _qwen3_arg_value_extender("<parameter=k>\nx")
+        assert extend is not None
+        deltas = ["</parameter>", "\n  ", "<para", "m", ">1", "</parameter>", "\n"]
+        expected = ["", "", "", "", "</parameter>\\n  <param>1", "", ""]
+        assert [extend(d) for d in deltas] == expected
+        assert extend("</function>") is None
+
+        extend = _qwen3_arg_value_extender("<parameter=k>\nx\n</parameter>\n")
+        assert extend is not None
+        assert [extend(d) for d in ["y", "<parameter="]] == [
+            "\\n</parameter>\\ny",
+            None,
+        ]
+
     @pytest.mark.parametrize(
         "raw_args",
         [
-            "<parameter=k>x</parameter>",
+            "<parameter=k>x</parameter>\n</function>",
             "<parameter=k",
             "<parameter=k>1</parameter><parameter=j>2</parameter><parameter=k>3",
         ],

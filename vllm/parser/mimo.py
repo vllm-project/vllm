@@ -18,10 +18,9 @@ from vllm.parser.qwen3 import (
 
 def _mimo_arg_converter(raw_args: str, partial: bool) -> str:
     params = {m.group(1): m.group(2) for m in _PARAM_RE.finditer(raw_args)}
-    if partial:
-        match = _PARTIAL_PARAM_RE.search(_PARAM_RE.sub("", raw_args))
-        if match and match.group(1):
-            params[match.group(1)] = match.group(2)
+    match = _PARTIAL_PARAM_RE.search(_PARAM_RE.sub("", raw_args))
+    if match and match.group(1):
+        params[match.group(1)] = match.group(2)
     return json.dumps(params, ensure_ascii=False)
 
 
