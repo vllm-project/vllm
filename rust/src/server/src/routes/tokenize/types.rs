@@ -145,6 +145,7 @@ impl TokenizeChatRequest {
                 generation_prompt_mode,
                 chat_template: self.chat_template,
                 reasoning_effort: self.reasoning_effort.map(|effort| effort.as_str().into()),
+                reasoning_history: None,
                 response_format,
                 template_kwargs: self.chat_template_kwargs.unwrap_or_default(),
             },
