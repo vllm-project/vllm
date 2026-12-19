@@ -65,6 +65,9 @@ class FlashInferNVLinkOneSidedPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeMo
             dispatch_format=dispatch_format,
             extra_payload_bytes_per_token=extra_payload_bytes_per_token,
         )
+        self._prequant_nvfp4_input: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
 
     @property
     def activation_format(self) -> mk.FusedMoEActivationFormat:
@@ -126,8 +129,20 @@ class FlashInferNVLinkOneSidedPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeMo
             else a1.shape[0]
         )
 
+        prequant = getattr(self, "_prequant_nvfp4_input", None)
+        self._prequant_nvfp4_input = None
+
         if defer_input_quant:
             dispatch_x, dispatch_x_sf = a1, None
+        elif (
+            prequant is not None
+            and not apply_router_weight_on_input
+            and quant_config.quant_dtype == "nvfp4"
+            and prequant[0].data_ptr() == a1.data_ptr()
+            and prequant[1].shape == (a1.shape[0], a1.shape[1] // 2)
+            and prequant[2].shape == (a1.shape[0], a1.shape[1] // 16)
+        ):
+            dispatch_x, dispatch_x_sf = prequant[1], prequant[2]
         else:
             dispatch_x, dispatch_x_sf = moe_kernel_quantize_input(
                 a1,
