@@ -108,7 +108,6 @@ from vllm.v1.watermarking.spec_decode import (
     create_sampler_watermarker,
     speculative_target_watermark_key,
 )
-from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.extensible_kv_cache import (
     ExtensibleKVCache,
     kv_cache_export_handle_types,
@@ -130,7 +129,10 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
-from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+from vllm.v1.worker.gpu.cp_utils import (
+    check_attention_cp_compatibility,
+    prepare_dcp_local_seq_lens,
+)
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     ModelCudaGraphManager,
