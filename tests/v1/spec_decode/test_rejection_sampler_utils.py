@@ -1070,6 +1070,39 @@ def test_synthetic_rejection_sample(
         )
 
 
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
+def test_synthetic_rejection_of_only_target_token(
+    has_draft_logits: bool, skip_masked_vocab_blocks: bool
+):
+    """Synthetic acceptance can reject the only token the target keeps (e.g.
+    after top-p), which leaves an empty residual. Every emitted token must still
+    be that token.
+    """
+    torch.manual_seed(0)
+    K = 3
+    only_token = VOCAB_SIZE - 1
+    target_logits_1d = torch.full((VOCAB_SIZE,), float("-inf"), device=DEVICE)
+    target_logits_1d[only_token] = 0.0
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d, target_logits_1d, K, temperature=1.0, num_trials=256
+    )
+    if not has_draft_logits:
+        inputs["draft_logits"] = None
+    rates = unconditional_to_conditional_rates([0.9, 0.5, 0.2])
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=K,
+        synthetic_conditional_rates=torch.tensor(rates, device=DEVICE),
+        skip_masked_vocab_blocks=skip_masked_vocab_blocks,
+    )
+
+    valid = torch.arange(K + 1, device=DEVICE) < num_sampled.unsqueeze(1)
+    assert (num_sampled < K + 1).any()
+    assert (sampled[valid] == only_token).all()
+
+
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 def test_all_nan_target_logits_in_range(temperature: float):
     """Regression test for NaN breaking tl.argmax index bounds.

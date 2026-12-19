@@ -1097,6 +1097,8 @@ def _insert_resampled_kernel(
     cu_num_logits_ptr,
     # [num_reqs]
     expanded_idx_mapping_ptr,
+    # [num_logits]
+    draft_sampled_ptr,
     # [max_num_reqs]
     temp_ptr,
     PADDED_RESAMPLE_NUM_BLOCKS: tl.constexpr,
@@ -1134,11 +1136,24 @@ def _insert_resampled_kernel(
         float("-inf"),
         resampled_local_max,
     )
-    resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
+    resampled_max, resampled_max_block_idx = tl.max(
+        resampled_local_max, axis=0, return_indices=True
+    )
     resampled = tl.load(
         resampled_local_argmax_ptr
         + req_idx * resampled_local_argmax_stride
         + resampled_max_block_idx,
+    )
+    rejected_draft_token = tl.load(
+        draft_sampled_ptr + resample_token_idx + 1, mask=not is_bonus, other=-1
+    )
+    # The residual is empty only if the target equals the draft distribution,
+    # e.g. when synthetic acceptance rejects the one token top-p kept. The
+    # rejected draft token is then a sample of the target.
+    resampled = tl.where(
+        (resampled_max == float("-inf")) & (rejected_draft_token >= 0),
+        rejected_draft_token,
+        resampled,
     )
     tl.store(
         sampled_ptr + req_idx * sampled_stride + num_sampled,
@@ -1494,6 +1509,7 @@ def rejection_sample(
         resample_num_blocks,
         cu_num_logits,
         expanded_idx_mapping,
+        draft_sampled,
         temperature,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
         # The kernel reads and updates num_sampled in place. Multiple warps can

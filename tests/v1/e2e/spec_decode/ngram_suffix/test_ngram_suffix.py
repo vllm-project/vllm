@@ -5,6 +5,7 @@ import math
 
 import pytest
 
+from tests.models.utils import check_logprobs_close
 from tests.utils import single_gpu_only
 from vllm import SamplingParams
 from vllm.config import CompilationConfig
@@ -203,3 +204,43 @@ def test_ngram_verification_applies_logit_bias_and_min_p(
         unfiltered, _ = generate(prompts, SamplingParams(**stochastic))
         num_unfiltered_below = num_below_min_p(unfiltered)
         assert num_unfiltered_below > 0
+
+
+@single_gpu_only
+def test_synthetic_rejection_keeps_only_top_p_token(vllm_runner):
+    """Synthetic acceptance rejects drafts without looking at the target. When
+    top-p keeps one token, a rejected draft must still be replaced by that
+    token, so the output must match greedy decoding."""
+    with vllm_runner(
+        "meta-llama/Llama-3.2-1B-Instruct",
+        # Random weights repeat one token, so n-gram drafts are the only token
+        # top-p keeps.
+        load_format="dummy",
+        speculative_config={
+            "method": "ngram",
+            "prompt_lookup_max": 5,
+            "prompt_lookup_min": 2,
+            "num_speculative_tokens": 3,
+            "rejection_sample_method": "synthetic",
+            "synthetic_acceptance_length": 1.875,
+        },
+        max_model_len=2048,
+        enforce_eager=True,
+    ) as runner:
+        prompts = get_test_prompts(mm_enabled=False, num_prompts=10)
+
+        def generate(**params):
+            outputs = runner.llm.chat(
+                prompts,
+                SamplingParams(max_tokens=64, logprobs=5, ignore_eos=True, **params),
+            )
+            return [
+                (o.outputs[0].token_ids, o.outputs[0].text, o.outputs[0].logprobs)
+                for o in outputs
+            ]
+
+        greedy = generate(temperature=0.0)
+        top_p = generate(temperature=1.0, top_p=1e-6)
+    check_logprobs_close(
+        outputs_0_lst=greedy, outputs_1_lst=top_p, name_0="greedy", name_1="top_p"
+    )
