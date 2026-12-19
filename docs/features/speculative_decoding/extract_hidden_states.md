@@ -5,6 +5,12 @@ The Hidden State Extraction feature allows vLLM to save intermediate layer activ
 !!! note
     It is possible to save the last-layer's output hidden states by passing `num_hidden_layers` as a layer id. Note that these are _not_ normalized using the output norm.
 
+For Qwen4Exp, set `aux_hidden_state` alongside `eagle_aux_hidden_state_layer_ids`
+in `speculative_config.draft_model_config.hf_config`. Use `"hc_mean"` for the
+mean across Hyper-Connection streams or `"hc_mix"` for the mixed block input.
+At the last layer boundary, `"hc_mix"` uses the final mixer output. Use the
+same setting when serving the trained draft.
+
 ## Offline Example
 
 ```python

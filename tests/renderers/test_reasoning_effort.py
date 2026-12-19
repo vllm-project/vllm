@@ -16,7 +16,7 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.hf import HfRenderer
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import RawChatParams
 from vllm.renderers.types import ChatTemplateConfig
 
 
@@ -41,7 +41,7 @@ def _call_resolve(
     effort: str | None = None,
     kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    params = ChatParams(reasoning_effort=effort, chat_template_kwargs=kwargs or {})
+    params = RawChatParams(reasoning_effort=effort, chat_template_kwargs=kwargs)
     return renderer.resolve_chat_params(params).chat_template_kwargs
 
 
@@ -93,6 +93,7 @@ class TestRequestProtocols:
         )
         request = _make_request(endpoint, effort)
         params = request.build_chat_params()
+        assert isinstance(params, RawChatParams)
         assert params.reasoning_effort == effort
         kwargs = renderer.resolve_chat_params(params).chat_template_kwargs
         if expected_effort is None:
