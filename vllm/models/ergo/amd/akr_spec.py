@@ -423,8 +423,15 @@ def _bind_markov(model, vllm_config) -> None:
                 num_steps,
                 vllm_config.scheduler_config.max_num_seqs,
                 VOCAB_SHARD,
+                expert_parallel=par.enable_expert_parallel,
             )
             chain.warm_up()
+            if not chain.chain_programs:
+                logger.info(
+                    "amd_kernels %s: per-step Markov kernels (the one launch "
+                    "needs every CU, without EP or a CU mask)",
+                    route,
+                )
             model.sample_sequential = chain
         else:
             model.sample_markov_chain = ReplicatedMarkov(model, num_steps)
