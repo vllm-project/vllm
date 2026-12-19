@@ -206,6 +206,7 @@ class RequestState:
         temperature: float | None = None,
         stream_input: bool = False,
         remote_prefill_cached_tokens: int | None = None,
+        num_token_values: int = 0,
     ):
         self.request_id = request_id
         self.external_req_id = external_req_id
@@ -245,6 +246,14 @@ class RequestState:
         self.routed_experts_chunks: list[np.ndarray] = []
         self.aux_objects: list[tuple[str, int, int]] | None = None
         self.sampling_mask_chunks: list[SamplingMaskLists] = []
+        # Undelivered `token_values` rows, led by an empty [0, k] array so that
+        # an output with no token carries one; empty when the model declares
+        # no token_value_names.
+        self.token_value_chunks: list[np.ndarray] = (
+            [np.empty((0, num_token_values), dtype=np.float32)]
+            if num_token_values
+            else []
+        )
         # (weight version, first output-token index) for each span.
         self.weight_version_starts: list[tuple[str, int]] = []
 
@@ -306,6 +315,7 @@ class RequestState:
         queue: RequestOutputCollector | None,
         collect_stats: bool,
         stream_interval: int,
+        num_token_values: int = 0,
     ) -> "RequestState":
         remote_prefill_cached_tokens = None
         if sampling_params := request.sampling_params:
@@ -370,6 +380,7 @@ class RequestState:
             stream_interval=stream_interval,
             stream_input=request.resumable,
             remote_prefill_cached_tokens=remote_prefill_cached_tokens,
+            num_token_values=num_token_values if sampling_params else 0,
         )
         if state.stats is not None and sampling_params is not None:
             state.stats.is_watermarked = bool(sampling_params.watermarking)
@@ -546,6 +557,16 @@ class RequestState:
             if delta:
                 self.sampling_mask_chunks.clear()
 
+        token_values = None
+        if self.token_value_chunks:
+            token_values = np.concatenate(self.token_value_chunks)
+            if delta:
+                del self.token_value_chunks[1:]
+            else:
+                # output_token_ids keeps growing; copy it so that a retained
+                # output keeps one row per token.
+                token_ids = list(token_ids)
+
         # Concatenate routed experts on finish
         routed_experts = None
         if finished and self.routed_experts_chunks:
@@ -558,6 +579,7 @@ class RequestState:
             routed_experts=routed_experts,
             aux_objects=self.aux_objects,
             sampling_mask=sampling_mask,
+            token_values=token_values,
             logprobs=logprobs,
             cumulative_logprob=self.logprobs_processor.cumulative_logprob,
             finish_reason=str(finish_reason) if finished else None,
@@ -597,10 +619,12 @@ class OutputProcessor:
         stream_interval: int = 1,
         tracing_enabled: bool = False,
         admission_stats: "SharedAdmissionStats | None" = None,
+        num_token_values: int = 0,
     ):
         self.collect_stats = collect_stats
         self.tokenizer = tokenizer
         self.stream_interval = stream_interval
+        self.num_token_values = num_token_values
         self.request_states: dict[str, RequestState] = {}
         self.parent_requests: dict[str, ParentRequest] = {}
         self.external_req_ids: defaultdict[str, list[str]] = defaultdict(list)
@@ -721,6 +745,7 @@ class OutputProcessor:
             queue=queue,
             collect_stats=self.collect_stats,
             stream_interval=self.stream_interval,
+            num_token_values=self.num_token_values,
         )
         self.request_states[request_id] = req_state
         if parent_req:
@@ -872,6 +897,10 @@ class OutputProcessor:
                     req_state.sampling_mask_chunks.append(
                         engine_core_output.new_sampling_mask
                     )
+                if engine_core_output.new_token_values is not None:
+                    req_state.token_value_chunks.append(
+                        engine_core_output.new_token_values
+                    )
 
                 # 3) Compute sample and prompt logprobs for request,
                 # if required.
@@ -947,6 +976,8 @@ class OutputProcessor:
             output.new_sampling_mask = output.new_sampling_mask.slice_request(
                 0, num_kept
             )
+        if output.new_token_values is not None:
+            output.new_token_values = output.new_token_values[:num_kept]
         if output.routed_experts is not None:
             req_state.routed_experts_chunks[-1] = output.routed_experts[:-num_dropped]
 

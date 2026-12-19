@@ -2013,20 +2013,33 @@ def test_adaptive_verification_requires_full_cudagraphs(graph_mode, should_raise
         VllmConfig._validate_adaptive_verification(config)
 
 
-def test_batch_sharded_sampling_rejects_return_sampling_mask():
-    """The batch-sharded gather drops sampling masks, so the combination must
-    fail loudly instead of returning `sampling_mask=None`."""
+@pytest.mark.parametrize(
+    ("return_sampling_mask", "token_value_names", "match"),
+    [
+        (True, (), "sampling masks"),
+        (False, ("confidence",), "token values"),
+    ],
+)
+def test_batch_sharded_sampling_rejects_dropped_sampler_outputs(
+    return_sampling_mask, token_value_names, match
+):
+    """The batch-sharded gather drops sampling masks and token values, so
+    either must fail loudly instead of returning None."""
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             enable_batch_sharded_sampling=True, tensor_parallel_size=2
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=8),
-        model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=True),
+        model_config=SimpleNamespace(
+            max_logprobs=20,
+            return_sampling_mask=return_sampling_mask,
+            token_value_names=token_value_names,
+        ),
         speculative_config=None,
         lora_config=None,
     )
 
-    with pytest.raises(ValueError, match="sampling masks"):
+    with pytest.raises(ValueError, match=match):
         VllmConfig._validate_batch_sharded_sampling(config)
 
 

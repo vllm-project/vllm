@@ -143,6 +143,7 @@ def _async_output(
     out.num_drafted_tokens_per_req_np = None
     out.num_verified_tokens_per_req_np = None
     out.sampling_mask_tensors = None
+    out.token_values = None
     out.num_nans = None
     out.logprobs_tensors = None
     out.prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict

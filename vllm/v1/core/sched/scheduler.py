@@ -536,6 +536,7 @@ class Scheduler(SchedulerInterface):
             else None
         )
         self.return_sampling_mask = vllm_config.model_config.return_sampling_mask
+        self.num_token_values = len(vllm_config.model_config.token_value_names)
 
         self._pause_state: PauseState = PauseState.UNPAUSED
 
@@ -2671,6 +2672,12 @@ class Scheduler(SchedulerInterface):
         ):
             self._idle_step = None
         sampled_token_ids = model_runner_output.sampled_token_ids
+        token_values = model_runner_output.token_values
+        if self.num_token_values and token_values is None and any(sampled_token_ids):
+            raise RuntimeError(
+                "token_values is missing: the model declares token_value_names "
+                "but its runner returned no token values"
+            )
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
         prompt_token_id_logprobs_dict = (
@@ -3005,6 +3012,13 @@ class Scheduler(SchedulerInterface):
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
                         aux_objects=aux_objects,
+                        new_token_values=(
+                            # Copy: the slice would keep the step's whole host
+                            # buffer alive in an in-process output processor.
+                            token_values[req_index, : len(new_token_ids)].copy()
+                            if token_values is not None and new_token_ids
+                            else None
+                        ),
                     )
                 )
             else:

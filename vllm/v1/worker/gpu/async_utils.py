@@ -152,6 +152,10 @@ class AsyncOutput(AsyncModelRunnerOutput):
             copy_stream.wait_stream(main_stream)
 
             self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)
+            self.token_values: np.ndarray | None = None
+            if sampler_output.token_values is not None:
+                assert sampler_output.token_values.dtype == torch.float32
+                self.token_values = async_copy_to_np(sampler_output.token_values)
             self.logprobs_tensors: LogprobsTensors | None = None
             if sampler_output.logprobs_tensors is not None:
                 self.logprobs_tensors = (
@@ -216,6 +220,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         for token_ids, num_tokens in zip(sampled_token_ids, num_sampled_tokens):
             del token_ids[num_tokens:]
         self.model_runner_output.sampled_token_ids = sampled_token_ids
+        self.model_runner_output.token_values = self.token_values
         if self.num_drafted_tokens_per_req_np is not None:
             assert self.num_verified_tokens_per_req_np is not None
             num_drafted = self.num_drafted_tokens_per_req_np.tolist()

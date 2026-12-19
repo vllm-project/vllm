@@ -635,3 +635,63 @@ def test_packed_logprobs_roundtrip(rows_per_output, width):
         for want_arr, got_arr in zip(want[:3], got[:3]):
             assert got_arr.dtype == want_arr.dtype
             np.testing.assert_array_equal(got_arr, want_arr)
+
+
+def test_engine_core_output_token_values_roundtrip():
+    """`new_token_values` crosses the engine-core wire as sent, and an output
+    without it decodes to None with its other fields intact."""
+    from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+
+    # The scheduler sends a slice of the step's [num_reqs, width, k] batch.
+    batch = np.arange(24, dtype=np.float32).reshape(2, 4, 3)
+    sent = EngineCoreOutputs(
+        outputs=[
+            EngineCoreOutput("r0", [5, 6], new_token_values=batch[1, :2]),
+            EngineCoreOutput("r1", [7], aux_objects=[("key", 0, 1)]),
+        ]
+    )
+
+    frames = MsgpackEncoder().encode(sent)
+    received = MsgpackDecoder(EngineCoreOutputs).decode(frames)
+
+    with_values, without_values = received.outputs
+    assert with_values.new_token_values is not None
+    assert with_values.new_token_values.dtype == np.float32
+    np.testing.assert_array_equal(with_values.new_token_values, batch[1, :2])
+    assert without_values.new_token_values is None
+    assert without_values.aux_objects == [("key", 0, 1)]
+
+
+def test_engine_core_output_token_values_wire_compat():
+    """A payload from a writer without `new_token_values` decodes to None, and
+    a reader without the field ignores it."""
+    from vllm.v1.engine import EngineCoreOutput
+
+    sent = EngineCoreOutput(
+        "r0",
+        [5, 6],
+        aux_objects=[("key", 0, 2)],
+        new_token_values=np.ones((2, 3), dtype=np.float32),
+    )
+    (frame,) = MsgpackEncoder().encode(sent)
+    fields = msgspec.msgpack.decode(frame)
+    assert len(fields) == len(EngineCoreOutput.__struct_fields__)
+
+    # The previous writer's array ends at aux_objects.
+    received = MsgpackDecoder(EngineCoreOutput).decode(
+        msgspec.msgpack.encode(fields[:-1])
+    )
+    assert received.new_token_values is None
+    assert received.new_token_ids == [5, 6]
+    assert received.aux_objects == [("key", 0, 2)]
+
+    # The previous reader's schema ends at aux_objects.
+    previous_output = msgspec.defstruct(
+        "PreviousEngineCoreOutput",
+        [(name, Any, None) for name in EngineCoreOutput.__struct_fields__[:-1]],
+        array_like=True,
+    )
+    previous = msgspec.msgpack.decode(frame, type=previous_output)
+    assert previous.request_id == "r0"
+    assert previous.new_token_ids == [5, 6]
+    assert previous.aux_objects == [["key", 0, 2]]

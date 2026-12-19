@@ -368,6 +368,11 @@ class EngineCoreOutput(
 
     aux_objects: list[tuple[str, int, int]] | None = None
 
+    # float32 [len(new_token_ids), len(token_value_names)]; None when
+    # new_token_ids is empty or the model declares no token_value_names.
+    # Appended last for array_like compatibility.
+    new_token_values: np.ndarray | None = None
+
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None
