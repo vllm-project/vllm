@@ -232,7 +232,7 @@ class LocalCPUEndpoint(CPUEndpoint):
                 r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
             ]
         except Exception:
-            self.cleanup()
+            self.abort_startup_cleanup()
             raise
 
     @property
@@ -273,14 +273,24 @@ class LocalCPUEndpoint(CPUEndpoint):
             self._setup_stop.set()
             self._setup_thread.join()
 
-    def cleanup(self) -> None:
+    def _release_rows(self) -> None:
         # Deferred setup must stop before the rows it touches are released.
         self.stop()
         # Views must be released before the region they map.
         self._cpu_rows.clear()
         self._cpu_tensors.clear()
+
+    def cleanup(self) -> None:
+        self._release_rows()
         if self._mmap_region is not None:
             self._mmap_region.cleanup()
+            self._mmap_region = None
+
+    def abort_startup_cleanup(self) -> None:
+        """Drop the rows and remove a region from failed startup."""
+        self._release_rows()
+        if self._mmap_region is not None:
+            self._mmap_region.abort_startup_cleanup()
             self._mmap_region = None
 
     def _host_setup(self) -> None:

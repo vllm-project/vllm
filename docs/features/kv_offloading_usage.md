@@ -267,7 +267,7 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 | Outcome | Meaning |
 | --- | --- |
 | `applied` | The action covered the key: a retain's lease holds it, or an invalidate drops it now or once its transfers finish. |
-| `not_cached` | The key is not in the CPU cache or is already invalidated. |
+| `not_cached` | The chunk is absent or already invalidated. A request-scoped invalidate also counts a replaced chunk here and leaves its replacement intact. |
 | `lease_limit` | A new `cpu.retain` lease hit the active lease limit. |
 | `retained` | A `cpu.invalidate` left the key cached because another live lease still retains it. |
 
@@ -761,6 +761,19 @@ directions. The claim covers only the default `cpu` backend; with
 `kv_offload_backend="disk"` the key has no effect. Inside a `MultiConnector`,
 every child must make the claim for the engine to qualify. The default is
 `false`.
+
+## Finish-time checkpoints with `SimpleCPUOffloadConnector`
+
+In eager mode (`lazy_offload: false`), a normal request finish publishes
+retained checkpoint keys before connector completion, and the finish flush
+stores retained checkpoints and published partial-prefix keys that the ordinary
+eager scan missed. This includes Mamba/GDN states and partial attention
+blocks. A continuation can reuse these checkpoints from CPU after GPU
+prefix-cache eviction, subject to available CPU cache capacity.
+
+This does not change the cache managers' checkpoint boundaries or add new
+decode checkpoint stores for aborted or failed requests. Lazy mode discovers
+cached blocks near GPU eviction and does not use this finish-time flush.
 
 ## Chunked-local attention with `SimpleCPUOffloadConnector`
 

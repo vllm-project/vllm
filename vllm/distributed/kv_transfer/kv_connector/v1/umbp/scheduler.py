@@ -15,6 +15,7 @@ from typing import Any, cast
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -698,6 +699,34 @@ class UMBPStoreConnectorScheduler:
 
     def _reset_lookup_coordinator(self) -> None:
         self._lookup_pool.clear_lookup()
+
+    @property
+    def supports_load_range(self) -> bool:
+        groups = self.kv_cache_config.kv_cache_groups
+        return (
+            self.enable_lookup
+            and self.kv_cache_config.prefix_cacheable_group_ids == (0,)
+            and len(groups) == 1
+            and issubclass(groups[0].manager_cls, FullAttentionManager)
+        )
+
+    def update_state_after_alloc_for_range(
+        self, request: Request, blocks: KVCacheBlocks, load_range: KVLoadRange
+    ) -> None:
+        """Load only the part of the lookup hit inside `load_range`. A range
+        ending inside a block loads that block's whole object; D recomputes
+        the tokens past the range."""
+        num_tokens = load_range.num_tokens
+        if num_tokens:
+            spec = self._load_specs[request.request_id]
+            block_size = self.group_block_sizes[0]
+            end = min(
+                cdiv(load_range.end_token, block_size) * block_size,
+                spec.external_tokens,
+            )
+            self._load_specs[request.request_id] = LoadSpec(load_range.start_token, end)
+            num_tokens = end - load_range.start_token
+        self.update_state_after_alloc(request, blocks, num_tokens)
 
     def update_state_after_alloc(
         self,
