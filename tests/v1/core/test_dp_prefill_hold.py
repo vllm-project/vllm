@@ -346,6 +346,30 @@ def test_local_row_effective_budget_and_long_prefill_threshold():
     assert row.queued == 1
 
 
+def test_local_row_long_prefill_threshold_ignores_parked_session():
+    scheduler, hold = _hold_scheduler(
+        max_num_batched_tokens=500,
+        max_model_len=2048,
+        long_prefill_token_threshold=200,
+        enable_chunked_prefill=True,
+    )
+    (session,) = create_requests(
+        num_requests=1, num_tokens=8, stop_token_ids=[7], req_ids=["s"]
+    )
+    session.resumable = True
+    scheduler.add_request(session)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=["s"], sampled_token_ids=[[7]]),
+    )
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    (req,) = create_requests(num_requests=1, num_tokens=1000, req_ids=["r"])
+    scheduler.add_request(req)
+    assert hold.local_row().x == 500
+    assert scheduler.schedule().num_scheduled_tokens["r"] == 500
+
+
 @pytest.mark.parametrize("num_spec_tokens", [None, 3])
 def test_full_prefix_hit_excluded(num_spec_tokens: int | None):
     """A full prefix hit leaves 1 token (never deferred): it is not reported as
