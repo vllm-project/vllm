@@ -12,6 +12,7 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - rust/
   - tests/benchmarks/
+  - benchmarks/kernels/benchmark_engram_host.py
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/benchmarks/

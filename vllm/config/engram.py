@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import Field, model_validator
@@ -121,8 +122,33 @@ class EngramConfig:
     with `peer_group_size`: the same path for every engine, reachable by all of
     them and fresh per launch (e.g. under a per-job directory)."""
 
+    host_memory_backend: Literal["default", "thp", "hugetlb"] = "default"
+    """Private DeepSeek V4.1 host tables: platform default, best-effort THP
+    (equivalent to use_thp), or strict Linux CUDA HugeTLB."""
+
+    hugetlb_page_size: Literal["2MB", "1GB"] | None = None
+    """Required only for the hugetlb backend. Selects 2 MiB or 1 GiB pages."""
+
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
+        if self.host_memory_backend == "thp":
+            self.use_thp = True
+        if self.host_memory_backend == "hugetlb":
+            if self.hugetlb_page_size is None:
+                raise ValueError("hugetlb requires hugetlb_page_size")
+            if (
+                not self.cpu_offload
+                or self.use_thp
+                or self.dp_shared_memory
+                or self.disk_offload
+                or self.peer_group_size
+            ):
+                raise ValueError(
+                    "hugetlb requires cpu_offload without use_thp, dp_shared_memory, "
+                    "disk_offload or peer groups"
+                )
+        elif self.hugetlb_page_size is not None:
+            raise ValueError("hugetlb_page_size requires host_memory_backend='hugetlb'")
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
@@ -168,6 +194,14 @@ class EngramConfig:
                 "EngramConfig requires a model with supported Engram "
                 "embeddings and non-empty n-gram layer ids."
             )
+        if self.host_memory_backend != "default":
+            if model_config.architecture != "DeepseekV41ForCausalLM":
+                raise ValueError("host_memory_backend requires DeepSeek V4.1")
+            if self.hugetlb_page_size is not None:
+                from vllm.platforms import current_platform
+
+                if sys.platform != "linux" or not current_platform.is_cuda():
+                    raise ValueError("Engram HugeTLB requires Linux and CUDA")
         if model_config.architecture in _FLASH_ENGRAM_ARCHITECTURES:
             for option in ("dp_shared_memory", "embedding_across_dp", "disk_offload"):
                 if getattr(self, option):
@@ -206,6 +240,7 @@ class EngramConfig:
             self.dp_shared_memory = (
                 self.cpu_offload
                 and not self.use_thp
+                and self.hugetlb_page_size is None
                 and not self.peer_group_size
                 and parallel_config.data_parallel_size > 1
                 and not parallel_config.enable_elastic_ep
@@ -263,8 +298,8 @@ class EngramConfig:
 
     def compile_factors(self) -> CompileFactors:
         """Hash settings that affect embedding execution and graph structure."""
-        # The store only matters at startup; a per-launch path must not
-        # invalidate the compile cache.
+        # use_thp and hugetlb_page_size already capture the resolved backend.
         return get_compile_factors(
-            self, {"peer_group_store", "peer_group_rdma_inflight"}
+            self,
+            {"peer_group_store", "peer_group_rdma_inflight", "host_memory_backend"},
         )

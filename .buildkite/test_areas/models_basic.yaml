@@ -823,6 +823,7 @@ steps:
   - tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
   - tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
   - tests/models/deepseek_v41/test_quant_config.py
+  - tests/models/deepseek_v41/test_engram_host.py
   device: cpu-small
   working_dir: "/vllm-workspace/"
   commands:
@@ -857,6 +858,46 @@ steps:
       tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
       tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
       tests/models/deepseek_v41/test_quant_config.py
+      tests/models/deepseek_v41/test_engram_host.py
+
+- label: ":nvidia: (B200) Engram Host Memory (THP and 2 MiB HugeTLB)"
+  key: engram-host-memory
+  device: b200-k8s
+  num_devices: 1
+  timeout_in_minutes: 10
+  source_file_dependencies: &engram-host-deps
+  - vllm/config/engram.py
+  - vllm/models/deepseek_v41/common/engram.py
+  - vllm/transformers_utils/configs/deepseek_v41.py
+  - vllm/utils/host_memory.py
+  - vllm/utils/platform_utils.py
+  - vllm/v1/simple_kv_offload/host_buffer.py
+  - tests/kernels/test_engram.py
+  - tests/models/deepseek_v41/test_engram_host.py
+  - tests/single_rank_group.py
+  env:
+    ENGRAM_REQUIRE_HUGETLB: "1"
+  working_dir: "/vllm-workspace/"
+  commands:
+  - grep -E '\[(always|madvise)\]' /sys/kernel/mm/transparent_hugepage/enabled
+  - >-
+    pytest -v -s
+    tests/kernels/test_engram.py::test_engram_use_thp_lookup_and_fallback
+    tests/models/deepseek_v41/test_engram_host.py
+    -k 'use_thp or 2MB'
+
+- label: ":nvidia: (B200) [Nightly] Engram Host Memory (1 GiB HugeTLB)"
+  key: engram-host-memory-1gb
+  optional: true
+  device: b200-k8s
+  num_devices: 1
+  timeout_in_minutes: 10
+  source_file_dependencies: *engram-host-deps
+  env:
+    ENGRAM_REQUIRE_HUGETLB: "1"
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -v -s tests/models/deepseek_v41/test_engram_host.py -k 1GB
 
 - label: ":nvidia: (4xB200) DeepSeek-V4.1 NVIDIA Kernels"
   key: dsv41-nvidia-kernels-4xb200

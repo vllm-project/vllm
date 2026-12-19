@@ -928,7 +928,7 @@ class DPSharedEngramStorage:
         return host, gpu
 
     @staticmethod
-    def _unregister(mapping: mmap.mmap, pointer: int) -> None:
+    def _unregister(mapping: mmap.mmap | torch.Tensor, pointer: int) -> None:
         # Torch storage retains the numpy owner, including through cached UVA views.
         # Keep its mmap alive until CUDA has released the registration.
         if (err := unregister_host_range(pointer)) != 0:
@@ -978,7 +978,11 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
     return error is None
 
 
-def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
+class _HostRegistrationError(RuntimeError):
+    """Host registration failed or the registered tensor is not pinned."""
+
+
+def _allocate_thp_storage(num_bytes: int) -> torch.Tensor | None:
     """Register prefaulted huge pages, or return None for pinned-memory fallback."""
     if sys.platform != "linux":
         return None
@@ -994,25 +998,49 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
     owner = np.frombuffer(mapping, dtype=np.uint8)
     # Fault the pages in before CUDA pins them, so they can be huge.
     owner[:: mmap.PAGESIZE] = 0
+    try:
+        return _register_private_storage(owner, mapping)
+    except _HostRegistrationError as exc:
+        logger.warning("%s; using pinned memory.", exc)
+        return None
+
+
+def _register_private_storage(
+    owner: np.ndarray, backing: mmap.mmap | torch.Tensor
+) -> torch.Tensor:
     tensor = torch.from_numpy(owner)
     pointer = tensor.data_ptr()
-    if (err := register_host_range(pointer, num_bytes)) != 0:
-        logger.warning(
-            "Engram cudaHostRegister failed: %s; using pinned memory.",
-            host_error_text(err),
+    if (err := register_host_range(pointer, tensor.nbytes)) != 0:
+        raise _HostRegistrationError(
+            f"Engram cudaHostRegister failed: {host_error_text(err)}"
         )
-        return None
-    # Tensor views retain owner; its finalizer retains mapping until unregister.
+    # Tensor views retain owner; its finalizer retains backing until unregister.
     finalizer = weakref.finalize(
-        owner, DPSharedEngramStorage._unregister, mapping, pointer
+        owner, DPSharedEngramStorage._unregister, backing, pointer
     )
     finalizer.atexit = False  # type: ignore[misc]
     if not tensor.is_pinned():
-        logger.warning(
-            "CUDA did not recognize Engram registration; using pinned memory."
-        )
-        return None
+        finalizer()
+        raise _HostRegistrationError("CUDA did not recognize Engram registration")
     return tensor
+
+
+def _allocate_hugetlb_storage(num_bytes: int, size: str) -> torch.Tensor:
+    from vllm.v1.simple_kv_offload.host_buffer import HUGEPAGE_SIZES, alloc_host_buffer
+
+    page_size = HUGEPAGE_SIZES[size]
+    backing = alloc_host_buffer(num_bytes, page_size)
+    logger.info(
+        "Engram HugeTLB: %d logical bytes, %d allocated bytes (%d x %s), "
+        "%d padding bytes",
+        num_bytes,
+        backing.nbytes,
+        backing.nbytes // page_size,
+        size,
+        backing.nbytes - num_bytes,
+    )
+    owner = backing.view(torch.uint8).numpy()
+    return _register_private_storage(owner, backing)[:num_bytes]
 
 
 class ParallelEngramEmbedding(nn.Module):
@@ -1042,16 +1070,25 @@ class ParallelEngramEmbedding(nn.Module):
         dp_shared_memory: bool = False,
         use_thp: bool = False,
         packed_fp4: bool = False,
+        hugetlb_page_size: str | None = None,
     ) -> None:
         super().__init__()
         assert head_sizes and all(size > 0 for size in head_sizes)
         assert sum(head_sizes) <= num_embeddings
         assert not packed_fp4 or dim % 2 == 0
+        if hugetlb_page_size is not None and (
+            not cpu_offload or use_thp or dp_shared_memory
+        ):
+            raise ValueError(
+                "hugetlb_page_size requires cpu_offload=True, "
+                "use_thp=False and dp_shared_memory=False"
+            )
         self.packed_fp4 = packed_fp4
         self.row_bytes = dim // 2 if packed_fp4 else dim
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
         self.use_thp = use_thp
+        self.hugetlb_page_size = hugetlb_page_size
         self.dp_size = get_engram_dp_size()
         if dp_shared_memory:
             if not cpu_offload:
@@ -1160,6 +1197,13 @@ class ParallelEngramEmbedding(nn.Module):
             return self.tp_size, get_tensor_model_parallel_rank()
         return self.tp_size * self.dp_size, engram_head_shard_rank()
 
+    def _allocate_packed_storage(self, num_bytes: int) -> torch.Tensor | None:
+        if self.hugetlb_page_size is not None:
+            return _allocate_hugetlb_storage(num_bytes, self.hugetlb_page_size)
+        if self.use_thp or current_platform.is_rocm():
+            return _allocate_thp_storage(num_bytes)
+        return None
+
     def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
         scale_dim = self.dim // self.block_size
         weight_dtype = torch.uint8 if self.packed_fp4 else torch.float8_e4m3fn
@@ -1208,17 +1252,15 @@ class ParallelEngramEmbedding(nn.Module):
             self._shared_memory = storage
             self._weight_loader = storage.load_weight
             return storage.weight, storage.weight_scale_inv
-        # pin_memory rounds up to a power of two. ROCm pins huge pages either way.
-        if self.use_thp or current_platform.is_rocm():
-            weight_bytes = self.part_num_embeddings * self.row_bytes
-            scale_bytes = self.part_num_embeddings * scale_dim
-            packed = _allocate_huge_page_storage(weight_bytes + scale_bytes)
-            if packed is not None:
-                self._packed = packed
-                return (
-                    packed[:weight_bytes].view(weight_dtype).view(-1, self.row_bytes),
-                    packed[weight_bytes:].view(-1, scale_dim),
-                )
+        weight_bytes = self.part_num_embeddings * self.row_bytes
+        scale_bytes = self.part_num_embeddings * scale_dim
+        packed = self._allocate_packed_storage(weight_bytes + scale_bytes)
+        if packed is not None:
+            self._packed = packed
+            return (
+                packed[:weight_bytes].view(weight_dtype).view(-1, self.row_bytes),
+                packed[weight_bytes:].view(-1, scale_dim),
+            )
         # Model initialization may be inside a CUDA device context.
         return (
             torch.empty(
@@ -1794,6 +1836,7 @@ class Engram(nn.Module):
             cpu_offload=engram_config.cpu_offload,
             dp_shared_memory=bool(engram_config.dp_shared_memory),
             use_thp=engram_config.use_thp,
+            hugetlb_page_size=engram_config.hugetlb_page_size,
             packed_fp4=layout.packed_fp4,
         )
 
